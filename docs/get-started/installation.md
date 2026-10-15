@@ -55,10 +55,15 @@ For every value you can set, see [Helm Chart Values](../reference/helm-values.md
   snapshot shares.
 - If your cluster has no default storage class, add
   `--set storage.pvc.storageClass=<storage-class>`.
-- To reuse an existing `ReadWriteMany` claim, add
+- To reuse an existing claim, add
   `--set storage.pvc.create=false --set storage.pvc.name=<pvc-name>`. The chart
-  does not check the claim's access mode, so verify that it is `ReadWriteMany`
-  before you install.
+  does not check the claim's access mode. For an install with multiple GPU
+  nodes, verify that it is `ReadWriteMany` before you install.
+- An existing node-local `ReadWriteOnce` claim is supported in release 0.2 and
+  later for single-GPU-node installs, even when the cluster has other nodes.
+  Release 0.1 lacks `operator.nodeSelector` and `operator.tolerations`; use
+  release 0.2 or later. See
+  [Single-node (node-local) stores](../operate/configure-storage.md#single-node-node-local-stores).
 
 See [Configure Storage](../operate/configure-storage.md) for the volume model and
 other options.

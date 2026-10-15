@@ -38,10 +38,44 @@ storage values:
 | Value                      | Purpose                                             | Default        |
 |----------------------------|-----------------------------------------------------|----------------|
 | `storage.pvc.create`       | Create the PVC (set `false` to use an existing one) | `true`         |
-| `storage.pvc.name`         | Shared RWX PVC mounted by every agent               | `snapshot-pvc` |
+| `storage.pvc.name`         | Snapshot store PVC mounted by every agent           | `snapshot-pvc` |
 | `storage.pvc.size`         | Requested size                                      | `1Ti`          |
 | `storage.pvc.storageClass` | Storage class (empty = cluster default)             | `""`           |
 | `storage.pvc.basePath`     | Mount path inside the agent                         | `/checkpoints` |
+
+### Single-node (node-local) stores
+
+A node-local `ReadWriteOnce` (RWO) store is supported for a single-GPU-node
+install, even when the cluster has other nodes. This setup is typically a
+development or test environment. For installs with multiple GPU nodes or
+production clusters, use an RWX store. This procedure requires chart release
+0.2 or later. Release 0.1 does not apply `operator.nodeSelector` or
+`operator.tolerations`. The node-local RWO store needs all of the following
+conditions:
+
+- **Use an existing RWO claim.** Chart-created claims always request RWX. Set
+  `storage.pvc.create=false` and `storage.pvc.name` to the existing claim. PVC
+  access modes are immutable, so a claim cannot be converted in place.
+- **Run the operator on the node that holds the claim.** The operator pod mounts
+  the checkpoint PVC, because artifact cleanup runs in the operator. Set
+  `operator.nodeSelector` and `operator.tolerations` so the operator pod lands on
+  that node and tolerates its taints. An operator pod that cannot mount the store
+  cannot finish cleanup, so finalizers stay on the content objects.
+- **Keep agents off other nodes.** Every agent pod mounts the claim. With an RWO
+  claim, agent pods on other nodes cannot start: they stay `Pending` or get
+  stuck attaching the volume. The cluster must have exactly one GPU node. When
+  the cluster has other nodes, pin the DaemonSet to that GPU node with
+  `daemonset.nodeSelector`. For chart releases that support it,
+  `daemonset.affinity` is also an option; release 0.2 rejects
+  `daemonset.affinity.nodeAffinity`.
+- **Restore on that node.** The agent that runs the restore reads the artifact
+  from the store it mounts, so the workload restores on the node that holds the
+  claim. Single-node workloads are the supported case.
+
+An RWO store with more than one GPU node is not supported, even when the
+operator and agents are pinned to one node. On a single-GPU-node cluster, the
+operator and agents must run on the node that holds the claim. Use an RWX store
+for any other setup.
 
 ### Use an RWX Storage Class
 
@@ -63,9 +97,13 @@ helm install snapshot ... \
   --set storage.pvc.name=<existing-rwx-pvc>
 ```
 
-The named claim must support `ReadWriteMany`. Access modes are immutable, so a
-`ReadWriteOnce` claim cannot be converted in place. Create a new RWX claim and, if
-the existing checkpoints are needed, copy them over once.
+For an install with multiple GPU nodes, the named claim must support
+`ReadWriteMany`. Access
+modes are immutable, so a `ReadWriteOnce` claim cannot be converted in place. If
+you need RWX, create a new RWX claim and, if the existing checkpoints are needed,
+copy them over once. An existing node-local `ReadWriteOnce` claim is supported
+for a single-GPU-node install; see
+[Single-node (node-local) stores](#single-node-node-local-stores).
 
 ### Add Claims for PVC Stores
 

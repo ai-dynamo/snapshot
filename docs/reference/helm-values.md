@@ -66,6 +66,13 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Batches that PageBroker holds at once for all S3 restores together, prepared or being downloaded; 1–20. Does not increase native download admission limits. |
 | `pageBroker.transferEngine.modelStreamer.restorePreallocate` | `true`                    | Reserve each S3 restore staging file before it downloads. `false` can be faster on huge-page tmpfs, but a volume that fills during a restore crashes PageBroker; see [Restore Without Preallocation](../operate/configure-storage.md#restore-without-preallocation). |
 
+Chart-created claims require a `ReadWriteMany` storage class. Installs with
+multiple GPU nodes require a `ReadWriteMany` claim. An existing node-local
+`ReadWriteOnce` claim is supported only for a single-GPU-node install, even when
+the cluster has other nodes. See
+[Single-node (node-local) stores](../operate/configure-storage.md#single-node-node-local-stores)
+in the storage guide.
+
 ## S3 Transfer Limits
 
 `pageBroker.s3.limits` accepts PageBroker's own keys, with its bounds. The chart

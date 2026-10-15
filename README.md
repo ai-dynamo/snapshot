@@ -100,7 +100,7 @@ Before installing Snapshot, make sure the following are in place:
 - containerd or CRI-O as the container runtime
 - [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer, with MIG disabled
 - NVIDIA kernel-mode driver 580 or newer
-- A shared snapshot store: an RWX storage class or an S3 bucket — see [Configure Storage](docs/operate/configure-storage.md)
+- A shared snapshot store: an RWX storage class or an S3 bucket (a node-local `ReadWriteOnce` claim works for a single-GPU-node install) — see [Configure Storage](docs/operate/configure-storage.md#single-node-node-local-stores)
 - The [Helm](https://helm.sh/docs/intro/install) CLI
 - A cluster that permits privileged pods for the node agent (see [Allow the Privileged Node Agent](docs/get-started/installation.md#allow-the-privileged-node-agent))
 
