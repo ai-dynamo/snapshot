@@ -34,6 +34,14 @@ type RestoreOptions struct {
 	LSMProfile             string
 	LSMMountContext        string
 	TargetPodIP            string
+	// PeerIPs maps the IP each other member of the Pod's group had at capture to
+	// its IP now. The restore keeps the connections to them. Empty for a Pod
+	// restored on its own.
+	PeerIPs criu.IPMap
+	// PeerSync, for a group member, is the socket on which the restore tells the
+	// agent that CRIU has restored every process and socket, and waits, before
+	// any of them runs, until the agent lets it continue.
+	PeerSync *os.File
 	// BundleDir is the path where the agent's binary bundle is mounted inside this namespace.
 	BundleDir string
 	// Relay, for a member of a pod group, runs the cuInterpose coordinator as
@@ -74,6 +82,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		"lsm_profile", opts.LSMProfile,
 		"lsm_mount_context", opts.LSMMountContext,
 		"target_pod_ip_present", opts.TargetPodIP != "",
+		"peers", len(opts.PeerIPs),
 	)
 	m, err := types.ReadManifest(opts.CheckpointPath)
 	if err != nil {
@@ -107,7 +116,12 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		}
 	}
 
-	ipMap, err := criu.RestoreIPMap(m, opts.TargetPodIP, nil)
+	// Keeping a peer's connections strips their keepalive, which only the
+	// agent turns back on, once every member has restored its sockets.
+	if len(opts.PeerIPs) > 0 && opts.PeerSync == nil {
+		return nil, failStep(StepPrepareCRIURestore, errors.New("peer IPs need the peer sync socket"))
+	}
+	ipMap, err := criu.RestoreIPMap(m, opts.TargetPodIP, opts.PeerIPs)
 	if err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
@@ -328,7 +342,7 @@ func runCRIURestore(
 			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
-	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, nil, hideLSM, nil, log)
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, opts.PeerIPs, hideLSM, opts.postRestore(), log)
 	if err != nil {
 		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
 	}
@@ -412,4 +426,13 @@ func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs
 	}
 	logGPUResult(log, result)
 	return nil
+}
+
+// postRestore returns what runs at CRIU's post-restore: for a group member, the
+// wait for the agent, and nothing for a Pod restored on its own.
+func (o RestoreOptions) postRestore() func() error {
+	if o.PeerSync == nil {
+		return nil
+	}
+	return awaitPeers(o.PeerSync)
 }

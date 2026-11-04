@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/checkpoint-restore/go-criu/v8/crit"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/fdinfo"
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -340,7 +342,7 @@ func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(
 				peerEnded = runPeer(t, peer, own, group.NetFreeze)
 			} else {
 				// The peer fails the attempt, as its failed preparation would.
-				peerEnded = runLatePeer(t, peer, own, group.NetFreeze, true, letGo, steps)
+				peerEnded = runLatePeer(t, peer, own, true, letGo, steps, group.NetFreeze)
 			}
 			socket := serveCheckpointStaging(t, t.TempDir())
 			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
@@ -734,7 +736,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			steps := make(chan string, 4)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
-				group.NetFreeze, tc.peerFails, letGo, steps)
+				tc.peerFails, letGo, steps, group.NetFreeze)
 			socket := serveCheckpointStaging(t, t.TempDir())
 			// Only the dump is replaced. The GPU checkpoint before net-freeze
 			// runs, with no CUDA process to checkpoint.
@@ -790,7 +792,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 	steps := make(chan string, 8)
 	letGo := make(chan struct{})
 	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
-		group.NetFreeze, false, letGo, steps)
+		false, letGo, steps, group.NetFreeze)
 	socket := serveCheckpointStaging(t, t.TempDir())
 	originalDump := dumpCheckpointFunc
 	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
@@ -995,16 +997,23 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			steps := make(chan string, 8)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
-				group.Release, tc.peerFails, letGo, steps)
+				tc.peerFails, letGo, steps, group.SocketsRestored, group.Release)
 			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
-			socket := serveCheckpointStaging(t, t.TempDir())
-			// nsrestore, which runs CRIU in the placeholder, and the check of
-			// the process it restored are replaced.
+			// The staged copy opens no file, so the member keeps no connection.
+			staging := t.TempDir()
+			writeEmptyFilesImage(t, staging)
+			socket := serveCheckpointStaging(t, staging)
+			// nsrestore, which runs CRIU in the placeholder, is replaced by its
+			// post-restore hook alone, on the peer sync socket. The check of the
+			// process it restored is replaced too.
 			originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
 			t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
-				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+				_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
 			) (*RestoreInNamespaceResult, error) {
+				if err := awaitPeers(kept.nsrestore)(); err != nil {
+					return nil, err
+				}
 				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 			}
 			validated := make(chan struct{})
@@ -1052,10 +1061,17 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 // before any member arrives at release.
 func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *testing.T) {
 	member, peer := joinMembers(t)
-	peerEnded := runPeer(t, peer,
-		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+	steps := make(chan string, 8)
+	// The peer restores its sockets, and is then held before release until
+	// the member's restore has returned.
+	letGo := make(chan struct{})
+	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
+		false, letGo, steps, group.SocketsRestored, group.Release)
 	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
-	socket := serveCheckpointStaging(t, t.TempDir())
+	// The staged copy opens no file, so the member keeps no connection.
+	staging := t.TempDir()
+	writeEmptyFilesImage(t, staging)
+	socket := serveCheckpointStaging(t, staging)
 	// What nsrestore writes to its stdout when the in-namespace restore fails.
 	reported := failStep(StepRestoreCUDA, errors.New("restore cuinterpose: cuinterpose coordinator: "+
 		"exit status 3: rank 0 could not import the memory of rank 1"))
@@ -1063,22 +1079,27 @@ func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *
 	require.NoError(t, err)
 	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
 	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
-		nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+	execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+		_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
 	) (*RestoreInNamespaceResult, error) {
+		// CRIU's post-restore hook reports the restored sockets before the
+		// CUDA restore starts.
+		if err := awaitPeers(kept.nsrestore)(); err != nil {
+			return nil, err
+		}
 		return nil, nsrestoreOutputOf(t, string(stdout), "").failure(exitStatusError(t, "exit 1"), nil)
 	}
 	validateRestoredProcessFunc = func(string, int, logr.Logger) error {
 		t.Error("the restore went on past nsrestore")
 		return nil
 	}
-	steps := make(chan string, 8)
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
 		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
 	}
 	restored, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: steps})
+	close(letGo)
 
 	assert.Equal(t, StepRestoreCUDA, StepOf(err), "%v", err)
 	require.EqualError(t, err, reported.Error())
@@ -1086,7 +1107,7 @@ func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *
 	outcome := <-peerEnded
 	assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
 	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed}, "the peer passed release")
-	assert.Equal(t, []string{"unmount staging", "unmount bundle"}, received(steps))
+	assert.Equal(t, []string{"unmount staging", "unmount bundle", "the peer arrives at release"}, received(steps))
 }
 
 func TestRestoreRefusesAPodGroupMembersArtifactOnItsOwn(t *testing.T) {
@@ -1238,16 +1259,18 @@ func runPeer(t *testing.T, peer *group.Member, own group.Admission, next string)
 // that does not wait for it the time to go on without it.
 const peerDelay = 50 * time.Millisecond
 
-// runLatePeer runs a peer as runPeer does, but holds it after the admitted
-// barrier until letGo is closed. The peer then arrives at next or, if fails
-// is set, fails the attempt instead, as a peer whose own step before next
-// failed would. It records which on steps, before it does it. A peer that
-// passes next leaves the attempt, as runPeer's does.
-func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next string, fails bool,
-	letGo <-chan struct{}, steps chan<- string,
+// runLatePeer runs a peer as runPeer does, on through every barrier of next
+// but the last, and holds it before the last until letGo is closed. The peer
+// then arrives at that barrier or, if fails is set, fails the attempt
+// instead, as a peer whose own step before it failed would. It records which
+// on steps, before it does it. A peer that passes that barrier leaves the
+// attempt, as runPeer's does.
+func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, fails bool,
+	letGo <-chan struct{}, steps chan<- string, next ...string,
 ) <-chan peerOutcome {
 	t.Helper()
 	ctx := groupTestContext(t)
+	passed, held := next[:len(next)-1], next[len(next)-1]
 	ended := make(chan peerOutcome, 1)
 	go func() {
 		outcome := peerOutcome{err: peer.Admit(ctx, own)}
@@ -1256,13 +1279,20 @@ func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next str
 		}
 		if outcome.err == nil {
 			outcome.committed = true
+		}
+		for _, barrier := range passed {
+			if outcome.err == nil {
+				outcome.err = peer.Barrier(ctx, barrier)
+			}
+		}
+		if outcome.err == nil {
 			select {
 			case <-letGo:
 				if fails {
 					steps <- "the peer fails"
 				} else {
-					steps <- "the peer arrives at " + next
-					outcome.err = peer.Barrier(ctx, next)
+					steps <- "the peer arrives at " + held
+					outcome.err = peer.Barrier(ctx, held)
 				}
 			case <-ctx.Done():
 				outcome.err = ctx.Err()
@@ -1524,6 +1554,17 @@ func restoreContainerWithGPU(t *testing.T, gpu string) *restoreFakeRuntime {
 	hostProcPath = hostProc
 	// Container visibility alone, so discovery needs no Kubernetes or kubelet.
 	return &restoreFakeRuntime{env: []string{"NVIDIA_VISIBLE_DEVICES=none"}}
+}
+
+// writeEmptyFilesImage writes in dir the image of the files a CRIU dump found
+// open, with none in it.
+func writeEmptyFilesImage(t *testing.T, dir string) {
+	t.Helper()
+	file, err := os.Create(filepath.Join(dir, "files.img"))
+	require.NoError(t, err)
+	defer file.Close()
+	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}}
+	require.NoError(t, crit.New(nil, file, "", false, false).Encode(image))
 }
 
 // stoppingMounter stops a restore at its first mount, the first step after
