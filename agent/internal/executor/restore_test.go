@@ -1320,7 +1320,7 @@ func TestRestoreKeepsTheStepNSRestoreNamed(t *testing.T) {
 			}
 			originalExec := execNSRestoreFunc
 			t.Cleanup(func() { execNSRestoreFunc = originalExec })
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 				return nil, tt.nsErr
 			}
 
@@ -1413,7 +1413,7 @@ func TestRestoreCommitFailureIsACleanupError(t *testing.T) {
 
 	originalExec := execNSRestoreFunc
 	t.Cleanup(func() { execNSRestoreFunc = originalExec })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 	}
 	originalValidate := validateRestoredProcessFunc
@@ -1511,7 +1511,7 @@ func TestRestoreSuccessfulCPURestoreUnmountsBeforeCommitAndSkipsAbort(t *testing
 	events := make(chan string, 8)
 	originalExec := execNSRestoreFunc
 	t.Cleanup(func() { execNSRestoreFunc = originalExec })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return &RestoreInNamespaceResult{
 			RestoredPID:  4242,
 			CleanupError: &CleanupError{Action: "unmount something", Message: "fake cleanup failure"},
@@ -1615,7 +1615,7 @@ func TestRestoreFailedSourceUnmountSkipsCommitAndKeepsRetrying(t *testing.T) {
 	events := make(chan string, 8)
 	originalExec := execNSRestoreFunc
 	t.Cleanup(func() { execNSRestoreFunc = originalExec })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 	}
 	originalValidate := validateRestoredProcessFunc
@@ -1701,7 +1701,7 @@ func TestRestoreCommitFailureAfterSuccessfulUnmountReturnsCleanupError(t *testin
 	events := make(chan string, 8)
 	originalExec := execNSRestoreFunc
 	t.Cleanup(func() { execNSRestoreFunc = originalExec })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 	}
 	originalValidate := validateRestoredProcessFunc
