@@ -107,7 +107,11 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		}
 	}
 
-	if err := criu.ConfigureInetRemap(m, opts.TargetPodIP, log); err != nil {
+	ipMap, err := criu.RestoreIPMap(m, opts.TargetPodIP, nil)
+	if err != nil {
+		return nil, failStep(StepPrepareCRIURestore, err)
+	}
+	if err := criu.ConfigureInetRemap(m, ipMap, log); err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
 	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, opts.LSMMountContext, log)
@@ -324,7 +328,7 @@ func runCRIURestore(
 			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
-	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, nil, hideLSM, nil, log)
 	if err != nil {
 		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
 	}
