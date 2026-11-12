@@ -38,6 +38,7 @@ func main() {
 		"Path to the access settings of the configured S3 store (credentials Secret, addressing, HTTP permission, CA bundle ConfigMap)")
 	artifactCleanupConfig := bindArtifactCleanupFlags(flag.CommandLine)
 	cuInterposeConfig := bindCuInterposeFlags(flag.CommandLine)
+	checkpointConfig := bindCheckpointFlags(flag.CommandLine)
 	coordinatorTLS := bindCoordinatorTLSFlags(flag.CommandLine)
 	testFailureAnnotation, err := bindTestHookFlags(flag.CommandLine)
 	if err != nil {
@@ -106,6 +107,7 @@ func main() {
 		ctrl.Log.Error(err, "invalid cuinterpose configuration")
 		os.Exit(1)
 	}
+	mustValidateCheckpointConfig(*checkpointConfig)
 	var agentSelector labels.Selector
 	if podGroups.enabled {
 		if agentSelector, err = podGroups.selector(); err != nil {
@@ -180,6 +182,7 @@ func main() {
 		TestFailureAnnotation: *testFailureAnnotation,
 		BindNewContents:       *bindNewContents,
 		DefaultStoreName:      *defaultSnapshotStore,
+		Checkpoint:            *checkpointConfig,
 	}
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")

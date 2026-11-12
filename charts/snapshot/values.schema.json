@@ -7,6 +7,9 @@
     "operator": {
       "type": "object",
       "properties": {
+        "checkpointCompletionGrace": {
+          "type": ["string", "null"]
+        },
         "readinessProbe": {
           "type": "object",
           "additionalProperties": false,

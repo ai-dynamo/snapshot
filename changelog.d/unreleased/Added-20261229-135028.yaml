@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+  `operator.checkpointCompletionGrace` (`--checkpoint-completion-grace`,
+  default `5m`) sets how long a checkpoint waits for the node agent's result
+  after its source Pod fails or is being deleted. Raise it when the upload of
+  the largest snapshot takes longer than five minutes. The default wait is still
+  five minutes. See [Operator](docs/reference/helm-values.md#operator).
+time: 2026-12-29T13:50:28Z

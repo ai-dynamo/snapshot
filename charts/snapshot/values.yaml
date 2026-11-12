@@ -31,6 +31,15 @@ operator:
   serviceAccount:
     # Annotations for the operator's service account (e.g., for IRSA).
     annotations: {}
+
+  # How long a checkpoint waits for the node agent's result once its source pod
+  # has failed or is being deleted, before the PodSnapshot fails with
+  # CheckpointResultTimeout. The wait does not apply to a source pod that
+  # succeeded. It is counted from the end of the source pod, not from the start
+  # of the checkpoint, so it is separate from config.checkpoint.timeoutSeconds,
+  # which bounds the whole checkpoint. Must cover the upload of the largest
+  # snapshot to the snapshot store: about 10m for 140 GB at 220 MB/s.
+  checkpointCompletionGrace: 5m
   resources:
     limits:
       cpu: 500m
