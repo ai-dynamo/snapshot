@@ -90,6 +90,12 @@ spec:
             - {{ printf "--artifact-cleanup-workers=%v" .Values.operator.artifactCleanup.workers | quote }}
             - {{ printf "--artifact-cleanup-backend-type=%v" .Values.storage.type | quote }}
             - {{ printf "--artifact-cleanup-task-timeout=%v" .Values.operator.artifactCleanup.taskTimeout | quote }}
+            {{- /* Older releases reused during upgrades may lack this value; omit the flag
+                   to retain the binary default. Preserve explicit zero so validation
+                   rejects it. */}}
+            {{- if not (kindIs "invalid" (.Values.operator).checkpointCompletionGrace) }}
+            - {{ printf "--checkpoint-completion-grace=%v" .Values.operator.checkpointCompletionGrace | quote }}
+            {{- end }}
             # CuInterpose libraries for opted-in workloads.
             - {{ printf "--cuinterpose-image=%s" (include "snapshot.agentImage" .) | quote }}
             - {{ printf "--cuinterpose-image-pull-policy=%s" .Values.image.agent.pullPolicy | quote }}

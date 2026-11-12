@@ -18,6 +18,14 @@
         }
       }
     },
+    "operator": {
+      "type": "object",
+      "properties": {
+        "checkpointCompletionGrace": {
+          "type": ["string", "null"]
+        }
+      }
+    },
     "pageBroker": {
       "type": "object",
       "properties": {
