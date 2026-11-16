@@ -73,10 +73,6 @@ pub enum Membership {
     Alone,
     /// Messages name each process's rank, even when only one Pod of the group has
     /// processes that use cuInterpose.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "only tests run a group until the relay does")
-    )]
     Group,
 }
 
