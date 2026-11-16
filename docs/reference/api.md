@@ -483,4 +483,12 @@ A non-target container can write output to the snapshot volume. Declare it in `s
 
 Snapshot injects `SNAPSHOT_JOB_UID` and `SNAPSHOT_NON_TARGET_ARTIFACT_SUBDIR` (`non-target-artifacts/<SnapshotJob UID>`, relative to the PVC root). Supply the PVC mount, write beneath that directory, and finish before the container exits. It must be writable by the container and removable by the operator. Restore consumers find the attempt through the `PodSnapshot`'s `nvidia.com/snapshot-job-uid` label.
 
-On failure, `Retain` (the default) keeps the output. `Cleanup` deletes it only when the `SnapshotJob` is `Failed` and all source Pod containers are confirmed stopped. If proof cannot arrive, such as after Pod removal, Snapshot retains the directory and emits a `NonTargetArtifactsRetained` warning once per attempt per operator process. Verify writer exit before manual removal. Successful output is caller-managed. This applies only to the shared PVC, not S3 or snapshots.
+On failure, `Retain` (the default) keeps the output. `Cleanup` deletes it only
+when the `SnapshotJob` is `Failed` and all source Pod containers are confirmed
+stopped. If the source Pod record is gone, Snapshot requires the unchanged
+one-shot source Job and the built-in Job controller's paired termination and
+terminal conditions as proof that every Pod attempt stopped. If proof cannot
+arrive, Snapshot retains the directory and emits a
+`NonTargetArtifactsRetained` warning once per attempt per operator process.
+Verify container exit before manual removal. Successful output is
+caller-managed. This applies only to the shared PVC, not S3 or snapshots.

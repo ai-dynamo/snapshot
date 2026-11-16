@@ -437,7 +437,8 @@ jobs:
             test_one_cpu_snapshot_restores_into_two_containers,
             test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot,
             test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired,
-            test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container
+            test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container,
+            test_snapshotjob_deadline_removed_pod_reclaims_non_target_artifacts
         run: |
           set -euo pipefail
           hack/k3d-cpu-e2e.sh cluster-down-keep-registry
@@ -450,8 +451,13 @@ jobs:
             uv run --locked --project e2e python -m snapshot_e2e.infra.setup \
               --phase "${phase}" --skip-host-preflight
           done
-          uv run --locked --project e2e pytest e2e/tests/test_snapshot_lifecycle.py -vv \
-            -k "test_one_cpu_snapshot_restores_into_two_containers or test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot or test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired or test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container"
+          uv run --locked --project e2e pytest \
+            e2e/tests/test_snapshot_lifecycle.py e2e/tests/test_snapshotjob.py -vv \
+            -k "test_one_cpu_snapshot_restores_into_two_containers or \
+              test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot or \
+              test_cpu_restore_retries_in_place_once_the_checkpoint_is_repaired or \
+              test_restore_from_a_damaged_checkpoint_ends_on_the_attempt_that_changed_the_container or \
+              test_snapshotjob_deadline_removed_pod_reclaims_non_target_artifacts"
 
       # Last, and unconditional: the phases worth comparing are exactly the
       # ones a failing run also pays for.
