@@ -8,6 +8,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -135,6 +136,12 @@ type NodeController struct {
 	// begins before kubelet publishes the container in the Pod status.
 	startedRestoreContainers sync.Map
 
+	// podIPWaits holds, per restore Pod UID, when a pass first waited for the
+	// Pod's IP. Passes keep waiting for it until podIPWaitTimeout after that;
+	// zero makes each pass ask once.
+	podIPWaits       sync.Map
+	podIPWaitTimeout time.Duration
+
 	// finishedRestoreDestinations holds, per restoreContainerKey, the result of
 	// a destination whose restore ended in an earlier pass, so a pass that
 	// waits on a sibling neither restores nor notifies it again.
@@ -227,6 +234,9 @@ type restorePlan struct {
 	// preflight already checked it against the destination containers.
 	postRestore       postRestoreHandler
 	postRestorePeriod time.Duration
+	// podIP is the restore Pod's IP when the restore needs one and this
+	// pass's copy of the Pod has none: its sandbox's, or a newer copy's.
+	podIP string
 	// postRestoreAction is the checkpoint's lifecycle.postRestore action, or
 	// nil.
 	postRestoreAction *snapshotv1alpha1.PostRestoreAction
@@ -274,6 +284,9 @@ type restoreOperation struct {
 	startedAt         time.Time
 	log               logr.Logger
 	restoreLog        *restorelogs.Attempt
+	// targetPodIP is the restore Pod's IP, which restored TCP connections
+	// move to.
+	targetPodIP string
 }
 
 const (
@@ -400,6 +413,7 @@ func newDefaultController(
 		hookHTTP:                lifecyclehooks.NewHTTPClient(),
 		nowFn:                   time.Now,
 		postRestoreWaitFn:       waitOrDone,
+		podIPWaitTimeout:        restorePodIPWaitTimeout,
 		groupStatus:             targetstatus.NewWriter(clientset),
 		podVolumes:              snapshotruntime.PodControlVolumes{PodsDir: snapshotruntime.KubeletPodsDir},
 	}
@@ -652,6 +666,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		return
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	w.podIPWaits.Delete(string(pod.UID))
 	w.restoreCompletions.Delete(pod.UID)
 	if w.groupRestore != nil {
 		w.groupRestore.forgetGroupTarget(pod.UID)
@@ -951,8 +966,9 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 		}
 		return nil, err
 	}
-	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
-		return nil, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s/%s to receive an IP address", pod.Namespace, pod.Name))
+	podIP, err := w.preflightPodIP(ctx, pod)
+	if err != nil {
+		return nil, err
 	}
 	// The post-restore action is checked against the Pod spec here, so an
 	// action that can never run restores nothing.
@@ -967,6 +983,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,
+		podIP:             podIP,
 		postRestoreAction: action,
 	}, nil
 }
@@ -1687,6 +1704,8 @@ func (w *NodeController) newRestoreOperation(
 		containerID:       containerID,
 		startedAt:         startedAt,
 		log:               w.log.WithValues("pod", podKey, "snapshot", artifact.SnapshotName, "content_uid", artifact.ContentUID, "source_container", artifact.SourceContainerName, "destination_container", destination, "container_id", containerID),
+		// The API's IP comes first, as in the preflight.
+		targetPodIP: cmp.Or(pod.Status.PodIP, plan.podIP),
 	}
 }
 
@@ -1699,7 +1718,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		StartedAt:                   op.startedAt,
 		PodName:                     op.pod.Name,
 		PodNamespace:                op.pod.Namespace,
-		TargetPodIP:                 op.pod.Status.PodIP,
+		TargetPodIP:                 op.targetPodIP,
 		ArtifactContainerName:       op.artifact.SourceContainerName,
 		DestinationContainerName:    op.destination,
 		SkipCompatCheck:             op.skipCompatCheck,

@@ -39,6 +39,10 @@ func (r *CRIORuntime) ResolveContainerPodUID(ctx context.Context, containerID st
 	return resolveContainerPodUID(ctx, r.svc, containerID)
 }
 
+func (r *CRIORuntime) ResolvePodSandboxIPs(ctx context.Context, podUID string) ([]string, error) {
+	return resolvePodSandboxIPs(ctx, r.svc, podUID)
+}
+
 func (r *CRIORuntime) ContainerRunning(ctx context.Context, containerID string) (bool, error) {
 	return containerRunning(ctx, r.svc, containerID)
 }

@@ -70,6 +70,10 @@ type fakeRuntime struct {
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID   string
 	podUIDFn func(context.Context, string) (string, error)
+	// sandboxIPs are the IPs of the Pod's sandbox, and sandboxPodUIDs the
+	// Pod UIDs they were asked for.
+	sandboxIPs     []string
+	sandboxPodUIDs []string
 	// exited holds the IDs of containers that no longer run; every other
 	// container runs.
 	exited       map[string]bool
@@ -142,6 +146,16 @@ func (r *fakeRuntime) ResolveContainerPodUID(ctx context.Context, id string) (st
 		return r.podUID, nil
 	}
 	return "", errors.New("the runtime cannot identify the Pod UID")
+}
+
+func (r *fakeRuntime) ResolvePodSandboxIPs(_ context.Context, podUID string) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sandboxPodUIDs = append(r.sandboxPodUIDs, podUID)
+	if len(r.sandboxIPs) != 0 {
+		return r.sandboxIPs, nil
+	}
+	return nil, errors.New("not implemented")
 }
 
 func (r *fakeRuntime) ContainerState(ctx context.Context, id string) (runtimeapi.ContainerState, error) {
