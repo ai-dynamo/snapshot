@@ -16,7 +16,7 @@ use cuinterpose_protocol::{
     FabricReplacement, ImportKind, Manifest, MemoryLocation, MulticastProperties, NamespacePid,
     Record, Reply,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub type Rank = u32;
 
@@ -110,6 +110,9 @@ pub struct Topology {
     /// The bytes that each process copies to and from its host carrier: the size of every
     /// host-carrier allocation that it owns.
     carrier_bytes: BTreeMap<GroupPid, u64>,
+    /// For each rank, the other ranks whose processes share FABRIC memory or multicast
+    /// objects with its processes, in either direction.
+    fabric_peers: BTreeMap<Rank, BTreeSet<Rank>>,
     /// Whether messages name each process's rank.
     membership: Membership,
 }
@@ -125,6 +128,7 @@ impl Topology {
         let mut group = BTreeMap::new();
         let mut references = BTreeMap::new();
         let mut imports = BTreeMap::new();
+        let mut fabric_peers: BTreeMap<Rank, BTreeSet<Rank>> = BTreeMap::new();
         for (&rank, pod) in pods {
             for (&pid, records) in pod {
                 ensure!(
@@ -136,6 +140,16 @@ impl Topology {
                 group.insert(process, resolved);
                 references.insert(process, held);
                 imports.insert(process, unknown);
+                for record in records {
+                    // Resolution found the creator of every import.
+                    if let Record::FabricImport { handle, .. } = record
+                        && let Some(((_, creator), _)) = creators.exporters.get(handle)
+                        && creator.rank != rank
+                    {
+                        fabric_peers.entry(rank).or_default().insert(creator.rank);
+                        fabric_peers.entry(creator.rank).or_default().insert(rank);
+                    }
+                }
             }
         }
         let allocations = topology::validate(
@@ -159,8 +173,18 @@ impl Topology {
             references,
             imports,
             carrier_bytes,
+            fabric_peers,
             membership,
         })
+    }
+
+    /// The other ranks whose processes share FABRIC memory or multicast objects with the
+    /// processes of `rank`, in either direction, in order.
+    pub fn fabric_peers(&self, rank: Rank) -> Vec<Rank> {
+        self.fabric_peers
+            .get(&rank)
+            .map(|peers| peers.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// The creator's kind of each FABRIC import of unknown kind that `process` holds, for
@@ -707,6 +731,9 @@ mod tests {
             Membership::Group,
         )
         .unwrap();
+        // The two ranks share FABRIC memory, in both directions.
+        assert_eq!(topology.fabric_peers(0), [1]);
+        assert_eq!(topology.fabric_peers(1), [0]);
         // Only the creator saves, and it owns the importer's allocation too.
         assert_eq!(
             carrier(&topology, 0, 1),
@@ -767,6 +794,8 @@ mod tests {
             Membership::Alone,
         )
         .unwrap();
+        // Sharing within a Pod makes no FABRIC peers.
+        assert!(topology.fabric_peers(0).is_empty());
         assert_eq!(
             topology.owners(process(0, 2)),
             [Owner {
