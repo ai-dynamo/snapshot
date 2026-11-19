@@ -310,7 +310,8 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			}
 			return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
 		}
-		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, state, checkProcesses); err != nil {
+		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, state, checkProcesses)
+		if err != nil {
 			return nil, failStep(StepAdmitGroup, err)
 		}
 		admitDuration = time.Since(admitStart)
@@ -327,7 +328,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			}
 		}
 		// The dump writes the manifest again, now with the group's section.
-		data.PodGroup = groupManifest(req.Group)
+		data.PodGroup = groupManifest(req.Group, fabricPeers)
 
 		beforeGroupDump = func() error {
 			if err := req.Group.Barrier(ctx, group.NetFreeze); err != nil {
