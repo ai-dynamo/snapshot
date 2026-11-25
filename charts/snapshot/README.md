@@ -195,6 +195,7 @@ kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=snapshot -o wide
 | `operator.nodeSelector` | Node selector for the operator pod | `{}` |
 | `operator.affinity` | Affinity rules for the operator pod | `{}` |
 | `operator.tolerations` | Tolerations for the operator pod | `[]` |
+| `operator.serviceAccount.annotations` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create=true`, and a change does not restart the operator | `{}` |
 | `storage.type` | Snapshot-owned storage backend | `pvc` |
 | `storage.pvc.create` | Create `snapshot-pvc` instead of using an existing shared PVC | `true` |
 | `storage.pvc.name` | Shared RWX snapshot volume mounted by every agent | `snapshot-pvc` |
@@ -205,7 +206,7 @@ kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=snapshot -o wide
 | `storage.s3.region` | Bucket region | `""` |
 | `storage.s3.bucket` | Bucket holding the checkpoints | `""` |
 | `storage.s3.prefix` | Key prefix inside the bucket; empty is the bucket root | `""` |
-| `storage.s3.credentialsSecretRef` | Secret holding a shared-credentials file, mounted into PageBroker and the operator | `""` |
+| `storage.s3.credentialsSecretRef` | Secret holding a shared-credentials file, mounted into PageBroker and the operator. Empty selects [workload identity](../../docs/operations/storage.md#use-workload-identity-for-s3) | `""` |
 | `storage.s3.credentialsSecretKey` | Key in that Secret holding the credentials file | `credentials` |
 | `storage.s3.addressing` | Bucket addressing PageBroker uses: `virtual` (its default when empty) or `path` | `""` |
 | `storage.s3.allowHttp` | Accept a plain-http endpoint | `false` |
@@ -227,6 +228,7 @@ kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=snapshot -o wide
 | `crdUpgrade.enabled` | Install and upgrade the CRDs from an operator init container (see below) | `true` |
 | `crdUpgrade.logLevel` | Init container log level | `info` |
 | `rbac.create` | Create agent and operator RBAC | `true` |
+| `serviceAccount.annotations` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create=true`, and a change does not restart the agent | `{}` |
 | `openshift.enabled` | Create required-SCC pod annotations and, when `rbac.create=true`, OpenShift SCC-use RBAC | `false` |
 
 `storage.type` supports `pvc` and `s3`. `oci` remains a chart-owned placeholder

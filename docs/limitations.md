@@ -30,6 +30,9 @@ roadmap.
 - [Lifecycle hooks](reference/workload-contract.md#lifecycle-hooks) support a
   file or plain HTTP, without authentication or redirects. File hooks need
   a shell in the image.
+- An S3 store that uses [workload identity](operations/storage.md#use-workload-identity-for-s3)
+  supports a token or credential service behind a private CA for uploads and
+  cleanup only. Restores cannot reach such a service.
 
 ## GPU device selection and restore paths
 
