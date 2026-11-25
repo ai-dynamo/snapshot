@@ -91,6 +91,11 @@ type PodSnapshotSpec struct {
 	// it creates.
 	// +optional
 	PodGroup *PodGroupSnapshotMembership `json:"podGroup,omitempty"`
+	// StorageClassName selects the SnapshotStorageClass that holds the
+	// snapshot. Empty selects the default class.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	StorageClassName string `json:"storageClassName,omitempty"`
 }
 
 // PodSnapshotSource identifies the workload a PodSnapshot was taken from.
