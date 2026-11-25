@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/controller"
 	"github.com/ai-dynamo/snapshot/operator/internal/maintenance"
+	"github.com/ai-dynamo/snapshot/operator/internal/storageprobe"
 	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
 
@@ -45,6 +46,8 @@ func main() {
 	bindNewContents := flag.Bool("bind-new-contents", false,
 		"Bind new content to the configured store after all agents support artifact addressing")
 	podGroups := bindPodGroupFlags(flag.CommandLine)
+	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
+		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
 		"Namespace of the ConfigMap PageBroker reads its S3 configuration from; defaults to POD_NAMESPACE")
 	pageBrokerS3ConfigName := flag.String("pagebroker-s3-config-name", DefaultPageBrokerS3ConfigName,
@@ -122,13 +125,21 @@ func main() {
 		os.Exit(1)
 	}
 
+	snapshotNamespace := os.Getenv("POD_NAMESPACE")
+	cacheOptions := operatorCacheOptions()
+	if snapshotNamespace != "" {
+		namespaced := map[string]cache.Config{snapshotNamespace: {}}
+		cacheOptions.ByObject[&corev1.Secret{}] = cache.ByObject{Namespaces: namespaced}
+		cacheOptions.ByObject[&corev1.ConfigMap{}] = cache.ByObject{Namespaces: namespaced}
+	}
+
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                        scheme,
 		HealthProbeBindAddress:        ":8081",
 		LeaderElection:                true,
 		LeaderElectionID:              "snapshot-operator.nvidia.com",
 		LeaderElectionReleaseOnCancel: true,
-		Cache:                         operatorCacheOptions(),
+		Cache:                         cacheOptions,
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
@@ -178,6 +189,31 @@ func main() {
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
 		os.Exit(1)
+	}
+
+	if snapshotNamespace == "" {
+		ctrl.Log.Info("SnapshotStore controller is disabled: POD_NAMESPACE is not set")
+	} else {
+		clusterID, err := kubeSystemUID(context.Background(), mgr.GetAPIReader())
+		if err != nil {
+			ctrl.Log.Error(err, "unable to identify the cluster")
+			os.Exit(1)
+		}
+		snapshotStoreReconciler := &controller.SnapshotStoreReconciler{
+			Client:           mgr.GetClient(),
+			APIReader:        mgr.GetAPIReader(),
+			Recorder:         mgr.GetEventRecorderFor("snapshotstore-controller"),
+			Prober:           storageprobe.Default{},
+			Namespace:        snapshotNamespace,
+			ClusterID:        clusterID,
+			DefaultStoreName: *defaultSnapshotStore,
+			BindingEnabled:   *bindNewContents,
+			MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath),
+		}
+		if err := snapshotStoreReconciler.SetupWithManager(mgr); err != nil {
+			ctrl.Log.Error(err, "unable to set up SnapshotStore controller")
+			os.Exit(1)
+		}
 	}
 
 	maintenanceQueue, err := maintenance.NewQueue(
