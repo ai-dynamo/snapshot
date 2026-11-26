@@ -95,6 +95,7 @@ spec:
             - {{ printf "--cuinterpose-image-pull-policy=%s" .Values.image.agent.pullPolicy | quote }}
             - {{ printf "--source-pod-seccomp-profile=%s" (ternary "profiles/block-iouring.json" "" .Values.seccomp.applyToSourcePods) | quote }}
             - --snapshot-storage-config=/etc/snapshot/storage.yaml
+            - {{ printf "--default-snapshot-store=%s" .Values.storage.defaultStoreName | quote }}
             {{- if .Values.operator.bindNewContents }}
             - --bind-new-contents=true
             {{- end }}
