@@ -11,6 +11,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 
+	"github.com/ai-dynamo/snapshot/api/storage"
 	"github.com/ai-dynamo/snapshot/operator/internal/controller"
 )
 
@@ -45,6 +46,20 @@ func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.S
 	reconciler.ClusterID = clusterID
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up SnapshotStore controller")
+		os.Exit(1)
+	}
+}
+
+// mustAddDefaultSnapshotStoreCreator adds the creator of the default
+// SnapshotStore to the manager and exits on an error.
+func mustAddDefaultSnapshotStoreCreator(mgr ctrl.Manager, name string, cfg storage.Config) {
+	if err := mgr.Add(&controller.DefaultSnapshotStoreCreator{
+		Client: mgr.GetClient(),
+		Reader: mgr.GetAPIReader(),
+		Name:   name,
+		Config: cfg,
+	}); err != nil {
+		ctrl.Log.Error(err, "unable to set up the default SnapshotStore")
 		os.Exit(1)
 	}
 }
