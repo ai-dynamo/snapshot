@@ -100,7 +100,7 @@ rules:
       - podgroupsnapshots.nvidia.com
       - podgroupsnapshotcontents.nvidia.com
       - podgrouprestores.nvidia.com
-      - snapshotstorageclasses.nvidia.com
+      - snapshotstores.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}
 ---
