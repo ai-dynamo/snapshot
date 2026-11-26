@@ -208,6 +208,9 @@ kubectl get pods -n ${NAMESPACE} -l app.kubernetes.io/name=snapshot -o wide
 | `storage.s3.prefix` | Key prefix inside the bucket; empty is the bucket root | `""` |
 | `storage.s3.credentialsSecretRef` | Secret holding a shared-credentials file, mounted into PageBroker and the operator. Empty selects [workload identity](../../docs/operations/storage.md#use-workload-identity-for-s3) | `""` |
 | `storage.s3.credentialsSecretKey` | Key in that Secret holding the credentials file | `credentials` |
+| `storage.s3.credentialEndpoint.url` | `https` URL of an endpoint that exchanges a service-account token for temporary S3 credentials. The endpoint must implement the container-credentials protocol of the S3 clients. Empty disables it. Cannot be combined with `storage.s3.credentialsSecretRef` | `""` |
+| `storage.s3.credentialEndpoint.tokenAudience` | Audience of the token presented to the endpoint. Required with `storage.s3.credentialEndpoint.url` | `""` |
+| `storage.s3.credentialEndpoint.tokenExpirationSeconds` | Lifetime of the token; Kubernetes rotates it before it expires. At least 600 | `3600` |
 | `storage.s3.addressing` | Bucket addressing PageBroker uses: `virtual` (its default when empty) or `path` | `""` |
 | `storage.s3.allowHttp` | Accept a plain-http endpoint | `false` |
 | `storage.s3.caBundleConfigMapRef` | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator | `""` |

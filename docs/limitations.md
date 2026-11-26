@@ -31,8 +31,9 @@ roadmap.
   file or plain HTTP, without authentication or redirects. File hooks need
   a shell in the image.
 - An S3 store that uses [workload identity](operations/storage.md#use-workload-identity-for-s3)
-  supports a token or credential service behind a private CA for uploads and
-  cleanup only. Restores cannot reach such a service.
+  supports a platform token service behind a private CA for uploads and
+  cleanup only. Restores cannot reach such a service. A credential endpoint
+  set with `storage.s3.credentialEndpoint` is not affected.
 
 ## GPU device selection and restore paths
 
