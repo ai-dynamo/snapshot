@@ -112,6 +112,50 @@ func TestSnapshotJobTerminalFailure(t *testing.T) {
 	}
 }
 
+func TestSnapshotJobDeadlineAfterSourcePodDeletion(t *testing.T) {
+	const deadline = "source Job exceeded activeDeadlineSeconds: Job was active longer than specified deadline"
+	const missing = `source pod "worker-0" no longer exists`
+	const waiting = missing + " (last observed waiting to be scheduled): " + deadline
+	tests := []struct {
+		name        string
+		observePod  bool
+		nodeName    string
+		boundName   *string
+		wantMessage string
+	}{
+		{name: "last seen unscheduled", observePod: true, wantMessage: waiting},
+		{name: "last seen unscheduled with an empty binding", observePod: true, boundName: ptr.To(""), wantMessage: waiting},
+		{name: "already bound to content", observePod: true, nodeName: "node-a", wantMessage: deadline},
+		{name: "never observed", wantMessage: missing + ": " + deadline},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			snap := makeSnapshotForReconcile()
+			snap.Status.BoundPodSnapshotContentName = tt.boundName
+			r := makeSnapshotReconciler(snapshotReconcilerScheme(), snap)
+			if tt.observePod {
+				pod := scheduledPod()
+				pod.Spec.NodeName = tt.nodeName
+				require.NoError(t, r.Create(t.Context(), pod))
+				reconcileSnapshot(t, r, snap.Name)
+				require.NoError(t, r.Delete(t.Context(), pod))
+			}
+			reconcileSnapshot(t, r, snap.Name)
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(snap), snap))
+			failed := meta.FindStatusCondition(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			require.Equal(t, podSnapshotReasonSourcePodNotFound, failed.Reason)
+
+			job := &batchv1.Job{}
+			setJobFailureCondition(job, batchv1.JobFailed, batchv1.JobReasonDeadlineExceeded, "Job was active longer than specified deadline")
+			failure := snapshotJobTerminalFailure(job, snap)
+			require.NotNil(t, failure)
+			assert.Equal(t, snapshotv1alpha1.ReasonDeadlineExceeded, failure.reason)
+			assert.EqualError(t, failure.cause, tt.wantMessage)
+		})
+	}
+}
+
 // ---- condition lifecycle: present from the start, append-only ----
 
 func TestSnapshotJobConditionsPresentFromFirstReconcileAndNeverRemoved(t *testing.T) {
