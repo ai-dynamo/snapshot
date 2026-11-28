@@ -8,12 +8,18 @@ use super::{Memblock, ProcessState, sharing};
 use crate::error::{Error, Result};
 use crate::runtime;
 use cudarc::driver::sys::CUresult::*;
-use cuinterpose_protocol::Operation;
 use cuinterpose_protocol::Reply;
+use cuinterpose_protocol::{AllocationId, Operation};
 use runtime::export_cache;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::fd::AsFd;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupProgress {
+    Added,
+    Bound,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Phase {
@@ -27,6 +33,7 @@ pub enum Phase {
     MulticastCreatorsRestored,
     MulticastImportersRestored,
     MulticastDevicesRestored,
+    RestoringGroups,
 }
 
 impl Phase {
@@ -51,6 +58,13 @@ impl Phase {
                 Self::MulticastDevicesRestored,
             ),
             Operation::RestoreMulticastBindings => (Self::MulticastDevicesRestored, Self::Active),
+            Operation::AddMulticastGroup(_) if self == Self::MulticastImportersRestored => {
+                (Self::MulticastImportersRestored, Self::RestoringGroups)
+            }
+            Operation::AddMulticastGroup(_) | Operation::BindMulticastGroup(_) => {
+                (Self::RestoringGroups, Self::RestoringGroups)
+            }
+            Operation::FinishMulticastGroups => (Self::RestoringGroups, Self::Active),
         };
         if self != expected {
             return Err(Error::OutOfOrder {
@@ -307,10 +321,45 @@ impl ProcessState {
             Operation::RestoreMulticastCreators
             | Operation::RestoreMulticastImporters
             | Operation::RestoreMulticastDevices
-            | Operation::RestoreMulticastBindings => super::multicast::restore(self, operation)?,
+            | Operation::RestoreMulticastBindings => {
+                super::multicast::restore(self, operation, None)?
+            }
+            Operation::AddMulticastGroup(id) => self.restore_group(id, GroupProgress::Added)?,
+            Operation::BindMulticastGroup(id) => self.restore_group(id, GroupProgress::Bound)?,
+            Operation::FinishMulticastGroups => {
+                for (id, block) in &self.memblocks {
+                    if matches!(block, Memblock::Multicast(_))
+                        && self.multicast_progress.get(id) != Some(&GroupProgress::Bound)
+                    {
+                        return Err(Error::from(CUDA_ERROR_INVALID_VALUE));
+                    }
+                }
+                self.multicast_progress.clear();
+            }
         }
         self.phase = next_phase;
         Ok(bytes)
+    }
+
+    fn restore_group(&mut self, id: AllocationId, next: GroupProgress) -> Result<()> {
+        match self.memblocks.get(&id) {
+            None => return Ok(()), // This participant has no reference to this team.
+            Some(Memblock::Unicast(_)) => return Err(CUDA_ERROR_INVALID_HANDLE.into()),
+            Some(Memblock::Multicast(_)) => {}
+        }
+        let (expected, operation) = match next {
+            GroupProgress::Added => (None, Operation::RestoreMulticastDevices),
+            GroupProgress::Bound => (
+                Some(GroupProgress::Added),
+                Operation::RestoreMulticastBindings,
+            ),
+        };
+        if self.multicast_progress.get(&id).copied() != expected {
+            return Err(CUDA_ERROR_INVALID_VALUE.into());
+        }
+        super::multicast::restore(self, operation, Some(id))?;
+        self.multicast_progress.insert(id, next);
+        Ok(())
     }
 
     fn remap(&mut self, participants: Participants) -> Result<()> {

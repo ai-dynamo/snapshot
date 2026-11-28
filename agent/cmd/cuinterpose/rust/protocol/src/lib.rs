@@ -108,6 +108,10 @@ pub enum Operation {
     RestoreMulticastImporters,
     RestoreMulticastDevices,
     RestoreMulticastBindings,
+    /// Restore just this group's saved attachments or bindings on each holder.
+    AddMulticastGroup(AllocationId),
+    BindMulticastGroup(AllocationId),
+    FinishMulticastGroups,
 }
 
 /// Which existing holder saves and recreates one shared backing allocation.
@@ -141,6 +145,10 @@ pub enum Request {
         namespace_pid: NamespacePid,
         allocation: AllocationReference,
     },
+    /// Read-only opt-in handshake before restoring any CUDA resource.
+    CheckSerialMulticast {
+        namespace_pid: NamespacePid,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -156,6 +164,7 @@ pub enum Reply {
     Completed { operation: Operation, bytes: u64 },
     UnicastExport { size: u64, location: MemoryLocation },
     MulticastExport { properties: MulticastProperties },
+    SerialMulticastSupported,
 }
 
 #[derive(Serialize, Deserialize)]
