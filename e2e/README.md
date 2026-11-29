@@ -65,6 +65,10 @@ A suite frees its slot when its cleanup deletes its host namespace, even when
 the suite fails or is cancelled. A run that loses its runner keeps its slot
 until a later suite deletes host namespaces older than 12 hours.
 
+Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
+scheduler puts it on a node with no other suite's control plane when it can.
+The slot count does not include these nodes.
+
 ### Pull requests
 
 Pull requests are tested by `e2e-pr.yaml` on their copy-pr-bot mirror branch
