@@ -114,12 +114,16 @@ component is described in detail in [Design Details](#design-details).
 7. A restore on the node reads the copy. A restore that starts before step 6
    reads the snapshot store and does not wait.
 
+Illustration I1 shows steps 1 to 6.
+
 ```mermaid
 sequenceDiagram
     actor Admin as Administrator
-    participant Agent as Agent (on the node)
     participant Coord as Coordinator (in the operator)
-    participant PB as PageBroker (on the node)
+    box On each selected node
+    participant Agent
+    participant PB as PageBroker
+    end
     participant Store as Snapshot store
     Admin->>Agent: 1. Policy selects the snapshot and the node
     Agent->>Coord: 2. Cache status: copy is Pending
@@ -130,8 +134,11 @@ sequenceDiagram
     Agent->>Coord: 6. Cache status: copy is Ready
 ```
 
+*I1: One copy, from the policy to `Ready`.*
+
 The administrator, the agent, and the coordinator do not call each other.
-They read and write the policy and the cache status objects.
+They read and write the policy and the cache status objects. The agent reads
+the policy. The coordinator reads only the cache status objects.
 
 Later, the agent removes the copy when the snapshot is deleted or when no
 policy selects it for the node. The agent first waits for the restores that
@@ -227,7 +234,7 @@ source. Before the agent moves a copy into the node cache, it checks that the
 source is still there. If the source is gone, or the agent cannot read it,
 the agent cancels the fill, and the copy returns to `Pending`.
 
-The following diagram shows the states of one copy.
+Illustration I2 shows the states of one copy.
 
 ```mermaid
 stateDiagram-v2
@@ -241,6 +248,8 @@ stateDiagram-v2
     Removing --> [*]: the copy is deleted
     Failed --> [*]: not selected, or snapshot deleted
 ```
+
+*I2: The states of one copy.*
 
 ### Fill
 
@@ -307,6 +316,8 @@ One removal follows these steps:
 3. PageBroker deletes the directory of the copy.
 4. The agent takes the copy off the list.
 
+Illustration I3 shows the decision and the steps.
+
 ```mermaid
 flowchart TD
     A{"Snapshot exists, and a<br/>policy selects it for the node?"} -->|Yes or unknown| K["Keep the copy"]
@@ -316,6 +327,8 @@ flowchart TD
     W --> U
     U -->|No| D["PageBroker deletes the copy"]
 ```
+
+*I3: The removal of one copy.*
 
 The agent removes a copy only when it can read the policies, its Node, and
 the `PodSnapshotContent` objects. When it cannot, it removes nothing.
