@@ -29,17 +29,14 @@ func TestLoadPageBrokerS3Settings(t *testing.T) {
 	}{
 		{
 			name: "every member",
-			yaml: "addressing: path\nallowHttp: true\ncaFile: /etc/snapshot-s3-ca/ca.crt\nlimits:\n  stagingBytes: 60129542144\n  uploadRequestRetries: 0\n",
+			yaml: "caFile: /etc/snapshot-s3-ca/ca.crt\nlimits:\n  stagingBytes: 60129542144\n  uploadRequestRetries: 0\n",
 			want: pageBrokerS3Settings{
-				Addressing: "path",
-				AllowHTTP:  true,
-				CAFile:     "/etc/snapshot-s3-ca/ca.crt",
-				Limits:     &pageBrokerS3Limits{StagingBytes: &staging, UploadRequestRetries: &retries},
+				CAFile: "/etc/snapshot-s3-ca/ca.crt",
+				Limits: &pageBrokerS3Limits{StagingBytes: &staging, UploadRequestRetries: &retries},
 			},
 		},
 		{name: "limits only", yaml: "limits:\n  stagingBytes: 60129542144\n", want: pageBrokerS3Settings{Limits: &pageBrokerS3Limits{StagingBytes: &staging}}},
-		{name: "virtual addressing", yaml: "addressing: virtual\n", want: pageBrokerS3Settings{Addressing: "virtual"}},
-		{name: "unknown addressing", yaml: "addressing: dual\n", err: "addressing must be path or virtual"},
+		{name: "addressing belongs to the store", yaml: "addressing: virtual\n", err: "decode PageBroker S3 settings"},
 		{name: "relative CA path", yaml: "caFile: ca.crt\n", err: "caFile must be an absolute path"},
 		{name: "unknown limit", yaml: "limits:\n  uploadWorkers: 4\n", err: "decode PageBroker S3 settings"},
 		{name: "unknown member", yaml: "storeId: x\n", err: "decode PageBroker S3 settings"},

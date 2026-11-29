@@ -92,6 +92,11 @@ func configuredStoreID(cfg storage.Config, configPath string) (string, error) {
 			return "", err
 		}
 		cfg.S3.Prefix = normalizedPrefix
+		switch cfg.S3.Addressing {
+		case "", "path", "virtual":
+		default:
+			return "", fmt.Errorf("S3 addressing must be path or virtual, got %q", cfg.S3.Addressing)
+		}
 		return cfg.S3.StoreID()
 	default:
 		return "", fmt.Errorf("storage configuration must select a backend (pvc or s3)")
