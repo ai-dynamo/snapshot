@@ -206,6 +206,14 @@ def refresh_limit(previous: Limit | None, holders: set[str]) -> Limit:
     return fresh
 
 
+def reload_config() -> None:
+    # The runner renews the kubeconfig's short-lived client certificate on disk, not in this process.
+    try:
+        preflight.load_config(None, None)
+    except RuntimeError as exc:
+        log(f"Could not reload the host kubeconfig: {exc}")
+
+
 def queue() -> list[str]:
     items = client.CoreV1Api().list_namespace(
         label_selector=E2E_NAMESPACE_SELECTOR, _request_timeout=REQUEST_TIMEOUT_SECONDS
@@ -235,6 +243,7 @@ def wait(identity: str, timeout_minutes: int) -> int:
                 return run_without_slot(exc)
             # An outage reaches every waiting suite, so giving up here starts them all at once.
             log(f"Could not list the suite slots, retrying: {describe(exc)}")
+            reload_config()
         else:
             if limit is None or time.monotonic() - refreshed_at >= LIMIT_REFRESH_SECONDS:
                 limit, refreshed_at = refresh_limit(limit, set(names)), time.monotonic()
