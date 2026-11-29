@@ -55,6 +55,8 @@ class Broker {
   const TransferEngine& Engine(IoEngine engine_type) const;
   const TransferEngine& Engine(const IOEngine& engine) const;
   const TransferEngine& ArtifactEngine(const IOEngine* engine = nullptr) const;
+  // Serves a target or a descriptor whose store is a directory.
+  const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
   TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
   TransactionHandle FindTransaction(const std::string& transaction_id);

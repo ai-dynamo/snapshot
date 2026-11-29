@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <utility>
+#include <vector>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
 
@@ -13,6 +14,7 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr char kNodeCacheArtifactsDirectory[] = "artifacts";
+constexpr char kManifestName[] = "manifest.yaml";
 
 Path
 CanonicalPath(Path path)
@@ -52,9 +54,16 @@ PreparedRestore
 PosixCopyEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
     const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const
 {
-  if (artifact || metadata_only)
-    throw std::invalid_argument("POSIX copy requires filesystem storage");
-  return filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation);
+  // A publication in a filesystem store arrives as its directory in source.
+  (void)artifact;
+  auto prepared = filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation);
+  if (metadata_only) {
+    std::erase_if(prepared.inventory.files, [](const auto& file) { return file.relative_path != kManifestName; });
+    prepared.inventory.directories.clear();
+    if (prepared.inventory.files.empty())
+      throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication has no manifest.yaml");
+  }
+  return prepared;
 }
 
 RestoreAccess
@@ -80,7 +89,8 @@ PosixCopyEngine::ValidateCheckpointDestination(const StorageBackend& destination
     const PublishedArtifact* artifact, Cancellation cancellation) const
 {
   cancellation.ThrowIfCancelled();
-  if (artifact || storage_root_.empty())
+  (void)artifact;
+  if (storage_root_.empty())
     throw std::invalid_argument("POSIX copy requires filesystem storage");
   filesystem_storage::DestinationPath(destination, storage_root_);
 }
@@ -88,8 +98,7 @@ PosixCopyEngine::ValidateCheckpointDestination(const StorageBackend& destination
 CheckpointInventory
 PosixCopyEngine::InspectCheckpoint(const Path& source, const PublishedArtifact* artifact, Cancellation cancellation) const
 {
-  if (artifact)
-    throw std::invalid_argument("POSIX copy requires filesystem storage");
+  (void)artifact;
   return filesystem_storage::BuildCheckpointInventory(source, cancellation);
 }
 
@@ -99,5 +108,7 @@ PosixCopyEngine::PublishCheckpoint(const Path& source, const StorageBackend& des
 {
   ValidateCheckpointDestination(destination, publication ? &publication->artifact : nullptr, cancellation);
   filesystem_storage::PublishCheckpoint(source, destination, storage_root_, inventory, mode, cancellation);
+  if (publication)
+    publication->published = true;
 }
 }  // namespace snapshot::pagebroker

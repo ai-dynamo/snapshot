@@ -65,7 +65,9 @@ message ArtifactTarget
 {
   string store_id = 1;            // Must match the configured store before I/O.
   ArtifactIdentity artifact = 2;  // Logical destination within that store.
-  StorageBackend storage = 3;     // Store that holds the artifact, resolved by the caller.
+  // Store that holds the artifact, resolved by the caller. A filesystem store
+  // is served without the store check. Absent selects the configured store.
+  StorageBackend storage = 3;
 }
 // Immutable publication descriptor, persisted by Snapshot after checkpoint Commit.
 // Handles are opaque to callers; the configured backend selects the reader.
@@ -73,7 +75,10 @@ message PublishedArtifact
 {
   string store_id = 1;                 // Bind subsequent reads to the original store.
   string artifact_handle = 2;          // Backend locator; callers persist it unchanged.
-  StorageBackend storage = 3;          // Store that holds the artifact, resolved by the caller; not persisted.
+  // Store that holds the artifact, resolved by the caller; not persisted. A
+  // filesystem store is served without the store check. Absent selects the
+  // configured store.
+  StorageBackend storage = 3;
 }
 
 message StagedRestoreRequest
