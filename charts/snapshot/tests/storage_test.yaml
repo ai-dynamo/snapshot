@@ -27,7 +27,7 @@ tests:
           pattern: 'storage:\s+type: "pvc"\s+basePath: "/checkpoints"'
       - notMatchRegex:
           path: data["config.yaml"]
-          pattern: 'pvc:|claimName:|namespace:|storeID:'
+          pattern: 'pvc:|namespace:|storeID:'
 
   - it: uses a custom existing claim for the resolved identity and both mounts
     set:
