@@ -21,7 +21,6 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/controller"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
-	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nri"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -57,7 +56,7 @@ func main() {
 	} else {
 		cfg.HostCPUFeatures = cpuFeatures
 	}
-	if err := executor.ExposeSELinuxForCheckpoint(agentLog); err != nil {
+	if err := criu.ExposeSELinuxForCheckpoint(agentLog); err != nil {
 		agentLog.Error(err, "Failed to make SELinux visible to CRIU; checkpoints taken here will not record SELinux labels")
 	}
 

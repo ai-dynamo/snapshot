@@ -235,7 +235,7 @@ func executeRestore(
 	if err := criu.RemoveKdatCache("/"); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove CRIU's kernel cache from the restore target: %w", err))
 	}
-	hideLSM, err := exposeLSMForCRIU(opts.LSMProfile, log)
+	hideLSM, err := criu.ExposeLSMForRestore(opts.LSMProfile, log)
 	if err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, err)
 	}
@@ -367,17 +367,4 @@ func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs
 	}
 	logGPUResult(log, result)
 	return nil
-}
-
-// within runs fn, and returns an error if it takes longer than timeout. fn
-// keeps running after that, and its result is dropped.
-func within(timeout time.Duration, fn func() error) error {
-	errC := make(chan error, 1)
-	go func() { errC <- fn() }()
-	select {
-	case err := <-errC:
-		return err
-	case <-time.After(timeout):
-		return fmt.Errorf("no answer in %s", timeout)
-	}
 }
