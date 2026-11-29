@@ -49,6 +49,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -115,6 +116,11 @@ type NodeController struct {
 	// restore destination container the NRI plugin saw start, so a restore
 	// begins before kubelet publishes the container in the Pod status.
 	startedRestoreContainers sync.Map
+
+	// stores reads the SnapshotStore objects. resolveStoreFn finds the store of
+	// bound content; nil skips the lookup.
+	stores         snapshotstore.Source
+	resolveStoreFn func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
 	// (podRefIndex). The source-pod informer uses it to map a pod event back to its work order.
@@ -316,6 +322,9 @@ func newDefaultController(
 	}
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.checkpointFn = w.executorCheckpoint
+	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+		return snapshotstore.Resolve(w.stores, binding)
+	}
 	w.fetchManifestFn = func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		return executor.FetchArtifactManifest(ctx, cfg.PageBroker.ControlSocketPath, artifact)
 	}
@@ -395,6 +404,13 @@ func (w *NodeController) Run(ctx context.Context) error {
 	}
 	go dynFactory.Start(w.stopCh)
 	syncFuncs = append(syncFuncs, contentInformer.HasSynced)
+
+	// The agent does not wait for the stores to sync: during an upgrade it can
+	// start before the SnapshotStore CRD exists. Bound content fails with
+	// StoreUnavailable until the stores are read.
+	storeFactory := dynamicinformer.NewDynamicSharedInformerFactory(w.dynClient, snapshotContentResyncInterval)
+	w.stores = snapshotstore.InformerSource{Informer: storeFactory.ForResource(snapshotstore.GVR).Informer()}
+	go storeFactory.Start(w.stopCh)
 
 	// Source-pod informer: keyed on CaptureEligibleLabel, the promotion label reconcileCapture adds
 	// only after a source pod passes validation, so only validated pods feed the queue.
@@ -909,6 +925,9 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
+	if err := w.requireStore(content.Spec.Storage); err != nil {
+		return nil, err
+	}
 	if content.Status.Storage != nil {
 		for _, published := range content.Status.Storage.Artifacts {
 			if published.ContainerName != target.SourceContainerName {
@@ -927,6 +946,16 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 	}
 	return nil, newRestorePendingError("ArtifactPending",
 		fmt.Sprintf("Waiting for a published artifact for container %s", target.SourceContainerName))
+}
+
+// requireStore fails with a StoreUnavailable error when the store of a binding
+// cannot be used.
+func (w *NodeController) requireStore(binding *snapshotv1alpha1.CheckpointStorageBinding) error {
+	if w.resolveStoreFn == nil {
+		return nil
+	}
+	_, err := w.resolveStoreFn(binding)
+	return err
 }
 
 // restorePodContainers owns one restore pass for the Pod. Workers never write
@@ -1548,6 +1577,13 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
 		return w.refuseRestore(ctx, pod, incompatible)
+	}
+
+	var unavailable *snapshotstore.UnavailableError
+	if errors.As(cause, &unavailable) {
+		w.log.Error(cause, "Restore request failed", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
+		err := w.finishRestore(ctx, pod, corev1.ConditionFalse, snapshotstore.ReasonStoreUnavailable, unavailable.Message)
+		return err != nil
 	}
 
 	var pending *restorePendingError

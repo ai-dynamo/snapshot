@@ -12,6 +12,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 )
 
 // Reasons recorded on a failed work order. The dump ones separate the
@@ -54,6 +55,10 @@ type captureFailure struct {
 // the step can narrow this further.
 func classifyCaptureFailure(err error) captureFailure {
 	cause := captureCause(err)
+	var unavailable *snapshotstore.UnavailableError
+	if errors.As(cause, &unavailable) {
+		return captureFailure{reason: snapshotstore.ReasonStoreUnavailable}
+	}
 	if errors.Is(cause, context.DeadlineExceeded) {
 		return captureFailure{reason: reasonCheckpointTimeout}
 	}
