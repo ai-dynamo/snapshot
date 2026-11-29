@@ -52,7 +52,7 @@ func main() {
 	releaseName := flag.String("release-name", "",
 		"Helm release name, used to label the PageBroker S3 configuration ConfigMap this binary writes outside Helm's own apply step")
 	pageBrokerS3SettingsPath := flag.String("pagebroker-s3-settings", "",
-		"Path to the PageBroker-only S3 settings (addressing, CA file, HTTP permission, limits) merged into the configuration ConfigMap")
+		"Path to the PageBroker-only S3 settings (CA file, limits) merged into the configuration ConfigMap")
 	sourcePodSeccompProfile := flag.String("source-pod-seccomp-profile", podcontract.DefaultSeccompLocalhostProfile,
 		"Kubelet-local seccomp profile set on SnapshotJob source Pods; empty leaves the Pod template's seccomp settings unchanged")
 	flag.Parse()

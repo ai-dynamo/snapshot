@@ -31,7 +31,7 @@ tests:
     asserts:
       - failedTemplate: {}
 
-  - it: leaves the S3 access section out when no access setting is given
+  - it: writes only the location when no access setting is given
     template: templates/configmap.yaml
     set:
       storage.type: s3
@@ -40,11 +40,11 @@ tests:
       storage.s3.bucket: snapshots
       operator.bindNewContents: true
     asserts:
-      - notMatchRegex:
+      - matchRegex:
           path: data["storage.yaml"]
-          pattern: s3Access
+          pattern: '\ns3:\n  endpoint: "https://s3.example.com"\n  region: "region-1"\n  bucket: "snapshots"\n  prefix: ""\n$'
 
-  - it: gives the default store the access settings of the S3 store
+  - it: writes the access settings of the S3 store beside its location
     template: templates/configmap.yaml
     set:
       storage.type: s3
@@ -60,11 +60,4 @@ tests:
     asserts:
       - matchRegex:
           path: data["storage.yaml"]
-          pattern: 's3Access:\n  credentialsSecretRef:\n    name: "s3-credentials"\n    key: "creds"\n  addressing: "path"\n  allowHttp: true\n  caBundleConfigMapRef:\n    name: "s3-ca"\n    key: "ca.crt"'
-
-  - it: has no S3 access section for a PVC store
-    template: templates/configmap.yaml
-    asserts:
-      - notMatchRegex:
-          path: data["storage.yaml"]
-          pattern: s3Access
+          pattern: '  prefix: ""\n  credentialsSecretRef:\n    name: "s3-credentials"\n    key: "creds"\n  addressing: "path"\n  allowHTTP: true\n  caBundleConfigMapRef:\n    name: "s3-ca"\n    key: "ca.crt"'

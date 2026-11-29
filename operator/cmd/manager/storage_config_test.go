@@ -174,14 +174,13 @@ func TestConfiguredStoreIDMissingFileDoesNotFallBackToLegacy(t *testing.T) {
 	assert.Empty(t, id)
 }
 
-func TestStorageConfigDecodesTheS3AccessSettingsForTheDefaultStore(t *testing.T) {
+func TestStorageConfigDecodesTheS3AccessSettings(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "storage.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+`s3Access:
-  credentialsSecretRef:
+	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+`  credentialsSecretRef:
     name: s3-credentials
     key: creds
   addressing: path
-  allowHttp: true
+  allowHTTP: true
   caBundleConfigMapRef:
     name: s3-ca
     key: ca.crt
@@ -190,17 +189,27 @@ func TestStorageConfigDecodesTheS3AccessSettingsForTheDefaultStore(t *testing.T)
 	cfg, err := loadStorageConfig(configPath)
 
 	require.NoError(t, err)
-	require.NotNil(t, cfg.S3Access)
-	assert.Equal(t, "s3-credentials", cfg.S3Access.CredentialsSecretRef.Name)
-	assert.Equal(t, "creds", cfg.S3Access.CredentialsSecretRef.Key)
-	assert.Equal(t, "path", cfg.S3Access.Addressing)
-	assert.True(t, cfg.S3Access.AllowHTTP)
-	assert.Equal(t, "s3-ca", cfg.S3Access.CABundleConfigMapRef.Name)
+	assert.Equal(t, "s3-credentials", cfg.S3.CredentialsSecretRef.Name)
+	assert.Equal(t, "creds", cfg.S3.CredentialsSecretRef.Key)
+	assert.Equal(t, "path", cfg.S3.Addressing)
+	assert.True(t, cfg.S3.AllowHTTP)
+	assert.Equal(t, "s3-ca", cfg.S3.CABundleConfigMapRef.Name)
+}
+
+func TestStorageConfigRejectsAnUnknownAddressingMode(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "storage.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+"  addressing: dual\n"), 0o600))
+
+	cfg, err := loadStorageConfig(configPath)
+	require.NoError(t, err)
+	_, err = configuredStoreID(cfg, configPath)
+
+	require.ErrorContains(t, err, "addressing must be path or virtual")
 }
 
 func TestStorageConfigStillRejectsUnknownFields(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "storage.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+"s3Access:\n  unknown: true\n"), 0o600))
+	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+"  unknown: true\n"), 0o600))
 
 	_, err := loadStorageConfig(configPath)
 

@@ -56,15 +56,13 @@ func TestDefaultStoreIsCreatedFromAPVCStore(t *testing.T) {
 }
 
 func TestDefaultStoreIsCreatedFromAnS3StoreWithItsAccessSettings(t *testing.T) {
-	cfg := storage.Config{
-		S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots", Prefix: "team-a"},
-		S3Access: &storage.S3Access{
-			CredentialsSecretRef: &storage.KeyRef{Name: "s3-credentials"},
-			Addressing:           "path",
-			AllowHTTP:            true,
-			CABundleConfigMapRef: &storage.KeyRef{Name: "s3-ca", Key: "bundle.pem"},
-		},
-	}
+	cfg := storage.Config{S3: &storage.S3{
+		Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots", Prefix: "team-a",
+		CredentialsSecretRef: &storage.KeyRef{Name: "s3-credentials"},
+		Addressing:           "path",
+		AllowHTTP:            true,
+		CABundleConfigMapRef: &storage.KeyRef{Name: "s3-ca", Key: "bundle.pem"},
+	}}
 	creator, c := newDefaultStoreCreator(t, cfg)
 
 	require.NoError(t, creator.Ensure(t.Context()))
@@ -76,7 +74,7 @@ func TestDefaultStoreIsCreatedFromAnS3StoreWithItsAccessSettings(t *testing.T) {
 	assert.Equal(t, "team-a", s3.Prefix)
 	assert.Equal(t, "path", s3.Addressing)
 	assert.True(t, s3.AllowHTTP)
-	assert.Equal(t, &snapshotv1alpha1.SecretKeyReference{Name: "s3-credentials", Key: "credentials"}, s3.CredentialsSecretRef)
+	assert.Equal(t, &snapshotv1alpha1.SecretKeyReference{Name: "s3-credentials"}, s3.CredentialsSecretRef, "the key is left to the CRD default")
 	assert.Equal(t, &snapshotv1alpha1.ConfigMapKeyReference{Name: "s3-ca", Key: "bundle.pem"}, s3.CABundleConfigMapRef)
 	want, err := cfg.S3.StoreID()
 	require.NoError(t, err)
