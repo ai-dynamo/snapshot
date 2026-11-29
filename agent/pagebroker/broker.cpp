@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <system_error>
 #include <utility>
 
@@ -51,6 +52,58 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   response.mutable_failure()->set_code(code);
   response.mutable_failure()->set_message(message);
   return response;
+}
+
+constexpr char kArtifactsDirectory[] = "artifacts";
+constexpr char kContainersDirectory[] = "containers";
+constexpr char kManifestName[] = "manifest.yaml";
+
+// Builds the descriptor of a publication in a filesystem store. Its handle is
+// the path of the publication below the directory of the store.
+PublishedArtifact
+ResolveFilesystemTarget(const ArtifactTarget& target)
+{
+  const auto& identity = target.artifact();
+  if (target.store_id().empty())
+    throw std::invalid_argument("artifact target requires a store ID");
+  if (!IsSafePathComponent(identity.artifact_uid()) || !IsSafePathComponent(identity.container_name()))
+    throw std::invalid_argument("artifact target requires an artifact UID and a container name");
+  PublishedArtifact artifact;
+  artifact.set_store_id(target.store_id());
+  artifact.set_artifact_handle(std::string(kArtifactsDirectory) + "/" + identity.artifact_uid() + "/" +
+      kContainersDirectory + "/" + identity.container_name());
+  *artifact.mutable_storage() = target.storage();
+  return artifact;
+}
+
+// Returns the directory of a publication in a filesystem store. The engine
+// checks that the directory is within its storage root.
+StorageBackend
+FilesystemArtifactDirectory(const PublishedArtifact& artifact)
+{
+  if (artifact.store_id().empty())
+    throw std::invalid_argument("artifact requires a store ID and a handle");
+  const Path handle(artifact.artifact_handle());
+  std::vector<std::string> components;
+  for (const auto& component : handle)
+    components.push_back(component.string());
+  if (!IsSafeRelativePath(handle) || components.size() != 4 || components[0] != kArtifactsDirectory ||
+      components[2] != kContainersDirectory)
+    throw std::invalid_argument("artifact handle does not name a publication in a filesystem store");
+  const Path store(artifact.storage().filesystem().directory());
+  if (!store.is_absolute())
+    throw std::invalid_argument("filesystem store requires an absolute directory");
+  StorageBackend directory;
+  directory.mutable_filesystem()->set_directory((store / handle).string());
+  return directory;
+}
+
+// Reports whether a publication exists: its directory holds a manifest.
+bool
+FilesystemArtifactPublished(const StorageBackend& directory)
+{
+  std::error_code error;
+  return fs::is_regular_file(Path(directory.filesystem().directory()) / kManifestName, error);
 }
 
 Response
@@ -534,6 +587,14 @@ Broker::HandleRequest(const Request& request)
 }
 
 const TransferEngine&
+Broker::FilesystemArtifactEngine(const IOEngine* selection) const
+{
+  if (selection && !selection->has_posix_copy())
+    throw std::invalid_argument("a filesystem store requires the POSIX copy engine");
+  return Engine(IoEngine::POSIX_COPY);
+}
+
+const TransferEngine&
 Broker::ArtifactEngine(const IOEngine* selection) const
 {
   if (selection && !selection->has_model_streamer())
@@ -545,6 +606,15 @@ Response
 Broker::Metadata(const Request& request)
 {
   const auto& operation = request.get_artifact_metadata();
+  const auto& storage = operation.has_target() ? operation.target().storage() : operation.artifact().storage();
+  if (storage.has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine();
+    const auto artifact = operation.has_target() ? ResolveFilesystemTarget(operation.target()) : operation.artifact();
+    const auto source = FilesystemArtifactDirectory(artifact);
+    if (!FilesystemArtifactPublished(source))
+      return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
+    return StageRestore(request, source, engine, &artifact);
+  }
   const auto& engine = ArtifactEngine();
   const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
   engine.ValidateArtifact(artifact);
@@ -563,6 +633,13 @@ Response
 Broker::Restore(const Request& request)
 {
   const auto& operation = request.staged_restore();
+  if (operation.has_artifact() && operation.artifact().storage().has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
+    const auto source = FilesystemArtifactDirectory(operation.artifact());
+    if (!FilesystemArtifactPublished(source))
+      return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
+    return StageRestore(request, source, engine, &operation.artifact());
+  }
   if (operation.has_artifact()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     engine.ValidateArtifact(operation.artifact());
@@ -655,6 +732,11 @@ Response
 Broker::PrepareCheckpoint(const Request& request)
 {
   const auto& operation = request.prepare_staged_checkpoint();
+  if (operation.has_target() && operation.target().storage().has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
+    const auto artifact = ResolveFilesystemTarget(operation.target());
+    return StageCheckpoint(request, FilesystemArtifactDirectory(artifact), engine, &artifact);
+  }
   if (operation.has_target()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto artifact = engine.ResolveArtifactTarget(operation.target());
