@@ -69,11 +69,12 @@ type PVCStoreSpec struct {
 // absent and an empty prefix are the same.
 type S3StoreSpec struct {
 	// Endpoint is the S3-compatible service URL: an absolute http(s) URL with
-	// no path, query, fragment or userinfo.
+	// no path, query, fragment or userinfo. The host is a name, an IPv4
+	// address or a bracketed IPv6 address, and the port is a number.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=2048
-	// +kubebuilder:validation:Pattern=`^https?://[^/?#@]+$`
+	// +kubebuilder:validation:Pattern=`^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@:\[\]]+)(:[0-9]{1,5})?$`
 	Endpoint string `json:"endpoint"`
 
 	// Region is the bucket's region.
