@@ -322,18 +322,18 @@ the `PodSnapshotContent` objects. When it cannot, it removes nothing.
 
 A fill of a copy that is no longer wanted is cancelled.
 
-**For discussion:** Issue #1048 asks for a way to remove a copy from one node
-only. In this design, the administrator changes the labels of the node or the
-policy, so that no policy selects the copy for that node. Is that enough, or
-is a separate request to remove one copy needed?
+To remove a copy from one node only, the administrator changes the labels of
+the node or the policy, so that no policy selects the copy for that node. A
+copy that a policy still selects is not removed.
 
 ### Failure and Recovery
 
 - **Agent restart:** The agent asks PageBroker to delete what is left in
   `.fill/`, checks that each listed copy is on the disk, and corrects the
   cache status. An interrupted fill returns to `Pending`. The list of
-  restores in [Removal](#removal) is in memory only. An agent restart ends
-  the restores that the agent runs, so the list is not stored.
+  restores in [Removal](#removal) is in memory only. An agent restart stops
+  the restores that read a copy. A restore that the new agent continues
+  chooses its source again.
 - **PageBroker restart:** A fill that was running is interrupted and returns
   to `Pending`.
 - **Coordinator restart:** The coordinator reads the cache status objects and
