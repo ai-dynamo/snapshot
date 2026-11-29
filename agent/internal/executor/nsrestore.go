@@ -235,26 +235,16 @@ func executeRestore(
 	if err := criu.RemoveKdatCache("/"); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove CRIU's kernel cache from the restore target: %w", err))
 	}
-	unmountSecurityFS, err := mountSecurityFSForCRIU(securityFSPath, opts.LSMProfile, log)
+	hideLSM, err := exposeLSMForCRIU(opts.LSMProfile, log)
 	if err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, err)
 	}
 	defer func() {
-		if err := unmountSecurityFS(); err != nil {
-			log.Error(err, "failed to unmount securityfs")
+		if err := hideLSM(); err != nil {
+			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
-	hideSELinux, err := exposeSELinuxForCRIU(opts.LSMProfile, log)
-	if err != nil {
-		return nil, 0, nil, failStep(StepRestoreCRIU, err)
-	}
-	defer func() {
-		if err := hideSELinux(); err != nil {
-			log.Error(err, "failed to remove the SELinux mounts for CRIU")
-		}
-	}()
-	preRestore := func() error { return errors.Join(unmountSecurityFS(), hideSELinux()) }
-	criuPID, cleanup, prepare, restore, err := criu.ExecuteRestore(criuOpts, m, opts.CheckpointPath, opts.BundleDir, preRestore, log)
+	criuPID, cleanup, prepare, restore, err := criu.ExecuteRestore(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
 	if err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, err)
 	}

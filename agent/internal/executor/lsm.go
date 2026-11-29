@@ -45,6 +45,22 @@ const (
 	selfLabelPath = "/proc/self/attr/current"
 )
 
+// exposeLSMForCRIU makes the restore target's LSM visible to CRIU for
+// lsmProfile: securityfs for AppArmor, then selinuxfs and a config file for
+// SELinux. The returned func removes both, runs once, and serves as CRIU's
+// pre-restore hook, where an error aborts the restore.
+func exposeLSMForCRIU(lsmProfile string, log logr.Logger) (func() error, error) {
+	unmountSecurityFS, err := mountSecurityFSForCRIU(securityFSPath, lsmProfile, log)
+	if err != nil {
+		return nil, err
+	}
+	hideSELinux, err := exposeSELinuxForCRIU(lsmProfile, log)
+	if err != nil {
+		return nil, errors.Join(err, unmountSecurityFS())
+	}
+	return sync.OnceValue(func() error { return errors.Join(unmountSecurityFS(), hideSELinux()) }), nil
+}
+
 // mountSecurityFSForCRIU mounts securityfs read-only where it is missing, so
 // CRIU can detect AppArmor, including for "none:" restores on AppArmor hosts.
 // The returned unmount detaches it from the caller's mount namespace, within
