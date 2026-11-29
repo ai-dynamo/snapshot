@@ -36,6 +36,17 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   cleanup only. Restores cannot reach such a service. A credential endpoint
   set with `storage.s3.credentialEndpoint` is not affected.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:bed0623d1717c2a9853d478ab8ef9522b9414dbe3870797addcb51dd2ec72745 -->
+
+A CRIU dump can continue after the checkpoint timeout. If it does not return,
+another `PodSnapshot` for the same target container can stay pending while the
+source Pod and node agent remain in place. See
+[A Snapshot Never Becomes Ready](../troubleshooting/checkpoints.md#a-snapshot-never-becomes-ready).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## GPU Device Selection and Restore Paths
 
 Explicit `NVIDIA_VISIBLE_DEVICES` index or full-UUID lists take precedence over

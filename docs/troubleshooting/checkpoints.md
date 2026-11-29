@@ -44,6 +44,28 @@ of its own, so a probe that never passes waits until you delete the
 a `SnapshotJob`'s `activeDeadlineSeconds` stops it. The `PodSnapshot` then
 fails at most five minutes after the Pod ended.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b00c5b76bf460f3d7727d014df217952d9c406f8b0e553c5cd4bedb2ee071ca1 -->
+
+If a `PodSnapshot` requests a checkpoint of a container that the node agent
+is already checkpointing, the request waits. Deleting the `PodSnapshot` for the
+running checkpoint does not end this wait. See
+[Limitations and Known Issues](../overview/limitations.md#current-limitations)
+if the wait outlasts the checkpoint timeout.
+
+## A Checkpoint Fails with `CheckpointContainerFailed`
+
+The node agent found a container in the source Pod that exited with a nonzero
+code. This can happen to a waiting request after another checkpoint stops
+the target container.
+
+Check the container name and exit code in the `PodSnapshotContent`'s `Failed`
+condition. If the earlier request is Ready, use its snapshot. If you still
+need a new snapshot, create a `PodSnapshot` for a fresh source Pod.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## A Checkpoint Fails with `InvalidCheckpointReadinessProbe`
 
 The agent refused the container's `checkpointReadinessProbe` before running it,
