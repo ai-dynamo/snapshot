@@ -16,3 +16,15 @@ tests:
             apiGroups: [""]
             resources: ["pods/status"]
             verbs: ["patch"]
+
+  - it: lets the agent read the snapshot stores
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["snapshotstores"]
+            verbs: ["get", "list", "watch"]
