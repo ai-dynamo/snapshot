@@ -68,6 +68,52 @@ func (c Client) StagedArtifactRestore(ctx context.Context, transactionID string,
 	return imageDirectory(response.GetStagedRestoreDirectory().GetImageDirectory())
 }
 
+// DirectArtifactRestore opens a publication in a filesystem store for direct
+// reads; nothing is staged. Commit or Abort releases it; neither deletes the artifact.
+func (c Client) DirectArtifactRestore(ctx context.Context, transactionID string, artifact *PublishedArtifact) error {
+	if err := validateDirectArtifact(artifact); err != nil {
+		return err
+	}
+	response, err := c.request(ctx, transactionID, directArtifactRestore(artifact))
+	if err != nil {
+		return err
+	}
+	return directRestoreReady(response)
+}
+
+// PrepareGPUDirectArtifactRestore is DirectArtifactRestore with the broker pidfd
+// and CustomStorage execution a GPU restore needs.
+func (c Client) PrepareGPUDirectArtifactRestore(ctx context.Context, transactionID string, artifact *PublishedArtifact, gpuContext *GpuContext) (*CustomStorageExecution, error) {
+	if err := validateDirectArtifact(artifact); err != nil {
+		return nil, err
+	}
+	response, execution, err := c.prepareGPUExecution(ctx, transactionID, gpuContext, directArtifactRestore(artifact))
+	if err != nil {
+		return nil, err
+	}
+	if err := directRestoreReady(response); err != nil {
+		execution.Close()
+		return nil, err
+	}
+	return execution, nil
+}
+
+func directArtifactRestore(artifact *PublishedArtifact) isRequest_Command {
+	return &Request_DirectRestore{DirectRestore: &DirectRestoreRequest{
+		Selector: &DirectRestoreRequest_Artifact{Artifact: artifact},
+	}}
+}
+
+func validateDirectArtifact(artifact *PublishedArtifact) error {
+	if err := validatePublishedArtifact(artifact); err != nil {
+		return err
+	}
+	if artifact.GetStorage().GetFilesystem().GetDirectory() == "" {
+		return fmt.Errorf("PageBroker direct restore requires a publication in a filesystem store")
+	}
+	return nil
+}
+
 // PrepareGPUArtifactCheckpoint is PrepareArtifactCheckpoint with the broker pidfd
 // and CustomStorage execution a GPU capture needs.
 func (c Client) PrepareGPUArtifactCheckpoint(ctx context.Context, transactionID string, target *ArtifactTarget, engine *IOEngine, gpuContext *GpuContext) (string, *CustomStorageExecution, error) {
