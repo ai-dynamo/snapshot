@@ -107,6 +107,7 @@ func TestSnapshotStoreCreateAdmission(t *testing.T) {
 		{"s3-endpoint-empty-port", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://s3.example.com:" }, false},
 		{"s3-endpoint-two-ports", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://s3.example.com:9000:1" }, false},
 		{"s3-endpoint-ipv6-without-brackets", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://fd00::7:9000" }, false},
+		{"s3-endpoint-host-with-space", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://bad host" }, false},
 		{"s3-endpoint-name-and-port", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://s3.example.com:9000" }, true},
 		{"s3-endpoint-ipv4-and-port", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://10.0.0.7:9000" }, true},
 		{"s3-endpoint-ipv6", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://[fd00::7]" }, true},
