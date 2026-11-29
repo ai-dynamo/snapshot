@@ -20,8 +20,8 @@ type CheckpointStorageBinding struct {
 	// +optional
 	SnapshotStoreName string `json:"snapshotStoreName,omitempty"`
 
-	// ReclaimPolicy is copied from the store when the content is bound. It does
-	// not change afterwards.
+	// ReclaimPolicy is copied from the store when the content is bound. A later
+	// change to the store, or its deletion, does not affect bound content.
 	// +optional
 	ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty"`
 }

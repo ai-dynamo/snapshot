@@ -157,7 +157,7 @@ spec:
                       address or a bracketed IPv6 address, and the port is a number.
                     maxLength: 2048
                     minLength: 1
-                    pattern: ^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@:\[\]]+)(:[0-9]{1,5})?$
+                    pattern: ^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$
                     type: string
                   prefix:
                     description: |-
