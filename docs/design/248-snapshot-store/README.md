@@ -518,6 +518,13 @@ message ArtifactTarget {
   bytes origin = 4;            // The .origin record; written before the first object if absent.
 }
 message PublishedArtifact { StorageBackend storage = 3; }  // Restore and metadata reads.
+
+message DirectRestoreRequest {
+  oneof selector {
+    StorageBackend source = 1;       // Unbound snapshot: a directory, as today.
+    PublishedArtifact artifact = 3;  // Bound snapshot; its storage is a filesystem store.
+  }
+}
 ```
 
 PageBroker trusts `store_id` and `StorageBackend` as it trusts its startup
@@ -535,6 +542,17 @@ without a new request. This retry is implemented last, after the rest of the
 proposal works. Until then, `StoreUnavailable` fails the operation before any
 I/O, and the operation needs a new attempt. The retry removes that manual step
 and changes nothing else.
+
+A publication is the checkpoint of one container in a store. In a PVC store,
+PageBroker writes a publication to the directory
+`artifacts/<content UID>/containers/<container name>/` below the directory of
+the store. The checkpoint files are in that directory, with no level below it
+and no index file. An unbound snapshot has the same layout today, so both
+kinds look the same on a claim. The artifact handle is the path of that
+directory relative to the store:
+`artifacts/<content UID>/containers/<container name>`. An S3 store uses the
+same form. The agent records the handle on the content and sends it back
+unchanged. The operator's cleanup removes `artifacts/<content UID>`, as today.
 
 For PVC, the agent maps `claimName` to a mount path: the default claim at
 `/checkpoints`, and each listed claim at `/checkpoints/.claims/<claimName>`.
@@ -567,9 +585,13 @@ the restore is direct by default: the snapshot directory on the claim is
 mounted read-only into the pod, and nothing is copied into the staging area of
 PageBroker. `pageBroker.restoreMode: staged` remains the opt-in for a staged
 copy. From an S3 store, the restore is always staged, because S3 has no other
-read path. Today, a bound snapshot is restored only through staging, on a PVC
-too. The direct restore of a bound snapshot on a PVC is therefore new work
-that this proposal depends on; see [Dependencies](#dependencies).
+read path. Today, PageBroker publishes and reads a bound snapshot only in an
+S3 store. A bound snapshot on a PVC store is therefore new work in PageBroker,
+and its direct restore is new work in the protocol; see
+[Dependencies](#dependencies). For the direct restore, `DirectRestoreRequest`
+accepts a `PublishedArtifact` whose `storage` is a filesystem store. PageBroker
+opens the directory of the publication and copies nothing. The agent mounts
+that directory read-only into the pod.
 
 Non-target artifacts are the files that a non-target container writes under
 `non-target-artifacts/<SnapshotJob UID>`. They are not snapshot data, and they
@@ -914,6 +936,9 @@ touched.
 - SNEP-237 artifact addressing: bound content, `storeID`, `ArtifactTarget`,
   and `PublishedArtifact`, and images that accept a per-request
   `StorageBackend`.
+- A filesystem artifact backend in PageBroker, which publishes and reads a
+  bound snapshot in a PVC store. PageBroker has such a backend only for S3
+  today.
 - Direct restore of a bound snapshot on a PVC store, in the agent and in the
   protocol to PageBroker. Until it exists, a restore from a PVC store is
   staged. It therefore comes before binding becomes the default for PVC.
