@@ -9,14 +9,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"syscall"
 	"time"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
-	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
@@ -380,62 +377,6 @@ func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs
 	}
 	logGPUResult(log, result)
 	return nil
-}
-
-const (
-	// securityFSPath is where securityfs is mounted, and where CRIU looks for
-	// AppArmor before it applies an apparmor lsm_profile.
-	securityFSPath = "/sys/kernel/security"
-
-	// securityFSUnmountTimeout bounds the securityfs unmount. CRIU waits for
-	// it, and a timeout aborts the restore.
-	securityFSUnmountTimeout = 10 * time.Second
-)
-
-// mountSecurityFSForCRIU mounts securityfs read-only where it is missing, so
-// CRIU can detect AppArmor, including for "none:" restores on AppArmor hosts.
-// The returned unmount detaches it from the caller's mount namespace, within
-// securityFSUnmountTimeout. It is safe to call more than once.
-func mountSecurityFSForCRIU(path, lsmProfile string, log logr.Logger) (unmount func() error, err error) {
-	noop := func() error { return nil }
-	if !strings.HasPrefix(lsmProfile, "apparmor:") && lsmProfile != criu.LSMProfileNone {
-		return noop, nil
-	}
-	if _, err := os.Stat(filepath.Join(path, "apparmor")); err == nil {
-		return noop, nil
-	}
-	if err := unix.Mount("securityfs", path, "securityfs",
-		unix.MS_RDONLY|unix.MS_NOSUID|unix.MS_NODEV|unix.MS_NOEXEC, ""); err != nil {
-		return nil, fmt.Errorf("mount securityfs at %s for lsm_profile %q: %w", path, lsmProfile, err)
-	}
-	log.V(1).Info("Mounted securityfs for CRIU", "path", path)
-	var once sync.Once
-	var unmountErr error
-	return func() error {
-		once.Do(func() {
-			err := within(securityFSUnmountTimeout, func() error { return unix.Unmount(path, unix.MNT_DETACH) })
-			if err != nil {
-				unmountErr = fmt.Errorf("unmount securityfs at %s: %w", path, err)
-				return
-			}
-			log.V(1).Info("Unmounted securityfs", "path", path)
-		})
-		return unmountErr
-	}, nil
-}
-
-// exposeSELinuxForCRIU makes SELinux visible to CRIU for an SELinux
-// lsm_profile, which CRIU refuses when the restore target hides SELinux. The
-// returned func removes what it mounted, and is safe to call more than once.
-func exposeSELinuxForCRIU(lsmProfile string, log logr.Logger) (func() error, error) {
-	if !strings.HasPrefix(lsmProfile, "selinux:") {
-		return func() error { return nil }, nil
-	}
-	hide, err := criu.ExposeSELinux(criu.SELinuxFSPath, criu.SELinuxConfigDir, log)
-	if err != nil {
-		return nil, fmt.Errorf("make SELinux visible to CRIU for lsm_profile %q: %w", lsmProfile, err)
-	}
-	return hide, nil
 }
 
 // within runs fn, and returns an error if it takes longer than timeout. fn

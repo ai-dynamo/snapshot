@@ -2122,46 +2122,6 @@ func TestCustomStorageFilesReachChild(t *testing.T) {
 	}
 }
 
-// Only an AppArmor profile or "none" needs securityfs, and only where it is
-// missing.
-func TestMountSecurityFSForCRIUMountsOnlyWhenNeeded(t *testing.T) {
-	visible := t.TempDir()
-	if err := os.Mkdir(filepath.Join(visible, "apparmor"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, tc := range map[string]struct {
-		path, profile string
-	}{
-		"no profile":               {path: t.TempDir(), profile: ""},
-		"SELinux":                  {path: t.TempDir(), profile: "selinux:system_u:system_r:container_t:s0"},
-		"none, AppArmor visible":   {path: visible, profile: criu.LSMProfileNone},
-		"AppArmor already visible": {path: visible, profile: "apparmor:cri-containerd.apparmor.d"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			unmount, err := mountSecurityFSForCRIU(tc.path, tc.profile, testr.New(t))
-			if err != nil {
-				t.Fatalf("mountSecurityFSForCRIU: %v", err)
-			}
-			if err := unmount(); err != nil {
-				t.Fatalf("unmount: %v", err)
-			}
-		})
-	}
-}
-
-// Only an SELinux profile needs SELinux made visible to CRIU.
-func TestExposeSELinuxForCRIUSkipsOtherProfiles(t *testing.T) {
-	for _, profile := range []string{"", criu.LSMProfileNone, "apparmor:cri-containerd.apparmor.d"} {
-		hide, err := exposeSELinuxForCRIU(profile, testr.New(t))
-		if err != nil {
-			t.Fatalf("exposeSELinuxForCRIU(%q): %v", profile, err)
-		}
-		if err := hide(); err != nil {
-			t.Fatalf("hide(%q): %v", profile, err)
-		}
-	}
-}
-
 // within bounds the securityfs unmount: a call that blocks gives an error in
 // time, and a call that returns passes its result through.
 func TestWithin(t *testing.T) {
