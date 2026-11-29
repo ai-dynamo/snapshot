@@ -100,6 +100,42 @@ TEST_F(BrokerFilesystemArtifactTest, StagedRestoreCopiesThePublication)
   EXPECT_TRUE(fs::is_regular_file(image / "pages.img"));
 }
 
+TEST_F(BrokerFilesystemArtifactTest, DirectRestoreOpensThePublicationAndCopiesNothing)
+{
+  Broker broker(staging_, storage_);
+  const auto artifact = Publish(broker, "save");
+  auto request = RequestFor("load");
+  *request.mutable_direct_restore()->mutable_artifact() = artifact;
+
+  const auto restored = broker.HandleRequest(request);
+
+  ASSERT_TRUE(restored.has_direct_restore_ready()) << restored.DebugString();
+  EXPECT_FALSE(fs::exists(staging_ / "restore/load"));
+  request.mutable_commit();
+  EXPECT_TRUE(broker.HandleRequest(request).has_commit_complete());
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "pages.img"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, DirectRestoreRefusesAPublicationWithoutAFilesystemStore)
+{
+  Broker broker(staging_, storage_);
+  auto artifact = Artifact();
+  artifact.clear_storage();
+  auto request = RequestFor("load");
+  *request.mutable_direct_restore()->mutable_artifact() = artifact;
+
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+}
+
+TEST_F(BrokerFilesystemArtifactTest, DirectRestoreOfAMissingPublicationIsNotFound)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("load");
+  *request.mutable_direct_restore()->mutable_artifact() = Artifact();
+
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::ARTIFACT_NOT_FOUND);
+}
+
 TEST_F(BrokerFilesystemArtifactTest, MetadataStagesOnlyTheManifestAndEchoesTheDescriptor)
 {
   Broker broker(staging_, storage_);
