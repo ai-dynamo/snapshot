@@ -184,10 +184,15 @@ def refresh_limit(previous: Limit | None, holders: set[str]) -> Limit:
     core = client.CoreV1Api()
     try:
         nodes = core.list_node(_request_timeout=REQUEST_TIMEOUT_SECONDS).items
-        pods = core.list_pod_for_all_namespaces(
-            field_selector="status.phase!=Succeeded,status.phase!=Failed",
-            _request_timeout=REQUEST_TIMEOUT_SECONDS,
-        ).items
+        pods = [
+            pod
+            for node in agent_nodes(nodes)
+            for pod in core.list_pod_for_all_namespaces(
+                field_selector=f"spec.nodeName={node.metadata.name},"
+                "status.phase!=Succeeded,status.phase!=Failed",
+                _request_timeout=REQUEST_TIMEOUT_SECONDS,
+            ).items
+        ]
         fresh = compute_limit(nodes, pods, holders)
     except (*API_ERRORS, CapacityError, ValueError, ArithmeticError) as exc:
         value = previous.value if previous else FALLBACK_LIMIT

@@ -806,6 +806,34 @@ def create_vcluster(
             "hostPathMapper": {
                 "enabled": True,
             },
+            # The chart requests 256Mi but allows 4Gi, so with its defaults the
+            # scheduler packs every suite's control plane onto one node.
+            "statefulSet": {
+                "resources": {
+                    "requests": {
+                        "cpu": "500m",
+                        "memory": "1Gi",
+                    },
+                },
+                "scheduling": {
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [
+                                {
+                                    "weight": 100,
+                                    "podAffinityTerm": {
+                                        "labelSelector": {"matchLabels": {"app": "vcluster"}},
+                                        "namespaceSelector": {
+                                            "matchLabels": {"snapshot-e2e": "true"}
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
         },
         "sync": {
             "fromHost": {
