@@ -209,3 +209,89 @@ func TestStoreUnavailableFailsARestoreThatHasNotStarted(t *testing.T) {
 	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"StoreUnavailable"`)
 	assert.True(t, isRestoreTerminal(pod))
 }
+
+func pvcStoreOn(claim, subPath string) func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+	return func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+		return &snapshotv1alpha1.SnapshotStore{Spec: snapshotv1alpha1.SnapshotStoreSpec{
+			PVC: &snapshotv1alpha1.PVCStoreSpec{ClaimName: claim, SubPath: subPath},
+		}}, nil
+	}
+}
+
+func mountedClaims(mounted ...string) snapshotstore.Claims {
+	return snapshotstore.Claims{
+		BasePath: "/checkpoints", ListedDirectory: types.ListedClaimsDirectory, DefaultClaim: "snapshot-pvc",
+		Listed: []string{"team-a"},
+		MountPoints: func() (map[string]bool, error) {
+			points := map[string]bool{}
+			for _, mount := range mounted {
+				points[mount] = true
+			}
+			return points, nil
+		},
+	}
+}
+
+func TestBoundCheckpointSendsTheDirectoryOfItsPVCStore(t *testing.T) {
+	var got CheckpointParams
+	w := &NodeController{
+		config:         &types.AgentConfig{},
+		resolveStoreFn: pvcStoreOn("team-a", "/prod"),
+		claims:         mountedClaims("/checkpoints", "/checkpoints/.claims/team-a"),
+		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			got = p
+			return nil, nil
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), boundWorkOrder("content", "node-a", "x"), &corev1.Pod{},
+		"main", "cid", 1, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	require.NoError(t, err)
+	assert.Equal(t, testStoreID, got.StoreID)
+	assert.Equal(t, "/checkpoints/.claims/team-a/prod", got.Storage.GetFilesystem().GetDirectory())
+}
+
+func TestBoundCheckpointStopsBeforeTheDumpWhenItsClaimIsNotMounted(t *testing.T) {
+	dumped := false
+	w := &NodeController{
+		config:         &types.AgentConfig{},
+		resolveStoreFn: pvcStoreOn("team-a", "/"),
+		claims:         mountedClaims("/checkpoints"),
+		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			dumped = true
+			return nil, nil
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), boundWorkOrder("content", "node-a", "x"), &corev1.Pod{},
+		"main", "cid", 1, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	var unavailable *snapshotstore.UnavailableError
+	require.ErrorAs(t, err, &unavailable)
+	assert.False(t, dumped)
+}
+
+func TestBoundRestoreSendsTheDirectoryOfItsPVCStore(t *testing.T) {
+	content := boundWorkOrder("content", "node-a", "x")
+	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
+		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "handle"}},
+	}
+	w := &NodeController{resolveStoreFn: pvcStoreOn("snapshot-pvc", "/"), claims: mountedClaims("/checkpoints")}
+
+	artifact, err := w.resolveBoundRestoreArtifact(&restoreTarget{SourceContainerName: "main"}, content)
+
+	require.NoError(t, err)
+	assert.Equal(t, "/checkpoints", artifact.PublishedArtifact.GetStorage().GetFilesystem().GetDirectory())
+}
+
+func TestBoundContentOnAnS3StoreSendsNoStore(t *testing.T) {
+	w := &NodeController{resolveStoreFn: func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+		return &snapshotv1alpha1.SnapshotStore{Spec: snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{}}}, nil
+	}}
+
+	storage, err := w.resolveStorage(&snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
+
+	require.NoError(t, err)
+	assert.Nil(t, storage)
+}
