@@ -102,6 +102,10 @@ type StorageSpec struct {
 	// mounted at NodeCacheBasePath.
 	NodeCacheEnabled bool `yaml:"nodeCacheEnabled"`
 
+	// ClaimName is the claim mounted at BasePath. Empty when no claim is
+	// mounted there.
+	ClaimName string `yaml:"claimName"`
+
 	// ClaimNames lists the claims mounted below ListedClaimsDirectory in
 	// BasePath, each in a directory of its name.
 	ClaimNames []string `yaml:"claimNames"`

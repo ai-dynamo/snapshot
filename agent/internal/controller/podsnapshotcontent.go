@@ -57,6 +57,9 @@ type CheckpointParams struct {
 	OnDumpRepeat func(repeat int, err error)
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
+	// Storage is the resolved store of a bound capture. Nil leaves the store
+	// to PageBroker.
+	Storage *pagebroker.StorageBackend
 }
 
 // singleTargetContainer returns the one capture-target container a source podRef names, from a
@@ -490,8 +493,10 @@ func (w *NodeController) attemptCheckpoint(
 	onDumpRepeat func(repeat int, err error),
 ) (*pagebroker.PublishedArtifact, error) {
 	storeID := ""
+	var storage *pagebroker.StorageBackend
 	if content.Spec.Storage != nil {
-		if err := w.requireStore(content.Spec.Storage); err != nil {
+		var err error
+		if storage, err = w.resolveStorage(content.Spec.Storage); err != nil {
 			return nil, err
 		}
 		storeID = content.Spec.Storage.StoreID
@@ -506,6 +511,7 @@ func (w *NodeController) attemptCheckpoint(
 		StartedAt:            time.Now(),
 		CuInterposeRequested: cuInterposeRequested,
 		StoreID:              storeID,
+		Storage:              storage,
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,
@@ -830,6 +836,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		Clientset:            w.clientset,
 		CuInterposeRequested: params.CuInterposeRequested,
 		StoreID:              params.StoreID,
+		Storage:              params.Storage,
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,
