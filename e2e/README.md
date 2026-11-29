@@ -43,9 +43,15 @@ passes it through `SNAPSHOT_E2E_SNAPSHOT_TAG`.
 The GPU suites share one host cluster, and each installs a Snapshot agent on
 every GPU node. Before a GPU, framework, or upgrade suite creates its vCluster,
 `snapshot_e2e.infra.suite_slot` creates the suite's host namespace and waits
-for a suite slot. Up to six suites run at once, in the order their host
-namespaces were created. A suite that finds no slot in 175 minutes fails with a
-`No suite slot` error that names the suites holding the slots. A suite that
+for a suite slot. Suites start in the order their host namespaces were created.
+The slot count is how many suites fit in the room other workloads leave on the
+tightest GPU node and in the free GPUs on the nodes the suite's workloads can
+use. Once two or more fit, one is kept as headroom. When the count cannot be
+worked out, because the nodes or Pods cannot be read, no GPU node qualifies, or
+a request cannot be parsed, the suite keeps its last count, or uses 6 slots if
+it has none yet. A suite waiting for a slot logs how the count was worked out.
+A suite that finds no slot in 175 minutes fails with a `No suite slot` error
+that names the suites holding the slots. A suite that
 cannot list the host namespaces runs without a slot and warns
 `Running without a suite slot`.
 
@@ -190,8 +196,8 @@ it with the credentials Secret and a default bucket, then prints the chart value
 `SNAPSHOT_E2E_S3_ACCESS_KEY` and `SNAPSHOT_E2E_S3_SECRET_KEY`, because the store listens
 on the node network and must not use a default login; the workflow generates both per job.
 The store runs on the host
-network because the agent pod, which hosts PageBroker, does too and cannot resolve
-cluster service names. The job derives `SNAPSHOT_E2E_S3_PORT` and
+network, where the agent pod, which hosts PageBroker, runs too and reaches it at
+the node address. The job derives `SNAPSHOT_E2E_S3_PORT` and
 `SNAPSHOT_E2E_S3_CONSOLE_PORT` from the run id, so two runs on one node do not collide. In S3 mode
 the test needs no S3 client of its own: it checks the descriptor in the
 PodSnapshotContent status and that nothing was written to the checkpoint volume.

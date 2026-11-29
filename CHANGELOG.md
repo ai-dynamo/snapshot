@@ -54,8 +54,10 @@ commit-level history for each release is on its
   empty, PageBroker and the operator use the workload identity of their service
   accounts, and credentials refresh without a restart. Instance metadata is
   excluded, so the node's role is never used.
-  `operator.serviceAccount.annotations` is new. Nothing changes when a Secret is
-  set. See
+  `operator.serviceAccount.annotations` is new, and
+  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
+  endpoint in exchange for a service-account token. Nothing changes when a
+  Secret is set. See
   [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
 
 - S3 restore tuning accepts
@@ -183,9 +185,19 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- PageBroker can reach an S3 store that runs in the cluster by its Service
+  name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
+  runs on the host network and resolved names through the node, which does not
+  know Service names, while the operator did resolve them. The agent pod now
+  uses cluster DNS, which forwards every other name.
 - GPU discovery no longer rejects marker-directory `NVIDIA_VISIBLE_DEVICES`
   values used by the NVIDIA device plugin's `volume-mounts` strategy. See
   [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#inspecting-source-container).
+- A `SnapshotJob` whose `spec.podTemplate` the API server rejects as invalid,
+  such as a `volumeMounts` entry that names no volume, now fails with
+  `Failed=True` and reason `InvalidSpec`, and the condition message carries the
+  rejected field. It used to keep an empty status and retry without end. Create
+  a new `SnapshotJob` with the template fixed.
 - A `helm upgrade` that changes only an agent setting, a `config.*` value or
   `pageBroker.restoreMode`, now restarts the agent pod on each node. The agent
   reads these settings at startup, so the change used to reach the ConfigMap
