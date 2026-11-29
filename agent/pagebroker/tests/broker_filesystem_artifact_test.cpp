@@ -1,0 +1,198 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#include "tests/broker_transfer_fixture.hpp"
+
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace snapshot::pagebroker {
+namespace {
+constexpr char kStoreId[] = "store-v1-0000000000000000000000000000000000000000000000000000000000000001";
+constexpr char kHandle[] = "artifacts/content-uid/containers/main";
+}  // namespace
+
+class BrokerFilesystemArtifactTest : public BrokerTransferTest {
+ protected:
+  // The store is a directory below the storage root, as a claim with a subPath is.
+  Path Store() const { return storage_ / "claim/prod"; }
+
+  ArtifactTarget Target() const
+  {
+    ArtifactTarget target;
+    target.set_store_id(kStoreId);
+    target.mutable_artifact()->set_artifact_uid("content-uid");
+    target.mutable_artifact()->set_container_name("main");
+    target.mutable_storage()->mutable_filesystem()->set_directory(Store().string());
+    return target;
+  }
+
+  PublishedArtifact Artifact() const
+  {
+    PublishedArtifact artifact;
+    artifact.set_store_id(kStoreId);
+    artifact.set_artifact_handle(kHandle);
+    artifact.mutable_storage()->mutable_filesystem()->set_directory(Store().string());
+    return artifact;
+  }
+
+  // Publishes a checkpoint with a manifest and one image file.
+  PublishedArtifact Publish(Broker& broker, const std::string& transaction)
+  {
+    auto request = RequestFor(transaction);
+    *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+    const auto prepared = broker.HandleRequest(request);
+    EXPECT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+    const Path output(prepared.staged_checkpoint_directory().image_directory());
+    std::ofstream(output / "manifest.yaml") << "manifest";
+    std::ofstream(output / "pages.img") << "pages";
+    request.mutable_commit();
+    const auto committed = broker.HandleRequest(request);
+    EXPECT_TRUE(committed.has_commit_complete()) << committed.DebugString();
+    return committed.commit_complete().published_artifact();
+  }
+};
+
+TEST_F(BrokerFilesystemArtifactTest, CheckpointPublishesIntoTheStoreAndReturnsItsDescriptor)
+{
+  Broker broker(staging_, storage_);
+
+  const auto artifact = Publish(broker, "save");
+
+  EXPECT_EQ(artifact.store_id(), kStoreId);
+  EXPECT_EQ(artifact.artifact_handle(), kHandle);
+  EXPECT_EQ(artifact.storage().filesystem().directory(), Store().string());
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "manifest.yaml"));
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "pages.img"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, CommitIsRepeatableWithTheSameDescriptor)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+  const Path output(broker.HandleRequest(request).staged_checkpoint_directory().image_directory());
+  std::ofstream(output / "manifest.yaml") << "manifest";
+  request.mutable_commit();
+
+  const auto first = broker.HandleRequest(request);
+  const auto second = broker.HandleRequest(request);
+
+  ASSERT_TRUE(first.has_commit_complete()) << first.DebugString();
+  ASSERT_TRUE(second.has_commit_complete()) << second.DebugString();
+  EXPECT_EQ(second.commit_complete().published_artifact().artifact_handle(), kHandle);
+}
+
+TEST_F(BrokerFilesystemArtifactTest, StagedRestoreCopiesThePublication)
+{
+  Broker broker(staging_, storage_);
+  const auto artifact = Publish(broker, "save");
+  auto request = RequestFor("load");
+  *request.mutable_staged_restore()->mutable_artifact() = artifact;
+
+  const auto restored = broker.HandleRequest(request);
+
+  ASSERT_TRUE(restored.has_staged_restore_directory()) << restored.DebugString();
+  const Path image(restored.staged_restore_directory().image_directory());
+  EXPECT_NE(image, Store() / kHandle);
+  EXPECT_TRUE(fs::is_regular_file(image / "manifest.yaml"));
+  EXPECT_TRUE(fs::is_regular_file(image / "pages.img"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, MetadataStagesOnlyTheManifestAndEchoesTheDescriptor)
+{
+  Broker broker(staging_, storage_);
+  const auto artifact = Publish(broker, "save");
+  for (const bool by_target : {false, true}) {
+    SCOPED_TRACE(by_target);
+    auto request = RequestFor(by_target ? "lookup" : "metadata");
+    if (by_target)
+      *request.mutable_get_artifact_metadata()->mutable_target() = Target();
+    else
+      *request.mutable_get_artifact_metadata()->mutable_artifact() = artifact;
+
+    const auto response = broker.HandleRequest(request);
+
+    ASSERT_TRUE(response.has_get_artifact_metadata_complete()) << response.DebugString();
+    const auto& complete = response.get_artifact_metadata_complete();
+    EXPECT_EQ(complete.artifact().SerializeAsString(), artifact.SerializeAsString());
+    const Path manifest(complete.manifest_directory());
+    EXPECT_TRUE(fs::is_regular_file(manifest / "manifest.yaml"));
+    EXPECT_FALSE(fs::exists(manifest / "pages.img"));
+  }
+}
+
+TEST_F(BrokerFilesystemArtifactTest, MissingPublicationIsNotFound)
+{
+  Broker broker(staging_, storage_);
+  fs::create_directories(Store() / kHandle);
+
+  auto metadata = RequestFor("lookup");
+  *metadata.mutable_get_artifact_metadata()->mutable_target() = Target();
+  EXPECT_EQ(broker.HandleRequest(metadata).failure().code(), Failure::ARTIFACT_NOT_FOUND);
+
+  auto restore = RequestFor("load");
+  *restore.mutable_staged_restore()->mutable_artifact() = Artifact();
+  EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::ARTIFACT_NOT_FOUND);
+}
+
+TEST_F(BrokerFilesystemArtifactTest, RejectsADescriptorThatDoesNotNameAPublication)
+{
+  Broker broker(staging_, storage_);
+  for (const std::string handle : {"", "artifacts/content-uid", "artifacts/../containers/main",
+           "other/content-uid/containers/main", "/artifacts/content-uid/containers/main",
+           "artifacts/content-uid/containers/main/extra"}) {
+    SCOPED_TRACE(handle);
+    auto artifact = Artifact();
+    artifact.set_artifact_handle(handle);
+    auto request = RequestFor("load");
+    *request.mutable_staged_restore()->mutable_artifact() = artifact;
+    EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+  }
+}
+
+TEST_F(BrokerFilesystemArtifactTest, RejectsATargetWithoutASafeIdentity)
+{
+  Broker broker(staging_, storage_);
+  for (const auto& [uid, container] : std::vector<std::pair<std::string, std::string>>{
+           {"", "main"}, {"content-uid", ""}, {"../escape", "main"}, {"content-uid", "a/b"}}) {
+    SCOPED_TRACE(uid + ":" + container);
+    auto target = Target();
+    target.mutable_artifact()->set_artifact_uid(uid);
+    target.mutable_artifact()->set_container_name(container);
+    auto request = RequestFor("save");
+    *request.mutable_prepare_staged_checkpoint()->mutable_target() = target;
+    EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+  }
+  auto target = Target();
+  target.clear_store_id();
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = target;
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+}
+
+TEST_F(BrokerFilesystemArtifactTest, RefusesAStoreOutsideTheStorageRoot)
+{
+  Broker broker(staging_, storage_);
+  auto target = Target();
+  target.mutable_storage()->mutable_filesystem()->set_directory((staging_ / "elsewhere").string());
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = target;
+
+  const auto response = broker.HandleRequest(request);
+
+  EXPECT_TRUE(response.has_failure()) << response.DebugString();
+  EXPECT_FALSE(fs::exists(staging_ / "elsewhere"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, RefusesAnEngineOtherThanPosixCopy)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+  request.mutable_prepare_staged_checkpoint()->mutable_io_engine()->mutable_model_streamer();
+
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+}
+}  // namespace snapshot::pagebroker
