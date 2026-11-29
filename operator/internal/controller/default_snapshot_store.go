@@ -18,11 +18,7 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-const (
-	defaultS3CredentialsKey = "credentials"
-	defaultS3CABundleKey    = "ca.crt"
-	defaultStoreRetry       = 5 * time.Second
-)
+const defaultStoreRetry = 5 * time.Second
 
 // DefaultSnapshotStoreCreator creates the default store from the storage
 // configuration when the cluster has no store. If any store exists, it does
@@ -89,29 +85,20 @@ func defaultStoreFromConfig(name string, cfg storage.Config) *snapshotv1alpha1.S
 	case cfg.PVC != nil:
 		store.Spec.PVC = &snapshotv1alpha1.PVCStoreSpec{ClaimName: cfg.PVC.ClaimName}
 	case cfg.S3 != nil:
+		// An empty key is left to the CRD defaults.
 		s3 := &snapshotv1alpha1.S3StoreSpec{
 			Endpoint: cfg.S3.Endpoint, Region: cfg.S3.Region, Bucket: cfg.S3.Bucket, Prefix: cfg.S3.Prefix,
+			Addressing: cfg.S3.Addressing, AllowHTTP: cfg.S3.AllowHTTP,
 		}
-		if access := cfg.S3Access; access != nil {
-			s3.Addressing = access.Addressing
-			s3.AllowHTTP = access.AllowHTTP
-			if ref := access.CredentialsSecretRef; ref != nil && ref.Name != "" {
-				s3.CredentialsSecretRef = &snapshotv1alpha1.SecretKeyReference{Name: ref.Name, Key: keyOrDefault(ref.Key, defaultS3CredentialsKey)}
-			}
-			if ref := access.CABundleConfigMapRef; ref != nil && ref.Name != "" {
-				s3.CABundleConfigMapRef = &snapshotv1alpha1.ConfigMapKeyReference{Name: ref.Name, Key: keyOrDefault(ref.Key, defaultS3CABundleKey)}
-			}
+		if ref := cfg.S3.CredentialsSecretRef; ref != nil && ref.Name != "" {
+			s3.CredentialsSecretRef = &snapshotv1alpha1.SecretKeyReference{Name: ref.Name, Key: ref.Key}
+		}
+		if ref := cfg.S3.CABundleConfigMapRef; ref != nil && ref.Name != "" {
+			s3.CABundleConfigMapRef = &snapshotv1alpha1.ConfigMapKeyReference{Name: ref.Name, Key: ref.Key}
 		}
 		store.Spec.S3 = s3
 	default:
 		return nil
 	}
 	return store
-}
-
-func keyOrDefault(key, fallback string) string {
-	if key == "" {
-		return fallback
-	}
-	return key
 }

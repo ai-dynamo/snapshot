@@ -22,11 +22,13 @@ import (
 // StoreID hashes: PageBroker trusts the value rather than deriving it
 // itself, unlike the PVC backend's ComputeStoreID.
 type pageBrokerS3Config struct {
-	StoreID  string `json:"storeId"`
-	Endpoint string `json:"endpoint"`
-	Region   string `json:"region"`
-	Bucket   string `json:"bucket"`
-	Prefix   string `json:"prefix,omitempty"`
+	StoreID    string `json:"storeId"`
+	Endpoint   string `json:"endpoint"`
+	Region     string `json:"region"`
+	Bucket     string `json:"bucket"`
+	Prefix     string `json:"prefix,omitempty"`
+	Addressing string `json:"addressing,omitempty"`
+	AllowHTTP  bool   `json:"allowHttp,omitempty"`
 	pageBrokerS3Settings
 }
 
@@ -57,6 +59,8 @@ func ensurePageBrokerS3Config(ctx context.Context, c client.Client, namespace, n
 		Region:               s3.Region,
 		Bucket:               s3.Bucket,
 		Prefix:               s3.Prefix,
+		Addressing:           s3.Addressing,
+		AllowHTTP:            s3.AllowHTTP,
 		pageBrokerS3Settings: settings,
 	})
 	if err != nil {

@@ -69,14 +69,12 @@ func TestEnsurePageBrokerS3ConfigIsIdempotent(t *testing.T) {
 
 func TestEnsurePageBrokerS3ConfigWritesSettings(t *testing.T) {
 	c := fakeClient(t).Build()
-	s3 := storage.S3{Endpoint: "https://s3.example.com", Region: "us-east-1", Bucket: "snapshot-bucket"}
+	s3 := storage.S3{Endpoint: "https://s3.example.com", Region: "us-east-1", Bucket: "snapshot-bucket", Addressing: "path", AllowHTTP: true}
 	staging := uint64(60129542144)
 	active := uint64(4)
 	settings := pageBrokerS3Settings{
-		Addressing: "path",
-		AllowHTTP:  true,
-		CAFile:     "/etc/snapshot-s3-ca/ca.crt",
-		Limits:     &pageBrokerS3Limits{StagingBytes: &staging, ActiveTransactions: &active},
+		CAFile: "/etc/snapshot-s3-ca/ca.crt",
+		Limits: &pageBrokerS3Limits{StagingBytes: &staging, ActiveTransactions: &active},
 	}
 	require.NoError(t, ensurePageBrokerS3Config(t.Context(), c, "snapshot", "snapshot-pagebroker-storage-config", nil, s3, "store-v1-abc", settings))
 
