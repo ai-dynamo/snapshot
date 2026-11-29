@@ -199,6 +199,13 @@ commit-level history for each release is on its
   rejected field. It used to keep an empty status and retry without end. Create
   a new `SnapshotJob` with the template fixed.
 
+- A checkpoint no longer starts on a target container while another checkpoint
+  of that container runs. The node agent could start a second checkpoint of the
+  container when two `PodSnapshot` objects that name it were created in the same
+  second. It could also do so when a `PodSnapshot` was deleted during its
+  checkpoint and another one for that container was pending. Both checkpoints
+  could then fail with `CheckpointFailed`, and no snapshot was stored.
+
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
