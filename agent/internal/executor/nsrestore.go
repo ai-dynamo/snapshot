@@ -235,18 +235,9 @@ func executeRestore(
 	if err := criu.RemoveKdatCache("/"); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove CRIU's kernel cache from the restore target: %w", err))
 	}
-	hideLSM, err := criu.ExposeLSMForRestore(opts.LSMProfile, log)
+	criuPID, cleanup, prepare, restore, err := runCRIURestore(criuOpts, m, opts, log)
 	if err != nil {
-		return nil, 0, nil, failStep(StepRestoreCRIU, err)
-	}
-	defer func() {
-		if err := hideLSM(); err != nil {
-			log.Error(err, "failed to remove the LSM mounts for CRIU")
-		}
-	}()
-	criuPID, cleanup, prepare, restore, err := criu.ExecuteRestore(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
-	if err != nil {
-		return nil, 0, nil, failStep(StepRestoreCRIU, err)
+		return nil, 0, nil, err
 	}
 	restoredPID = int(criuPID)
 	// Cleanup runs after CUDA unlock. A cleanup-only failure is returned
@@ -339,6 +330,36 @@ func executeRestore(
 	// Retain aliases only once CUDA restore and unlock have also succeeded.
 	gpuMountsCommitted = true
 	return timings, restoredPID, nil, nil
+}
+
+var (
+	exposeLSMForRestoreFunc = criu.ExposeLSMForRestore
+	executeCRIURestoreFunc  = criu.ExecuteRestore
+)
+
+// runCRIURestore runs the CRIU restore with the restore target's LSM visible to
+// CRIU. The LSM undo is CRIU's pre-restore hook, and runs again on return in
+// case CRIU stopped before the hook.
+func runCRIURestore(
+	criuOpts *criurpc.CriuOpts,
+	m *types.CheckpointManifest,
+	opts RestoreOptions,
+	log logr.Logger,
+) (int32, func() error, time.Duration, time.Duration, error) {
+	hideLSM, err := exposeLSMForRestoreFunc(opts.LSMProfile, log)
+	if err != nil {
+		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
+	}
+	defer func() {
+		if err := hideLSM(); err != nil {
+			log.Error(err, "failed to remove the LSM mounts for CRIU")
+		}
+	}()
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, hideLSM, log)
+	if err != nil {
+		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
+	}
+	return pid, cleanup, prepare, restore, nil
 }
 
 func restoreCustomStorage(ctx context.Context, opts RestoreOptions, capturedPIDs, restorePIDs []int, log logr.Logger) error {
