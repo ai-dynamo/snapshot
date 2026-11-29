@@ -573,6 +573,13 @@ Response
 Broker::DirectRestore(const Request& request)
 {
   const auto& input = request.direct_restore();
+  if (input.has_artifact()) {
+    if (!input.artifact().storage().has_filesystem())
+      throw std::invalid_argument("direct restore requires a publication in a filesystem store");
+    const auto& engine = FilesystemArtifactEngine(input.has_io_engine() ? &input.io_engine() : nullptr);
+    engine.ValidateArtifact(input.artifact());
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(input.artifact()), engine, &input.artifact());
+  }
   const auto& engine = Engine(input.io_engine());
   return StageRestore(request, input.source(), engine);
 }

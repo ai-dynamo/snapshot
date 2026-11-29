@@ -97,7 +97,13 @@ message StagedRestoreRequest
 // Keeps the source open for direct reads. Does not create CPU staging files.
 message DirectRestoreRequest
 {
-  StorageBackend source = 1;
+  // Exactly one of source or artifact is required.
+  oneof selector
+  {
+    StorageBackend source = 1;       // Filesystem directory of a snapshot without a store binding.
+    PublishedArtifact artifact = 3;  // Publication in a filesystem store; an object store has no direct read.
+  }
+  // Required for source. Optional with artifact, where only POSIX copy applies.
   IOEngine io_engine = 2;
 }
 message PrepareStagedCheckpointRequest

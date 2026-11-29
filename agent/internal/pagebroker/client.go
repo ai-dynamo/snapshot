@@ -314,7 +314,10 @@ func stagedRestore(source string) isRequest_Command {
 }
 
 func directRestore(source string) isRequest_Command {
-	return &Request_DirectRestore{DirectRestore: &DirectRestoreRequest{Source: filesystem(source), IoEngine: posixCopy()}}
+	return &Request_DirectRestore{DirectRestore: &DirectRestoreRequest{
+		Selector: &DirectRestoreRequest_Source{Source: filesystem(source)},
+		IoEngine: posixCopy(),
+	}}
 }
 
 func prepareDirectCheckpoint(destination string) isRequest_Command {
