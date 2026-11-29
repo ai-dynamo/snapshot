@@ -153,10 +153,11 @@ spec:
                   endpoint:
                     description: |-
                       Endpoint is the S3-compatible service URL: an absolute http(s) URL with
-                      no path, query, fragment or userinfo.
+                      no path, query, fragment or userinfo. The host is a name, an IPv4
+                      address or a bracketed IPv6 address, and the port is a number.
                     maxLength: 2048
                     minLength: 1
-                    pattern: ^https?://[^/?#@]+$
+                    pattern: ^https?://(\[[0-9A-Fa-f:.]+\]|[^/?#@:\[\]]+)(:[0-9]{1,5})?$
                     type: string
                   prefix:
                     description: |-
