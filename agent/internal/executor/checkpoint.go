@@ -140,6 +140,9 @@ type CheckpointRequest struct {
 
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
+	// Storage is the resolved store of a bound capture. Nil leaves the store
+	// to PageBroker.
+	Storage *pagebroker.StorageBackend
 
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
 	// the dump while the workload is still suspended and still dumpable.
@@ -196,6 +199,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 				ArtifactUid:   req.ContentUID,
 				ContainerName: req.ContainerName,
 			},
+			Storage: req.Storage,
 		}
 	} else {
 		var err error
