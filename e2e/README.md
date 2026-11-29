@@ -52,7 +52,8 @@ a request cannot be parsed, the suite keeps its last count, or uses 6 slots if
 it has none yet. A suite waiting for a slot logs how the count was worked out.
 A suite that finds no slot in 175 minutes fails with a `No suite slot` error
 that names the suites holding the slots. A suite that
-cannot list the host namespaces runs without a slot and warns
+cannot list the host namespaces keeps waiting and tries again. A suite that is
+not allowed to list them runs without a slot and warns
 `Running without a suite slot`.
 
 To see the suites in line, oldest first, run this against the host cluster:
