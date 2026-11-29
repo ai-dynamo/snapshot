@@ -164,18 +164,13 @@ const (
 
 // ExposeLSMForRestore makes the restore target's LSM visible to CRIU for
 // lsmProfile: securityfs for AppArmor, then selinuxfs and a config file for
-// SELinux. The returned func removes both, runs once, and serves as CRIU's
-// pre-restore hook, where an error aborts the restore.
+// SELinux. The returned func removes them in reverse order, runs once, and
+// serves as CRIU's pre-restore hook, where an error aborts the restore.
 func ExposeLSMForRestore(lsmProfile string, log logr.Logger) (func() error, error) {
-	unmountSecurityFS, err := mountSecurityFSForCRIU(securityFSPath, lsmProfile, log)
-	if err != nil {
-		return nil, err
-	}
-	hideSELinux, err := exposeSELinuxForCRIU(lsmProfile, log)
-	if err != nil {
-		return nil, errors.Join(err, unmountSecurityFS())
-	}
-	return sync.OnceValue(func() error { return errors.Join(unmountSecurityFS(), hideSELinux()) }), nil
+	return fsutil.MountInOrder(
+		func() (func() error, error) { return mountSecurityFSForCRIU(securityFSPath, lsmProfile, log) },
+		func() (func() error, error) { return exposeSELinuxForCRIU(lsmProfile, log) },
+	)
 }
 
 // mountSecurityFSForCRIU mounts securityfs read-only where it is missing, so
@@ -243,16 +238,15 @@ func ExposeSELinuxForCheckpoint(log logr.Logger) error {
 // read-only tmpfs, and few images carry the config. The returned func removes
 // what exposeSELinux mounted or created, and is safe to call more than once.
 func exposeSELinux(fsPath, configDir string, log logr.Logger) (func() error, error) {
-	unmountFS, err := mountSELinuxFS(fsPath)
+	hide, err := fsutil.MountInOrder(
+		func() (func() error, error) { return mountSELinuxFS(fsPath) },
+		func() (func() error, error) { return fsutil.ProvideFile(configDir, selinuxConfigFilename) },
+	)
 	if err != nil {
 		return nil, err
 	}
-	removeConfig, err := fsutil.ProvideFile(configDir, selinuxConfigFilename)
-	if err != nil {
-		return nil, errors.Join(err, unmountFS())
-	}
 	log.V(1).Info("Made SELinux visible to CRIU", "selinuxfs", fsPath, "configDir", configDir)
-	return sync.OnceValue(func() error { return errors.Join(removeConfig(), unmountFS()) }), nil
+	return hide, nil
 }
 
 // mountSELinuxFS mounts selinuxfs at path unless it is already there

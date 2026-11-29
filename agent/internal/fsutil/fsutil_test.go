@@ -8,9 +8,59 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+// recordedStep returns a mount step that appends its mount and unmount to calls.
+func recordedStep(calls *[]string, name string, mountErr, unmountErr error) func() (func() error, error) {
+	return func() (func() error, error) {
+		*calls = append(*calls, "mount "+name)
+		if mountErr != nil {
+			return nil, mountErr
+		}
+		return func() error {
+			*calls = append(*calls, "unmount "+name)
+			return unmountErr
+		}, nil
+	}
+}
+
+func TestMountInOrderUndoesInReverseOnce(t *testing.T) {
+	var calls []string
+	errA, errB := errors.New("unmount a"), errors.New("unmount b")
+	undo, err := MountInOrder(recordedStep(&calls, "a", nil, errA), recordedStep(&calls, "b", nil, errB))
+	if err != nil {
+		t.Fatalf("MountInOrder: %v", err)
+	}
+	first := undo()
+	if !errors.Is(first, errA) || !errors.Is(first, errB) {
+		t.Fatalf("undo = %v, want both unmount errors", first)
+	}
+	if second := undo(); !errors.Is(second, first) {
+		t.Fatalf("second undo = %v, want the first result %v", second, first)
+	}
+	if want := []string{"mount a", "mount b", "unmount b", "unmount a"}; !slices.Equal(calls, want) {
+		t.Fatalf("calls = %q, want %q", calls, want)
+	}
+}
+
+func TestMountInOrderUndoesEarlierStepsOnFailure(t *testing.T) {
+	var calls []string
+	errA, errB := errors.New("unmount a"), errors.New("mount b")
+	undo, err := MountInOrder(
+		recordedStep(&calls, "a", nil, errA),
+		recordedStep(&calls, "b", errB, nil),
+		recordedStep(&calls, "c", nil, nil),
+	)
+	if undo != nil || !errors.Is(err, errB) || !errors.Is(err, errA) {
+		t.Fatalf("MountInOrder returned an undo: %t, err %v; want no undo and both errors", undo != nil, err)
+	}
+	if want := []string{"mount a", "mount b", "unmount a"}; !slices.Equal(calls, want) {
+		t.Fatalf("calls = %q, want %q", calls, want)
+	}
+}
 
 func TestEnsureDir(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "new")

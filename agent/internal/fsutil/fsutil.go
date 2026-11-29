@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
@@ -20,6 +21,28 @@ func Mount(source, target, fstype string, flags uintptr, data string) (func() er
 		return nil, fmt.Errorf("mount %s at %s: %w", fstype, target, err)
 	}
 	return func() error { return Detach(target) }, nil
+}
+
+// MountInOrder runs each mount step in order and returns one func that undoes
+// them all in reverse order, runs once, and joins their errors. If a step
+// fails, MountInOrder undoes the steps before it.
+func MountInOrder(steps ...func() (func() error, error)) (func() error, error) {
+	var undos []func() error
+	undoAll := func() error {
+		errs := make([]error, 0, len(undos))
+		for i := len(undos) - 1; i >= 0; i-- {
+			errs = append(errs, undos[i]())
+		}
+		return errors.Join(errs...)
+	}
+	for _, step := range steps {
+		undo, err := step()
+		if err != nil {
+			return nil, errors.Join(err, undoAll())
+		}
+		undos = append(undos, undo)
+	}
+	return sync.OnceValue(undoAll), nil
 }
 
 // Detach lazily unmounts path.
