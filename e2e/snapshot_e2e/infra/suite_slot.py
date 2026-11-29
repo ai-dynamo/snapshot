@@ -53,7 +53,6 @@ SETTLE_SECONDS = 5
 POLL_SECONDS = 20
 LIMIT_REFRESH_SECONDS = 60
 REPORT_SECONDS = 60
-API_ERROR_POLLS = 3
 REQUEST_TIMEOUT_SECONDS = 60
 DEFAULT_TIMEOUT_MINUTES = 175
 # The chart's default agent and PageBroker requests (10 CPUs, 33 GiB) plus the
@@ -227,19 +226,16 @@ def wait(identity: str, timeout_minutes: int) -> int:
     deadline = time.monotonic() + timeout_minutes * 60
     limit: Limit | None = None
     refreshed_at = reported_at = float("-inf")
-    errors = 0
     held_by: list[str] = []
     while True:
         try:
             names = queue()
         except API_ERRORS as exc:
-            errors += 1
-            forbidden = isinstance(exc, ApiException) and exc.status == 403
-            if forbidden or errors >= API_ERROR_POLLS:
+            if isinstance(exc, ApiException) and exc.status == 403:
                 return run_without_slot(exc)
+            # An outage reaches every waiting suite, so giving up here starts them all at once.
             log(f"Could not list the suite slots, retrying: {describe(exc)}")
         else:
-            errors = 0
             if limit is None or time.monotonic() - refreshed_at >= LIMIT_REFRESH_SECONDS:
                 limit, refreshed_at = refresh_limit(limit, set(names)), time.monotonic()
             held_by = names[: limit.value]
