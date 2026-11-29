@@ -11,16 +11,17 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // checkPVC runs every step through a handle confined to the claim, so a
 // symbolic link in the claim cannot send a write outside it.
 func checkPVC(ctx context.Context, clusterID string, store PVC) error {
-	base := path.Clean("/" + store.BasePath)
-	if strings.Contains(base, "..") {
+	if slices.Contains(strings.Split(store.BasePath, "/"), "..") {
 		return &Failure{Err: fmt.Errorf("base path %q leaves the claim", store.BasePath)}
 	}
+	base := path.Clean("/" + store.BasePath)
 	directory := filepath.Join(filepath.FromSlash(strings.TrimPrefix(base, "/")), artifactsDirectory)
 	file := filepath.Join(directory, accessCheckName(clusterID))
 

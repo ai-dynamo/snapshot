@@ -70,7 +70,15 @@ func TestPVCCheckFailsOnAMountThatIsNotThere(t *testing.T) {
 
 func TestPVCCheckRefusesABasePathThatLeavesTheClaim(t *testing.T) {
 	err := Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: &PVC{MountPath: t.TempDir(), BasePath: "/a/../../b"}})
-	assert.NoError(t, err, "path.Clean keeps a rooted path inside the claim")
+	var failure *Failure
+	require.ErrorAs(t, err, &failure)
+	assert.Contains(t, failure.Error(), "leaves the claim")
+}
+
+func TestPVCCheckAcceptsADirectoryNameWithTwoDots(t *testing.T) {
+	mount := t.TempDir()
+	err := Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: &PVC{MountPath: mount, BasePath: "/team..a"}})
+	require.NoError(t, err)
 }
 
 func TestPVCCheckStopsOnACancelledContext(t *testing.T) {
