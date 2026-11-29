@@ -153,13 +153,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		logger.V(1).Info("Another work order owns this source pod", "pod", pod.Name, "owner", chosen)
 		return nil
 	}
-	// The order that chose this work order can change under a running capture: creation times
-	// have one-second resolution, so a work order created later in the same second can sort
-	// first, and a deleted owner leaves the order while its dump still runs. A second dump of a
-	// container that is being dumped fails, and usually fails the first one with it, so the claim
-	// keeps the container with the work order that is acting on it until that reconcile ends. The
-	// claim names the container, not the pod: it does not hold back a work order that the order
-	// lets through for another container of the pod.
+	// The choice above can change while a dump runs, and two dumps of one container fail both.
 	claim := string(pod.UID) + "/" + containerName
 	if holder, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
 		logger.V(1).Info("Another work order is checkpointing this target container",

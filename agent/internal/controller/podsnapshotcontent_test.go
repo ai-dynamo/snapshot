@@ -667,9 +667,8 @@ func TestReconcileCapture_OlderWorkOrderOwnsTheSourcePod(t *testing.T) {
 	assert.Empty(t, getContent(t, w, newer.Name).Status.Conditions)
 }
 
-// TestReconcileCapture_RunningCaptureKeepsItsSourceContainer pins one dump per source container
-// while a dump runs. The oldest-first order can change under it, and the work order that then
-// sorts first for the same container must wait: only one work order may dump a container at a time.
+// TestReconcileCapture_RunningCaptureKeepsItsSourceContainer proves that a work order which comes
+// to sort first while a dump runs waits: one dump per container at a time.
 func TestReconcileCapture_RunningCaptureKeepsItsSourceContainer(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -747,10 +746,8 @@ func TestReconcileCapture_RunningCaptureKeepsItsSourceContainer(t *testing.T) {
 	}
 }
 
-// TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer pins how long the claim lasts.
-// The checkpoint deadline cancels the capture's context, but a CRIU dump takes no context and
-// runs on. The claim ends with the reconcile, not with the deadline, so no second dump starts on
-// a process tree that the first dump still holds.
+// TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer proves the claim lasts as long as
+// the dump, which runs on past the checkpoint deadline.
 func TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer(t *testing.T) {
 	overrun := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
 	overrun.CreationTimestamp = metav1.Unix(1000, 0)
@@ -807,10 +804,8 @@ func TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer(t *testing.
 	assert.Equal(t, []string{string(overrun.UID), string(waiting.UID)}, dumps())
 }
 
-// TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep pins where the claim is
-// taken: above the unstick sweep. A non-target container fails while the dump runs, and the work
-// order that then sorts first for the same container would SIGKILL every running container of the
-// pod, the one that is being dumped included.
+// TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep proves the claim is taken
+// above the unstick sweep, which would SIGKILL the container that is being dumped.
 func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *testing.T) {
 	capturing := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
 	capturing.CreationTimestamp = metav1.Unix(1000, 0)
@@ -843,8 +838,7 @@ func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *t
 		Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"},
 	}
 	require.NoError(t, w.client.Status().Update(context.Background(), failed))
-	// PID 0 → ResolveContainer errors → a sweep that runs records its containers and sends no
-	// real signal.
+	// PID 0 → ResolveContainer errors → a sweep records its containers and sends no real signal.
 	rt.mu.Lock()
 	rt.resolveContainerPID = 0
 	resolvedByTheCapture := len(rt.resolvedContainerIDs)
@@ -871,10 +865,8 @@ func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *t
 	require.NoError(t, <-done)
 }
 
-// TestReconcileCapture_RunningCaptureHoldsOnlyItsSourceContainer pins the scope of the claim: one
-// container of one pod. A work order that the order lets through for another container starts its
-// dump while the first one runs. Two work orders for two containers of one pod are not a supported
-// pair: the test promises nothing about them, it keeps the claim from changing what they do.
+// TestReconcileCapture_RunningCaptureHoldsOnlyItsSourceContainer proves the claim covers one
+// container: a work order for another container of the pod is not held back.
 func TestReconcileCapture_RunningCaptureHoldsOnlyItsSourceContainer(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -951,10 +943,8 @@ func TestReconcileCapture_RunningCaptureHoldsOnlyItsSourceContainer(t *testing.T
 	}
 }
 
-// TestReconcileCapture_EndedCaptureFreesItsSourceContainer pins the release of the source
-// container when a capture ends without a recorded checkpoint. The claim is in memory, so a
-// container that stayed claimed would keep every later work order that names it waiting until the
-// agent restarts.
+// TestReconcileCapture_EndedCaptureFreesItsSourceContainer proves a capture that ends without a
+// recorded checkpoint frees its container, so later work orders do not wait for an agent restart.
 func TestReconcileCapture_EndedCaptureFreesItsSourceContainer(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -1006,8 +996,7 @@ func TestReconcileCapture_EndedCaptureFreesItsSourceContainer(t *testing.T) {
 			w.processCaptureQueueItem(context.Background(), name)
 			require.Equal(t, []string{string(first.UID)}, dumped)
 
-			// Created in the same second with a name that sorts first, so the order gives it
-			// the pod whatever state the first work order is in. Only a claim could stop it.
+			// Same second, a name that sorts first: only a leftover claim could stop it.
 			next := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
 			next.CreationTimestamp = first.CreationTimestamp
 			require.NoError(t, w.client.Create(context.Background(), next))
