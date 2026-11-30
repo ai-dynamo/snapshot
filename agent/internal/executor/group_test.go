@@ -442,6 +442,65 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonDeadlineExceeded})
 }
 
+// The other members learn of a member's failure before its PageBroker abort,
+// which can take pageBrokerAbortTimeout.
+func TestGroupCheckpointFailsTheAttemptBeforeItReleasesTheDump(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	// PageBroker answers a request only once the test has read it.
+	requests := make(chan string)
+	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+		return nil, failStep(StepDumpCRIU, errors.New("the dump failed"))
+	})
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	returned := make(chan error, 1)
+	go func() {
+		_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+		returned <- err
+	}()
+
+	require.Equal(t, "prepare", <-requests)
+	assertPeerStoppedByTheFailure(t, peerEnded)
+	assert.Equal(t, "abort", <-requests)
+	err := <-returned
+	assert.Equal(t, StepDumpCRIU, StepOf(err), "%v", err)
+}
+
+// The other members learn of a member's failure before its cleanup, which
+// unmounts from the placeholder and then aborts its PageBroker restore.
+func TestGroupRestoreFailsTheAttemptBeforeItsCleanup(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer,
+		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+	// PageBroker answers a request, and the mounter unmounts, only once the
+	// test has read the step.
+	steps := make(chan string)
+	socket := recordCheckpointStaging(t, t.TempDir(), steps)
+	req := RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+	}
+	returned := make(chan error, 1)
+	go func() {
+		_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req,
+			&stagingFailsMounter{cleanupMounter{events: steps}})
+		returned <- err
+	}()
+
+	require.Equal(t, "staged restore", <-steps)
+	assertPeerStoppedByTheFailure(t, peerEnded)
+	assert.Equal(t, []string{"unmount bundle", "abort"}, []string{<-steps, <-steps})
+	err := <-returned
+	assert.Equal(t, StepMountRestoreSource, StepOf(err), "%v", err)
+}
+
 func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -697,6 +756,20 @@ func holdPeer(t *testing.T, reached, returned <-chan struct{}, letGo chan<- stru
 	close(letGo)
 }
 
+// assertPeerStoppedByTheFailure checks that the peer's part ends, stopped by
+// the member's failure, while the member's next cleanup step waits for the
+// test. It does not stop the test, which then lets that step go.
+func assertPeerStoppedByTheFailure(t *testing.T, peerEnded <-chan peerOutcome) {
+	t.Helper()
+	select {
+	case outcome := <-peerEnded:
+		assert.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed})
+	// Well inside the deadlines of the test's PageBroker.
+	case <-time.After(2 * time.Second):
+		t.Error("the member's failure did not reach the peer before its cleanup")
+	}
+}
+
 // received closes steps, once nothing sends on it any more, and returns what
 // it holds.
 func received(steps chan string) []string {
@@ -717,8 +790,8 @@ func serveCheckpointStaging(t *testing.T, staging string) string {
 }
 
 // recordCheckpointStaging is serveCheckpointStaging, which also sends on
-// requests, unless it is nil, what each request asks for: prepare, staged
-// restore, commit or abort.
+// requests, unless it is nil, what each request asks for, before it answers
+// it: prepare, staged restore, commit or abort.
 func recordCheckpointStaging(t *testing.T, staging string, requests chan<- string) string {
 	t.Helper()
 	listener := listenPageBroker(t)
@@ -827,6 +900,14 @@ func (stoppingMounter) MountArtifact(context.Context, nsmount.MountPoint, string
 
 func (stoppingMounter) MountPageBroker(context.Context, nsmount.MountPoint, string) (nsmount.MountPoint, error) {
 	return nil, errors.New("not reached")
+}
+
+// stagingFailsMounter mounts the bundle as cleanupMounter does, then fails to
+// mount the staging that PageBroker prepared.
+type stagingFailsMounter struct{ cleanupMounter }
+
+func (*stagingFailsMounter) MountPageBroker(context.Context, nsmount.MountPoint, string) (nsmount.MountPoint, error) {
+	return nil, errors.New("the staging mount failed")
 }
 
 func groupTestContext(t *testing.T) context.Context {
