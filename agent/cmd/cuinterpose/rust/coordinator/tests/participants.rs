@@ -1257,7 +1257,7 @@ fn relay_failure_fails_the_session_before_and_after_the_attempt_commits() {
 }
 
 #[test]
-fn session_arguments_are_all_or_nothing() {
+fn session_arguments_are_all_or_nothing_and_in_range() {
     let harness = Harness::new();
     let dir = harness.directory.path().to_str().unwrap();
     let inspect = ["--inspect", "--socket-dir", dir, "--process", "1"];
@@ -1271,7 +1271,8 @@ fn session_arguments_are_all_or_nothing() {
         "--deadline",
         "1",
     ];
-    let cases: [(Vec<&str>, &[&str]); 4] = [
+    let deadline = |value| [&inspect[..], &session[..7], &[value]].concat();
+    let cases: [(Vec<&str>, &[&str]); 8] = [
         ([&inspect[..], &["--rank", "1"]].concat(), &["--session-fd"]),
         (
             [&inspect[..], &session[..2]].concat(),
@@ -1292,6 +1293,24 @@ fn session_arguments_are_all_or_nothing() {
             [&inspect[..], &session[..]].concat(),
             &["--session-fd 0 is not a socket"],
         ),
+        (
+            [&inspect[..], &["--session-fd=-1"], &session[2..]].concat(),
+            &["invalid value '-1' for '--session-fd <SESSION_FD>'"],
+        ),
+        // A deadline that fits no Duration, one that fits no system time, and one that
+        // fits only without the relay's wait past it.
+        (
+            deadline("18446744073709551616"),
+            &["invalid value '18446744073709551616' for '--deadline <DEADLINE>'"],
+        ),
+        (
+            deadline("18446744073709551615"),
+            &["invalid value '18446744073709551615' for '--deadline <DEADLINE>'"],
+        ),
+        (
+            deadline("9223372036854775807"),
+            &["invalid value '9223372036854775807' for '--deadline <DEADLINE>'"],
+        ),
     ];
     for (args, errors) in cases {
         let (status, stderr) = Coordinator::spawn(
@@ -1300,6 +1319,7 @@ fn session_arguments_are_all_or_nothing() {
         )
         .finish();
         assert!(!status.success(), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
         for error in errors {
             assert!(
                 stderr.contains(error),

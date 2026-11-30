@@ -157,7 +157,7 @@ pub trait Pod {
 /// The coordinator fails the session at the deadline by its own clock, which may run
 /// behind this one, and an agent that cannot reach the coordinator ends the session
 /// itself 5 seconds past the deadline, so the session ends well within this.
-const END_WAIT: Duration = Duration::from_secs(60);
+pub const END_WAIT: Duration = Duration::from_secs(60);
 
 /// This relay's place in the group, as its agent passes it.
 pub struct Group {
