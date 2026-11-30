@@ -96,10 +96,10 @@ func TestUnmountShmForCRIU(t *testing.T) {
 func TestDescribeShmHolders(t *testing.T) {
 	const secretArgument = "--token=do-not-report"
 	testCases := []struct {
-		name         string
-		emptyCmdline bool
-		arrange      func(t *testing.T, processDir string)
-		want         string
+		name          string
+		emptyArgvZero bool
+		arrange       func(t *testing.T, processDir string)
+		want          string
 	}{
 		{
 			name: "deleted file descriptor",
@@ -150,20 +150,39 @@ func TestDescribeShmHolders(t *testing.T) {
 			want: "none identified",
 		},
 		{
-			name:         "missing command name",
-			emptyCmdline: true,
+			name:          "missing executable identity never falls back to arguments",
+			emptyArgvZero: true,
 			arrange: func(t *testing.T, processDir string) {
+				if err := os.Remove(filepath.Join(processDir, "exe")); err != nil {
+					t.Fatal(err)
+				}
 				addShmFD(t, processDir, "3", "/dev/shm/ipc")
 			},
 			want: `pid 20 "unknown" (fd)`,
+		},
+		{
+			name:          "comm is the fallback executable identity",
+			emptyArgvZero: true,
+			arrange: func(t *testing.T, processDir string) {
+				if err := os.Remove(filepath.Join(processDir, "exe")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(processDir, "comm"), []byte("worker-from-comm\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				addShmFD(t, processDir, "3", "/dev/shm/ipc")
+			},
+			want: `pid 20 "worker-from-comm" (fd)`,
 		},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			procRoot := t.TempDir()
 			cmdline := "/usr/bin/worker\x00" + secretArgument + "\x00"
-			if tc.emptyCmdline {
-				cmdline = ""
+			if tc.emptyArgvZero {
+				// ReadProcessDetails flattens this to secretArgument. Diagnostics
+				// must still get the name from exe/comm or report unknown.
+				cmdline = "\x00" + secretArgument + "\x00"
 			}
 			processDir := writeShmProcess(t, procRoot, 20, cmdline)
 			tc.arrange(t, processDir)
@@ -212,8 +231,17 @@ func TestDescribeShmHoldersSkipsUnusableProcessEntries(t *testing.T) {
 }
 
 func TestShmExecutableNameIsBounded(t *testing.T) {
+	procRoot := t.TempDir()
+	processDir := writeShmProcess(t, procRoot, 20, "\x00--secret\x00")
+	if err := os.Remove(filepath.Join(processDir, "exe")); err != nil {
+		t.Fatal(err)
+	}
 	name := strings.Repeat("x", 100)
-	got := shmExecutableName("/usr/bin/" + name + " --secret")
+	if err := os.Symlink("/usr/bin/"+name, filepath.Join(processDir, "exe")); err != nil {
+		t.Fatal(err)
+	}
+
+	got := shmExecutableName(procRoot, 20)
 	if strings.Contains(got, name) || strings.Contains(got, "--secret") {
 		t.Fatalf("executable name was not bounded or leaked arguments: %q", got)
 	}
@@ -236,6 +264,9 @@ func writeShmProcess(t *testing.T, procRoot string, pid int, cmdline string) str
 		if err := os.WriteFile(filepath.Join(processDir, "cmdline"), []byte(cmdline), 0600); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.Symlink("/usr/bin/worker", filepath.Join(processDir, "exe")); err != nil {
+		t.Fatal(err)
 	}
 	return processDir
 }

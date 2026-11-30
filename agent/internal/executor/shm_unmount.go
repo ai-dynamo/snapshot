@@ -74,7 +74,7 @@ func describeShmHolders(procRoot, shmPath string) string {
 		}
 		holders = append(holders, shmHolder{
 			pid:        process.ObservedPID,
-			executable: shmExecutableName(process.Cmdline),
+			executable: shmExecutableName(procRoot, process.ObservedPID),
 			references: references,
 		})
 	}
@@ -156,17 +156,25 @@ func pathOnMount(path, mountPath string) bool {
 	return path == mountPath || strings.HasPrefix(path, mountPath+"/")
 }
 
-// shmExecutableName keeps diagnostics free of command-line arguments, which
-// can contain credentials and would otherwise be copied into conditions.
-func shmExecutableName(cmdline string) string {
-	fields := strings.Fields(cmdline)
-	if len(fields) == 0 {
-		return "unknown"
+// shmExecutableName identifies a process without trusting argv: argv[0] is a
+// convention, not the executable identity, and can itself contain secrets.
+func shmExecutableName(procRoot string, pid int) string {
+	processDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	if target, err := os.Readlink(filepath.Join(processDir, "exe")); err == nil {
+		target = strings.TrimSuffix(target, " (deleted)")
+		if name := filepath.Base(target); name != "" && name != "." && name != string(filepath.Separator) {
+			return boundShmExecutableName(name)
+		}
 	}
-	name := filepath.Base(fields[0])
-	if name == "" || name == "." || name == string(filepath.Separator) {
-		return "unknown"
+	if data, err := os.ReadFile(filepath.Join(processDir, "comm")); err == nil {
+		if name := strings.TrimSpace(string(data)); name != "" {
+			return boundShmExecutableName(name)
+		}
 	}
+	return "unknown"
+}
+
+func boundShmExecutableName(name string) string {
 	if len(name) > maxShmExecutableSize {
 		name = name[:maxShmExecutableSize] + "..."
 	}
