@@ -33,7 +33,6 @@ enum Request<'a> {
     },
     Fail {
         id: u64,
-        reason: &'a str,
     },
 }
 
@@ -106,10 +105,11 @@ impl Session {
         Ok(())
     }
 
-    /// End the attempt for every member. `reason` must be a condition reason.
-    pub fn fail(&mut self, reason: &str) -> Result<()> {
-        let id = self.send(|id| Request::Fail { id, reason })?;
-        self.answer(id, reason)?;
+    /// End the attempt for every member. The agent chooses the reason from the attempt's
+    /// state.
+    pub fn fail(&mut self) -> Result<()> {
+        let id = self.send(|id| Request::Fail { id })?;
+        self.answer(id, "fail")?;
         Ok(())
     }
 

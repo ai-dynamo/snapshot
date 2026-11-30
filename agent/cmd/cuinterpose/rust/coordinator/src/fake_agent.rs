@@ -15,7 +15,13 @@ use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// The reason that a relay's `fail` ends the session with. The agent chooses it from the
+/// attempt's state, which the fake does not track.
+pub const FAILED: &str = "MemberFailed";
+
+/// As the agent does, the fake refuses a field that no operation uses.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Request {
     op: String,
     id: u64,
@@ -25,8 +31,6 @@ struct Request {
     value: Option<Vec<u8>>,
     #[serde(default)]
     wait_ms: u64,
-    #[serde(default)]
-    reason: String,
 }
 
 #[derive(Serialize)]
@@ -48,8 +52,8 @@ struct Session {
     inserted: Vec<String>,
     /// The reason the session failed, once it has.
     failed: Option<String>,
-    /// Every `fail` request, with the rank that sent it.
-    fails: Vec<(Rank, String)>,
+    /// The rank that sent each `fail` request.
+    fails: Vec<Rank>,
 }
 
 #[derive(Default)]
@@ -91,8 +95,8 @@ impl FakeAgent {
         });
     }
 
-    /// The `fail` requests so far, by rank.
-    pub fn fails(&self) -> Vec<(Rank, String)> {
+    /// The rank that sent each `fail` request so far.
+    pub fn fails(&self) -> Vec<Rank> {
         self.session.0.lock().unwrap().fails.clone()
     }
 
@@ -139,11 +143,11 @@ fn serve(session: &(Mutex<Session>, Condvar), rank: Rank, request: Request) -> R
             },
         };
     if request.op == "fail" {
-        session.fails.push((rank, request.reason.clone()));
+        session.fails.push(rank);
         if let Some(reason) = &session.failed {
             return answer(Err("ABORTED"), Some(reason.clone()));
         }
-        session.failed = Some(request.reason);
+        session.failed = Some(FAILED.to_owned());
         changed.notify_all();
         return answer(Ok(None), None);
     }
