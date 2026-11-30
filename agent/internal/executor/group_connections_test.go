@@ -176,3 +176,27 @@ func TestAwaitPeersAbortsTheRestoreWhenTheAgentIsGone(t *testing.T) {
 		t.Fatal("awaitPeers = nil, want an error when the agent is gone")
 	}
 }
+
+func TestCheckPodNetworkRefusesAHostNetworkPodThatKeepsConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		hostNetwork, keepsConnections bool
+		want                          string
+	}{
+		{name: "a Pod on the Pod network", keepsConnections: true},
+		{name: "a hostNetwork Pod that keeps no TCP connection", hostNetwork: true},
+		{
+			name: "a hostNetwork Pod that keeps its TCP connections", hostNetwork: true, keepsConnections: true,
+			want: "the source Pod sets hostNetwork, and a pod group does not keep the TCP connections " +
+				"of a hostNetwork Pod: run it on the Pod network, without hostNetwork",
+		},
+	} {
+		got := ""
+		if err := checkPodNetwork("the source Pod", tc.hostNetwork, tc.keepsConnections); err != nil {
+			got = err.Error()
+		}
+		if got != tc.want {
+			t.Errorf("%s: checkPodNetwork = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

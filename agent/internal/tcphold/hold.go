@@ -22,6 +22,9 @@
 // sends one batch. Install sends the table with the first elements of its set
 // in one batch, and the other elements in batches of their own, so an Install
 // that fails may leave part of a hold, which Lift removes.
+//
+// The agent keeps no connection of a hostNetwork Pod, so the network namespace
+// of a hold is the Pod's own, never the node's.
 package tcphold
 
 import (

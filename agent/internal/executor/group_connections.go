@@ -106,9 +106,14 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 // checkKeptConnections refuses, before g's attempt commits, a restore that
 // could not keep its connections to g's other members: one whose IP map moves
 // two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one where the network namespace of the
-// placeholder pid cannot hold them.
-func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string, pid int) error {
+// kept its established connections, one into a hostNetwork Pod or one where
+// the network namespace of the placeholder pid cannot hold them.
+func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string, hostNetwork bool,
+	pid int,
+) error {
+	if err := checkPodNetwork("the restore Pod", hostNetwork, manifest.CRIUDump.CRIU.TcpEstablished); err != nil {
+		return err
+	}
 	if _, _, err := groupIPMaps(g, manifest, targetPodIP); err != nil {
 		return err
 	}
@@ -116,6 +121,23 @@ func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, t
 		return nil
 	}
 	return tcphold.Check(pid)
+}
+
+// checkPodNetwork refuses a member whose Pod, which pod names, uses hostNetwork
+// when the member keeps its TCP connections. Such a Pod's network namespace is
+// the node's. A hold there would sit in the node's firewall, where it could drop
+// another program's packets with the same addresses and ports, under a name
+// that every member of the attempt on that node shares. The node's IP is every
+// hostNetwork Pod's, so a connection to a peer's IP need not reach the peer.
+// CRIU's dump locks the connections it keeps in the Pod's network namespace as
+// well, and leaves them locked once the dump succeeds, so the capture would
+// leave rules in the node's firewall too.
+func checkPodNetwork(pod string, hostNetwork, keepsConnections bool) error {
+	if !hostNetwork || !keepsConnections {
+		return nil
+	}
+	return fmt.Errorf("%s sets hostNetwork, and a pod group does not keep the TCP connections of a hostNetwork Pod: "+
+		"run it on the Pod network, without hostNetwork", pod)
 }
 
 // groupIPMaps returns peers, which maps the IPs g's other members had at
