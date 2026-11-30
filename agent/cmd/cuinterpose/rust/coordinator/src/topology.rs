@@ -5,8 +5,7 @@ use anyhow::Result;
 use anyhow::{Context, bail, ensure};
 use cudarc::driver::sys::{CUmemAllocationHandleType, CUmemAllocationType, CUmemLocationType};
 use cuinterpose_protocol::{
-    AllocationId, AllocationReference, BindingSource, Manifest, MemoryLocation, NamespacePid,
-    Record,
+    AllocationId, AllocationReference, BindingSource, MemoryLocation, Record,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,24 +16,27 @@ const EXPORTS: [u64; 2] = [
     CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_FABRIC.0 as u64,
 ];
 
-pub struct AllocationSummary {
+pub struct AllocationSummary<P> {
+    /// The reference by which the creator names the allocation.
     pub reference: AllocationReference,
+    creator: P,
     pub size: u64,
     pub shared: bool,
     /// Any holder granted another GPU access.
     pub peer_access_granted: bool,
-    pub owner_pid: NamespacePid,
-    pub holders: BTreeSet<NamespacePid>,
+    pub owner: P,
+    pub holders: BTreeSet<P>,
     location: MemoryLocation,
 }
 
-impl AllocationSummary {
+impl<P> AllocationSummary<P> {
     pub fn uses_host_carrier(&self) -> bool {
         self.shared || self.peer_access_granted
     }
 }
-struct Multicast {
+struct Multicast<P> {
     reference: AllocationReference,
+    creator: P,
     size: u64,
     handle_types: u64,
     flags: u64,
@@ -45,19 +47,28 @@ struct Multicast {
 /// Collect definitions, local holder anchors, device attachments and bindings without
 /// requiring references to appear after their definitions. Then check references,
 /// bounds and group completeness against the collected state without changing it.
-pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
-    let mut allocations: BTreeMap<AllocationId, AllocationSummary> = BTreeMap::new();
-    let mut multicasts: BTreeMap<AllocationId, Multicast> = BTreeMap::new();
+///
+/// Records name processes by PID in their own namespace, so `resolve` returns what a
+/// participant names by a reference: the reference by which the creator names it, and the
+/// creator. Messages name each participant by `name`.
+pub fn validate<P: Copy + Ord>(
+    participants: &BTreeMap<P, Vec<Record>>,
+    resolve: impl Fn(P, &AllocationReference) -> (AllocationReference, P),
+    name: impl Fn(P) -> String,
+) -> Result<Vec<AllocationSummary<P>>> {
+    let mut allocations: BTreeMap<AllocationId, AllocationSummary<P>> = BTreeMap::new();
+    let mut multicasts: BTreeMap<AllocationId, Multicast<P>> = BTreeMap::new();
     let mut anchors = BTreeSet::new();
     // CUDA device ordinals are local to each process, so each device must be attached
     // and bound in the same participant.
-    let mut devices: BTreeMap<AllocationId, BTreeSet<(NamespacePid, i32)>> = BTreeMap::new();
+    let mut devices: BTreeMap<AllocationId, BTreeSet<(P, i32)>> = BTreeMap::new();
     let mut bindings = BTreeSet::new();
     if participants.is_empty() {
         bail!("topology validate failed: no participants");
     }
-    for (namespace_pid, participant) in participants {
-        for record in participant {
+    for (&process, records) in participants {
+        let participant = name(process);
+        for record in records {
             match record {
                 Record::Allocation {
                     allocation,
@@ -69,6 +80,7 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                     location,
                     virtual_allocation_handle_count,
                 } => {
+                    let (allocation, creator) = resolve(process, allocation);
                     ensure!(
                         *allocation_type
                             == CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED as u32
@@ -77,45 +89,47 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                                 CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA as u32,
                             ]
                             .contains(&location.location_type),
-                        "participant {namespace_pid}: unsupported allocation properties for {allocation:?}: allocation_type={allocation_type}, location={location:?}"
+                        "participant {participant}: unsupported allocation properties for {allocation:?}: allocation_type={allocation_type}, location={location:?}"
                     );
                     ensure!(
-                        participants.contains_key(&allocation.creator_pid),
-                        "participant {namespace_pid}: missing creator participant for {allocation:?}"
+                        participants.contains_key(&creator),
+                        "participant {participant}: missing creator participant for {allocation:?}"
                     );
                     ensure!(
                         *size > 0,
-                        "participant {namespace_pid}: invalid allocation extent for {allocation:?}"
+                        "participant {participant}: invalid allocation extent for {allocation:?}"
                     );
                     // Creators may be nonexportable. CUDA reports no handle types on imports.
                     let known_handle_types =
                         *handle_types == 0 || EXPORTS.contains(&u64::from(*handle_types));
-                    if allocation.creator_pid == *namespace_pid {
+                    if creator == process {
                         // Only exportable backing can be shared.
                         ensure!(
                             known_handle_types && (*handle_types != 0 || !*shared),
-                            "participant {namespace_pid}: invalid allocation creator {allocation:?}: handle_types={handle_types}"
+                            "participant {participant}: invalid allocation creator {allocation:?}: handle_types={handle_types}"
                         );
                     } else {
                         ensure!(
                             *shared && known_handle_types,
-                            "participant {namespace_pid}: invalid imported allocation {allocation:?}"
+                            "participant {participant}: invalid imported allocation {allocation:?}"
                         );
                     }
                     let known =
                         allocations
                             .entry(allocation.id)
                             .or_insert_with(|| AllocationSummary {
-                                reference: *allocation,
+                                reference: allocation,
+                                creator,
                                 size: *size,
                                 shared: *shared,
                                 peer_access_granted: false,
-                                owner_pid: *namespace_pid,
+                                owner: process,
                                 holders: BTreeSet::new(),
                                 location: *location,
                             });
                     ensure!(
-                        known.reference == *allocation
+                        known.reference == allocation
+                            && known.creator == creator
                             && known.size == *size
                             && known.shared == *shared
                             && known.location.location_type == location.location_type
@@ -123,16 +137,16 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                             && (location.location_type
                                 != CUmemLocationType::CU_MEM_LOCATION_TYPE_HOST_NUMA as u32
                                 || known.location.id == location.id),
-                        "participant {namespace_pid}: inconsistent allocation metadata for {allocation:?}"
+                        "participant {participant}: inconsistent allocation metadata for {allocation:?}"
                     );
                     // Each holder grants peer access through its own mappings.
                     known.peer_access_granted |= *peer_access_granted;
                     ensure!(
-                        known.holders.insert(*namespace_pid),
-                        "participant {namespace_pid}: duplicate allocation record for {allocation:?}"
+                        known.holders.insert(process),
+                        "participant {participant}: duplicate allocation record for {allocation:?}"
                     );
                     if *virtual_allocation_handle_count != 0 {
-                        anchors.insert((allocation.id, *namespace_pid));
+                        anchors.insert((allocation.id, process));
                     }
                 }
                 Record::Multicast {
@@ -146,16 +160,18 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                         },
                     ..
                 } => {
+                    let (allocation, creator) = resolve(process, allocation);
                     if !EXPORTS.contains(handle_types) || *size == 0 || *devices == 0 || *flags != 0
                     {
                         bail!(
-                            "participant {namespace_pid}: invalid multicast properties for {allocation:?}: size={size}, handle_types={handle_types}, devices={devices}, flags={flags}"
+                            "participant {participant}: invalid multicast properties for {allocation:?}: size={size}, handle_types={handle_types}, devices={devices}, flags={flags}"
                         );
                     }
                     let multicast = multicasts
                         .entry(allocation.id)
                         .or_insert_with(|| Multicast {
-                            reference: *allocation,
+                            reference: allocation,
+                            creator,
                             size: *size,
                             handle_types: *handle_types,
                             flags: *flags,
@@ -163,41 +179,45 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                             creators: 0,
                         });
                     if multicast.size != *size
-                        || multicast.reference != *allocation
+                        || multicast.reference != allocation
+                        || multicast.creator != creator
                         || multicast.handle_types != *handle_types
                         || multicast.flags != *flags
                         || multicast.num_devices != *devices
                     {
                         bail!(
-                            "participant {namespace_pid}: inconsistent multicast properties for {allocation:?}: expected creator={}, size={}, handle_types={}, flags={}, devices={}; got creator={}, size={size}, handle_types={handle_types}, flags={flags}, devices={devices}",
-                            multicast.reference.creator_pid,
+                            "participant {participant}: inconsistent multicast properties for {allocation:?}: expected creator={}, size={}, handle_types={}, flags={}, devices={}; got creator={}, size={size}, handle_types={handle_types}, flags={flags}, devices={devices}",
+                            name(multicast.creator),
                             multicast.size,
                             multicast.handle_types,
                             multicast.flags,
                             multicast.num_devices,
-                            allocation.creator_pid
+                            name(creator)
                         );
                     }
-                    if namespace_pid == &allocation.creator_pid {
+                    if process == creator {
                         multicast.creators += 1;
                     }
                 }
                 Record::Mapping { allocation, .. } => {
-                    anchors.insert((allocation.id, *namespace_pid));
+                    let (allocation, _) = resolve(process, allocation);
+                    anchors.insert((allocation.id, process));
                 }
                 Record::MulticastDevice { allocation, device } => {
+                    let (allocation, _) = resolve(process, allocation);
                     ensure!(
                         devices
                             .entry(allocation.id)
                             .or_default()
-                            .insert((*namespace_pid, *device)),
-                        "participant {namespace_pid}: duplicate multicast device {device} for {allocation:?}"
+                            .insert((process, *device)),
+                        "participant {participant}: duplicate multicast device {device} for {allocation:?}"
                     );
                 }
                 Record::MulticastBinding {
                     allocation, device, ..
                 } => {
-                    bindings.insert((allocation.id, *namespace_pid, *device));
+                    let (allocation, _) = resolve(process, allocation);
+                    bindings.insert((allocation.id, process, *device));
                 }
                 _ => {}
             }
@@ -206,31 +226,33 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
     for allocation in allocations.values_mut() {
         // Prefer the original creator while it has local state. Otherwise an existing
         // holder saves the backing without changing its identity or remote lifetime.
-        allocation.owner_pid = if allocation
-            .holders
-            .contains(&allocation.reference.creator_pid)
-        {
-            allocation.reference.creator_pid
+        allocation.owner = if allocation.holders.contains(&allocation.creator) {
+            allocation.creator
         } else {
             *allocation.holders.first().unwrap()
         };
         for holder in &allocation.holders {
             ensure!(
                 anchors.contains(&(allocation.reference.id, *holder)),
-                "participant {holder}: missing allocation anchor for {:?}",
+                "participant {}: missing allocation anchor for {:?}",
+                name(*holder),
                 allocation.reference
             );
         }
     }
-    for (namespace_pid, participant) in participants {
-        for record in participant {
+    for (&process, records) in participants {
+        let participant = name(process);
+        for record in records {
             match record {
                 Record::Allocation { allocation, .. } => {
+                    let (allocation, creator) = resolve(process, allocation);
                     ensure!(
                         allocations
                             .get(&allocation.id)
-                            .is_some_and(|known| known.reference == *allocation),
-                        "participant {namespace_pid}: missing creator for {allocation:?}"
+                            .is_some_and(
+                                |known| known.reference == allocation && known.creator == creator
+                            ),
+                        "participant {participant}: missing creator for {allocation:?}"
                     );
                 }
                 Record::Mapping {
@@ -240,19 +262,22 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                     offset,
                     ..
                 } => {
+                    let (allocation, creator) = resolve(process, allocation);
                     let known = allocations.get(&allocation.id).with_context(|| {
-                        format!("participant {namespace_pid}: missing creator for {allocation:?}")
+                        format!("participant {participant}: missing creator for {allocation:?}")
                     })?;
                     ensure!(
-                        known.reference == *allocation && known.holders.contains(namespace_pid),
-                        "participant {namespace_pid}: inconsistent allocation creator for {allocation:?}"
+                        known.reference == allocation
+                            && known.creator == creator
+                            && known.holders.contains(&process),
+                        "participant {participant}: inconsistent allocation creator for {allocation:?}"
                     );
                     if *address == 0
                         || *size == 0
                         || offset.checked_add(*size).is_none_or(|end| end > known.size)
                     {
                         bail!(
-                            "participant {namespace_pid}: invalid mapping or mapping out of bounds for {allocation:?}: address={address:#x}, offset={offset}, size={size}, allocation_size={}",
+                            "participant {participant}: invalid mapping or mapping out of bounds for {allocation:?}: address={address:#x}, offset={offset}, size={size}, allocation_size={}",
                             known.size
                         );
                     }
@@ -264,12 +289,13 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                     device,
                     ..
                 } => {
+                    let (allocation, creator) = resolve(process, allocation);
                     let multicast = multicasts
                         .get(&allocation.id)
                         .with_context(|| format!("missing multicast object {allocation:?}"))?;
                     ensure!(
-                        multicast.reference == *allocation,
-                        "participant {namespace_pid}: inconsistent multicast creator for {allocation:?}"
+                        multicast.reference == allocation && multicast.creator == creator,
+                        "participant {participant}: inconsistent multicast creator for {allocation:?}"
                     );
                     // CUDA has already accepted the binding, whose rounded capacity can
                     // exceed the creation size, so only relationships between processes
@@ -282,19 +308,19 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                         } => {
                             ensure!(
                                 *address != 0,
-                                "participant {namespace_pid}: invalid multicast member of {allocation:?}"
+                                "participant {participant}: invalid multicast member of {allocation:?}"
                             );
                             *tracked_member
                         }
                     };
                     if let Some(range) = member {
+                        let (member, creator) = resolve(process, &range.allocation);
                         let allocation = allocations
-                            .get(&range.allocation.id)
-                            .with_context(|| format!("participant {namespace_pid}: invalid multicast member {:?} of {allocation:?}", range.allocation))?;
+                            .get(&member.id)
+                            .with_context(|| format!("participant {participant}: invalid multicast member {member:?} of {allocation:?}"))?;
                         ensure!(
-                            allocation.reference == range.allocation,
-                            "participant {namespace_pid}: inconsistent allocation creator for {:?}",
-                            range.allocation
+                            allocation.reference == member && allocation.creator == creator,
+                            "participant {participant}: inconsistent allocation creator for {member:?}"
                         );
                         if range
                             .offset
@@ -302,8 +328,7 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                             .is_none_or(|end| end > allocation.size)
                         {
                             bail!(
-                                "participant {namespace_pid}: multicast binding out of member bounds for {:?}: offset={}, size={size}, allocation_size={}",
-                                range.allocation,
+                                "participant {participant}: multicast binding out of member bounds for {member:?}: offset={}, size={size}, allocation_size={}",
                                 range.offset,
                                 allocation.size
                             );
@@ -312,18 +337,19 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
                     ensure!(
                         devices
                             .get(&allocation.id)
-                            .is_some_and(|attached| attached.contains(&(*namespace_pid, *device))),
-                        "participant {namespace_pid}: multicast binding device {device} is not attached in this participant for {allocation:?}"
+                            .is_some_and(|attached| attached.contains(&(process, *device))),
+                        "participant {participant}: multicast binding device {device} is not attached in this participant for {allocation:?}"
                     );
                 }
                 Record::MulticastMapping { allocation, .. }
                 | Record::MulticastDevice { allocation, .. } => {
+                    let (allocation, creator) = resolve(process, allocation);
                     let multicast = multicasts
                         .get(&allocation.id)
                         .with_context(|| format!("missing multicast object {allocation:?}"))?;
                     ensure!(
-                        multicast.reference == *allocation,
-                        "participant {namespace_pid}: inconsistent multicast creator for {allocation:?}"
+                        multicast.reference == allocation && multicast.creator == creator,
+                        "participant {participant}: inconsistent multicast creator for {allocation:?}"
                     );
                 }
                 _ => {}
@@ -351,13 +377,16 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
         let unbound: Vec<_> = attached
             .into_iter()
             .flatten()
-            .filter(|(pid, device)| !bindings.contains(&(multicast.reference.id, *pid, *device)))
+            .filter(|(process, device)| {
+                !bindings.contains(&(multicast.reference.id, *process, *device))
+            })
+            .map(|(process, device)| format!("({}, {device})", name(*process)))
             .collect();
         if !unbound.is_empty() {
             bail!(
-                "incomplete multicast binding group {:?}: unbound participant/device pairs {:?}",
+                "incomplete multicast binding group {:?}: unbound participant/device pairs [{}]",
                 multicast.reference,
-                unbound
+                unbound.join(", ")
             );
         }
     }
@@ -368,7 +397,18 @@ pub fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary>> {
 mod tests {
     use super::*;
     use crate::test_records::*;
-    use cuinterpose_protocol::{BindingVersion, MemberRange, MulticastProperties};
+    use cuinterpose_protocol::{
+        BindingVersion, Manifest, MemberRange, MulticastProperties, NamespacePid,
+    };
+
+    /// Validate the processes of one Pod, which their records name by PID.
+    fn validate(participants: &Manifest) -> Result<Vec<AllocationSummary<NamespacePid>>> {
+        super::validate(
+            participants,
+            |_, allocation| (*allocation, allocation.creator_pid),
+            |pid| pid.to_string(),
+        )
+    }
 
     #[test]
     fn references_can_precede_definitions_in_every_participant() {

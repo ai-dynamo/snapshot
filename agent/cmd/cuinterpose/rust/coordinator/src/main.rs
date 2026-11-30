@@ -15,7 +15,7 @@ use cuinterpose_protocol::{
     self as protocol, FabricReplacement, ImportKind, Manifest, NamespacePid, Operation, Record,
     Reply, Request, Response,
 };
-use group::{HandleTable, Topology};
+use group::{GroupPid, HandleTable, Topology};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -198,7 +198,8 @@ fn execute(
         .collect();
     let mut replacements = Vec::new();
     for (pid, reply) in command_all(peers, &operations)? {
-        replacements.extend(topology.completed(0, pid, &operations[&pid], reply)?);
+        let process = GroupPid { rank: 0, pid };
+        replacements.extend(topology.completed(process, &operations[&pid], reply)?);
     }
     Ok(replacements)
 }
@@ -287,7 +288,13 @@ fn run() -> Result<()> {
     if args.prepare {
         let imports = peers
             .iter()
-            .map(|peer| (peer.namespace_pid, inspected.imports(0, peer.namespace_pid)))
+            .map(|peer| {
+                let process = GroupPid {
+                    rank: 0,
+                    pid: peer.namespace_pid,
+                };
+                (peer.namespace_pid, inspected.imports(process))
+            })
             .collect();
         // BeginCheckpoint freezes registries, not GPU work. From this point preparation
         // is fail-stop: callers must abandon the checkpoint and all source processes.
@@ -297,8 +304,12 @@ fn run() -> Result<()> {
         )?);
         let topology = Topology::validate(&participants)?;
         execute(&peers, &topology, |_| Operation::PrepareMulticast)?;
-        execute(&peers, &topology, |pid| Operation::SaveAllocations {
-            owners: topology.owners(0, pid),
+        execute(&peers, &topology, |pid| {
+            let holder = GroupPid { rank: 0, pid };
+            let owners = topology.owners(holder);
+            Operation::SaveAllocations {
+                owners: owners.iter().map(|owner| owner.named_to(holder)).collect(),
+            }
         })?;
         execute(&peers, &topology, |_| Operation::PrepareUnicast)?;
         // Publication failure is also fail-stop, even if publication succeeded before a
