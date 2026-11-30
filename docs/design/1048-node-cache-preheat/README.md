@@ -157,9 +157,10 @@ This proposal has these limitations:
 - **No content check:** A fill checks that every file is present with the
   expected size. It does not check file contents. A damaged copy can fail a
   restore.
-- **Copy deleted by hand:** Nothing scans the disk. The cache status keeps
-  the copy until the agent starts or a restore finds no copy. A restore reads
-  the snapshot store in that case.
+- **Copy deleted by hand:** Deleting a managed copy by hand is not
+  supported. Nothing scans the disk, so the cache status keeps the copy
+  until the agent starts or a restore finds no copy. A restore reads the
+  snapshot store in that case.
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -205,10 +206,17 @@ The agent watches the policies, its Node, the `PodSnapshot` objects, and the
 when it starts. A snapshot or a node that is added later is therefore
 selected without a policy change.
 
-When a policy selects a snapshot whose copy is already in the node cache,
-for example a copy that an administrator placed, the agent lists it as
-`Ready`. From then on, Snapshot treats it as its own copy. A copy that no
-policy selects and that Snapshot did not list is not counted and not removed.
+A copy on a node is managed or manual, never both:
+
+- **Managed:** a policy selects the copy for the node. Snapshot fills it,
+  counts it, and removes it. The administrator does not change its files.
+- **Manual:** no policy selects the copy for the node. The administrator
+  places and removes it, as in SNEP-1001. Snapshot does not list, count, or
+  remove it.
+
+To move a copy from one kind to the other, the administrator changes the
+policy first. A fill never replaces an existing copy. If a copy was placed
+by hand for a snapshot that a policy selects, the fill fails.
 
 ### Fill Queue
 
@@ -262,8 +270,8 @@ One fill follows these steps:
    lists the snapshot directory.
 3. PageBroker refuses the fill if the snapshot does not fit within the size
    limit.
-4. PageBroker copies the files into a temporary directory, `.fill/`, beside
-   `artifacts/` in the node cache.
+4. PageBroker copies the files, for all containers of the snapshot, into one
+   temporary directory, `.fill/`, beside `artifacts/` in the node cache.
 5. PageBroker checks that every listed file is present with the listed size,
    and writes the data to the disk.
 6. The agent checks that the copy is still selected, that the
@@ -277,7 +285,9 @@ A restore never sees a partial copy, because the copy appears under
 directory.
 
 **Size limit.** The size in use is the total size of the listed `Ready`
-copies plus the full size of the fill that runs. A refused copy is `Failed`
+copies plus the full size of the fill that runs. PageBroker records the
+size of a copy when it fills it, and the cache status holds that size.
+Nothing measures the disk. A refused copy is `Failed`
 with the reason `SizeLimit`. The agent tries it again when a copy is removed
 from the node and when the agent starts. The limit is not a filesystem
 quota: other files on the same disk are not counted. A limit below the size
@@ -296,8 +306,8 @@ the first failure and five minutes after the second. These rules apply:
 - After the third failure the copy is `Failed` with the reason
   `RetriesExhausted`, and the agent stops.
 - To try again, the administrator deletes the cache status object of the
-  node. The agent creates it again from the copies on the disk, and every
-  count starts at zero.
+  node. The agent creates it again from its own list of copies, without
+  reading the disk, and every count starts at zero.
 
 ### Removal
 
@@ -341,12 +351,17 @@ copy that a policy still selects is not removed.
 
 ### Failure and Recovery
 
+The agent and PageBroker check the disk only when the agent starts, at a
+restore, and for the one copy that a fill or a removal handles. Nothing
+scans the disk at other times.
+
 - **Agent restart:** The agent asks PageBroker to delete what is left in
   `.fill/`, checks that each listed copy is on the disk, and corrects the
   cache status. An interrupted fill returns to `Pending`. The list of
   restores in [Removal](#removal) is in memory only. An agent restart stops
   the restores that read a copy. A restore that the new agent continues
-  chooses its source again.
+  chooses its source again. For a copy that was `Removing`, the agent asks
+  PageBroker to delete it.
 - **PageBroker restart:** A fill that was running is interrupted and returns
   to `Pending`.
 - **Coordinator restart:** The coordinator reads the cache status objects and
@@ -360,7 +375,8 @@ copy that a policy still selects is not removed.
 - **Copy deleted by hand:** The copy stays listed as `Ready` until the agent
   starts, or until a restore on the node finds no copy. The agent then sets
   the copy to `Pending`, and the node fills it again while a policy selects
-  it.
+  it. Deleting a copy by hand is not a supported way to remove it. Change
+  the policy or the node labels.
 
 ### API
 
@@ -420,10 +436,12 @@ status:
       name: llm-base
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       state: Ready
+      size: 157Gi
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       state: Filling
+      size: 189Gi
       attempts: 1
       message: "attempt 1 failed: the snapshot store did not answer"
     - namespace: team-b
@@ -449,6 +467,7 @@ status:
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit` or `RetriesExhausted`. |
 | `status.snapshots[].message` | string | The last failure, in words. |
 | `status.snapshots[].attempts` | integer | Failed attempts, 0 to 3. |
+| `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill starts. |
 | `status.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
 
 `kubectl get snapshotnodecache` shows the name, `used`, `maxSize`, and the
