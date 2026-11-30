@@ -621,6 +621,63 @@ func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
 	}
 }
 
+// The agent holds the connections PreservedConnections lists, and nsrestore
+// then rewrites the same image. A kept connection the agent did not hold could
+// draw a reset from its peer, and a hold on a connection the restore did not
+// keep would drop its packets, so the two must agree on every socket.
+func TestPreservedConnectionsAreTheConnectionsTheRestoreKeeps(t *testing.T) {
+	toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
+	toPeer.Isk.Opts.SoKeepalive = proto.Bool(true)
+	// The TCP sockets of the observed topology: listeners, connections within
+	// the Pod, and one to an address outside the group.
+	entries := append([]*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther}, observedSocketTopology()[4:]...)
+	checkpointPath := t.TempDir()
+	writeFilesImage(t, checkpointPath, entries)
+	peers := IPMap{netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20")}
+
+	held, err := PreservedConnections(checkpointPath, peers, nil)
+	if err != nil {
+		t.Fatalf("PreservedConnections: %v", err)
+	}
+	mounter := &capturingFilesImageMounter{}
+	_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, peers)
+	if err != nil {
+		t.Fatalf("prepare restore image directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup restore image directory: %v", err)
+		}
+	})
+	capturedImages := mounter.capturedImages()
+	if len(capturedImages) != 1 {
+		t.Fatalf("captured files images = %d, want 1", len(capturedImages))
+	}
+	var kept []TCPConnection
+	for i, entry := range decodeFilesImageEntries(t, capturedImages[0]) {
+		socket, dumped := entry.Isk, entries[i].Isk
+		// A connection the restore keeps comes back established, with the
+		// tuple it was dumped with.
+		if socket.GetState() != linuxTCPStateEstablished ||
+			socket.GetSrcPort() != dumped.GetSrcPort() || socket.GetDstPort() != dumped.GetDstPort() {
+			continue
+		}
+		local, _ := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
+		remote, _ := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)
+		kept = append(kept, TCPConnection{
+			Local:     netip.AddrPortFrom(local, uint16(socket.GetSrcPort())),
+			Remote:    netip.AddrPortFrom(remote, uint16(socket.GetDstPort())),
+			KeepAlive: dumped.GetOpts().GetSoKeepalive(),
+		})
+	}
+	if len(kept) != 3 {
+		t.Fatalf("the restore kept %v, want the 3 connections to the peer", kept)
+	}
+	if !slices.Equal(held, kept) {
+		t.Fatalf("PreservedConnections = %v, but the restore kept %v", held, kept)
+	}
+}
+
 // peerSocketTopology returns established connections from a Pod at
 // 100.65.1.10: one it opened to a peer at 100.65.2.20, one the peer opened to
 // it, one to the peer through a dual-stack socket, and one to 100.65.3.30,
