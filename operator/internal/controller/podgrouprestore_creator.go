@@ -34,8 +34,6 @@ import (
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
-const podGroupRestoreSourceField = "metadata.annotations." + podcontract.RestoreFromGroupAnnotation
-
 // PodGroupRestoreCreator makes sure a declared restore Pod has an attempt
 // for its snapshot and group key.
 type PodGroupRestoreCreator struct {
@@ -146,16 +144,6 @@ func podGroupRestoreName(snapshot string, uid types.UID, groupKey string) string
 	return snapshot + "-" + hex.EncodeToString(hash[:10])
 }
 
-// podGroupRestoreSourceIndex indexes declared Pods by snapshot name. Trim
-// whitespace the same way ParseGroupRestoreDeclaration does.
-func podGroupRestoreSourceIndex(obj client.Object) []string {
-	name := strings.TrimSpace(obj.GetAnnotations()[podcontract.RestoreFromGroupAnnotation])
-	if name == "" {
-		return nil
-	}
-	return []string{name}
-}
-
 // groupRestorePodPredicate wakes the creator when a Pod declares or changes
 // its restore group. The Pod's status does not affect creation.
 func groupRestorePodPredicate() predicate.Predicate {
@@ -173,13 +161,9 @@ func groupRestorePodPredicate() predicate.Predicate {
 	}
 }
 
-// SetupWithManager registers the shared Pod index once and wakes waiting Pods
-// when their snapshot appears or an attempt releases its name.
+// SetupWithManager wakes waiting Pods when their snapshot appears or an attempt
+// releases its name.
 func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
-	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &corev1.Pod{},
-		podGroupRestoreSourceField, podGroupRestoreSourceIndex); err != nil {
-		return err
-	}
 	snapshotEvents := handler.EnqueueRequestsFromMapFunc(r.snapshotCreated)
 	restoreEvents := handler.EnqueueRequestsFromMapFunc(r.restoreDeleted)
 	return ctrl.NewControllerManagedBy(mgr).

@@ -209,33 +209,52 @@ func main() {
 		os.Exit(1)
 	}
 
-	if podGroups.enabled {
-		podGroupSnapshotReconciler := &controller.PodGroupSnapshotReconciler{
-			Client:             mgr.GetClient(),
-			NonCacheReadClient: mgr.GetAPIReader(),
-			Recorder:           mgr.GetEventRecorderFor("podgroupsnapshot-controller"),
-			AgentNamespace:     podGroups.agentNamespace,
-			AgentSelector:      agentSelector,
-		}
-		if err := podGroupSnapshotReconciler.SetupWithManager(mgr); err != nil {
-			ctrl.Log.Error(err, "unable to set up PodGroupSnapshot controller")
-			os.Exit(1)
-		}
-		restoreCreator := &controller.PodGroupRestoreCreator{
-			Client:             mgr.GetClient(),
-			NonCacheReadClient: mgr.GetAPIReader(),
-			Recorder:           mgr.GetEventRecorderFor("podgrouprestore-creator"),
-			RestoreDeadline:    podGroups.restoreDeadline,
-			FormationTimeout:   podGroups.formationTimeout,
-		}
-		if err := restoreCreator.SetupWithManager(mgr); err != nil {
-			ctrl.Log.Error(err, "unable to set up PodGroupRestore creator")
-			os.Exit(1)
-		}
+	if err := setupPodGroupControllers(mgr, podGroups, agentSelector); err != nil {
+		ctrl.Log.Error(err, "unable to set up pod group controllers")
+		os.Exit(1)
 	}
 
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+}
+
+// setupPodGroupControllers registers shared indexes before the pod group controllers.
+func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agentSelector labels.Selector) error {
+	if !podGroups.enabled {
+		return nil
+	}
+	if err := controller.IndexPodGroupRestores(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index PodGroupRestores: %w", err)
+	}
+	podGroupSnapshotReconciler := &controller.PodGroupSnapshotReconciler{
+		Client:             mgr.GetClient(),
+		NonCacheReadClient: mgr.GetAPIReader(),
+		Recorder:           mgr.GetEventRecorderFor("podgroupsnapshot-controller"),
+		AgentNamespace:     podGroups.agentNamespace,
+		AgentSelector:      agentSelector,
+	}
+	if err := podGroupSnapshotReconciler.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up PodGroupSnapshot controller: %w", err)
+	}
+	restoreCreator := &controller.PodGroupRestoreCreator{
+		Client:             mgr.GetClient(),
+		NonCacheReadClient: mgr.GetAPIReader(),
+		Recorder:           mgr.GetEventRecorderFor("podgrouprestore-creator"),
+		RestoreDeadline:    podGroups.restoreDeadline,
+		FormationTimeout:   podGroups.formationTimeout,
+	}
+	if err := restoreCreator.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up PodGroupRestore creator: %w", err)
+	}
+	restoreReconciler := &controller.PodGroupRestoreReconciler{
+		Client:             mgr.GetClient(),
+		NonCacheReadClient: mgr.GetAPIReader(),
+		Recorder:           mgr.GetEventRecorderFor("podgrouprestore-controller"),
+	}
+	if err := restoreReconciler.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up PodGroupRestore controller: %w", err)
+	}
+	return nil
 }
