@@ -63,11 +63,11 @@ type Member struct {
 	id      string
 	// admissions holds every member's admission, by rank, once Admit returns.
 	admissions []Admission
-	// committed is set once the member calls the Admitted barrier, after which
-	// the attempt may have committed: an arrival that was recorded stays
+	// enteredAdmitted is set once the member calls the Admitted barrier, after
+	// which the attempt may have committed: an arrival that was recorded stays
 	// recorded even when the call fails, and the other members may then pass
 	// the barrier.
-	committed atomic.Bool
+	enteredAdmitted atomic.Bool
 }
 
 // Join connects to the session of the attempt cfg names, as cfg.Member.
@@ -172,7 +172,7 @@ func (m *Member) PeerIPs(captured []types.PodGroupManifestMember) (map[netip.Add
 // Barrier returns once every member has arrived at the barrier name.
 func (m *Member) Barrier(ctx context.Context, name string) error {
 	if name == Admitted {
-		m.committed.Store(true)
+		m.enteredAdmitted.Store(true)
 	}
 	if err := m.session.Barrier(ctx, name); err != nil {
 		return fmt.Errorf("barrier %s: %w", name, err)
@@ -192,7 +192,7 @@ func (m *Member) Barrier(ctx context.Context, name string) error {
 // would replace the deadline's only because of how the clocks differ.
 func (m *Member) Fail(ctx context.Context) error {
 	reason := session.ReasonRefused
-	if m.committed.Load() {
+	if m.enteredAdmitted.Load() {
 		reason = session.ReasonMemberFailed
 	}
 	var err error
