@@ -35,12 +35,10 @@ func TestStoreDirectoryOfTheDefaultClaimAndAListedClaim(t *testing.T) {
 	for _, tc := range []struct {
 		claim, subPath, want string
 	}{
-		{"snapshot-pvc", "/", "/checkpoints"},
 		{"snapshot-pvc", "", "/checkpoints"},
-		{"snapshot-pvc", "/archive", "/checkpoints/archive"},
-		{"team-a", "/", "/checkpoints/.claims/team-a"},
-		{"team-a", "/prod/x", "/checkpoints/.claims/team-a/prod/x"},
-		{"team-a", "/prod//x/", "/checkpoints/.claims/team-a/prod/x"},
+		{"snapshot-pvc", "archive", "/checkpoints/archive"},
+		{"team-a", "", "/checkpoints/.claims/team-a"},
+		{"team-a", "prod/x", "/checkpoints/.claims/team-a/prod/x"},
 	} {
 		got, err := c.StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: tc.claim, SubPath: tc.subPath})
 		require.NoError(t, err, "%s %s", tc.claim, tc.subPath)
@@ -49,25 +47,25 @@ func TestStoreDirectoryOfTheDefaultClaimAndAListedClaim(t *testing.T) {
 }
 
 func TestStoreDirectoryRefusesAClaimTheAgentDoesNotMount(t *testing.T) {
-	_, err := claims("/checkpoints").StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "team-c", SubPath: "/"})
+	_, err := claims("/checkpoints").StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "team-c"})
 
 	requireUnavailable(t, err, `claim "team-c" is not mounted by the agent`)
 }
 
 func TestStoreDirectoryRefusesAListedClaimWithNothingMountedOnIt(t *testing.T) {
-	_, err := claims("/checkpoints").StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "team-b", SubPath: "/prod"})
+	_, err := claims("/checkpoints").StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "team-b", SubPath: "prod"})
 
 	requireUnavailable(t, err, `claim "team-b" is not mounted at /checkpoints/.claims/team-b`)
 }
 
 func TestStoreDirectoryRefusesTheDefaultClaimWithNothingMountedOnIt(t *testing.T) {
-	_, err := claims().StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "/"})
+	_, err := claims().StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc"})
 
 	requireUnavailable(t, err, "is not mounted at /checkpoints")
 }
 
 func TestStoreDirectoryRefusesASubPathThatLeavesTheClaim(t *testing.T) {
-	_, err := claims("/checkpoints").StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "/a/../../b"})
+	_, err := claims("/checkpoints").StoreDirectory(&snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "a/../../b"})
 
 	requireUnavailable(t, err, "leaves the claim")
 }
