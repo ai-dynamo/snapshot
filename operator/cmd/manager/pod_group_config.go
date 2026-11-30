@@ -7,19 +7,30 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/labels"
+
+	"github.com/ai-dynamo/snapshot/api/v1alpha1"
+)
+
+const (
+	podGroupRestoreDeadlineFlag  = "pod-group-restore-deadline"
+	podGroupFormationTimeoutFlag = "pod-group-formation-timeout"
 )
 
 // podGroupConfig turns on the PodGroupSnapshot and PodGroupRestore controllers
 // and tells them how to find the node agent Pods, whose readiness and group
 // protocols admission checks on each member's node.
 type podGroupConfig struct {
-	enabled        bool
-	agentNamespace string
-	agentSelector  string
+	enabled          bool
+	agentNamespace   string
+	agentSelector    string
+	restoreDeadline  time.Duration
+	formationTimeout time.Duration
 }
 
+// bindPodGroupFlags binds the pod group settings and restore bounds.
 func bindPodGroupFlags(flags *flag.FlagSet) *podGroupConfig {
 	cfg := &podGroupConfig{}
 	flags.BoolVar(&cfg.enabled, "enable-pod-groups", false,
@@ -28,7 +39,30 @@ func bindPodGroupFlags(flags *flag.FlagSet) *podGroupConfig {
 		"Namespace of the node agent Pods that pod-group admission checks")
 	flags.StringVar(&cfg.agentSelector, "agent-selector", "",
 		"Label selector of the node agent Pods that pod-group admission checks")
+	flags.DurationVar(&cfg.restoreDeadline, podGroupRestoreDeadlineFlag, time.Hour,
+		"Time allowed for a PodGroupRestore after its group forms")
+	flags.DurationVar(&cfg.formationTimeout, podGroupFormationTimeoutFlag, 30*time.Minute,
+		"Time allowed for a PodGroupRestore to form once the operator sees a member scheduled")
 	return cfg
+}
+
+// validateRestoreBounds checks that both durations fit the restore spec's
+// limits in whole seconds.
+func (c *podGroupConfig) validateRestoreBounds() error {
+	max := time.Duration(v1alpha1.PodGroupMaxDeadlineSeconds) * time.Second
+	for _, bound := range []struct {
+		name  string
+		value time.Duration
+	}{
+		{podGroupRestoreDeadlineFlag, c.restoreDeadline},
+		{podGroupFormationTimeoutFlag, c.formationTimeout},
+	} {
+		if bound.value < time.Second || bound.value > max || bound.value%time.Second != 0 {
+			return fmt.Errorf("--%s must be a whole number of seconds from 1 to %d",
+				bound.name, v1alpha1.PodGroupMaxDeadlineSeconds)
+		}
+	}
+	return nil
 }
 
 // selector returns the agent Pods' label selector. It refuses an empty one,

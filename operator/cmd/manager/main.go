@@ -55,6 +55,10 @@ func main() {
 	sourcePodSeccompProfile := flag.String("source-pod-seccomp-profile", podcontract.DefaultSeccompLocalhostProfile,
 		"Kubelet-local seccomp profile set on SnapshotJob source Pods; empty leaves the Pod template's seccomp settings unchanged")
 	flag.Parse()
+	if err := podGroups.validateRestoreBounds(); err != nil {
+		ctrl.Log.Error(err, "invalid pod group configuration")
+		os.Exit(1)
+	}
 	storageCfg, storeID := mustStorageConfig(*storageConfigPath)
 	captureStoreID, err := newContentStoreID(storeID, *bindNewContents)
 	if err != nil {
@@ -215,6 +219,17 @@ func main() {
 		}
 		if err := podGroupSnapshotReconciler.SetupWithManager(mgr); err != nil {
 			ctrl.Log.Error(err, "unable to set up PodGroupSnapshot controller")
+			os.Exit(1)
+		}
+		restoreCreator := &controller.PodGroupRestoreCreator{
+			Client:             mgr.GetClient(),
+			NonCacheReadClient: mgr.GetAPIReader(),
+			Recorder:           mgr.GetEventRecorderFor("podgrouprestore-creator"),
+			RestoreDeadline:    podGroups.restoreDeadline,
+			FormationTimeout:   podGroups.formationTimeout,
+		}
+		if err := restoreCreator.SetupWithManager(mgr); err != nil {
+			ctrl.Log.Error(err, "unable to set up PodGroupRestore creator")
 			os.Exit(1)
 		}
 	}
