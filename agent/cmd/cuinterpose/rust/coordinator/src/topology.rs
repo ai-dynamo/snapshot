@@ -364,11 +364,13 @@ pub fn validate<P: Copy + Ord>(
                 multicast.creators
             );
         }
+        // The reference names the creator only by its PID, which other Pods may share.
+        let creator = name(multicast.creator);
         let attached = devices.get(&multicast.reference.id);
         let device_count = attached.map_or(0, BTreeSet::len);
         if device_count != multicast.num_devices as usize {
             bail!(
-                "incomplete multicast device group {:?}: expected {}, found {}",
+                "participant {creator}: incomplete multicast device group {:?}: expected {}, found {}",
                 multicast.reference,
                 multicast.num_devices,
                 device_count
@@ -384,7 +386,7 @@ pub fn validate<P: Copy + Ord>(
             .collect();
         if !unbound.is_empty() {
             bail!(
-                "incomplete multicast binding group {:?}: unbound participant/device pairs [{}]",
+                "participant {creator}: incomplete multicast binding group {:?}: unbound participant/device pairs [{}]",
                 multicast.reference,
                 unbound.join(", ")
             );
