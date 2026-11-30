@@ -347,9 +347,12 @@ impl Creators {
                     allocation.creator_pid == 0,
                     "participant {participant}: fabric import {allocation:?} names a creator"
                 );
+                // A creator that released its last handle and mapping no longer exports
+                // the handle, though importers keep the memory. Its contents cannot be
+                // saved through the creator, so inspection refuses the checkpoint.
                 let (creator, creator_kind) = self.exporters.get(handle).with_context(|| {
                     format!(
-                        "participant {participant}: fabric import {handle:?} has no exporter in the group"
+                        "participant {participant}: fabric import {handle:?} has no exporter in the group: its creator is in no Pod of the group or released it"
                     )
                 })?;
                 match kind {
@@ -362,7 +365,10 @@ impl Creators {
                         "participant {participant}: fabric import {handle:?} is {kind:?}, but its creator exported {creator_kind:?}"
                     ),
                 }
-                imports.insert(*allocation, *creator);
+                ensure!(
+                    imports.insert(*allocation, *creator).is_none(),
+                    "participant {participant}: fabric import {allocation:?} is recorded twice"
+                );
             }
         }
         let mut resolved = Vec::with_capacity(records.len());
@@ -785,12 +791,34 @@ mod tests {
             Membership::Group,
         );
         assert!(error.contains("has no exporter in the group"), "{error}");
-        // An importer alone cannot find its creator.
+        // An importer alone cannot find its creator, as when the creator released it.
         let error = refusal(
             &pods([(1, vec![(1, importer(handle(1)))])]),
             Membership::Group,
         );
         assert!(error.contains("has no exporter in the group"), "{error}");
+        // One reference cannot import two handles.
+        let mut other = creator();
+        other[2] = Record::FabricExport {
+            allocation: X,
+            handle: handle(2),
+            kind: FabricKind::Memory,
+        };
+        let mut twice = importer(handle(1));
+        twice.push(Record::FabricImport {
+            allocation: import(9),
+            handle: handle(2),
+            kind: Some(FabricKind::Memory),
+        });
+        let error = refusal(
+            &pods([
+                (0, vec![(1, creator())]),
+                (1, vec![(1, twice)]),
+                (2, vec![(1, other)]),
+            ]),
+            Membership::Group,
+        );
+        assert!(error.contains("is recorded twice"), "{error}");
         let mut twice = creator();
         twice[0] = with!(twice[0].clone(), Allocation.allocation.id = [8; 16]);
         twice.push(Record::FabricExport {
