@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -85,6 +86,9 @@ type keptConnections struct {
 	connections     []criu.TCPConnection
 	// hold drops the packets of connections. It is nil when there are none.
 	hold connectionHold
+	// lifted is set once a lift has removed the hold, after which there is
+	// nothing left to lift.
+	lifted atomic.Bool
 	// stopped is set when serve failed because its context ended, as when
 	// wait stops it once nsrestore has exited. Such a failure is not why
 	// nsrestore failed.
@@ -331,15 +335,16 @@ func (k *keptConnections) wait(nsrestoreErr error) error {
 	return errors.Join(keepErr, nsrestoreErr)
 }
 
-// lift removes the hold, if the member keeps any connection. Lifting a hold
-// that is gone succeeds, so lifting twice is harmless.
+// lift removes the hold, if the member keeps any connection and no lift has
+// removed it yet. A lift that failed can be tried again.
 func (k *keptConnections) lift() error {
-	if k.hold == nil {
+	if k.hold == nil || k.lifted.Load() {
 		return nil
 	}
 	if err := k.hold.Lift(); err != nil {
 		return err
 	}
+	k.lifted.Store(true)
 	// A lifted hold has its final counts, which cannot fail to be read.
 	ingress, egress, _ := k.hold.Dropped()
 	k.log.Info("Lifted the hold on the kept connections",
@@ -347,7 +352,9 @@ func (k *keptConnections) lift() error {
 	return nil
 }
 
-// close lifts the hold and closes both ends of the peer sync socket.
+// close lifts the hold, unless serve has, and closes both ends of the peer
+// sync socket. The hold is still there when the restore failed before every
+// member restored its sockets, or when serve's lift failed.
 func (k *keptConnections) close() {
 	if err := k.lift(); err != nil {
 		k.log.Error(err, "Failed to lift the hold", "attempt", k.attempt)
