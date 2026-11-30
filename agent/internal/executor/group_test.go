@@ -408,6 +408,60 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 	}
 }
 
+// TestGroupCheckpointDoesNotRepeatAFailedDump checks that a member of a pod
+// group fails the attempt when its dump fails, whatever its retry budget.
+func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
+	member, peer := joinMembers(t)
+	steps := make(chan string, 8)
+	letGo := make(chan struct{})
+	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
+		group.NetFreeze, false, letGo, steps)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	originalDump := dumpCheckpointFunc
+	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+	dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+		*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+	) error {
+		steps <- "dump"
+		return errors.New("the dump failed")
+	}
+	// A capture that may repeat records the process tree first.
+	originalSnapshot := snapshotTreeFunc
+	t.Cleanup(func() { snapshotTreeFunc = originalSnapshot })
+	snapshotTreeFunc = func(string, []int) (snapshotruntime.TreeSnapshot, error) {
+		steps <- "record the tree"
+		return snapshotruntime.TreeSnapshot{1: 1}, nil
+	}
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	started := make(chan struct{})
+	req := CheckpointRequest{
+		ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+		DumpRetriesRemaining: 3,
+		DumpWorthRepeating:   func(error) (bool, string) { return true, "" },
+		RecordMemberStarted: func(context.Context) error {
+			steps <- "record"
+			close(started)
+			return nil
+		},
+	}
+	var err error
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+	}()
+
+	holdPeer(t, started, returned, letGo)
+	<-returned
+
+	require.ErrorContains(t, err, "the dump failed")
+	<-peerEnded
+	assert.Equal(t, []string{"record", "the peer arrives at net-freeze", "dump"}, received(steps))
+}
+
 // CRIU finishes a dump that outlasts the attempt's deadline, and the capture
 // then fails at its commit. The attempt has ended, and never runs again, so
 // the dump is released rather than kept for a commit that cannot come.
