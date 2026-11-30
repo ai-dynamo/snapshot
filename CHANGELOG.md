@@ -214,8 +214,9 @@ commit-level history for each release is on its
   any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
   plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
   which the plugin requires before the operator can create the source Job
-  (#1002). Before, the SnapshotJob kept an empty status and repeated a
-  `SourceJobCreateFailed` event.
+  (#1002). An install with `rbac.create=false` must add this rule to its own
+  operator ClusterRole. Before, the SnapshotJob kept an empty status and
+  repeated a `SourceJobCreateFailed` event.
 
 ### Deprecated
 
