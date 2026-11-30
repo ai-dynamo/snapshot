@@ -159,6 +159,27 @@ func TestPVCCheckDoesNotFollowASymlinkOutOfTheClaim(t *testing.T) {
 	assert.Equal(t, "untouched", string(got))
 }
 
+func TestPVCCheckDoesNotWriteThroughASymlinkInsideTheClaim(t *testing.T) {
+	mount := t.TempDir()
+	target := filepath.Join(mount, "snapshot-data")
+	require.NoError(t, os.WriteFile(target, []byte("untouched"), 0o644))
+	artifacts := filepath.Join(mount, "artifacts")
+	require.NoError(t, os.MkdirAll(artifacts, 0o755))
+	link := filepath.Join(artifacts, accessCheckName("c"))
+	require.NoError(t, os.Symlink("../snapshot-data", link))
+
+	err := Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: &PVC{MountPath: mount, BasePath: "/"}})
+
+	var failure *Failure
+	require.ErrorAs(t, err, &failure)
+	assert.Equal(t, StepWrite, failure.Step)
+	got, err := os.ReadFile(target)
+	require.NoError(t, err)
+	assert.Equal(t, "untouched", string(got))
+	_, err = os.Lstat(link)
+	assert.NoError(t, err, "the check leaves an entry that it did not create")
+}
+
 func TestPVCCheckDoesNotFollowASymlinkedDirectoryOutOfTheClaim(t *testing.T) {
 	mount := t.TempDir()
 	outside := t.TempDir()
