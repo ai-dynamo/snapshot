@@ -20,9 +20,13 @@ import (
 // restore Pod. MatchLabels holds the labels that give the GroupKey its value.
 type GroupRestoreDeclaration struct {
 	SnapshotName string
-	GroupKey     string
-	MatchLabels  map[string]string
-	MemberID     string
+	// GroupKey joins key=value pairs with commas, sorted by key. A key listed
+	// more than once contributes one pair. This format must stay stable:
+	// the operator hashes it into the attempt name, and changing it would
+	// split a forming group across two attempts.
+	GroupKey    string
+	MatchLabels map[string]string
+	MemberID    string
 }
 
 // ParseGroupRestoreDeclaration reads the identity of a declared group restore

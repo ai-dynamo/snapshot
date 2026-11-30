@@ -44,7 +44,10 @@ func TestParseGroupRestoreDeclaration(t *testing.T) {
 		MatchLabels: map[string]string{"example.com/replica": "1", "example.com/zone": "a"}, MemberID: "worker-0",
 	}
 	pod.Annotations[RestoreContainerMapAnnotation] = "not a mapping"
-	for _, order := range []string{"example.com/replica,example.com/zone", "example.com/zone, example.com/replica"} {
+	for _, order := range []string{
+		"example.com/replica,example.com/zone",
+		"example.com/zone, example.com/replica,example.com/zone",
+	} {
 		pod.Annotations[RestoreGroupLabelsAnnotation] = order
 		got, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
 		if err != nil || !reflect.DeepEqual(got, want) {
@@ -55,7 +58,7 @@ func TestParseGroupRestoreDeclaration(t *testing.T) {
 	pod.Annotations[RestoreMemberLabelAnnotation] = "example.com/alternate"
 	pod.Labels["example.com/alternate"] = "worker-1"
 	got, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
-	if err != nil || got.GroupKey == want.GroupKey || got.MemberID != "worker-1" {
+	if err != nil || got.GroupKey != "example.com/replica=1" || got.MemberID != "worker-1" {
 		t.Fatalf("ParseGroupRestoreDeclaration with different label keys = %#v, %v", got, err)
 	}
 }
