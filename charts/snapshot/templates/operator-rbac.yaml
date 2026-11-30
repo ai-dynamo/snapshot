@@ -41,7 +41,7 @@ rules:
     verbs: ["get", "update", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["snapshotstores"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["create", "get", "list", "watch", "update", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["snapshotstores/status"]
     verbs: ["get", "update", "patch"]

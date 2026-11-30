@@ -4,15 +4,20 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/ai-dynamo/snapshot/api/storage"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -134,4 +139,30 @@ func TestEnsureIsRepeatable(t *testing.T) {
 	require.NoError(t, creator.Ensure(t.Context()))
 
 	assert.Equal(t, []string{"default"}, storeNames(t, c))
+}
+
+func defaultStoreCreatorWithCreateError(t *testing.T, createErr error) (*DefaultSnapshotStoreCreator, client.Client) {
+	t.Helper()
+	scheme := runtime.NewScheme()
+	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme))
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return createErr },
+	}).Build()
+	cfg := storage.Config{S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots", Prefix: "team/artifacts"}}
+	return &DefaultSnapshotStoreCreator{Client: c, Reader: c, Name: "default", Config: cfg}, c
+}
+
+func TestDefaultStoreThatTheAPIRefusesIsNotRetried(t *testing.T) {
+	invalid := apierrors.NewInvalid(schema.GroupKind{Group: "nvidia.com", Kind: "SnapshotStore"}, "default", nil)
+	creator, c := defaultStoreCreatorWithCreateError(t, invalid)
+
+	require.NoError(t, creator.Ensure(t.Context()), "the same values are refused on every try")
+
+	assert.Empty(t, storeNames(t, c))
+}
+
+func TestDefaultStoreCreateIsRetriedAfterAnotherError(t *testing.T) {
+	creator, _ := defaultStoreCreatorWithCreateError(t, errors.New("the API server is unavailable"))
+
+	require.ErrorContains(t, creator.Ensure(t.Context()), "create SnapshotStore")
 }
