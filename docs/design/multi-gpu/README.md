@@ -124,7 +124,7 @@ CuInterpose is available as an opt-in Beta within this workload contract.
 ### Limitations
 
 CuInterpose supports memory sharing through CUDA legacy memory IPC and VMM APIs between processes in one container on a single node.
-Memory sharing across nodes through [Multi-Node NVLink (MNNVL)](https://docs.nvidia.com/multi-node-nvlink-systems/mnnvl-user-guide/overview.html) needs the agent to run each Pod's coordinator in a [group](#groups-of-pods), which the agent does not do yet.
+Memory shared across nodes through [Multi-Node NVLink (MNNVL)](https://docs.nvidia.com/multi-node-nvlink-systems/mnnvl-user-guide/overview.html) is captured and restored when the Pods that share it are captured and restored together, as a [group of Pods](#groups-of-pods).
 
 The main operational constraints are:
 
@@ -288,7 +288,7 @@ flowchart TB
 
 `libcuinterpose.so` intercepts CUDA calls and resolves the real driver functions.
 `libcuinterpose_core.so` owns tracking state, driver resources, and host carriers.
-Each core listens on `/tmp/cuinterpose-<namespace-pid>.sock` for both coordinator commands and peer requests for export descriptors.
+Each core listens on its control socket, `/tmp/cuinterpose-<namespace-pid>.sock`, for both coordinator commands and peer requests for export descriptors.
 
 The Snapshot agent discovers participants and launches a coordinator in the target container's namespaces for each inspection, preparation, or reconstruction operation.
 The agent also orders native CUDA operations and CRIU, then signals that the application may resume after restore.
@@ -305,7 +305,7 @@ It also tracks which processes share the backing so they can reconnect to one re
 
 On export, the shim retains the real CUDA file descriptor and returns one end of a Unix socket pair whose queued packet holds a stable allocation reference.
 This *virtual shareable FD* passes through the application's existing IPC mechanism.
-When the receiving application calls `cuMemImportFromShareableHandle`, its shim peeks the reference without consuming it and requests the real CUDA descriptor from the creator's socket.
+When the receiving application calls `cuMemImportFromShareableHandle`, its shim peeks the reference without consuming it and requests the real CUDA descriptor from the creator's control socket.
 The shim keeps the other end of the pair, which reports a hangup once the application has closed every copy of the virtual shareable FD.
 Its peer thread watches these ends, so a released export ends as soon as the last copy closes.
 Like a CUDA export FD, an open virtual shareable FD keeps the backing importable after the creator releases its own handles and mappings, while the creator process runs.
@@ -342,11 +342,14 @@ Imports from processes without CuInterpose must be released, together with their
 
 #### Fabric handles
 
-Processes on other nodes import memory through a FABRIC handle, so their imports cannot go through a creator's socket.
-FABRIC handles therefore stay real at runtime.
-An export returns the driver's handle and an import passes the application's handle to the driver, so a FABRIC import never uses the creator's socket.
+A POSIX import gets the real file descriptor from the creator process's [control socket](#components), a Unix socket in the creator's container, as [Interposing VMM sharing](#interposing-vmm-sharing) describes.
+A process on another node imports memory through a FABRIC handle, and it has no such socket to reach.
+FABRIC handles therefore stay real at runtime: an export returns the driver's handle, and an import passes the application's handle to the driver.
+A pseudo-handle would fill the same 64 opaque bytes, so turning it into the creator's current handle would need a lookup at every import, for the workload's whole life.
+Across nodes, only the agent or the coordination session could answer that lookup, and CuInterpose does not depend on either at runtime.
+Real handles keep runtime imports in the driver, and restore translates old handles through the table of replacements described below.
 
-Instead, the shim records every FABRIC handle that a process exports or imports, and the handle joins each importer to its creator.
+The shim records every FABRIC handle that a process exports or imports, and the handle joins each importer to its creator.
 A handle does not name the process that created its memory.
 The importer therefore records the import under creator PID 0, which is never a process, and an allocation ID derived from the handle.
 It cannot observe the allocation's size or a multicast object's properties, so it records size 0 and empty multicast properties.
@@ -771,20 +774,22 @@ A process can create one resource and import another, so the coordinator applies
 ### Groups of Pods
 
 Pods that share FABRIC memory across nodes capture and restore as one group.
-Each Pod that uses CuInterpose still runs one coordinator, which reaches its own processes over their sockets.
+Each Pod that uses CuInterpose still runs one coordinator.
+It talks to the shim in each of its own Pod's processes over that process's [control socket](#components).
 In a group, the agent passes the coordinator a socket to the `cuinterpose` namespace of the attempt's coordination session and the group arguments of the [coordinator CLI](#coordinator-cli).
 The coordinator of the lowest rank leads the group. It validates the group's records as [one topology](#creator-and-checkpoint-holder) and keeps the table of old and new FABRIC handles.
 
-Every operation of a mode is one round:
+Each run of a coordinator has one mode, `inspect`, `prepare`, or `restore`, which its `--inspect`, `--prepare`, or `--restore` argument selects.
+Every operation of a mode is one round, and `k` numbers the rounds of a mode from 1:
 
-1. The leader inserts the round's command, `<mode>.<k>.cmd`, which names the step and its arguments.
+1. The leader inserts the round's command under `<mode>.<k>.cmd`, which names the step and its arguments.
    A command carries only its step's arguments.
    `BEGIN_CHECKPOINT` carries the creator's kind of each FABRIC import of unknown kind, and `SAVE_ALLOCATIONS` the owners of each process, both keyed by rank and PID.
    `RESTORE_UNICAST` and `RESTORE_MULTICAST_IMPORTERS` carry the old and new FABRIC handles so far.
 2. Every coordinator runs the step on its own processes, and each one except the leader inserts its reply under `<mode>.<k>.reply.<rank>`: its Pod's records, or each process's reply.
 3. The leader reads every reply, checks each process's reply and carrier bytes against the topology, folds the results into the group state, and removes the round's keys.
 
-The modes run these steps, with `<mode>` set to `inspect`, `prepare`, or `restore`:
+The modes run these steps:
 
 | Mode | Steps |
 | --- | --- |
@@ -806,6 +811,9 @@ At capture, each agent whose Pod runs a coordinator reads its own rank's entry a
 A missing key refuses the capture, which happens only with a coordinator older than the agent.
 At restore admission, a member whose manifest lists peers reads where its restore container's GPUs are in their NVLink fabric.
 The agent runs `nvidia-smi --query-gpu` for `fabric.state`, `fabric.status`, `fabric.clusterUuid`, and `fabric.cliqueId`.
+It queries at each admission instead of once at startup, since the restore container's GPUs are known only then.
+A GPU's fabric state can also change, for example when the GPU registers with its fabric again or its fabric degrades.
+The query takes about 40 ms.
 The member publishes the result with its peers in its admission, as `fabric: {peers, gpus: [{uuid, clusterUUID, cliqueID, state, status}]}`.
 Before the `admitted` barrier, it checks every member that shared FABRIC memory with it, directly or through others, in rank order, so all of them reach the same verdict.
 Every GPU of those members must be registered with its fabric, with state `Completed` and status `Success`.
