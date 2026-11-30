@@ -111,32 +111,43 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 }
 
 func TestPodGroupMemberSourceMatches(t *testing.T) {
-	source := PodReference{Name: "worker", UID: "worker-uid", Containers: []string{"main"}}
-	otherUID := source
-	otherUID.UID = "replacement-uid"
-	noUID := source
-	noUID.UID = ""
-	otherName := source
-	otherName.Name = "other-worker"
-	otherContainer := source
-	otherContainer.Containers = []string{"sidecar"}
+	declared := PodReference{Name: "worker", Containers: []string{"main"}}
+	recorded := PodGroupMemberSourcePod{
+		ObjectIdentity: ObjectIdentity{Name: declared.Name, UID: "worker-uid"},
+		NodeName:       "node-1",
+	}
+	pinned := declared
+	pinned.UID = recorded.UID
+	recordedWithoutUID := recorded
+	recordedWithoutUID.UID = ""
+	recordedWithOtherName := recorded
+	recordedWithOtherName.Name = "other-worker"
+	pinnedWithOtherUID := pinned
+	pinnedWithOtherUID.UID = "replacement-uid"
+	pinnedWithOtherName := pinned
+	pinnedWithOtherName.Name = "other-worker"
+	pinnedWithOtherContainers := pinned
+	pinnedWithOtherContainers.Containers = []string{"sidecar"}
 
 	for _, tc := range []struct {
-		name           string
-		member, pinned PodReference
-		want           bool
+		name     string
+		recorded *PodGroupMemberSourcePod
+		pinned   PodReference
+		want     bool
 	}{
-		{"equal references", source, source, true},
-		{"named UID differs", source, otherUID, false},
-		{"named UID and no pin", source, noUID, false},
-		{"no named UID with a pin", noUID, source, true},
-		{"no named UID and no pin", noUID, noUID, false},
-		{"another name", source, otherName, false},
-		{"other containers", source, otherContainer, false},
+		{"matches recorded source Pod", &recorded, pinned, true},
+		{"no recorded source Pod", nil, pinned, false},
+		{"neither recorded source nor pin has a UID", &recordedWithoutUID, declared, false},
+		{"pin has another UID", &recorded, pinnedWithOtherUID, false},
+		{"no pin", &recorded, declared, false},
+		{"pin differs from the declared name", &recordedWithOtherName, pinnedWithOtherName, false},
+		{"recorded source Pod has another name", &recordedWithOtherName, pinned, false},
+		{"other containers", &recorded, pinnedWithOtherContainers, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := PodGroupMemberSourceMatches(tc.member, tc.pinned); got != tc.want {
-				t.Fatalf("PodGroupMemberSourceMatches(%+v, %+v) = %t, want %t", tc.member, tc.pinned, got, tc.want)
+			if got := PodGroupMemberSourceMatches(declared, tc.recorded, tc.pinned); got != tc.want {
+				t.Fatalf("PodGroupMemberSourceMatches(%+v, %+v, %+v) = %t, want %t",
+					declared, tc.recorded, tc.pinned, got, tc.want)
 			}
 		})
 	}

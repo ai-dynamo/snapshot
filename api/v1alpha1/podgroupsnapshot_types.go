@@ -71,13 +71,14 @@ type PodGroupSnapshotMember struct {
 	PodSnapshotTemplate *PodGroupMemberTemplate `json:"podSnapshotTemplate,omitempty"`
 }
 
-// PodGroupMemberSourceMatches is the shared source check for the operator
-// and agent. A member's PodSnapshot or PodSnapshotContent must match the
-// declared Pod name and containers. Its pinned UID must be set and must
-// match the declared UID when one is supplied.
-func PodGroupMemberSourceMatches(member, pinned PodReference) bool {
-	return member.Name == pinned.Name && slices.Equal(member.Containers, pinned.Containers) &&
-		pinned.UID != "" && (member.UID == "" || member.UID == pinned.UID)
+// PodGroupMemberSourceMatches is the shared rule the operator and agent use to
+// match a member's PodSnapshot or PodSnapshotContent. The name and containers
+// must match the declaration, and the name and pinned UID must match the
+// recorded source Pod. A member without a recorded source Pod cannot match.
+func PodGroupMemberSourceMatches(declared PodReference, recorded *PodGroupMemberSourcePod, pinned PodReference) bool {
+	return recorded != nil && recorded.UID != "" &&
+		pinned.Name == declared.Name && pinned.Name == recorded.Name &&
+		pinned.UID == recorded.UID && slices.Equal(pinned.Containers, declared.Containers)
 }
 
 // PodGroupMemberTemplate holds a member's container settings. Labels and
