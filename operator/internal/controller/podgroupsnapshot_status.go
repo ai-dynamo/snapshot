@@ -10,6 +10,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -26,6 +27,8 @@ type podGroupMemberObservation struct {
 	content *snapshotv1alpha1.PodSnapshotContent
 	// nodeName is the node the member's source Pod runs on, when known.
 	nodeName string
+	// sourceUID is the source Pod that admission checked.
+	sourceUID types.UID
 	// podSnapshotDeleted is true when the observation found the member's
 	// pinned PodSnapshot gone, or replaced by another object, while the member
 	// was unfinished. It fails the member for good, so Reconcile records it

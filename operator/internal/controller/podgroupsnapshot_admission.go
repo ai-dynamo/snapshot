@@ -28,7 +28,7 @@ import (
 //  2. no PodSnapshot holds a member's name, except this group's own, or one an
 //     earlier PodGroupSnapshot of the same name left, which admission waits
 //     for garbage collection to remove;
-//  3. every source Pod exists with the pinned UID, and has neither finished
+//  3. every source Pod exists, matches any named UID, and has neither finished
 //     nor begun to be deleted (sourcePodEnded);
 //  4. every source Pod is scheduled, or admission waits;
 //  5. the agent on every member's node is ready for groups, or admission waits.
@@ -41,7 +41,7 @@ import (
 // whose immutable spec fails them was refused before any member work existed.
 func (r *PodGroupSnapshotReconciler) admit(
 	ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot,
-	record *snapshotv1alpha1.PodGroupSnapshotContent,
+	observed *podGroupSnapshotObservation,
 ) (podGroupAdmission, error) {
 	if refusal := podGroupSnapshotSpecRefusal(group); refusal != nil {
 		return *refusal, nil
@@ -57,7 +57,7 @@ func (r *PodGroupSnapshotReconciler) admit(
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return podGroupAdmission{}, fmt.Errorf("get PodSnapshot %q of member %q: %w", name, member.ID, err)
-		case isMemberPodSnapshot(group, rank, record, snap):
+		case isMemberPodSnapshot(group, rank, observed.groupContent, snap):
 			return podGroupAdmission{}, nil
 		case isPreviousIncarnationPodSnapshot(group, snap):
 			owner := metav1.GetControllerOf(snap)
@@ -96,6 +96,7 @@ func (r *PodGroupSnapshotReconciler) admit(
 		case err != nil:
 			return podGroupAdmission{}, fmt.Errorf("validate source Pod of member %q: %w", member.ID, err)
 		default:
+			observed.members[i].sourceUID = pod.UID
 			nodes[pod.Spec.NodeName] = struct{}{}
 		}
 	}

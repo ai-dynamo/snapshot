@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -185,7 +186,7 @@ func (r *PodGroupSnapshotReconciler) observe(
 		meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) {
 		return observed, nil
 	}
-	admission, err := r.admit(ctx, reader, group, record)
+	admission, err := r.admit(ctx, reader, group, &observed)
 	if err != nil {
 		return podGroupSnapshotObservation{}, err
 	}
@@ -249,13 +250,17 @@ func (r *PodGroupSnapshotReconciler) observeMember(
 		}
 	}
 
+	sourceUID := member.Source.PodRef.UID
+	if observed.podSnapshot != nil {
+		sourceUID = observed.podSnapshot.Spec.Source.PodRef.UID
+	}
 	pod := &corev1.Pod{}
 	podKey := client.ObjectKey{Namespace: group.Namespace, Name: member.Source.PodRef.Name}
 	switch err := reader.Get(ctx, podKey, pod); {
 	case apierrors.IsNotFound(err):
 	case err != nil:
 		return observed, fmt.Errorf("get source Pod %q of member %q: %w", podKey.Name, member.ID, err)
-	case pod.UID == member.Source.PodRef.UID:
+	case sourceUID != "" && pod.UID == sourceUID:
 		observed.nodeName = pod.Spec.NodeName
 	}
 	if observed.nodeName == "" && observed.content != nil {
@@ -312,9 +317,43 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	// One member's failure does not hold back the others; the error requeues.
 	var errs []error
 	for _, rank := range ranks {
-		errs = append(errs, r.createMemberPodSnapshot(ctx, group, rank, observed.groupContent))
+		uid := observed.member(rank).sourceUID
+		if observed.admission.state != podGroupAdmissionPassed {
+			pin, err := r.recoverSourceUID(ctx, group, rank)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			uid = pin
+		}
+		if uid != "" {
+			errs = append(errs, r.createMemberPodSnapshot(ctx, group, rank, observed.groupContent, uid))
+		}
 	}
 	return errors.Join(errs...)
+}
+
+// recoverSourceUID pins a member with no work after admission. A missing
+// source waits until the deadline.
+func (r *PodGroupSnapshotReconciler) recoverSourceUID(
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int,
+) (types.UID, error) {
+	member := &group.Spec.Members[rank]
+	ref := member.Source.PodRef
+	pod := &corev1.Pod{}
+	key := client.ObjectKey{Namespace: group.Namespace, Name: ref.Name}
+	if err := r.NonCacheReadClient.Get(ctx, key, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.Recorder.Eventf(group, corev1.EventTypeWarning, "SourcePodNotFound",
+				"member %q: source Pod %q not found", member.ID, ref.Name)
+			return "", nil
+		}
+		return "", fmt.Errorf("pin source Pod %q of member %q: %w", ref.Name, member.ID, err)
+	}
+	if ref.UID != "" {
+		return ref.UID, nil
+	}
+	return pod.UID, nil
 }
 
 // readLiveGroup confirms that the request is still the same version and is
@@ -341,9 +380,10 @@ func (r *PodGroupSnapshotReconciler) readLiveGroup(
 // checked it; the member then waits for the deadline, because the operator
 // never refuses a group whose member work exists.
 func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
-	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent,
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int,
+	record *snapshotv1alpha1.PodGroupSnapshotContent, uid types.UID,
 ) error {
-	desired := buildMemberPodSnapshot(group, rank, record)
+	desired := buildMemberPodSnapshot(group, rank, record, uid)
 	err := r.Create(ctx, desired)
 	if err == nil {
 		return nil
@@ -375,9 +415,11 @@ func podGroupMemberPodSnapshotName(group *snapshotv1alpha1.PodGroupSnapshot, mem
 // sets the group's metadata and the member's container settings. The
 // controller sets the name, owner reference, membership, and source.
 func buildMemberPodSnapshot(
-	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent,
+	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent, uid types.UID,
 ) *snapshotv1alpha1.PodSnapshot {
 	member := &group.Spec.Members[rank]
+	source := member.Source.PodRef
+	source.UID = uid
 	var podLabels, annotations map[string]string
 	var containers []snapshotv1alpha1.ContainerSnapshotConfig
 	if template := member.PodSnapshotTemplate; template != nil {
@@ -397,7 +439,7 @@ func buildMemberPodSnapshot(
 				*metav1.NewControllerRef(group, snapshotv1alpha1.GroupVersion.WithKind(snapshotv1alpha1.KindPodGroupSnapshot)),
 			},
 		},
-		member.Source.PodRef,
+		source,
 		containers,
 	)
 	snap.Spec.PodGroup = groupContentMembership(record, member.ID)
@@ -423,8 +465,10 @@ func isMemberPodSnapshot(
 	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent,
 	snap *snapshotv1alpha1.PodSnapshot,
 ) bool {
+	member := &group.Spec.Members[rank]
 	return record != nil && metav1.IsControlledBy(snap, group) &&
-		podSnapshotHasExpectedIdentity(snap, buildMemberPodSnapshot(group, rank, record))
+		ptr.Equal(snap.Spec.PodGroup, groupContentMembership(record, member.ID)) &&
+		snapshotv1alpha1.PodGroupMemberSourceMatches(member.Source.PodRef, snap.Spec.Source.PodRef)
 }
 
 // groupContentName uses the request's UID so requests that share a name have
