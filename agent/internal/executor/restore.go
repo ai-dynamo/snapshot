@@ -204,20 +204,6 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if mounts == nil {
 		return RestoreResult{}, fmt.Errorf("restore mounter is required")
 	}
-	if req.Group != nil {
-		defer func() {
-			// A panic fails the attempt too, or the other members would wait
-			// for this one until the deadline.
-			if r := recover(); r != nil {
-				failGroup(ctx, log, req.Group)
-				panic(r)
-			}
-			// A restore that only failed its cleanup has released its member.
-			if retErr != nil && !errors.As(retErr, new(*RestoreCleanupError)) {
-				failGroup(ctx, log, req.Group)
-			}
-		}()
-	}
 
 	transactionID := ""
 	broker := pagebroker.Client{ControlSocketPath: req.PageBrokerControlSocketPath}
@@ -270,6 +256,24 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 		retErr = errors.Join(retErr, cleanupErr)
 	}()
+	if req.Group != nil {
+		// Deferred after the cleanup, so it runs first: the other members learn
+		// of the failure without waiting for this member's cleanup, whose
+		// PageBroker abort alone can take pageBrokerAbortTimeout. A restore
+		// that only fails its cleanup has released its member, and its
+		// cleanup's errors join retErr only after this has run.
+		defer func() {
+			// A panic fails the attempt too, or the other members would wait
+			// for this one until the deadline.
+			if r := recover(); r != nil {
+				failGroup(ctx, log, req.Group)
+				panic(r)
+			}
+			if retErr != nil {
+				failGroup(ctx, log, req.Group)
+			}
+		}()
+	}
 
 	restoreStart := time.Now()
 	log.Info("=== Starting external restore ===",
