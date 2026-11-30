@@ -26,7 +26,7 @@ func ReadGPUFabric(ctx context.Context, uuids []string) ([]types.GPUFabric, erro
 	output, err := exec.CommandContext(ctx, "nvidia-smi", "-i", strings.Join(uuids, ","),
 		fabricQuery, "--format=csv,noheader").Output()
 	if err != nil {
-		// nvidia-smi says why on stdout, such as that it has no fabric fields.
+		// nvidia-smi says why on stdout, such as that it found none of the GPUs.
 		if reason := bytes.TrimSpace(output); len(reason) > 0 {
 			err = fmt.Errorf("%w: %s", err, reason)
 		}
