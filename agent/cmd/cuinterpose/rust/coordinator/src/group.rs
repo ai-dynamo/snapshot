@@ -2,18 +2,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The Pods of a group validate as one topology. Each Pod names its processes by PID in
-//! its own namespace, so a group PID puts the Pod's rank above every Linux PID. A FABRIC
-//! import does not name its creator, so it resolves to the process that exported the
-//! same handle, in any Pod, and takes the creator's kind when its own process has not
+//! its own namespace, so the group names each process by its Pod's rank and that PID. A
+//! FABRIC import does not name its creator, so it resolves to the process that exported
+//! the same handle, in any Pod, and takes the creator's kind when its own process has not
 //! learned it. A Pod alone is a group of one, which validates exactly as a single Pod
 //! always has.
 
 use crate::topology::{self, AllocationSummary};
 use anyhow::{Context, Result, bail, ensure};
 use cuinterpose_protocol::{
-    AllocationId, AllocationOwner, AllocationReference, BindingSource, FabricHandle, FabricKind,
-    FabricReplacement, ImportKind, Manifest, MemberRange, MemoryLocation, MulticastProperties,
-    NamespacePid, Operation, Record, Reply,
+    AllocationId, AllocationOwner, AllocationReference, FabricHandle, FabricKind,
+    FabricReplacement, ImportKind, Manifest, MemoryLocation, MulticastProperties, NamespacePid,
+    Operation, Record, Reply,
 };
 use std::collections::BTreeMap;
 
@@ -22,25 +22,57 @@ pub type Rank = u32;
 /// Every Pod's records by rank, each in the Pod's own PIDs and references.
 pub type Pods = BTreeMap<Rank, Manifest>;
 
-/// Linux PIDs stay below 2^22 (`PID_MAX_LIMIT`), so the rank fills the bits above them.
-/// Rank 0's group PIDs equal its own PIDs.
-const RANK_SHIFT: u32 = 22;
-pub const MAX_RANK: Rank = (1 << (NamespacePid::BITS - RANK_SHIFT)) - 1;
+/// A process of the group: the rank of its Pod and its PID in that Pod's namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GroupPid {
+    pub rank: Rank,
+    pub pid: NamespacePid,
+}
 
-/// The owner named to a holder in another Pod. It is never a PID, and holders only
-/// compare an owner with their own PID.
+impl std::fmt::Display for GroupPid {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "rank {} pid {}", self.rank, self.pid)
+    }
+}
+
+/// Linux PIDs stay below `PID_MAX_LIMIT`, so `REMOTE_OWNER` is never one.
+const PID_MAX_LIMIT: NamespacePid = 1 << 22;
+
+/// The owner that SaveAllocations names to a holder in another Pod. It is never a PID, and
+/// holders only compare an owner with their own PID.
 pub const REMOTE_OWNER: NamespacePid = NamespacePid::MAX;
 
-fn group_pid(rank: Rank, pid: NamespacePid) -> NamespacePid {
-    rank << RANK_SHIFT | pid
+/// The process that saves a host-carrier allocation, for one of its holders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    /// The holder's own reference to the allocation.
+    pub allocation: AllocationReference,
+    pub process: GroupPid,
 }
 
-fn rank_of(group_pid: NamespacePid) -> Rank {
-    group_pid >> RANK_SHIFT
+impl Owner {
+    /// The owner as SaveAllocations names it to `holder`: by PID in the holder's own Pod,
+    /// and as `REMOTE_OWNER` in another Pod.
+    pub fn named_to(self, holder: GroupPid) -> AllocationOwner {
+        AllocationOwner {
+            allocation: self.allocation,
+            owner_pid: if self.process.rank == holder.rank {
+                self.process.pid
+            } else {
+                REMOTE_OWNER
+            },
+        }
+    }
 }
 
-fn local_pid(group_pid: NamespacePid) -> NamespacePid {
-    group_pid & ((1 << RANK_SHIFT) - 1)
+/// How messages name a process: by its PID alone in a Pod alone, as they always have, and
+/// with its rank in a group.
+fn name(grouped: bool, process: GroupPid) -> String {
+    if grouped {
+        process.to_string()
+    } else {
+        process.pid.to_string()
+    }
 }
 
 /// A Pod alone, as a group of one.
@@ -48,68 +80,67 @@ pub fn alone(manifest: Manifest) -> Pods {
     Pods::from([(0, manifest)])
 }
 
+/// An allocation or multicast object: the reference by which its creator names it, and
+/// that creator.
+type Created = (AllocationReference, GroupPid);
+
 /// A process's own reference to each allocation it holds, by the allocation's ID in the
 /// group.
 type OwnReferences = BTreeMap<AllocationId, AllocationReference>;
 
 /// A group's records, validated as one topology.
 pub struct Topology {
-    allocations: Vec<AllocationSummary>,
-    /// For each process by group PID, its own reference to each allocation it holds.
-    references: BTreeMap<NamespacePid, OwnReferences>,
-    /// For each process by group PID, the creator's kind of each FABRIC import whose kind
-    /// the process has not learned.
-    imports: BTreeMap<NamespacePid, Vec<ImportKind>>,
-    /// The bytes that each process, by group PID, copies to and from its host carrier:
-    /// the size of every host-carrier allocation that it owns.
-    carrier_bytes: BTreeMap<NamespacePid, u64>,
+    allocations: Vec<AllocationSummary<GroupPid>>,
+    /// For each process, its own reference to each allocation it holds.
+    references: BTreeMap<GroupPid, OwnReferences>,
+    /// For each process, the creator's kind of each FABRIC import whose kind the process
+    /// has not learned.
+    imports: BTreeMap<GroupPid, Vec<ImportKind>>,
+    /// The bytes that each process copies to and from its host carrier: the size of every
+    /// host-carrier allocation that it owns.
+    carrier_bytes: BTreeMap<GroupPid, u64>,
     /// Whether the topology spans Pods, so messages name each process's rank.
     grouped: bool,
 }
 
 impl Topology {
-    /// Resolve every Pod's records into group identities and validate them as one
-    /// topology. FABRIC importers take the creator's allocation size, location, and
-    /// multicast properties, which they cannot observe themselves, and the creator's kind
-    /// where they have not learned it. An import of unknown kind has no other records, so
-    /// only BeginCheckpoint, which classifies it, adds it to the topology.
+    /// Resolve every Pod's records into the group and validate them as one topology.
+    /// FABRIC importers take the creator's allocation size, location, and multicast
+    /// properties, which they cannot observe themselves, and the creator's kind where they
+    /// have not learned it. An import of unknown kind has no other records, so only
+    /// BeginCheckpoint, which classifies it, adds it to the topology.
     pub fn validate(pods: &Pods) -> Result<Self> {
-        let creators = Creators::collect(pods)?;
-        let mut group = Manifest::new();
+        let grouped = pods.len() > 1;
+        let mut creators = Creators::collect(pods, grouped)?;
+        let mut group = BTreeMap::new();
         let mut references = BTreeMap::new();
         let mut imports = BTreeMap::new();
         for (&rank, pod) in pods {
-            ensure!(
-                rank <= MAX_RANK,
-                "rank {rank} exceeds the largest rank {MAX_RANK}"
-            );
             for (&pid, records) in pod {
                 ensure!(
-                    pid != 0 && pid >> RANK_SHIFT == 0,
+                    pid != 0 && pid < PID_MAX_LIMIT,
                     "rank {rank}: namespace PID {pid} is not a Linux PID"
                 );
-                let process = group_pid(rank, pid);
-                let (resolved, held, unknown) = creators.resolve(rank, process, records)?;
+                let process = GroupPid { rank, pid };
+                let (resolved, held, unknown) = creators.resolve(process, records)?;
                 group.insert(process, resolved);
                 references.insert(process, held);
                 imports.insert(process, unknown);
             }
         }
-        let grouped = pods.len() > 1;
-        let mut validated = topology::validate(&group);
-        if grouped {
-            validated =
-                validated.context("group topology, where participant IDs are (rank << 22) | PID");
-        }
-        let allocations = validated?;
+        let allocations = topology::validate(
+            &group,
+            |holder, allocation| creators.created(holder, allocation),
+            |process| name(grouped, process),
+        )?;
         let mut carrier_bytes: BTreeMap<_, u64> =
             group.keys().map(|process| (*process, 0)).collect();
         for allocation in allocations.iter().filter(|a| a.uses_host_carrier()) {
-            let bytes = carrier_bytes.entry(allocation.owner_pid).or_default();
+            let bytes = carrier_bytes.entry(allocation.owner).or_default();
             *bytes = bytes.checked_add(allocation.size).with_context(|| {
                 format!(
-                    "{}: carrier size overflow",
-                    participant(grouped, allocation.owner_pid)
+                    "participant {}: carrier size overflow",
+                    name(grouped, allocation.owner)
                 )
             })?;
         }
@@ -122,54 +153,43 @@ impl Topology {
         })
     }
 
-    /// The creator's kind of each FABRIC import of unknown kind that `pid` in `rank`
-    /// holds, for BeginCheckpoint.
-    pub fn imports(&self, rank: Rank, pid: NamespacePid) -> Vec<ImportKind> {
-        self.imports
-            .get(&group_pid(rank, pid))
-            .cloned()
-            .unwrap_or_default()
+    /// The creator's kind of each FABRIC import of unknown kind that `process` holds, for
+    /// BeginCheckpoint.
+    pub fn imports(&self, process: GroupPid) -> Vec<ImportKind> {
+        self.imports.get(&process).cloned().unwrap_or_default()
     }
 
-    /// The owner of each host-carrier allocation that `pid` in `rank` holds, by that
-    /// process's own reference, for SaveAllocations. An owner in another Pod is
-    /// `REMOTE_OWNER`.
-    pub fn owners(&self, rank: Rank, pid: NamespacePid) -> Vec<AllocationOwner> {
-        let process = group_pid(rank, pid);
+    /// The owner of each host-carrier allocation that `process` holds, by that process's
+    /// own reference, for SaveAllocations.
+    pub fn owners(&self, process: GroupPid) -> Vec<Owner> {
         self.allocations
             .iter()
             .filter(|a| a.uses_host_carrier() && a.holders.contains(&process))
-            .map(|allocation| AllocationOwner {
+            .map(|allocation| Owner {
                 allocation: self.references[&process][&allocation.reference.id],
-                owner_pid: if rank_of(allocation.owner_pid) == rank {
-                    local_pid(allocation.owner_pid)
-                } else {
-                    REMOTE_OWNER
-                },
+                process: allocation.owner,
             })
             .collect()
     }
 
-    /// Check what `pid` in `rank` replied to `operation`, including the bytes that it
-    /// copied to or from its host carrier, and return the FABRIC handles that it exported
-    /// in place of checkpointed ones.
+    /// Check what `process` replied to `operation`, including the bytes that it copied to
+    /// or from its host carrier, and return the FABRIC handles that it exported in place
+    /// of checkpointed ones.
     pub fn completed(
         &self,
-        rank: Rank,
-        pid: NamespacePid,
+        process: GroupPid,
         operation: &Operation,
         reply: Reply,
     ) -> Result<Vec<FabricReplacement>> {
-        let process = group_pid(rank, pid);
-        let participant = participant(self.grouped, process);
+        let participant = name(self.grouped, process);
         let copied = |bytes: u64| {
             let expected = self
                 .carrier_bytes
                 .get(&process)
-                .with_context(|| format!("{participant} is not in the topology"))?;
+                .with_context(|| format!("participant {participant} is not in the topology"))?;
             ensure!(
                 bytes == *expected,
-                "{participant}: {operation} copied {bytes} carrier bytes, expected {expected}"
+                "participant {participant}: {operation} copied {bytes} carrier bytes, expected {expected}"
             );
             Ok(())
         };
@@ -200,43 +220,36 @@ impl Topology {
                 | Operation::RestoreMulticastBindings,
                 Reply::Completed,
             ) => Ok(Vec::new()),
-            (_, reply) => bail!("{participant}: unexpected reply to {operation}: {reply:?}"),
+            (_, reply) => {
+                bail!("participant {participant}: unexpected reply to {operation}: {reply:?}")
+            }
         }
     }
 }
 
-/// How messages name a process: by its PID alone, or in a group by its rank too.
-fn participant(grouped: bool, process: NamespacePid) -> String {
-    if grouped {
-        format!(
-            "rank {} participant {}",
-            rank_of(process),
-            local_pid(process)
-        )
-    } else {
-        format!("participant {process}")
-    }
-}
-
-/// What creators record and their importers cannot observe, in group identities.
+/// What creators record and their importers cannot observe, and what each importer
+/// names by its FABRIC imports.
 #[derive(Default)]
 struct Creators {
+    /// Whether messages name each process's rank.
+    grouped: bool,
     /// The creator of each exported FABRIC handle and its kind.
-    exporters: BTreeMap<FabricHandle, (AllocationReference, FabricKind)>,
-    allocations: BTreeMap<AllocationReference, (u64, MemoryLocation)>,
-    multicasts: BTreeMap<AllocationReference, MulticastProperties>,
+    exporters: BTreeMap<FabricHandle, (Created, FabricKind)>,
+    allocations: BTreeMap<Created, (u64, MemoryLocation)>,
+    multicasts: BTreeMap<Created, MulticastProperties>,
+    /// What each FABRIC import names, by the importer and its own reference.
+    imported: BTreeMap<(GroupPid, AllocationReference), Created>,
 }
 
 impl Creators {
-    fn collect(pods: &Pods) -> Result<Self> {
-        let mut creators = Self::default();
+    fn collect(pods: &Pods, grouped: bool) -> Result<Self> {
+        let mut creators = Self {
+            grouped,
+            ..Self::default()
+        };
         for (&rank, pod) in pods {
             for (&pid, records) in pod {
-                let process = group_pid(rank, pid);
-                let created = |allocation: &AllocationReference| AllocationReference {
-                    creator_pid: process,
-                    ..*allocation
-                };
+                let process = GroupPid { rank, pid };
                 for record in records {
                     match record {
                         Record::FabricExport {
@@ -246,9 +259,10 @@ impl Creators {
                         } => {
                             ensure!(
                                 allocation.creator_pid == pid,
-                                "participant {process}: fabric export of {allocation:?} by a process that did not create it"
+                                "participant {}: fabric export of {allocation:?} by a process that did not create it",
+                                name(grouped, process)
                             );
-                            let creator = created(allocation);
+                            let creator = (*allocation, process);
                             if let Some(known) =
                                 creators.exporters.insert(*handle, (creator, *kind))
                                 && known != (creator, *kind)
@@ -264,14 +278,16 @@ impl Creators {
                         } if allocation.creator_pid == pid => {
                             creators
                                 .allocations
-                                .insert(created(allocation), (*size, *location));
+                                .insert((*allocation, process), (*size, *location));
                         }
                         Record::Multicast {
                             allocation,
                             properties,
                             ..
                         } if allocation.creator_pid == pid => {
-                            creators.multicasts.insert(created(allocation), *properties);
+                            creators
+                                .multicasts
+                                .insert((*allocation, process), *properties);
                         }
                         _ => {}
                     }
@@ -285,25 +301,27 @@ impl Creators {
                 FabricKind::Memory => (creators.allocations.contains_key(creator), "Allocation"),
                 FabricKind::Multicast => (creators.multicasts.contains_key(creator), "Multicast"),
             };
+            let (allocation, process) = creator;
             ensure!(
                 recorded,
-                "participant {}: fabric export {handle:?} is {kind:?}, but the participant has no {record} record of {creator:?}",
-                creator.creator_pid
+                "participant {}: fabric export {handle:?} is {kind:?}, but the participant has no {record} record of {allocation:?}",
+                name(grouped, *process)
             );
         }
         Ok(creators)
     }
 
-    /// Resolve the records of `process`, in `rank`, into group identities. Returns the
-    /// resolved records, without the FABRIC records that joined them, the process's own
-    /// reference to each allocation it holds, by the allocation's ID in the group, and the
-    /// creator's kind of each import whose kind the process has not learned.
+    /// Resolve the FABRIC imports of `process` to what their creators exported. Returns
+    /// its records, where each import takes what its creator recorded, without the FABRIC
+    /// records that joined them, the process's own reference to each allocation it holds,
+    /// by the allocation's ID in the group, and the creator's kind of each import whose
+    /// kind the process has not learned.
     fn resolve(
-        &self,
-        rank: Rank,
-        process: NamespacePid,
+        &mut self,
+        process: GroupPid,
         records: &[Record],
     ) -> Result<(Vec<Record>, OwnReferences, Vec<ImportKind>)> {
+        let participant = name(self.grouped, process);
         let mut imports = BTreeMap::new();
         let mut unknown = Vec::new();
         for record in records {
@@ -315,11 +333,11 @@ impl Creators {
             {
                 ensure!(
                     allocation.creator_pid == 0,
-                    "participant {process}: fabric import {allocation:?} names a creator"
+                    "participant {participant}: fabric import {allocation:?} names a creator"
                 );
                 let (creator, creator_kind) = self.exporters.get(handle).with_context(|| {
                     format!(
-                        "participant {process}: fabric import {handle:?} has no exporter in the group"
+                        "participant {participant}: fabric import {handle:?} has no exporter in the group"
                     )
                 })?;
                 match kind {
@@ -329,22 +347,12 @@ impl Creators {
                     }),
                     Some(kind) => ensure!(
                         kind == creator_kind,
-                        "participant {process}: fabric import {handle:?} is {kind:?}, but its creator exported {creator_kind:?}"
+                        "participant {participant}: fabric import {handle:?} is {kind:?}, but its creator exported {creator_kind:?}"
                     ),
                 }
                 imports.insert(*allocation, *creator);
             }
         }
-        let resolve = |reference: AllocationReference| match imports.get(&reference) {
-            Some(creator) => *creator,
-            // A creator PID of 0 without a fabric import stays unresolved, and
-            // validation reports its missing creator.
-            None if reference.creator_pid == 0 => reference,
-            None => AllocationReference {
-                creator_pid: group_pid(rank, reference.creator_pid),
-                ..reference
-            },
-        };
         let mut resolved = Vec::with_capacity(records.len());
         let mut held = BTreeMap::new();
         for record in records {
@@ -355,9 +363,7 @@ impl Creators {
                 continue;
             }
             let mut record = record.clone();
-            let local = rewrite(&mut record, &resolve);
             // An importer cannot observe what its creator recorded, so it takes that.
-            let imported = imports.contains_key(&local);
             match &mut record {
                 Record::Allocation {
                     allocation,
@@ -365,21 +371,25 @@ impl Creators {
                     location,
                     ..
                 } => {
-                    if imported
-                        && let Some((creator_size, creator_location)) =
-                            self.allocations.get(allocation)
+                    let creator = imports.get(allocation);
+                    if let Some((creator_size, creator_location)) =
+                        creator.and_then(|creator| self.allocations.get(creator))
                     {
                         *size = *creator_size;
                         *location = *creator_location;
                     }
-                    held.insert(allocation.id, local);
+                    let id = creator.map_or(allocation.id, |(reference, _)| reference.id);
+                    held.insert(id, *allocation);
                 }
                 Record::Multicast {
                     allocation,
                     properties,
                     ..
-                } if imported => {
-                    if let Some(creator) = self.multicasts.get(allocation) {
+                } => {
+                    if let Some(creator) = imports
+                        .get(allocation)
+                        .and_then(|creator| self.multicasts.get(creator))
+                    {
                         *properties = *creator;
                     }
                 }
@@ -387,40 +397,30 @@ impl Creators {
             }
             resolved.push(record);
         }
+        self.imported.extend(
+            imports
+                .into_iter()
+                .map(|(allocation, creator)| ((process, allocation), creator)),
+        );
         Ok((resolved, held, unknown))
     }
-}
 
-/// Replace every allocation reference in `record`, and return the record's own
-/// allocation reference from before.
-fn rewrite(
-    record: &mut Record,
-    resolve: &impl Fn(AllocationReference) -> AllocationReference,
-) -> AllocationReference {
-    let range = |range: &mut MemberRange| range.allocation = resolve(range.allocation);
-    let allocation = match record {
-        Record::Allocation { allocation, .. }
-        | Record::Mapping { allocation, .. }
-        | Record::Multicast { allocation, .. }
-        | Record::MulticastDevice { allocation, .. }
-        | Record::MulticastMapping { allocation, .. }
-        | Record::FabricExport { allocation, .. }
-        | Record::FabricImport { allocation, .. } => allocation,
-        Record::MulticastBinding {
-            allocation, source, ..
-        } => {
-            match source {
-                BindingSource::Memory(member) => range(member),
-                BindingSource::Address { tracked_member, .. } => {
-                    tracked_member.iter_mut().for_each(range)
-                }
-            }
-            allocation
-        }
-    };
-    let local = *allocation;
-    *allocation = resolve(local);
-    local
+    /// What `holder` names by `allocation`. A FABRIC import names what its creator
+    /// exported, and any other reference names a process in the holder's own Pod. A
+    /// creator PID of 0 without a FABRIC import names no process, and validation reports
+    /// its missing creator.
+    fn created(&self, holder: GroupPid, allocation: &AllocationReference) -> Created {
+        self.imported
+            .get(&(holder, *allocation))
+            .copied()
+            .unwrap_or((
+                *allocation,
+                GroupPid {
+                    pid: allocation.creator_pid,
+                    ..holder
+                },
+            ))
+    }
 }
 
 /// Old FABRIC handles and the ones that their restored creators exported in place of
@@ -468,7 +468,11 @@ impl HandleTable {
 pub fn verify_restored(saved: &Pods, restored: &Pods, handles: &HandleTable) -> Result<()> {
     for (rank, pod) in restored {
         for (id, actual) in pod {
-            let participant = participant(saved.len() > 1, group_pid(*rank, *id));
+            let process = GroupPid {
+                rank: *rank,
+                pid: *id,
+            };
+            let participant = format!("participant {}", name(saved.len() > 1, process));
             let mut expected = saved
                 .get(rank)
                 .and_then(|saved| saved.get(id))
@@ -577,12 +581,14 @@ mod tests {
         format!("{:#}", Topology::validate(pods).err().expect("accepted"))
     }
 
+    fn process(rank: Rank, pid: NamespacePid) -> GroupPid {
+        GroupPid { rank, pid }
+    }
+
     /// The carrier bytes that `pid` in `rank` copies, and the owners it is told.
-    fn carrier(topology: &Topology, rank: Rank, pid: NamespacePid) -> (u64, Vec<AllocationOwner>) {
-        (
-            topology.carrier_bytes[&group_pid(rank, pid)],
-            topology.owners(rank, pid),
-        )
+    fn carrier(topology: &Topology, rank: Rank, pid: NamespacePid) -> (u64, Vec<Owner>) {
+        let process = process(rank, pid);
+        (topology.carrier_bytes[&process], topology.owners(process))
     }
 
     #[test]
@@ -596,14 +602,15 @@ mod tests {
             carrier(&topology, 0, 1),
             (
                 4096,
-                vec![AllocationOwner {
+                vec![Owner {
                     allocation: A,
-                    owner_pid: 1
+                    process: process(0, 1)
                 }]
             )
         );
         let (bytes, owners) = carrier(&topology, 0, 2);
-        assert_eq!((bytes, owners[0].owner_pid), (0, 1));
+        let named = owners[0].named_to(process(0, 2));
+        assert_eq!((bytes, named.owner_pid), (0, 1));
         // A Pod alone keeps the per-Pod messages.
         let invalid = alone(Manifest::from([(
             1,
@@ -624,17 +631,16 @@ mod tests {
             (1, vec![(1, vec![other])]),
         ]))
         .unwrap();
-        assert!(topology.owners(0, 1).is_empty());
+        assert!(topology.owners(process(0, 1)).is_empty());
         // The same records twice name one allocation twice.
         let error = refusal(&pods([
             (0, vec![(1, vec![allocation()])]),
             (1, vec![(1, vec![allocation()])]),
         ]));
         assert!(
-            error.contains("inconsistent allocation metadata"),
+            error.starts_with("participant rank 1 pid 1: inconsistent allocation metadata"),
             "{error}"
         );
-        assert!(error.contains("(rank << 22) | PID"), "{error}");
     }
 
     #[test]
@@ -644,27 +650,31 @@ mod tests {
             (1, vec![(1, importer(handle(1)))]),
         ]))
         .unwrap();
-        // Only the creator saves, and the importer names the owner as remote.
+        // Only the creator saves, and it owns the importer's allocation too.
         assert_eq!(
             carrier(&topology, 0, 1),
             (
                 4096,
-                vec![AllocationOwner {
+                vec![Owner {
                     allocation: X,
-                    owner_pid: 1
+                    process: process(0, 1)
                 }]
             )
         );
+        let owner = Owner {
+            allocation: import(9),
+            process: process(0, 1),
+        };
+        assert_eq!(carrier(&topology, 1, 1), (0, vec![owner]));
+        // SaveAllocations names the owner by PID only to a holder in the owner's Pod.
         assert_eq!(
-            carrier(&topology, 1, 1),
-            (
-                0,
-                vec![AllocationOwner {
-                    allocation: import(9),
-                    owner_pid: REMOTE_OWNER
-                }]
-            )
+            owner.named_to(process(1, 1)),
+            AllocationOwner {
+                allocation: import(9),
+                owner_pid: REMOTE_OWNER
+            }
         );
+        assert_eq!(owner.named_to(process(0, 2)).owner_pid, 1);
     }
 
     #[test]
@@ -681,9 +691,9 @@ mod tests {
             carrier(&topology, 0, 1),
             (
                 0,
-                vec![AllocationOwner {
+                vec![Owner {
                     allocation: import(9),
-                    owner_pid: REMOTE_OWNER
+                    process: process(1, 1)
                 }]
             )
         );
@@ -698,10 +708,10 @@ mod tests {
         ])))
         .unwrap();
         assert_eq!(
-            topology.owners(0, 2),
-            [AllocationOwner {
+            topology.owners(process(0, 2)),
+            [Owner {
                 allocation: import(9),
-                owner_pid: 1
+                process: process(0, 1)
             }]
         );
     }
@@ -790,16 +800,16 @@ mod tests {
             (1, vec![(1, importer.to_vec())]),
         ]))
         .unwrap();
-        assert_eq!(topology.imports(1, 1), kinds);
-        assert!(topology.imports(0, 1).is_empty());
+        assert_eq!(topology.imports(process(1, 1)), kinds);
+        assert!(topology.imports(process(0, 1)).is_empty());
         // Until BeginCheckpoint classifies the imports, the creator holds `X` alone.
-        assert!(topology.owners(1, 1).is_empty());
+        assert!(topology.owners(process(1, 1)).is_empty());
         let topology = Topology::validate(&alone(Manifest::from([
             (1, creator),
             (2, importer.to_vec()),
         ])))
         .unwrap();
-        assert_eq!(topology.imports(0, 2), kinds);
+        assert_eq!(topology.imports(process(0, 2)), kinds);
     }
 
     #[test]
@@ -956,13 +966,14 @@ mod tests {
         ]))
         .unwrap();
         let save = Operation::SaveAllocations { owners: Vec::new() };
-        let saved = |rank, bytes| topology.completed(rank, 1, &save, Reply::Saved { bytes });
+        let saved =
+            |rank, bytes| topology.completed(process(rank, 1), &save, Reply::Saved { bytes });
         saved(0, 4096).unwrap();
         saved(1, 0).unwrap();
         let error = format!("{:#}", saved(1, 4096).unwrap_err());
         assert_eq!(
             error,
-            "rank 1 participant 1: SaveAllocations copied 4096 carrier bytes, expected 0"
+            "participant rank 1 pid 1: SaveAllocations copied 4096 carrier bytes, expected 0"
         );
         // An owner returns the FABRIC handles that it exported when it loads.
         let replacement = FabricReplacement {
@@ -975,28 +986,68 @@ mod tests {
         };
         assert_eq!(
             topology
-                .completed(0, 1, &Operation::LoadAllocations, loaded)
+                .completed(process(0, 1), &Operation::LoadAllocations, loaded)
                 .unwrap(),
             [replacement]
         );
         let error = format!(
             "{:#}",
             topology
-                .completed(0, 1, &Operation::PrepareUnicast, Reply::Saved { bytes: 0 })
+                .completed(
+                    process(0, 1),
+                    &Operation::PrepareUnicast,
+                    Reply::Saved { bytes: 0 }
+                )
                 .unwrap_err()
         );
         assert!(
-            error.starts_with("rank 0 participant 1: unexpected reply to PrepareUnicast"),
+            error.starts_with("participant rank 0 pid 1: unexpected reply to PrepareUnicast"),
             "{error}"
         );
     }
 
     #[test]
-    fn pids_and_ranks_must_fit_group_identities() {
-        let error = refusal(&pods([(0, vec![(1 << 22, vec![])])]));
-        assert!(error.contains("is not a Linux PID"), "{error}");
-        let error = refusal(&pods([(MAX_RANK + 1, vec![(1, vec![])])]));
-        assert!(error.contains("exceeds the largest rank"), "{error}");
+    fn pids_must_be_linux_pids() {
+        for pid in [0, PID_MAX_LIMIT] {
+            let error = refusal(&pods([(0, vec![(pid, vec![])])]));
+            assert_eq!(
+                error,
+                format!("rank 0: namespace PID {pid} is not a Linux PID")
+            );
+        }
+    }
+
+    #[test]
+    fn ranks_past_1023_validate_and_plan() {
+        for rank in [1024, Rank::MAX] {
+            // A team spans rank 0 and `rank`, whose process 2 imports `X` too.
+            let (mut group, _) = team(rank);
+            let creator = group.get_mut(&0).and_then(|pod| pod.get_mut(&1)).unwrap();
+            creator.push(Record::FabricExport {
+                allocation: X,
+                handle: handle(1),
+                kind: FabricKind::Memory,
+            });
+            group.get_mut(&rank).unwrap().insert(2, importer(handle(1)));
+            let topology = Topology::validate(&group).unwrap();
+            assert_eq!(carrier(&topology, 0, 1).0, 4096);
+            assert_eq!(carrier(&topology, rank, 1).0, 4096);
+            let owner = Owner {
+                allocation: import(9),
+                process: process(0, 1),
+            };
+            assert_eq!(carrier(&topology, rank, 2), (0, vec![owner]));
+            assert_eq!(owner.named_to(process(rank, 2)).owner_pid, REMOTE_OWNER);
+            let save = Operation::SaveAllocations { owners: Vec::new() };
+            let saved = |bytes| topology.completed(process(rank, 1), &save, Reply::Saved { bytes });
+            saved(4096).unwrap();
+            assert_eq!(
+                format!("{:#}", saved(0).unwrap_err()),
+                format!(
+                    "participant rank {rank} pid 1: SaveAllocations copied 0 carrier bytes, expected 4096"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1041,7 +1092,7 @@ mod tests {
         );
         assert!(
             error.starts_with(
-                "restored topology does not match the checkpoint for rank 0 participant 1"
+                "restored topology does not match the checkpoint for participant rank 0 pid 1"
             ),
             "{error}"
         );
@@ -1057,7 +1108,7 @@ mod tests {
         let error = format!("{:#}", verify_restored(&saved, &extra, &table).unwrap_err());
         assert_eq!(
             error,
-            "restored rank 1 participant 2 is not in the manifest"
+            "restored participant rank 1 pid 2 is not in the manifest"
         );
     }
 }
