@@ -96,7 +96,7 @@ func (r *SnapshotStoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(controller.Options{MaxConcurrentReconciles: storeWorkers}).
 		For(&snapshotv1alpha1.SnapshotStore{}, builder.WithPredicates(storeSpecOrDeletionChanged)).
 		Watches(&snapshotv1alpha1.SnapshotStore{},
-			handler.EnqueueRequestsFromMapFunc(r.storesAtTheSameLocation), builder.WithPredicates(createOrDelete)).
+			handler.EnqueueRequestsFromMapFunc(r.storesToRecheck), builder.WithPredicates(createOrDelete)).
 		Watches(&snapshotv1alpha1.PodSnapshotContent{},
 			handler.EnqueueRequestsFromMapFunc(r.storesOfContent), builder.WithPredicates(deleteOnly)).
 		Watches(&corev1.Secret{}, r.referenceHandler(r.storesUsingSecret), builder.OnlyMetadata).
@@ -144,6 +144,15 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if duplicateOf != "" {
 		return r.fail(ctx, store, storeID, ReasonDuplicateStore,
 			fmt.Sprintf("store %q, created earlier, has the same location", duplicateOf), false)
+	}
+
+	nestedIn, err := r.earlierStoreThatContains(ctx, store)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if nestedIn != "" {
+		return r.fail(ctx, store, storeID, ReasonInvalidLocation,
+			fmt.Sprintf("the location is inside the artifacts directory of store %q, created earlier", nestedIn), false)
 	}
 
 	reason, message := r.checkStore(ctx, store)
