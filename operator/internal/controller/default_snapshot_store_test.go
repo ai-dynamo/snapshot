@@ -88,6 +88,24 @@ func TestDefaultStoreIsCreatedFromAnS3StoreWithItsAccessSettings(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestDefaultStoreIsSeededWithTheCleanedPrefix(t *testing.T) {
+	for raw, cleaned := range map[string]string{"team/": "team", "team//a/./b/": "team/a/b", "./": "", "team/artifacts": "team/artifacts"} {
+		cfg := storage.Config{S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots", Prefix: raw}}
+		creator, c := newDefaultStoreCreator(t, cfg)
+
+		require.NoError(t, creator.Ensure(t.Context()))
+
+		store := &snapshotv1alpha1.SnapshotStore{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "default"}, store))
+		assert.Equal(t, cleaned, store.Spec.S3.Prefix, raw)
+		legacyID, err := cfg.S3.StoreID()
+		require.NoError(t, err)
+		seededID, err := storeIDOf(store, "snapshot")
+		require.NoError(t, err)
+		assert.Equal(t, legacyID, seededID, raw)
+	}
+}
+
 func TestDefaultStoreWithoutASecretUsesTheWorkloadIdentity(t *testing.T) {
 	creator, c := newDefaultStoreCreator(t, storage.Config{
 		S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots"},
@@ -148,7 +166,7 @@ func defaultStoreCreatorWithCreateError(t *testing.T, createErr error) (*Default
 	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
 		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error { return createErr },
 	}).Build()
-	cfg := storage.Config{S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots", Prefix: "team/artifacts"}}
+	cfg := storage.Config{S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots", Prefix: "team/../a"}}
 	return &DefaultSnapshotStoreCreator{Client: c, Reader: c, Name: "default", Config: cfg}, c
 }
 
