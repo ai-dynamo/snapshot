@@ -105,8 +105,7 @@ component is described in detail in [Design Details](#design-details).
    object of each node.
 3. The agent on the node sees the list and lists the copy as `Pending`.
 4. The coordinator lets a limited number of nodes fill at the same time. For
-   each of them, it writes the source of the copy into the cache status
-   object of the node.
+   each of them, it writes a source into the entry of one copy.
 5. The agent sees the source and asks PageBroker to fill the copy.
 6. PageBroker downloads the snapshot from the snapshot store into a temporary
    directory, checks the files, and moves the directory into the node cache.
@@ -246,9 +245,9 @@ outside the API objects.
 
 1. The agent lists a copy from `spec.snapshots` as `Pending`.
 2. The coordinator counts the nodes that have a source in their cache status
-   object. While the count is below the limit, it writes a source for one
-   `Pending` copy of a node that has none. The order between waiting nodes is
-   not defined.
+   object. While the count is below the limit, it writes a source into the
+   `spec.snapshots` entry of one `Pending` copy, on a node that has none.
+   The order between waiting nodes is not defined.
 3. The agent sets the copy to `Filling` and starts the fill.
 4. When the copy is `Ready` or `Failed`, the coordinator removes the source.
    Another node can then fill.
@@ -471,13 +470,12 @@ spec:
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       contentName: snapcontent-3c9e2b74
+      source:
+        from: Store
     - namespace: team-b
       name: llm-warm
       contentUID: 9a1d7c42-6e2f-4d0b-8a37-0c5b6e4f2d90
       contentName: snapcontent-9a1d7c42
-  sources:
-    - contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
-      from: Store
 status:
   updatedAt: "2026-11-29T14:00:00Z"
   used: 346Gi
@@ -509,10 +507,9 @@ status:
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot`. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The agent reads it to fill the copy. |
+| `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
+| `spec.snapshots[].source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
-| `spec.sources` | list, at most 1 entry | The copies that the node may fill now. |
-| `spec.sources[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
-| `spec.sources[].from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `status.updatedAt` | time | When the agent last wrote the status. |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
