@@ -460,6 +460,27 @@ func TestSnapshotReconciler_StoreThatIsGoneDuringBindingFailsTheSnapshot(t *test
 	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
 }
 
+func TestSnapshotReconciler_StoreReplacedDuringBindingFailsTheSnapshotAndDropsTheContent(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
+	replaced := readyStore("default")
+	replaced.Status.StoreID = "store-v1-" + strings.Repeat("b", 64)
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(replaced).Build()
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	assert.Equal(t, ReasonStoreNotFound, readyReasonOf(t, r, snap.Name))
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	assert.Nil(t, updated.Status.BoundPodSnapshotContentName)
+	contents := &snapshotv1alpha1.PodSnapshotContentList{}
+	require.NoError(t, r.List(context.Background(), contents))
+	require.Len(t, contents.Items, 1)
+	assert.False(t, contents.Items[0].DeletionTimestamp.IsZero(), "the content that was created is being deleted")
+}
+
 func TestSnapshotReconciler_StoreIsReadAgainWhenTheContentIsAdopted(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
