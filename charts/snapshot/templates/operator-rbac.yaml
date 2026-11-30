@@ -77,16 +77,15 @@ rules:
     verbs: ["update"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgrouprestores"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgrouprestores/status"]
     verbs: ["get", "update", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgrouprestores/finalizers"]
     verbs: ["update"]
-  # Used only to claim PodGroupRestore targets: one patch, conditional on the
-  # Pod's resourceVersion, that writes the Pod's binding and container map and
-  # removes Snapshot's scheduling gate.
+  # The operator claims a restore Pod with one patch conditional on the
+  # Pod's resourceVersion. The patch writes only nvidia.com/restore-group-uid.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["patch"]

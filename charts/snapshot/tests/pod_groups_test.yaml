@@ -19,6 +19,12 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --agent-namespace=snapshot-system
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-restore-deadline=1h
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-formation-timeout=30m
 
   - it: grants no PodGroupSnapshot or PodGroupRestore access by default
     template: templates/operator-rbac.yaml
@@ -37,7 +43,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 
   - it: leaves pod groups off with values without a podGroups key
     template: templates/operator-deployment.yaml
@@ -90,6 +96,40 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --agent-selector=app.kubernetes.io/component=snapshot-agent,app.kubernetes.io/instance=snapshot
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-restore-deadline=1h
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-formation-timeout=30m
+
+  - it: passes the configured restore deadline and formation timeout
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.restoreDeadline: 45m
+      podGroups.formationTimeout: 90s
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-restore-deadline=45m
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-formation-timeout=90s
+
+  - it: uses the operator defaults when reused pod-group values omit the bounds
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.restoreDeadline: null
+      podGroups.formationTimeout: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --enable-pod-groups=true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--pod-group-(restore-deadline|formation-timeout)=
 
   - it: grants access to group snapshots, their content, status and finalizers
     template: templates/operator-rbac.yaml
@@ -143,7 +183,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
       - contains:
           path: rules
           content:
@@ -184,8 +224,8 @@ tests:
             resources: ["pods"]
             verbs: ["get", "list", "watch"]
 
-  # The agent does not support pod groups yet, so groups and restores stay at
-  # AgentNotReady until the agent advertises a group protocol.
+  # Checkpoint admission and restore formation wait for the agent to
+  # advertise a group protocol.
   - it: does not mark the node agent Pods as group-capable
     template: templates/daemonset.yaml
     set:
@@ -200,3 +240,21 @@ tests:
       podGroups.enabled: "true"
     asserts:
       - failedTemplate: {}
+
+  - it: refuses a numeric group restore deadline
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.restoreDeadline: 3600
+    asserts:
+      - failedTemplate:
+          errorPattern: restoreDeadline
+
+  - it: refuses a numeric group formation timeout
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.formationTimeout: 1800
+    asserts:
+      - failedTemplate:
+          errorPattern: formationTimeout
