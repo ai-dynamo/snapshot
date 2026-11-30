@@ -121,3 +121,32 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.True(t, apierrors.IsInvalid(err), "%v", err)
 	require.ErrorContains(t, err, "formedTime is write-once")
 }
+
+// TestRestoreCleanupConflictsWithNewRecord checks that the API server refuses
+// cleanup based on a version that predates a Pod registration.
+func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	ctx := t.Context()
+	restore, _ := restoreRegistrationFixtures(t, "a")
+	restore.Namespace = "default"
+	restore.UID = ""
+	require.NoError(t, cl.Create(ctx, restore))
+	stale := restore.DeepCopy()
+
+	pod := restoreRegistrationPod(t, "a")
+	pod.Namespace = restore.Namespace
+	pod.UID = ""
+	require.NoError(t, cl.Create(ctx, pod))
+	next := snapshotv1alpha1.PodGroupRestoreStatus{Pods: []snapshotv1alpha1.PodGroupRestorePod{{
+		Name: pod.Name, UID: pod.UID, MemberID: "a",
+	}}}
+	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	require.NoError(t, r.recordStatus(ctx, restore, next))
+	err := r.cleanupRestore(ctx, stale)
+	require.True(t, apierrors.IsConflict(err), "%v", err)
+
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), got))
+	assert.True(t, got.DeletionTimestamp.IsZero())
+	assert.Equal(t, next.Pods, got.Status.Pods)
+}

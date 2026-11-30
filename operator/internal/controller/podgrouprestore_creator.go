@@ -76,8 +76,8 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{}, nil
 }
 
-// readRestoreInputs reads the declaration and its snapshot through reader.
-// An absent snapshot in the result means the Pod must wait.
+// readRestoreInputs reads an unclaimed Pod's declaration and its snapshot.
+// An absent snapshot in the result means there is nothing to create.
 func readRestoreInputs(
 	ctx context.Context, reader client.Reader, key client.ObjectKey,
 ) (*corev1.Pod, *snapshotv1alpha1.PodGroupSnapshot, podcontract.GroupRestoreDeclaration, error) {
@@ -85,7 +85,8 @@ func readRestoreInputs(
 	if err := reader.Get(ctx, key, pod); err != nil {
 		return nil, nil, podcontract.GroupRestoreDeclaration{}, client.IgnoreNotFound(err)
 	}
-	if !pod.DeletionTimestamp.IsZero() {
+	_, claimed, _ := podcontract.RestoreGroupClaimOf(pod.Annotations)
+	if claimed || !pod.DeletionTimestamp.IsZero() {
 		return nil, nil, podcontract.GroupRestoreDeclaration{}, nil
 	}
 	declaration, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)

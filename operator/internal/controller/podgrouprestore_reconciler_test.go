@@ -84,6 +84,7 @@ func registrationReconciler(objs ...client.Object) (*PodGroupRestoreReconciler, 
 		WithIndex(&corev1.Pod{}, podGroupRestoreSourceField, podGroupRestoreSourceIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreUIDField, podGroupRestoreUIDIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex).
+		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreRecordedPodUIDField, podGroupRestoreRecordedPodUIDIndex).
 		Build()
 	recorder := record.NewFakeRecorder(10)
 	return &PodGroupRestoreReconciler{
@@ -356,6 +357,8 @@ func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
 // removal of the recorded UID at the API server.
 func TestRestoreRegistrationPrunesOnlyLiveLoss(t *testing.T) {
 	attempt, objs := restoreRegistrationFixtures(t, "a")
+	started := metav1.Now()
+	attempt.Status.FormationStartTime = &started
 	pod := restoreRegistrationPod(t, "a")
 	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{
@@ -405,14 +408,54 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 			r.NonCacheReadClient = live.Client
 
 			got := reconcileRegistration(t, r, attempt)
-			assert.Equal(t, attempt.Status.Pods, got.Status.Pods, "the live Pod survives a cache miss")
+			assert.Equal(t, attempt.Status.Pods, got.Status.Pods, "the live unclaimed Pod survives a cache miss")
+			assert.Equal(t, attempt.DeletionTimestamp.IsZero(), got.DeletionTimestamp.IsZero())
 			conditions := got.Status.Conditions
 			require.NoError(t, live.Delete(t.Context(), pod))
 			got = reconcileRegistration(t, r, attempt)
 			assert.Empty(t, got.Status.Pods, "the gone record is pruned and the new Pod is skipped")
 			assert.Equal(t, conditions, got.Status.Conditions)
+			assert.False(t, got.DeletionTimestamp.IsZero(), "cleanup requests deletion once all recorded Pods are gone")
+			if state != "Deleting" {
+				key := client.ObjectKeyFromObject(attempt)
+				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+				require.NoError(t, err)
+				require.True(t, apierrors.IsNotFound(r.Get(t.Context(), key, got)))
+			}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(replacement), replacement))
 			assert.NotContains(t, replacement.Annotations, podcontract.RestoreGroupUIDAnnotation)
+		})
+	}
+}
+
+// TestRestoreCleanupAbandoned checks that a forming attempt with no remaining
+// Pods can be deleted only before its clock starts.
+func TestRestoreCleanupAbandoned(t *testing.T) {
+	for _, started := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ClockStarted=%t", started), func(t *testing.T) {
+			attempt, objs := restoreRegistrationFixtures(t, "a")
+			pod := restoreRegistrationPod(t, "a")
+			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+			if started {
+				now := metav1.Now()
+				attempt.Status.FormationStartTime = &now
+			}
+			r, recorder := registrationReconciler(append(objs, attempt)...)
+			got := reconcileRegistration(t, r, attempt)
+			assert.Empty(t, got.Status.Pods)
+			requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "a")
+			assert.False(t, meta.IsStatusConditionTrue(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+			if started {
+				assert.True(t, got.DeletionTimestamp.IsZero(), "the clock keeps the attempt alive")
+				return
+			}
+
+			require.False(t, got.DeletionTimestamp.IsZero(), "the abandoned attempt is being deleted")
+			key := client.ObjectKeyFromObject(attempt)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			require.True(t, apierrors.IsNotFound(r.Get(t.Context(), key, got)))
+			assert.Empty(t, drainEvents(recorder), "abandonment is not a failure")
 		})
 	}
 }
@@ -453,4 +496,19 @@ func TestRestoreRegistrationPodWatch(t *testing.T) {
 	second := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: pod.Namespace,
 		Name: podGroupRestoreName("group", attempt.Spec.SnapshotRef.UID, "app=decode,replica=two")}}
 	assert.ElementsMatch(t, []reconcile.Request{first, second}, r.podToGroupRestores(t.Context(), pod))
+}
+
+// TestRestoreCleanupWakesOnRecordedPodDeletion checks that a deletion wakes
+// the recorded attempt even when the Pod has no claim or declaration left.
+func TestRestoreCleanupWakesOnRecordedPodDeletion(t *testing.T) {
+	attempt, _ := restoreRegistrationFixtures(t, "a")
+	pod := restoreRegistrationPod(t, "a")
+	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+	r, _ := registrationReconciler(attempt)
+	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(attempt)}}
+	assert.Equal(t, want, r.deletedPodToGroupRestores(t.Context(), pod), "the snapshot is gone")
+	pod.Annotations = nil
+	assert.Equal(t, want, r.deletedPodToGroupRestores(t.Context(), pod), "the declaration was removed")
+	pod.UID = "replacement"
+	assert.Empty(t, r.deletedPodToGroupRestores(t.Context(), pod), "a same-name replacement has a different UID")
 }

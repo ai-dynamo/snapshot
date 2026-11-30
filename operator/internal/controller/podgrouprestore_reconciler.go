@@ -28,7 +28,7 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents;podsnapshotcontents,verbs=get;list;watch
@@ -78,11 +78,13 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 			return ctrl.Result{}, err
 		}
 	}
+	if err := r.cleanupRestore(ctx, restore); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
 }
 
-// reconcileInactiveRestore prunes recorded Pods and releases a deleting
-// attempt once no member work remains.
+// reconcileInactiveRestore prunes recorded Pods and cleans up an ended attempt.
 func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
 	observed, err := r.observeRecordedRestorePods(ctx, restore)
 	if err != nil {
@@ -90,23 +92,39 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 	}
 	next := restore.Status.DeepCopy()
 	next.Pods = observed.podRecords()
-	if !restore.DeletionTimestamp.IsZero() && !podGroupRestoreFinished(next) {
+	if !restore.DeletionTimestamp.IsZero() && !podGroupRestoreFinished(next) && !restoreAbandoned(next) {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupRestoreKind.cancelledMessage}, time.Now())
 	}
 	if err := r.recordStatus(ctx, restore, *next); err != nil {
 		return err
 	}
-	return r.releaseRestoreFinalizer(ctx, restore)
+	return r.cleanupRestore(ctx, restore)
 }
 
-// releaseRestoreFinalizer removes the controller's hold when the attempt ends.
-func (r *PodGroupRestoreReconciler) releaseRestoreFinalizer(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
-	if restore.DeletionTimestamp.IsZero() || !podGroupRestoreFinished(&restore.Status) ||
-		!controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
+// cleanupRestore deletes an ended or abandoned attempt after its recorded Pods
+// are confirmed gone. The preconditions protect records added since observation.
+func (r *PodGroupRestoreReconciler) cleanupRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
+	status := &restore.Status
+	finished := podGroupRestoreFinished(status)
+	abandoned := restoreAbandoned(status)
+	if !restore.DeletionTimestamp.IsZero() {
+		if (finished || abandoned) && controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
+			return removePodGroupFinalizer(ctx, r.Client, restore)
+		}
 		return nil
 	}
-	return removePodGroupFinalizer(ctx, r.Client, restore)
+	if len(status.Pods) != 0 || (!finished && !abandoned) {
+		return nil
+	}
+	return client.IgnoreNotFound(r.Delete(ctx, restore, client.Preconditions{
+		UID: &restore.UID, ResourceVersion: &restore.ResourceVersion,
+	}))
+}
+
+// restoreAbandoned reports whether an empty attempt never formed or started its clock.
+func restoreAbandoned(status *snapshotv1alpha1.PodGroupRestoreStatus) bool {
+	return len(status.Pods) == 0 && status.FormedTime == nil && status.FormationStartTime == nil
 }
 
 // restoreAcceptsPods reports whether an attempt can still record and claim Pods.
@@ -168,9 +186,14 @@ func (r *PodGroupRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := validatePodGroupAgents(r.AgentNamespace, r.AgentSelector); err != nil {
 		return err
 	}
+	podEvents := handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)
+	podDeletes := handler.EnqueueRequestsFromMapFunc(r.deletedPodToGroupRestores)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupRestore{}).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)).
+		Watches(&corev1.Pod{}, handler.Funcs{
+			CreateFunc: podEvents.Create, UpdateFunc: podEvents.Update,
+			DeleteFunc: podDeletes.Delete, GenericFunc: podEvents.Generic,
+		}).
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.snapshotToGroupRestores)).
 		Complete(r)
 }
@@ -226,6 +249,25 @@ func (r *PodGroupRestoreReconciler) podToGroupRestores(ctx context.Context, obj 
 	}}
 	if !slices.Contains(requests, req) {
 		requests = append(requests, req)
+	}
+	return requests
+}
+
+// deletedPodToGroupRestores also wakes attempts that recorded this UID, even
+// if the Pod's declaration has changed or its snapshot is gone.
+func (r *PodGroupRestoreReconciler) deletedPodToGroupRestores(ctx context.Context, obj client.Object) []reconcile.Request {
+	requests := r.podToGroupRestores(ctx, obj)
+	var list snapshotv1alpha1.PodGroupRestoreList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{podGroupRestoreRecordedPodUIDField: string(obj.GetUID())}); err != nil {
+		log.FromContext(ctx).Error(err, "List PodGroupRestores for a deleted Pod", "pod", client.ObjectKeyFromObject(obj))
+		return requests
+	}
+	for i := range list.Items {
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
+		if !slices.Contains(requests, req) {
+			requests = append(requests, req)
+		}
 	}
 	return requests
 }

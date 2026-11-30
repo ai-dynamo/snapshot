@@ -68,7 +68,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.releaseRestoreFinalizer(ctx, restore); err != nil {
+	if err := r.cleanupRestore(ctx, restore); err != nil {
 		return ctrl.Result{}, err
 	}
 	if restoreAcceptsPods(restore) {

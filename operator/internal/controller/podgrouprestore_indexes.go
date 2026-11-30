@@ -16,9 +16,10 @@ import (
 )
 
 const (
-	podGroupRestoreSourceField      = "metadata.annotations." + podcontract.RestoreFromGroupAnnotation
-	podGroupRestoreUIDField         = "metadata.uid"
-	podGroupRestoreSnapshotUIDField = "spec.snapshotRef.uid"
+	podGroupRestoreSourceField         = "metadata.annotations." + podcontract.RestoreFromGroupAnnotation
+	podGroupRestoreUIDField            = "metadata.uid"
+	podGroupRestoreSnapshotUIDField    = "spec.snapshotRef.uid"
+	podGroupRestoreRecordedPodUIDField = "status.pods.uid"
 )
 
 // IndexPodGroupRestores registers the indexes shared by the pod group controllers.
@@ -32,6 +33,7 @@ func IndexPodGroupRestores(ctx context.Context, indexer client.FieldIndexer) err
 		{&corev1.Pod{}, podGroupRestoreSourceField, podGroupRestoreSourceIndex},
 		{&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreUIDField, podGroupRestoreUIDIndex},
 		{&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex},
+		{&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreRecordedPodUIDField, podGroupRestoreRecordedPodUIDIndex},
 	} {
 		if err := indexer.IndexField(ctx, index.object, index.field, index.values); err != nil {
 			return fmt.Errorf("index %T by %s: %w", index.object, index.field, err)
@@ -58,4 +60,14 @@ func podGroupRestoreUIDIndex(obj client.Object) []string {
 // podGroupRestoreSnapshotUIDIndex finds attempts that reference a snapshot.
 func podGroupRestoreSnapshotUIDIndex(obj client.Object) []string {
 	return []string{string(obj.(*snapshotv1alpha1.PodGroupRestore).Spec.SnapshotRef.UID)}
+}
+
+// podGroupRestoreRecordedPodUIDIndex finds attempts that recorded a Pod.
+func podGroupRestoreRecordedPodUIDIndex(obj client.Object) []string {
+	pods := obj.(*snapshotv1alpha1.PodGroupRestore).Status.Pods
+	uids := make([]string, len(pods))
+	for i := range pods {
+		uids[i] = string(pods[i].UID)
+	}
+	return uids
 }
