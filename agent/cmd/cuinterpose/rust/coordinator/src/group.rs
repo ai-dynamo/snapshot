@@ -8,12 +8,13 @@
 //! learned it. A Pod alone is a group of one, which validates exactly as a single Pod
 //! always has.
 
+use crate::relay::Command;
 use crate::topology::{self, AllocationSummary};
 use anyhow::{Context, Result, bail, ensure};
 use cuinterpose_protocol::{
     AllocationId, AllocationOwner, AllocationReference, FabricHandle, FabricKind,
     FabricReplacement, ImportKind, Manifest, MemoryLocation, MulticastProperties, NamespacePid,
-    Operation, Record, Reply,
+    Record, Reply,
 };
 use std::collections::BTreeMap;
 
@@ -185,13 +186,13 @@ impl Topology {
             .collect()
     }
 
-    /// Check what `process` replied to `operation`, including the bytes that it copied to
-    /// or from its host carrier, and return the FABRIC handles that it exported in place
-    /// of checkpointed ones.
+    /// Check what `process` replied to the step of `command`, including the bytes that it
+    /// copied to or from its host carrier, and return the FABRIC handles that it exported
+    /// in place of checkpointed ones.
     pub fn completed(
         &self,
         process: GroupPid,
-        operation: &Operation,
+        command: &Command,
         reply: Reply,
     ) -> Result<Vec<FabricReplacement>> {
         let participant = name(self.membership, process);
@@ -202,17 +203,17 @@ impl Topology {
                 .with_context(|| format!("participant {participant} is not in the topology"))?;
             ensure!(
                 bytes == *expected,
-                "participant {participant}: {operation} copied {bytes} carrier bytes, expected {expected}"
+                "participant {participant}: {command} copied {bytes} carrier bytes, expected {expected}"
             );
             Ok(())
         };
-        match (operation, reply) {
-            (Operation::SaveAllocations { .. }, Reply::Saved { bytes }) => {
+        match (command, reply) {
+            (Command::SaveAllocations { .. }, Reply::Saved { bytes }) => {
                 copied(bytes)?;
                 Ok(Vec::new())
             }
             (
-                Operation::LoadAllocations,
+                Command::LoadAllocations,
                 Reply::Loaded {
                     bytes,
                     replacements,
@@ -221,20 +222,20 @@ impl Topology {
                 copied(bytes)?;
                 Ok(replacements)
             }
-            (Operation::RestoreMulticastCreators, Reply::MulticastRecreated { replacements }) => {
+            (Command::RestoreMulticastCreators, Reply::MulticastRecreated { replacements }) => {
                 Ok(replacements)
             }
             (
-                Operation::PrepareMulticast
-                | Operation::PrepareUnicast
-                | Operation::RestoreUnicast { .. }
-                | Operation::RestoreMulticastImporters { .. }
-                | Operation::RestoreMulticastDevices
-                | Operation::RestoreMulticastBindings,
+                Command::PrepareMulticast
+                | Command::PrepareUnicast
+                | Command::RestoreUnicast { .. }
+                | Command::RestoreMulticastImporters { .. }
+                | Command::RestoreMulticastDevices
+                | Command::RestoreMulticastBindings,
                 Reply::Completed,
             ) => Ok(Vec::new()),
             (_, reply) => {
-                bail!("participant {participant}: unexpected reply to {operation}: {reply:?}")
+                bail!("participant {participant}: unexpected reply to {command}: {reply:?}")
             }
         }
     }
@@ -1075,7 +1076,9 @@ mod tests {
             Membership::Group,
         )
         .unwrap();
-        let save = Operation::SaveAllocations { owners: Vec::new() };
+        let save = Command::SaveAllocations {
+            owners: BTreeMap::new(),
+        };
         let saved =
             |rank, bytes| topology.completed(process(rank, 1), &save, Reply::Saved { bytes });
         saved(0, 4096).unwrap();
@@ -1096,7 +1099,7 @@ mod tests {
         };
         assert_eq!(
             topology
-                .completed(process(0, 1), &Operation::LoadAllocations, loaded)
+                .completed(process(0, 1), &Command::LoadAllocations, loaded)
                 .unwrap(),
             [replacement]
         );
@@ -1105,7 +1108,7 @@ mod tests {
             topology
                 .completed(
                     process(0, 1),
-                    &Operation::PrepareUnicast,
+                    &Command::PrepareUnicast,
                     Reply::Saved { bytes: 0 }
                 )
                 .unwrap_err()
@@ -1148,7 +1151,9 @@ mod tests {
             };
             assert_eq!(carrier(&topology, rank, 2), (0, vec![owner]));
             assert_eq!(owner.named_to(process(rank, 2)).owner_pid, REMOTE_OWNER);
-            let save = Operation::SaveAllocations { owners: Vec::new() };
+            let save = Command::SaveAllocations {
+                owners: BTreeMap::new(),
+            };
             let saved = |bytes| topology.completed(process(rank, 1), &save, Reply::Saved { bytes });
             saved(4096).unwrap();
             assert_eq!(

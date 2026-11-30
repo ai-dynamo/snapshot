@@ -187,10 +187,7 @@ impl Relay<'_> {
             };
             for (pid, reply) in replies {
                 let process = GroupPid { rank, pid };
-                let operation = command
-                    .operation(process)
-                    .with_context(|| format!("{command} runs no operation"))?;
-                replacements.extend(topology.completed(process, &operation, reply)?);
+                replacements.extend(topology.completed(process, &command, reply)?);
             }
         }
         Ok(replacements)
