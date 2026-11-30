@@ -24,7 +24,8 @@ import (
 
 // A relay's session socket carries frames, each a u32 little-endian body
 // length, then a MessagePack map with named fields, as on cuInterpose's control
-// socket.
+// socket. A body is exactly one map: both ends refuse a frame with bytes after
+// it.
 //
 // The relay asks for four operations, each with an id unique among its pending
 // requests: insert {op, id, key, value}, get {op, id, key, wait_ms}, where a
@@ -346,7 +347,7 @@ func readRelayHeader(r io.Reader) (int64, error) {
 }
 
 // readRelayBody reads a frame's body of size bytes into v, and refuses a field
-// v does not have.
+// v does not have, or bytes after the message.
 func readRelayBody(r io.Reader, size int64, v any) error {
 	body := make([]byte, size)
 	if _, err := io.ReadFull(r, body); err != nil {
@@ -357,10 +358,16 @@ func readRelayBody(r io.Reader, size int64, v any) error {
 	}
 	// Skipping a field recurses once for each level its value nests, without a
 	// limit, so a deep one would overflow the stack, which ends the agent.
-	dec := msgpack.NewDecoder(bytes.NewReader(body))
+	rest := bytes.NewReader(body)
+	dec := msgpack.NewDecoder(rest)
 	dec.DisallowUnknownFields(true)
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("decode a frame: %w", err)
+	}
+	// The decoder reads a bytes.Reader directly, without a buffer, so what it
+	// left unread is what follows the message.
+	if rest.Len() > 0 {
+		return fmt.Errorf("a frame has %d bytes after its message", rest.Len())
 	}
 	return nil
 }
