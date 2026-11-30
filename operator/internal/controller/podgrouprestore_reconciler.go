@@ -14,10 +14,12 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
@@ -28,11 +30,12 @@ import (
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents;podsnapshotcontents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
-// PodGroupRestoreReconciler tracks Pods from registration through formation.
+// PodGroupRestoreReconciler tracks a group's registration, formation, and restore.
 type PodGroupRestoreReconciler struct {
 	client.Client
 	NonCacheReadClient client.Reader
@@ -48,8 +51,11 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err := r.Get(ctx, req.NamespacedName, restore); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
-	if !restoreAcceptsPods(restore) {
-		return ctrl.Result{}, r.pruneRestorePods(ctx, restore)
+	if podGroupRestoreFinished(&restore.Status) || (restore.Status.FormedTime == nil && !restoreAcceptsPods(restore)) {
+		return ctrl.Result{}, r.reconcileInactiveRestore(ctx, restore)
+	}
+	if restore.Status.FormedTime != nil {
+		return r.reconcileFormedRestore(ctx, restore)
 	}
 
 	observed, err := r.observeFormation(ctx, restore, false)
@@ -73,6 +79,34 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
+}
+
+// reconcileInactiveRestore prunes recorded Pods and releases a deleting
+// attempt once no member work remains.
+func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
+	observed, err := r.observeRecordedRestorePods(ctx, restore)
+	if err != nil {
+		return err
+	}
+	next := restore.Status.DeepCopy()
+	next.Pods = observed.podRecords()
+	if !restore.DeletionTimestamp.IsZero() && !podGroupRestoreFinished(next) {
+		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
+			podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupRestoreKind.cancelledMessage}, time.Now())
+	}
+	if err := r.recordStatus(ctx, restore, *next); err != nil {
+		return err
+	}
+	return r.releaseRestoreFinalizer(ctx, restore)
+}
+
+// releaseRestoreFinalizer removes the controller's hold when the attempt ends.
+func (r *PodGroupRestoreReconciler) releaseRestoreFinalizer(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
+	if restore.DeletionTimestamp.IsZero() || !podGroupRestoreFinished(&restore.Status) ||
+		!controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
+		return nil
+	}
+	return removePodGroupFinalizer(ctx, r.Client, restore)
 }
 
 // restoreAcceptsPods reports whether an attempt can still record and claim Pods.

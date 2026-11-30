@@ -129,10 +129,7 @@ func deriveRestoreFormationStatus(
 	restore *snapshotv1alpha1.PodGroupRestore, observed restoreFormationObservation, now time.Time,
 ) snapshotv1alpha1.PodGroupRestoreStatus {
 	next := restore.Status.DeepCopy()
-	next.Pods = nil
-	for _, pod := range observed.pods {
-		next.Pods = append(next.Pods, pod.entry)
-	}
+	next.Pods = observed.podRecords()
 	if next.FormedTime != nil {
 		return *next
 	}

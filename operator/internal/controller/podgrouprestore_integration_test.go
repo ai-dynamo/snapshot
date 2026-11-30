@@ -99,6 +99,22 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	assert.Equal(t, "b", restore.Status.Members[0].ID)
 	assert.Equal(t, "a", restore.Status.Members[1].ID)
 
+	pins := podGroupRestoreObservation{
+		admission: podGroupAdmission{state: podGroupAdmissionPassed},
+		deadline:  restore.Status.FormedTime.Add(time.Hour),
+	}
+	for _, member := range observed.members {
+		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: member.pod})
+	}
+	require.NoError(t, r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, time.Now())))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+	require.Len(t, restore.Status.Members, 2)
+	for i, member := range restore.Status.Members {
+		assert.True(t, restoreMemberPinned(&member))
+		assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, member.Phase)
+		assert.Equal(t, observed.members[i].entry.UID, member.Pod.UID)
+	}
+
 	later := metav1.NewTime(restore.Status.FormedTime.Add(time.Second))
 	restore.Status.FormedTime = &later
 	err = cl.Status().Update(ctx, restore)

@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -35,6 +36,15 @@ type restorePodsObservation struct {
 	source       restoreSource
 	pods         []restorePodObservation
 	limitReached bool
+}
+
+// podRecords returns the observed records for the next status write.
+func (o restorePodsObservation) podRecords() []snapshotv1alpha1.PodGroupRestorePod {
+	var records []snapshotv1alpha1.PodGroupRestorePod
+	for _, pod := range o.pods {
+		records = append(records, pod.entry)
+	}
+	return records
 }
 
 // restoreSource is the expected snapshot and its bound content, when available.
@@ -84,13 +94,23 @@ func (s restoreSource) hasMember(id string) bool {
 func (r *PodGroupRestoreReconciler) observePods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool,
 ) (restorePodsObservation, error) {
+	var out restorePodsObservation
+	var candidates corev1.PodList
+	if err := r.List(ctx, &candidates, client.InNamespace(restore.Namespace),
+		client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name},
+		client.MatchingLabels(restore.Spec.Selector.MatchLabels)); err != nil {
+		return out, err
+	}
+	if restore.Status.FormedTime != nil && !restoreRegistrationNeedsSource(restore, candidates.Items) {
+		return r.observeRecordedRestorePods(ctx, restore)
+	}
 	var reader client.Reader = r.Client
 	if confirm {
 		reader = r.NonCacheReadClient
 	}
 	source, err := readRestoreSource(ctx, reader, restore)
 	if err != nil {
-		return restorePodsObservation{}, err
+		return out, err
 	}
 	source.live = confirm
 	// The snapshot and its content have different watches. A Ready snapshot
@@ -100,16 +120,9 @@ func (r *PodGroupRestoreReconciler) observePods(
 		(source.content == nil || len(source.bindings) < len(source.content.Spec.Members)) {
 		source, err = readRestoreSource(ctx, r.NonCacheReadClient, restore)
 		if err != nil {
-			return restorePodsObservation{}, err
+			return out, err
 		}
 		source.live = true
-	}
-	var out restorePodsObservation
-	var candidates corev1.PodList
-	if err := r.List(ctx, &candidates, client.InNamespace(restore.Namespace),
-		client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name},
-		client.MatchingLabels(restore.Spec.Selector.MatchLabels)); err != nil {
-		return out, err
 	}
 	slices.SortFunc(candidates.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
 	byName := make(map[string]*corev1.Pod, len(candidates.Items))
@@ -161,24 +174,44 @@ func (r *PodGroupRestoreReconciler) observePods(
 	return out, nil
 }
 
-// pruneRestorePods drops only confirmed-gone Pods after registration stops.
-// Their remaining records keep the attempt visible until cleanup can delete it.
-func (r *PodGroupRestoreReconciler) pruneRestorePods(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
-	if len(restore.Status.Pods) == 0 {
-		return nil
+// restoreRegistrationNeedsSource checks whether a candidate still needs to
+// be recorded or claimed. Existing claims need no lookup of their snapshot.
+func restoreRegistrationNeedsSource(restore *snapshotv1alpha1.PodGroupRestore, candidates []corev1.Pod) bool {
+	recorded := make(map[types.UID]bool, len(restore.Status.Pods))
+	for _, entry := range restore.Status.Pods {
+		recorded[entry.UID] = len(entry.ContainerMappings) != 0
 	}
-	next := restore.Status.DeepCopy()
-	next.Pods = nil
+	for i := range candidates {
+		pod := &candidates[i]
+		uid, claimed, err := podcontract.RestoreGroupClaimOf(pod.Annotations)
+		if pod.DeletionTimestamp.IsZero() && err == nil && (!claimed || uid == restore.UID) &&
+			(!recorded[pod.UID] || !claimed) {
+			return true
+		}
+	}
+	return false
+}
+
+// observeRecordedRestorePods keeps the registered identities that still
+// exist, even after an attempt stops taking new registrations.
+func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
+	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
+) (restorePodsObservation, error) {
+	var out restorePodsObservation
 	for _, entry := range restore.Status.Pods {
 		pod, _, err := r.recordedPod(ctx, restore.Namespace, entry, nil, false)
 		if err != nil {
-			return err
+			return out, err
 		}
 		if pod != nil {
-			next.Pods = append(next.Pods, entry)
+			if restoreAcceptsPods(restore) {
+				uid, _, _ := podcontract.RestoreGroupClaimOf(pod.Annotations)
+				entry.Claimed = uid == restore.UID
+			}
+			out.pods = append(out.pods, restorePodObservation{pod: pod, entry: entry})
 		}
 	}
-	return r.recordStatus(ctx, restore, *next)
+	return out, nil
 }
 
 // recordedPod returns the recorded UID, checking through the API server on

@@ -129,6 +129,20 @@ func TestRestoreFormationBlockers(t *testing.T) {
 	}
 }
 
+// TestRestoreFormationUndeclaredMemberPrecedesUnscheduled gives the two
+// blockers to distinct Pods and checks that registration wins.
+func TestRestoreFormationUndeclaredMemberPrecedesUnscheduled(t *testing.T) {
+	restore, objects, pods, _ := formationFixtures(t, "a", "b")
+	restore.Status.Pods[0].MemberID = "unknown"
+	pods[0].Labels["member"] = "unknown"
+	pods[1].Spec.NodeName = ""
+	r, _ := registrationReconciler(objects...)
+
+	got := reconcileRegistration(t, r, restore)
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "Pod \"restore-a\" names member \"unknown\"")
+	assert.Nil(t, got.Status.FormedTime)
+}
+
 // TestRestoreFormationBindsOnce checks the capture's rank order and the
 // stability of formation once later Pod events arrive.
 func TestRestoreFormationBindsOnce(t *testing.T) {
@@ -157,10 +171,15 @@ func TestRestoreFormationBindsOnce(t *testing.T) {
 
 	require.NoError(t, r.Delete(t.Context(), pods[0]))
 	got := reconcileRegistration(t, r, restore)
-	assert.Equal(t, formed.Status.Members, got.Status.Members)
+	require.Len(t, got.Status.Members, len(formed.Status.Members))
+	for i, member := range got.Status.Members {
+		assert.Equal(t, formed.Status.Members[i].ID, member.ID)
+		assert.Equal(t, formed.Status.Members[i].Pod, member.Pod)
+		assert.Equal(t, formed.Status.Members[i].ContainerMappings, member.ContainerMappings)
+	}
 	assert.Equal(t, formed.Status.FormedTime, got.Status.FormedTime)
 	assert.Equal(t, formed.Status.GroupContentRef, got.Status.GroupContentRef)
-	assert.Equal(t, formed.Status.Conditions, got.Status.Conditions)
+	assert.Equal(t, cond, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed))
 }
 
 // TestRestoreFormationClockSurvivesScaleDown checks that queued and

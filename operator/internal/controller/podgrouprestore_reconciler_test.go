@@ -80,7 +80,7 @@ func restoreRegistrationPod(t *testing.T, id string) *corev1.Pod {
 // registrationReconciler builds a test cache with the same indexes as the manager.
 func registrationReconciler(objs ...client.Object) (*PodGroupRestoreReconciler, *record.FakeRecorder) {
 	c := fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(objs...).
-		WithStatusSubresource(&snapshotv1alpha1.PodGroupRestore{}).
+		WithStatusSubresource(&snapshotv1alpha1.PodGroupRestore{}, &snapshotv1alpha1.PodGroupSnapshot{}).
 		WithIndex(&corev1.Pod{}, podGroupRestoreSourceField, podGroupRestoreSourceIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreUIDField, podGroupRestoreUIDIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex).
@@ -395,6 +395,7 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 			if state == "Deleting" {
 				now := metav1.Now()
 				attempt.DeletionTimestamp = &now
+				attempt.Finalizers = append(attempt.Finalizers, "example.com/hold")
 			} else {
 				attempt.Status.Conditions = []metav1.Condition{pgCondition(state, "Terminal")}
 			}
@@ -405,10 +406,11 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 
 			got := reconcileRegistration(t, r, attempt)
 			assert.Equal(t, attempt.Status.Pods, got.Status.Pods, "the live Pod survives a cache miss")
+			conditions := got.Status.Conditions
 			require.NoError(t, live.Delete(t.Context(), pod))
 			got = reconcileRegistration(t, r, attempt)
 			assert.Empty(t, got.Status.Pods, "the gone record is pruned and the new Pod is skipped")
-			assert.Equal(t, attempt.Status.Conditions, got.Status.Conditions)
+			assert.Equal(t, conditions, got.Status.Conditions)
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(replacement), replacement))
 			assert.NotContains(t, replacement.Annotations, podcontract.RestoreGroupUIDAnnotation)
 		})
