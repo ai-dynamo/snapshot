@@ -54,6 +54,7 @@ using snapshot::pagebroker::Response;
 namespace {
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
+constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr uint32_t kMaxMessageSize = 64 << 10;  // 64 KB
 constexpr size_t kMaxPassedFiles = 253;  // Linux SCM_RIGHTS per-message limit.
 constexpr timeval kConnectionTimeout{30, 0};
@@ -737,16 +738,24 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
       options.enable_gpu = input == "on";
     } else if (option == "--max-concurrent-requests") {
       options.max_concurrent_requests = ParseSize(option, input, false);
-    } else if (option == "--custom-storage-buffer-count") {
-      options.gpu.buffer_count = ParseSize(option, input, false);
-    } else if (option == "--custom-storage-chunk-bytes") {
-      options.gpu.chunk_bytes = ParseSize(option, input, false);
-    } else if (option == "--custom-storage-max-pinned-bytes") {
-      options.gpu.max_pinned_bytes = ParseSize(option, input, true);
+    } else if (option == "--custom-storage-staging-bytes-per-gpu") {
+      const size_t bytes = ParseSize(option, input, false);
+      if (bytes % options.gpu.chunk_bytes) {
+        throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(input) +
+                                    " is not a multiple of " + std::to_string(options.gpu.chunk_bytes));
+      }
+      options.gpu.buffer_count = bytes / options.gpu.chunk_bytes;
     } else if (option == kStorageConfigOption) {
       options.storage_config = input;
     } else if (option == kModelStreamerConfigOption) {
       options.model_streamer_config = input;
+    } else if (option == kNodeCacheRootOption) {
+      // Restore sources are compared lexically against this root, so it must
+      // be absolute and normalized for that comparison to mean containment.
+      const std::filesystem::path root(input);
+      if (!root.is_absolute() || root.lexically_normal() != root)
+        throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(input));
+      options.node_cache_root = root;
     } else {
       throw std::invalid_argument("unknown option: " + std::string(option));
     }
@@ -782,6 +791,12 @@ RunDaemon(const DaemonOptions& options)
     return ExitCode::INVALID_ARGUMENTS;
   }
   model_streamer::settings::ConfigureEnvironment(model_streamer, config ? &*config : nullptr);
+  if (config) {
+    std::cerr << "S3 credentials: "
+              << (config->transfer.connection.UsesDefaultCredentialChain() ? "default credential chain"
+                                                                           : "credentials file")
+              << '\n';
+  }
 
   if (!RaiseFileDescriptorLimit())
     return ExitCode::FAILURE;
@@ -813,7 +828,7 @@ RunDaemon(const DaemonOptions& options)
   }
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),
-        kDefaultTransactionLifetime, std::move(model_streamer));
+        kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root);
     Serve(listener, broker, options.max_concurrent_requests);
   } catch (const std::exception& failure) {
     std::cerr << "PageBroker: " << failure.what() << '\n';

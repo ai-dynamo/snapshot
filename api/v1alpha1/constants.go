@@ -17,6 +17,16 @@ const (
 
 	CheckpointVolumeName = "checkpoint-storage"
 
+	// MaxCheckpointRetryLimit bounds every way a retry limit is asked for: the
+	// three spec fields and the agent's cluster default. Retries are for
+	// conditions that clear on their own, so a number past this one buys nothing
+	// and holds the node's staging and its agent for every attempt.
+	//
+	// The spec fields enforce it with a kubebuilder Maximum marker, which has to
+	// be a literal. TestCheckpointRetryLimitMarkerMatchesTheConstant keeps the
+	// two from drifting.
+	MaxCheckpointRetryLimit = 10
+
 	// PodGroupProtocolsAnnotation on the node agent DaemonSet's Pod template,
 	// and so on every agent Pod, lists the group protocol versions that the
 	// agent supports, as a comma-separated list such as "v1,v2". The group

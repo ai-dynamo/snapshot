@@ -34,6 +34,12 @@ commit-level history for each release is on its
 
 ### Added
 
+- Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
+  copy from a directory on its node's local disk, and reads the snapshot store
+  when the node holds none. An administrator places and removes the copies.
+  Off by default. Deploy the matching agent and PageBroker images together. See
+  [Node Cache](docs/operate/configure-storage.md#node-cache).
+
 - Lifecycle hooks: `PodSnapshot.spec.containers` and
   `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
   `checkpointReadinessProbe`, which decides when to checkpoint instead of the
@@ -43,6 +49,16 @@ commit-level history for each release is on its
   settings for every restore. CRD change: deploy the matching CRDs, operator and
   node agent together. See
   [Lifecycle hooks](docs/reference/workload-contract.md#lifecycle-hooks).
+
+- S3 stores work without static keys. With `storage.s3.credentialsSecretRef`
+  empty, PageBroker and the operator use the workload identity of their service
+  accounts, and credentials refresh without a restart. Instance metadata is
+  excluded, so the node's role is never used.
+  `operator.serviceAccount.annotations` is new, and
+  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
+  endpoint in exchange for a service-account token. Nothing changes when a
+  Secret is set. See
+  [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
 
 - S3 restore tuning accepts
   `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
@@ -62,6 +78,19 @@ commit-level history for each release is on its
   already `Ready` before it is not backfilled.
 - `config.checkpoint.timeoutSeconds` (default `3600`) fails a
   checkpoint that outruns it.
+- Checkpoint retries, off by default. `config.checkpoint.defaultRetryLimit`
+  (default `0`) sets how many times a failed checkpoint is retried beyond the
+  first attempt, and an attempt a retry follows emits a
+  `CheckpointAttemptFailed` event on the source Pod. A `PodSnapshot` sets its
+  own with `spec.checkpointRetryLimit`: unset defers to the cluster default, and
+  an explicit `0` asks for no retry. Neither may exceed 10. CRD change: deploy
+  the matching CRDs, operator and node agent together. See
+  [Checkpoint retries](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
+- Storage shortages on a checkpoint now read distinctly, as
+  `StagingUnavailable`, `ImageTooLarge`, or `StoreExhausted`. See
+  [Storage shortages](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-imagetoolarge-stagingunavailable-or-storeexhausted).
+- A failed CRIU dump records the CRIU version that produced it, which the agent
+  also logs at startup.
 - S3 connection and transfer settings for `storage.type: s3`:
   `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
   (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
@@ -74,6 +103,15 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- `seccomp.applyToSourcePods=false` stops the operator from adding the
+  block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
+  `podTemplate` sets itself stays. The default, `true`, is unchanged. On
+  OpenShift the profile needs an SCC that allows it (#1002). See
+  [Install on OpenShift](docs/get-started/installation.md#install-on-openshift).
+- `snapshotctl checkpoint --apply-seccomp-profile=false` and
+  `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
+  seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
+  [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
 
 ### Changed
 
@@ -153,6 +191,41 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+
+### Fixed
+
+- PageBroker can reach an S3 store that runs in the cluster by its Service
+  name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
+  runs on the host network and resolved names through the node, which does not
+  know Service names, while the operator did resolve them. The agent pod now
+  uses cluster DNS, which forwards every other name.
+- GPU discovery no longer rejects marker-directory `NVIDIA_VISIBLE_DEVICES`
+  values used by the NVIDIA device plugin's `volume-mounts` strategy. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#inspecting-source-container).
+- A `SnapshotJob` whose `spec.podTemplate` the API server rejects as invalid,
+  such as a `volumeMounts` entry that names no volume, now fails with
+  `Failed=True` and reason `InvalidSpec`, and the condition message carries the
+  rejected field. It used to keep an empty status and retry without end. Create
+  a new `SnapshotJob` with the template fixed.
+- A `helm upgrade` that changes only an agent setting, a `config.*` value or
+  `pageBroker.restoreMode`, now restarts the agent pod on each node. The agent
+  reads these settings at startup, so the change used to reach the ConfigMap
+  and no running agent. See
+  [Helm Chart Values](docs/reference/helm-values.md#agent-config-config).
+
+- A checkpoint no longer starts on a target container while another checkpoint
+  of that container runs. The node agent could start a second checkpoint of the
+  container when two `PodSnapshot` objects that name it were created in the same
+  second. It could also do so when a `PodSnapshot` was deleted during its
+  checkpoint and another one for that container was pending. Both checkpoints
+  could then fail with `CheckpointFailed`, and no snapshot was stored.
+- The operator can now create a SnapshotJob's source Job on OpenShift, and on
+  any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
+  plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
+  which the plugin requires before the operator can create the source Job
+  (#1002). An install with `rbac.create=false` must add this rule to its own
+  operator ClusterRole. Before, the SnapshotJob kept an empty status and
+  repeated a `SourceJobCreateFailed` event.
 
 ### Deprecated
 
