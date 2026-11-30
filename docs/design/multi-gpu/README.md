@@ -832,6 +832,18 @@ A coordinator that fails ends the attempt for every member through the session.
 The reason follows the commit point: `Refused` in `--inspect`, which runs before the attempt commits, and `MemberFailed` in `--prepare` and `--restore`, which run after it.
 Every other coordinator then exits with an error, without failing the session again, and each agent handles the failure as for a single Pod.
 
+Outside these rounds, the members' agents wait for each other at the session's barriers.
+The attempt commits at `admitted`, and a capture passes `net-freeze` after GPU capture and before CRIU dumps.
+A restore keeps the direct IPv4 TCP connections between the members' Pod IPs on the Pod network.
+Admission refuses a `hostNetwork` member.
+Each member's CRIU restore stops at Snapshot's `post-restore` hook, while its sockets are still in repair mode, until every member passes `sockets-restored`.
+
+The members use the session's barriers instead of [CRIU Coordinator](https://github.com/checkpoint-restore/criu-coordinator), which makes peers wait for each other at CRIU's `network-lock` and `network-unlock` action scripts.
+CRIU Coordinator would replace only the `net-freeze` and `sockets-restored` barrier calls, and it would add a second service to deploy and secure, with its own membership configuration.
+Snapshot would then have to bridge failures between the two services, for example to stop a member waiting in CRIU when another member fails during GPU capture.
+The session already gives the group one membership, one deadline, and one failure reason, which two services would have to agree on.
+A restore also relies on CRIU aborting when Snapshot's `post-restore` hook fails, but CRIU continues when a `network-unlock` action script fails.
+
 A Pod alone runs the same steps as the leader of a group of one, without a session.
 The agent side, which creates the socket and serves the session for each coordinator, is in `agent/internal/group`.
 
