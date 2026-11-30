@@ -133,7 +133,8 @@ ModelStreamerRestore::StreamerEntry::~StreamerEntry() noexcept
 }
 
 bool
-ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, const Path& destination, uintmax_t batch_bytes)
+ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, const Path& destination, uintmax_t batch_bytes,
+                                                bool preallocate)
 {
   if (!request.paths.empty() &&
       (bytes >= batch_bytes || file.size_bytes > batch_bytes - bytes))
@@ -152,10 +153,18 @@ ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, cons
   FileDescriptor descriptor(open(destination.c_str(), O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600));
   if (descriptor.get() < 0)
     throw SystemError("create restore staging file");
-  // Reserve backing storage before native writes; sparse mappings can SIGBUS on ENOSPC.
-  const int allocation_error = posix_fallocate(descriptor.get(), 0, static_cast<off_t>(file_bytes));
-  if (allocation_error != 0)
-    throw std::system_error(allocation_error, std::generic_category(), "allocate restore staging file");
+  if (preallocate) {
+    // Reserve backing storage before native writes; sparse mappings can SIGBUS on ENOSPC.
+    const int allocation_error = posix_fallocate(descriptor.get(), 0, static_cast<off_t>(file_bytes));
+    if (allocation_error != 0)
+      throw std::system_error(allocation_error, std::generic_category(), "allocate restore staging file");
+  }
+  // Without the reservation, native reader threads allocate pages as they write. The
+  // staging budget still bounds the checkpoint, so a staging volume sized to that budget
+  // cannot run out of space.
+  else if (ftruncate(descriptor.get(), static_cast<off_t>(file_bytes)) != 0) {
+    throw SystemError("size restore staging file");
+  }
   cancellation.ThrowIfCancelled();
   void* address = mmap(nullptr, file_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor.get(), 0);
   if (address == MAP_FAILED)
@@ -191,6 +200,7 @@ ModelStreamerRestore::ModelStreamerRestore(
     const model_streamer::settings::Options& settings)
     : submission_timeout_(submission_timeout),
       restore_batch_bytes_(settings.restore_batch_bytes.value_or(kDefaultRestoreBatchBytes)),
+      restore_preallocate_(settings.restore_preallocate.value_or(true)),
       restore_preparation_slots_(settings.restore_preparation_slots.value_or(kDefaultRestorePreparationSlots)),
       options_(std::move(options)),
       stopped_error_(std::make_exception_ptr(std::runtime_error("Model Streamer restore stopped")))
@@ -694,7 +704,7 @@ ModelStreamerRestore::PrepareNextBatch(RestoreProgress& progress)
     if (file->size_bytes == 0) {
       CreateEmptyFile(*file, staged, entry.cancellation);
     }
-    else if (!entry.TryAddFile(*file, staged, restore_batch_bytes_)) {
+    else if (!entry.TryAddFile(*file, staged, restore_batch_bytes_, restore_preallocate_)) {
       break;
     }
     CheckRestoreProgress(progress);
