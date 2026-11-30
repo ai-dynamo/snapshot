@@ -135,10 +135,12 @@ func decodeFilesImage(checkpointPath string) (*crit.CriuImage, error) {
 }
 
 // decodeImage decodes the CRIU image named filename in checkpointPath. Only a
-// regular file is read; a symlink in its place is refused.
+// regular file is read, and a symlink in its place is refused. The open does
+// not block, so a FIFO in its place is refused too, rather than holding the
+// agent until something writes to it.
 func decodeImage(checkpointPath, filename string, entryType proto.Message) (*crit.CriuImage, error) {
 	path := filepath.Join(checkpointPath, filename)
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open %s: %w", filename, err)
 	}
