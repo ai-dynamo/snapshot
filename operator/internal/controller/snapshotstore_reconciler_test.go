@@ -582,18 +582,24 @@ func TestEventIsEmittedWhenAReadyStoreFails(t *testing.T) {
 	assert.Contains(t, <-f.recorder.Events, ReasonStoreUnreachable)
 }
 
-func TestDeletedContentRechecksTheStoreItWasHoldingBack(t *testing.T) {
-	f := newStoreFixture(t, s3StoreObject("default", baseTime), s3StoreObject("other", baseTime))
-	other := f.get(t, "other")
-	other.Spec.S3.Prefix = "team-b"
-	require.NoError(t, f.c.Update(t.Context(), other))
+func TestDeletedContentRechecksTheTerminatingStoreItWasHoldingBack(t *testing.T) {
+	named := s3StoreObject("named", baseTime)
+	named.Spec.S3.Prefix = "team-b"
+	f := newStoreFixture(t, s3StoreObject("default", baseTime), named)
 	f.reconcile(t, "default")
+	f.reconcile(t, "named")
 	storeID := f.get(t, "default").Status.StoreID
+	byName := contentFor("c1", "named", f.get(t, "named").Status.StoreID)
+	byStoreID := contentFor("c2", "", storeID)
 
-	assert.Equal(t, []types.NamespacedName{{Name: "named"}},
-		namesOf(f.r.storesOfContent(t.Context(), contentFor("c1", "named", storeID))))
-	assert.Equal(t, []types.NamespacedName{{Name: "default"}},
-		namesOf(f.r.storesOfContent(t.Context(), contentFor("c2", "", storeID))))
+	assert.Empty(t, f.r.storesOfContent(t.Context(), byName), "a store that is not terminating is not rechecked")
+	assert.Empty(t, f.r.storesOfContent(t.Context(), byStoreID), "a store that is not terminating is not rechecked")
+
+	require.NoError(t, f.c.Delete(t.Context(), f.get(t, "default")))
+	require.NoError(t, f.c.Delete(t.Context(), f.get(t, "named")))
+
+	assert.Equal(t, []types.NamespacedName{{Name: "named"}}, namesOf(f.r.storesOfContent(t.Context(), byName)))
+	assert.Equal(t, []types.NamespacedName{{Name: "default"}}, namesOf(f.r.storesOfContent(t.Context(), byStoreID)))
 	assert.Empty(t, f.r.storesOfContent(t.Context(), &snapshotv1alpha1.PodSnapshotContent{}))
 	assert.Empty(t, f.r.storesOfContent(t.Context(), &corev1.Pod{}))
 }

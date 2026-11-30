@@ -100,17 +100,14 @@ func (r *SnapshotStoreReconciler) contentUsing(ctx context.Context, storeName, s
 	}
 }
 
-// storesOfContent returns the stores that a deleted content may have kept
-// from being deleted.
+// storesOfContent returns the terminating stores that a deleted content may
+// have kept from being deleted.
 func (r *SnapshotStoreReconciler) storesOfContent(ctx context.Context, obj client.Object) []reconcile.Request {
 	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
 	if !ok || content.Spec.Storage == nil {
 		return nil
 	}
 	binding := content.Spec.Storage
-	if binding.SnapshotStoreName != "" {
-		return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: binding.SnapshotStoreName}}}
-	}
 	stores := &snapshotv1alpha1.SnapshotStoreList{}
 	if err := r.List(ctx, stores); err != nil {
 		log.FromContext(ctx).Error(err, "Failed to list SnapshotStores")
@@ -118,9 +115,18 @@ func (r *SnapshotStoreReconciler) storesOfContent(ctx context.Context, obj clien
 	}
 	var requests []reconcile.Request
 	for i := range stores.Items {
-		if storeID, err := storeIDOf(&stores.Items[i], r.Namespace); err == nil && storeID == binding.StoreID {
-			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: stores.Items[i].Name}})
+		store := &stores.Items[i]
+		if store.DeletionTimestamp.IsZero() {
+			continue
 		}
+		if binding.SnapshotStoreName != "" {
+			if store.Name != binding.SnapshotStoreName {
+				continue
+			}
+		} else if storeID, err := storeIDOf(store, r.Namespace); err != nil || storeID != binding.StoreID {
+			continue
+		}
+		requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{Name: store.Name}})
 	}
 	return requests
 }
