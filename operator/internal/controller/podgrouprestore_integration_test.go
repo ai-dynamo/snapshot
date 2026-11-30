@@ -7,11 +7,14 @@ package controller
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -66,4 +69,39 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	assert.Equal(t, want.Annotations, got.Annotations)
 	assert.Equal(t, pod.Spec, got.Spec)
 	assert.Equal(t, corev1.PodRunning, got.Status.Phase)
+}
+
+// TestRestoreFormationStatusWritesTogether checks that the formation status
+// patch meets the API server's write-once rules.
+func TestRestoreFormationStatusWritesTogether(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	ctx := t.Context()
+	restore, objects, _, _ := formationFixtures(t, "b", "a")
+	cached, _ := registrationReconciler(objects...)
+	observed, err := cached.observeFormation(ctx, restore, true)
+	require.NoError(t, err)
+	require.Len(t, observed.members, 2)
+
+	restore.Namespace = "default"
+	restore.UID, restore.ResourceVersion = "", ""
+	restore.Status = snapshotv1alpha1.PodGroupRestoreStatus{}
+	require.NoError(t, cl.Create(ctx, restore))
+	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, observed, time.Now())))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+
+	assert.True(t, meta.IsStatusConditionTrue(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed))
+	assert.Nil(t, meta.FindStatusCondition(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted))
+	assert.NotNil(t, restore.Status.FormationStartTime)
+	require.NotNil(t, restore.Status.FormedTime)
+	assert.NotNil(t, restore.Status.GroupContentRef)
+	require.Len(t, restore.Status.Members, 2)
+	assert.Equal(t, "b", restore.Status.Members[0].ID)
+	assert.Equal(t, "a", restore.Status.Members[1].ID)
+
+	later := metav1.NewTime(restore.Status.FormedTime.Add(time.Second))
+	restore.Status.FormedTime = &later
+	err = cl.Status().Update(ctx, restore)
+	require.True(t, apierrors.IsInvalid(err), "%v", err)
+	require.ErrorContains(t, err, "formedTime is write-once")
 }

@@ -6,42 +6,11 @@ package controller
 import (
 	"fmt"
 	"strings"
-	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
-
-// deriveRestorePodStatus records the observed Pods and the first registration
-// blocker. Formation records the fixed membership in a separate update.
-func deriveRestorePodStatus(
-	previous snapshotv1alpha1.PodGroupRestoreStatus, observed restorePodsObservation, now time.Time,
-) snapshotv1alpha1.PodGroupRestoreStatus {
-	next := previous.DeepCopy()
-	next.Pods = nil
-	for _, pod := range observed.pods {
-		next.Pods = append(next.Pods, pod.entry)
-	}
-	if next.FormedTime == nil {
-		cause := registrationBlocker(observed)
-		if observed.limitReached {
-			limit := fmt.Sprintf("the attempt can record at most %d Pods", maxRestorePods)
-			if cause == nil {
-				cause = &podGroupCause{snapshotv1alpha1.PodGroupReasonMembersMissing, limit}
-			} else {
-				cause = &podGroupCause{cause.reason, limit + ". " + cause.message}
-			}
-		}
-		if cause != nil {
-			setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse, *cause, now)
-		} else {
-			meta.RemoveStatusCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed)
-		}
-	}
-	return *next
-}
 
 // registrationBlocker checks snapshot readiness, membership, the Pod
 // contract, and missing claims in formation order.

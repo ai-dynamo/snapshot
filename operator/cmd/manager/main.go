@@ -252,6 +252,8 @@ func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agent
 		Client:             mgr.GetClient(),
 		NonCacheReadClient: mgr.GetAPIReader(),
 		Recorder:           mgr.GetEventRecorderFor("podgrouprestore-controller"),
+		AgentNamespace:     podGroups.agentNamespace,
+		AgentSelector:      agentSelector,
 	}
 	if err := restoreReconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up PodGroupRestore controller: %w", err)

@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -78,13 +79,30 @@ func (s restoreSource) hasMember(id string) bool {
 
 // observePods keeps each recorded UID until the API server confirms it is
 // gone. The index limits discovery to this snapshot's declared Pods. Read the
-// snapshot live at most once, when a Pod needs recording or a claim.
+// snapshot live at most once for registration. A formation confirmation reads
+// all recorded Pods live, using the index only to discover new names.
 func (r *PodGroupRestoreReconciler) observePods(
-	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
+	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool,
 ) (restorePodsObservation, error) {
-	source, err := readRestoreSource(ctx, r.Client, restore)
+	var reader client.Reader = r.Client
+	if confirm {
+		reader = r.NonCacheReadClient
+	}
+	source, err := readRestoreSource(ctx, reader, restore)
 	if err != nil {
 		return restorePodsObservation{}, err
+	}
+	source.live = confirm
+	// The snapshot and its content have different watches. A Ready snapshot
+	// can reach the cache before its content or bindings.
+	if !confirm && source.snapshot != nil &&
+		meta.IsStatusConditionTrue(source.snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) &&
+		(source.content == nil || len(source.bindings) < len(source.content.Spec.Members)) {
+		source, err = readRestoreSource(ctx, r.NonCacheReadClient, restore)
+		if err != nil {
+			return restorePodsObservation{}, err
+		}
+		source.live = true
 	}
 	var out restorePodsObservation
 	var candidates corev1.PodList
@@ -101,7 +119,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 	}
 
 	for _, entry := range restore.Status.Pods {
-		pod, live, err := r.recordedPod(ctx, restore.Namespace, entry, byName[entry.Name])
+		pod, live, err := r.recordedPod(ctx, restore.Namespace, entry, byName[entry.Name], confirm)
 		if err != nil {
 			return out, err
 		}
@@ -152,7 +170,7 @@ func (r *PodGroupRestoreReconciler) pruneRestorePods(ctx context.Context, restor
 	next := restore.Status.DeepCopy()
 	next.Pods = nil
 	for _, entry := range restore.Status.Pods {
-		pod, _, err := r.recordedPod(ctx, restore.Namespace, entry, nil)
+		pod, _, err := r.recordedPod(ctx, restore.Namespace, entry, nil, false)
 		if err != nil {
 			return err
 		}
@@ -163,21 +181,23 @@ func (r *PodGroupRestoreReconciler) pruneRestorePods(ctx context.Context, restor
 	return r.recordStatus(ctx, restore, *next)
 }
 
-// recordedPod returns the recorded UID, checking any cache miss against the API
-// server. The bool tells callers whether they already have the full live Pod.
+// recordedPod returns the recorded UID, checking through the API server on
+// a cache miss or during formation confirmation. The bool marks a live read.
 func (r *PodGroupRestoreReconciler) recordedPod(
-	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, cached *corev1.Pod,
+	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, cached *corev1.Pod, confirm bool,
 ) (*corev1.Pod, bool, error) {
 	key := client.ObjectKey{Namespace: namespace, Name: entry.Name}
-	if cached == nil {
-		var err error
-		cached, err = readRestorePod(ctx, r.Client, key)
-		if err != nil {
-			return nil, false, err
+	if !confirm {
+		if cached == nil {
+			var err error
+			cached, err = readRestorePod(ctx, r.Client, key)
+			if err != nil {
+				return nil, false, err
+			}
 		}
-	}
-	if cached != nil && cached.UID == entry.UID {
-		return cached, false, nil
+		if cached != nil && cached.UID == entry.UID {
+			return cached, false, nil
+		}
 	}
 	live, err := readRestorePod(ctx, r.NonCacheReadClient, key)
 	if err != nil || live == nil || live.UID != entry.UID {

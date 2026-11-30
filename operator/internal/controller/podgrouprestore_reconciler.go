@@ -14,6 +14,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -31,14 +32,17 @@ import (
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
-// PodGroupRestoreReconciler records and claims the Pods that join an attempt.
+// PodGroupRestoreReconciler tracks Pods from registration through formation.
 type PodGroupRestoreReconciler struct {
 	client.Client
 	NonCacheReadClient client.Reader
 	Recorder           record.EventRecorder
+	AgentNamespace     string
+	AgentSelector      labels.Selector
 }
 
-// Reconcile observes the candidates, records their status, then sends claims.
+// Reconcile observes the attempt, confirms formation decisions live, records
+// the result, then sends claims.
 func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	restore := &snapshotv1alpha1.PodGroupRestore{}
 	if err := r.Get(ctx, req.NamespacedName, restore); err != nil {
@@ -48,14 +52,27 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return ctrl.Result{}, r.pruneRestorePods(ctx, restore)
 	}
 
-	observed, err := r.observePods(ctx, restore)
+	observed, err := r.observeFormation(ctx, restore, false)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.recordStatus(ctx, restore, deriveRestorePodStatus(restore.Status, observed, time.Now())); err != nil {
+	desired := deriveRestoreFormationStatus(restore, observed, time.Now())
+	if formationNeedsConfirmation(restore.Status, desired) {
+		observed, err = r.observeFormation(ctx, restore, true)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		desired = deriveRestoreFormationStatus(restore, observed, time.Now())
+	}
+	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{}, r.claimPods(ctx, restore, observed.pods)
+	if restoreAcceptsPods(restore) {
+		if err := r.claimPods(ctx, restore, observed.pods); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
 }
 
 // restoreAcceptsPods reports whether an attempt can still record and claim Pods.
@@ -111,12 +128,32 @@ func (r *PodGroupRestoreReconciler) recordStatus(
 	return patchPodGroupStatus(ctx, r.Client, r.Recorder, original, restore, original.Status.Conditions, desired.Conditions)
 }
 
-// SetupWithManager watches each attempt and the Pods that declare or claim it.
+// SetupWithManager watches each attempt, the Pods that declare or claim it,
+// and the snapshot whose readiness or deletion affects formation.
 func (r *PodGroupRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := validatePodGroupAgents(r.AgentNamespace, r.AgentSelector); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupRestore{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)).
+		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.snapshotToGroupRestores)).
 		Complete(r)
+}
+
+// snapshotToGroupRestores wakes attempts of this snapshot incarnation.
+func (r *PodGroupRestoreReconciler) snapshotToGroupRestores(ctx context.Context, obj client.Object) []reconcile.Request {
+	var list snapshotv1alpha1.PodGroupRestoreList
+	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{podGroupRestoreSnapshotUIDField: string(obj.GetUID())}); err != nil {
+		log.FromContext(ctx).Error(err, "List PodGroupRestores for PodGroupSnapshot", "snapshot", client.ObjectKeyFromObject(obj))
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(list.Items))
+	for i := range list.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	}
+	return requests
 }
 
 // podToGroupRestores wakes the attempt in the claim and the one computed from

@@ -16,6 +16,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -85,7 +86,10 @@ func registrationReconciler(objs ...client.Object) (*PodGroupRestoreReconciler, 
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex).
 		Build()
 	recorder := record.NewFakeRecorder(10)
-	return &PodGroupRestoreReconciler{Client: c, NonCacheReadClient: c, Recorder: recorder}, recorder
+	return &PodGroupRestoreReconciler{
+		Client: c, NonCacheReadClient: c, Recorder: recorder,
+		AgentNamespace: pgAgentNamespace, AgentSelector: labels.SelectorFromSet(pgAgentLabels),
+	}, recorder
 }
 
 // reconcileRegistration runs the attempt and returns its stored state.
