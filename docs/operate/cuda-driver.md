@@ -76,12 +76,14 @@ directory:
 | Package | User-mode driver | Directory |
 | --- | --- | --- |
 | `cuda-compat-13-4` | 615 | `/usr/local/cuda-13.4/compat` |
-| `cuda-compat-13-5` | 620.70.06 | `/usr/local/cuda-13.5/compat` |
+| `cuda-compat-13-5` | 620 | `/usr/local/cuda-13.5/compat` |
 
 [FABRIC Memory Sharing](../get-started/prerequisites.md#fabric-memory-sharing)
-was validated with `cuda-compat-13-5` over kernel-mode driver 580. Installing
-the package alone does not select it. In the commands below, `<compat-dir>` is
-the package's directory.
+was validated with `cuda-compat-13-5` version 620.70.06 over kernel-mode driver
+580. NVIDIA publishes more than one version of each package, so check which one
+you installed: `ls <compat-dir>/libcuda.so.*` lists the library with its
+version. Installing the package alone does not select it. In the commands
+below, `<compat-dir>` is the package's directory.
 
 Alternatively, download a compatible NVIDIA Data Center GPU driver runfile from
 NVIDIA's website. Extract it with `sh <driver>.run -x`, then copy the user-mode

@@ -289,6 +289,7 @@ flowchart TB
 `libcuinterpose.so` intercepts CUDA calls and resolves the real driver functions.
 `libcuinterpose_core.so` owns tracking state, driver resources, and host carriers.
 Each core listens on its control socket, `/tmp/cuinterpose-<namespace-pid>.sock`, for both coordinator commands and peer requests for export descriptors.
+`CUINTERPOSE_SOCKET_DIR` replaces `/tmp` when it is set, as [Configuration](#configuration) describes.
 
 The Snapshot agent discovers participants and launches a coordinator in the target container's namespaces for each inspection, preparation, or reconstruction operation.
 The agent also orders native CUDA operations and CRIU, then signals that the application may resume after restore.
@@ -938,7 +939,7 @@ cuinterpose-coordinator (--inspect | --prepare | --restore)
 | `--session-fd FD` | The agent's socket for the [group's session](#groups-of-pods). Without it, the Pod runs alone. With it, every argument below is required. |
 | `--rank RANK` | This Pod's rank in the group. |
 | `--relay-ranks RANK,...` | Every rank that runs a coordinator. It must contain `--rank`. The lowest leads the group. |
-| `--deadline UNIX_SECONDS` | The attempt's deadline. Every wait for a round's command or replies ends at it. A coordinator whose wait reaches it then waits up to 60 seconds more for the session's own end, and exits with the session's reason, as [Groups of Pods](#groups-of-pods) describes. |
+| `--deadline UNIX_SECONDS` | The attempt's deadline. Every wait for a round's command or replies ends at it. A coordinator whose wait reaches it then waits up to 60 seconds more for the session's own end, and exits with the session's reason, as [Groups of Pods](#groups-of-pods) describes. If the session has not ended by then, the coordinator fails it and exits with an error that names the command or replies it waited for. |
 
 Select exactly one operation.
 The [capture](#capture) and [restore](#restore) sequences define when the agent invokes each operation relative to the CUDA Driver and CRIU.
@@ -1051,6 +1052,8 @@ Workloads that make many small direct allocations can still waste substantial me
   They use `0600` permissions within the target container, and the design assumes cooperating processes and trusted privileged Snapshot agents.
 - Host carriers place shared allocation contents in CRIU images.
   Checkpoint storage must protect these contents like other process memory.
+- With `CUINTERPOSE_COORDINATOR_DEBUG=1`, a failed exchange's error can include FABRIC handles.
+  A process on the same NVLink fabric could use them to import the memory they name, so treat that output as sensitive.
 - The installer runs without root privileges, drops capabilities, and uses a read-only root filesystem.
   It leaves workload security contexts unchanged.
 
