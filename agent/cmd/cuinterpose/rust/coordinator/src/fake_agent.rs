@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 /// The reason that a relay's `fail` ends the session with. The agent chooses it from the
 /// attempt's state, which the fake does not track.
@@ -81,12 +81,12 @@ impl FakeAgent {
         relay
     }
 
-    /// Fail the session with DeadlineExceeded after `wait`, as the coordinator does at the
+    /// Fail the session with DeadlineExceeded at `when`, as the coordinator does at the
     /// attempt's deadline.
-    pub fn expire_after(&self, wait: Duration) {
+    pub fn expire_at(&self, when: SystemTime) {
         let session = Arc::clone(&self.session);
         std::thread::spawn(move || {
-            std::thread::sleep(wait);
+            std::thread::sleep(when.duration_since(SystemTime::now()).unwrap_or_default());
             let (lock, changed) = &*session;
             let mut session = lock.lock().unwrap();
             session
