@@ -1140,17 +1140,17 @@ member tears its communicators down before it reports `ready-for-snapshot`, so a
 refused capture leaves its source untouched by Snapshot but possibly unable to
 communicate, which the `Refused` message states.
 
-A group member's capture retries follow
-[SNEP-394](../394-capture-retry/README.md) only where they keep the
-members consistent. Before the commit, a member retries nothing: a failure
-refuses the attempt, and the owner retries with a new `PodGroupSnapshot`, since
-a session serves one attempt. After the commit, a member repeats only its dump,
-against its workload while it stays suspended and SNEP-394's dumpability check
-passes, within the retry budget and the group's deadline. A repeat needs no
-second `net-freeze` barrier, since the member's network stays frozen. A recovery
-that would revive or suspend the workload again, or start another attempt, would
-resume it after its peers' network cut, so the member fails with `MemberFailed`
-instead, which fails the group.
+A group member's capture does not retry, whatever its
+[SNEP-394](../394-capture-retry/README.md) retry budget. Before the commit, a
+failure refuses the attempt, and the owner retries with a new
+`PodGroupSnapshot`, since a session serves one attempt. After the commit, a
+failed dump fails the member with `MemberFailed`, which fails the group. When a
+dump fails, CRIU unlocks the member's network and resumes its workload, while a
+peer that has already dumped stays behind its own lock. Keepalive or an
+application timeout could then close a connection on one side only, and a
+restore would keep it on the other. Repeating a member's dump waits for a test
+with two Pods and an open TCP connection that shows the members stay
+consistent.
 
 A failed restore can leave some members running, and its status cannot always
 say which: Snapshot doesn't stop a released member when its peers fail, and a
