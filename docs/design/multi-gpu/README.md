@@ -385,7 +385,7 @@ New imports contact the creator, which serves them from its cached export while 
 Checkpoint drops cached exports, so a virtual shareable FD cannot be imported after restore unless the creator still holds the allocation.
 
 The coordinator validates the records of a group of Pods as one topology, and a single Pod is a group of one.
-Each Pod names its processes by PID in its own namespace, so the coordinator puts the Pod's rank in the bits above the largest Linux PID.
+Each Pod names its processes by PID in its own namespace, so the coordinator names a process of the group by its Pod's rank together with that PID.
 It resolves each [FABRIC import](#fabric-handles) to the process that exported the same handle, in any Pod, and takes the allocation size, location, and multicast properties from that creator.
 A multicast team can therefore have devices in several Pods.
 POSIX sharing cannot cross Pods, because a POSIX import names its creator by PID in the importer's own namespace.
