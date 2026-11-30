@@ -123,7 +123,7 @@ impl std::fmt::Display for Command {
 }
 
 /// What a Pod's processes returned from one step.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Inspect and BeginCheckpoint: the Pod's current records and, at the first Inspect
@@ -335,16 +335,16 @@ impl Relay<'_> {
             if command == Command::Done {
                 return self.pod.finish();
             }
-            let result = self.pod.run(&command, self.group.rank);
-            let reply = match &result {
-                Ok(outcome) => Reply::Ok(outcome.clone()),
-                Err(error) => Reply::Error(format!("{error:#}")),
+            // The reply takes the outcome, and the relay keeps the error.
+            let (reply, error) = match self.pod.run(&command, self.group.rank) {
+                Ok(outcome) => (Reply::Ok(outcome), None),
+                Err(error) => (Reply::Error(format!("{error:#}")), Some(error)),
             };
             let key = self.reply_key(round, self.group.rank);
             let inserted = self
                 .session()
                 .insert(&key, &rmp_serde::to_vec_named(&reply)?);
-            if let Err(error) = result {
+            if let Some(error) = error {
                 let context = match inserted {
                     Ok(()) => format!("round {round} ({command})"),
                     // The step's error stays the cause when its reply failed too.
