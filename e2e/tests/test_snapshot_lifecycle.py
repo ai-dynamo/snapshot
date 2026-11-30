@@ -1771,6 +1771,7 @@ def create_ready_source(
     handle_sigterm: bool = False,
     hooks_server: bool = False,
     release_dir: bool = False,
+    extra_memory_mb: int | None = None,
 ) -> tuple[object, str]:
     pod = snap.source_pod(
         config=config,
@@ -1780,6 +1781,7 @@ def create_ready_source(
         memory_limit=memory_limit,
         handle_sigterm=handle_sigterm,
         hooks_server=hooks_server,
+        extra_memory_mb=extra_memory_mb,
     )
     k8s.create_pod(snap.add_release_dir(pod) if release_dir else pod)
     pod = snap.wait_for_pod_ready(config.namespace, run.source_pod)
