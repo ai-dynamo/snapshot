@@ -57,8 +57,9 @@ type PodGroupSnapshotMember struct {
 	ID string `json:"id"`
 
 	// Source identifies the Pod to checkpoint, as for a standalone
-	// PodSnapshot. The Pod UID is optional. The controller pins the UID of
-	// the Pod it checked in the member PodSnapshot. A UID given here must match.
+	// PodSnapshot. The Pod UID is optional. The controller records the Pod
+	// it checked in status.members[].sourcePod and pins its UID in the member
+	// PodSnapshot. A UID given here must match.
 	// +kubebuilder:validation:Required
 	Source PodSnapshotSource `json:"source"`
 
@@ -114,9 +115,9 @@ const (
 )
 
 // PodGroupSnapshotMemberStatus is the observed state of one member. Its
-// nodeName, bindings and startedAt are write-once, and its phase stops
+// sourcePod, podSnapshot and startedAt are write-once, and its phase stops
 // changing once final.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName == oldSelf.nodeName)",message="nodeName is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.sourcePod) || (has(self.sourcePod) && self.sourcePod == oldSelf.sourcePod)",message="sourcePod is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.podSnapshot) || (has(self.podSnapshot) && self.podSnapshot == oldSelf.podSnapshot)",message="podSnapshot is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.startedAt) || (has(self.startedAt) && self.startedAt == oldSelf.startedAt)",message="startedAt is write-once"
 // +kubebuilder:validation:XValidation:rule="!(oldSelf.phase in ['Checkpointed', 'Failed']) || self.phase == oldSelf.phase",message="Checkpointed and Failed are final phases"
@@ -133,10 +134,12 @@ type PodGroupSnapshotMemberStatus struct {
 	// +kubebuilder:validation:Maximum=255
 	Rank int32 `json:"rank"`
 
-	// NodeName is the node the source Pod runs on.
+	// SourcePod is the source Pod that admission checked, with its node.
+	// The operator records it when binding the group content. Every member
+	// PodSnapshot pins its UID. A member's PodSnapshot or content matches
+	// the member only with that UID.
 	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	NodeName string `json:"nodeName,omitempty"`
+	SourcePod *PodGroupMemberSourcePod `json:"sourcePod,omitempty"`
 
 	// PodSnapshot is the PodSnapshot that the PodGroupSnapshot owns for this
 	// member.
@@ -167,6 +170,18 @@ type PodGroupSnapshotMemberStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Message string `json:"message,omitempty"`
+}
+
+// PodGroupMemberSourcePod is the source Pod that admission checked and its
+// node. The operator records them together in one write-once field.
+type PodGroupMemberSourcePod struct {
+	ObjectIdentity `json:",inline"`
+
+	// NodeName is the node the source Pod runs on.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName"`
 }
 
 // PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only

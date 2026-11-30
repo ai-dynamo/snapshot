@@ -56,8 +56,11 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 		},
 		Status: PodGroupSnapshotStatus{
 			Members: []PodGroupSnapshotMemberStatus{{
-				ID:          "worker-0",
-				NodeName:    "node-a",
+				ID: "worker-0",
+				SourcePod: &PodGroupMemberSourcePod{
+					ObjectIdentity: ObjectIdentity{Name: "llm-worker-0", UID: "pod-uid-0"},
+					NodeName:       "node-a",
+				},
 				PodSnapshot: &ObjectIdentity{Name: "llm-tp8-worker-0", UID: "pod-snapshot-uid"},
 				StartedAt:   &startedAt,
 				Phase:       CheckpointPhaseCheckpointed,
@@ -75,6 +78,7 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	clone.Spec.Members[0].Source.PodRef.Containers[0] = "mutated-container"
 	clone.Spec.PodSnapshotMetadata.Labels["team"] = "mutated"
 	clone.Spec.Members[0].PodSnapshotTemplate.Containers[0].CheckpointReadinessProbe.File.Path = "/mutated"
+	clone.Status.Members[0].SourcePod.NodeName = "mutated"
 	clone.Status.Members[0].PodSnapshot.Name = "mutated"
 	clone.Status.Members[0].StartedAt.Time = time.Time{}
 	clone.Status.Conditions[0].Reason = "Changed"
@@ -91,6 +95,9 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	}
 	if path := template.Containers[0].CheckpointReadinessProbe.File.Path; path != "/tmp/ready" {
 		t.Errorf("mutating clone template containers changed original: got %q", path)
+	}
+	if node := original.Status.Members[0].SourcePod.NodeName; node != "node-a" {
+		t.Errorf("mutating clone sourcePod changed original: got %q", node)
 	}
 	if original.Status.Members[0].PodSnapshot.Name != "llm-tp8-worker-0" {
 		t.Errorf("mutating clone podSnapshot changed original: got %q", original.Status.Members[0].PodSnapshot.Name)

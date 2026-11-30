@@ -6,6 +6,7 @@
 package crdinstaller_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -155,25 +156,98 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 		requireAdmission(t, cl.Update(t.Context(), snapshot), "spec is immutable")
 	})
 
-	// A group of 256 members, each at its longest, is accepted with a status
-	// entry per member. The status rules compare every entry with every
-	// member within the API server's runtime cost limits, and the 256
-	// messages, each at the limit, fit in one object.
-	t.Run("status-of-256-longest-members", func(t *testing.T) {
-		snapshot := newPodGroupSnapshot("status-256-entries", 0)
-		snapshot.Spec.Members = longestSnapshotMembers()
-		require.NoError(t, cl.Create(t.Context(), snapshot))
-		for i, m := range snapshot.Spec.Members {
-			snapshot.Status.Members = append(snapshot.Status.Members,
-				snapshotv1.PodGroupSnapshotMemberStatus{ID: m.ID, Rank: int32(i)})
-		}
-		require.NoError(t, cl.Status().Update(t.Context(), snapshot))
-		for i := range snapshot.Status.Members {
-			snapshot.Status.Members[i].Phase = snapshotv1.CheckpointPhaseAdmitted
-			snapshot.Status.Members[i].Message = strings.Repeat("x", 1024)
-		}
-		require.NoError(t, cl.Status().Update(t.Context(), snapshot))
-	})
+	// The largest spec fixture exercises each status write within the CEL
+	// cost budget. The failed fixture checks that all pins and full-length
+	// messages fit with ordinary templates.
+	for _, tc := range []struct {
+		name    string
+		members []snapshotv1.PodGroupSnapshotMember
+		phase   snapshotv1.CheckpointPhase
+	}{
+		{"status-of-256-members-at-the-longest-spec", longestSnapshotMembers(), snapshotv1.CheckpointPhaseAdmitted},
+		{"status-of-256-failed-members", snapshotMembers(256), snapshotv1.CheckpointPhaseFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := newPodGroupSnapshot(pad(tc.name, 63), 0)
+			snapshot.Spec.Members = tc.members
+			failed := tc.phase == snapshotv1.CheckpointPhaseFailed
+			for i := range snapshot.Spec.Members {
+				m := &snapshot.Spec.Members[i]
+				m.Source.PodRef.UID = types.UID(fmt.Sprintf("00000000-0000-4000-8000-%012d", i+1))
+				if failed {
+					m.ID = pad(m.ID, 63)
+					m.Source.PodRef.Name = pad(m.Source.PodRef.Name, 253)
+					m.PodSnapshotTemplate = &snapshotv1.PodGroupMemberTemplate{
+						Containers: []snapshotv1.ContainerSnapshotConfig{config(
+							fileProbe("/ready"), httpPostRestore("/resume", intstr.FromInt32(8000)),
+						)},
+					}
+				}
+			}
+			encoded, err := json.Marshal(snapshot)
+			require.NoError(t, err)
+			t.Logf("create: %d bytes", len(encoded))
+			require.NoError(t, cl.Create(t.Context(), snapshot))
+			for i, m := range snapshot.Spec.Members {
+				snapshot.Status.Members = append(snapshot.Status.Members,
+					snapshotv1.PodGroupSnapshotMemberStatus{ID: m.ID, Rank: int32(i)})
+			}
+			if !failed {
+				encoded, err = json.Marshal(snapshot)
+				require.NoError(t, err)
+				t.Logf("pending status: %d bytes", len(encoded))
+				require.NoError(t, cl.Status().Update(t.Context(), snapshot))
+			}
+
+			snapshot.Status.BoundGroupContentRef = &snapshotv1.ObjectIdentity{
+				Name: "podgroupsnapshotcontent-" + string(snapshot.UID),
+				UID:  "00000000-0000-4000-8002-000000000001",
+			}
+			for i, m := range snapshot.Spec.Members {
+				snapshot.Status.Members[i].SourcePod = &snapshotv1.PodGroupMemberSourcePod{
+					ObjectIdentity: snapshotv1.ObjectIdentity{Name: m.Source.PodRef.Name, UID: m.Source.PodRef.UID},
+					NodeName:       pad("node", 253),
+				}
+			}
+			encoded, err = json.Marshal(snapshot)
+			require.NoError(t, err)
+			t.Logf("binding status: %d bytes", len(encoded))
+			require.NoError(t, cl.Status().Update(t.Context(), snapshot))
+
+			for i := range snapshot.Status.Members {
+				m := &snapshot.Status.Members[i]
+				m.PodSnapshot = &snapshotv1.ObjectIdentity{
+					Name: snapshot.Name + "-" + m.ID,
+					UID:  types.UID(fmt.Sprintf("00000000-0000-4000-8001-%012d", i+1)),
+				}
+				m.Phase = tc.phase
+				if failed {
+					m.Reason = "CheckpointFailed"
+					m.Message = strings.Repeat("x", 1024)
+				}
+			}
+			encoded, err = json.Marshal(snapshot)
+			require.NoError(t, err)
+			t.Logf("%s status: %d bytes", tc.phase, len(encoded))
+			require.NoError(t, cl.Status().Update(t.Context(), snapshot))
+		})
+	}
+
+	for _, tc := range []struct {
+		name, nodeField, refusal string
+	}{
+		{"source-pod-without-node", "", "status.members[0].sourcePod.nodeName: Required value"},
+		{"source-pod-with-empty-node", `,"nodeName":""`, `status.members[0].sourcePod.nodeName: Invalid value: "": members[0].sourcePod.nodeName in body should be at least 1 chars long`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := newPodGroupSnapshot(tc.name, 1)
+			require.NoError(t, cl.Create(t.Context(), snapshot))
+			body := `{"status":{"members":[{"id":"worker-0","rank":0,"sourcePod":{"name":"llm-worker-0","uid":"source-uid-0"` +
+				tc.nodeField + `}}]}}`
+			patch := client.RawPatch(types.MergePatchType, []byte(body))
+			requireAdmission(t, cl.Status().Patch(t.Context(), snapshot, patch), tc.refusal)
+		})
+	}
 
 	t.Run("phase-defaults-to-pending", func(t *testing.T) {
 		snapshot := newPodGroupSnapshot("phase-default", 1)
@@ -215,12 +289,36 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 			(*ms)[0].Message = strings.Repeat("x", 1025)
 		}, "status.members[0].message: Too long"},
 		{"node-name-too-long", nil, func(ms *[]member) {
-			(*ms)[0].NodeName = strings.Repeat("x", 254)
-		}, "status.members[0].nodeName: Too long"},
+			(*ms)[0].SourcePod = &snapshotv1.PodGroupMemberSourcePod{
+				ObjectIdentity: *objectIdentity("source-pod", 1),
+				NodeName:       strings.Repeat("x", 254),
+			}
+		}, "status.members[0].sourcePod.nodeName: Too long"},
+		{"source-pod-uid-change", func(ms *[]member) {
+			(*ms)[0].SourcePod = &snapshotv1.PodGroupMemberSourcePod{
+				ObjectIdentity: *objectIdentity("source-pod", 1),
+				NodeName:       "node-1",
+			}
+		}, func(ms *[]member) {
+			(*ms)[0].SourcePod.UID = "another-uid"
+		}, "sourcePod is write-once"},
+		{"source-pod-node-change", func(ms *[]member) {
+			(*ms)[0].SourcePod = &snapshotv1.PodGroupMemberSourcePod{
+				ObjectIdentity: *objectIdentity("source-pod", 1),
+				NodeName:       "node-1",
+			}
+		}, func(ms *[]member) {
+			(*ms)[0].SourcePod.NodeName = "another-node"
+		}, "sourcePod is write-once"},
 	}
-	cases = append(cases, writeOnceCases("nodeName",
-		func(m *member, v int) { m.NodeName = fmt.Sprintf("node-%d", v) },
-		func(m *member) { m.NodeName = "" })...)
+	cases = append(cases, writeOnceCases("sourcePod",
+		func(m *member, v int) {
+			m.SourcePod = &snapshotv1.PodGroupMemberSourcePod{
+				ObjectIdentity: *objectIdentity("source-pod", v),
+				NodeName:       fmt.Sprintf("node-%d", v),
+			}
+		},
+		func(m *member) { m.SourcePod = nil })...)
 	cases = append(cases, writeOnceCases("podSnapshot",
 		func(m *member, v int) { m.PodSnapshot = objectIdentity("pod-snapshot", v) },
 		func(m *member) { m.PodSnapshot = nil })...)
