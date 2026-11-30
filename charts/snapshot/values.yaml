@@ -104,9 +104,15 @@ storage:
 
   # The SnapshotStore used by requests that name none. The operator
   # creates it from the values below when the cluster has no store, and does
-  # nothing once a store exists. To move the default, create the new store,
-  # change this value and run helm upgrade. Only the operator restarts.
-  # A request binds only through a store at the location of the values below.
+  # nothing once a store exists. A later change to the s3 credentials, CA
+  # bundle, addressing or allowHttp values does not change an existing store:
+  # edit that SnapshotStore too.
+  # A request binds only through a store at the location of the values below,
+  # and one location has one Ready store. To move the default to a store with
+  # another name, delete the old store, create the new store at the same
+  # location, change this value and run helm upgrade. Only the operator
+  # restarts. The old store is removed only when no content uses it, and the
+  # new store becomes Ready only after that.
   defaultStoreName: default
 
   # PVC configuration (when type=pvc)
