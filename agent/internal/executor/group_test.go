@@ -399,6 +399,8 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
 			} else {
 				require.NoError(t, err)
+				// As the member's caller does once its part succeeded.
+				require.NoError(t, member.Leave(groupTestContext(t)))
 			}
 			assert.Equal(t, tc.wantSteps, received(steps))
 			require.NoError(t, (<-peerEnded).err)
@@ -472,6 +474,8 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
 			} else {
 				require.NoError(t, err)
+				// As the member's caller does once its part succeeded.
+				require.NoError(t, member.Leave(groupTestContext(t)))
 			}
 			assert.Equal(t, tc.want, restored)
 			assert.Equal(t, tc.wantSteps, received(steps))
@@ -560,8 +564,10 @@ type peerOutcome struct {
 }
 
 // runPeer runs a peer's admission with own, then waits at the admitted barrier
-// and at next, as a peer whose own steps all succeed would, and closes its
-// connection once the session ends.
+// and at next, as a peer whose own steps all succeed would. A peer that passes
+// next leaves the attempt then, and its outcome is how Leave returned, which
+// waits for the member to leave too. A peer stopped by the attempt's end
+// closes its connection.
 func runPeer(t *testing.T, peer *group.Member, own group.Admission, next string) <-chan peerOutcome {
 	t.Helper()
 	ctx := groupTestContext(t)
@@ -575,7 +581,12 @@ func runPeer(t *testing.T, peer *group.Member, own group.Admission, next string)
 			outcome.committed = true
 			outcome.err = peer.Barrier(ctx, next)
 		}
-		_ = peer.Fail(ctx)
+		if outcome.err == nil {
+			outcome.err = peer.Leave(ctx)
+		} else {
+			// The attempt has ended, so this only closes the connection.
+			_ = peer.Fail(ctx)
+		}
 		ended <- outcome
 	}()
 	return ended
@@ -588,7 +599,8 @@ const peerDelay = 50 * time.Millisecond
 // runLatePeer runs a peer as runPeer does, but holds it after the admitted
 // barrier until letGo is closed. The peer then arrives at next or, if fails
 // is set, fails the attempt instead, as a peer whose own step before next
-// failed would. It records which on steps, before it does it.
+// failed would. It records which on steps, before it does it. A peer that
+// passes next leaves the attempt, as runPeer's does.
 func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next string, fails bool,
 	letGo <-chan struct{}, steps chan<- string,
 ) <-chan peerOutcome {
@@ -614,7 +626,14 @@ func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next str
 				outcome.err = ctx.Err()
 			}
 		}
-		_ = peer.Fail(ctx)
+		if outcome.err == nil && !fails {
+			outcome.err = peer.Leave(ctx)
+		} else {
+			// The peer's own failure, which ends the attempt as
+			// session.ReasonMemberFailed, unless the attempt has ended already
+			// and this only closes the connection.
+			_ = peer.Fail(ctx)
+		}
 		ended <- outcome
 	}()
 	return ended
