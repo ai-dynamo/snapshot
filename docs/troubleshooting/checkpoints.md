@@ -197,8 +197,10 @@ Once its GPU state is checkpointed, a member of a pod group waits at the
 `net-freeze` barrier until every other member arrives, so no member's network
 freezes while another member still needs it. The step fails when the attempt
 ends first. CRIU has not started yet, so the source has not been dumped. A
-member whose source uses no GPU can still be running, so check the source Pod
-before you capture it again.
+member whose source uses no GPU can still be running, so check the source
+container's state before you capture it again. The state shows `running` while
+the source still runs. The Pod's phase is not enough, since a Pod can stay
+`Running` while one of its containers has stopped.
 
 **Likely causes:**
 
@@ -208,7 +210,8 @@ before you capture it again.
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
-kubectl get pod <source-pod> -n <ns> -o jsonpath='{.status.phase}{"\n"}'
+kubectl get pod <source-pod> -n <ns> \
+  -o jsonpath='{.status.containerStatuses[?(@.name=="<container>")].state}{"\n"}'
 ```
 
 ### dumping with CRIU
