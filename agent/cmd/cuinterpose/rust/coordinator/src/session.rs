@@ -124,7 +124,7 @@ impl Session {
     /// Read every key, waiting up to `wait` for each, with the requests in flight
     /// together. A key that is still absent reads as `None`.
     pub fn get_all(&mut self, keys: &[String], wait: Duration) -> Result<Vec<Option<Vec<u8>>>> {
-        let wait_ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX);
+        let wait_ms = whole_millis(wait);
         let mut pending = Vec::with_capacity(keys.len());
         for key in keys {
             pending.push(self.send(|id| Request::Get { id, key, wait_ms })?);
@@ -228,9 +228,28 @@ pub fn ended(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Ended>())
 }
 
+/// `wait` in whole milliseconds for the agent, rounded up. The agent takes 0 as one
+/// look, so a wait under a millisecond must not round down to it.
+fn whole_millis(wait: Duration) -> u64 {
+    u64::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u64::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waits_round_up_to_whole_milliseconds() {
+        for (wait, millis) in [
+            (Duration::ZERO, 0),
+            (Duration::from_nanos(1), 1),
+            (Duration::from_millis(1), 1),
+            (Duration::from_millis(1) + Duration::from_nanos(1), 2),
+            (Duration::MAX, u64::MAX),
+        ] {
+            assert_eq!(whole_millis(wait), millis, "{wait:?}");
+        }
+    }
 
     #[test]
     fn answers_of_a_session_that_ended_are_told_from_refusals() {
