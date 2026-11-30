@@ -21,29 +21,30 @@ const (
 	// RestoreContainerMapAnnotation optionally maps the single captured source
 	// container to one or more restore destinations. Its value is a
 	// comma-separated list of source=destination pairs. When absent, restore
-	// uses the captured container name as the destination. On a group target,
-	// only the operator writes it, when it claims the Pod, and it always holds
-	// exactly one pair, even for a restore into the container of the same name.
+	// uses the captured container name as the destination. A group restore
+	// Pod uses one pair when the destination has a different name.
 	RestoreContainerMapAnnotation = "nvidia.com/restore-container-map"
 
-	// RestoreGroupSchedulingGate holds a group restore Pod until the operator
-	// claims it. The owner sets it when it creates the Pod, through
-	// BuildGroupTarget, typically in a template that every replica shares or a
-	// Pod-creation webhook. Only the operator removes it, in the same patch
-	// that writes RestoreGroupUIDAnnotation and RestoreContainerMapAnnotation,
-	// so a gated Pod has never run, and a Pod created without it is never a
-	// group target.
-	RestoreGroupSchedulingGate = "nvidia.com/restore-group"
+	// RestoreFromGroupAnnotation names the PodGroupSnapshot in the Pod's
+	// namespace. BuildGroupTarget sets it when shaping a new Pod. A Pod without
+	// it is never a group target. The operator indexes Pods by this annotation.
+	RestoreFromGroupAnnotation = "nvidia.com/restore-from-group"
+
+	// RestoreGroupLabelsAnnotation lists the comma-separated label keys that
+	// identify the Pods that restore together. The group key is their key=value
+	// pairs sorted by key. The list must not include nvidia.com/podgroupsnapshot,
+	// which Snapshot reserves for the attempt's snapshot name.
+	RestoreGroupLabelsAnnotation = "nvidia.com/restore-group-labels"
+
+	// RestoreMemberLabelAnnotation names the label whose value must equal a
+	// member ID declared by the group content.
+	// Each Pod's member ID is read from its own label.
+	RestoreMemberLabelAnnotation = "nvidia.com/restore-member-label"
 
 	// RestoreGroupUIDAnnotation holds the UID of the PodGroupRestore that
-	// claimed the Pod. Only the operator writes it, together with the target's
-	// single-pair RestoreContainerMapAnnotation, in the patch conditional on
-	// the Pod's resourceVersion that removes RestoreGroupSchedulingGate, so
-	// both are on the Pod before its sandbox exists and the NRI plugin reads
-	// them without an API call. A Pod is claimed once and never rebound, so
-	// the binding names the only attempt that may act or report on the Pod,
-	// and the agent finds its attempt through it. ClaimGroupTarget writes it,
-	// and RestoreGroupClaimOf reads it.
+	// claimed the Pod. Only the operator writes it, in a patch conditional
+	// on the Pod's resourceVersion. A Pod is claimed once and never rebound.
+	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.

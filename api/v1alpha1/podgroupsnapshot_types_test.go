@@ -20,7 +20,7 @@ func TestSchemeRegistersPodGroupSnapshotKinds(t *testing.T) {
 	if err := AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme failed: %v", err)
 	}
-	for _, kind := range []string{KindPodGroupSnapshot, KindPodGroupSnapshot + "List"} {
+	for _, kind := range []string{KindPodGroupSnapshot, KindPodGroupSnapshot + "List", KindPodGroupSnapshotContent, KindPodGroupSnapshotContent + "List"} {
 		if !scheme.Recognizes(GroupVersion.WithKind(kind)) {
 			t.Errorf("scheme does not recognize kind %q in %s", kind, GroupVersion.String())
 		}
@@ -35,14 +35,14 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	original := &PodGroupSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "llm-tp8", Namespace: "serving"},
 		Spec: PodGroupSnapshotSpec{
-			DeadlineSeconds: 1800,
+			DeadlineSeconds:     1800,
+			PodSnapshotMetadata: &PodSnapshotTemplateMetadata{Labels: map[string]string{"team": "inference"}},
 			Members: []PodGroupSnapshotMember{{
 				ID: "worker-0",
 				Source: PodSnapshotSource{
 					PodRef: PodReference{Name: "llm-worker-0", UID: "pod-uid-0", Containers: []string{"main"}},
 				},
 				PodSnapshotTemplate: &PodGroupMemberTemplate{
-					Metadata: &PodSnapshotTemplateMetadata{Labels: map[string]string{"team": "inference"}},
 					Containers: []ContainerSnapshotConfig{{
 						Name: "main",
 						CheckpointReadinessProbe: &CheckpointReadinessProbe{
@@ -59,7 +59,6 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 				ID:          "worker-0",
 				NodeName:    "node-a",
 				PodSnapshot: &ObjectIdentity{Name: "llm-tp8-worker-0", UID: "pod-snapshot-uid"},
-				Content:     &ObjectIdentity{Name: "content-0", UID: "content-uid"},
 				StartedAt:   &startedAt,
 				Phase:       CheckpointPhaseCheckpointed,
 			}},
@@ -74,10 +73,9 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 
 	clone.Spec.Members[0].ID = "mutated"
 	clone.Spec.Members[0].Source.PodRef.Containers[0] = "mutated-container"
-	clone.Spec.Members[0].PodSnapshotTemplate.Metadata.Labels["team"] = "mutated"
+	clone.Spec.PodSnapshotMetadata.Labels["team"] = "mutated"
 	clone.Spec.Members[0].PodSnapshotTemplate.Containers[0].CheckpointReadinessProbe.File.Path = "/mutated"
 	clone.Status.Members[0].PodSnapshot.Name = "mutated"
-	clone.Status.Members[0].Content.UID = "mutated"
 	clone.Status.Members[0].StartedAt.Time = time.Time{}
 	clone.Status.Conditions[0].Reason = "Changed"
 	if original.Spec.Members[0].ID != "worker-0" {
@@ -88,8 +86,8 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 			original.Spec.Members[0].Source.PodRef.Containers[0])
 	}
 	template := original.Spec.Members[0].PodSnapshotTemplate
-	if template.Metadata.Labels["team"] != "inference" {
-		t.Errorf("mutating clone template labels changed original: got %q", template.Metadata.Labels["team"])
+	if original.Spec.PodSnapshotMetadata.Labels["team"] != "inference" {
+		t.Errorf("mutating clone template labels changed original: got %q", original.Spec.PodSnapshotMetadata.Labels["team"])
 	}
 	if path := template.Containers[0].CheckpointReadinessProbe.File.Path; path != "/tmp/ready" {
 		t.Errorf("mutating clone template containers changed original: got %q", path)
@@ -97,14 +95,43 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	if original.Status.Members[0].PodSnapshot.Name != "llm-tp8-worker-0" {
 		t.Errorf("mutating clone podSnapshot changed original: got %q", original.Status.Members[0].PodSnapshot.Name)
 	}
-	if original.Status.Members[0].Content.UID != "content-uid" {
-		t.Errorf("mutating clone content changed original: got %q", original.Status.Members[0].Content.UID)
-	}
 	if !original.Status.Members[0].StartedAt.Equal(&startedAt) {
 		t.Errorf("mutating clone startedAt changed original: got %v", original.Status.Members[0].StartedAt)
 	}
 	if original.Status.Conditions[0].Reason != "Checkpointed" {
 		t.Errorf("mutating clone condition changed original: got %q", original.Status.Conditions[0].Reason)
+	}
+}
+
+func TestPodGroupMemberSourceMatches(t *testing.T) {
+	source := PodReference{Name: "worker", UID: "worker-uid", Containers: []string{"main"}}
+	otherUID := source
+	otherUID.UID = "replacement-uid"
+	noUID := source
+	noUID.UID = ""
+	otherName := source
+	otherName.Name = "other-worker"
+	otherContainer := source
+	otherContainer.Containers = []string{"sidecar"}
+
+	for _, tc := range []struct {
+		name           string
+		member, pinned PodReference
+		want           bool
+	}{
+		{"equal references", source, source, true},
+		{"named UID differs", source, otherUID, false},
+		{"named UID and no pin", source, noUID, false},
+		{"no named UID with a pin", noUID, source, true},
+		{"no named UID and no pin", noUID, noUID, false},
+		{"another name", source, otherName, false},
+		{"other containers", source, otherContainer, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PodGroupMemberSourceMatches(tc.member, tc.pinned); got != tc.want {
+				t.Fatalf("PodGroupMemberSourceMatches(%+v, %+v) = %t, want %t", tc.member, tc.pinned, got, tc.want)
+			}
+		})
 	}
 }
 

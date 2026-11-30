@@ -5,13 +5,12 @@ package v1alpha1
 
 import "k8s.io/apimachinery/pkg/types"
 
-// PodGroupMaxDeadlineSeconds is the longest deadlineSeconds of a
-// PodGroupSnapshot or PodGroupRestore: the Maximum marker on both fields. A
-// group restore target's startup probe allows one more one-second failure,
-// since its first check can run immediately.
+// PodGroupMaxDeadlineSeconds caps deadlineSeconds on a PodGroupSnapshot or
+// PodGroupRestore, formationTimeoutSeconds on a PodGroupRestore, and the
+// operator's configured restore deadline.
 const PodGroupMaxDeadlineSeconds = 86400
 
-// PodGroupSnapshot and PodGroupRestore condition types. Only the operator sets
+// PodGroupSnapshot, PodGroupSnapshotContent, and PodGroupRestore condition types. Only the operator sets
 // them, via meta.SetStatusCondition.
 const (
 	// PodGroupConditionAdmitted is True, with reason Committed, once the
@@ -19,16 +18,16 @@ const (
 	// the operator sees that as the first member's startedAt. Before that, it is
 	// False with reason Admitting while the members' work is created and
 	// admitted, and False with the wait's or the failure's reason otherwise.
+	// A restore first waits for Formed.
 	PodGroupConditionAdmitted = "Admitted"
-	// PodGroupConditionReleased turns True on a PodGroupRestore's first
-	// Released member, which proves that the agents' release barrier
-	// completed. A member's release point is its restore-complete, and the
-	// member is Released once any postRestore notification has also succeeded.
-	// Released members keep running whatever happens to their peers. It
-	// applies to PodGroupRestore only.
-	PodGroupConditionReleased = "Released"
+	// PodGroupConditionFormed applies only to a PodGroupRestore. It turns True
+	// once, when the operator writes the members. While False, its reason
+	// explains what prevents formation.
+	PodGroupConditionFormed = "Formed"
 	// PodGroupConditionReady is True when every member of a PodGroupSnapshot is
-	// Checkpointed, or every member of a PodGroupRestore is Released.
+	// Checkpointed, or every member of a PodGroupRestore is Released. On a group
+	// content, every declared member is bound and its content exists with the
+	// recorded UID and is Ready.
 	PodGroupConditionReady = "Ready"
 	// PodGroupConditionFailed is True when the attempt failed terminally.
 	PodGroupConditionFailed = "Failed"
@@ -44,11 +43,11 @@ const (
 	// PodGroupReasonPodIPChanged means a restore Pod's IP or admitted container
 	// changed after the operator pinned it.
 	PodGroupReasonPodIPChanged = "PodIPChanged"
-	// PodGroupReasonTargetInUse means the target Pod is already claimed by
-	// another PodGroupRestore.
-	PodGroupReasonTargetInUse = "TargetInUse"
-	// PodGroupReasonTargetPodDeleted fails a restore member whose pinned Pod is
-	// gone or was replaced. Like a deleted member PodSnapshot, it may hide the
+	// PodGroupReasonFormationTimeout means the restore group did not form
+	// within formationTimeoutSeconds.
+	PodGroupReasonFormationTimeout = "FormationTimeout"
+	// PodGroupReasonTargetPodDeleted fails a restore member whose Pod is gone or
+	// was replaced after formation. Like a deleted member PodSnapshot, it may hide the
 	// member's start, since the Pod's nvidia.com/RestoreStarted condition went
 	// with it.
 	PodGroupReasonTargetPodDeleted = "TargetPodDeleted"
@@ -65,24 +64,24 @@ const (
 	// was deleted. A group reports it only when no member started; a member can
 	// report it after starting, when the deletion raced the commit.
 	PodGroupReasonCancelled = "Cancelled"
+)
+
+// Reasons on the Admitted condition while the attempt has not committed: a
+// capture waits for a source Pod to be scheduled, for the agent on a member's
+// node, or for the members of an earlier group of the same name to be deleted,
+// then for the agents' admitted barrier. A restore attempt first waits on its
+// Formed condition, and once formed only for the barrier. Committed marks the
+// first startedAt, which shows the commit.
+const (
+	// PodGroupReasonSourcePodUnscheduled means admission is waiting for a
+	// member's source Pod to be scheduled to a node.
+	PodGroupReasonSourcePodUnscheduled = "SourcePodUnscheduled"
 	// PodGroupReasonAgentNotReady means admission is waiting for the node agent
 	// of a member's node: no agent Pod runs there, it is not Ready, or it does
 	// not support a compatible group protocol. The condition's message names
 	// each node and why. The attempt waits until the agent is ready or the
 	// deadline expires.
 	PodGroupReasonAgentNotReady = "AgentNotReady"
-	// PodGroupReasonSourcePodUnscheduled means admission is waiting for a
-	// member's source Pod to be scheduled to a node.
-	PodGroupReasonSourcePodUnscheduled = "SourcePodUnscheduled"
-	// PodGroupReasonTargetPodPending means admission is waiting for a restore
-	// target's Pod: it does not exist yet, or, once claimed, has no IP address
-	// or destination container ID yet. The condition's message names each
-	// target and what it waits for.
-	PodGroupReasonTargetPodPending = "TargetPodPending"
-	// PodGroupReasonTargetPodUnscheduled means admission is waiting for a
-	// claimed restore target's Pod to be scheduled to a node, typically for
-	// lack of capacity. The condition's message names each target.
-	PodGroupReasonTargetPodUnscheduled = "TargetPodUnscheduled"
 	// PodGroupReasonPreviousGroupCleanup means admission is waiting for a
 	// PodSnapshot at a member's name to be deleted: it belongs to an earlier
 	// PodGroupSnapshot of the same name, whose PodSnapshots garbage collection
@@ -96,6 +95,21 @@ const (
 	// so the attempt is committed: a member's agent has started changing its
 	// source.
 	PodGroupReasonCommitted = "Committed"
+)
+
+// Reasons on a PodGroupRestore's Formed condition. While it is False, they name
+// what blocks formation, and the message names the members, Pods or nodes;
+// GroupFormed marks True.
+const (
+	PodGroupReasonMembersMissing        = "MembersMissing"
+	PodGroupReasonDuplicateMember       = "DuplicateMember"
+	PodGroupReasonMemberNotCaptured     = "MemberNotCaptured"
+	PodGroupReasonPodContractInvalid    = "PodContractInvalid"
+	PodGroupReasonPodNotScheduled       = "PodNotScheduled"
+	PodGroupReasonNodeNotGroupCapable   = "NodeNotGroupCapable"
+	PodGroupReasonDestinationNotRunning = "DestinationNotRunning"
+	PodGroupReasonSnapshotNotReady      = "SnapshotNotReady"
+	PodGroupReasonGroupFormed           = "GroupFormed"
 )
 
 // ObjectIdentity names one exact object: the object with this name and UID,
@@ -118,17 +132,15 @@ type ObjectIdentity struct {
 }
 
 // PodGroupSnapshotMembership identifies one member of a coordinated checkpoint.
-// Its name and UID identify the PodGroupSnapshot. The PodGroupSnapshot
-// controller sets it on the member's PodSnapshot, and the PodSnapshot
-// controller copies it unchanged into the PodSnapshotContent.
-// A content with this membership is checkpointed with its group, never alone.
-// The group is in the PodSnapshot's namespace, or spec.snapshotRef.namespace
-// on a cluster-scoped PodSnapshotContent.
+// Its name and UID identify the PodGroupSnapshotContent. The PodGroupSnapshot
+// controller sets it on the member's PodSnapshot. The PodSnapshot controller
+// copies it unchanged into the PodSnapshotContent. A member is checkpointed
+// and restored only with its group.
 type PodGroupSnapshotMembership struct {
-	// ObjectIdentity names the PodGroupSnapshot.
+	// ObjectIdentity names the PodGroupSnapshotContent.
 	ObjectIdentity `json:",inline"`
 
-	// MemberID identifies the member in the PodGroupSnapshot's spec.members.
+	// MemberID identifies the member in the PodGroupSnapshotContent's spec.members.
 	// Its rank is that member's position in the list.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1

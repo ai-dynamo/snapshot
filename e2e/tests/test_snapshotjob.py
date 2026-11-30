@@ -279,6 +279,11 @@ def test_snapshotjob_cpu_captures_and_restore_recovers_state(
         raise
 
 
+# Carried by the template alongside the container settings below. Any accepted
+# value does: what is under test is that the copy happens, not the number.
+RETRY_LIMIT = 2
+
+
 @pytest.mark.cpu
 @pytest.mark.snapshot_success
 def test_snapshotjob_saves_container_settings_in_the_checkpoint(
@@ -287,7 +292,9 @@ def test_snapshotjob_saves_container_settings_in_the_checkpoint(
 ) -> None:
     # Container settings travel SnapshotJob -> PodSnapshot -> PodSnapshotContent.
     # Values the user set are kept, the rest are filled in with defaults, and
-    # the content keeps the full settings for every restore.
+    # the content keeps the full settings for every restore. The retry limit
+    # rides the same two copies, so it is checked here rather than in a
+    # SnapshotJob run of its own.
     # The probe reads ready-for-snapshot, which the source already writes, so
     # the capture behaves the same whether or not the agent acts on the probe.
     # Nothing here restores, so the post-restore action never runs.
@@ -330,6 +337,7 @@ def test_snapshotjob_saves_container_settings_in_the_checkpoint(
             snapshotjob_name,
             workloads.snapshotjob_pod_template(config=config, run=run, gpu=False),
             containers=[settings],
+            retry_limit=RETRY_LIMIT,
         )
 
         sj = snap.wait_for_condition(
@@ -348,6 +356,8 @@ def test_snapshotjob_saves_container_settings_in_the_checkpoint(
         )
         assert pod_snapshot["spec"]["containers"] == expected
         assert content["spec"]["containers"] == expected
+        assert pod_snapshot["spec"].get("checkpointRetryLimit") == RETRY_LIMIT
+        assert content["spec"].get("checkpointRetryLimit") == RETRY_LIMIT
     except Exception:
         snap.debug_dump_snapshotjob(config, run)
         raise
