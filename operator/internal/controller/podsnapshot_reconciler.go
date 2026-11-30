@@ -82,6 +82,9 @@ type PodSnapshotReconciler struct {
 	BindNewContents bool
 	// DefaultStoreName is the store of a PodSnapshot that names none.
 	DefaultStoreName string
+	// CleanupStoreID is the store ID that artifact cleanup serves. Content is
+	// bound only through a store with this ID. Empty skips the check.
+	CleanupStoreID string
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=get;list;watch;update;patch
@@ -325,7 +328,7 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		return sr.failPodSnapshot(ctx, snap, "TestCaptureFailure",
 			fmt.Errorf("test-only checkpoint failure requested by source pod annotation %q", annotation))
 	}
-	resolution, err := resolveSnapshotStore(ctx, sr.Client, snap.Spec.SnapshotStoreName, sr.DefaultStoreName, sr.BindNewContents)
+	resolution, err := resolveSnapshotStore(ctx, sr.Client, snap.Spec.SnapshotStoreName, sr.DefaultStoreName, sr.BindNewContents, sr.CleanupStoreID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
