@@ -114,6 +114,36 @@ tests:
     asserts:
       - failedTemplate: {}
 
+  - it: refuses a name with an empty part between dots
+    template: templates/configmap.yaml
+    set:
+      storage.pvc.claimNames: [team..a]
+    asserts:
+      - failedTemplate: {}
+
+  - it: accepts a name with dots
+    template: templates/operator-deployment.yaml
+    set:
+      storage.pvc.claimNames: [team.a]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pvc-claim-names=team.a
+
+  - it: refuses listed claims without a base path, whatever the storage type
+    template: templates/configmap.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+      storage.pvc.basePath: ""
+      storage.pvc.claimNames: [team-a]
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.pvc.basePath is required with storage.pvc.claimNames
+
   - it: refuses a repeated name
     template: templates/configmap.yaml
     set:

@@ -403,6 +403,9 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 {{- if $names -}}
+{{- if not .Values.storage.pvc.basePath -}}
+{{- fail "storage.pvc.basePath is required with storage.pvc.claimNames: the listed claims are mounted below it" -}}
+{{- end -}}
 {{- $claims := lookup "v1" "PersistentVolumeClaim" .Release.Namespace "" -}}
 {{- if hasKey $claims "items" -}}
 {{- $phases := dict -}}
