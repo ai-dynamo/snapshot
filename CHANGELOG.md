@@ -37,7 +37,8 @@ commit-level history for each release is on its
 - `pageBroker.transferEngine.modelStreamer.restorePreallocate`: with `false`,
   an S3 restore sizes each staging file instead of reserving it with
   `posix_fallocate`, so the reader threads allocate pages as they download.
-  Default `true` keeps today's behavior. See
+  Default `true` keeps today's behavior. Earlier PageBroker builds reject the
+  key, so remove it before rolling back. See
   [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md#restore-batching).
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store

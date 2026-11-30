@@ -119,8 +119,13 @@ before the reader writes it, so a full staging volume fails the restore with
 `ENOSPC` instead of `SIGBUS`. Reservation runs in the one thread that prepares
 batches; on tmpfs it zeroes every page, so a large checkpoint waits for it
 before its files download. With `false`, PageBroker only sizes each file, and
-the reader threads allocate pages as they write. Set `false` only when the
-staging volume can hold `stagingBytes`, which bounds every staged checkpoint.
+the reader threads allocate pages as they write. Admission counts the logical
+size of each file, but the filesystem allocates whole pages, so each non-empty
+file can take up to one page more than its size: 4 KiB on a default tmpfs, 2 MiB
+on a tmpfs mounted with `huge=always`. Set `false` only when the staging volume
+can hold `stagingBytes` plus one page per non-empty file in the largest
+checkpoint. Without that headroom, a write past the volume's capacity raises
+`SIGBUS` in PageBroker; keep `true`.
 
 Configure these under `pageBroker.transferEngine.modelStreamer` in Helm values
 or through the tuning JSON above. Changes require a PageBroker restart.
