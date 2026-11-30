@@ -65,31 +65,47 @@ func TestParseGroupRestoreDeclaration(t *testing.T) {
 
 func TestParseGroupRestoreDeclarationRejectsMalformedIdentity(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		change func(*corev1.Pod)
+		name    string
+		change  func(*corev1.Pod)
+		refusal string
 	}{
-		{"no snapshot", func(p *corev1.Pod) { delete(p.Annotations, RestoreFromGroupAnnotation) }},
-		{"invalid snapshot name", func(p *corev1.Pod) { p.Annotations[RestoreFromGroupAnnotation] = "bad/name" }},
-		{"standalone declaration", func(p *corev1.Pod) { p.Annotations[RestoreFromAnnotation] = "standalone" }},
-		{"empty list", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "" }},
-		{"empty key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "example.com/replica," }},
-		{"invalid key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "a/b/c" }},
-		{"missing group label", func(p *corev1.Pod) { delete(p.Labels, "example.com/zone") }},
-		{"empty group value", func(p *corev1.Pod) { p.Labels["example.com/zone"] = "" }},
+		{"no snapshot", func(p *corev1.Pod) { delete(p.Annotations, RestoreFromGroupAnnotation) },
+			RestoreFromGroupAnnotation + " must name a PodGroupSnapshot"},
+		{"invalid snapshot name", func(p *corev1.Pod) { p.Annotations[RestoreFromGroupAnnotation] = "bad/name" },
+			RestoreFromGroupAnnotation + " must name a PodGroupSnapshot"},
+		{"standalone declaration", func(p *corev1.Pod) { p.Annotations[RestoreFromAnnotation] = "standalone" },
+			"must not carry " + RestoreFromAnnotation},
+		{"empty list", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "" },
+			RestoreGroupLabelsAnnotation + ` must name a label key, got ""`},
+		{"empty key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "example.com/replica," },
+			RestoreGroupLabelsAnnotation + ` must name a label key, got ""`},
+		{"invalid key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "a/b/c" },
+			RestoreGroupLabelsAnnotation + ` must name a label key, got "a/b/c"`},
+		{"missing group label", func(p *corev1.Pod) { delete(p.Labels, "example.com/zone") },
+			RestoreGroupLabelsAnnotation + ` names label "example.com/zone" with no value`},
+		{"empty group value", func(p *corev1.Pod) { p.Labels["example.com/zone"] = "" },
+			RestoreGroupLabelsAnnotation + ` names label "example.com/zone" with no value`},
 		{"reserved label", func(p *corev1.Pod) {
 			p.Annotations[RestoreGroupLabelsAnnotation] = v1alpha1.PodGroupSnapshotLabel
 			p.Labels[v1alpha1.PodGroupSnapshotLabel] = "prepared-model"
-		}},
-		{"no member key", func(p *corev1.Pod) { delete(p.Annotations, RestoreMemberLabelAnnotation) }},
-		{"missing member label", func(p *corev1.Pod) { delete(p.Labels, "example.com/member") }},
-		{"empty member ID", func(p *corev1.Pod) { p.Labels["example.com/member"] = "" }},
-		{"invalid member ID", func(p *corev1.Pod) { p.Labels["example.com/member"] = "Worker_0" }},
+		}, RestoreGroupLabelsAnnotation + " must not name reserved label " + v1alpha1.PodGroupSnapshotLabel},
+		{"no member key", func(p *corev1.Pod) { delete(p.Annotations, RestoreMemberLabelAnnotation) },
+			RestoreMemberLabelAnnotation + ` must name a label key, got ""`},
+		{"invalid member key", func(p *corev1.Pod) { p.Annotations[RestoreMemberLabelAnnotation] = "a/b/c" },
+			RestoreMemberLabelAnnotation + ` must name a label key, got "a/b/c"`},
+		{"missing member label", func(p *corev1.Pod) { delete(p.Labels, "example.com/member") },
+			`names label "example.com/member" with an invalid member ID ""`},
+		{"empty member ID", func(p *corev1.Pod) { p.Labels["example.com/member"] = "" },
+			`names label "example.com/member" with an invalid member ID ""`},
+		{"invalid member ID", func(p *corev1.Pod) { p.Labels["example.com/member"] = "Worker_0" },
+			`names label "example.com/member" with an invalid member ID "Worker_0"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := builtGroupTarget(t)
 			tc.change(pod)
-			if _, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels); err == nil {
-				t.Fatal("accepted a malformed group restore declaration")
+			_, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+			if err == nil || !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("ParseGroupRestoreDeclaration error = %v, want %q", err, tc.refusal)
 			}
 		})
 	}

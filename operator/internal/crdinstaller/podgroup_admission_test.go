@@ -355,7 +355,8 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 		{"remove-an-entry", nil, func(ms *[]member) { *ms = (*ms)[:1] }, "members are written once"},
 		{"remove-every-entry", nil, func(ms *[]member) { *ms = nil }, "status.members cannot be removed"},
 		{"change-member-id", nil, func(ms *[]member) { (*ms)[0].ID = "other" }, "members are written once"},
-		{"change-pod", nil, func(ms *[]member) { (*ms)[0].Pod.UID = "other" }, "a member's binding is immutable"},
+		{"change-pod-uid", nil, func(ms *[]member) { (*ms)[0].Pod.UID = "other" }, "a member's binding is immutable"},
+		{"change-pod-name", nil, func(ms *[]member) { (*ms)[0].Pod.Name = "other" }, "a member's binding is immutable"},
 		{"change-mapping", nil, func(ms *[]member) { (*ms)[0].ContainerMappings[0].Destination = "other" }, "a member's binding is immutable"},
 		{"missing-member-mapping", nil, func(ms *[]member) { (*ms)[0].ContainerMappings = nil }, "containerMappings: Required value"},
 		{"pending-can-advance", nil, setPhase(snapshotv1.RestorePhaseAdmitted), ""},
@@ -430,7 +431,6 @@ func testRestoreFormationTransitions(t *testing.T, cl client.Client) {
 		{"content-change", `"groupContentRef":{"name":"group-content-1","uid":"replacement"}`, "groupContentRef is write-once"},
 		{"content-removal", `"groupContentRef":null`, "status.formedTime and status.groupContentRef cannot be removed"},
 		{"members-removal", `"members":null`, "status.members cannot be removed"},
-		{"status-clear", "", "status.formationStartTime cannot be removed"},
 		{"missing-member-pod", `"members":[{"id":"worker-0","containerMappings":[{"source":"main","destination":"server"}]}]`, "pod: Required value"},
 		{"empty-member-mapping", `"members":[{"id":"worker-0","pod":{"name":"pod-0","uid":"pod-uid-0"},"containerMappings":[]}]`, "have at least 1 item"},
 		{"multiple-member-mappings", `"members":[{"id":"worker-0","pod":{"name":"pod-0","uid":"pod-uid-0"},"containerMappings":[{"source":"main","destination":"server"},{"source":"second","destination":"sidecar"}]}]`, "must have at most 1 item"},
@@ -443,21 +443,44 @@ func testRestoreFormationTransitions(t *testing.T, cl client.Client) {
 			formRestore(restore, 1)
 			require.NoError(t, cl.Status().Update(t.Context(), restore))
 			body := `{"status":{` + tc.patch + `}}`
-			if tc.patch == "" {
-				body = `{"status":null}`
-			}
 			requireAdmission(t, cl.Status().Patch(t.Context(), restore,
 				client.RawPatch(types.MergePatchType, []byte(body))), tc.refusal)
 		})
 	}
 
-	t.Run("formation-fields-written-together", func(t *testing.T) {
-		restore := newPodGroupRestore("formation-fields-written-together")
+	t.Run("status-clear", func(t *testing.T) {
+		restore := newPodGroupRestore("status-clear")
 		require.NoError(t, cl.Create(t.Context(), restore))
-		restore.Status.FormedTime = startedAt(2)
-		requireAdmission(t, cl.Status().Update(t.Context(), restore),
-			"members, formedTime and groupContentRef are written together")
+		formRestore(restore, 1)
+		require.NoError(t, cl.Status().Update(t.Context(), restore))
+		err := cl.Status().Patch(t.Context(), restore, client.RawPatch(types.MergePatchType, []byte(`{"status":null}`)))
+		requireAdmission(t, err, "status.formationStartTime cannot be removed")
+		requireAdmission(t, err, "status.formedTime and status.groupContentRef cannot be removed")
+		requireAdmission(t, err, "status.members cannot be removed")
 	})
+
+	for _, tc := range []struct {
+		name   string
+		status snapshotv1.PodGroupRestoreStatus
+	}{
+		{"formed-time-alone", snapshotv1.PodGroupRestoreStatus{FormedTime: startedAt(2)}},
+		{"members-alone", snapshotv1.PodGroupRestoreStatus{
+			Members: []snapshotv1.PodGroupRestoreMemberStatus{restoreMember(0)},
+		}},
+		{"content-alone", snapshotv1.PodGroupRestoreStatus{GroupContentRef: objectIdentity("group-content", 1)}},
+		{"members-and-formed-time", snapshotv1.PodGroupRestoreStatus{
+			Members:    []snapshotv1.PodGroupRestoreMemberStatus{restoreMember(0)},
+			FormedTime: startedAt(2),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := newPodGroupRestore(tc.name)
+			require.NoError(t, cl.Create(t.Context(), restore))
+			restore.Status = tc.status
+			requireAdmission(t, cl.Status().Update(t.Context(), restore),
+				"members, formedTime and groupContentRef are written together")
+		})
+	}
 }
 
 func testRestoreParticipantTransitions(t *testing.T, cl client.Client) {
@@ -510,7 +533,7 @@ func testRestoreParticipantTransitions(t *testing.T, cl client.Client) {
 		{"participant-mapping-change", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"other"}]`, "a recorded mapping is immutable"},
 		{"participant-empty-map", `"name":"pod-0","memberID":"worker-0","containerMappings":[]`, "have at least 1 item"},
 		{"participant-two-mappings", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"server"},{"source":"second","destination":"sidecar"}]`, "must have at most 1 item"},
-		{"participant-duplicate-source", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"server"},{"source":"main","destination":"sidecar"}]`, "must have at most 1 item"},
+		{"participant-too-many-mappings", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"server"},{"source":"main","destination":"sidecar"}]`, "must have at most 1 item"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			restore := newPodGroupRestore(tc.name)
@@ -698,6 +721,29 @@ func TestPodGroupSnapshotContentAdmission(t *testing.T) {
 		require.NoError(t, cl.Create(t.Context(), content))
 		content.Spec.Members[0], content.Spec.Members[1] = content.Spec.Members[1], content.Spec.Members[0]
 		requireAdmission(t, cl.Update(t.Context(), content), "spec is immutable")
+	})
+	// The membership rules compare both full lists on a later status write.
+	t.Run("status-of-256-longest-members", func(t *testing.T) {
+		content := newContent("status-256-entries")
+		content.Spec.Members = make([]snapshotv1.PodGroupSnapshotContentMember, 256)
+		content.Status.Members = make([]snapshotv1.PodGroupSnapshotContentMemberStatus, 256)
+		for i := range content.Spec.Members {
+			id := pad(fmt.Sprintf("worker-%d", i), 63)
+			content.Spec.Members[i].ID = id
+			content.Status.Members[i] = snapshotv1.PodGroupSnapshotContentMemberStatus{
+				ID: id, Content: *objectIdentity("member-content", i),
+			}
+		}
+		members := content.Status.Members
+		content.Status.Members = nil
+		require.NoError(t, cl.Create(t.Context(), content))
+		content.Status.Members = members
+		require.NoError(t, cl.Status().Update(t.Context(), content))
+		content.Status.Conditions = []metav1.Condition{{
+			Type: snapshotv1.PodGroupConditionReady, Status: metav1.ConditionTrue, Reason: "Ready",
+			LastTransitionTime: *startedAt(1),
+		}}
+		require.NoError(t, cl.Status().Update(t.Context(), content))
 	})
 	type status = snapshotv1.PodGroupSnapshotContentStatus
 	for _, tc := range []struct {
