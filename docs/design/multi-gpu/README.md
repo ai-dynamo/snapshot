@@ -966,6 +966,8 @@ Otherwise, the helper's native multi-GPU jobfile requirement still applies.
   This override supports test isolation.
 - `SNAPSHOT_CONTROL_TIMEOUT_SECONDS` sets the internal control timeout, defaulting to 10 seconds.
 - `SNAPSHOT_CARRIER_TIMEOUT_SECONDS` sets the internal carrier save/load timeout, defaulting to 3600 seconds.
+- `CUINTERPOSE_COORDINATOR_DEBUG=1` makes the coordinator's errors name the full request of a failed exchange with a participant.
+  By default they name the step, the participant's PID and socket, and the cause.
 
 Each process reads these environment settings from its own environment.
 
