@@ -16,13 +16,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -31,6 +31,8 @@ import (
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshots,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshots/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshots/finalizers,verbs=update
+// +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents,verbs=get;list;watch;create;delete
+// +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
@@ -57,11 +59,10 @@ type PodGroupSnapshotReconciler struct {
 	AgentSelector  labels.Selector
 }
 
-// Reconcile is a thin sequence: observe the members and, while no member work
-// exists, run admission; derive the status; record it; then act on it, by
-// creating the members' PodSnapshots or, for a group being deleted, releasing
-// its finalizer. Recording comes first, so a Cancelled group is recorded
-// before it disappears.
+// Reconcile observes the record and its members, derives their statuses, and
+// records them before acting. Admission creates and records the capture record
+// before any member work. Deletion removes the record before releasing the
+// group's finalizer.
 //
 // Every irreversible decision is made from the API server. The reconciler
 // observes through the cache first. When the status derived from that would
@@ -92,12 +93,33 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, group.Status, now)
-	if podGroupSnapshotChangeIsIrreversible(&group.Status, &desired, deleting) {
+	contentStatus := derivePodGroupSnapshotContentStatus(observed, group.Status, now)
+	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, group.Status, now)
+	if observed.admission.state == podGroupAdmissionPassed ||
+		podGroupSnapshotChangeIsIrreversible(&group.Status, &desired, deleting) ||
+		podGroupContentChangeIsIrreversible(observed.groupContent, contentStatus) {
 		if observed, err = r.observe(ctx, r.NonCacheReadClient, group, now); err != nil {
 			return ctrl.Result{}, err
 		}
-		desired = derivePodGroupSnapshotStatus(&group.Spec, observed, group.Status, now)
+		contentStatus = derivePodGroupSnapshotContentStatus(observed, group.Status, now)
+		desired = derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, group.Status, now)
+	}
+	if observed.admission.state == podGroupAdmissionPassed {
+		record, err := r.ensureGroupContent(ctx, group)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if record == nil {
+			return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &desired, now)}, nil
+		}
+		observed.groupContent = record
+		desired.BoundGroupContentName = record.Name
+		contentStatus = derivePodGroupSnapshotContentStatus(observed, desired, now)
+	}
+	if contentStatus != nil {
+		if err := r.recordContentStatus(ctx, observed.groupContent, *contentStatus); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if err := r.recordStatus(ctx, group, desired); err != nil {
 		return ctrl.Result{}, err
@@ -105,6 +127,9 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	if deleting {
 		if podGroupSnapshotReleasable(&group.Status) {
+			if err := r.deleteGroupContent(ctx, group); err != nil {
+				return ctrl.Result{}, err
+			}
 			// Garbage collection then deletes the members' PodSnapshots.
 			return ctrl.Result{}, removePodGroupFinalizer(ctx, r.Client, group)
 		}
@@ -114,10 +139,9 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &group.Status, now)}, nil
 }
 
-// observe reads, through reader, each member's PodSnapshot, its bound content
-// and its source Pod's node, then runs admission if no member work exists yet.
-// Once any member's PodSnapshot exists, admission never runs again, so an
-// attempt with some members already created is never refused halfway. Reconcile
+// observe reads, through reader, the record and each member's PodSnapshot,
+// content, and source Pod's node. Admission runs until the record is bound or
+// member work exists. Reconcile
 // passes the cache first, and the API server when the result would make an
 // irreversible decision, such as a refusal.
 func (r *PodGroupSnapshotReconciler) observe(
@@ -131,7 +155,16 @@ func (r *PodGroupSnapshotReconciler) observe(
 		deleting: !group.DeletionTimestamp.IsZero(),
 		deadline: group.CreationTimestamp.Add(time.Duration(group.Spec.DeadlineSeconds) * time.Second),
 	}
-	memberWorkExists := false
+	record, err := readGroupContent(ctx, reader, group)
+	if err != nil {
+		return podGroupSnapshotObservation{}, err
+	}
+	observed.groupContent = record
+	var bindings map[string]snapshotv1alpha1.ObjectIdentity
+	if record != nil {
+		bindings = podGroupContentBindings(record.Status.Members)
+	}
+	memberWorkExists := group.Status.BoundGroupContentName != ""
 	previous := make(map[string]*snapshotv1alpha1.PodGroupSnapshotMemberStatus, len(group.Status.Members))
 	for i := range group.Status.Members {
 		m := &group.Status.Members[i]
@@ -139,7 +172,8 @@ func (r *PodGroupSnapshotReconciler) observe(
 		previous[m.ID] = m
 	}
 	for rank := range group.Spec.Members {
-		member, err := r.observeMember(ctx, reader, group, rank, previous[group.Spec.Members[rank].ID])
+		id := group.Spec.Members[rank].ID
+		member, err := r.observeMember(ctx, reader, group, rank, record, bindings[id], previous[id])
 		if err != nil {
 			return podGroupSnapshotObservation{}, err
 		}
@@ -151,7 +185,7 @@ func (r *PodGroupSnapshotReconciler) observe(
 		meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) {
 		return observed, nil
 	}
-	admission, err := r.admit(ctx, reader, group)
+	admission, err := r.admit(ctx, reader, group, record)
 	if err != nil {
 		return podGroupSnapshotObservation{}, err
 	}
@@ -169,11 +203,17 @@ func (r *PodGroupSnapshotReconciler) observeMember(
 	reader client.Reader,
 	group *snapshotv1alpha1.PodGroupSnapshot,
 	rank int,
+	record *snapshotv1alpha1.PodGroupSnapshotContent,
+	binding snapshotv1alpha1.ObjectIdentity,
 	previous *snapshotv1alpha1.PodGroupSnapshotMemberStatus,
 ) (podGroupMemberObservation, error) {
 	var observed podGroupMemberObservation
 	member := &group.Spec.Members[rank]
 
+	var previousPin *snapshotv1alpha1.ObjectIdentity
+	if previous != nil {
+		previousPin = previous.PodSnapshot
+	}
 	snap := &snapshotv1alpha1.PodSnapshot{}
 	key := client.ObjectKey{Namespace: group.Namespace, Name: podGroupMemberPodSnapshotName(group, member)}
 	switch err := reader.Get(ctx, key, snap); {
@@ -181,19 +221,30 @@ func (r *PodGroupSnapshotReconciler) observeMember(
 		snap = nil
 	case err != nil:
 		return observed, fmt.Errorf("get PodSnapshot %q of member %q: %w", key.Name, member.ID, err)
-	case isMemberPodSnapshot(group, rank, snap):
+	case matchesPodSnapshotPin(previousPin, snap) && metav1.IsControlledBy(snap, group):
+		observed.podSnapshot = snap
+	case previousPin == nil && isMemberPodSnapshot(group, rank, record, snap):
 		observed.podSnapshot = snap
 	}
 	observed.podSnapshotDeleted = previous != nil && previous.PodSnapshot != nil && !isCheckpointPhaseFinal(previous.Phase) &&
 		(snap == nil || snap.UID != previous.PodSnapshot.UID)
 
-	if contentName := boundContentName(observed.podSnapshot); contentName != "" {
+	if binding.UID != "" {
+		// The record keeps the content's identity independently of its request.
+		content := &snapshotv1alpha1.PodSnapshotContent{}
+		if err := reader.Get(ctx, client.ObjectKey{Name: binding.Name}, content); client.IgnoreNotFound(err) != nil {
+			return observed, fmt.Errorf("get bound PodSnapshotContent %q of member %q: %w", binding.Name, member.ID, err)
+		} else if err == nil && content.UID == binding.UID {
+			observed.content = content
+		}
+	} else if contentName := boundContentName(observed.podSnapshot); contentName != "" {
 		content := &snapshotv1alpha1.PodSnapshotContent{}
 		switch err := reader.Get(ctx, client.ObjectKey{Name: contentName}, content); {
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return observed, fmt.Errorf("get PodSnapshotContent %q of member %q: %w", contentName, member.ID, err)
-		case verifyContentBacklink(observed.podSnapshot, content) == nil:
+		case verifyContentBacklink(observed.podSnapshot, content) == nil &&
+			ptr.Equal(content.Spec.PodGroup, observed.podSnapshot.Spec.PodGroup):
 			observed.content = content
 		}
 	}
@@ -235,11 +286,7 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	if meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) || !now.Before(observed.deadline) {
 		return nil
 	}
-	started := observed.admission.state == podGroupAdmissionPassed
-	for _, m := range group.Status.Members {
-		started = started || m.PodSnapshot != nil
-	}
-	if !started {
+	if group.Status.BoundGroupContentName == "" || observed.groupContent == nil {
 		return nil
 	}
 	var ranks []int
@@ -251,29 +298,41 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	if len(ranks) == 0 {
 		return nil
 	}
-	if live, err := r.isLiveGroup(ctx, group); err != nil || !live {
+	if live, err := r.readLiveGroup(ctx, group); err != nil || live == nil {
 		return err
+	}
+	record, err := readGroupContent(ctx, r.NonCacheReadClient, group)
+	if err != nil {
+		return err
+	}
+	if record == nil || record.UID != observed.groupContent.UID {
+		return nil
 	}
 
 	// One member's failure does not hold back the others; the error requeues.
 	var errs []error
 	for _, rank := range ranks {
-		errs = append(errs, r.createMemberPodSnapshot(ctx, group, rank))
+		errs = append(errs, r.createMemberPodSnapshot(ctx, group, rank, observed.groupContent))
 	}
 	return errors.Join(errs...)
 }
 
-// isLiveGroup confirms that the API server still has this group and it is not
-// being deleted. The cache may not have seen its deletion or replacement yet.
-func (r *PodGroupSnapshotReconciler) isLiveGroup(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot) (bool, error) {
+// readLiveGroup confirms that the request is still the same version and is
+// active before creating a capture record or a member PodSnapshot.
+func (r *PodGroupSnapshotReconciler) readLiveGroup(
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
+) (*snapshotv1alpha1.PodGroupSnapshot, error) {
 	live := &snapshotv1alpha1.PodGroupSnapshot{}
 	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(group), live); err != nil {
 		if apierrors.IsNotFound(err) {
-			return false, nil
+			return nil, nil
 		}
-		return false, fmt.Errorf("confirm PodGroupSnapshot %q before creating member work: %w", group.Name, err)
+		return nil, fmt.Errorf("confirm PodGroupSnapshot %q before creating member work: %w", group.Name, err)
 	}
-	return live.UID == group.UID && live.DeletionTimestamp.IsZero(), nil
+	if live.UID != group.UID || !live.DeletionTimestamp.IsZero() || live.ResourceVersion != group.ResourceVersion {
+		return nil, nil
+	}
+	return live, nil
 }
 
 // createMemberPodSnapshot creates one member's PodSnapshot. On AlreadyExists,
@@ -281,8 +340,10 @@ func (r *PodGroupSnapshotReconciler) isLiveGroup(ctx context.Context, group *sna
 // reconcile adopts it. Anything else holds the member's name since admission
 // checked it; the member then waits for the deadline, because the operator
 // never refuses a group whose member work exists.
-func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int) error {
-	desired := buildMemberPodSnapshot(group, rank)
+func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent,
+) error {
+	desired := buildMemberPodSnapshot(group, rank, record)
 	err := r.Create(ctx, desired)
 	if err == nil {
 		return nil
@@ -295,7 +356,7 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(ctx context.Context
 	if getErr := r.Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
 		return fmt.Errorf("PodSnapshot %q already exists but cannot be read yet, requeueing: %w", desired.Name, getErr)
 	}
-	if !isMemberPodSnapshot(group, rank, existing) {
+	if !isMemberPodSnapshot(group, rank, record, existing) {
 		r.Recorder.Eventf(group, corev1.EventTypeWarning, snapshotv1alpha1.ReasonPodSnapshotNameConflict,
 			"member %q cannot be checkpointed: PodSnapshot %q belongs to something else",
 			group.Spec.Members[rank].ID, desired.Name)
@@ -313,7 +374,9 @@ func podGroupMemberPodSnapshotName(group *snapshotv1alpha1.PodGroupSnapshot, mem
 // buildMemberPodSnapshot builds the PodSnapshot of the member at rank. It
 // sets the group's metadata and the member's container settings. The
 // controller sets the name, owner reference, membership, and source.
-func buildMemberPodSnapshot(group *snapshotv1alpha1.PodGroupSnapshot, rank int) *snapshotv1alpha1.PodSnapshot {
+func buildMemberPodSnapshot(
+	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent,
+) *snapshotv1alpha1.PodSnapshot {
 	member := &group.Spec.Members[rank]
 	var podLabels, annotations map[string]string
 	var containers []snapshotv1alpha1.ContainerSnapshotConfig
@@ -337,19 +400,134 @@ func buildMemberPodSnapshot(group *snapshotv1alpha1.PodGroupSnapshot, rank int) 
 		member.Source.PodRef,
 		containers,
 	)
-	snap.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
-		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
-		MemberID:       member.ID,
-	}
+	snap.Spec.PodGroup = groupContentMembership(record, member.ID)
 	return snap
 }
 
-// isMemberPodSnapshot reports whether snap is the PodSnapshot of the member at
-// rank: controlled by this incarnation of the group, with the member's source.
-// Only such a PodSnapshot is adopted; anything else at the member's name is a
-// collision.
-func isMemberPodSnapshot(group *snapshotv1alpha1.PodGroupSnapshot, rank int, snap *snapshotv1alpha1.PodSnapshot) bool {
-	return metav1.IsControlledBy(snap, group) && podSnapshotHasExpectedIdentity(snap, buildMemberPodSnapshot(group, rank))
+// groupContentMembership identifies a member within a specific record UID.
+func groupContentMembership(record *snapshotv1alpha1.PodGroupSnapshotContent, id string) *snapshotv1alpha1.PodGroupSnapshotMembership {
+	return &snapshotv1alpha1.PodGroupSnapshotMembership{
+		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID},
+		MemberID:       id,
+	}
+}
+
+// matchesPodSnapshotPin requires the recorded name and UID so a replacement
+// cannot satisfy the pin.
+func matchesPodSnapshotPin(pin *snapshotv1alpha1.ObjectIdentity, snap *snapshotv1alpha1.PodSnapshot) bool {
+	return pin != nil && snap != nil && pin.Name == snap.Name && pin.UID == snap.UID
+}
+
+// isMemberPodSnapshot reports whether snap belongs to this group's member.
+func isMemberPodSnapshot(
+	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent,
+	snap *snapshotv1alpha1.PodSnapshot,
+) bool {
+	return record != nil && metav1.IsControlledBy(snap, group) &&
+		podSnapshotHasExpectedIdentity(snap, buildMemberPodSnapshot(group, rank, record))
+}
+
+// groupContentName uses the request's UID so requests that share a name have
+// distinct records.
+func groupContentName(group *snapshotv1alpha1.PodGroupSnapshot) string {
+	return "podgroupsnapshotcontent-" + string(group.UID)
+}
+
+// groupContentMatches checks the immutable spec used for adoption and deletion.
+func groupContentMatches(group *snapshotv1alpha1.PodGroupSnapshot, record *snapshotv1alpha1.PodGroupSnapshotContent) bool {
+	if len(group.Spec.Members) != len(record.Spec.Members) {
+		return false
+	}
+	for rank, member := range group.Spec.Members {
+		if record.Spec.Members[rank].ID != member.ID {
+			return false
+		}
+	}
+	return true
+}
+
+// readGroupContent finds the record by its derived name and checks its member
+// IDs in rank order. Treat a mismatch as absent so neither binding nor cleanup
+// touches an unrelated record.
+func readGroupContent(
+	ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot,
+) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
+	record := &snapshotv1alpha1.PodGroupSnapshotContent{}
+	name := groupContentName(group)
+	if err := reader.Get(ctx, client.ObjectKey{Name: name}, record); client.IgnoreNotFound(err) != nil {
+		return nil, fmt.Errorf("get PodGroupSnapshotContent %q: %w", name, err)
+	} else if err != nil || !groupContentMatches(group, record) {
+		return nil, nil
+	}
+	return record, nil
+}
+
+// ensureGroupContent creates the record or adopts it after a crash between
+// creation and the request's status write.
+func (r *PodGroupSnapshotReconciler) ensureGroupContent(
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
+) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
+	live, err := r.readLiveGroup(ctx, group)
+	if err != nil || live == nil {
+		return nil, err
+	}
+	if live.Status.BoundGroupContentName != "" {
+		return nil, nil
+	}
+	record := &snapshotv1alpha1.PodGroupSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: groupContentName(group)},
+		Spec: snapshotv1alpha1.PodGroupSnapshotContentSpec{
+			Members: make([]snapshotv1alpha1.PodGroupSnapshotContentMember, len(group.Spec.Members)),
+		},
+	}
+	for rank, member := range group.Spec.Members {
+		record.Spec.Members[rank].ID = member.ID
+	}
+	if err := r.Create(ctx, record); !apierrors.IsAlreadyExists(err) {
+		if err != nil {
+			return nil, fmt.Errorf("create PodGroupSnapshotContent %q: %w", record.Name, err)
+		}
+		return record, nil
+	}
+	existing := &snapshotv1alpha1.PodGroupSnapshotContent{}
+	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(record), existing); err != nil {
+		return nil, fmt.Errorf("check existing PodGroupSnapshotContent %q: %w", record.Name, err)
+	}
+	if !groupContentMatches(group, existing) {
+		r.Recorder.Eventf(group, corev1.EventTypeWarning, "PodGroupSnapshotContentConflict",
+			"PodGroupSnapshotContent %q already exists with different members", record.Name)
+		return nil, nil
+	}
+	return existing, nil
+}
+
+// deleteGroupContent checks the same identity as adoption and fences deletion
+// on the UID it read. A different record at the derived name is left alone.
+func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot) error {
+	record, err := readGroupContent(ctx, r.NonCacheReadClient, group)
+	if err != nil || record == nil {
+		return err
+	}
+	if err := client.IgnoreNotFound(r.Delete(ctx, record, client.Preconditions{UID: &record.UID})); err != nil {
+		return fmt.Errorf("delete PodGroupSnapshotContent %q: %w", record.Name, err)
+	}
+	return nil
+}
+
+// recordContentStatus patches changes under an optimistic lock to preserve
+// bindings recorded after this read.
+func (r *PodGroupSnapshotReconciler) recordContentStatus(
+	ctx context.Context, record *snapshotv1alpha1.PodGroupSnapshotContent, desired snapshotv1alpha1.PodGroupSnapshotContentStatus,
+) error {
+	if apiequality.Semantic.DeepEqual(record.Status, desired) {
+		return nil
+	}
+	original := record.DeepCopy()
+	record.Status = desired
+	if err := r.Status().Patch(ctx, record, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("patch the status of PodGroupSnapshotContent %q: %w", record.Name, err)
+	}
+	return nil
 }
 
 // recordStatus patches the group's status when it changed, then emits an event
@@ -370,9 +548,19 @@ func podGroupSnapshotRequeue(observed podGroupSnapshotObservation, status *snaps
 	return podGroupRequeue(observed.admission, observed.deadline, now, podGroupSnapshotMemberViews(status.Members))
 }
 
-// SetupWithManager watches the group, the PodSnapshots it owns, and every
-// PodSnapshotContent, because the agent's Started condition lives on the
-// content. A content's immutable membership names its group.
+const podGroupBoundContentField = "status.boundGroupContentName"
+
+// podGroupBoundContentIndex indexes only requests with a recorded binding.
+func podGroupBoundContentIndex(obj client.Object) []string {
+	group := obj.(*snapshotv1alpha1.PodGroupSnapshot)
+	if group.Status.BoundGroupContentName == "" {
+		return nil
+	}
+	return []string{group.Status.BoundGroupContentName}
+}
+
+// SetupWithManager watches the group, its PodSnapshots, its group content,
+// and the member contents that report checkpoint progress.
 func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.NonCacheReadClient == nil {
 		return errors.New("pod group snapshot reconciler requires a non-cache read client")
@@ -380,27 +568,57 @@ func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := validatePodGroupAgents(r.AgentNamespace, r.AgentSelector); err != nil {
 		return err
 	}
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &snapshotv1alpha1.PodGroupSnapshot{},
+		podGroupBoundContentField, podGroupBoundContentIndex); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupSnapshot{}).
 		Owns(&snapshotv1alpha1.PodSnapshot{}).
 		Watches(
 			&snapshotv1alpha1.PodSnapshotContent{},
-			handler.EnqueueRequestsFromMapFunc(podSnapshotContentToPodGroupSnapshot),
+			handler.EnqueueRequestsFromMapFunc(r.podSnapshotContentToPodGroupSnapshot),
+		).
+		Watches(
+			&snapshotv1alpha1.PodGroupSnapshotContent{},
+			handler.EnqueueRequestsFromMapFunc(r.groupContentToPodGroupSnapshot),
 		).
 		Complete(r)
 }
 
-// podSnapshotContentToPodGroupSnapshot maps a content to the group named by
-// its immutable membership.
-func podSnapshotContentToPodGroupSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
+// podSnapshotContentToPodGroupSnapshot follows the member content's group
+// reference to the request that tracks its progress.
+func (r *PodGroupSnapshotReconciler) podSnapshotContentToPodGroupSnapshot(
+	ctx context.Context, obj client.Object,
+) []reconcile.Request {
 	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
 	if !ok || content.Spec.PodGroup == nil {
 		return nil
 	}
-	return []reconcile.Request{{NamespacedName: types.NamespacedName{
-		Namespace: content.Spec.PodSnapshotRef.Namespace,
-		Name:      content.Spec.PodGroup.Name,
-	}}}
+	return r.groupsBoundToContent(ctx, content.Spec.PodGroup.Name)
+}
+
+// groupContentToPodGroupSnapshot reconciles the bound requests on record
+// changes, including deletion, so they can refresh Ready.
+func (r *PodGroupSnapshotReconciler) groupContentToPodGroupSnapshot(
+	ctx context.Context, obj client.Object,
+) []reconcile.Request {
+	return r.groupsBoundToContent(ctx, obj.GetName())
+}
+
+// groupsBoundToContent searches the cache index across namespaces because
+// the record is cluster-scoped.
+func (r *PodGroupSnapshotReconciler) groupsBoundToContent(ctx context.Context, name string) []reconcile.Request {
+	var groups snapshotv1alpha1.PodGroupSnapshotList
+	if err := r.List(ctx, &groups, client.MatchingFields{podGroupBoundContentField: name}); err != nil {
+		log.FromContext(ctx).Error(err, "List groups bound to PodGroupSnapshotContent", "content", name)
+		return nil
+	}
+	requests := make([]reconcile.Request, 0, len(groups.Items))
+	for i := range groups.Items {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&groups.Items[i])})
+	}
+	return requests
 }
 
 // isPodGroupSnapshotOwner reports whether an owner reference names a

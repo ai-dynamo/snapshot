@@ -39,7 +39,10 @@ import (
 // a group whose member work exists is never refused, and the next reconcile
 // adopts it and creates the rest. The spec checks may run first, since a group
 // whose immutable spec fails them was refused before any member work existed.
-func (r *PodGroupSnapshotReconciler) admit(ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot) (podGroupAdmission, error) {
+func (r *PodGroupSnapshotReconciler) admit(
+	ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot,
+	record *snapshotv1alpha1.PodGroupSnapshotContent,
+) (podGroupAdmission, error) {
 	if refusal := podGroupSnapshotSpecRefusal(group); refusal != nil {
 		return *refusal, nil
 	}
@@ -54,7 +57,7 @@ func (r *PodGroupSnapshotReconciler) admit(ctx context.Context, reader client.Re
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return podGroupAdmission{}, fmt.Errorf("get PodSnapshot %q of member %q: %w", name, member.ID, err)
-		case isMemberPodSnapshot(group, rank, snap):
+		case isMemberPodSnapshot(group, rank, record, snap):
 			return podGroupAdmission{}, nil
 		case isPreviousIncarnationPodSnapshot(group, snap):
 			owner := metav1.GetControllerOf(snap)

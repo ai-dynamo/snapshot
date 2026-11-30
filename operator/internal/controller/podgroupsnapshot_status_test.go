@@ -83,10 +83,32 @@ func pgObserved(members ...podGroupMemberObservation) podGroupSnapshotObservatio
 	return podGroupSnapshotObservation{members: members, deadline: pgNow.Add(time.Hour)}
 }
 
+// pgDerive uses recorded bindings for the test's observed member contents.
 func pgDerive(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnapshotObservation,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
-	return derivePodGroupSnapshotStatus(spec, observed, previous, pgNow)
+	return pgDeriveAt(spec, observed, previous, pgNow)
+}
+
+func pgDeriveAt(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnapshotObservation,
+	previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time,
+) snapshotv1alpha1.PodGroupSnapshotStatus {
+	group := &snapshotv1alpha1.PodGroupSnapshot{Spec: *spec}
+	record := pgGroupContent(group)
+	for rank, member := range spec.Members {
+		if observed.member(rank).content != nil || rank < len(previous.Members) &&
+			previous.Members[rank].Phase == snapshotv1alpha1.CheckpointPhaseCheckpointed {
+			content := pgContent(member.ID)
+			record.Status.Members = append(record.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
+				ID: member.ID, Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
+			})
+		}
+	}
+	observed.groupContent = record
+	bound := previous
+	bound.BoundGroupContentName = record.Name
+	contentStatus := derivePodGroupSnapshotContentStatus(observed, bound, now)
+	return derivePodGroupSnapshotStatus(spec, observed, contentStatus, previous, now)
 }
 
 // pgPinned is a member status entry as an earlier reconcile wrote it.
@@ -97,9 +119,6 @@ func pgPinned(id string, rank int32, phase snapshotv1alpha1.CheckpointPhase) sna
 	}
 	if phase == snapshotv1alpha1.CheckpointPhaseCheckpointing || phase == snapshotv1alpha1.CheckpointPhaseCheckpointed {
 		m.StartedAt = pgStartedAt.DeepCopy()
-	}
-	if phase == snapshotv1alpha1.CheckpointPhaseCheckpointed {
-		m.Content = &snapshotv1alpha1.ObjectIdentity{Name: "content-" + id, UID: types.UID("content-uid-" + id)}
 	}
 	return m
 }
@@ -140,7 +159,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 		},
 		{
-			name:   "a Ready PodSnapshot with its content is Checkpointed and pins the content",
+			name:   "a Ready PodSnapshot with a bound content is Checkpointed",
 			member: pgCheckpointed("a"),
 			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed),
 		},
@@ -774,26 +793,16 @@ func TestDerivePodGroupSnapshotReady(t *testing.T) {
 		assert.Equal(t, ready, got)
 	})
 
+	t.Run("readiness follows bound content after the PodSnapshot is gone", func(t *testing.T) {
+		observed := pgObserved(pgCheckpointed("a"), podGroupMemberObservation{content: pgContent("b", pgReady)})
+		assert.Equal(t, ready, pgDerive(spec, observed, ready))
+	})
+
 	for _, tc := range []struct {
 		name    string
 		member  podGroupMemberObservation
 		message string
 	}{
-		{"the PodSnapshot is gone", podGroupMemberObservation{}, `member "b" (rank 1) cannot be restored: its PodSnapshot is gone`},
-		{
-			"the PodSnapshot was replaced",
-			func() podGroupMemberObservation {
-				o := pgCheckpointed("b")
-				o.podSnapshot.UID = "recreated"
-				return o
-			}(),
-			`member "b" (rank 1) cannot be restored: its PodSnapshot is gone`,
-		},
-		{
-			"the PodSnapshot is not Ready",
-			podGroupMemberObservation{podSnapshot: pgSnap("b"), content: pgContent("b", pgReady)},
-			`member "b" (rank 1) cannot be restored: PodSnapshot "group-b" is not Ready`,
-		},
 		{
 			"the content is gone",
 			podGroupMemberObservation{podSnapshot: pgSnap("b", pgReady)},
@@ -823,7 +832,7 @@ func TestDerivePodGroupSnapshotIsStable(t *testing.T) {
 	spec := pgSpec("a", "b")
 	observed := pgObserved(pgCheckpointed("a"), podGroupMemberObservation{podSnapshot: pgSnap("b"), content: pgContent("b", pgStarted)})
 	first := pgDerive(spec, observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
-	second := derivePodGroupSnapshotStatus(spec, observed, first, pgNow.Add(time.Minute))
+	second := pgDeriveAt(spec, observed, first, pgNow.Add(time.Minute))
 	assert.Equal(t, first, second, "deriving again from the same objects changes nothing, timestamps included")
 }
 

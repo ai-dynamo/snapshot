@@ -72,7 +72,7 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --agent-selector=app.kubernetes.io/component=snapshot-agent,app.kubernetes.io/instance=snapshot
 
-  - it: grants the operator access to PodGroupSnapshots, their status and finalizers
+  - it: grants access to group snapshots, their content, status and finalizers
     template: templates/operator-rbac.yaml
     documentSelector:
       path: kind
@@ -98,6 +98,18 @@ tests:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots/finalizers"]
             verbs: ["update"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshotcontents"]
+            verbs: ["get", "list", "watch", "create", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshotcontents/status"]
+            verbs: ["get", "update", "patch"]
 
   # The agent does not support pod groups yet, so groups stay at AgentNotReady
   # until the agent advertises a group protocol.
