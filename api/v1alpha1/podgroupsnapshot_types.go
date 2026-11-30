@@ -8,7 +8,7 @@ import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 // PodGroupSnapshotSpec defines the desired state of PodGroupSnapshot: the Pods
 // that are checkpointed together, in rank order. The API server checks its
 // shape. The operator checks the rest before admission: that the members name
-// distinct Pods, and that each source Pod exists with the named UID.
+// distinct Pods and that each source Pod exists. A supplied UID must match.
 // +kubebuilder:validation:XValidation:rule="self.members.all(m, self.members.exists_one(n, n.id == m.id))",message="member IDs must be unique"
 type PodGroupSnapshotSpec struct {
 	// DeadlineSeconds bounds the whole checkpoint, counted from the
@@ -20,12 +20,20 @@ type PodGroupSnapshotSpec struct {
 	// +kubebuilder:validation:Maximum=86400
 	DeadlineSeconds int64 `json:"deadlineSeconds"`
 
+	// PodSnapshotMetadata holds labels and annotations copied to every
+	// member's PodSnapshot. The controller validates it once, before it
+	// creates any member, using the SnapshotJob template rules. Invalid
+	// metadata fails the group with ReasonInvalidSpec.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="!has(self.labels) || !('nvidia.com/snapshot-job' in self.labels)",message="labels must not set controller-owned label nvidia.com/snapshot-job"
+	// +kubebuilder:validation:XValidation:rule="!has(self.labels) || !('nvidia.com/snapshot-job-uid' in self.labels)",message="labels must not set controller-owned label nvidia.com/snapshot-job-uid"
+	PodSnapshotMetadata *PodSnapshotTemplateMetadata `json:"podSnapshotMetadata,omitempty"`
+
 	// Members are the Pods to checkpoint together, 1 to 256 of them. A
 	// member's position in the list is its rank, which every restore of the
 	// group reuses, so the list is ordered: like the rest of the spec, the
-	// order cannot change. With 256 members whose templates hold very long
-	// values, the object and its status can exceed the API server's object size
-	// limit of about 1.5 MiB.
+	// order cannot change. The 256-member API limit is separate from the
+	// size qualified for a release.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
@@ -45,10 +53,9 @@ type PodGroupSnapshotMember struct {
 	ID string `json:"id"`
 
 	// Source identifies the Pod to checkpoint, as for a standalone
-	// PodSnapshot, except that the Pod's UID is required, so a recreated Pod
-	// with the same name is never checkpointed in its place.
+	// PodSnapshot. The Pod UID is optional. The controller pins the UID of
+	// the Pod it checked in the member PodSnapshot. A UID given here must match.
 	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:XValidation:rule="has(self.podRef.uid) && size(self.podRef.uid) > 0",message="member sources must name the Pod UID"
 	Source PodSnapshotSource `json:"source"`
 
 	// PodSnapshotTemplate holds the settings that this member's PodSnapshot
@@ -59,25 +66,11 @@ type PodGroupSnapshotMember struct {
 	PodSnapshotTemplate *PodGroupMemberTemplate `json:"podSnapshotTemplate,omitempty"`
 }
 
-// PodGroupMemberTemplate holds the settings of one member's PodSnapshot:
-// labels and annotations, and the settings of the checkpointed container,
-// which say when the member is safe to checkpoint and how its restored
-// application learns that it may resume. The settings are copied to the
-// member's PodSnapshot, and from there into its PodSnapshotContent, so every
-// restore of the member uses them.
-//
-// The controller owns everything else on that PodSnapshot: its name, owner
-// reference, spec.podGroup, and spec.source, which it takes from the member.
-// This is a type of its own rather than SnapshotJob's PodSnapshotTemplate
-// because a member's source already names its containers.
-// +kubebuilder:validation:XValidation:rule="!has(self.metadata) || !has(self.metadata.labels) || !('nvidia.com/snapshot-job' in self.metadata.labels)",message="metadata.labels must not set controller-owned label nvidia.com/snapshot-job"
-// +kubebuilder:validation:XValidation:rule="!has(self.metadata) || !has(self.metadata.labels) || !('nvidia.com/snapshot-job-uid' in self.metadata.labels)",message="metadata.labels must not set controller-owned label nvidia.com/snapshot-job-uid"
+// PodGroupMemberTemplate holds a member's container settings. Labels and
+// annotations come from the group's podSnapshotMetadata. The controller also
+// sets the PodSnapshot's name, owner reference, membership, and source with
+// the Pod UID it checked.
 type PodGroupMemberTemplate struct {
-	// Metadata holds labels and annotations copied to the member's
-	// PodSnapshot. SnapshotJob ownership labels are reserved for its controller.
-	// +optional
-	Metadata *PodSnapshotTemplateMetadata `json:"metadata,omitempty"`
-
 	// Containers holds the settings of the member's checkpointed container,
 	// matched by name to source.podRef.containers.
 	// +optional
@@ -173,6 +166,14 @@ type PodGroupSnapshotStatus struct {
 	// +kubebuilder:validation:MaxLength=253
 	BoundGroupContentName string `json:"boundGroupContentName,omitempty"`
 
+	// CheckpointedMembers counts the members in phase Checkpointed, and
+	// TotalMembers the declared members. Both are derived in the same update
+	// as the member entries, which remain the source of truth.
+	// +optional
+	CheckpointedMembers int32 `json:"checkpointedMembers,omitempty"`
+	// +optional
+	TotalMembers int32 `json:"totalMembers,omitempty"`
+
 	// Members reports each member's progress, keyed by ID. An entry names a
 	// member of spec.members and, once written, is never removed.
 	// +optional
@@ -192,10 +193,12 @@ type PodGroupSnapshotStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=podgroupsnap
-// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be no more than 63 characters to bound member PodSnapshot names"
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be no more than 63 characters because its PodGroupRestores carry it as a label value"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.members) || self.status.members.all(m, m.rank < size(self.spec.members) && self.spec.members[m.rank].id == m.id)",message="status.members rank must be the member's position in spec.members"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n, n.id == o.id)))",message="status.members entries cannot be removed"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName) || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName == oldSelf.status.boundGroupContentName)",message="status.boundGroupContentName is write-once"
+// +kubebuilder:printcolumn:name="Checkpointed",type=integer,JSONPath=".status.checkpointedMembers"
+// +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=".status.totalMembers"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Ready condition"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Failed')].reason",description="Failure reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"

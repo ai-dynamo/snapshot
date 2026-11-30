@@ -35,14 +35,14 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	original := &PodGroupSnapshot{
 		ObjectMeta: metav1.ObjectMeta{Name: "llm-tp8", Namespace: "serving"},
 		Spec: PodGroupSnapshotSpec{
-			DeadlineSeconds: 1800,
+			DeadlineSeconds:     1800,
+			PodSnapshotMetadata: &PodSnapshotTemplateMetadata{Labels: map[string]string{"team": "inference"}},
 			Members: []PodGroupSnapshotMember{{
 				ID: "worker-0",
 				Source: PodSnapshotSource{
 					PodRef: PodReference{Name: "llm-worker-0", UID: "pod-uid-0", Containers: []string{"main"}},
 				},
 				PodSnapshotTemplate: &PodGroupMemberTemplate{
-					Metadata: &PodSnapshotTemplateMetadata{Labels: map[string]string{"team": "inference"}},
 					Containers: []ContainerSnapshotConfig{{
 						Name: "main",
 						CheckpointReadinessProbe: &CheckpointReadinessProbe{
@@ -73,7 +73,7 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 
 	clone.Spec.Members[0].ID = "mutated"
 	clone.Spec.Members[0].Source.PodRef.Containers[0] = "mutated-container"
-	clone.Spec.Members[0].PodSnapshotTemplate.Metadata.Labels["team"] = "mutated"
+	clone.Spec.PodSnapshotMetadata.Labels["team"] = "mutated"
 	clone.Spec.Members[0].PodSnapshotTemplate.Containers[0].CheckpointReadinessProbe.File.Path = "/mutated"
 	clone.Status.Members[0].PodSnapshot.Name = "mutated"
 	clone.Status.Members[0].StartedAt.Time = time.Time{}
@@ -86,8 +86,8 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 			original.Spec.Members[0].Source.PodRef.Containers[0])
 	}
 	template := original.Spec.Members[0].PodSnapshotTemplate
-	if template.Metadata.Labels["team"] != "inference" {
-		t.Errorf("mutating clone template labels changed original: got %q", template.Metadata.Labels["team"])
+	if original.Spec.PodSnapshotMetadata.Labels["team"] != "inference" {
+		t.Errorf("mutating clone template labels changed original: got %q", original.Spec.PodSnapshotMetadata.Labels["team"])
 	}
 	if path := template.Containers[0].CheckpointReadinessProbe.File.Path; path != "/tmp/ready" {
 		t.Errorf("mutating clone template containers changed original: got %q", path)

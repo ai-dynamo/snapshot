@@ -58,12 +58,10 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 				},
 			}
 		}, ""},
-		{"template-with-labels-and-annotations", func(s *snapshotv1.PodGroupSnapshotSpec) {
-			s.Members[0].PodSnapshotTemplate = &snapshotv1.PodGroupMemberTemplate{
-				Metadata: &snapshotv1.PodSnapshotTemplateMetadata{
-					Labels:      map[string]string{"example.com/team": "inference"},
-					Annotations: map[string]string{"example.com/role": "head"},
-				},
+		{"group-metadata-with-labels-and-annotations", func(s *snapshotv1.PodGroupSnapshotSpec) {
+			s.PodSnapshotMetadata = &snapshotv1.PodSnapshotTemplateMetadata{
+				Labels:      map[string]string{"example.com/team": "inference"},
+				Annotations: map[string]string{"example.com/role": "head"},
 			}
 		}, ""},
 		{"template-names-another-container", func(s *snapshotv1.PodGroupSnapshotSpec) {
@@ -72,11 +70,11 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 			}
 		}, "podSnapshotTemplate.containers must name containers in source.podRef.containers"},
 		{"template-sets-snapshotjob-label", func(s *snapshotv1.PodGroupSnapshotSpec) {
-			s.Members[0].PodSnapshotTemplate = templateWithLabel(snapshotv1.SnapshotJobOwnerLabel)
-		}, "metadata.labels must not set controller-owned label " + snapshotv1.SnapshotJobOwnerLabel},
+			s.PodSnapshotMetadata = metadataWithLabel(snapshotv1.SnapshotJobOwnerLabel)
+		}, "labels must not set controller-owned label " + snapshotv1.SnapshotJobOwnerLabel},
 		{"template-sets-snapshotjob-uid-label", func(s *snapshotv1.PodGroupSnapshotSpec) {
-			s.Members[0].PodSnapshotTemplate = templateWithLabel(snapshotv1.SnapshotJobOwnerUIDLabel)
-		}, "metadata.labels must not set controller-owned label " + snapshotv1.SnapshotJobOwnerUIDLabel},
+			s.PodSnapshotMetadata = metadataWithLabel(snapshotv1.SnapshotJobOwnerUIDLabel)
+		}, "labels must not set controller-owned label " + snapshotv1.SnapshotJobOwnerUIDLabel},
 		{"no-members", func(s *snapshotv1.PodGroupSnapshotSpec) { s.Members = nil }, "spec.members: Required value"},
 		{"257-members", func(s *snapshotv1.PodGroupSnapshotSpec) {
 			s.Members = snapshotMembers(257)
@@ -90,7 +88,7 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 		}, "spec.members[0].id in body should match"},
 		{"source-without-uid", func(s *snapshotv1.PodGroupSnapshotSpec) {
 			s.Members[0].Source.PodRef.UID = ""
-		}, "member sources must name the Pod UID"},
+		}, ""},
 		{"zero-deadline", func(s *snapshotv1.PodGroupSnapshotSpec) {
 			s.DeadlineSeconds = 0
 		}, "spec.deadlineSeconds in body should be greater than or equal to 1"},
@@ -504,7 +502,6 @@ func longestSnapshotMembers() []snapshotv1.PodGroupSnapshotMember {
 		members[i].ID = pad(members[i].ID, 63)
 		members[i].Source.PodRef.Name = pad(members[i].Source.PodRef.Name, 253)
 		members[i].PodSnapshotTemplate = &snapshotv1.PodGroupMemberTemplate{
-			Metadata: &snapshotv1.PodSnapshotTemplateMetadata{Labels: map[string]string{"example.com/team": "inference"}},
 			Containers: []snapshotv1.ContainerSnapshotConfig{config(
 				fileProbe(pad("/ready", 4096)),
 				httpPostRestore("/resume", intstr.FromString("abcdefghijklmno")),
@@ -514,10 +511,8 @@ func longestSnapshotMembers() []snapshotv1.PodGroupSnapshotMember {
 	return members
 }
 
-func templateWithLabel(label string) *snapshotv1.PodGroupMemberTemplate {
-	return &snapshotv1.PodGroupMemberTemplate{
-		Metadata: &snapshotv1.PodSnapshotTemplateMetadata{Labels: map[string]string{label: "x"}},
-	}
+func metadataWithLabel(label string) *snapshotv1.PodSnapshotTemplateMetadata {
+	return &snapshotv1.PodSnapshotTemplateMetadata{Labels: map[string]string{label: "x"}}
 }
 
 func newPodGroupRestore(name string, targets int) *snapshotv1.PodGroupRestore {
