@@ -65,13 +65,26 @@ impl Owner {
     }
 }
 
+/// Whether the coordinator runs for a Pod alone or for a Pod in a group.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Membership {
+    #[default]
+    Alone,
+    /// Messages name each process's rank, even when only one Pod of the group has
+    /// processes that use cuInterpose.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "only tests run a group until the relay does")
+    )]
+    Group,
+}
+
 /// How messages name a process: by its PID alone in a Pod alone, as they always have, and
 /// with its rank in a group.
-fn name(grouped: bool, process: GroupPid) -> String {
-    if grouped {
-        process.to_string()
-    } else {
-        process.pid.to_string()
+fn name(membership: Membership, process: GroupPid) -> String {
+    match membership {
+        Membership::Alone => process.pid.to_string(),
+        Membership::Group => process.to_string(),
     }
 }
 
@@ -99,8 +112,8 @@ pub struct Topology {
     /// The bytes that each process copies to and from its host carrier: the size of every
     /// host-carrier allocation that it owns.
     carrier_bytes: BTreeMap<GroupPid, u64>,
-    /// Whether the topology spans Pods, so messages name each process's rank.
-    grouped: bool,
+    /// Whether messages name each process's rank.
+    membership: Membership,
 }
 
 impl Topology {
@@ -109,9 +122,8 @@ impl Topology {
     /// properties, which they cannot observe themselves, and the creator's kind where they
     /// have not learned it. An import of unknown kind has no other records, so only
     /// BeginCheckpoint, which classifies it, adds it to the topology.
-    pub fn validate(pods: &Pods) -> Result<Self> {
-        let grouped = pods.len() > 1;
-        let mut creators = Creators::collect(pods, grouped)?;
+    pub fn validate(pods: &Pods, membership: Membership) -> Result<Self> {
+        let mut creators = Creators::collect(pods, membership)?;
         let mut group = BTreeMap::new();
         let mut references = BTreeMap::new();
         let mut imports = BTreeMap::new();
@@ -131,7 +143,7 @@ impl Topology {
         let allocations = topology::validate(
             &group,
             |holder, allocation| creators.created(holder, allocation),
-            |process| name(grouped, process),
+            |process| name(membership, process),
         )?;
         let mut carrier_bytes: BTreeMap<_, u64> =
             group.keys().map(|process| (*process, 0)).collect();
@@ -140,7 +152,7 @@ impl Topology {
             *bytes = bytes.checked_add(allocation.size).with_context(|| {
                 format!(
                     "participant {}: carrier size overflow",
-                    name(grouped, allocation.owner)
+                    name(membership, allocation.owner)
                 )
             })?;
         }
@@ -149,7 +161,7 @@ impl Topology {
             references,
             imports,
             carrier_bytes,
-            grouped,
+            membership,
         })
     }
 
@@ -181,7 +193,7 @@ impl Topology {
         operation: &Operation,
         reply: Reply,
     ) -> Result<Vec<FabricReplacement>> {
-        let participant = name(self.grouped, process);
+        let participant = name(self.membership, process);
         let copied = |bytes: u64| {
             let expected = self
                 .carrier_bytes
@@ -232,7 +244,7 @@ impl Topology {
 #[derive(Default)]
 struct Creators {
     /// Whether messages name each process's rank.
-    grouped: bool,
+    membership: Membership,
     /// The creator of each exported FABRIC handle and its kind.
     exporters: BTreeMap<FabricHandle, (Created, FabricKind)>,
     allocations: BTreeMap<Created, (u64, MemoryLocation)>,
@@ -242,9 +254,9 @@ struct Creators {
 }
 
 impl Creators {
-    fn collect(pods: &Pods, grouped: bool) -> Result<Self> {
+    fn collect(pods: &Pods, membership: Membership) -> Result<Self> {
         let mut creators = Self {
-            grouped,
+            membership,
             ..Self::default()
         };
         for (&rank, pod) in pods {
@@ -260,7 +272,7 @@ impl Creators {
                             ensure!(
                                 allocation.creator_pid == pid,
                                 "participant {}: fabric export of {allocation:?} by a process that did not create it",
-                                name(grouped, process)
+                                name(membership, process)
                             );
                             let creator = (*allocation, process);
                             if let Some(known) =
@@ -305,7 +317,7 @@ impl Creators {
             ensure!(
                 recorded,
                 "participant {}: fabric export {handle:?} is {kind:?}, but the participant has no {record} record of {allocation:?}",
-                name(grouped, *process)
+                name(membership, *process)
             );
         }
         Ok(creators)
@@ -321,7 +333,7 @@ impl Creators {
         process: GroupPid,
         records: &[Record],
     ) -> Result<(Vec<Record>, OwnReferences, Vec<ImportKind>)> {
-        let participant = name(self.grouped, process);
+        let participant = name(self.membership, process);
         let mut imports = BTreeMap::new();
         let mut unknown = Vec::new();
         for record in records {
@@ -465,14 +477,19 @@ impl HandleTable {
 
 /// Check that every restored process holds the records it was checkpointed with, after
 /// replacing each recorded FABRIC handle with the one that restore exported.
-pub fn verify_restored(saved: &Pods, restored: &Pods, handles: &HandleTable) -> Result<()> {
+pub fn verify_restored(
+    saved: &Pods,
+    restored: &Pods,
+    handles: &HandleTable,
+    membership: Membership,
+) -> Result<()> {
     for (rank, pod) in restored {
         for (id, actual) in pod {
             let process = GroupPid {
                 rank: *rank,
                 pid: *id,
             };
-            let participant = format!("participant {}", name(saved.len() > 1, process));
+            let participant = format!("participant {}", name(membership, process));
             let mut expected = saved
                 .get(rank)
                 .and_then(|saved| saved.get(id))
@@ -577,8 +594,13 @@ mod tests {
             .collect()
     }
 
-    fn refusal(pods: &Pods) -> String {
-        format!("{:#}", Topology::validate(pods).err().expect("accepted"))
+    fn refusal(pods: &Pods, membership: Membership) -> String {
+        format!(
+            "{:#}",
+            Topology::validate(pods, membership)
+                .err()
+                .expect("accepted")
+        )
     }
 
     fn process(rank: Rank, pid: NamespacePid) -> GroupPid {
@@ -593,10 +615,13 @@ mod tests {
 
     #[test]
     fn a_pod_alone_validates_and_names_owners_as_before() {
-        let topology = Topology::validate(&alone(Manifest::from([
-            (1, vec![shared(), mapping()]),
-            (2, vec![shared()]),
-        ])))
+        let topology = Topology::validate(
+            &alone(Manifest::from([
+                (1, vec![shared(), mapping()]),
+                (2, vec![shared()]),
+            ])),
+            Membership::Alone,
+        )
         .unwrap();
         assert_eq!(
             carrier(&topology, 0, 1),
@@ -617,26 +642,54 @@ mod tests {
             vec![allocation(), with!(mapping(), Mapping.size = 8192)],
         )]));
         assert!(
-            refusal(&invalid).starts_with("participant 1: invalid mapping"),
+            refusal(&invalid, Membership::Alone).starts_with("participant 1: invalid mapping"),
             "{}",
-            refusal(&invalid)
+            refusal(&invalid, Membership::Alone)
+        );
+    }
+
+    #[test]
+    fn a_group_names_ranks_even_when_one_pod_has_processes() {
+        let invalid = |rank| {
+            pods([(
+                rank,
+                vec![(1, vec![allocation(), with!(mapping(), Mapping.size = 8192)])],
+            )])
+        };
+        for rank in [0, 1] {
+            let error = refusal(&invalid(rank), Membership::Group);
+            assert!(
+                error.starts_with(&format!("participant rank {rank} pid 1: invalid mapping")),
+                "{error}"
+            );
+        }
+        let error = refusal(&invalid(0), Membership::Alone);
+        assert!(
+            error.starts_with("participant 1: invalid mapping"),
+            "{error}"
         );
     }
 
     #[test]
     fn equal_pids_in_different_pods_stay_distinct() {
         let other = with!(allocation(), Allocation.allocation.id = [7; 16]);
-        let topology = Topology::validate(&pods([
-            (0, vec![(1, vec![allocation(), mapping()])]),
-            (1, vec![(1, vec![other])]),
-        ]))
+        let topology = Topology::validate(
+            &pods([
+                (0, vec![(1, vec![allocation(), mapping()])]),
+                (1, vec![(1, vec![other])]),
+            ]),
+            Membership::Group,
+        )
         .unwrap();
         assert!(topology.owners(process(0, 1)).is_empty());
         // The same records twice name one allocation twice.
-        let error = refusal(&pods([
-            (0, vec![(1, vec![allocation()])]),
-            (1, vec![(1, vec![allocation()])]),
-        ]));
+        let error = refusal(
+            &pods([
+                (0, vec![(1, vec![allocation()])]),
+                (1, vec![(1, vec![allocation()])]),
+            ]),
+            Membership::Group,
+        );
         assert!(
             error.starts_with("participant rank 1 pid 1: inconsistent allocation metadata"),
             "{error}"
@@ -645,10 +698,13 @@ mod tests {
 
     #[test]
     fn fabric_importer_in_another_pod_resolves_to_its_creator() {
-        let topology = Topology::validate(&pods([
-            (0, vec![(1, creator())]),
-            (1, vec![(1, importer(handle(1)))]),
-        ]))
+        let topology = Topology::validate(
+            &pods([
+                (0, vec![(1, creator())]),
+                (1, vec![(1, importer(handle(1)))]),
+            ]),
+            Membership::Group,
+        )
         .unwrap();
         // Only the creator saves, and it owns the importer's allocation too.
         assert_eq!(
@@ -682,10 +738,13 @@ mod tests {
         // The importer comes first by group PID. A creator holds every allocation that
         // it exported, so it still saves the backing, and the importer, which records no
         // size, never does.
-        let topology = Topology::validate(&pods([
-            (0, vec![(1, importer(handle(1)))]),
-            (1, vec![(1, creator())]),
-        ]))
+        let topology = Topology::validate(
+            &pods([
+                (0, vec![(1, importer(handle(1)))]),
+                (1, vec![(1, creator())]),
+            ]),
+            Membership::Group,
+        )
         .unwrap();
         assert_eq!(
             carrier(&topology, 0, 1),
@@ -702,10 +761,10 @@ mod tests {
 
     #[test]
     fn fabric_importer_in_the_same_pod_names_its_creator_as_owner() {
-        let topology = Topology::validate(&alone(Manifest::from([
-            (1, creator()),
-            (2, importer(handle(1))),
-        ])))
+        let topology = Topology::validate(
+            &alone(Manifest::from([(1, creator()), (2, importer(handle(1)))])),
+            Membership::Alone,
+        )
         .unwrap();
         assert_eq!(
             topology.owners(process(0, 2)),
@@ -718,13 +777,19 @@ mod tests {
 
     #[test]
     fn fabric_records_that_do_not_join_are_refused() {
-        let error = refusal(&pods([
-            (0, vec![(1, creator())]),
-            (1, vec![(1, importer(handle(2)))]),
-        ]));
+        let error = refusal(
+            &pods([
+                (0, vec![(1, creator())]),
+                (1, vec![(1, importer(handle(2)))]),
+            ]),
+            Membership::Group,
+        );
         assert!(error.contains("has no exporter in the group"), "{error}");
         // An importer alone cannot find its creator.
-        let error = refusal(&pods([(1, vec![(1, importer(handle(1)))])]));
+        let error = refusal(
+            &pods([(1, vec![(1, importer(handle(1)))])]),
+            Membership::Group,
+        );
         assert!(error.contains("has no exporter in the group"), "{error}");
         let mut twice = creator();
         twice[0] = with!(twice[0].clone(), Allocation.allocation.id = [8; 16]);
@@ -733,19 +798,22 @@ mod tests {
             handle: handle(1),
             kind: FabricKind::Memory,
         });
-        let error = refusal(&alone(Manifest::from([(1, twice)])));
+        let error = refusal(&alone(Manifest::from([(1, twice)])), Membership::Alone);
         assert!(error.contains("exported by two creators"), "{error}");
-        let error = refusal(&alone(Manifest::from([
-            (1, creator()),
-            (
-                2,
-                vec![Record::FabricExport {
-                    allocation: X,
-                    handle: handle(1),
-                    kind: FabricKind::Memory,
-                }],
-            ),
-        ])));
+        let error = refusal(
+            &alone(Manifest::from([
+                (1, creator()),
+                (
+                    2,
+                    vec![Record::FabricExport {
+                        allocation: X,
+                        handle: handle(1),
+                        kind: FabricKind::Memory,
+                    }],
+                ),
+            ])),
+            Membership::Alone,
+        );
         assert!(error.contains("did not create it"), "{error}");
         let mut named = importer(handle(1));
         named[2] = Record::FabricImport {
@@ -753,7 +821,10 @@ mod tests {
             handle: handle(1),
             kind: Some(FabricKind::Memory),
         };
-        let error = refusal(&pods([(0, vec![(1, creator())]), (1, vec![(1, named)])]));
+        let error = refusal(
+            &pods([(0, vec![(1, creator())]), (1, vec![(1, named)])]),
+            Membership::Group,
+        );
         assert!(error.contains("names a creator"), "{error}");
     }
 
@@ -795,19 +866,22 @@ mod tests {
                 kind: FabricKind::Multicast,
             },
         ];
-        let topology = Topology::validate(&pods([
-            (0, vec![(1, creator.clone())]),
-            (1, vec![(1, importer.to_vec())]),
-        ]))
+        let topology = Topology::validate(
+            &pods([
+                (0, vec![(1, creator.clone())]),
+                (1, vec![(1, importer.to_vec())]),
+            ]),
+            Membership::Group,
+        )
         .unwrap();
         assert_eq!(topology.imports(process(1, 1)), kinds);
         assert!(topology.imports(process(0, 1)).is_empty());
         // Until BeginCheckpoint classifies the imports, the creator holds `X` alone.
         assert!(topology.owners(process(1, 1)).is_empty());
-        let topology = Topology::validate(&alone(Manifest::from([
-            (1, creator),
-            (2, importer.to_vec()),
-        ])))
+        let topology = Topology::validate(
+            &alone(Manifest::from([(1, creator), (2, importer.to_vec())])),
+            Membership::Alone,
+        )
         .unwrap();
         assert_eq!(topology.imports(process(0, 2)), kinds);
     }
@@ -820,7 +894,10 @@ mod tests {
             handle: handle(1),
             kind: Some(FabricKind::Multicast),
         };
-        let error = refusal(&pods([(0, vec![(1, creator())]), (1, vec![(1, named)])]));
+        let error = refusal(
+            &pods([(0, vec![(1, creator())]), (1, vec![(1, named)])]),
+            Membership::Group,
+        );
         assert!(
             error.contains("is Multicast, but its creator exported Memory"),
             "{error}"
@@ -860,10 +937,10 @@ mod tests {
                 handle: handle(1),
                 kind,
             };
-            let error = refusal(&pods([
-                (0, vec![(1, exporter)]),
-                (1, vec![(1, importer.clone())]),
-            ]));
+            let error = refusal(
+                &pods([(0, vec![(1, exporter)]), (1, vec![(1, importer.clone())])]),
+                Membership::Group,
+            );
             assert!(
                 error.contains(&format!(
                     "is {kind:?}, but the participant has no {record} record"
@@ -876,10 +953,13 @@ mod tests {
     #[test]
     fn posix_sharing_cannot_span_pods() {
         // Process 1 of rank 1 holds a POSIX import from its own Pod's process 1.
-        let error = refusal(&pods([
-            (0, vec![(1, vec![shared(), mapping()])]),
-            (1, vec![(2, vec![shared(), mapping()])]),
-        ]));
+        let error = refusal(
+            &pods([
+                (0, vec![(1, vec![shared(), mapping()])]),
+                (1, vec![(2, vec![shared(), mapping()])]),
+            ]),
+            Membership::Group,
+        );
         assert!(error.contains("missing creator participant"), "{error}");
     }
 
@@ -948,10 +1028,10 @@ mod tests {
     #[test]
     fn multicast_team_may_span_pods() {
         let (group, creator_alone) = team(1);
-        let topology = Topology::validate(&group).unwrap();
+        let topology = Topology::validate(&group, Membership::Group).unwrap();
         assert_eq!(carrier(&topology, 0, 1).0, 4096);
         assert_eq!(carrier(&topology, 1, 1).0, 4096);
-        let error = refusal(&creator_alone);
+        let error = refusal(&creator_alone, Membership::Group);
         assert!(
             error.contains("incomplete multicast device group"),
             "{error}"
@@ -960,10 +1040,13 @@ mod tests {
 
     #[test]
     fn replies_must_match_their_step_and_the_carrier_bytes() {
-        let topology = Topology::validate(&pods([
-            (0, vec![(1, creator())]),
-            (1, vec![(1, importer(handle(1)))]),
-        ]))
+        let topology = Topology::validate(
+            &pods([
+                (0, vec![(1, creator())]),
+                (1, vec![(1, importer(handle(1)))]),
+            ]),
+            Membership::Group,
+        )
         .unwrap();
         let save = Operation::SaveAllocations { owners: Vec::new() };
         let saved =
@@ -1009,7 +1092,7 @@ mod tests {
     #[test]
     fn pids_must_be_linux_pids() {
         for pid in [0, PID_MAX_LIMIT] {
-            let error = refusal(&pods([(0, vec![(pid, vec![])])]));
+            let error = refusal(&pods([(0, vec![(pid, vec![])])]), Membership::Group);
             assert_eq!(
                 error,
                 format!("rank 0: namespace PID {pid} is not a Linux PID")
@@ -1029,7 +1112,7 @@ mod tests {
                 kind: FabricKind::Memory,
             });
             group.get_mut(&rank).unwrap().insert(2, importer(handle(1)));
-            let topology = Topology::validate(&group).unwrap();
+            let topology = Topology::validate(&group, Membership::Group).unwrap();
             assert_eq!(carrier(&topology, 0, 1).0, 4096);
             assert_eq!(carrier(&topology, rank, 1).0, 4096);
             let owner = Owner {
@@ -1088,7 +1171,7 @@ mod tests {
         let mut table = HandleTable::default();
         let error = format!(
             "{:#}",
-            verify_restored(&saved, &restored, &table).unwrap_err()
+            verify_restored(&saved, &restored, &table, Membership::Group).unwrap_err()
         );
         assert!(
             error.starts_with(
@@ -1102,10 +1185,13 @@ mod tests {
                 new: handle(2),
             }])
             .unwrap();
-        verify_restored(&saved, &restored, &table).unwrap();
+        verify_restored(&saved, &restored, &table, Membership::Group).unwrap();
         let mut extra = restored.clone();
         extra.get_mut(&1).unwrap().insert(2, Vec::new());
-        let error = format!("{:#}", verify_restored(&saved, &extra, &table).unwrap_err());
+        let error = format!(
+            "{:#}",
+            verify_restored(&saved, &extra, &table, Membership::Group).unwrap_err()
+        );
         assert_eq!(
             error,
             "restored participant rank 1 pid 2 is not in the manifest"
