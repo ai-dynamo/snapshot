@@ -408,6 +408,40 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 	}
 }
 
+// CRIU finishes a dump that outlasts the attempt's deadline, and the capture
+// then fails at its commit. The attempt has ended, and never runs again, so
+// the dump is released rather than kept for a commit that cannot come.
+func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
+	deadline := time.Now().Add(2 * time.Second)
+	member, peer := joinMembersUntil(t, deadline)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	requests := make(chan string, 8)
+	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	// The capture's context ends at the attempt's deadline, as its caller's does.
+	ctx, cancel := context.WithDeadline(groupTestContext(t), deadline)
+	defer cancel()
+	originalDump := dumpCheckpointFunc
+	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+	dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+		*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+	) error {
+		// CRIU takes no context, so the dump goes on past the deadline.
+		<-ctx.Done()
+		return nil
+	}
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(ctx, nil, testr.New(t), req, cfg, inspectNothing(t))
+
+	assert.Equal(t, StepCommitCheckpoint, StepOf(err), "%v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonDeadlineExceeded})
+}
+
 func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -541,8 +575,14 @@ func TestGroupRestoreThatPanicsFailsTheAttempt(t *testing.T) {
 // members, member-0 and member-1, and joins both.
 func joinMembers(t *testing.T) (*group.Member, *group.Member) {
 	t.Helper()
+	return joinMembersUntil(t, time.Now().Add(time.Hour))
+}
+
+// joinMembersUntil is joinMembers for an attempt with deadline.
+func joinMembersUntil(t *testing.T, deadline time.Time) (*group.Member, *group.Member) {
+	t.Helper()
 	srv := coordinatortest.Start(t)
-	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: time.Now().Add(time.Hour),
+	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline,
 		Members: []session.Member{{ID: "member-0", Rank: 0}, {ID: "member-1", Rank: 1}}}
 	require.NoError(t, srv.Ensure(groupTestContext(t), spec))
 	members := make([]*group.Member, 2)
@@ -673,6 +713,14 @@ func received(steps chan string) []string {
 // commit, and its abort.
 func serveCheckpointStaging(t *testing.T, staging string) string {
 	t.Helper()
+	return recordCheckpointStaging(t, staging, nil)
+}
+
+// recordCheckpointStaging is serveCheckpointStaging, which also sends on
+// requests, unless it is nil, what each request asks for: prepare, staged
+// restore, commit or abort.
+func recordCheckpointStaging(t *testing.T, staging string, requests chan<- string) string {
+	t.Helper()
 	listener := listenPageBroker(t)
 	served := make(chan error, 1)
 	go func() {
@@ -685,19 +733,27 @@ func serveCheckpointStaging(t *testing.T, staging string) string {
 			request, err := readPageBrokerTestRequest(connection)
 			if err == nil {
 				response := &pagebroker.Response{}
+				var asked string
 				switch {
 				case request.GetPrepareStagedCheckpoint() != nil:
+					asked = "prepare"
 					response.Result = &pagebroker.Response_StagedCheckpointDirectory{
 						StagedCheckpointDirectory: &pagebroker.StagedCheckpointDirectory{ImageDirectory: &staging},
 					}
 				case request.GetStagedRestore() != nil:
+					asked = "staged restore"
 					response.Result = &pagebroker.Response_StagedRestoreDirectory{
 						StagedRestoreDirectory: &pagebroker.StagedRestoreDirectory{ImageDirectory: &staging},
 					}
 				case request.GetCommit() != nil:
+					asked = "commit"
 					response.Result = &pagebroker.Response_CommitComplete{CommitComplete: &pagebroker.CommitComplete{}}
 				default:
+					asked = "abort"
 					response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
+				}
+				if requests != nil {
+					requests <- asked
 				}
 				err = replyPageBrokerTest(connection, request, response)
 			}
