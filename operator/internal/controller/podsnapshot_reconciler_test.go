@@ -511,6 +511,65 @@ func TestSnapshotReconciler_StoreIsReadAgainWhenTheContentIsAdopted(t *testing.T
 	assert.Nil(t, updated.Status.BoundPodSnapshotContentName, "adopted content is not bound without the read")
 }
 
+func TestSnapshotReconciler_LeftoverContentIsDroppedWhenItsStoreStartsTerminating(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	store := readyStore("default")
+	store.Finalizers = []string{SnapshotStoreProtectionFinalizer}
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), store))
+	live := r.NonCacheReadClient
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("the API server is unavailable")
+		},
+	}).Build()
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}}
+	_, err := r.Reconcile(context.Background(), request)
+	require.ErrorContains(t, err, "re-read SnapshotStore")
+	r.NonCacheReadClient = live
+	require.NoError(t, r.Delete(context.Background(), store))
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
+	assert.True(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	contents := &snapshotv1alpha1.PodSnapshotContentList{}
+	require.NoError(t, r.List(context.Background(), contents))
+	require.Len(t, contents.Items, 1)
+	assert.False(t, contents.Items[0].DeletionTimestamp.IsZero(), "the leftover content is being deleted")
+}
+
+func TestSnapshotReconciler_LeftoverContentIsKeptWhileItsStoreIsOnlyNotReady(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	store := readyStore("default")
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), store))
+	live := r.NonCacheReadClient
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("the API server is unavailable")
+		},
+	}).Build()
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}}
+	_, err := r.Reconcile(context.Background(), request)
+	require.ErrorContains(t, err, "re-read SnapshotStore")
+	r.NonCacheReadClient = live
+	current := &snapshotv1alpha1.SnapshotStore{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: "default"}, current))
+	current.Status.Conditions[0].Status = metav1.ConditionFalse
+	require.NoError(t, r.Update(context.Background(), current))
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	assert.Equal(t, ReasonStoreNotReady, readyReasonOf(t, r, snap.Name))
+	contents := &snapshotv1alpha1.PodSnapshotContentList{}
+	require.NoError(t, r.List(context.Background(), contents))
+	require.Len(t, contents.Items, 1)
+	assert.True(t, contents.Items[0].DeletionTimestamp.IsZero())
+}
+
 func TestSnapshotReconciler_StoreChangeWakesOnlyTheSnapshotsWaitingForIt(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	unnamed := makeSnapshotForReconcile()

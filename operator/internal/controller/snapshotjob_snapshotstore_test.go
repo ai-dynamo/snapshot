@@ -14,6 +14,8 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -119,6 +121,25 @@ func TestSnapshotJobFailsForAStoreThatIsTerminating(t *testing.T) {
 	assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, failed.Reason)
 	assert.Contains(t, failed.Message, ReasonStoreTerminating)
 	assert.Zero(t, sourceJobCount(t, r))
+}
+
+func TestSnapshotJobContinuesWithASourceJobTheCacheDoesNotShowWhenTheStoreIsTerminating(t *testing.T) {
+	terminating := readyStore("default")
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
+	sj := minimalSnapshotJob()
+	scheme := snapshotJobReconcilerScheme()
+	r := bindingJobReconciler(makeSnapshotJobReconciler(scheme, sj, terminating))
+	job, err := buildSourceJob(sj, r.SourcePodSeccompProfile)
+	require.NoError(t, err)
+	require.NoError(t, controllerutil.SetControllerReference(sj, job, scheme))
+	job.UID = "source-job-uid"
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(scheme).WithObjects(job).Build()
+
+	updated := snapshotJobAfterReconcile(t, r, sj)
+
+	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated), "the source Job exists, so the job is not failed for its store")
+	assert.EqualValues(t, "source-job-uid", updated.Status.SourceJobUID)
 }
 
 func TestSnapshotJobUsesTheStoreItsTemplateNames(t *testing.T) {
