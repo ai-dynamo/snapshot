@@ -111,11 +111,12 @@ cat <<'EOF'
 }
 
 func TestReadGPUFabricSaysWhyNvidiaSMIFailed(t *testing.T) {
-	// An nvidia-smi older than the fabric fields.
-	installFakeNvidiaSMI(t, `echo 'Field "fabric.state" is not a valid field to query.'; echo; exit 2`)
+	// What nvidia-smi prints, on stdout, when it knows none of the GPUs asked
+	// for, as for a GPU that is no longer on the node.
+	installFakeNvidiaSMI(t, `echo 'No devices were found'; exit 6`)
 
-	_, err := ReadGPUFabric(context.Background(), []string{"GPU-a"})
-	require.EqualError(t, err, "nvidia-smi "+fabricQuery+`: exit status 2: Field "fabric.state" is not a valid field to query.`)
+	_, err := ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-0000-0000-000000000000"})
+	require.EqualError(t, err, "nvidia-smi "+fabricQuery+": exit status 6: No devices were found")
 }
 
 func installFakeNvidiaSMI(t *testing.T, body string) {
