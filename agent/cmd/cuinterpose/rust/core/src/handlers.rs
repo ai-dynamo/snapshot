@@ -262,19 +262,22 @@ pub fn cuMemExportToShareableHandle(
 
 pub fn cuMemImportFromShareableHandle(
     out: *mut u64,
-    fd: *mut c_void,
+    shareable_handle: *mut c_void,
     kind: CUmemAllocationHandleType,
 ) -> Result<()> {
     if out.is_null() {
         return Err(Error::from(CUDA_ERROR_INVALID_VALUE));
     }
     if kind == fabric::FABRIC {
-        if fd.is_null() {
+        if shareable_handle.is_null() {
             return Err(Error::from(CUDA_ERROR_INVALID_VALUE));
         }
         // For FABRIC the shareable handle argument points to the handle's bytes.
-        let handle =
-            FabricHandle(unsafe { fd.cast::<[u8; FABRIC_HANDLE_BYTES]>().read_unaligned() });
+        let handle = FabricHandle(unsafe {
+            shareable_handle
+                .cast::<[u8; FABRIC_HANDLE_BYTES]>()
+                .read_unaligned()
+        });
         let (_state, imported) = fabric::import(active()?, handle)?;
         unsafe { out.write(imported) };
         return Ok(());
@@ -282,12 +285,15 @@ pub fn cuMemImportFromShareableHandle(
     if kind != POSIX {
         return Err(CUDA_ERROR_NOT_SUPPORTED.into());
     }
+    // For POSIX the shareable handle argument carries the FD value itself.
     let Some(reference) =
-        sharing::decode(fd as isize as i32).map_err(|_| CUDA_ERROR_INVALID_HANDLE)?
+        sharing::decode(shareable_handle as isize as i32).map_err(|_| CUDA_ERROR_INVALID_HANDLE)?
     else {
         let mut state = active()?;
         let mut driver = 0;
-        unsafe { crate::driver::cuMemImportFromShareableHandle(&mut driver, fd, kind) }?;
+        unsafe {
+            crate::driver::cuMemImportFromShareableHandle(&mut driver, shareable_handle, kind)
+        }?;
         let driver = runtime::must_complete(VirtualAllocationHandle::from_driver(driver));
         *state.foreign_handles.entry(driver).or_default() += 1;
         unsafe { out.write(driver) };
