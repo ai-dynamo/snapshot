@@ -100,21 +100,22 @@ component is described in detail in [Design Details](#design-details).
 
 1. The administrator creates a policy that selects a snapshot and a group of
    nodes.
-2. The agent on each selected node lists the copy as `Pending` in the cache
-   status object of its node.
-3. The coordinator, a controller in the Snapshot operator, sees the `Pending`
-   copies of all nodes. It lets a limited number of nodes fill at the same
-   time. For each of them, it writes the source of the copy into the cache
-   status object of the node.
-4. The agent sees the source and asks PageBroker to fill the copy.
-5. PageBroker downloads the snapshot from the snapshot store into a temporary
+2. The coordinator, a controller in the Snapshot operator, works out which
+   copies each node should hold. It writes that list into the cache status
+   object of each node.
+3. The agent on the node sees the list and lists the copy as `Pending`.
+4. The coordinator lets a limited number of nodes fill at the same time. For
+   each of them, it writes the source of the copy into the cache status
+   object of the node.
+5. The agent sees the source and asks PageBroker to fill the copy.
+6. PageBroker downloads the snapshot from the snapshot store into a temporary
    directory, checks the files, and moves the directory into the node cache.
-6. The agent lists the copy as `Ready`. The coordinator lets the next node
+7. The agent lists the copy as `Ready`. The coordinator lets the next node
    fill.
-7. A restore on the node reads the copy. A restore that starts before step 6
+8. A restore on the node reads the copy. A restore that starts before step 7
    reads the snapshot store and does not wait.
 
-Illustration I1 shows steps 1 to 6.
+Illustration I1 shows steps 1 to 7.
 
 ```mermaid
 sequenceDiagram
@@ -125,24 +126,25 @@ sequenceDiagram
     participant PB as PageBroker
     end
     participant Store as Snapshot store
-    Admin->>Agent: 1. Policy selects the snapshot and the node
-    Agent->>Coord: 2. Cache status: copy is Pending
-    Coord->>Agent: 3. Cache status: fill from the store
-    Agent->>PB: 4. Fill the copy
-    Store->>PB: 5. Snapshot files
-    PB->>Agent: 5. Copy is in the node cache
-    Agent->>Coord: 6. Cache status: copy is Ready
+    Admin->>Coord: 1. Policy selects the snapshot and the nodes
+    Coord->>Agent: 2. Cache status: the copies this node should hold
+    Agent->>Coord: 3. Cache status: copy is Pending
+    Coord->>Agent: 4. Cache status: fill from the store
+    Agent->>PB: 5. Fill the copy
+    Store->>PB: 6. Snapshot files
+    PB->>Agent: 6. Copy is in the node cache
+    Agent->>Coord: 7. Cache status: copy is Ready
 ```
 
 *I1: One copy, from the policy to `Ready`.*
 
 The administrator, the agent, and the coordinator do not call each other.
-They read and write the policy and the cache status objects. The agent reads
-the policy. The coordinator reads only the cache status objects.
+They read and write the policy and the cache status objects. The coordinator
+reads the policy. The agent reads only the cache status object of its node.
 
-Later, the agent removes the copy when the snapshot is deleted or when no
-policy selects it for the node. The agent first waits for the restores that
-read the copy.
+Later, the coordinator takes the copy off the list when the snapshot is
+deleted or when no policy selects it for the node. The agent then removes
+the copy. It first waits for the restores that read it.
 
 The node cache stays optional. Without a policy, no node fills a copy, and
 restores behave as SNEP-1001 describes.
@@ -179,11 +181,13 @@ Pods on its own node only.
 
 Four components change:
 
-- **Node agent:** decides which copies its node needs, starts fills and
-  removals, and writes the cache status of its node. It no longer selects a
-  copy that is being removed as a restore source.
+- **Node agent:** follows the list of copies that the coordinator writes for
+  its node, starts fills and removals, and writes the cache status of its
+  node. It no longer selects a copy that is being removed as a restore
+  source.
 - **PageBroker:** fills and deletes copies. Today it only reads them.
-- **Operator:** gains the coordinator.
+- **Operator:** gains the coordinator, which decides which copies each node
+  holds and when a node may fill.
 - **Snapshot API and Helm chart:** add two kinds, three Helm values, and
   permissions ([API](#api)).
 
@@ -193,18 +197,30 @@ do not change.
 ### Selecting Copies
 
 A node needs a copy of a snapshot when at least one policy selects both the
-node and the snapshot. Each agent decides this for its own node.
+node and the snapshot. The coordinator decides this for every node, and
+writes the result into `spec.snapshots` of the cache status object of each
+node.
 
 A policy selects a `PodSnapshot` by name or by labels. The copy is a copy of the
 `PodSnapshotContent` that `status.boundSnapshotContentName` of that
-`PodSnapshot` names. The agent lists the copy only when that
+`PodSnapshot` names. The coordinator lists the copy only when that
 `PodSnapshotContent` has a `Ready` condition with status `"True"` and no
 deletion timestamp.
 
-The agent watches the policies, its Node, the `PodSnapshot` objects, and the
-`PodSnapshotContent` objects. It decides again when one of them changes and
-when it starts. A snapshot or a node that is added later is therefore
-selected without a policy change.
+The coordinator watches the policies, the Nodes, the `PodSnapshot` objects,
+and the `PodSnapshotContent` objects. It decides again when one of them
+changes and when it starts. A snapshot or a node that is added later is
+therefore selected without a policy change. A node takes part when its agent
+has created the cache status object.
+
+The agent watches only the cache status object of its own node. It lists a
+copy that is in `spec.snapshots` as `Pending`, and removes a copy that is no
+longer there.
+
+The coordinator changes the list of a node only after it has read all
+policies, snapshots, and Nodes. If it cannot, it changes nothing. While the
+operator is down, no copy is added or removed. Existing copies and restores
+are not affected.
 
 A copy on a node is managed or manual, never both:
 
@@ -220,10 +236,10 @@ by hand for a snapshot that a policy selects, the fill fails.
 
 ### Fill Queue
 
-The cache status objects are the queue. The coordinator keeps no state of its
-own.
+The cache status objects are the queue. The coordinator keeps no state
+outside the API objects.
 
-1. The agent lists a selected copy as `Pending`.
+1. The agent lists a copy from `spec.snapshots` as `Pending`.
 2. The coordinator counts the nodes that have a source in their cache status
    object. While the count is below the limit, it writes a source for one
    `Pending` copy of a node that has none. The order between waiting nodes is
@@ -246,15 +262,15 @@ Illustration I2 shows the states of one copy.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Pending: a policy selects the copy
+    [*] --> Pending: the coordinator lists the copy
     Pending --> Filling: the coordinator writes a source
     Filling --> Ready: the copy is in the node cache
     Filling --> Failed: size limit, or three failed attempts
     Filling --> Pending: the fill is cancelled or interrupted
     Ready --> Pending: the copy is missing from the disk
-    Ready --> Removing: not selected, or snapshot deleted
+    Ready --> Removing: the copy is off the list
     Removing --> [*]: the copy is deleted
-    Failed --> [*]: not selected, or snapshot deleted
+    Failed --> [*]: the copy is off the list
 ```
 
 *I2: The states of one copy.*
@@ -263,8 +279,9 @@ stateDiagram-v2
 
 One fill follows these steps:
 
-1. The agent asks PageBroker to fill the copy. The request names the
-   `PodSnapshotContent` UID and its storage binding, and no path.
+1. The agent reads the `PodSnapshotContent` that the entry names, and asks
+   PageBroker to fill the copy. The request names the `PodSnapshotContent`
+   UID and its storage binding, and no path.
 2. PageBroker reads the list of files and their sizes. With an S3 store, the
    list is the `index.json` of the snapshot. With a PVC store, PageBroker
    lists the snapshot directory.
@@ -276,8 +293,8 @@ One fill follows these steps:
    fill does not grow with the size of the copy.
 5. PageBroker checks that every listed file is present with the listed size,
    and writes the data to the disk.
-6. The agent checks that the copy is still selected, that the
-   `PodSnapshotContent` is still Ready, and that the source is still there.
+6. The agent checks that the copy is still in `spec.snapshots` and that the
+   source is still there.
 7. PageBroker renames the directory to its path under `artifacts/`. It never
    replaces an existing copy.
 8. The agent sets the copy to `Ready`.
@@ -313,14 +330,17 @@ the first failure and five minutes after the second. These rules apply:
 
 ### Removal
 
-The agent removes a listed copy in two cases:
+The coordinator takes a copy off `spec.snapshots` in two cases:
 
 - The `PodSnapshotContent` of the copy no longer exists.
 - No policy selects the snapshot for the node.
 
+The agent then removes the copy.
+
 One removal follows these steps:
 
-1. The agent sets the copy to `Removing`. From now on, the agent does not
+1. The agent sees that the copy is no longer in `spec.snapshots`, and sets
+   it to `Removing`. From now on, the agent does not
    select the copy for a new restore. New restores read the snapshot store.
 2. The agent waits for the restores that already selected the copy. It holds
    a restore in this list from the choice of the source until the restore
@@ -332,7 +352,7 @@ Illustration I3 shows the decision and the steps.
 
 ```mermaid
 flowchart TD
-    A{"Snapshot exists, and a<br/>policy selects it for the node?"} -->|Yes or unknown| K["Keep the copy"]
+    A{"Copy is still in<br/>spec.snapshots?"} -->|Yes or unknown| K["Keep the copy"]
     A -->|No| R["Set the copy to Removing.<br/>New restores read the snapshot store"]
     R --> U{"A restore on the node<br/>still reads the copy?"}
     U -->|Yes| W["Wait"]
@@ -342,8 +362,10 @@ flowchart TD
 
 *I3: The removal of one copy.*
 
-The agent removes a copy only when it can read the policies, its Node, and
-the `PodSnapshotContent` objects. When it cannot, it removes nothing.
+The agent removes a copy only when it can read the cache status object of
+its node. When it cannot, it removes nothing. The coordinator's rule in
+[Selecting Copies](#selecting-copies) keeps a list from being emptied by
+mistake.
 
 A fill of a copy that is no longer wanted is cancelled.
 
@@ -366,12 +388,13 @@ scans the disk at other times.
   PageBroker to delete it.
 - **PageBroker restart:** A fill that was running is interrupted and returns
   to `Pending`.
-- **Coordinator restart:** The coordinator reads the cache status objects and
-  continues. Until then, waiting nodes wait and restores read the snapshot
+- **Coordinator restart:** The coordinator reads the policies, snapshots,
+  Nodes, and cache status objects again and continues. Until then, no copy
+  is added or removed, waiting nodes wait, and restores read the snapshot
   store.
 - **Node offline:** The coordinator removes the source of the node, as
   described in [Fill Queue](#fill-queue). The cache status object keeps its
-  last content. Kubernetes deletes the object when the Node object is
+  last content. The coordinator deletes the object when the Node object is
   deleted.
 - **Full disk:** A fill that cannot write fails and counts as an attempt.
 - **Copy deleted by hand:** The copy stays listed as `Ready` until the agent
@@ -423,9 +446,9 @@ Policies add up and never conflict. The label `kubernetes.io/hostname`
 selects one node. A policy can change after it is created.
 
 **`SnapshotNodeCache`.** This is the cache status object. Short name:
-`snapnodecache`. Each agent creates one, with the name of its Node and an
-owner reference to that Node. The coordinator writes `spec`. The agent writes
-`status`, through the status subresource. Administrators read it.
+`snapnodecache`. Each agent creates one, with the name of its Node. The
+coordinator writes `spec`. The agent writes `status`, through the status
+subresource. Administrators read it.
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -433,6 +456,19 @@ kind: SnapshotNodeCache
 metadata:
   name: node-17
 spec:
+  snapshots:
+    - namespace: team-a
+      name: llm-base
+      contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
+      contentName: snapcontent-5f0c0f8e
+    - namespace: team-a
+      name: llm-large
+      contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
+      contentName: snapcontent-3c9e2b74
+    - namespace: team-b
+      name: llm-warm
+      contentUID: 9a1d7c42-6e2f-4d0b-8a37-0c5b6e4f2d90
+      contentName: snapcontent-9a1d7c42
   sources:
     - contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       from: Store
@@ -463,6 +499,11 @@ status:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
+| `spec.snapshots` | list, at most 500 entries | The copies that the node should hold. |
+| `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot`. |
+| `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
+| `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The agent reads it to fill the copy. |
+| `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
 | `spec.sources` | list, at most 1 entry | The copies that the node may fill now. |
 | `spec.sources[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.sources[].from` | enum, required | Where the copy comes from. The only value is `Store`. |
@@ -477,7 +518,6 @@ status:
 | `status.snapshots[].message` | string | The last failure, in words. |
 | `status.snapshots[].attempts` | integer | Failed attempts, 0 to 3. |
 | `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill starts. |
-| `status.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
 
 `kubectl get snapshotnodecache` shows the name, `used`, `maxSize`, and the
 age.
@@ -504,12 +544,11 @@ except where another group is named:
 
 | ClusterRole | Resource | Verbs |
 | --- | --- | --- |
-| Agent | `snapshotcachepolicies` | `get`, `list`, `watch` |
 | Agent | `snapshotnodecaches` | `get`, `list`, `watch`, `create` |
 | Agent | `snapshotnodecaches/status` | `update`, `patch` |
-| Agent | `podsnapshots` | adds `list`, `watch` to `get` |
-| Agent | `nodes` (core group) | `get`, `list`, `watch` |
-| Operator | `snapshotnodecaches` | `get`, `list`, `watch`, `update`, `patch` |
+| Operator | `snapshotcachepolicies` | `get`, `list`, `watch` |
+| Operator | `snapshotnodecaches` | `get`, `list`, `watch`, `update`, `patch`, `delete` |
+| Operator | `nodes` (core group) | `get`, `list`, `watch` |
 
 The chart gives administrators no role. The cluster administrator grants
 write access to `SnapshotCachePolicy`.
@@ -527,7 +566,9 @@ These security rules apply:
   read access to it as for `PodSnapshotContent`.
 - **Agent permissions:** Kubernetes permissions apply to a kind, not to one
   object. Each agent writes only the object of its own node, but its
-  permissions cover the objects of all nodes. This limit is accepted.
+  permissions cover the objects of all nodes. This limit is accepted. The
+  proposal gives an agent no new permission to read policies, `PodSnapshot`
+  objects, or Nodes.
 - **File operations:** PageBroker writes only under `.fill/` and
   `artifacts/` in the node cache, and receives identities, not paths. A
   deletion does not follow symbolic links.
@@ -557,6 +598,10 @@ Each node has one cache status object. Its agent writes it when a state
 changes, and once a minute while the node fills. With the default limit, at
 most two nodes do that at a time.
 
+The coordinator is the only component that watches the policies and all
+snapshots. Each agent adds one watch, on the cache status object of its own
+node.
+
 ### Monitoring
 
 The cache status object of a node shows its copies ([API](#api)). The agent
@@ -581,9 +626,9 @@ the snapshot store: the copy is being removed.
 
 ### Test Plan
 
-**Unit.** Agent tests cover the selection of copies, the fill and retry
-decisions, and the removal decision. Operator tests cover the coordinator
-under the limit. Chart tests cover the new values, the mount, and the
+**Unit.** Operator tests cover the selection of copies and the coordinator
+under the limit. Agent tests cover the fill and retry decisions and the
+removal decision. Chart tests cover the new values, the mount, and the
 permissions.
 
 **End to end.** The existing suite gains two scenarios, for a PVC store and
@@ -612,6 +657,10 @@ for an S3 store:
 - **No coordinator:** Each agent could fill as soon as a policy selects a
   copy. Nothing would then limit the load on the snapshot store across
   nodes.
+- **Each agent selects its own copies:** Every agent would watch the
+  policies and all snapshots in the cluster, and would need permission to
+  read them. The operator already watches the snapshots, so the coordinator
+  does the selection once.
 - **One status object for each copy:** It makes each object small. It also
   adds one object for each snapshot on each node. One object for each node
   is enough up to 500 copies on a node.
