@@ -155,7 +155,7 @@ func TestSnapshotStoreControllerAgainstAnAPIServer(t *testing.T) {
 		require.Eventually(t, func() bool {
 			err := cl.Get(ctx, types.NamespacedName{Name: "z-copy"}, &snapshotv1alpha1.SnapshotStore{})
 			return apierrors.IsNotFound(err)
-		}, 2*storeEventually, storeTick)
+		}, storeEventually, storeTick)
 	})
 }
 
