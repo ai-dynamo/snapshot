@@ -203,9 +203,12 @@ impl Relay<'_> {
                 // Inspect does not freeze registries, but the application stops changing
                 // them before preparation. The inspected topology names the creator's kind
                 // of each FABRIC import of unknown kind, which BeginCheckpoint classifies.
-                let (pods, _) = self.records(Command::Inspect)?;
-                let inspected = Topology::validate(&pods, Membership::Alone)?;
-                let imports = per_process(&pods, |process| inspected.imports(process));
+                // Only those kinds outlive the inspection.
+                let imports = {
+                    let (pods, _) = self.records(Command::Inspect)?;
+                    let inspected = Topology::validate(&pods, Membership::Alone)?;
+                    per_process(&pods, |process| inspected.imports(process))
+                };
                 // The topology is validated again after BeginCheckpoint freezes registries,
                 // not GPU work. From here preparation is fail-stop: callers must abandon
                 // the checkpoint and every source process.
@@ -231,6 +234,9 @@ impl Relay<'_> {
                         .collect::<Vec<_>>()
                 );
                 Topology::validate(&current, Membership::Alone)?;
+                // The current records are only validated. The saved records drive the
+                // restore.
+                drop(current);
                 let topology = Topology::validate(&saved, Membership::Alone)?;
                 // Importers need the FABRIC handles that creators export in the step
                 // before, in any Pod.
