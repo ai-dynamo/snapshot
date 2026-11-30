@@ -53,7 +53,8 @@ struct Arguments {
     processes: Vec<NamespacePid>,
     /// The agent's end of the attempt's session, inherited from the agent. Without it, the
     /// Pod runs alone.
-    #[arg(long, requires_all = ["rank", "relay_ranks", "deadline"])]
+    #[arg(long, requires_all = ["rank", "relay_ranks", "deadline"],
+          value_parser = clap::value_parser!(i32).range(0..))]
     session_fd: Option<i32>,
     /// This Pod's rank in the group.
     #[arg(long, requires = "session_fd")]
@@ -62,8 +63,18 @@ struct Arguments {
     #[arg(long, requires = "session_fd", value_delimiter = ',')]
     relay_ranks: Vec<group::Rank>,
     /// The attempt's deadline in seconds since the Unix epoch.
-    #[arg(long, requires = "session_fd")]
-    deadline: Option<u64>,
+    #[arg(long, requires = "session_fd", value_parser = parse_deadline)]
+    deadline: Option<SystemTime>,
+}
+
+/// The time that `--deadline` names. A relay waits up to `relay::END_WAIT` past it, so
+/// that time must fit the system clock too.
+fn parse_deadline(value: &str) -> Result<SystemTime, String> {
+    let seconds = value.parse::<u64>().map_err(|error| error.to_string())?;
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .filter(|deadline| deadline.checked_add(relay::END_WAIT).is_some())
+        .ok_or_else(|| "out of range for the system clock".to_owned())
 }
 
 impl Arguments {
@@ -76,8 +87,7 @@ impl Arguments {
         let mut group = relay::Group {
             rank: self.rank.context(required)?,
             relays: self.relay_ranks.clone(),
-            deadline: SystemTime::UNIX_EPOCH
-                + Duration::from_secs(self.deadline.context(required)?),
+            deadline: self.deadline.context(required)?,
         };
         group.check()?;
         Ok(Some((fd, group)))
