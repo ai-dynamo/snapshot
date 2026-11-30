@@ -103,6 +103,38 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	}
 }
 
+func TestPodGroupMemberSourceMatches(t *testing.T) {
+	source := PodReference{Name: "worker", UID: "worker-uid", Containers: []string{"main"}}
+	otherUID := source
+	otherUID.UID = "replacement-uid"
+	noUID := source
+	noUID.UID = ""
+	otherName := source
+	otherName.Name = "other-worker"
+	otherContainer := source
+	otherContainer.Containers = []string{"sidecar"}
+
+	for _, tc := range []struct {
+		name           string
+		member, pinned PodReference
+		want           bool
+	}{
+		{"equal references", source, source, true},
+		{"named UID differs", source, otherUID, false},
+		{"named UID and no pin", source, noUID, false},
+		{"no named UID with a pin", noUID, source, true},
+		{"no named UID and no pin", noUID, noUID, false},
+		{"another name", source, otherName, false},
+		{"other containers", source, otherContainer, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := PodGroupMemberSourceMatches(tc.member, tc.pinned); got != tc.want {
+				t.Fatalf("PodGroupMemberSourceMatches(%+v, %+v) = %t, want %t", tc.member, tc.pinned, got, tc.want)
+			}
+		})
+	}
+}
+
 // PodGroupMemberTemplate hands these settings to every member of a
 // PodGroupSnapshot. The two types decide what Snapshot does to a member, and
 // when; the probe, handler and action types only refine how, so they stay out.

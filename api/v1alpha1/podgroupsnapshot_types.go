@@ -3,7 +3,11 @@
 
 package v1alpha1
 
-import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+import (
+	"slices"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
 
 // PodGroupSnapshotSpec defines the desired state of PodGroupSnapshot: the Pods
 // that are checkpointed together, in rank order. The API server checks its
@@ -64,6 +68,15 @@ type PodGroupSnapshotMember struct {
 	// group's checkpoint and restore.
 	// +optional
 	PodSnapshotTemplate *PodGroupMemberTemplate `json:"podSnapshotTemplate,omitempty"`
+}
+
+// PodGroupMemberSourceMatches is the shared source check for the operator
+// and agent. A member's PodSnapshot or PodSnapshotContent must match the
+// declared Pod name and containers. Its pinned UID must be set and must
+// match the declared UID when one is supplied.
+func PodGroupMemberSourceMatches(member, pinned PodReference) bool {
+	return member.Name == pinned.Name && slices.Equal(member.Containers, pinned.Containers) &&
+		pinned.UID != "" && (member.UID == "" || member.UID == pinned.UID)
 }
 
 // PodGroupMemberTemplate holds a member's container settings. Labels and
