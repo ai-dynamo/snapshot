@@ -15,7 +15,7 @@ use cuinterpose_protocol::{
     self as protocol, FabricReplacement, ImportKind, Manifest, NamespacePid, Operation, Record,
     Reply, Request, Response,
 };
-use group::{GroupPid, HandleTable, Topology};
+use group::{GroupPid, HandleTable, Membership, Topology};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -255,10 +255,10 @@ fn run() -> Result<()> {
     if args.inspect {
         // Preflight inspection does not freeze the registry, so preparation must
         // validate it again after BeginCheckpoint prevents application mutations.
-        Topology::validate(&group::alone(collect_records(
-            &peers,
-            RecordRequest::Inspect,
-        )?))?;
+        Topology::validate(
+            &group::alone(collect_records(&peers, RecordRequest::Inspect)?),
+            Membership::Alone,
+        )?;
         return Ok(());
     }
     let path = args
@@ -288,10 +288,10 @@ fn run() -> Result<()> {
     // Inspect does not freeze registries, but the application stops changing them before
     // preparation. The inspected topology names the creator's kind of each FABRIC import
     // of unknown kind, which BeginCheckpoint classifies.
-    let inspected = Topology::validate(&group::alone(collect_records(
-        &peers,
-        RecordRequest::Inspect,
-    )?))?;
+    let inspected = Topology::validate(
+        &group::alone(collect_records(&peers, RecordRequest::Inspect)?),
+        Membership::Alone,
+    )?;
     if args.prepare {
         let imports = peers
             .iter()
@@ -309,7 +309,7 @@ fn run() -> Result<()> {
             &peers,
             RecordRequest::BeginCheckpoint(&imports),
         )?);
-        let topology = Topology::validate(&participants)?;
+        let topology = Topology::validate(&participants, Membership::Alone)?;
         execute(&peers, &topology, |_| Operation::PrepareMulticast)?;
         execute(&peers, &topology, |pid| {
             let holder = GroupPid { rank: 0, pid };
@@ -325,7 +325,7 @@ fn run() -> Result<()> {
             .with_context(|| format!("publish checkpoint state {}", path.display()))?;
     } else {
         let saved = group::alone(expected);
-        let topology = Topology::validate(&saved)?;
+        let topology = Topology::validate(&saved, Membership::Alone)?;
         drop(inspected);
         // Importers need the FABRIC handles that creators export in the step before.
         let mut handles = HandleTable::default();
@@ -347,7 +347,12 @@ fn run() -> Result<()> {
         execute(&peers, &topology, |_| Operation::RestoreMulticastBindings)?;
         let participants = collect_records(&peers, RecordRequest::Inspect)
             .context("inspect restored participants")?;
-        group::verify_restored(&saved, &group::alone(participants), &handles)?;
+        group::verify_restored(
+            &saved,
+            &group::alone(participants),
+            &handles,
+            Membership::Alone,
+        )?;
     }
     Ok(())
 }
