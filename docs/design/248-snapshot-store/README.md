@@ -174,7 +174,7 @@ binding. See [Default store](#default-store).
 
 | Risk | What goes wrong | How the design handles it |
 | --- | --- | --- |
-| PVC not mounted | A PVC store names a claim that the agents cannot see. Checkpoints fail on every node. | The operator sets the store to `Ready=False` with reason `ClaimNotMounted` when the claim is not in its own `--pvc-claim-names` list. That list names the claims mounted on the operator and on the agents. To add a claim, the administrator changes that list and the mounts, which restarts both components; see [Configuration](#configuration). This is a documented limitation for this iteration. |
+| PVC not mounted | A PVC store names a claim that the agents cannot see. Checkpoints fail on every node. | The operator sets the store to `Ready=False` with reason `ClaimNotMounted` when the claim is neither the default claim at `/checkpoints` nor in its own `--pvc-claim-names` list. The list names the claims, besides the default claim, that are mounted on the operator and on the agents. To add a claim, the administrator changes that list and the mounts, which restarts both components; see [Configuration](#configuration). This is a documented limitation for this iteration. |
 | Agent without the claim | The store is `Ready`, because the operator's list has the claim, but one agent does not have the claim. That agent still runs the previous pod spec during a rolling upgrade, or the claim is missing on its node. | The agent maps `claimName` to a mount path from its own `config.yaml`. Before any I/O, the agent checks that the path is a mount point and not only an existing directory. The directory of a listed claim can exist with nothing mounted on it, because Kubernetes creates the directory inside the shared default claim when another pod mounts the claim there. A claim that the agent cannot map, or a path that is not a mount point, fails the operation with `StoreUnavailable`. Nothing is retried against another store. When the retry is implemented, the agent retries `StoreUnavailable`, and the operation succeeds when the node's agent has the mount. Until then, the operation fails and needs a new attempt. |
 | Listed claim cannot mount | A pod starts only when all its volumes mount. A listed claim that cannot mount keeps a restarted operator or agent pod from starting. That stops snapshots on every store that the pod serves, not only on the broken store. | Three things limit the damage. A claim that does not exist or is not bound is refused before any pod restarts; see [Configuration](#configuration). The agent DaemonSet replaces one pod at a time and stops at the first pod that cannot start, so the other nodes and the running operator continue to work. Kubernetes does not remove a claim while a pod mounts it. One case remains: the storage behind a working claim fails, and a pod then restarts. To recover, the administrator removes the claim from `storage.pvc.claimNames` and upgrades. The claim's stores change to `Ready=False` with `ClaimNotMounted`. Isolation per claim is out of scope for this iteration. |
 | Store edited after binding | The location fields change. Content bound to the old `storeID` reads or deletes in the wrong place. Or `reclaimPolicy` changes, and existing content loses data that it was meant to keep. | Location fields are immutable through Common Expression Language (CEL) rules, and the policy is frozen on the content at binding. Credentials and TLS settings stay editable, because they are not identity inputs. The agent and the maintenance code compare the store's `status.storeID` with the content's binding before any I/O, and refuse a mismatch. |
@@ -267,6 +267,8 @@ type S3StoreSpec struct {
     // A Secret in the Snapshot namespace holding a shared-credentials file.
     // Omitted: workload identity is used.
     CredentialsSecretRef *SecretKeyRef `json:"credentialsSecretRef,omitempty"`
+    // Absent means virtual.
+    // +kubebuilder:default=virtual
     // +kubebuilder:validation:Enum=virtual;path
     Addressing string `json:"addressing,omitempty"`
     // Required for an http:// endpoint; PageBroker refuses plain http otherwise.
@@ -375,7 +377,10 @@ type CheckpointStorageBinding struct {
    labels it `nvidia.com/snapshot-store=<name>`. The reconciler then reads
    the store again from the API server. If the store is terminating or gone,
    the reconciler deletes the new content and fails the snapshot with
-   `StoreTerminating`.
+   `StoreTerminating`. If the reconciler stops after it creates the content,
+   or the read or the delete fails, the next reconcile of the `PodSnapshot`
+   repeats this read. It deletes content that it created against a store that
+   is gone or terminating.
 5. The store reconciler removes the `nvidia.com/snapshotstore-protection`
    finalizer only when two conditions hold: the store is terminating, and no
    content references the store. Content references a store when it names the
@@ -471,7 +476,8 @@ clusters apart:
   `ArtifactTarget.origin`. PageBroker writes the record before the first object
   of every publication, when the file is absent. A publication that lands
   after cleanup therefore recreates the directory with its marker, and the
-  next sweep removes the directory, as SNEP-237 intends. The operator writes
+  next sweep removes the directory, as SNEP-237 intends. The window that
+  [Maintenance](#maintenance) describes is the one exception. The operator writes
   the same record at binding, so the directory is marked before any
   publication. The operator also writes the record for content bound before
   this proposal. The file is never changed once present. PageBroker publishes
@@ -552,7 +558,9 @@ kinds look the same on a claim. The artifact handle is the path of that
 directory relative to the store:
 `artifacts/<content UID>/containers/<container name>`. An S3 store uses the
 same form. The agent records the handle on the content and sends it back
-unchanged. The operator's cleanup removes `artifacts/<content UID>`, as today.
+unchanged. A deletion removes the handles recorded on the content. The next sweep
+removes what remains of `artifacts/<content UID>`, including `.origin`; see
+[Maintenance](#maintenance).
 
 For PVC, the agent maps `claimName` to a mount path: the default claim at
 `/checkpoints`, and each listed claim at `/checkpoints/.claims/<claimName>`.
@@ -598,7 +606,9 @@ Non-target artifacts are the files that a non-target container writes under
 do not follow the store. They stay on the default claim at `/checkpoints`,
 which the operator and every agent mount. The operator cleans them there,
 whatever store the job names. The value that names that claim is in
-[Configuration](#configuration).
+[Configuration](#configuration). An installation whose default store is S3
+mounts no claim at `/checkpoints`, so it has nowhere to keep them. Non-target
+artifacts are not supported there, even when the job names a PVC store.
 
 S3 payload restores do not use the S3 client cache. They go through the native
 restore engine, which holds one session per PageBroker process and reads its
@@ -627,11 +637,15 @@ bundle that PageBroker holds, because both restart on the same upgrade. An
 edit of the startup ConfigMap itself takes effect only after a restart of
 both, as today. The condition names the setting and the value that PageBroker
 runs with. The check is part of every reconcile, so a store becomes
-Ready after a restart that changes the settings. In an installation whose
-default store is a PVC, PageBroker starts with no S3 settings. That means
-virtual addressing and the system roots. An S3 store in such an installation
-must use those settings. A path-addressed store, or a store with a private
-CA, is refused with the same reason until restores run per store.
+Ready after a restart that changes the settings. The chart sets the
+addressing mode and the CA bundle of PageBroker from `storage.s3.addressing`
+and `storage.s3.caBundleConfigMapRef`, whatever `storage.type` is. An
+installation whose default store is a PVC can therefore set them, so that
+it can use S3 stores with path addressing or a private CA. Without them,
+PageBroker uses virtual addressing and the system roots, and an S3 store in
+the installation must use those settings. The S3 limits and the native reader
+settings of PageBroker also apply in every mode. See
+[Configuration](#configuration).
 
 #### Credential delivery
 
@@ -692,7 +706,9 @@ snapshot by creating the file by hand. That is the way to protect content
 bound before this proposal, whose empty policy means `Delete`. The presence of
 the file is what counts; the fields are informational. Otherwise, `Delete`
 removes only the handles recorded on the content, and skips, with a Warning
-event, a directory whose `.origin` names another cluster.
+event, a directory whose `.origin` names another cluster. The content is then
+gone, so the next sweep removes the rest of the directory, including
+`.origin`.
 
 Sweeps run per store and never cross stores. A sweep looks only inside
 `<location>/artifacts/`. A sweep deletes a directory only when all of these
@@ -767,17 +783,17 @@ storage:
 ```
 
 The contract has three parts: the operator's `--pvc-claim-names` flag, which
-names the claims that the operator can mark Ready; the claim list in the
-agent's `config.yaml`, which the agent maps to
+names the claims, besides the default claim, that the operator can mark
+Ready; the claim list in the agent's `config.yaml`, which the agent maps to
 `/checkpoints/.claims/<claimName>`; and the volume mounts at those paths on
 the operator pod and the agent pods. The chart sets all three from
 `storage.pvc.claimNames`. An installation that does not use the chart sets
 them the same way. A change to the list restarts both components, because
 mounts are fixed at pod start. One order matters: every agent and the operator
 must have the mount before a store names the claim. The operator marks a
-store Ready from its own list. A store created while agents still roll out
-therefore fails checkpoints on the nodes that lack the mount, until the retry
-lands. To add a claim, follow these steps: add the claim, upgrade, wait for
+store Ready from its own list and the default claim. A store created while
+agents still roll out therefore fails checkpoints on the nodes that lack the
+mount, until the retry lands. To add a claim, follow these steps: add the claim, upgrade, wait for
 the agent DaemonSet and the operator Deployment to finish rolling, and then
 create the store.
 
@@ -847,6 +863,14 @@ Secret. What changes is the delivery: the chart no longer mounts the S3
 Secret. The agent reads the Secret through the API and passes it per
 transaction. The CA ConfigMap stays mounted in PageBroker, because the native
 restore engine reads its CA bundle and addressing mode once, at start.
+
+In an installation whose default store is a PVC, `s3.addressing`,
+`caBundleConfigMapRef`, and `caBundleConfigMapKey` keep the same names and
+set the addressing mode and the CA bundle of PageBroker. They do not
+define a store, and `endpoint`, `region`, and `bucket` stay optional. A change
+restarts the operator and the agents. `allowHttp` stays a value of the default
+store, because each store sets its own `allowHTTP`. An installation that has
+set these values with a PVC today had them ignored, and they now apply.
 
 The chart renders these values into the operator's storage configuration
 file, which the operator reads through `--snapshot-storage-config`. The chart
@@ -963,14 +987,18 @@ touched.
   claim with a `subPath` beside `.claims/` is accepted. An S3 store whose
   addressing or CA bundle differs from the startup settings is
   `RestoreSettingsMismatch`, in an S3-default and in a PVC-default
-  installation, and becomes Ready when the settings change. With binding off,
-  the default store is created, and a request that names another store fails
+  installation, and becomes Ready when the settings change. In a PVC-default
+  installation, `storage.s3.addressing` and the CA bundle set the startup
+  settings. An absent `addressing` and `virtual` compare as equal. With
+  binding off, the default store is created, and a request that names another store fails
   with `StoreNotReady`. `.origin` is written at binding and for content bound
   earlier. Default resolution from the configured name, with the named store
   missing, and after the name changes. The default store is created only when
   no store exists, and `StoreValuesDiffer` fires when the values move. A job
   that names a missing store waits and proceeds when the store appears.
-  Terminating store, finalizer, `Retain`, and registry rebuild. A
+  A stop between the creation of the content and the re-read of the store is
+  retried, and the content is deleted when the store is gone. Terminating
+  store, finalizer, `Retain`, and registry rebuild. A
   `DuplicateStore` store is deletable while legacy content exists. The
   agent's Role lists only referenced Secrets and ConfigMaps, and has no Secret
   rule when no store references one.
@@ -992,7 +1020,8 @@ touched.
   UUID-named orphans whose `.origin` names this cluster, on S3 and on a PVC.
   Directories with the `.origin` of another cluster, with no `.origin`, or
   with `.retained` survive. A publication that lands after cleanup leaves a
-  directory with `.origin` that the next sweep removes. A content deletion
+  directory with `.origin` that the next sweep removes, except in the window
+  that Maintenance describes. A content deletion
   under `Delete` keeps a directory with `.retained`, and skips a directory
   that names another cluster. The data of a nested store survives the sweep
   of its parent.
