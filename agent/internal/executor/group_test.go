@@ -236,7 +236,7 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	}
 }
 
-func TestGroupCheckpointRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T) {
+func TestGroupCheckpointRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		recordErr error
@@ -271,7 +271,7 @@ func TestGroupCheckpointRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testin
 			}
 			req := CheckpointRequest{
 				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
-				Committed: func(context.Context) error {
+				RecordMemberStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
 				},
@@ -287,7 +287,7 @@ func TestGroupCheckpointRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testin
 	}
 }
 
-func TestGroupRestoreRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T) {
+func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		recordErr error
@@ -320,7 +320,7 @@ func TestGroupRestoreRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T
 			req := RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
-				Committed: func(context.Context) error {
+				RecordMemberStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
 				},
@@ -375,12 +375,12 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 			}
-			committed := make(chan struct{})
+			started := make(chan struct{})
 			req := CheckpointRequest{
 				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
-				Committed: func(context.Context) error {
+				RecordMemberStarted: func(context.Context) error {
 					steps <- "record"
-					close(committed)
+					close(started)
 					return nil
 				},
 			}
@@ -391,7 +391,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 				_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
 			}()
 
-			holdPeer(t, committed, returned, letGo)
+			holdPeer(t, started, returned, letGo)
 			<-returned
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
