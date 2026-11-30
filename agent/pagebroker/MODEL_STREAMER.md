@@ -38,6 +38,7 @@ This example illustrates the schema, not recommended performance settings:
 {
   "restoreBatchBytes": 10000000000,
   "restorePreparationSlots": 3,
+  "restorePreallocate": true,
   "readChunkBytes": 8388608,
   "processGroupSize": 1,
   "s3Reader": {
@@ -60,6 +61,7 @@ Native variable names below omit the common `RUNAI_STREAMER_` prefix.
 | --- | --- | --- |
 | `restoreBatchBytes` | PageBroker batch/admission budget; no native variable | Positive unsigned 64-bit integer in bytes; default 10000000000 (10 GB) |
 | `restorePreparationSlots` | PageBroker preparation capacity; no native variable | Integer, 1–20; default 3 |
+| `restorePreallocate` | PageBroker staging-file reservation; no native variable | JSON boolean; default `true` |
 | `readChunkBytes` | `CHUNK_BYTESIZE` | Integer, 2 MiB–1 GiB; native S3 reads floor it to 5 MiB |
 | `processGroupSize` | `PROCESS_GROUP_SIZE` | Positive unsigned 32-bit integer |
 | `s3Reader.concurrency` | `OBJ_CONCURRENCY` | Integer, 1–1024 |
@@ -79,8 +81,8 @@ are not accepted by this contract; omit a field/variable to use its fallback.
 
 ## Precedence and compatibility
 
-`restoreBatchBytes` and `restorePreparationSlots` are PageBroker settings with
-no environment fallback.
+`restoreBatchBytes`, `restorePreparationSlots` and `restorePreallocate` are
+PageBroker settings with no environment fallback.
 For each native tuning field: JSON overrides its native environment variable, then
 PageBroker's existing S3 fallback applies where defined, otherwise the library
 uses its default. The legacy `RUNAI_STREAMER_CONCURRENCY` supplies object-storage
@@ -122,7 +124,16 @@ Neither limit is per restore:
   stores. A restore that finds no free slot waits for a batch to finish. A
   file larger than a batch is one batch.
 
-Configure both under `pageBroker.transferEngine.modelStreamer` in Helm values
+`restorePreallocate` controls how a restore creates each staging file. With
+`true` (default), PageBroker reserves the whole file with `posix_fallocate`
+before the reader writes it, so a full staging volume fails the restore with
+`ENOSPC` instead of `SIGBUS`. Reservation runs in the one thread that prepares
+batches; on tmpfs it zeroes every page, so a large checkpoint waits for it
+before its files download. With `false`, PageBroker only sizes each file, and
+the reader threads allocate pages as they write. Set `false` only when the
+staging volume can hold `stagingBytes`, which bounds every staged checkpoint.
+
+Configure these under `pageBroker.transferEngine.modelStreamer` in Helm values
 or through the tuning JSON above. Changes require a PageBroker restart.
 The staging volume must hold the entire snapshot regardless of these settings.
 
