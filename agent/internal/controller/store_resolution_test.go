@@ -142,7 +142,7 @@ func TestBoundCheckpointSendsTheDirectoryOfItsPVCStore(t *testing.T) {
 	var got CheckpointParams
 	w := &NodeController{
 		config:         &types.AgentConfig{},
-		resolveStoreFn: pvcStoreOn("team-a", "/prod"),
+		resolveStoreFn: pvcStoreOn("team-a", "prod"),
 		claims:         mountedClaims("/checkpoints", "/checkpoints/.claims/team-a"),
 		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			got = p
@@ -162,7 +162,7 @@ func TestBoundCheckpointStopsBeforeTheDumpWhenItsClaimIsNotMounted(t *testing.T)
 	dumped := false
 	w := &NodeController{
 		config:         &types.AgentConfig{},
-		resolveStoreFn: pvcStoreOn("team-a", "/"),
+		resolveStoreFn: pvcStoreOn("team-a", ""),
 		claims:         mountedClaims("/checkpoints"),
 		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			dumped = true
@@ -183,7 +183,7 @@ func TestBoundRestoreSendsTheDirectoryOfItsPVCStore(t *testing.T) {
 	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
 		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "handle"}},
 	}
-	w := &NodeController{resolveStoreFn: pvcStoreOn("snapshot-pvc", "/"), claims: mountedClaims("/checkpoints")}
+	w := &NodeController{resolveStoreFn: pvcStoreOn("snapshot-pvc", ""), claims: mountedClaims("/checkpoints")}
 
 	artifact, err := w.resolveBoundRestoreArtifact(&restoreTarget{SourceContainerName: "main"}, content)
 
