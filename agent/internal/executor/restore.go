@@ -394,8 +394,8 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if err != nil {
 			return RestoreResult{}, failStep(StepKeepPeerConnections, err)
 		}
-		// Lifting a hold that is gone succeeds, so this only acts when the
-		// restore fails before every member restored its sockets.
+		// This lifts the hold only when serve has not: when the restore fails
+		// before every member restored its sockets, or serve's lift failed.
 		defer kept.close()
 	}
 	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu, kept)

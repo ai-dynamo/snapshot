@@ -6,11 +6,14 @@ package executor
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 )
 
 // startKept serves a group member's peer sync socket with no connections to
@@ -165,6 +168,51 @@ func TestKeptConnectionsStopWhenTheirContextEnds(t *testing.T) {
 	cancel()
 	if err := await(t, k.served); err == nil {
 		t.Fatal("serve = nil, want an error once its context ended")
+	}
+}
+
+func TestKeptConnectionsLiftTheHoldUntilALiftSucceeds(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// barrierErr fails the wait for the other members, and liftErrs the
+		// lifts, in order.
+		barrierErr error
+		liftErrs   []error
+		wantLifts  int
+	}{
+		{name: "every member restored its sockets", wantLifts: 1},
+		{
+			name:       "the restore failed before every member restored its sockets",
+			barrierErr: errors.New("session failed"),
+			wantLifts:  1,
+		},
+		{name: "the first lift failed", liftErrs: []error{errors.New("netlink failed")}, wantLifts: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lifts := 0
+			original := liftHoldFunc
+			t.Cleanup(func() { liftHoldFunc = original })
+			liftHoldFunc = func(int, string) error {
+				lifts++
+				if lifts <= len(tc.liftErrs) {
+					return tc.liftErrs[lifts-1]
+				}
+				return nil
+			}
+			k := newTestKept(t, func(context.Context) error { return tc.barrierErr })
+			k.connections = []criu.TCPConnection{{
+				Local: netip.MustParseAddrPort("100.66.1.10:40000"), Remote: netip.MustParseAddrPort("100.66.2.20:6001"),
+			}}
+			k.start(context.Background())
+			_ = await(t, nsrestoreSide(k))
+			_ = k.wait(nil)
+
+			// As the restore does once nsrestore has exited.
+			k.close()
+			if lifts != tc.wantLifts {
+				t.Fatalf("the hold was lifted %d times, want %d", lifts, tc.wantLifts)
+			}
+		})
 	}
 }
 

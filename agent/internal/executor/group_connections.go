@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -21,6 +22,10 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/tcphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
+
+// liftHoldFunc is overridden in tests: tcphold.Lift changes the nftables of a
+// Pod's network namespace.
+var liftHoldFunc = tcphold.Lift
 
 // keptConnections is the agent's side of a group member's restore, which keeps
 // the member's TCP connections to the other members.
@@ -45,6 +50,9 @@ type keptConnections struct {
 	socketsRestored func(context.Context) error
 	pid             int
 	connections     []criu.TCPConnection
+	// lifted is set once a lift has removed the hold, after which there is
+	// nothing left to lift.
+	lifted atomic.Bool
 	// stopped is set when serve failed because its context ended, as when
 	// wait stops it once nsrestore has exited. Such a failure is not why
 	// nsrestore failed.
@@ -247,16 +255,23 @@ func (k *keptConnections) wait(nsrestoreErr error) error {
 	return errors.Join(keepErr, nsrestoreErr)
 }
 
-// lift removes the hold, if the member keeps any connection. Lifting a hold
-// that is gone succeeds, so lifting twice is harmless.
+// lift removes the hold, if the member keeps any connection and no lift has
+// removed it yet. Lifting a hold that is gone succeeds, so a lift that failed
+// can be tried again.
 func (k *keptConnections) lift() error {
-	if len(k.connections) == 0 {
+	if len(k.connections) == 0 || k.lifted.Load() {
 		return nil
 	}
-	return tcphold.Lift(k.pid, k.attempt)
+	if err := liftHoldFunc(k.pid, k.attempt); err != nil {
+		return err
+	}
+	k.lifted.Store(true)
+	return nil
 }
 
-// close lifts the hold and closes both ends of the peer sync socket.
+// close lifts the hold, unless serve has, and closes both ends of the peer
+// sync socket. The hold is still there when the restore failed before every
+// member restored its sockets, or when serve's lift failed.
 func (k *keptConnections) close() {
 	if err := k.lift(); err != nil {
 		k.log.Error(err, "Failed to lift the hold", "attempt", k.attempt)
