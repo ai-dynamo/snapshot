@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -32,8 +33,9 @@ import (
 // against connections. A copy refers to the same open socket, so setting the
 // option on it changes the restored socket.
 func RestoreKeepalive(hostPID int, connections []criu.TCPConnection) error {
-	want := keepaliveConnections(connections)
-	if len(want) == 0 {
+	missing := keepaliveConnections(connections)
+	expected := len(missing)
+	if expected == 0 {
 		return nil
 	}
 	namespace, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", hostPID))
@@ -55,24 +57,37 @@ func RestoreKeepalive(hostPID int, connections []criu.TCPConnection) error {
 		if ns, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", pid)); err != nil || ns != namespace {
 			continue
 		}
-		copyErr, err := restoreProcessKeepalive(pid, want, done)
+		copyErr, err := restoreProcessKeepalive(pid, missing, done)
 		if err != nil {
 			return err
 		}
-		copyErrs = append(copyErrs, copyErr)
+		if copyErr != nil {
+			copyErrs = append(copyErrs, copyErr)
+		}
 	}
-	if len(done) < len(want) {
-		return fmt.Errorf("found %d of the %d connections that had SO_KEEPALIVE: %w",
-			len(done), len(want), errors.Join(copyErrs...))
+	if len(missing) > 0 {
+		return keepaliveNotFound(expected, missing, copyErrs)
 	}
 	return nil
 }
 
-// restoreProcessKeepalive sets SO_KEEPALIVE on the sockets of pid that want
-// names and done does not, and records each socket it sets in done. It returns
-// the first socket it could not copy separately, since another process may
-// hold the same socket.
-func restoreProcessKeepalive(pid int, want keepaliveSet, done map[string]bool) (copyErr, err error) {
+// keepaliveNotFound reports the connections of missing, which no process
+// held, out of the expected ones, with the sockets that could not be copied,
+// if any, since one of them may be a missing connection.
+func keepaliveNotFound(expected int, missing keepaliveSet, copyErrs []error) error {
+	err := fmt.Errorf("found %d of the %d connections that had SO_KEEPALIVE, and not %s",
+		expected-len(missing), expected, missing)
+	if len(copyErrs) == 0 {
+		return err
+	}
+	return fmt.Errorf("%w, perhaps among the sockets it could not copy: %w", err, errors.Join(copyErrs...))
+}
+
+// restoreProcessKeepalive sets SO_KEEPALIVE on the sockets of pid that missing
+// names and done does not. It removes each of their connections from missing,
+// and records each socket in done. It returns the first socket it could not
+// copy separately, since another process may hold the same socket.
+func restoreProcessKeepalive(pid int, missing keepaliveSet, done map[string]bool) (copyErr, err error) {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	fds, err := os.ReadDir(dir)
 	if err != nil {
@@ -109,12 +124,13 @@ func restoreProcessKeepalive(pid int, want keepaliveSet, done map[string]bool) (
 			}
 			continue
 		}
-		if local, remote, ok := want.match(copied); ok {
+		if local, remote, ok := missing.match(copied); ok {
 			err = unix.SetsockoptInt(copied, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
 			if err != nil {
 				_ = unix.Close(copied)
 				return nil, fmt.Errorf("set SO_KEEPALIVE on %s to %s: %w", local, remote, err)
 			}
+			delete(missing, [2]netip.AddrPort{local, remote})
 			done[target] = true
 		}
 		_ = unix.Close(copied)
@@ -125,6 +141,24 @@ func restoreProcessKeepalive(pid int, want keepaliveSet, done map[string]bool) (
 // keepaliveSet holds the connections that had SO_KEEPALIVE at capture, by
 // their local and remote addresses.
 type keepaliveSet map[[2]netip.AddrPort]bool
+
+// maxNamedConnections bounds how many connections String names, so an error
+// stays short enough to read in a Pod's events.
+const maxNamedConnections = 8
+
+// String names the connections in s, in order, and counts those past
+// maxNamedConnections.
+func (s keepaliveSet) String() string {
+	names := make([]string, 0, len(s))
+	for c := range s {
+		names = append(names, c[0].String()+" to "+c[1].String())
+	}
+	slices.Sort(names)
+	if len(names) <= maxNamedConnections {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:maxNamedConnections], ", "), len(names)-maxNamedConnections)
+}
 
 func keepaliveConnections(connections []criu.TCPConnection) keepaliveSet {
 	set := make(keepaliveSet)

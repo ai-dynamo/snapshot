@@ -5,9 +5,12 @@ package tcphold
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -166,8 +169,73 @@ func TestRestoreKeepaliveReportsAConnectionItCannotFind(t *testing.T) {
 		Remote:    netip.MustParseAddrPort("10.1.4.22:6001"),
 		KeepAlive: true,
 	}
-	if err := RestoreKeepalive(os.Getpid(), []criu.TCPConnection{missing}); err == nil {
+	err := RestoreKeepalive(os.Getpid(), []criu.TCPConnection{missing})
+	if err == nil {
 		t.Fatal("RestoreKeepalive succeeded, want an error for a connection no process holds")
+	}
+	// Sockets of other processes it could not copy, if any, follow.
+	const want = "found 0 of the 1 connections that had SO_KEEPALIVE, and not 10.1.4.21:40000 to 10.1.4.22:6001"
+	if !strings.HasPrefix(err.Error(), want) || strings.Contains(err.Error(), "%!") {
+		t.Fatalf("RestoreKeepalive = %q, want %q", err, want)
+	}
+}
+
+func TestKeepaliveNotFoundNamesTheMissingConnections(t *testing.T) {
+	const found = "found 1 of the 3 connections that had SO_KEEPALIVE, and not "
+	// toPeer is the connection from local port to the peer, which had
+	// keepalive at capture.
+	toPeer := func(port int) criu.TCPConnection {
+		c := connection("10.1.4.21:"+strconv.Itoa(port), "10.1.4.22:6001")
+		c.KeepAlive = true
+		return c
+	}
+	two := []criu.TCPConnection{toPeer(40001), toPeer(40000)}
+	var ten []criu.TCPConnection
+	for port := 40000; port < 40010; port++ {
+		ten = append(ten, toPeer(port))
+	}
+	copyErr := fmt.Errorf("copy fd 7 of 1234: %w", unix.EPERM)
+	for _, tc := range []struct {
+		name     string
+		expected int
+		missing  []criu.TCPConnection
+		copyErrs []error
+		want     string
+	}{
+		{
+			name:     "every socket was copied",
+			expected: 3,
+			missing:  two,
+			want:     found + "10.1.4.21:40000 to 10.1.4.22:6001, 10.1.4.21:40001 to 10.1.4.22:6001",
+		},
+		{
+			name:     "a socket could not be copied",
+			expected: 3,
+			missing:  two,
+			copyErrs: []error{copyErr},
+			want: found + "10.1.4.21:40000 to 10.1.4.22:6001, 10.1.4.21:40001 to 10.1.4.22:6001, " +
+				"perhaps among the sockets it could not copy: copy fd 7 of 1234: operation not permitted",
+		},
+		{
+			name:     "more are missing than it names",
+			expected: 10,
+			missing:  ten,
+			want: "found 0 of the 10 connections that had SO_KEEPALIVE, and not " +
+				"10.1.4.21:40000 to 10.1.4.22:6001, 10.1.4.21:40001 to 10.1.4.22:6001, " +
+				"10.1.4.21:40002 to 10.1.4.22:6001, 10.1.4.21:40003 to 10.1.4.22:6001, " +
+				"10.1.4.21:40004 to 10.1.4.22:6001, 10.1.4.21:40005 to 10.1.4.22:6001, " +
+				"10.1.4.21:40006 to 10.1.4.22:6001, 10.1.4.21:40007 to 10.1.4.22:6001 and 2 more",
+		},
+	} {
+		err := keepaliveNotFound(tc.expected, keepaliveConnections(tc.missing), tc.copyErrs)
+		if err.Error() != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, err, tc.want)
+		}
+		for _, copyErr := range tc.copyErrs {
+			if !errors.Is(err, copyErr) {
+				t.Errorf("%s: %v does not wrap %v", tc.name, err, copyErr)
+			}
+		}
 	}
 }
 
