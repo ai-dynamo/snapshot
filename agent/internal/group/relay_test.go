@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -340,6 +342,24 @@ func TestRelayFrameWithAnUnknownFieldEndsTheService(t *testing.T) {
 	_, err = io.ReadFull(r.conn, header[:])
 	assert.ErrorIs(t, err, io.EOF, "the agent closes its end")
 	require.ErrorContains(t, r.close(), `unknown field "x"`)
+	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
+}
+
+func TestRelayFrameWithBytesAfterItsRequestEndsTheService(t *testing.T) {
+	members := joinAll(t, 2)
+	r := openRelay(t, members[0])
+	// Two requests in one frame. The relay writes one per frame.
+	request := frame(t, map[string]any{"op": "insert", "id": 1, "key": "inspect.1.cmd", "value": []byte("INSPECT")})[4:]
+	body := slices.Concat(request, request)
+	_, err := r.conn.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...))
+	require.NoError(t, err)
+
+	var header [4]byte
+	_, err = io.ReadFull(r.conn, header[:])
+	assert.ErrorIs(t, err, io.EOF, "the agent closes its end")
+	require.EqualError(t, r.close(), fmt.Sprintf("a frame has %d bytes after its message", len(request)))
+	_, err = members[0].session.CuInterpose().Get(within(t), "inspect.1.cmd", 0)
+	require.ErrorIs(t, err, session.ErrNotFound, "the agent ran a request of the frame")
 	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
 }
 
