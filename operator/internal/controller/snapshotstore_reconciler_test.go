@@ -99,7 +99,7 @@ func pvcStoreObject(name string, created time.Time) *snapshotv1alpha1.SnapshotSt
 		ObjectMeta: metav1.ObjectMeta{Name: name, CreationTimestamp: metav1.NewTime(created), Generation: 1},
 		Spec: snapshotv1alpha1.SnapshotStoreSpec{
 			ReclaimPolicy: snapshotv1alpha1.ReclaimPolicyDelete,
-			PVC:           &snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "/team-a"},
+			PVC:           &snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "team-a"},
 		},
 	}
 }
@@ -206,12 +206,95 @@ func TestDuplicateIsRetriedWhenTheOtherStoreIsDeleted(t *testing.T) {
 	require.Equal(t, ReasonDuplicateStore, f.ready(t, "second").Reason)
 
 	first := f.get(t, "first")
-	requests := f.r.storesAtTheSameLocation(t.Context(), first)
+	requests := f.r.storesToRecheck(t.Context(), first)
 	require.Equal(t, []types.NamespacedName{{Name: "second"}}, namesOf(requests))
 	require.NoError(t, f.c.Delete(t.Context(), first))
 	f.reconcile(t, "second")
 
 	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "second").Status)
+}
+
+func TestDefaultStoreWinsATieOnTheCreationTime(t *testing.T) {
+	f := newStoreFixture(t, s3StoreObject("default", baseTime), s3StoreObject("a", baseTime))
+
+	f.reconcile(t, "a")
+	f.reconcile(t, "default")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "default").Status)
+	assert.Equal(t, ReasonDuplicateStore, f.ready(t, "a").Reason)
+}
+
+func TestStoreInsideTheArtifactsOfAnEarlierStoreIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		build func(string, time.Time) *snapshotv1alpha1.SnapshotStore
+		nest  func(*snapshotv1alpha1.SnapshotStore)
+	}{
+		{"s3", s3StoreObject, func(s *snapshotv1alpha1.SnapshotStore) { s.Spec.S3.Prefix = "team-a/artifacts/x" }},
+		{"s3-artifacts-directory", s3StoreObject, func(s *snapshotv1alpha1.SnapshotStore) { s.Spec.S3.Prefix = "team-a/artifacts" }},
+		{"pvc", pvcStoreObject, func(s *snapshotv1alpha1.SnapshotStore) { s.Spec.PVC.SubPath = "team-a/artifacts/x" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nested := tc.build("nested", baseTime.Add(time.Second))
+			tc.nest(nested)
+			f := newStoreFixture(t, tc.build("first", baseTime), nested)
+
+			f.reconcile(t, "first")
+			result := f.reconcile(t, "nested")
+
+			assert.Equal(t, metav1.ConditionTrue, f.ready(t, "first").Status)
+			cond := f.ready(t, "nested")
+			assert.Equal(t, metav1.ConditionFalse, cond.Status)
+			assert.Equal(t, ReasonInvalidLocation, cond.Reason)
+			assert.Contains(t, cond.Message, `"first"`)
+			assert.Zero(t, result.RequeueAfter)
+			assert.Len(t, f.prober.targets, 1, "a nested store is refused before any check")
+		})
+	}
+}
+
+func TestEarlierStoreInsideTheArtifactsOfALaterStoreStaysReady(t *testing.T) {
+	seeded := s3StoreObject("default", baseTime)
+	seeded.Spec.S3.Prefix = "team-a/artifacts/x"
+	f := newStoreFixture(t, seeded, s3StoreObject("later", baseTime.Add(time.Second)))
+
+	f.reconcile(t, "default")
+	f.reconcile(t, "later")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "default").Status)
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "later").Status)
+}
+
+func TestStoreBesideTheArtifactsOfAnotherStoreIsNotNested(t *testing.T) {
+	for _, prefix := range []string{"team-a/models", "team-a/artifacts-old", "team-b/artifacts/x"} {
+		other := s3StoreObject("other", baseTime.Add(time.Second))
+		other.Spec.S3.Prefix = prefix
+		f := newStoreFixture(t, s3StoreObject("first", baseTime), other)
+
+		f.reconcile(t, "other")
+
+		assert.Equal(t, metav1.ConditionTrue, f.ready(t, "other").Status, prefix)
+	}
+	bucket := s3StoreObject("other", baseTime.Add(time.Second))
+	bucket.Spec.S3.Bucket, bucket.Spec.S3.Prefix = "other-bucket", "team-a/artifacts/x"
+	f := newStoreFixture(t, s3StoreObject("first", baseTime), bucket)
+	f.reconcile(t, "other")
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "other").Status)
+}
+
+func TestNestedStoreIsRetriedWhenTheOuterStoreIsDeleted(t *testing.T) {
+	nested := s3StoreObject("nested", baseTime.Add(time.Second))
+	nested.Spec.S3.Prefix = "team-a/artifacts/x"
+	f := newStoreFixture(t, s3StoreObject("first", baseTime), nested)
+	f.reconcile(t, "nested")
+	require.Equal(t, ReasonInvalidLocation, f.ready(t, "nested").Reason)
+
+	first := f.get(t, "first")
+	require.Equal(t, []types.NamespacedName{{Name: "nested"}}, namesOf(f.r.storesToRecheck(t.Context(), first)))
+	require.NoError(t, f.c.Delete(t.Context(), first))
+	f.reconcile(t, "nested")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "nested").Status)
 }
 
 func TestStoresAtDifferentLocationsDoNotCollide(t *testing.T) {
@@ -223,7 +306,7 @@ func TestStoresAtDifferentLocationsDoNotCollide(t *testing.T) {
 	f.reconcile(t, "other")
 
 	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "other").Status)
-	assert.Empty(t, f.r.storesAtTheSameLocation(t.Context(), other))
+	assert.Empty(t, f.r.storesToRecheck(t.Context(), other))
 }
 
 func TestFailedAccessCheckNamesTheStep(t *testing.T) {

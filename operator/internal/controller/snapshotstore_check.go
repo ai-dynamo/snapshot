@@ -11,7 +11,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 
-	"github.com/ai-dynamo/snapshot/api/storage"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/storageprobe"
 )
@@ -28,11 +27,7 @@ func (r *SnapshotStoreReconciler) checkStore(ctx context.Context,
 		if !ok {
 			return ReasonClaimNotMounted, fmt.Sprintf("claim %q is not mounted by the operator", store.Spec.PVC.ClaimName)
 		}
-		subPath := store.Spec.PVC.SubPath
-		if subPath == "" {
-			subPath = storage.PVCRoot
-		}
-		target.PVC = &storageprobe.PVC{MountPath: mount, BasePath: subPath}
+		target.PVC = &storageprobe.PVC{MountPath: mount, BasePath: pvcBasePath(store.Spec.PVC)}
 	case store.Spec.S3 != nil:
 		s3Spec := store.Spec.S3
 		target.S3 = &storageprobe.S3{
