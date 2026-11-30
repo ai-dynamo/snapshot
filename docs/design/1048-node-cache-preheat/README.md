@@ -180,10 +180,13 @@ Pods on its own node only.
 
 Four components change:
 
-- **Node agent:** follows the list of copies that the coordinator writes for
-  its node, starts fills and removals, and writes the cache status of its
-  node. It no longer selects a copy that is being removed as a restore
-  source.
+- **Node agent:** gains a node cache controller, separate from the
+  controller that runs checkpoints and restores, in the same binary and Pod.
+  It follows the list of copies that the coordinator writes for its node,
+  asks PageBroker to fill and delete copies, and writes the cache status of
+  its node. It starts only when the node cache has a size limit. The restore
+  path no longer selects a copy that is being removed. Below, "the agent"
+  does the work of this controller.
 - **PageBroker:** fills and deletes copies. Today it only reads them.
 - **Operator:** gains the coordinator, which decides which copies each node
   holds and when a node may fill.
@@ -347,9 +350,9 @@ One removal follows these steps:
 1. The agent sees that the copy is no longer in `spec.snapshots`, and sets
    it to `Removing`. From now on, the agent does not
    select the copy for a new restore. New restores read the snapshot store.
-2. The agent waits for the restores that already selected the copy. It holds
-   a restore in this list from the choice of the source until the restore
-   ends.
+2. The agent waits for the restores that already selected the copy. The
+   restore path and the node cache controller share one list in memory. A
+   restore is in it from the choice of the source until the restore ends.
 3. PageBroker deletes the directory of the copy.
 4. The agent takes the copy off the list.
 
@@ -631,7 +634,7 @@ the snapshot store: the copy is being removed.
 
 **Unit.** Operator tests cover the selection of copies and the coordinator
 under the limit. Agent tests cover the fill and retry decisions and the
-removal decision. Chart tests cover the new values, the mount, and the
+removal decision of the node cache controller, with a fake PageBroker. Chart tests cover the new values, the mount, and the
 permissions.
 
 **End to end.** The existing suite gains two scenarios, for a PVC store and
@@ -664,6 +667,9 @@ for an S3 store:
   policies and all snapshots in the cluster, and would need permission to
   read them. The operator already watches the snapshots, so the coordinator
   does the selection once.
+- **Node cache controller in its own container:** It would need a new image,
+  and an API between two containers for the list of restores that read a
+  copy. One process keeps that list in memory.
 - **One status object for each copy:** It makes each object small. It also
   adds one object for each snapshot on each node. One object for each node
   is enough up to 500 copies on a node.
