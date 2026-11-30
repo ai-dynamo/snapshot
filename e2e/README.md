@@ -52,7 +52,8 @@ a request cannot be parsed, the suite keeps its last count, or uses 6 slots if
 it has none yet. A suite waiting for a slot logs how the count was worked out.
 A suite that finds no slot in 175 minutes fails with a `No suite slot` error
 that names the suites holding the slots. A suite that
-cannot list the host namespaces runs without a slot and warns
+cannot list the host namespaces keeps waiting and tries again. A suite that is
+not allowed to list them runs without a slot and warns
 `Running without a suite slot`.
 
 To see the suites in line, oldest first, run this against the host cluster:
@@ -64,6 +65,10 @@ kubectl get namespaces -l snapshot-e2e=true --sort-by=.metadata.creationTimestam
 A suite frees its slot when its cleanup deletes its host namespace, even when
 the suite fails or is cancelled. A run that loses its runner keeps its slot
 until a later suite deletes host namespaces older than 12 hours.
+
+Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
+scheduler puts it on a node with no other suite's control plane when it can.
+The slot count uses only the room on the GPU nodes.
 
 ### Pull requests
 
