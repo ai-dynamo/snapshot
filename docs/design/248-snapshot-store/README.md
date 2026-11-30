@@ -77,8 +77,9 @@ definition (CRD).
 - Provisioning storage. A store points at a PVC or a bucket that already
   exists.
 - Mounting a PVC at runtime. In this iteration, a PVC store must name a claim
-  that is already mounted on the operator and on every agent. Both components
-  must also list the claim in their configuration: the operator in its
+  that is already mounted on the operator and on every agent. Apart from the
+  default claim, both components must also list the claim in their
+  configuration: the operator in its
   `--pvc-claim-names` flag, and the agent in its `config.yaml`. A change to
   that list is a restart; see [Configuration](#configuration).
 - Moving snapshots between stores.
@@ -186,7 +187,7 @@ binding. See [Default store](#default-store).
 | Shared store | Several clusters use one location. A sweep or a delete in one cluster could remove the snapshots of another cluster. | Each content directory carries `.origin` with the ID of the creating cluster. A sweep deletes only orphans whose `.origin` names its own cluster. A content deletion skips a directory that names another cluster. The credentials of each cluster can still read and delete the snapshots of the other clusters, so share a store only between clusters that trust each other. The directories of a destroyed cluster stay until an administrator removes them. |
 | Older release on the same location | A cluster on a release without `SnapshotStore`, or a cluster rolled back to such a release, writes no `.origin`. It sweeps every directory that has no content in that cluster. | The store cannot prevent this. Do not share a location with such a cluster. Before a rollback, make sure that no other cluster uses the location. |
 | Rollback with retained data | The previous release ignores `reclaimPolicy` and `.retained`. After a rollback, its sweep deletes retained directories in the store that `storage.*` names, and the deletion of a `Retain` content deletes its data. | The new release cannot prevent this. The rollback procedure tells the administrator to copy retained data out of that store first. The previous operator does not reach the locations of other stores. |
-| Nested stores | The location of one store is a parent of the location of another store, in this cluster or in another cluster. | Nesting is allowed, because each store keeps its snapshots under its own `artifacts/` directory. A sweep looks only there and deletes only orphans named by a UUID. A content deletion removes only the handles recorded on that content. The API rejects a location inside the `artifacts/` directory of another store. |
+| Nested stores | The location of one store is a parent of the location of another store, in this cluster or in another cluster. | Nesting is allowed, because each store keeps its snapshots under its own `artifacts/` directory. A sweep looks only there and deletes only orphans named by a UUID. A content deletion removes only the handles recorded on that content. The operator refuses a store whose location lies inside the `artifacts/` directory of an older store; see [Store uniqueness](#store-uniqueness). |
 | Old agent, new store | During a rolling upgrade, an agent from before this proposal receives content bound to a non-default store. | The agent passes its startup store to PageBroker. That store's `storeID` does not match the content, so PageBroker returns `STORE_MISMATCH`, and the checkpoint fails before any I/O. That agent treats the failure as final: the `PodSnapshot` fails with `BrokerRejected` and is not retried. The snapshot needs a new attempt after the node is upgraded. Create non-default stores only after every node runs the new agent. |
 | Restore from several S3 stores | The native restore engine holds one session per PageBroker process. A session is fixed to one endpoint, one region, and one set of credentials. The engine reads its CA bundle and addressing mode once, at start. | Restores whose stores share the endpoint, the region, and the credentials run in parallel. A restore that differs in any of the three waits until the other restores drain. PageBroker then replaces the session. A long restore delays the other restores, and a waiting transaction can expire. An S3 store whose CA bundle or addressing mode differs from PageBroker's startup settings cannot restore. The operator therefore refuses such a store with `RestoreSettingsMismatch`, instead of letting checkpoints succeed and restores fail. Parallel restore across sessions is follow-up work; see [Agent and PageBroker](#agent-and-pagebroker). |
 | Any namespace may use a store | A store is cluster-scoped, and any `PodSnapshot` can name it. A team's store is therefore not reserved for that team. Another namespace can checkpoint into the store and restore from it. | This is intended for this release. A store is usable by every namespace, like a `StorageClass`, and RBAC on naming a store is a non-goal. Workloads never see the store's credentials. An optional namespace allow-list on the store can be added later without a breaking API change. |
@@ -230,14 +231,15 @@ type SnapshotStoreSpec struct {
 // A claim in the namespace Snapshot is installed in. It must be mounted into
 // the operator and every node agent.
 // +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && self.?subPath.orValue('') == oldSelf.?subPath.orValue('')",message="claimName and subPath are immutable"
-// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || !self.subPath.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '.' || p == '..')",message="subPath must not contain an artifacts, .claims, . or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || !self.subPath.split('/').exists(p, p == '.claims' || p == '.' || p == '..')",message="subPath must not contain a .claims, . or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || self.subPath == self.subPath.trim()",message="subPath must not start or end with whitespace"
 type PVCStoreSpec struct {
     // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:MaxLength=253
     ClaimName string `json:"claimName"`
     // A relative directory inside the claim; empty is the claim root.
     // +kubebuilder:validation:MaxLength=4096
-    // +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f]+(/[^/\\\x00-\x1f]+)*)?$`
+    // +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
     SubPath string `json:"subPath,omitempty"`
 }
 
@@ -245,7 +247,8 @@ type PVCStoreSpec struct {
 // settings and stay editable. An absent and an empty prefix compare as equal,
 // so an update that drops the empty field is not taken for a location change.
 // +kubebuilder:validation:XValidation:rule="self.endpoint == oldSelf.endpoint && self.region == oldSelf.region && self.bucket == oldSelf.bucket && self.?prefix.orValue('') == oldSelf.?prefix.orValue('')",message="endpoint, region, bucket and prefix are immutable"
-// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '.' || p == '..')",message="prefix must not contain an artifacts, .claims, . or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == '.' || p == '..')",message="prefix must not contain a . or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || self.prefix == self.prefix.trim()",message="prefix must not start or end with whitespace"
 // +kubebuilder:validation:XValidation:rule="self.?allowHTTP.orValue(false) || !self.endpoint.startsWith('http://')",message="allowHTTP is required for an http:// endpoint"
 type S3StoreSpec struct {
     // An absolute http(s) URL with no path, query, fragment or userinfo.
@@ -261,7 +264,7 @@ type S3StoreSpec struct {
     Bucket string `json:"bucket"`
     // A relative key prefix; empty is the bucket root.
     // +kubebuilder:validation:MaxLength=1024
-    // +kubebuilder:validation:Pattern=`^([^/]+(/[^/]+)*)?$`
+    // +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
     Prefix string `json:"prefix,omitempty"`
     // A Secret in the Snapshot namespace holding a shared-credentials file.
     // Omitted: workload identity is used.
@@ -377,7 +380,12 @@ type CheckpointStorageBinding struct {
    labels it `nvidia.com/snapshot-store=<name>`. The reconciler then reads
    the store again from the API server. If the store is terminating or gone,
    the reconciler deletes the new content and fails the snapshot with
-   `StoreTerminating`. If the reconciler stops after it creates the content,
+   `StoreTerminating`. If the store has another `status.storeID` than the one
+   frozen at step 3, because a new store took the name, the reconciler deletes
+   the content in the same way and fails the snapshot with `StoreNotFound`.
+   That content holds no data, so its deletion does not need the `storeID`
+   match that other deletions need. If the reconciler stops after it creates
+   the content,
    or the read or the delete fails, the next reconcile of the `PodSnapshot`
    repeats this read. It deletes content that it created against a store that
    is gone or terminating.
@@ -426,18 +434,29 @@ default field, and nothing has to arbitrate between stores.
 Inside a cluster, one location has exactly one store, and no store sits inside
 the snapshots of another store. Between clusters, a location can be shared.
 
-- **Reserved paths.** The API rejects a `prefix` or `subPath` with a path
-  segment named `artifacts`. That is the directory in which every store keeps
-  its snapshots, so no store can be placed inside the `artifacts/` directory
-  of another store, in this cluster or in another cluster. The API also
-  rejects `.claims`, the directory below which the agent and the operator
-  mount the listed claims. A store on the default claim therefore cannot be
-  placed where a claim is mounted; see
-  [Agent and PageBroker](#agent-and-pagebroker). The API also rejects a `..`
-  segment, as the store identity code already does, so a `subPath` cannot
-  leave its claim. A `prefix` or `subPath` has one spelling: the API rejects a
-  leading or trailing `/`, a `//`, and a `.` segment, so two stores cannot
-  name one location in two ways.
+- **Reserved paths.** The API rejects `.claims` in a `subPath`. That is the
+  directory below which the agent and the operator mount the listed claims. A
+  store on the default claim therefore cannot be placed where a claim is
+  mounted; see [Agent and PageBroker](#agent-and-pagebroker). The API also
+  rejects a `..` segment, as the store identity code already does, so a
+  `subPath` cannot leave its claim. A `prefix` or `subPath` has one spelling:
+  the API rejects a leading or trailing `/`, a `//`, a `.` segment, leading or
+  trailing whitespace, a backslash, and a control character. The identity code
+  rejects the last three too, so a value that could never be Ready is refused
+  at creation.
+- **Nesting.** Every store keeps its snapshots in its own `artifacts/`
+  directory, and no store should sit inside that directory of another store.
+  The API does not check this, because the single store of a release without
+  `SnapshotStore` can have an `artifacts` segment in its prefix, and the
+  default store is seeded from that prefix. The operator checks it instead. It
+  sets `Ready=False` with reason `InvalidLocation`, and names the other store,
+  when the location of a store lies inside the `artifacts/` directory of an
+  older store on the same backend: the same endpoint, region, and bucket for
+  S3, or the same claim for PVC. The older store is the one with the earlier
+  `creationTimestamp`. The default store wins a tie, then the name decides, as
+  for `DuplicateStore`. A seeded default store is therefore never refused.
+  Nesting in another cluster is not detected. It is harmless, because a sweep
+  deletes only UUID-named directories whose `.origin` names its own cluster.
 - **Digest.** Another store in the cluster with the same `storeID` is
   `DuplicateStore`. The scan reads the `SnapshotStore` informer cache and
   compares only immutable location fields. The addition or deletion of a store
@@ -561,8 +580,8 @@ directory relative to the store:
 `artifacts/<content UID>/containers/<container name>`. An S3 store uses the
 same form. The agent records the handle on the content and sends it back
 unchanged. A deletion removes the handles recorded on the content. The next sweep
-removes what remains of `artifacts/<content UID>`, including `.origin`; see
-[Maintenance](#maintenance).
+removes what remains of `artifacts/<content UID>`, including `.origin`, when
+`.origin` names this cluster; see [Maintenance](#maintenance).
 
 For PVC, the agent maps `claimName` to a mount path: the default claim at
 `/checkpoints`, and each listed claim at `/checkpoints/.claims/<claimName>`.
@@ -708,9 +727,10 @@ snapshot by creating the file by hand. That is the way to protect content
 bound before this proposal, whose empty policy means `Delete`. The presence of
 the file is what counts; the fields are informational. Otherwise, `Delete`
 removes only the handles recorded on the content, and skips, with a Warning
-event, a directory whose `.origin` names another cluster. The content is then
-gone, so the next sweep removes the rest of the directory, including
-`.origin`.
+event, a directory whose `.origin` names another cluster. When the deletion
+removed the handles, the content is gone, so the next sweep removes the rest
+of the directory, including `.origin`. A directory that names another cluster
+stays, because the sweep skips it too.
 
 Sweeps run per store and never cross stores. A sweep looks only inside
 `<location>/artifacts/`. A sweep deletes a directory only when all of these
@@ -902,9 +922,10 @@ An installation upgraded from a release without `SnapshotStore` continues to
 work after a `helm upgrade` with the previous values:
 
 1. The operator applies the new CRD, finds no store, and creates the default
-   store, named `default`, from the same `storage.*` values. Its `storeID` is
+   store, named `default`, from the same `storage.*` values. The operator
+   seeds the cleaned `prefix`, so `team/` becomes `team`. The `storeID` is
    therefore byte-identical to the one recorded on every bound
-   `PodSnapshotContent`.
+   `PodSnapshotContent`, because the identity code hashes the cleaned value.
 2. Existing content is not rewritten. Content that has a `storeID` but no store
    name is matched to a store by digest whenever the content is used, and the
    content protects that store from deletion. That store is `default`. The
@@ -976,16 +997,20 @@ touched.
 ### Test Plan
 
 - **API:** CEL rejects two store blocks, no store block, a move between
-  blocks, a location change, a name over 63 characters, an `artifacts` or
-  `.claims` path segment, an `http://` endpoint without `allowHTTP`, an
+  blocks, a location change, a name over 63 characters, a `.claims` segment in
+  `subPath`, an `http://` endpoint without `allowHTTP`, an
   `addressing` value outside the enum, and each `api/storage` limit. An update
   that drops an empty `prefix` is accepted. An absent `subPath` is the claim
   root. A `subPath` or `prefix` with a leading or trailing `/`, a `//`, or a
-  `.` segment is rejected. A reference without `key` gets the default key.
-- **Operator:** Ready and NotReady for each reason. Digest detection,
-  including two stores created at the same time. The access check runs inside
+  `.` segment, leading or trailing whitespace, a backslash, or a control
+  character is rejected. A reference without `key` gets the default key.
+- **Operator:** The default store seeded from a prefix with a trailing `/`
+  has the same `storeID` as before. Ready and NotReady for each reason.
+  Digest detection, including two stores created at the same time. The access check runs inside
   `artifacts/`, including with credentials that can write but not read, list,
-  or delete. Nested stores are accepted. A Ready store changes to
+  or delete. A store inside the `artifacts/` directory of an older store is
+  `InvalidLocation`, and the older store stays Ready, including a seeded
+  default whose prefix has an `artifacts` segment. A Ready store changes to
   `Ready=False` when its Secret is revoked or deleted. A store on the default
   claim with a `subPath` beside `.claims/` is accepted. An S3 store whose
   addressing or CA bundle differs from the startup settings is
