@@ -103,8 +103,9 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
-- `seccomp.applyToSourcePods=false` stops a SnapshotJob source Pod from getting
-  the block-iouring seccomp profile. The default, `true`, is unchanged. On
+- `seccomp.applyToSourcePods=false` stops the operator from adding the
+  block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
+  `podTemplate` sets itself stays. The default, `true`, is unchanged. On
   OpenShift the profile needs an SCC that allows it (#1002). See
   [Install on OpenShift](docs/get-started/installation.md#install-on-openshift).
 - `snapshotctl checkpoint --apply-seccomp-profile=false` and
@@ -218,12 +219,13 @@ commit-level history for each release is on its
   second. It could also do so when a `PodSnapshot` was deleted during its
   checkpoint and another one for that container was pending. Both checkpoints
   could then fail with `CheckpointFailed`, and no snapshot was stored.
-- A SnapshotJob now starts on OpenShift, and on any cluster that enables the
-  `OwnerReferencesPermissionEnforcement` admission plugin. The operator
-  ClusterRole grants `update` on `snapshotjobs/finalizers`, which the plugin
-  requires before the operator can create the source Job (#1002). Before, the
-  SnapshotJob kept an empty status and repeated a `SourceJobCreateFailed`
-  event.
+- The operator can now create a SnapshotJob's source Job on OpenShift, and on
+  any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
+  plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
+  which the plugin requires before the operator can create the source Job
+  (#1002). An install with `rbac.create=false` must add this rule to its own
+  operator ClusterRole. Before, the SnapshotJob kept an empty status and
+  repeated a `SourceJobCreateFailed` event.
 - Checkpoint and restore work on SELinux nodes, such as OpenShift (#1221). The
   node agent Pod runs at SELinux level `s0`, and CRIU now sees SELinux, so a
   snapshot records each process's label. Snapshots taken on SELinux nodes by
