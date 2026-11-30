@@ -130,15 +130,21 @@ before the reader writes it, so a full staging volume fails the restore with
 `ENOSPC` instead of `SIGBUS`. Reservation runs in the one thread that prepares
 batches; on tmpfs it zeroes every page, so a large checkpoint waits for it
 before its files download. With `false`, PageBroker only sizes each file, and
-the reader threads allocate pages as they write. Admission counts the logical
-size of each file, but the filesystem allocates whole pages, so each non-empty
-file can take up to one page more than its size. On a default tmpfs the page is
-`getconf PAGESIZE`; on a tmpfs mounted with `huge=always` it is the huge-page
-size in `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`. Restores share
-one staging budget and keep their files until cleanup, so set `false` only when
-the staging volume can hold `stagingBytes` plus one page per non-empty file in
-every checkpoint staged at the same time. Without that headroom, a write past
-the volume's capacity raises `SIGBUS` in PageBroker; keep `true`.
+the reader threads allocate pages as they write. A write past the volume's
+capacity then raises `SIGBUS` in PageBroker instead of failing the restore, so
+set `false` only when the staging volume can hold all of these at once:
+
+- `stagingBytes`, the budget every staged restore draws from.
+- One page per non-empty file in every checkpoint staged at the same time.
+  Admission counts each file's logical size, but the filesystem allocates whole
+  pages. On a default tmpfs the page is `getconf PAGESIZE`; on a tmpfs mounted
+  with `huge=always` it is the huge-page size in
+  `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`.
+- Every checkpoint capture that can run on the node at the same time. A capture
+  reserves one byte until Commit counts its size, so its CRIU and GPU files are
+  outside the budget while they are written.
+
+Without that headroom, keep `true`.
 
 Configure these under `pageBroker.transferEngine.modelStreamer` in Helm values
 or through the tuning JSON above. Changes require a PageBroker restart.
