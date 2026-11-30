@@ -229,16 +229,15 @@ type SnapshotStoreSpec struct {
 
 // A claim in the namespace Snapshot is installed in. It must be mounted into
 // the operator and every node agent.
-// +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && self.subPath == oldSelf.subPath",message="claimName and subPath are immutable"
-// +kubebuilder:validation:XValidation:rule="!self.subPath.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '..')",message="subPath must not contain an artifacts, .claims or .. segment"
+// +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && self.?subPath.orValue('') == oldSelf.?subPath.orValue('')",message="claimName and subPath are immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || !self.subPath.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '.' || p == '..')",message="subPath must not contain an artifacts, .claims, . or .. segment"
 type PVCStoreSpec struct {
     // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:MaxLength=253
     ClaimName string `json:"claimName"`
-    // A directory inside the claim; "/" is the whole claim.
-    // +kubebuilder:default="/"
+    // A relative directory inside the claim; empty is the claim root.
     // +kubebuilder:validation:MaxLength=4096
-    // +kubebuilder:validation:Pattern=`^/`
+    // +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f]+(/[^/\\\x00-\x1f]+)*)?$`
     SubPath string `json:"subPath,omitempty"`
 }
 
@@ -246,7 +245,7 @@ type PVCStoreSpec struct {
 // settings and stay editable. An absent and an empty prefix compare as equal,
 // so an update that drops the empty field is not taken for a location change.
 // +kubebuilder:validation:XValidation:rule="self.endpoint == oldSelf.endpoint && self.region == oldSelf.region && self.bucket == oldSelf.bucket && self.?prefix.orValue('') == oldSelf.?prefix.orValue('')",message="endpoint, region, bucket and prefix are immutable"
-// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '..')",message="prefix must not contain an artifacts, .claims or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '.' || p == '..')",message="prefix must not contain an artifacts, .claims, . or .. segment"
 // +kubebuilder:validation:XValidation:rule="self.?allowHTTP.orValue(false) || !self.endpoint.startsWith('http://')",message="allowHTTP is required for an http:// endpoint"
 type S3StoreSpec struct {
     // An absolute http(s) URL with no path, query, fragment or userinfo.
@@ -262,7 +261,7 @@ type S3StoreSpec struct {
     Bucket string `json:"bucket"`
     // A relative key prefix; empty is the bucket root.
     // +kubebuilder:validation:MaxLength=1024
-    // +kubebuilder:validation:Pattern=`^[^/].*$|^$`
+    // +kubebuilder:validation:Pattern=`^([^/]+(/[^/]+)*)?$`
     Prefix string `json:"prefix,omitempty"`
     // A Secret in the Snapshot namespace holding a shared-credentials file.
     // Omitted: workload identity is used.
@@ -308,11 +307,12 @@ the operator, which sets `Ready=False` with reason `InvalidLocation`. The
 Secret and ConfigMap references are small own types instead of
 `corev1.SecretKeySelector`. That type requires `key`, so a default is not
 possible, and its `optional` field has no meaning here. `subPath` is the
-Kubernetes word for a path inside a volume. The identity input in
-`api/storage` is renamed to match. The serialized key in the operator's
-storage configuration file stays `basePath` until PageBroker reads the new
-name. The digest hashes the value and not the key, so `storeID` does not
-change.
+Kubernetes word for a relative path inside a volume. The identity input in
+`api/storage` is renamed to match, and it takes the path without the leading
+`/`. The identity code adds the `/` before it hashes. The serialized key in
+the operator's storage configuration file stays `basePath` until PageBroker
+reads the new name. The digest hashes the value and not the key, so
+`storeID` does not change.
 
 `Ready` carries the reasons `ClaimNotMounted`, `CredentialsUnavailable`,
 `DuplicateStore`, `InvalidLocation`, `RestoreSettingsMismatch`,
@@ -435,7 +435,9 @@ the snapshots of another store. Between clusters, a location can be shared.
   placed where a claim is mounted; see
   [Agent and PageBroker](#agent-and-pagebroker). The API also rejects a `..`
   segment, as the store identity code already does, so a `subPath` cannot
-  leave its claim.
+  leave its claim. A `prefix` or `subPath` has one spelling: the API rejects a
+  leading or trailing `/`, a `//`, and a `.` segment, so two stores cannot
+  name one location in two ways.
 - **Digest.** Another store in the cluster with the same `storeID` is
   `DuplicateStore`. The scan reads the `SnapshotStore` informer cache and
   compares only immutable location fields. The addition or deletion of a store
@@ -837,7 +839,7 @@ metadata:
 spec:
   pvc:
     claimName: team-b-snapshots   # Which mounted claim.
-    subPath: /prod                # A directory inside it, not the mount path.
+    subPath: prod                 # A directory inside it, not the mount path.
 ```
 
 `SnapshotStore` requires store binding and artifact addressing, which the
@@ -977,8 +979,9 @@ touched.
   blocks, a location change, a name over 63 characters, an `artifacts` or
   `.claims` path segment, an `http://` endpoint without `allowHTTP`, an
   `addressing` value outside the enum, and each `api/storage` limit. An update
-  that drops an empty `prefix` is accepted. `subPath` defaults to `/`. A
-  reference without `key` gets the default key.
+  that drops an empty `prefix` is accepted. An absent `subPath` is the claim
+  root. A `subPath` or `prefix` with a leading or trailing `/`, a `//`, or a
+  `.` segment is rejected. A reference without `key` gets the default key.
 - **Operator:** Ready and NotReady for each reason. Digest detection,
   including two stores created at the same time. The access check runs inside
   `artifacts/`, including with credentials that can write but not read, list,
