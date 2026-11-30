@@ -32,6 +32,7 @@ type RestoreOptions struct {
 	GPUMountAliases        map[string]string
 	CgroupRoot             string
 	LSMProfile             string
+	LSMMountContext        string
 	TargetPodIP            string
 	// BundleDir is the path where the agent's binary bundle is mounted inside this namespace.
 	BundleDir string
@@ -68,6 +69,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		"has_cuda_map", opts.CUDADeviceMap != "",
 		"cgroup_root", opts.CgroupRoot,
 		"lsm_profile", opts.LSMProfile,
+		"lsm_mount_context", opts.LSMMountContext,
 		"target_pod_ip_present", opts.TargetPodIP != "",
 	)
 	m, err := types.ReadManifest(opts.CheckpointPath)
@@ -105,7 +107,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 	if err := criu.ConfigureInetRemap(m, opts.TargetPodIP, log); err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
-	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, log)
+	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, opts.LSMMountContext, log)
 	if err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
