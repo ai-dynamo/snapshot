@@ -347,6 +347,9 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 			if errors.Is(err, errStoreTerminating) {
 				return sr.failPodSnapshot(ctx, snap, ReasonStoreTerminating, err)
 			}
+			if errors.Is(err, errStoreReplaced) {
+				return sr.failPodSnapshot(ctx, snap, ReasonStoreNotFound, err)
+			}
 			return ctrl.Result{}, err
 		}
 	}
@@ -427,23 +430,31 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 // errStoreTerminating means the store is terminating or gone.
 var errStoreTerminating = errors.New("snapshot store is being deleted or is gone")
 
+// errStoreReplaced means another store has taken the name.
+var errStoreReplaced = errors.New("snapshot store was replaced by a store with another store ID")
+
 // confirmStoreStillUsable reads the store from the API server before the content
-// is bound. If the store is terminating or gone, it deletes the content.
+// is bound. If the store is terminating or gone, or has another store ID than
+// the content, it deletes the content.
 // The store finalizer lists content live, so a store that is still there cannot
 // be released before the content goes.
 func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
 	store := &snapshotv1alpha1.SnapshotStore{}
 	err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: storeName}, store)
-	switch {
-	case err == nil && store.DeletionTimestamp.IsZero():
-		return nil
-	case err != nil && !apierrors.IsNotFound(err):
+	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("re-read SnapshotStore %q: %w", storeName, err)
 	}
-	if err := sr.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete PodSnapshotContent %q of a terminating store: %w", content.Name, err)
+	reason := errStoreTerminating
+	if err == nil && store.DeletionTimestamp.IsZero() {
+		if content.Spec.Storage == nil || content.Spec.Storage.StoreID == store.Status.StoreID {
+			return nil
+		}
+		reason = errStoreReplaced
 	}
-	return fmt.Errorf("%w: store %q", errStoreTerminating, storeName)
+	if err := sr.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete PodSnapshotContent %q of store %q: %w", content.Name, storeName, err)
+	}
+	return fmt.Errorf("%w: store %q", reason, storeName)
 }
 
 // buildPodSnapshotContent constructs the desired cluster-scoped PodSnapshotContent for a PodSnapshot.
