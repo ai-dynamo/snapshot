@@ -71,8 +71,15 @@ Requires [Multi-GPU Workloads](#multi-gpu-workloads), and CUDA user-mode driver
 the import's fabric event after CUDA restore, so the restore fails when it
 imports the memory again, with `CUDA_ERROR_INVALID_VALUE` on an r620 driver
 older than 620.58. To select a newer user-mode driver, see
-[Check the CUDA User-Mode Driver](../operate/cuda-driver.md). For how FABRIC
-sharing is captured and restored, see
+[Select a Newer User-Mode Driver](../operate/cuda-driver.md#select-a-newer-user-mode-driver).
+
+At restore, the members of a pod group that share FABRIC memory, directly or
+through other members, must have their GPUs in one NVLink clique of one cluster.
+This covers every GPU of their destination containers, including GPUs that do
+not use the shared memory, and each must be ready on its NVLink fabric.
+Otherwise the restore is refused at
+[admitting the pod group](../troubleshooting/restores.md#admitting-the-pod-group).
+For how FABRIC sharing is checkpointed and restored, see
 [Multi-GPU support](../design/multi-gpu/README.md#fabric-handles).
 
 ### Restore Proxy

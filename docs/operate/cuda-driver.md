@@ -69,17 +69,26 @@ The workload, PageBroker, and the `agent` container must use the same version.
 
 ## Select a Newer User-Mode Driver
 
-On a compatible older kernel-mode driver, the `cuda-compat-13-4` package
-provides user-mode driver 615. It installs the libraries in
-`/usr/local/cuda-13.4/compat`. Installing the package alone does not select it.
+On a compatible older kernel-mode driver, a `cuda-compat` package provides a
+newer user-mode driver. Each package installs the libraries in its own
+directory:
+
+| Package | User-mode driver | Directory |
+| --- | --- | --- |
+| `cuda-compat-13-4` | 615 | `/usr/local/cuda-13.4/compat` |
+| `cuda-compat-13-5` | 620.70.06 | `/usr/local/cuda-13.5/compat` |
+
+[FABRIC Memory Sharing](../get-started/prerequisites.md#fabric-memory-sharing)
+was validated with `cuda-compat-13-5` over kernel-mode driver 580. Installing
+the package alone does not select it. In the commands below, `<compat-dir>` is
+the package's directory.
 
 Alternatively, download a compatible NVIDIA Data Center GPU driver runfile from
 NVIDIA's website. Extract it with `sh <driver>.run -x`, then copy the user-mode
 libraries listed in
 [Forward Compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html#manually-installing-from-runfile)
 to a directory accessible to each container. This does not install the
-kernel-mode driver. Use that directory instead of `/usr/local/cuda-13.4/compat`
-in the commands below.
+kernel-mode driver. Use that directory as `<compat-dir>` in the commands below.
 
 In each container below, make that directory available, in the image or through
 a volume. Then put it first in `LD_LIBRARY_PATH`, followed by the existing
@@ -90,11 +99,11 @@ entries:
   ```yaml
   env:
     - name: LD_LIBRARY_PATH
-      value: /usr/local/cuda-13.4/compat:<existing entries>
+      value: <compat-dir>:<existing entries>
   ```
 
 - The `pagebroker` container. Set
-  `LD_LIBRARY_PATH=/usr/local/cuda-13.4/compat:/usr/local/lib`.
+  `LD_LIBRARY_PATH=<compat-dir>:/usr/local/lib`.
   The first directory selects the newer CUDA driver. The second supplies
   PageBroker's other dependencies, including `libnixl.so`. With only the
   compatibility directory, PageBroker cannot find those dependencies and
@@ -108,7 +117,7 @@ agent DaemonSet, and set it there, for example:
 ```bash
 kubectl -n <snapshot-namespace> get daemonset -l app.kubernetes.io/component=snapshot-agent
 kubectl -n <snapshot-namespace> set env daemonset/<agent-daemonset> -c pagebroker \
-  LD_LIBRARY_PATH=/usr/local/cuda-13.4/compat:/usr/local/lib
+  LD_LIBRARY_PATH=<compat-dir>:/usr/local/lib
 ```
 
 The DaemonSet then restarts its Pods. A later `helm upgrade` may remove the
