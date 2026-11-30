@@ -54,7 +54,7 @@ func pvcStore(name string) *snapshotv1.SnapshotStore {
 	return &snapshotv1.SnapshotStore{
 		ObjectMeta: metav1.ObjectMeta{Name: name},
 		Spec: snapshotv1.SnapshotStoreSpec{
-			PVC: &snapshotv1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "/models"},
+			PVC: &snapshotv1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "models"},
 		},
 	}
 }
@@ -85,8 +85,16 @@ func TestSnapshotStoreCreateAdmission(t *testing.T) {
 		{"pvc", pvcStore, nil, true},
 		{"s3", s3Store, nil, true},
 		{"pvc-root", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "" }, true},
-		{"pvc-relative-subpath", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "models" }, false},
-		{"pvc-claims-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "/.claims/team-a" }, false},
+		{"pvc-nested-subpath", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "team-a/models" }, true},
+		{"pvc-absolute-subpath", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "/models" }, false},
+		{"pvc-trailing-slash", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "models/" }, false},
+		{"pvc-double-slash", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "a//b" }, false},
+		{"pvc-dot-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "a/./b" }, false},
+		{"pvc-leading-space", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = " models" }, false},
+		{"pvc-trailing-space", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "models " }, false},
+		{"pvc-backslash", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "a\\b" }, false},
+		{"pvc-control-character", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "a\tb" }, false},
+		{"pvc-claims-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = ".claims/team-a" }, false},
 		{"s3-no-prefix", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "" }, true},
 		{"no-block", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC = nil }, false},
 		{"both-blocks", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.S3 = s3Store("x").Spec.S3 }, false},
@@ -95,12 +103,17 @@ func TestSnapshotStoreCreateAdmission(t *testing.T) {
 		}, true},
 		{"reclaim-unknown", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.ReclaimPolicy = "Archive" }, false},
 		{"empty-claim", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.ClaimName = "" }, false},
-		{"pvc-artifacts-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "/a/artifacts/b" }, false},
-		{"pvc-dotdot-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "/a/../b" }, false},
-		{"pvc-artifacts-substring", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "/my-artifacts" }, true},
-		{"s3-artifacts-segment", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "artifacts/x" }, false},
-		{"s3-claims-segment", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = ".claims/x" }, false},
+		{"pvc-artifacts-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "a/artifacts/b" }, true},
+		{"pvc-dotdot-segment", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "a/../b" }, false},
+		{"s3-artifacts-segment", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "artifacts/x" }, true},
+		{"s3-claims-segment", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = ".claims/x" }, true},
 		{"s3-absolute-prefix", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "/team-a" }, false},
+		{"s3-trailing-slash", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "team-a/" }, false},
+		{"s3-double-slash", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a//b" }, false},
+		{"s3-dot-segment", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a/./b" }, false},
+		{"s3-leading-space", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = " team-a" }, false},
+		{"s3-backslash", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a\\b" }, false},
+		{"s3-control-character", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a\tb" }, false},
 		{"s3-endpoint-with-path", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://s3.example.com/bucket" }, false},
 		{"s3-endpoint-not-url", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "s3.example.com" }, false},
 		{"s3-endpoint-port-not-a-number", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://s3.example.com:abc" }, false},
@@ -164,7 +177,8 @@ func TestSnapshotStoreCreateAdmission(t *testing.T) {
 		require.NoError(t, cl.Create(ctx, pvc))
 		storedPVC := &snapshotv1.SnapshotStore{}
 		require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pvc), storedPVC))
-		assert.Equal(t, storage.PVCRoot, storedPVC.Spec.PVC.SubPath, "subPath defaults to the claim root")
+		assert.Empty(t, storedPVC.Spec.PVC.SubPath, "an absent subPath is the claim root")
+		assert.Equal(t, "virtual", stored.Spec.S3.Addressing)
 	})
 }
 
@@ -179,7 +193,7 @@ func TestSnapshotStoreUpdateAdmission(t *testing.T) {
 		valid  bool
 	}{
 		{"pvc-claim", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.ClaimName = "other" }, false},
-		{"pvc-sub-path", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "/other" }, false},
+		{"pvc-sub-path", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "other" }, false},
 		{"pvc-sub-path-dropped", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "" }, false},
 		{"pvc-reclaim-policy", pvcStore, func(c *snapshotv1.SnapshotStore) {
 			c.Spec.ReclaimPolicy = snapshotv1.ReclaimPolicyRetain

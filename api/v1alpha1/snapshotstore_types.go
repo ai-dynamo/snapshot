@@ -39,8 +39,9 @@ type SnapshotStoreSpec struct {
 	S3 *S3StoreSpec `json:"s3,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && self.subPath == oldSelf.subPath",message="claimName and subPath are immutable"
-// +kubebuilder:validation:XValidation:rule="!self.subPath.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '..')",message="subPath must not contain an artifacts, .claims or .. segment"
+// +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && (has(self.subPath) ? self.subPath : '') == (has(oldSelf.subPath) ? oldSelf.subPath : '')",message="claimName and subPath are immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || !self.subPath.split('/').exists(p, p == '.claims' || p == '.' || p == '..')",message="subPath must not contain a .claims, . or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || self.subPath == self.subPath.trim()",message="subPath must not start or end with whitespace"
 
 // PVCStoreSpec is a claim and a directory in it. The claim must be mounted
 // into the operator and every node agent.
@@ -51,17 +52,17 @@ type PVCStoreSpec struct {
 	// +kubebuilder:validation:MaxLength=253
 	ClaimName string `json:"claimName"`
 
-	// SubPath is the directory in the claim that holds the snapshots. The
-	// default, "/", is the whole claim.
-	// +kubebuilder:default="/"
+	// SubPath is the directory in the claim that holds the snapshots. It is
+	// relative; empty is the claim root.
 	// +kubebuilder:validation:MaxLength=4096
-	// +kubebuilder:validation:Pattern=`^/`
+	// +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
 	// +optional
 	SubPath string `json:"subPath,omitempty"`
 }
 
 // +kubebuilder:validation:XValidation:rule="self.endpoint == oldSelf.endpoint && self.region == oldSelf.region && self.bucket == oldSelf.bucket && (has(self.prefix) ? self.prefix : '') == (has(oldSelf.prefix) ? oldSelf.prefix : '')",message="endpoint, region, bucket and prefix are immutable"
-// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == 'artifacts' || p == '.claims' || p == '..')",message="prefix must not contain an artifacts, .claims or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == '.' || p == '..')",message="prefix must not contain a . or .. segment"
+// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || self.prefix == self.prefix.trim()",message="prefix must not start or end with whitespace"
 // +kubebuilder:validation:XValidation:rule="(has(self.allowHTTP) ? self.allowHTTP : false) || !self.endpoint.startsWith('http://')",message="allowHTTP is required for an http:// endpoint"
 
 // S3StoreSpec is a bucket and how to reach it. Endpoint, region, bucket and
@@ -94,7 +95,7 @@ type S3StoreSpec struct {
 	// Prefix is the key prefix in the bucket that holds the snapshots. It is
 	// relative; empty is the bucket root.
 	// +kubebuilder:validation:MaxLength=1024
-	// +kubebuilder:validation:Pattern=`^[^/].*$|^$`
+	// +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 
@@ -105,6 +106,7 @@ type S3StoreSpec struct {
 	CredentialsSecretRef *SecretKeyReference `json:"credentialsSecretRef,omitempty"`
 
 	// Addressing selects virtual-hosted or path-style bucket addressing.
+	// +kubebuilder:default=virtual
 	// +kubebuilder:validation:Enum=virtual;path
 	// +optional
 	Addressing string `json:"addressing,omitempty"`
