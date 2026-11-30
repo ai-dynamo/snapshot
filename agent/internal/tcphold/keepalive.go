@@ -19,9 +19,9 @@ import (
 // RestoreKeepalive turns SO_KEEPALIVE back on for the connections that had it
 // at capture, which a group restore restores without it. It visits every process
 // in the network namespace of hostPID, copies each of its sockets with
-// pidfd_getfd, and matches the copy's addresses against connections. A copy
-// refers to the same open socket, so setting the option on it changes the
-// restored socket.
+// pidfd_getfd, and matches the copy, if it is a TCP socket, by its addresses
+// against connections. A copy refers to the same open socket, so setting the
+// option on it changes the restored socket.
 func RestoreKeepalive(hostPID int, connections []criu.TCPConnection) error {
 	want := keepaliveConnections(connections)
 	if len(want) == 0 {
@@ -128,8 +128,12 @@ func keepaliveConnections(connections []criu.TCPConnection) keepaliveSet {
 }
 
 // match returns the addresses of the socket fd, and whether it is one of the
-// connections in s.
+// connections in s. A UDP socket can have the same addresses, so only a TCP
+// socket matches.
 func (s keepaliveSet) match(fd int) (local, remote netip.AddrPort, ok bool) {
+	if !isTCP(fd) {
+		return local, remote, false
+	}
 	l, err := unix.Getsockname(fd)
 	if err != nil {
 		return local, remote, false
@@ -139,6 +143,17 @@ func (s keepaliveSet) match(fd int) (local, remote netip.AddrPort, ok bool) {
 		return local, remote, false
 	}
 	return s.matchAddresses(l, r)
+}
+
+// isTCP reports whether fd is a TCP socket. A raw socket can have the TCP
+// protocol too, so its type must be a stream as well.
+func isTCP(fd int) bool {
+	socketType, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_TYPE)
+	if err != nil || socketType != unix.SOCK_STREAM {
+		return false
+	}
+	protocol, err := unix.GetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_PROTOCOL)
+	return err == nil && protocol == unix.IPPROTO_TCP
 }
 
 // matchAddresses is match for a socket whose addresses are local and remote.
