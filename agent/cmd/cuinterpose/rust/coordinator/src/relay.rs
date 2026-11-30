@@ -202,9 +202,9 @@ impl Group {
 
 /// Run `mode` for this Pod, in its group when `member` names one and alone otherwise. A
 /// Pod alone leads a group of one, without a session. In a group, any failure ends the
-/// attempt for every member. Inspect runs during admission, before the attempt commits,
-/// so its failures end the attempt as `Refused`. Prepare and restore run after the
-/// commit, so theirs end it as `MemberFailed`.
+/// attempt for every member, for the reason that the agent chooses from the attempt's
+/// state: `Refused` during admission, where Inspect runs, and `MemberFailed` after the
+/// attempt commits, where prepare and restore run.
 pub fn run(member: Option<(Session, Group)>, mode: Mode, pod: &mut dyn Pod) -> Result<()> {
     let (session, group) = match member {
         Some((session, group)) => (Some(session), group),
@@ -226,13 +226,9 @@ pub fn run(member: Option<(Session, Group)>, mode: Mode, pod: &mut dyn Pod) -> R
         && let Some(session) = &mut relay.session
         && !session::ended(error)
     {
-        let reason = match mode {
-            Mode::Inspect => "Refused",
-            Mode::Prepare | Mode::Restore => "MemberFailed",
-        };
         // A session that ended meanwhile, when another member failed it
         // first, needs no failing.
-        if let Err(failure) = session.fail(reason)
+        if let Err(failure) = session.fail()
             && !session::ended(&failure)
         {
             eprintln!("cuinterpose-coordinator: fail the session: {failure:#}");
@@ -581,7 +577,7 @@ impl Relay<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake_agent::FakeAgent;
+    use crate::fake_agent::{FAILED, FakeAgent};
     use crate::group::REMOTE_OWNER;
     use crate::test_records::*;
     use cudarc::driver::sys::CUmemAllocationHandleType;
@@ -1066,7 +1062,7 @@ mod tests {
             ),
             "{leader}"
         );
-        assert_eq!(agent.fails(), [(0, "MemberFailed".to_owned())]);
+        assert_eq!(agent.fails(), [0]);
         // The leader refuses after BeginCheckpoint, before any step that changes processes.
         let prepared = |calls: &Calls| calls.lock().unwrap().contains(&Command::PrepareMulticast);
         assert!(!calls.iter().any(prepared));
@@ -1109,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_carrier_bytes_fail_the_session_as_member_failed() {
+    fn wrong_carrier_bytes_fail_the_session() {
         let agent = FakeAgent::default();
         inspect(&agent);
         let mut pods = pods();
@@ -1122,13 +1118,13 @@ mod tests {
             ),
             "{leader}"
         );
-        assert_eq!(agent.fails(), [(0, "MemberFailed".to_owned())]);
+        assert_eq!(agent.fails(), [0]);
     }
 
     #[test]
-    fn leader_refusal_fails_the_session_as_refused_only_before_the_commit() {
+    fn leader_refusal_fails_the_session_before_and_after_the_commit() {
         // Inspect runs during admission, and Prepare validates again after the commit.
-        for (mode, reason) in [(Mode::Inspect, "Refused"), (Mode::Prepare, "MemberFailed")] {
+        for mode in [Mode::Inspect, Mode::Prepare] {
             let agent = FakeAgent::default();
             let mut pods = pods();
             // Rank 2 imports a handle that nobody exported.
@@ -1141,15 +1137,15 @@ mod tests {
             assert!(leader.contains("has no exporter in the group"), "{leader}");
             let follower = format!("{:#}", results[1].0.as_ref().unwrap_err());
             assert!(
-                follower.contains(&format!("ABORTED ({reason})")),
+                follower.contains(&format!("ABORTED ({FAILED})")),
                 "{follower}"
             );
-            assert_eq!(agent.fails(), [(0, reason.to_owned())], "{mode:?}");
+            assert_eq!(agent.fails(), [0], "{mode:?}");
         }
     }
 
     #[test]
-    fn follower_step_error_fails_the_session_as_member_failed() {
+    fn follower_step_error_fails_the_session() {
         let agent = FakeAgent::default();
         inspect(&agent);
         let mut pods = pods();
@@ -1159,7 +1155,7 @@ mod tests {
         let follower = format!("{:#}", results[1].0.as_ref().unwrap_err());
         assert!(follower.contains("participant 7: refused"), "{follower}");
         // The follower and the leader that reads its error reply both fail the session.
-        assert!(agent.fails().contains(&(1, "MemberFailed".to_owned())));
+        assert!(agent.fails().contains(&1));
         // Nothing runs after the failed round.
         let unicast = |pod: &Scripted| pod.calls.lock().unwrap().contains(&Command::PrepareUnicast);
         assert!(!results.iter().any(|(_, pod)| unicast(pod)));
@@ -1182,7 +1178,7 @@ mod tests {
         let follower = format!("{follower:#}");
         assert!(
             follower.contains("whose error reply failed (")
-                && follower.contains("ABORTED (MemberFailed)")
+                && follower.contains(&format!("ABORTED ({FAILED})"))
                 && follower.ends_with("participant 7: refused"),
             "{follower}"
         );
@@ -1244,7 +1240,7 @@ mod tests {
             "{message}"
         );
         // A session that did not end is failed as for any other error.
-        assert_eq!(agent.fails(), [(1, "Refused".to_owned())]);
+        assert_eq!(agent.fails(), [1]);
     }
 
     #[test]

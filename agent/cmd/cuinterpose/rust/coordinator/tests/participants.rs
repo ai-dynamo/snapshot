@@ -1234,7 +1234,7 @@ fn relay_alone_in_its_group_runs_every_mode_through_the_session() {
 }
 
 #[test]
-fn relay_failure_is_refused_only_before_the_attempt_commits() {
+fn relay_failure_fails_the_session_before_and_after_the_attempt_commits() {
     let mut harness = Harness::new();
     // A relay in a group names the rank, even as the group's only relay.
     let error = "participant rank 0 pid 1: invalid mapping or mapping out of bounds";
@@ -1243,11 +1243,7 @@ fn relay_failure_is_refused_only_before_the_attempt_commits() {
         vec![],
     ];
     // Inspect runs during admission. Prepare and restore run after the commit.
-    for (mode, reason) in [
-        ("--inspect", "Refused"),
-        ("--prepare", "MemberFailed"),
-        ("--restore", "MemberFailed"),
-    ] {
+    for mode in ["--inspect", "--prepare", "--restore"] {
         if mode == "--restore" {
             harness.write_state(&participants);
         }
@@ -1256,7 +1252,7 @@ fn relay_failure_is_refused_only_before_the_attempt_commits() {
             harness.answer(RecordRequest::Inspect, &participants);
         });
         let agent = harness.agent.as_ref().unwrap();
-        assert_eq!(agent.fails(), [(0, reason.to_owned())], "{mode}");
+        assert_eq!(agent.fails(), [0], "{mode}");
     }
 }
 
