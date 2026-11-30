@@ -92,6 +92,22 @@ func TestParseGroupRestoreDeclarationRejectsMalformedIdentity(t *testing.T) {
 	}
 }
 
+func TestGroupRestoreRefusesMemberLabelInGroupKey(t *testing.T) {
+	pod := builtGroupTarget(t)
+	pod.Annotations[RestoreMemberLabelAnnotation] = "example.com/zone"
+	request := groupTargetRequest()
+	request.MemberLabelKey = "example.com/zone"
+	const refusal = RestoreMemberLabelAnnotation + ` names label "example.com/zone", which is also a group label`
+	_, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("ParseGroupRestoreDeclaration error = %v, want %q", err, refusal)
+	}
+	_, err = BuildGroupTarget(groupTargetFixture(), request, Options{})
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("BuildGroupTarget error = %v, want %q", err, refusal)
+	}
+}
+
 func TestBuildGroupTargetShapesTheDestination(t *testing.T) {
 	pod := groupTargetFixture()
 	pod.Labels = nil // A template's controller supplies the labels on creation.

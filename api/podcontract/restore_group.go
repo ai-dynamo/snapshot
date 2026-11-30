@@ -50,8 +50,8 @@ func ParseGroupRestoreDeclaration(annotations, labels map[string]string) (GroupR
 		matchLabels[key] = value
 		pairs = append(pairs, key+"="+value)
 	}
-	memberLabel := strings.TrimSpace(annotations[RestoreMemberLabelAnnotation])
-	if err := validateGroupLabelKey(RestoreMemberLabelAnnotation, memberLabel); err != nil {
+	memberLabel, err := groupMemberLabel(annotations[RestoreMemberLabelAnnotation], keys)
+	if err != nil {
 		return GroupRestoreDeclaration{}, err
 	}
 	memberID := labels[memberLabel]
@@ -92,6 +92,17 @@ func groupLabelKeys(raw []string) ([]string, error) {
 	return slices.Compact(keys), nil
 }
 
+func groupMemberLabel(raw string, groupKeys []string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if err := validateGroupLabelKey(RestoreMemberLabelAnnotation, key); err != nil {
+		return "", err
+	}
+	if slices.Contains(groupKeys, key) {
+		return "", fmt.Errorf("%s names label %q, which is also a group label", RestoreMemberLabelAnnotation, key)
+	}
+	return key, nil
+}
+
 func validateGroupLabelKey(annotation, key string) error {
 	if errs := validation.IsQualifiedName(key); len(errs) != 0 {
 		return fmt.Errorf("%s must name a label key, got %q: %s", annotation, key, strings.Join(errs, "; "))
@@ -130,8 +141,8 @@ func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Optio
 	if err != nil {
 		return nil, err
 	}
-	memberLabel := strings.TrimSpace(request.MemberLabelKey)
-	if err := validateGroupLabelKey(RestoreMemberLabelAnnotation, memberLabel); err != nil {
+	memberLabel, err := groupMemberLabel(request.MemberLabelKey, keys)
+	if err != nil {
 		return nil, err
 	}
 	source := strings.TrimSpace(request.SourceContainer)
