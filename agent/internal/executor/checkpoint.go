@@ -716,6 +716,15 @@ func dumpCheckpoint(
 	timings *checkpointPhaseTimings,
 	log logr.Logger,
 ) error {
+	// CRIU runs to the end, even once the capture's deadline, or a pod group
+	// attempt's, has passed: go-criu takes no context, and stopping CRIU
+	// mid-dump would leave the tree as CRIU had it, possibly frozen in its
+	// cgroup or running CRIU's parasite code, with the Pod's network locked.
+	// A dump that succeeds kills the tree and keeps the network lock, so the
+	// Pod's traffic stays dropped, as after any capture. One that fails
+	// resumes the tree and unlocks the network. Past the deadline, the
+	// capture then fails at its commit, the first step after the dump that
+	// takes ctx.
 	criuDumpDuration, err := criu.ExecuteDump(criuOpts, checkpointDir, criuSettings, log)
 	if err != nil {
 		return failStep(StepDumpCRIU, err)
