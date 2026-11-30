@@ -195,15 +195,12 @@ func TestPodGroupSnapshotReconciler_AddsFinalizerFirst(t *testing.T) {
 
 func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testing.T) {
 	group := pgGroup("head", "worker")
-	group.Spec.Members[0].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
-		Metadata: &snapshotv1alpha1.PodSnapshotTemplateMetadata{
-			Labels:      map[string]string{"role": "head"},
-			Annotations: map[string]string{"note": "serves HTTP"},
-		},
-		Containers: containerSettings("main"),
+	group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
+		Labels:      map[string]string{"app": "model"},
+		Annotations: map[string]string{"note": "serves HTTP"},
 	}
-	group.Spec.Members[1].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
-		Metadata: &snapshotv1alpha1.PodSnapshotTemplateMetadata{Labels: map[string]string{"role": "worker"}},
+	group.Spec.Members[0].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
+		Containers: containerSettings("main"),
 	}
 	objs := append(pgReadyCluster("head"), group, pgSourcePod("worker", "node-2"), pgAgent("node-2", true, ptr.To("v1,v2")))
 	r, recorder := makePodGroupReconciler(t, objs...)
@@ -219,13 +216,13 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 		assert.True(t, metav1.IsControlledBy(&snap, group), snap.Name)
 		assert.NotContains(t, snap.Labels, "nvidia.com/snapshot-podgroup")
 		assert.NotContains(t, snap.Labels, "nvidia.com/snapshot-podgroup-member")
+		assert.Equal(t, group.Spec.PodSnapshotMetadata.Labels, snap.Labels)
+		assert.Equal(t, group.Spec.PodSnapshotMetadata.Annotations, snap.Annotations)
 	}
 	assert.Equal(t, &snapshotv1alpha1.PodGroupSnapshotMembership{
 		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
 		MemberID:       "head",
 	}, head.Spec.PodGroup)
-	assert.Equal(t, "head", head.Labels["role"])
-	assert.Equal(t, map[string]string{"note": "serves HTTP"}, head.Annotations)
 	assert.Equal(t, group.Spec.Members[0].Source, head.Spec.Source)
 	assert.Equal(t, containerSettings("main"), head.Spec.Containers)
 
@@ -233,8 +230,6 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
 		MemberID:       "worker",
 	}, worker.Spec.PodGroup)
-	assert.Equal(t, "worker", worker.Labels["role"])
-	assert.Empty(t, worker.Annotations)
 	assert.Equal(t, group.Spec.Members[1].Source, worker.Spec.Source)
 	assert.Nil(t, worker.Spec.Containers)
 
@@ -355,37 +350,48 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 			wantInMsg:  `PodSnapshot "group-b" already exists`,
 		},
 		{
-			name: "a template that sets the SnapshotJob label",
+			name: "group metadata sets the SnapshotJob label",
 			mutate: func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
-				group.Spec.Members[1].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
-					Metadata: &snapshotv1alpha1.PodSnapshotTemplateMetadata{Labels: map[string]string{snapshotv1alpha1.SnapshotJobOwnerLabel: "x"}},
+				group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
+					Labels: map[string]string{snapshotv1alpha1.SnapshotJobOwnerLabel: "x"},
 				}
 				return nil
 			},
-			wantReason: snapshotv1alpha1.PodGroupReasonRefused,
-			wantInMsg:  "spec.members[1].podSnapshotTemplate.metadata.labels[" + snapshotv1alpha1.SnapshotJobOwnerLabel + "]: Forbidden: label is controller-owned",
+			wantReason: snapshotv1alpha1.ReasonInvalidSpec,
+			wantInMsg:  "spec.podSnapshotMetadata.labels[" + snapshotv1alpha1.SnapshotJobOwnerLabel + "]: Forbidden: label is controller-owned",
 		},
 		{
-			name: "a template that sets the SnapshotJob UID label",
+			name: "group metadata sets the SnapshotJob UID label",
 			mutate: func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
-				group.Spec.Members[1].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
-					Metadata: &snapshotv1alpha1.PodSnapshotTemplateMetadata{Labels: map[string]string{snapshotv1alpha1.SnapshotJobOwnerUIDLabel: "x"}},
+				group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
+					Labels: map[string]string{snapshotv1alpha1.SnapshotJobOwnerUIDLabel: "x"},
 				}
 				return nil
 			},
-			wantReason: snapshotv1alpha1.PodGroupReasonRefused,
-			wantInMsg:  "spec.members[1].podSnapshotTemplate.metadata.labels[" + snapshotv1alpha1.SnapshotJobOwnerUIDLabel + "]: Forbidden: label is controller-owned",
+			wantReason: snapshotv1alpha1.ReasonInvalidSpec,
+			wantInMsg:  "spec.podSnapshotMetadata.labels[" + snapshotv1alpha1.SnapshotJobOwnerUIDLabel + "]: Forbidden: label is controller-owned",
 		},
 		{
-			name: "a template label the PodSnapshot cannot carry",
+			name: "group metadata has an invalid label value",
 			mutate: func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
-				group.Spec.Members[1].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
-					Metadata: &snapshotv1alpha1.PodSnapshotTemplateMetadata{Labels: map[string]string{"role": "not a value"}},
+				group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
+					Labels: map[string]string{"role": "not a value"},
 				}
 				return nil
 			},
-			wantReason: snapshotv1alpha1.PodGroupReasonRefused,
-			wantInMsg:  `spec.members[1].podSnapshotTemplate.metadata.labels`,
+			wantReason: snapshotv1alpha1.ReasonInvalidSpec,
+			wantInMsg:  `spec.podSnapshotMetadata.labels: Invalid value: "not a value"`,
+		},
+		{
+			name: "group metadata has an invalid annotation",
+			mutate: func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
+				group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
+					Annotations: map[string]string{"bad annotation": "x"},
+				}
+				return nil
+			},
+			wantReason: snapshotv1alpha1.ReasonInvalidSpec,
+			wantInMsg:  `spec.podSnapshotMetadata.annotations: Invalid value: "bad annotation"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

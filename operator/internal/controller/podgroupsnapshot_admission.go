@@ -133,24 +133,21 @@ func sourcePodEnded(pod *corev1.Pod) error {
 //
 //   - members name distinct source Pods: a CEL rule comparing 256 Pod names
 //     exceeds the API server's cost budget;
-//   - every member's template labels and annotations are valid on a
-//     PodSnapshot, so no member's PodSnapshot fails to be created after its
-//     peers' were.
+//   - the group's labels and annotations are valid on each member's PodSnapshot.
 func podGroupSnapshotSpecRefusal(group *snapshotv1alpha1.PodGroupSnapshot) *podGroupAdmission {
 	members := group.Spec.Members
 	sources := make(map[string]string, len(members))
-	for rank, member := range members {
+	for _, member := range members {
 		name := member.Source.PodRef.Name
 		if first, found := sources[name]; found {
 			return ptr.To(podGroupRefusal(fmt.Sprintf("members %q and %q name the same source Pod %q", first, member.ID, name)))
 		}
 		sources[name] = member.ID
-		if member.PodSnapshotTemplate == nil {
-			continue
-		}
-		path := field.NewPath("spec", "members").Index(rank).Child("podSnapshotTemplate", "metadata")
-		if err := validateTemplateMetadata(member.PodSnapshotTemplate.Metadata, path); err != nil {
-			return ptr.To(podGroupRefusal(fmt.Sprintf("member %q: %v", member.ID, err)))
+	}
+	path := field.NewPath("spec", "podSnapshotMetadata")
+	if err := validateTemplateMetadata(group.Spec.PodSnapshotMetadata, path); err != nil {
+		return &podGroupAdmission{
+			state: podGroupAdmissionRefused, reason: snapshotv1alpha1.ReasonInvalidSpec, message: err.Error(),
 		}
 	}
 	return nil

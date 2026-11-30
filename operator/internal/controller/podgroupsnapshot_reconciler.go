@@ -311,19 +311,18 @@ func podGroupMemberPodSnapshotName(group *snapshotv1alpha1.PodGroupSnapshot, mem
 }
 
 // buildMemberPodSnapshot builds the PodSnapshot of the member at rank. It
-// takes the labels, annotations and container settings from the member's
-// template; the controller owns the rest: the name, a controller owner
-// reference to the group, spec.podGroup, and spec.source from the member.
+// sets the group's metadata and the member's container settings. The
+// controller sets the name, owner reference, membership, and source.
 func buildMemberPodSnapshot(group *snapshotv1alpha1.PodGroupSnapshot, rank int) *snapshotv1alpha1.PodSnapshot {
 	member := &group.Spec.Members[rank]
 	var podLabels, annotations map[string]string
 	var containers []snapshotv1alpha1.ContainerSnapshotConfig
 	if template := member.PodSnapshotTemplate; template != nil {
 		containers = template.Containers
-		if template.Metadata != nil {
-			podLabels = maps.Clone(template.Metadata.Labels)
-			annotations = maps.Clone(template.Metadata.Annotations)
-		}
+	}
+	if metadata := group.Spec.PodSnapshotMetadata; metadata != nil {
+		podLabels = maps.Clone(metadata.Labels)
+		annotations = maps.Clone(metadata.Annotations)
 	}
 	snap := newPodSnapshot(
 		metav1.ObjectMeta{
