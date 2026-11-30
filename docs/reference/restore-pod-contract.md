@@ -229,8 +229,23 @@ workload controller supplies the labels that identify the group and member.
 | `nvidia.com/restore-member-label` | Key of the label whose value is the member ID. |
 | `nvidia.com/restore-container-map` | Optional `source=destination` pair when the destination container has a different name. |
 
-Snapshot reserves `nvidia.com/podgroupsnapshot` for the attempt's snapshot name.
-Do not include it in `restore-group-labels`.
+On Pods with `nvidia.com/restore-from-group`, the agent reports
+`Restored=False` with reason `RestoreIncompatible` for a malformed group
+restore declaration. The operator creates no attempt for that Pod.
+The declaration is malformed when:
+
+- The Pod also carries `nvidia.com/restore-from`.
+- `nvidia.com/restore-from-group` is empty or gives an invalid object name.
+- `nvidia.com/restore-group-labels` is empty, contains an invalid label key,
+  or includes the reserved `nvidia.com/podgroupsnapshot` label.
+- A label named in `nvidia.com/restore-group-labels` is missing from the Pod or
+  has an empty value.
+- `nvidia.com/restore-member-label` is missing or names an invalid or missing
+  label, its value is not a DNS label, or it also appears in
+  `nvidia.com/restore-group-labels`.
+
+A Pod that names a valid snapshot that does not exist waits for that snapshot,
+just as a single-Pod restore does.
 
 Use `podcontract.BuildGroupTarget` to set the annotations and shape the
 destination. It adds the control volume, mount, environment, and
