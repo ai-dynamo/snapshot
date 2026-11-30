@@ -255,8 +255,10 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		}
 		// gpu.Abort is also that execution's teardown, so the GPU path always
 		// releases. A dial failure is no answer from the broker, so a completed
-		// dump is kept.
-		if gpu == nil && dumpComplete &&
+		// dump is kept, unless it is a pod group member's: the member's failure
+		// fails the attempt, which never runs again, so nothing could publish
+		// the dump.
+		if gpu == nil && dumpComplete && req.Group == nil &&
 			(pagebroker.CommitWorthRetrying(retErr) || pagebroker.IsDialError(retErr)) {
 			return
 		}
