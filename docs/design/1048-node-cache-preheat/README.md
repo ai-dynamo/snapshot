@@ -195,7 +195,7 @@ do not change.
 A node needs a copy of a snapshot when at least one policy selects both the
 node and the snapshot. Each agent decides this for its own node.
 
-A policy selects a `PodSnapshot`. The copy is a copy of the
+A policy selects a `PodSnapshot` by name or by labels. The copy is a copy of the
 `PodSnapshotContent` that `status.boundSnapshotContentName` of that
 `PodSnapshot` names. The agent lists the copy only when that
 `PodSnapshotContent` has a `Ready` condition with status `"True"` and no
@@ -271,7 +271,9 @@ One fill follows these steps:
 3. PageBroker refuses the fill if the snapshot does not fit within the size
    limit.
 4. PageBroker copies the files, for all containers of the snapshot, into one
-   temporary directory, `.fill/`, beside `artifacts/` in the node cache.
+   temporary directory, `.fill/`, beside `artifacts/` in the node cache. It
+   writes with direct I/O from a fixed set of buffers, so the memory of a
+   fill does not grow with the size of the copy.
 5. PageBroker checks that every listed file is present with the listed size,
    and writes the data to the disk.
 6. The agent checks that the copy is still selected, that the
@@ -386,8 +388,8 @@ cluster-scoped. Existing kinds do not change.
 
 **`SnapshotCachePolicy`.** Administrators write it. Short name:
 `snapcachepolicy`. It has no status. The following policy selects every
-snapshot of `team-a`, and one snapshot of `team-b`, for the nodes of one
-pool:
+snapshot of `team-a`, one snapshot of `team-b`, and the labeled snapshots of
+`team-c`, for the nodes of one pool:
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -401,6 +403,9 @@ spec:
     - namespace: team-a
     - namespace: team-b
       name: llm-warm
+    - namespace: team-c
+      selector:
+        example.com/preheat: "true"
 ```
 
 | Field | Type | Required | Meaning |
@@ -408,7 +413,11 @@ spec:
 | `spec.nodeSelector` | map of string to string | No | Node labels. A node must have every label. Without it, the policy selects every node. |
 | `spec.snapshots` | list, 1 entry or more | Yes | The selected `PodSnapshot` objects. |
 | `spec.snapshots[].namespace` | string | Yes | Namespace of the `PodSnapshot`. |
-| `spec.snapshots[].name` | string | No | Name of the `PodSnapshot`. Without it, the entry selects every `PodSnapshot` in the namespace, including later ones. |
+| `spec.snapshots[].name` | string | No | Name of the `PodSnapshot`. |
+| `spec.snapshots[].selector` | map of string to string | No | Labels of the `PodSnapshot`. The entry selects the snapshots in the namespace that have every label, including later ones. Not allowed together with `name`. |
+
+An entry with only a namespace selects every `PodSnapshot` in that namespace,
+including later ones.
 
 Policies add up and never conflict. The label `kubernetes.io/hostname`
 selects one node. A policy can change after it is created.
@@ -551,8 +560,9 @@ most two nodes do that at a time.
 ### Monitoring
 
 The cache status object of a node shows its copies ([API](#api)). The agent
-also emits these events on the `PodSnapshot`. Each event names the node and
-the `PodSnapshotContent` UID.
+also emits these events on the cache status object of its node. Each event
+names the `PodSnapshot` and the `PodSnapshotContent` UID. Kubernetes lists
+the events of a cluster-scoped object in the `default` namespace.
 
 | Reason | Type | When |
 | --- | --- | --- |
@@ -587,7 +597,8 @@ for an S3 store:
 - **Alpha:** The kinds are `v1alpha1`. No node fills a copy unless the size
   limit is set and a policy exists.
 - **Beta:** The end-to-end scenarios pass for both store types. The effect of
-  a fill on restores on the same node is measured and documented.
+  a fill on restores on the same node, and the memory of a fill, are
+  measured and documented.
 - **GA:** Field evidence shows that the documented limits hold, and the
   names are settled.
 
