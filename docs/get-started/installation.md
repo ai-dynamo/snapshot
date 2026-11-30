@@ -128,6 +128,10 @@ sets itself stays, so remove it from the template to get the cluster default.
 - `seccomp.deploy=false`
 - `seccomp.applyToSourcePods=false`
 
+The values apply only to SnapshotJobs created after the change. The operator
+does not change an existing source Job, so a SnapshotJob whose source Pod was
+refused stays blocked. Delete that SnapshotJob and create it again.
+
 `snapshotctl checkpoint` and `snapshotctl restore` set the same profile. Pass
 `--apply-seccomp-profile=false` to both to run them under `restricted-v2`. See
 [`snapshotctl` CLI](../reference/cli.md#checkpoint).
