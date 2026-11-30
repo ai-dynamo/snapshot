@@ -159,13 +159,13 @@ func TestPodSnapshotBindsThroughItsStoreAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Create(ctx, &snapshotv1alpha1.SnapshotStore{
 			ObjectMeta: metav1.ObjectMeta{Name: "gold"},
 			Spec: snapshotv1alpha1.SnapshotStoreSpec{
-				ReclaimPolicy: snapshotv1alpha1.ReclaimPolicyRetain,
+				ReclaimPolicy: snapshotv1alpha1.ReclaimPolicyDelete,
 				PVC:           &snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "/gold"},
 			},
 		}))
 		require.Eventually(t, func() bool { return boundContent(snap) != nil }, storeEventually, storeTick)
 		content := boundContent(snap)
 		assert.Equal(t, "gold", content.Spec.Storage.SnapshotStoreName)
-		assert.Equal(t, snapshotv1alpha1.ReclaimPolicyRetain, content.Spec.Storage.ReclaimPolicy)
+		assert.Equal(t, snapshotv1alpha1.ReclaimPolicyDelete, content.Spec.Storage.ReclaimPolicy)
 	})
 }

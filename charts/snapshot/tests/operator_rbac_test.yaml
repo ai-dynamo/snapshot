@@ -98,7 +98,7 @@ tests:
               - snapshotstores.nvidia.com
             verbs: ["get", "patch"]
 
-  - it: lets the operator reconcile stores and name the cluster
+  - it: lets the operator create and reconcile stores and name the cluster
     documentSelector:
       path: kind
       value: ClusterRole
@@ -108,7 +108,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["snapshotstores"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["create", "get", "list", "watch", "update", "patch"]
       - contains:
           path: rules
           content:

@@ -13,7 +13,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -69,36 +68,41 @@ func TestSnapshotJobWaitsForAStoreThatIsNotReady(t *testing.T) {
 	assert.Zero(t, sourceJobCount(t, r), "no source pod starts before the store can be used")
 }
 
-func TestSnapshotJobFailsForAStoreThatIsMissingOrTerminating(t *testing.T) {
+func TestSnapshotJobWaitsForAStoreThatIsMissing(t *testing.T) {
+	sj := minimalSnapshotJob()
+	r := bindingJobReconciler(makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj))
+
+	updated := snapshotJobAfterReconcile(t, r, sj)
+
+	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated), "a store that is applied with the job can arrive after it")
+	running := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+	require.NotNil(t, running)
+	assert.Equal(t, metav1.ConditionFalse, running.Status)
+	assert.Equal(t, ReasonStoreNotFound, running.Reason)
+	assert.Zero(t, sourceJobCount(t, r))
+
+	require.NoError(t, r.Create(context.Background(), readyStore("default")))
+	updated = snapshotJobAfterReconcile(t, r, sj)
+
+	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
+	assert.Equal(t, 1, sourceJobCount(t, r), "the job starts when the store appears")
+}
+
+func TestSnapshotJobFailsForAStoreThatIsTerminating(t *testing.T) {
 	terminating := readyStore("default")
 	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
 	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
-	for _, tc := range []struct {
-		name    string
-		store   *snapshotv1alpha1.SnapshotStore
-		message string
-	}{
-		{"missing", nil, ReasonStoreNotFound},
-		{"terminating", terminating, ReasonStoreTerminating},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sj := minimalSnapshotJob()
-			objects := []client.Object{sj}
-			if tc.store != nil {
-				objects = append(objects, tc.store)
-			}
-			r := bindingJobReconciler(makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), objects...))
+	sj := minimalSnapshotJob()
+	r := bindingJobReconciler(makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj, terminating))
 
-			updated := snapshotJobAfterReconcile(t, r, sj)
+	updated := snapshotJobAfterReconcile(t, r, sj)
 
-			assert.True(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
-			failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
-			require.NotNil(t, failed)
-			assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, failed.Reason)
-			assert.Contains(t, failed.Message, tc.message)
-			assert.Zero(t, sourceJobCount(t, r))
-		})
-	}
+	assert.True(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, failed.Reason)
+	assert.Contains(t, failed.Message, ReasonStoreTerminating)
+	assert.Zero(t, sourceJobCount(t, r))
 }
 
 func TestSnapshotJobUsesTheStoreItsTemplateNames(t *testing.T) {

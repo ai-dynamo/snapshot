@@ -187,10 +187,10 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 			return snapshotJobObservation{}, ctrl.Result{}, err
 		}
 		switch resolution.Reason {
-		case ReasonStoreNotFound, ReasonStoreTerminating:
+		case ReasonStoreTerminating:
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec,
 				fmt.Errorf("%s: %s", resolution.Reason, resolution.Message)), ctrl.Result{}, nil
-		case ReasonStoreNotReady:
+		case ReasonStoreNotFound, ReasonStoreNotReady:
 			return snapshotJobObservation{waiting: &snapshotJobWait{reason: resolution.Reason, message: resolution.Message}}, ctrl.Result{}, nil
 		}
 		desiredJob, buildErr := buildSourceJob(sj, r.SourcePodSeccompProfile)

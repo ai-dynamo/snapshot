@@ -89,7 +89,7 @@ type PodSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=create;get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=get;list;watch
+// +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
@@ -332,14 +332,14 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	if !resolution.Usable() {
 		return sr.recordPendingReason(ctx, snap, resolution.Reason, resolution.Message)
 	}
-	content, created, err := sr.ensurePodSnapshotContent(ctx, snap, podSnapshotContentName(snap), pod, resolution.Store)
+	content, err := sr.ensurePodSnapshotContent(ctx, snap, podSnapshotContentName(snap), pod, resolution.Store)
 	if err != nil {
 		if errors.Is(err, errContentConflict) {
 			return sr.failPodSnapshot(ctx, snap, "ContentConflict", err)
 		}
 		return ctrl.Result{}, err
 	}
-	if created && resolution.Store != nil {
+	if resolution.Store != nil {
 		if err := sr.confirmStoreStillUsable(ctx, resolution.Store.Name, content); err != nil {
 			if errors.Is(err, errStoreTerminating) {
 				return sr.failPodSnapshot(ctx, snap, ReasonStoreTerminating, err)
@@ -399,7 +399,7 @@ func validateSourcePod(snap *snapshotv1alpha1.PodSnapshot, pod *corev1.Pod) erro
 // so the content almost never exists here — assume it does not and Create it. The only way it can
 // already exist is a prior reconcile that created it but crashed before the status write, surfaced as
 // AlreadyExists; only then do we re-fetch, confirm it is ours (the spec is immutable), and adopt it.
-func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, store *snapshotv1alpha1.SnapshotStore) (*snapshotv1alpha1.PodSnapshotContent, bool, error) {
+func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, store *snapshotv1alpha1.SnapshotStore) (*snapshotv1alpha1.PodSnapshotContent, error) {
 	content := sr.buildPodSnapshotContent(snap, contentName, pod, store)
 	if err := sr.Create(ctx, content); err != nil {
 		if apierrors.IsAlreadyExists(err) {
@@ -407,25 +407,25 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 			// A NotFound here is a benign delete/recreate race; the returned error just requeues and the
 			// next Create succeeds.
 			if err := sr.Get(ctx, client.ObjectKey{Name: contentName}, existing); err != nil {
-				return nil, false, fmt.Errorf("get existing PodSnapshotContent %q: %w", contentName, err)
+				return nil, fmt.Errorf("get existing PodSnapshotContent %q: %w", contentName, err)
 			}
 			if err := verifyContentBacklink(snap, existing); err != nil {
 				// %v on the inner: only errContentConflict needs to be unwrappable by the caller.
-				return nil, false, fmt.Errorf("%w: %v", errContentConflict, err)
+				return nil, fmt.Errorf("%w: %v", errContentConflict, err)
 			}
-			return existing, false, nil
+			return existing, nil
 		}
 		sr.Recorder.Event(snap, corev1.EventTypeWarning, "SnapshotContentCreateFailed", err.Error())
-		return nil, false, fmt.Errorf("create PodSnapshotContent %q: %w", contentName, err)
+		return nil, fmt.Errorf("create PodSnapshotContent %q: %w", contentName, err)
 	}
-	return content, true, nil
+	return content, nil
 }
 
 // errStoreTerminating means the store is terminating or gone.
 var errStoreTerminating = errors.New("snapshot store is being deleted or is gone")
 
-// confirmStoreStillUsable reads the store from the API server after the content
-// is created. If the store is terminating or gone, it deletes the new content.
+// confirmStoreStillUsable reads the store from the API server before the content
+// is bound. If the store is terminating or gone, it deletes the content.
 // The store finalizer lists content live, so a store that is still there cannot
 // be released before the content goes.
 func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
