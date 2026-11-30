@@ -226,8 +226,8 @@ The member's `nodeName`, `podSnapshot`, and `startedAt` are write-once.
 ### PodGroupSnapshotContent
 
 The operator creates this cluster-scoped record when group checkpointing
-starts. The record holds the member IDs in rank order and binds each member's
-content by name and UID.
+starts. Its spec is immutable and lists the member IDs in rank order. The
+record binds each member's content by name and UID.
 
 | Field                      | Type                                  | Description |
 |----------------------------|---------------------------------------|-------------|
@@ -242,8 +242,9 @@ The operator creates one attempt when it sees the first Pod with a valid group
 declaration and an existing snapshot. See
 [Group Restore Targets](restore-pod-contract.md#group-restore-targets).
 
-The attempt's name uses the snapshot name, its UID, and the group key. It
-has no owner reference. The operator deletes a finished attempt, or one
+The attempt's name is the snapshot name followed by a hash of the snapshot
+UID and group key. The hash is at least 80 bits. The attempt has no owner
+reference. The operator deletes a finished attempt, or one
 abandoned before its formation clock starts, once none of its recorded Pods
 exists.
 
@@ -347,7 +348,7 @@ listed for selection and debugging.
 | `nvidia.com/snapshot-node`             | `PodSnapshotContent`            | Mirrors `spec.source.nodeName` so each node agent can select its own work.                                     |
 | `nvidia.com/snapshot-job`              | `PodSnapshot`                   | Maps a produced `PodSnapshot` back to the `SnapshotJob` that created it.                                       |
 | `nvidia.com/snapshot-job-uid`          | `SnapshotJob`-created resources | Binds them to one `SnapshotJob` incarnation, since names can be reused.                                        |
-| `nvidia.com/podgroupsnapshot` | Label on a `PodGroupRestore` with the snapshot name. Match `spec.snapshotRef.uid` to select one exact snapshot. |
+| `nvidia.com/podgroupsnapshot` | `PodGroupRestore` | Holds the snapshot name. Match `spec.snapshotRef.uid` to select one exact snapshot. |
 
 ## The Snapshot-Control Volume
 

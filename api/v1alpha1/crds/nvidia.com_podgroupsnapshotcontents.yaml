@@ -51,6 +51,8 @@ spec:
           metadata:
             type: object
           spec:
+            description: PodGroupSnapshotContentSpec declares the group membership
+              and is immutable.
             properties:
               members:
                 description: Members in rank order, copied from the capturing PodGroupSnapshot.
@@ -81,8 +83,11 @@ spec:
             - message: member IDs must be unique
               rule: self.members.all(m, self.members.exists_one(n, n.id == m.id))
           status:
+            description: PodGroupSnapshotContentStatus records member bindings and
+              readiness.
             properties:
               conditions:
+                description: Conditions reports the record's readiness.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -142,7 +147,11 @@ spec:
                 - type
                 x-kubernetes-list-type: map
               members:
+                description: Members holds the bindings for declared members. A binding
+                  is permanent.
                 items:
+                  description: PodGroupSnapshotContentMemberStatus binds one declared
+                    member to its content.
                   properties:
                     content:
                       description: |-
@@ -166,6 +175,7 @@ spec:
                       - uid
                       type: object
                     id:
+                      description: ID is the member's ID in spec.members.
                       maxLength: 63
                       minLength: 1
                       type: string

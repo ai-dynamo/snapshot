@@ -15,6 +15,8 @@ type PodGroupSnapshotContentMember struct {
 	ID string `json:"id"`
 }
 
+// PodGroupSnapshotContentSpec declares the group membership and is immutable.
+//
 // +kubebuilder:validation:XValidation:rule="self.members.all(m, self.members.exists_one(n, n.id == m.id))",message="member IDs must be unique"
 type PodGroupSnapshotContentSpec struct {
 	// Members in rank order, copied from the capturing PodGroupSnapshot.
@@ -25,8 +27,11 @@ type PodGroupSnapshotContentSpec struct {
 	Members []PodGroupSnapshotContentMember `json:"members"`
 }
 
+// PodGroupSnapshotContentMemberStatus binds one declared member to its content.
+//
 // +kubebuilder:validation:XValidation:rule="self == oldSelf",message="a bound member is immutable"
 type PodGroupSnapshotContentMemberStatus struct {
+	// ID is the member's ID in spec.members.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Required
@@ -38,13 +43,16 @@ type PodGroupSnapshotContentMemberStatus struct {
 	Content ObjectIdentity `json:"content"`
 }
 
+// PodGroupSnapshotContentStatus records member bindings and readiness.
 type PodGroupSnapshotContentStatus struct {
+	// Members holds the bindings for declared members. A binding is permanent.
 	// +optional
 	// +kubebuilder:validation:MaxItems=256
 	// +kubebuilder:validation:XValidation:rule="oldSelf.all(o, self.exists(n, n.id == o.id))",message="bound members cannot be removed"
 	// +listType=map
 	// +listMapKey=id
 	Members []PodGroupSnapshotContentMemberStatus `json:"members,omitempty"`
+	// Conditions reports the record's readiness.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -75,6 +83,7 @@ type PodGroupSnapshotContent struct {
 }
 
 // +kubebuilder:object:root=true
+
 // PodGroupSnapshotContentList contains a list of PodGroupSnapshotContent.
 type PodGroupSnapshotContentList struct {
 	metav1.TypeMeta `json:",inline"`

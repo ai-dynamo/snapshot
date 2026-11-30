@@ -265,9 +265,12 @@ target, err := podcontract.BuildGroupTarget(
 )
 ```
 
-The startup probe checks every second with `failureThreshold: 2147483647`.
-Snapshot's formation and restore deadlines determine when the attempt ends.
-The workload owner creates and schedules the Pods.
+The startup probe checks every second with `failureThreshold: 2147483647`, so
+it does not expire in practice. Once an attempt exists and one of its Pods
+is scheduled, the formation timeout bounds the wait for the group to form.
+The restore deadline bounds the restore from formation. The workload owner
+bounds the wait until the snapshot exists and the first group Pod is
+scheduled. If that wait expires, the owner deletes the Pods.
 
 The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's
@@ -277,8 +280,10 @@ The operator validates each Pod before it claims it. The claim writes only
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
 - Let each destination start independently. An init container that waits for
   peers can prevent the group from forming.
-- Restore a member only with its group. Standalone restore of a `PodSnapshot`
-  or content with `spec.podGroup` is refused with `RestoreIncompatible`.
+- Restore a member only with its group. Agents with group support refuse a
+  standalone restore of a `PodSnapshot` or content with `spec.podGroup` with
+  reason `RestoreIncompatible`. Standalone restore of a member is unsupported
+  on older agents.
 - Use `podcontract.ClassifyRestoreOutcome` to read progress. `GroupPending`,
   `SnapshotPending`, and `ContentPending` classify as `Pending`.
 - A group member's `restore-complete` contains the attempt UID under `attempt`.

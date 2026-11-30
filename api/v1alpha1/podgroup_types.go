@@ -5,12 +5,12 @@ package v1alpha1
 
 import "k8s.io/apimachinery/pkg/types"
 
-// PodGroupMaxDeadlineSeconds is the longest deadlineSeconds of a
-// PodGroupSnapshot or PodGroupRestore. It also caps the restore formation
-// timeout (formationTimeoutSeconds).
+// PodGroupMaxDeadlineSeconds caps deadlineSeconds on a PodGroupSnapshot or
+// PodGroupRestore, formationTimeoutSeconds on a PodGroupRestore, and the
+// operator's configured restore deadline.
 const PodGroupMaxDeadlineSeconds = 86400
 
-// PodGroupSnapshot and PodGroupRestore condition types. Only the operator sets
+// PodGroupSnapshot, PodGroupSnapshotContent, and PodGroupRestore condition types. Only the operator sets
 // them, via meta.SetStatusCondition.
 const (
 	// PodGroupConditionAdmitted is True, with reason Committed, once the
@@ -20,12 +20,14 @@ const (
 	// admitted, and False with the wait's or the failure's reason otherwise.
 	// A restore first waits for Formed.
 	PodGroupConditionAdmitted = "Admitted"
-	// PodGroupConditionFormed turns True once the operator writes the restore
-	// membership. While False, its reason explains what prevents formation.
+	// PodGroupConditionFormed applies only to a PodGroupRestore. It turns True
+	// once, when the operator writes the members. While False, its reason
+	// explains what prevents formation.
 	PodGroupConditionFormed = "Formed"
 	// PodGroupConditionReady is True when every member of a PodGroupSnapshot is
 	// Checkpointed, or every member of a PodGroupRestore is Released. On a group
-	// content, it means every declared member content is bound and Ready.
+	// content, every declared member is bound and its content exists with the
+	// recorded UID and is Ready.
 	PodGroupConditionReady = "Ready"
 	// PodGroupConditionFailed is True when the attempt failed terminally.
 	PodGroupConditionFailed = "Failed"

@@ -26,7 +26,8 @@ const (
 	RestoreContainerMapAnnotation = "nvidia.com/restore-container-map"
 
 	// RestoreFromGroupAnnotation names the PodGroupSnapshot in the Pod's
-	// namespace. The workload owner sets it on every group restore Pod.
+	// namespace. BuildGroupTarget sets it when shaping a new Pod. A Pod without
+	// it is never a group target. The operator indexes Pods by this annotation.
 	RestoreFromGroupAnnotation = "nvidia.com/restore-from-group"
 
 	// RestoreGroupLabelsAnnotation lists the comma-separated label keys that
@@ -43,6 +44,7 @@ const (
 	// RestoreGroupUIDAnnotation holds the UID of the PodGroupRestore that
 	// claimed the Pod. Only the operator writes it, in a patch conditional
 	// on the Pod's resourceVersion. A Pod is claimed once and never rebound.
+	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
