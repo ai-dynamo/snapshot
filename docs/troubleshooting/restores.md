@@ -152,11 +152,29 @@ attempt ends as `DeadlineExceeded` instead, whichever member failed.
 - Two members had one Pod IP at capture, or have one now, or the checkpoint records a Pod IP that does not parse. The message names the IPs
 - The restore cannot hold the connections it keeps: the node's kernel lacks nf_tables, or the agent cannot use it in the restore Pod's network namespace (`can hold connections`)
 - Members linked by GPU memory they shared over NVLink at checkpoint, directly or through other members, are not on GPUs in one NVLink clique, or one of their GPUs is not ready on its NVLink fabric (`must be restored onto GPUs in one NVLink clique`). Separate sets of members, which share no memory with each other directly or through other members, may be in different cliques. The message names the rank, the GPU, and the clique, cluster, or state that differs. Compare `nvidia-smi --query-gpu=uuid,fabric.state,fabric.status,fabric.clusterUuid,fabric.cliqueId --format=csv` on the restore Pods' nodes
-- Another member refused first (`Refused`), and its agent's log carries the step
+- Another member refused first (`Refused`). Its own restore Pod carries the original error, as shown below
 - A member never arrived, so the attempt's deadline passed (`DeadlineExceeded`)
+
+<!-- Placeholder: the refusal of a hostNetwork member. Add its bullet above once its error text is final. -->
 
 ```bash
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.podIP}'
+```
+
+To find the member that refused first, read the `nvidia.com/Restored` message
+of each restore Pod. A member that failed because another one refused carries
+`session failed: Refused`. The member that refused carries the original error:
+
+```bash
+kubectl get pods -n <ns> -o custom-columns='POD:.metadata.name,NODE:.spec.nodeName,MESSAGE:.status.conditions[?(@.type=="nvidia.com/Restored")].message'
+```
+
+Then read the log of the agent on that Pod's node:
+
+```bash
+agent=$(kubectl get pods -n <snapshot-ns> -l app.kubernetes.io/component=snapshot-agent \
+  --field-selector spec.nodeName=<node> -o name)
+kubectl logs $agent -n <snapshot-ns> -c agent | grep '"step"'
 ```
 
 ### recording that the member started
@@ -217,12 +235,12 @@ placeholder for nsrestore to read. Causes are the same as for the bundle mount.
 
 ### keeping the connections to the pod group's other members
 
-A member of a pod group keeps its TCP connections to the other members. Before
-CRIU runs, the agent drops the packets of those connections in the restore
-Pod's network namespace. CRIU then restores the member and waits, before any
-of its processes runs, until every member has restored its sockets
-(`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
-on for the connections that had it, and lets CRIU continue.
+A member of a pod group keeps its direct IPv4 TCP connections to the other
+members' Pod IPs. Before CRIU runs, the agent drops the packets of those
+connections in the restore Pod's network namespace. CRIU then restores the
+member and waits, before any of its processes runs, until every member has
+restored its sockets (`sockets-restored`). The agent then lifts the hold, turns
+`SO_KEEPALIVE` back on for the connections that had it, and lets CRIU continue.
 
 **Likely causes:**
 
@@ -232,6 +250,16 @@ on for the connections that had it, and lets CRIU continue.
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
+A connection through a Kubernetes Service's virtual IP is not kept, even when
+the Service forwards to a member. The member that opened it is restored with
+that socket unconnected. To keep such a connection, connect to the member's Pod
+IP, for example through a headless Service, which gives clients the Pod IPs
+directly. For a headless Service, this command prints `None`:
+
+```bash
+kubectl get service <service> -n <ns> -o jsonpath='{.spec.clusterIP}'
 ```
 
 ### running nsrestore
