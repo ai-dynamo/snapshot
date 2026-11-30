@@ -348,8 +348,8 @@ the `PodSnapshotContent` objects. When it cannot, it removes nothing.
 A fill of a copy that is no longer wanted is cancelled.
 
 To remove a copy from one node only, the administrator changes the labels of
-the node or the policy, so that no policy selects the copy for that node. A
-copy that a policy still selects is not removed.
+that node, or changes the policy, so that no policy selects the copy for
+that node. A copy that a policy still selects is not removed.
 
 ### Failure and Recovery
 
