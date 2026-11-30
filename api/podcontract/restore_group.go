@@ -16,6 +16,10 @@ import (
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
+// The API's largest startup probe failure threshold keeps the probe from
+// expiring in practice. Snapshot's deadlines and the owner bound the wait.
+const groupRestoreStartupFailureThreshold int32 = math.MaxInt32
+
 // GroupRestoreDeclaration identifies the snapshot, group, and member of a
 // restore Pod. MatchLabels holds the labels that give the GroupKey its value.
 type GroupRestoreDeclaration struct {
@@ -186,19 +190,21 @@ func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Optio
 
 	options.EnableStartupGate = true
 	destinations := []string{destination}
-	if err := ensureRestorePodSpec(&result.Spec, destinations, options, math.MaxInt32); err != nil {
+	if err := ensureRestorePodSpec(&result.Spec, destinations, options, groupRestoreStartupFailureThreshold); err != nil {
 		return nil, err
 	}
-	if err := validateCanonicalDestinations(&result.Spec, destinations, options, math.MaxInt32); err != nil {
+	if err := validateCanonicalDestinations(&result.Spec, destinations, options,
+		groupRestoreStartupFailureThreshold); err != nil {
 		return nil, fmt.Errorf("validate shaped group restore Pod: %w", err)
 	}
 	return result, nil
 }
 
 // ResolveGroupRestoreMapping returns the single container mapping for a group
-// member. An explicit map can be resolved with an empty capturedSource, as
-// the NRI plugin does. With no explicit map, capturedSource must be known and
-// its name is also the destination.
+// member. Only the NRI plugin may pass an empty capturedSource with an
+// explicit map, which skips the source check. Callers that store the mapping,
+// such as the operator recording status.pods, must supply the captured
+// container. Without an explicit map, that name is also the destination.
 func ResolveGroupRestoreMapping(annotations map[string]string, capturedSource string) (ContainerMapping, error) {
 	capturedSource = strings.TrimSpace(capturedSource)
 	if _, explicit := annotations[RestoreContainerMapAnnotation]; !explicit && capturedSource == "" {
@@ -238,7 +244,8 @@ func ValidateGroupTarget(pod *corev1.Pod, mapping ContainerMapping) error {
 	if err := validateRestoreDestinations(&pod.Spec, destinations); err != nil {
 		return err
 	}
-	return validateCanonicalDestinations(&pod.Spec, destinations, Options{EnableStartupGate: true}, math.MaxInt32)
+	return validateCanonicalDestinations(&pod.Spec, destinations, Options{EnableStartupGate: true},
+		groupRestoreStartupFailureThreshold)
 }
 
 // ClaimGroupTarget validates the destination and returns a deep copy with only
