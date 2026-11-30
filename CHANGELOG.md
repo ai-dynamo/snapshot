@@ -198,6 +198,11 @@ commit-level history for each release is on its
   `Failed=True` and reason `InvalidSpec`, and the condition message carries the
   rejected field. It used to keep an empty status and retry without end. Create
   a new `SnapshotJob` with the template fixed.
+- A `helm upgrade` that changes only an agent setting, a `config.*` value or
+  `pageBroker.restoreMode`, now restarts the agent pod on each node. The agent
+  reads these settings at startup, so the change used to reach the ConfigMap
+  and no running agent. See
+  [Helm Chart Values](docs/reference/helm-values.md#agent-config-config).
 
 - A checkpoint no longer starts on a target container while another checkpoint
   of that container runs. The node agent could start a second checkpoint of the
