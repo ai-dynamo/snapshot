@@ -70,7 +70,7 @@ func runPVCSteps(clusterID string, store PVC) error {
 	if err := removeStaleAccessCheck(claim, file); err != nil {
 		return &Failure{Step: StepWrite, Err: err}
 	}
-	if err := claim.WriteFile(file, accessCheckPayload, 0o644); err != nil {
+	if err := writeAccessCheck(claim, file); err != nil {
 		return &Failure{Step: StepWrite, Err: err}
 	}
 	defer func() { _ = claim.Remove(file) }()
@@ -99,6 +99,21 @@ func runPVCSteps(clusterID string, store PVC) error {
 		return &Failure{Step: StepDelete, Err: err}
 	}
 	return nil
+}
+
+// writeAccessCheck creates the test file. It refuses a name that exists, so
+// it does not write through a symbolic link.
+func writeAccessCheck(claim *os.Root, file string) error {
+	f, err := claim.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(accessCheckPayload); err != nil {
+		_ = f.Close()
+		_ = claim.Remove(file)
+		return err
+	}
+	return f.Close()
 }
 
 // removeStaleAccessCheck removes a regular file left by an interrupted check.
