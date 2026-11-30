@@ -78,7 +78,8 @@ type Member struct {
 	agent   coordinator.Store
 	attempt string
 	id      string
-	// admissions holds every member's admission, by rank, once Admit returns.
+	// admissions holds every member's admission, by rank, once Admit has
+	// returned nil, and is nil until then.
 	admissions []Admission
 	// enteredAdmitted is set once the member calls the Admitted barrier, after
 	// which the attempt may have committed: an arrival that was recorded stays
@@ -173,7 +174,10 @@ func (m *Member) Admit(ctx context.Context, own Admission) error {
 	return nil
 }
 
-// Admissions returns every member's admission, by rank, once Admit returned.
+// Admissions returns every member's admission, by rank, once Admit has
+// returned nil. A member whose Admit failed has none, even one that published
+// its own: the attempt may end, when another member refuses, before it has
+// read the others'.
 func (m *Member) Admissions() []Admission { return m.admissions }
 
 // PeerIPs maps the IP each other member had at capture to its IP now, from

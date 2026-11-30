@@ -32,8 +32,8 @@ type Relay struct {
 }
 
 // OpenRelay serves a relay's session socket until Close. Call it once Admit
-// has returned. It returns nil for a member whose admission said it runs no
-// relay.
+// has returned nil. It returns nil for a member whose admission said it runs
+// no relay.
 func (m *Member) OpenRelay(ctx context.Context) (*Relay, error) {
 	if !m.admissions[m.Rank()].RunsRelay {
 		return nil, nil
