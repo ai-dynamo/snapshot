@@ -1339,6 +1339,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		PodName:                     op.pod.Name,
 		PodNamespace:                op.pod.Namespace,
 		TargetPodIP:                 op.pod.Status.PodIP,
+		HostNetwork:                 op.pod.Spec.HostNetwork,
 		ArtifactContainerName:       op.artifact.SourceContainerName,
 		DestinationContainerName:    op.destination,
 		SkipCompatCheck:             op.skipCompatCheck,

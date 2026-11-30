@@ -132,6 +132,9 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		podIP string
+		// hostNetwork is the source Pod's setting, and tcpEstablished the
+		// agent's.
+		hostNetwork, tcpEstablished bool
 		// noStaging leaves PageBroker's staging directory missing, so writing
 		// the manifest, the last step before admission, fails.
 		noStaging     bool
@@ -154,8 +157,25 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			wantReason: session.ReasonRefused,
 		},
 		{
+			name:           "the Pod uses hostNetwork, and the capture keeps its TCP connections",
+			podIP:          "10.0.0.1",
+			hostNetwork:    true,
+			tcpEstablished: true,
+			wantStep:       StepAdmitGroup,
+			wantReason:     session.ReasonRefused,
+		},
+		{
 			name:          "the dump fails",
 			podIP:         "10.0.0.1",
+			wantStep:      StepDumpCRIU,
+			wantDumped:    true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:          "the Pod uses hostNetwork, the capture keeps no TCP connection, and the dump fails",
+			podIP:         "10.0.0.1",
+			hostNetwork:   true,
 			wantStep:      StepDumpCRIU,
 			wantDumped:    true,
 			wantCommitted: true,
@@ -179,8 +199,12 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			cfg := &types.AgentConfig{
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+				CRIU:       types.CRIUSettings{TcpEstablished: tc.tcpEstablished},
 			}
-			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: tc.podIP, Group: member}
+			req := CheckpointRequest{
+				ContentUID: "content-uid", ContainerName: "main", PodIP: tc.podIP, HostNetwork: tc.hostNetwork,
+				Group: member,
+			}
 			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
@@ -1630,4 +1654,69 @@ func capturedAs(member string, ids ...string) *types.PodGroupManifest {
 		})
 	}
 	return captured
+}
+
+func TestGroupRestoreRefusesAHostNetworkPodBeforeItHoldsConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// keptConnections marks the artifact as that of a capture that kept its
+		// established TCP connections.
+		keptConnections bool
+		wantStep        Step
+		wantErr         string
+		wantMounted     bool
+		wantCommitted   bool
+		wantReason      string
+	}{
+		{
+			name:            "the capture kept its TCP connections",
+			keptConnections: true,
+			wantStep:        StepAdmitGroup,
+			wantErr: "the restore Pod sets hostNetwork, and a pod group does not keep the TCP connections " +
+				"of a hostNetwork Pod: run it on the Pod network, without hostNetwork",
+			wantReason: session.ReasonRefused,
+		},
+		{
+			name:          "the capture kept no TCP connection",
+			wantStep:      StepMountBundle,
+			wantMounted:   true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			peerEnded := runPeer(t, peer,
+				group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+			directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+			require.NoError(t, err)
+			manifest, err := types.ReadManifest(directory)
+			require.NoError(t, err)
+			manifest.CRIUDump.CRIU.TcpEstablished = tc.keptConnections
+			require.NoError(t, types.WriteManifest(directory, manifest))
+
+			// The hold is installed only after the restore source is mounted,
+			// which comes after the bundle.
+			mounted := false
+			mounter := stoppingMounter{stop: func() error {
+				mounted = true
+				return errors.New("the bundle mount failed")
+			}}
+			req := RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				TargetPodIP: "10.0.0.1", HostNetwork: true, WithoutProxy: true, SkipCompatCheck: true, Group: member,
+			}
+			_, err = Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			}
+			assert.Equal(t, tc.wantMounted, mounted)
+			outcome := <-peerEnded
+			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
+			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
+		})
+	}
 }
