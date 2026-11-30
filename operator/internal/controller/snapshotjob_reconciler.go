@@ -190,6 +190,15 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 		}
 		switch resolution.Reason {
 		case ReasonStoreTerminating:
+			// A source Job that the cache does not show is not left running.
+			existing := &batchv1.Job{}
+			err := r.NonCacheReadClient.Get(ctx, client.ObjectKey{Namespace: sj.Namespace, Name: sj.Name}, existing)
+			if err == nil {
+				return r.reconcileExistingSourceJob(ctx, sj, existing)
+			}
+			if !apierrors.IsNotFound(err) {
+				return snapshotJobObservation{}, ctrl.Result{}, fmt.Errorf("read source Job %q: %w", sj.Name, err)
+			}
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec,
 				fmt.Errorf("%s: %s", resolution.Reason, resolution.Message)), ctrl.Result{}, nil
 		case ReasonStoreNotFound, ReasonStoreNotReady:

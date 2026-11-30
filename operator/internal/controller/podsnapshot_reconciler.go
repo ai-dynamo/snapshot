@@ -333,6 +333,9 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		return ctrl.Result{}, err
 	}
 	if !resolution.Usable() {
+		if err := sr.confirmStoreOfLeftoverContent(ctx, snap); err != nil {
+			return sr.failForStore(ctx, snap, err)
+		}
 		return sr.recordPendingReason(ctx, snap, resolution.Reason, resolution.Message)
 	}
 	content, err := sr.ensurePodSnapshotContent(ctx, snap, podSnapshotContentName(snap), pod, resolution.Store)
@@ -344,16 +347,36 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	}
 	if resolution.Store != nil {
 		if err := sr.confirmStoreStillUsable(ctx, resolution.Store.Name, content); err != nil {
-			if errors.Is(err, errStoreTerminating) {
-				return sr.failPodSnapshot(ctx, snap, ReasonStoreTerminating, err)
-			}
-			if errors.Is(err, errStoreReplaced) {
-				return sr.failPodSnapshot(ctx, snap, ReasonStoreNotFound, err)
-			}
-			return ctrl.Result{}, err
+			return sr.failForStore(ctx, snap, err)
 		}
 	}
 	return sr.bindContent(ctx, snap, content.Name)
+}
+
+// failForStore fails the PodSnapshot when the store of its content is
+// terminating, gone or replaced. Any other error is returned for a retry.
+func (sr *PodSnapshotReconciler) failForStore(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, err error) (ctrl.Result, error) {
+	switch {
+	case errors.Is(err, errStoreTerminating):
+		return sr.failPodSnapshot(ctx, snap, ReasonStoreTerminating, err)
+	case errors.Is(err, errStoreReplaced):
+		return sr.failPodSnapshot(ctx, snap, ReasonStoreNotFound, err)
+	}
+	return ctrl.Result{}, err
+}
+
+// confirmStoreOfLeftoverContent checks the store of content that an earlier
+// reconcile created and did not bind. Such content keeps a terminating store
+// from being released, so it is deleted when its store is terminating or gone.
+func (sr *PodSnapshotReconciler) confirmStoreOfLeftoverContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) error {
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: podSnapshotContentName(snap)}, content); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if verifyContentBacklink(snap, content) != nil || content.Spec.Storage == nil || content.Spec.Storage.SnapshotStoreName == "" {
+		return nil
+	}
+	return sr.confirmStoreStillUsable(ctx, content.Spec.Storage.SnapshotStoreName, content)
 }
 
 func containerReady(pod *corev1.Pod, name string) bool {
