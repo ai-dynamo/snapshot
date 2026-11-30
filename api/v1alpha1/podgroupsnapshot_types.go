@@ -112,7 +112,6 @@ const (
 // changing once final.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName == oldSelf.nodeName)",message="nodeName is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.podSnapshot) || (has(self.podSnapshot) && self.podSnapshot == oldSelf.podSnapshot)",message="podSnapshot is write-once"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.content) || (has(self.content) && self.content == oldSelf.content)",message="content is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.startedAt) || (has(self.startedAt) && self.startedAt == oldSelf.startedAt)",message="startedAt is write-once"
 // +kubebuilder:validation:XValidation:rule="!(oldSelf.phase in ['Checkpointed', 'Failed']) || self.phase == oldSelf.phase",message="Checkpointed and Failed are final phases"
 type PodGroupSnapshotMemberStatus struct {
@@ -137,10 +136,6 @@ type PodGroupSnapshotMemberStatus struct {
 	// member.
 	// +optional
 	PodSnapshot *ObjectIdentity `json:"podSnapshot,omitempty"`
-
-	// Content is the member's PodSnapshotContent, which records its snapshot.
-	// +optional
-	Content *ObjectIdentity `json:"content,omitempty"`
 
 	// StartedAt is when Snapshot began changing the source Pod: the time of
 	// the Started condition that the node agent sets on the member's
@@ -172,6 +167,12 @@ type PodGroupSnapshotMemberStatus struct {
 // PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
 // the operator writes it.
 type PodGroupSnapshotStatus struct {
+	// BoundGroupContentName names the PodGroupSnapshotContent that records this
+	// capture, set once when capture starts, before any member is created.
+	// +optional
+	// +kubebuilder:validation:MaxLength=253
+	BoundGroupContentName string `json:"boundGroupContentName,omitempty"`
+
 	// Members reports each member's progress, keyed by ID. An entry names a
 	// member of spec.members and, once written, is never removed.
 	// +optional
@@ -194,6 +195,7 @@ type PodGroupSnapshotStatus struct {
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be no more than 63 characters to bound member PodSnapshot names"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.members) || self.status.members.all(m, m.rank < size(self.spec.members) && self.spec.members[m.rank].id == m.id)",message="status.members rank must be the member's position in spec.members"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n, n.id == o.id)))",message="status.members entries cannot be removed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName) || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName == oldSelf.status.boundGroupContentName)",message="status.boundGroupContentName is write-once"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Ready condition"
 // +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Failed')].reason",description="Failure reason"
 // +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"

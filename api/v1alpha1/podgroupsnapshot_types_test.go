@@ -20,7 +20,7 @@ func TestSchemeRegistersPodGroupSnapshotKinds(t *testing.T) {
 	if err := AddToScheme(scheme); err != nil {
 		t.Fatalf("AddToScheme failed: %v", err)
 	}
-	for _, kind := range []string{KindPodGroupSnapshot, KindPodGroupSnapshot + "List"} {
+	for _, kind := range []string{KindPodGroupSnapshot, KindPodGroupSnapshot + "List", KindPodGroupSnapshotContent, KindPodGroupSnapshotContent + "List"} {
 		if !scheme.Recognizes(GroupVersion.WithKind(kind)) {
 			t.Errorf("scheme does not recognize kind %q in %s", kind, GroupVersion.String())
 		}
@@ -59,7 +59,6 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 				ID:          "worker-0",
 				NodeName:    "node-a",
 				PodSnapshot: &ObjectIdentity{Name: "llm-tp8-worker-0", UID: "pod-snapshot-uid"},
-				Content:     &ObjectIdentity{Name: "content-0", UID: "content-uid"},
 				StartedAt:   &startedAt,
 				Phase:       CheckpointPhaseCheckpointed,
 			}},
@@ -77,7 +76,6 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	clone.Spec.Members[0].PodSnapshotTemplate.Metadata.Labels["team"] = "mutated"
 	clone.Spec.Members[0].PodSnapshotTemplate.Containers[0].CheckpointReadinessProbe.File.Path = "/mutated"
 	clone.Status.Members[0].PodSnapshot.Name = "mutated"
-	clone.Status.Members[0].Content.UID = "mutated"
 	clone.Status.Members[0].StartedAt.Time = time.Time{}
 	clone.Status.Conditions[0].Reason = "Changed"
 	if original.Spec.Members[0].ID != "worker-0" {
@@ -96,9 +94,6 @@ func TestPodGroupSnapshotDeepCopyIsIndependent(t *testing.T) {
 	}
 	if original.Status.Members[0].PodSnapshot.Name != "llm-tp8-worker-0" {
 		t.Errorf("mutating clone podSnapshot changed original: got %q", original.Status.Members[0].PodSnapshot.Name)
-	}
-	if original.Status.Members[0].Content.UID != "content-uid" {
-		t.Errorf("mutating clone content changed original: got %q", original.Status.Members[0].Content.UID)
 	}
 	if !original.Status.Members[0].StartedAt.Equal(&startedAt) {
 		t.Errorf("mutating clone startedAt changed original: got %v", original.Status.Members[0].StartedAt)

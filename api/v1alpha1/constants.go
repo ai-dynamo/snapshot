@@ -24,8 +24,16 @@ const (
 	// compatible version.
 	PodGroupProtocolsAnnotation = "nvidia.com/snapshot-podgroup-protocols"
 
+	// PodGroupSnapshotLabel holds the snapshot name on a PodGroupRestore.
+	// The operator also copies the group labels so workload managers can find
+	// their attempts. Match spec.snapshotRef.uid to select one snapshot.
+	// The recorded Pod UIDs identify the exact Pods.
+	PodGroupSnapshotLabel = "nvidia.com/podgroupsnapshot"
+
 	// PodGroupInUseFinalizer keeps a group resource, of either kind, while its
 	// own attempt runs, and a PodGroupSnapshot, with the snapshots of its
 	// members, also while any unfinished PodGroupRestore references its UID.
+	// The controller removes it from a PodGroupSnapshot after deleting the
+	// group content. The group content has no finalizer.
 	PodGroupInUseFinalizer = "nvidia.com/snapshot-podgroup-in-use"
 )

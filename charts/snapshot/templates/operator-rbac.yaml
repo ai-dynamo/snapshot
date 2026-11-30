@@ -61,6 +61,7 @@ rules:
       - podsnapshotcontents.nvidia.com
       - snapshotjobs.nvidia.com
       - podgroupsnapshots.nvidia.com
+      - podgroupsnapshotcontents.nvidia.com
       - podgrouprestores.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}

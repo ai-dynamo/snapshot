@@ -100,7 +100,7 @@ func TestNamedAccessorsAreEmbedded(t *testing.T) {
 // The group kinds have no named accessor: the crd-installer reaches them only
 // through All().
 func TestAllIncludesThePodGroupCRDs(t *testing.T) {
-	for _, name := range []string{"podgroupsnapshots.nvidia.com", "podgrouprestores.nvidia.com"} {
+	for _, name := range []string{"podgroupsnapshots.nvidia.com", "podgroupsnapshotcontents.nvidia.com", "podgrouprestores.nvidia.com"} {
 		if !slices.ContainsFunc(All(), func(manifest string) bool {
 			return strings.Contains(manifest, "\n  name: "+name+"\n")
 		}) {

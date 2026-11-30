@@ -65,8 +65,8 @@ type PodSnapshotSpec struct {
 	// +kubebuilder:validation:MaxItems=1
 	Containers []ContainerSnapshotConfig `json:"containers,omitempty"`
 
-	// PodGroup requires this snapshot to be checkpointed as a member of its
-	// PodGroupSnapshot. Omitted means a standalone checkpoint.
+	// PodGroup identifies the member in its PodGroupSnapshotContent. A member
+	// is checkpointed and restored only with its group.
 	// The PodGroupSnapshot controller sets this field on the member snapshots
 	// it creates.
 	// +optional

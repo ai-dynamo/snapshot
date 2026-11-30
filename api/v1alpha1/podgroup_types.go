@@ -96,17 +96,15 @@ type ObjectIdentity struct {
 }
 
 // PodGroupSnapshotMembership identifies one member of a coordinated checkpoint.
-// Its name and UID identify the PodGroupSnapshot. The PodGroupSnapshot
-// controller sets it on the member's PodSnapshot, and the PodSnapshot
-// controller copies it unchanged into the PodSnapshotContent.
-// A content with this membership is checkpointed with its group, never alone.
-// The group is in the PodSnapshot's namespace, or spec.snapshotRef.namespace
-// on a cluster-scoped PodSnapshotContent.
+// Its name and UID identify the PodGroupSnapshotContent. The PodGroupSnapshot
+// controller sets it on the member's PodSnapshot. The PodSnapshot controller
+// copies it unchanged into the PodSnapshotContent. A member is checkpointed
+// and restored only with its group.
 type PodGroupSnapshotMembership struct {
-	// ObjectIdentity names the PodGroupSnapshot.
+	// ObjectIdentity names the PodGroupSnapshotContent.
 	ObjectIdentity `json:",inline"`
 
-	// MemberID identifies the member in the PodGroupSnapshot's spec.members.
+	// MemberID identifies the member in the PodGroupSnapshotContent's spec.members.
 	// Its rank is that member's position in the list.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1

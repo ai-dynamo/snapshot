@@ -108,6 +108,24 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 		})
 	}
 
+	for _, tc := range []struct {
+		name   string
+		change func(*snapshotv1.PodGroupSnapshotStatus)
+	}{
+		{"change-bound-content", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentName = "other" }},
+		{"remove-bound-content", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentName = "" }},
+		{"clear-bound-content-status", func(s *snapshotv1.PodGroupSnapshotStatus) { *s = snapshotv1.PodGroupSnapshotStatus{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snapshot := newPodGroupSnapshot(tc.name, 1)
+			require.NoError(t, cl.Create(t.Context(), snapshot))
+			snapshot.Status.BoundGroupContentName = "group-content"
+			require.NoError(t, cl.Status().Update(t.Context(), snapshot))
+			tc.change(&snapshot.Status)
+			requireAdmission(t, cl.Status().Update(t.Context(), snapshot), "status.boundGroupContentName is write-once")
+		})
+	}
+
 	t.Run("name-fits-a-label-value", func(t *testing.T) {
 		require.NoError(t, cl.Create(t.Context(), newPodGroupSnapshot(pad("long-name", 63), 1)))
 		requireAdmission(t, cl.Create(t.Context(), newPodGroupSnapshot(pad("longer-name", 64), 1)),
@@ -199,9 +217,6 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 	cases = append(cases, writeOnceCases("podSnapshot",
 		func(m *member, v int) { m.PodSnapshot = objectIdentity("pod-snapshot", v) },
 		func(m *member) { m.PodSnapshot = nil })...)
-	cases = append(cases, writeOnceCases("content",
-		func(m *member, v int) { m.Content = objectIdentity("content", v) },
-		func(m *member) { m.Content = nil })...)
 	cases = append(cases, writeOnceCases("startedAt",
 		func(m *member, v int) { m.StartedAt = startedAt(v) },
 		func(m *member) { m.StartedAt = nil })...)
@@ -553,4 +568,78 @@ func startedAt(v int) *metav1.Time {
 // pad lengthens s to n characters without leaving its DNS-label or path syntax.
 func pad(s string, n int) string {
 	return s + strings.Repeat("x", n-len(s))
+}
+
+func TestPodGroupSnapshotContentAdmission(t *testing.T) {
+	cl := startPodGroupEnv(t)
+	newContent := func(name string) *snapshotv1.PodGroupSnapshotContent {
+		return &snapshotv1.PodGroupSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: snapshotv1.PodGroupSnapshotContentSpec{
+				Members: []snapshotv1.PodGroupSnapshotContentMember{{ID: "head"}, {ID: "worker"}},
+			},
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		members []snapshotv1.PodGroupSnapshotContentMember
+		refusal string
+	}{
+		{"no-declared-members", []snapshotv1.PodGroupSnapshotContentMember{}, "have at least 1 item"},
+		{"too-many-declared-members", make([]snapshotv1.PodGroupSnapshotContentMember, 257), "must have at most 256 items"},
+		{"invalid-declared-id", []snapshotv1.PodGroupSnapshotContentMember{{ID: "Worker_0"}}, "spec.members[0].id in body should match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := newContent(tc.name)
+			content.Spec.Members = tc.members
+			requireAdmission(t, cl.Create(t.Context(), content), tc.refusal)
+		})
+	}
+	t.Run("duplicate-member", func(t *testing.T) {
+		content := newContent("duplicate-member")
+		content.Spec.Members[1].ID = "head"
+		requireAdmission(t, cl.Create(t.Context(), content), "member IDs must be unique")
+	})
+	t.Run("member-order-is-immutable", func(t *testing.T) {
+		content := newContent("member-order")
+		require.NoError(t, cl.Create(t.Context(), content))
+		content.Spec.Members[0], content.Spec.Members[1] = content.Spec.Members[1], content.Spec.Members[0]
+		requireAdmission(t, cl.Update(t.Context(), content), "spec is immutable")
+	})
+	type status = snapshotv1.PodGroupSnapshotContentStatus
+	for _, tc := range []struct {
+		name    string
+		change  func(*status)
+		refusal string
+	}{
+		{"bind-second", func(s *status) {
+			s.Members = append(s.Members, snapshotv1.PodGroupSnapshotContentMemberStatus{
+				ID: "worker", Content: *objectIdentity("worker-content", 1),
+			})
+		}, ""},
+		{"rebind", func(s *status) { s.Members[0].Content.UID = "different" }, "a bound member is immutable"},
+		{"undeclared-member", func(s *status) {
+			s.Members = append(s.Members, snapshotv1.PodGroupSnapshotContentMemberStatus{
+				ID: "other", Content: *objectIdentity("other-content", 1),
+			})
+		}, "status must refer to declared members"},
+		{"remove-bound-member", func(s *status) { s.Members = s.Members[1:] }, "bound members cannot be removed"},
+		{"clear-status", func(s *status) { *s = status{} }, "bound members cannot be removed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := newContent(tc.name)
+			require.NoError(t, cl.Create(t.Context(), content))
+			content.Status.Members = []snapshotv1.PodGroupSnapshotContentMemberStatus{
+				{ID: "head", Content: *objectIdentity("head-content", 1)},
+			}
+			if tc.name == "remove-bound-member" {
+				content.Status.Members = append(content.Status.Members, snapshotv1.PodGroupSnapshotContentMemberStatus{
+					ID: "worker", Content: *objectIdentity("worker-content", 1),
+				})
+			}
+			require.NoError(t, cl.Status().Update(t.Context(), content))
+			tc.change(&content.Status)
+			requireAdmission(t, cl.Status().Update(t.Context(), content), tc.refusal)
+		})
+	}
 }
