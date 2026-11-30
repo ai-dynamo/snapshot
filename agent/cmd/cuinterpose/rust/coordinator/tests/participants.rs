@@ -212,6 +212,8 @@ struct Harness {
     inherited: Option<OwnedFd>,
     /// The coordinator's wait for a SaveAllocations or LoadAllocations reply.
     carrier_timeout: Duration,
+    /// If set, the coordinator's errors name the full request of a failed exchange.
+    debug: bool,
 }
 
 impl Harness {
@@ -231,6 +233,7 @@ impl Harness {
             listeners,
             inherited: None,
             carrier_timeout: HANG_TIMEOUT,
+            debug: false,
         }
     }
 
@@ -270,6 +273,8 @@ impl Harness {
         // another filesystem, so publication must create its temporary file in the
         // checkpoint directory.
         command.env("TMPDIR", self.directory.path().join("missing"));
+        let debug = if self.debug { "1" } else { "0" };
+        command.env("CUINTERPOSE_COORDINATOR_DEBUG", debug);
         let had_state = self.state.exists();
         let mut coordinator = Coordinator::spawn(&mut command, self.carrier_timeout);
         script(&mut coordinator.0);
@@ -555,18 +560,16 @@ fn missing_participant_socket_fails_with_connect_error() {
     let mut harness = Harness::new();
     harness.listeners.remove(&2);
     std::fs::remove_file(harness.endpoint(2)).unwrap();
-    let request = format!(
-        "{}: Inspect {{ namespace_pid: 2 }}",
-        harness.endpoint(2).display()
-    );
-    let error = format!(
-        "Inspect: {}: {request}: connect failed",
-        harness.participant(2)
-    );
-    harness.coordinator("--inspect", &[&error], |_| {
-        let connection = harness.request(1, RecordRequest::Inspect.request(1));
-        reply(connection, 1, inspection(vec![]));
-    });
+    let participant = harness.participant(2);
+    // Only a debug coordinator names the request.
+    for (debug, request) in [(false, ""), (true, "Inspect { namespace_pid: 2 }: ")] {
+        harness.debug = debug;
+        let error = format!("Inspect: {participant}: {request}connect failed: ");
+        harness.coordinator("--inspect", &[&error], |_| {
+            let connection = harness.request(1, RecordRequest::Inspect.request(1));
+            reply(connection, 1, inspection(vec![]));
+        });
+    }
 }
 
 // Phase dispatch.

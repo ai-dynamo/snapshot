@@ -69,36 +69,43 @@ fn request_timeout(request: &Request) -> Duration {
     }
 }
 
-// Transport errors retain their cause. Remote refusals are application errors.
+/// Whether an exchange's errors name the full request. The agent includes the
+/// coordinator's errors in the operation's error, and a request can list every
+/// allocation that a participant shares, so by default an error names only the step, the
+/// participant's PID and socket, and the cause. Set `CUINTERPOSE_COORDINATOR_DEBUG=1` to
+/// name the request too.
+fn debug() -> bool {
+    std::env::var_os("CUINTERPOSE_COORDINATOR_DEBUG").is_some_and(|value| value == "1")
+}
+
+// Transport errors retain their cause. Remote refusals are application errors. Callers
+// name the step and the participant.
 fn exchange(endpoint: &Path, request: &Request) -> Result<Response> {
-    let display = endpoint.display();
-    let socket = protocol::connect(endpoint, protocol::control_timeout())
-        .with_context(|| format!("{display}: {request:?}: connect failed"))?;
+    let socket =
+        protocol::connect(endpoint, protocol::control_timeout()).context("connect failed")?;
     let timeout = Some(request_timeout(request));
     socket
         .set_read_timeout(timeout)
-        .with_context(|| format!("{display}: {request:?}: set read timeout failed"))?;
+        .context("set read timeout failed")?;
     socket
         .set_write_timeout(timeout)
-        .with_context(|| format!("{display}: {request:?}: set write timeout failed"))?;
-    protocol::send(&socket, request, None)
-        .with_context(|| format!("{display}: {request:?}: send failed"))?;
-    let (response, fd): (Response, _) = protocol::receive(&socket)
-        .with_context(|| format!("{display}: {request:?}: receive failed"))?;
-    ensure!(
-        fd.is_none(),
-        "{display}: {request:?}: unexpected descriptor"
-    );
+        .context("set write timeout failed")?;
+    protocol::send(&socket, request, None).context("send failed")?;
+    let (response, fd): (Response, _) = protocol::receive(&socket).context("receive failed")?;
+    ensure!(fd.is_none(), "unexpected descriptor");
     Ok(response)
 }
 
 impl Peer {
     fn request(&self, request: &Request) -> Result<Reply> {
-        let response = exchange(&self.endpoint, request)?;
+        let mut response = exchange(&self.endpoint, request);
+        if debug() {
+            response = response.with_context(|| format!("{request:?}"));
+        }
+        let response = response?;
         ensure!(
             response.namespace_pid == self.namespace_pid,
-            "{}: namespace PID changed: expected {}, actual {}",
-            self.endpoint.display(),
+            "namespace PID changed: expected {}, actual {}",
             self.namespace_pid,
             response.namespace_pid
         );
