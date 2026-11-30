@@ -153,6 +153,14 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		logger.V(1).Info("Another work order owns this source pod", "pod", pod.Name, "owner", chosen)
 		return nil
 	}
+	// The choice above can change while a dump runs, and two dumps of one container fail both.
+	claim := string(pod.UID) + "/" + containerName
+	if holder, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
+		logger.V(1).Info("Another work order is checkpointing this target container",
+			"pod", pod.Name, "container", containerName, "owner", holder)
+		return nil
+	}
+	defer w.capturingContainers.Delete(claim)
 
 	if handled, err := w.failCheckpointOnContainerExit(ctx, content, pod); handled {
 		return err
