@@ -6,6 +6,7 @@ package storageprobe
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -15,19 +16,36 @@ import (
 	"strings"
 )
 
-// checkPVC runs every step through a handle confined to the claim, so a
-// symbolic link in the claim cannot send a write outside it.
+// pvcSteps runs the file system steps of a PVC check. Tests replace it.
+var pvcSteps = runPVCSteps
+
+// checkPVC runs the file system steps in a goroutine, because a hung mount
+// blocks them without a way to interrupt, and returns when the context ends.
 func checkPVC(ctx context.Context, clusterID string, store PVC) error {
 	if slices.Contains(strings.Split(store.BasePath, "/"), "..") {
 		return &Failure{Err: fmt.Errorf("base path %q leaves the claim", store.BasePath)}
 	}
+	if err := ctx.Err(); err != nil {
+		return &Failure{Step: StepWrite, Err: err}
+	}
+	done := make(chan error, 1)
+	go func() { done <- pvcSteps(clusterID, store) }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return &Failure{Err: fmt.Errorf("the claim did not answer: %w", ctx.Err())}
+	}
+}
+
+// runPVCSteps runs every step through a handle confined to the claim, so a
+// symbolic link in the claim cannot send a write outside it. The test file is
+// removed on every exit after it was written.
+func runPVCSteps(clusterID string, store PVC) error {
 	base := path.Clean("/" + store.BasePath)
 	directory := filepath.Join(filepath.FromSlash(strings.TrimPrefix(base, "/")), artifactsDirectory)
 	file := filepath.Join(directory, accessCheckName(clusterID))
 
-	if err := ctx.Err(); err != nil {
-		return &Failure{Step: StepWrite, Err: err}
-	}
 	claim, err := os.OpenRoot(store.MountPath)
 	if err != nil {
 		return &Failure{Step: StepWrite, Err: err}
@@ -36,9 +54,13 @@ func checkPVC(ctx context.Context, clusterID string, store PVC) error {
 	if err := claim.MkdirAll(directory, 0o755); err != nil {
 		return &Failure{Step: StepWrite, Err: err}
 	}
+	if err := removeStaleAccessCheck(claim, file); err != nil {
+		return &Failure{Step: StepWrite, Err: err}
+	}
 	if err := claim.WriteFile(file, accessCheckPayload, 0o644); err != nil {
 		return &Failure{Step: StepWrite, Err: err}
 	}
+	defer func() { _ = claim.Remove(file) }()
 	got, err := claim.ReadFile(file)
 	if err != nil {
 		return &Failure{Step: StepRead, Err: err}
@@ -64,4 +86,20 @@ func checkPVC(ctx context.Context, clusterID string, store PVC) error {
 		return &Failure{Step: StepDelete, Err: err}
 	}
 	return nil
+}
+
+// removeStaleAccessCheck removes a regular file left by an interrupted check.
+// Anything else at that name is left for the write step to refuse.
+func removeStaleAccessCheck(claim *os.Root, file string) error {
+	info, err := claim.Lstat(file)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	return claim.Remove(file)
 }

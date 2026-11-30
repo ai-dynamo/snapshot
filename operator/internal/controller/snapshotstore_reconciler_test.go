@@ -12,15 +12,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/client-go/util/workqueue"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ai-dynamo/snapshot/api/storage"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -390,15 +393,20 @@ func TestSecretAndConfigMapChangesRecheckTheStoresThatUseThem(t *testing.T) {
 	assert.Empty(t, f.r.storesUsingSecret(t.Context(), configMap))
 }
 
-func TestChangingASecretResetsTheBackoff(t *testing.T) {
+func TestChangingASecretResetsTheBackoffAndDeletingItDoesNot(t *testing.T) {
 	f := newStoreFixture(t, s3WithSecretAndCA("default"))
 	f.reconcile(t, "default")
 	f.reconcile(t, "default")
 	require.Equal(t, 2, f.r.failures["default"])
+	secret := &metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-credentials"}}
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[reconcile.Request]())
+	h := f.r.referenceHandler(f.r.storesUsingSecret)
 
-	f.r.storesUsingSecret(t.Context(),
-		&metav1.PartialObjectMetadata{ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-credentials"}})
+	h.Delete(t.Context(), event.DeleteEvent{Object: secret}, queue)
+	assert.Equal(t, 2, f.r.failures["default"], "a deleted Secret keeps the backoff")
+	assert.Equal(t, 1, queue.Len(), "a deleted Secret still rechecks the store")
 
+	h.Update(t.Context(), event.UpdateEvent{ObjectOld: secret, ObjectNew: secret}, queue)
 	assert.Zero(t, f.r.failures["default"])
 }
 
@@ -439,7 +447,7 @@ func TestStoreIsKeptWhileContentNamesIt(t *testing.T) {
 	assert.Contains(t, store.Finalizers, SnapshotStoreProtectionFinalizer)
 	cond := f.ready(t, "default")
 	assert.Equal(t, ReasonTerminating, cond.Reason)
-	assert.Equal(t, "1 PodSnapshotContent objects still use this store", cond.Message)
+	assert.Equal(t, "1 PodSnapshotContent object still uses this store", cond.Message)
 	assert.Equal(t, storeTerminatingRecheck, result.RequeueAfter)
 	assert.NotEmpty(t, f.recorder.Events)
 }
@@ -454,6 +462,43 @@ func TestStoreIsKeptWhileContentWithoutAStoreNameCarriesItsStoreID(t *testing.T)
 	f.reconcile(t, "default")
 
 	assert.Equal(t, ReasonTerminating, f.ready(t, "default").Reason)
+}
+
+func TestRefusedDuplicateIsReleasedDespiteTheOriginalStoresContent(t *testing.T) {
+	f := newStoreFixture(t, s3StoreObject("first", baseTime), s3StoreObject("second", baseTime.Add(time.Second)))
+	f.reconcile(t, "first")
+	f.reconcile(t, "second")
+	require.Equal(t, ReasonDuplicateStore, f.ready(t, "second").Reason)
+	storeID := f.get(t, "first").Status.StoreID
+	require.NoError(t, f.c.Create(t.Context(), contentFor("by-digest", "", storeID)))
+
+	require.NoError(t, f.c.Delete(t.Context(), f.get(t, "second")))
+	f.reconcile(t, "second")
+	err := f.c.Get(t.Context(), types.NamespacedName{Name: "second"}, &snapshotv1alpha1.SnapshotStore{})
+	assert.True(t, apierrors.IsNotFound(err), "the duplicate is released; the content belongs to the first store")
+
+	require.NoError(t, f.c.Delete(t.Context(), f.get(t, "first")))
+	f.reconcile(t, "first")
+	assert.Equal(t, ReasonTerminating, f.ready(t, "first").Reason)
+}
+
+func TestInvalidLocationClearsAStaleStoreID(t *testing.T) {
+	f := newStoreFixture(t, s3StoreObject("default", baseTime))
+	f.reconcile(t, "default")
+	store := f.get(t, "default")
+	require.NotEmpty(t, store.Status.StoreID)
+	store.Spec.PVC = &snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc"}
+	require.NoError(t, f.c.Update(t.Context(), store))
+
+	f.reconcile(t, "default")
+
+	assert.Equal(t, ReasonInvalidLocation, f.ready(t, "default").Reason)
+	assert.Empty(t, f.get(t, "default").Status.StoreID)
+}
+
+func TestTerminatingMessageCountsTheContent(t *testing.T) {
+	assert.Equal(t, "1 PodSnapshotContent object still uses this store", usersMessage(1))
+	assert.Equal(t, "2 PodSnapshotContent objects still use this store", usersMessage(2))
 }
 
 func TestStoreIsReleasedWhenNoContentUsesIt(t *testing.T) {

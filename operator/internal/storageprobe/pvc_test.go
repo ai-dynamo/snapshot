@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,6 +80,34 @@ func TestPVCCheckAcceptsADirectoryNameWithTwoDots(t *testing.T) {
 	mount := t.TempDir()
 	err := Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: &PVC{MountPath: mount, BasePath: "/team..a"}})
 	require.NoError(t, err)
+}
+
+func TestPVCCheckRemovesAStaleObjectBeforeWriting(t *testing.T) {
+	mount := t.TempDir()
+	artifacts := filepath.Join(mount, "artifacts")
+	require.NoError(t, os.MkdirAll(artifacts, 0o755))
+	stale := filepath.Join(artifacts, accessCheckName("c"))
+	require.NoError(t, os.WriteFile(stale, []byte("left by an interrupted check"), 0o644))
+
+	require.NoError(t, Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: &PVC{MountPath: mount, BasePath: "/"}}))
+
+	_, err := os.Lstat(stale)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestPVCCheckReturnsWhenTheClaimHangs(t *testing.T) {
+	release := make(chan struct{})
+	steps := pvcSteps
+	pvcSteps = func(string, PVC) error { <-release; return nil }
+	t.Cleanup(func() { close(release); pvcSteps = steps })
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+
+	err := Default{}.Check(ctx, Target{ClusterID: "c", PVC: &PVC{MountPath: t.TempDir(), BasePath: "/"}})
+
+	var failure *Failure
+	require.ErrorAs(t, err, &failure)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func TestPVCCheckStopsOnACancelledContext(t *testing.T) {
