@@ -751,6 +751,8 @@ mod tests {
         /// The command, by name, that fails on every process of this Pod.
         failing: Option<&'static str>,
         slow: Option<(&'static str, Duration)>,
+        /// The command, by name, that waits until a relay has failed the session.
+        after_fail: Option<(&'static str, FakeAgent)>,
         /// The carrier bytes that this Pod reports, if not the ones it owns.
         carrier: Option<u64>,
         /// Whether Inspect finds this Pod's import of `X` without a kind, as before any
@@ -769,6 +771,7 @@ mod tests {
                 restored: false,
                 failing: None,
                 slow: None,
+                after_fail: None,
                 carrier: None,
                 unknown_memory: false,
                 calls: Calls::default(),
@@ -786,6 +789,11 @@ mod tests {
                 && slow == name
             {
                 std::thread::sleep(delay);
+            }
+            if let Some((after_fail, agent)) = &self.after_fail
+                && *after_fail == name
+            {
+                agent.wait_for_fail(LONG);
             }
             if self.failing == Some(name.as_str()) {
                 bail!("participant {PID}: refused");
@@ -1168,7 +1176,7 @@ mod tests {
         let mut pods = pods();
         // Rank 2 fails the session while rank 1's step still runs, and then rank 1's step
         // fails too.
-        pods[1].slow = Some(("PrepareMulticast", Duration::from_millis(500)));
+        pods[1].after_fail = Some(("PrepareMulticast", agent.clone()));
         for pod in &mut pods[1..] {
             pod.failing = Some("PrepareMulticast");
         }
@@ -1223,12 +1231,12 @@ mod tests {
         let agent = FakeAgent::default();
         let mut pod = Scripted::new(1);
         // The leader sends no command, and the wait for the session's end runs out soon.
+        let started = Instant::now();
         let group = Group {
             rank: 1,
             relays: vec![0, 1],
             deadline: SystemTime::now() - END_WAIT + Duration::from_millis(500),
         };
-        let started = Instant::now();
         let member = Some((Session::new(agent.attach(1)), group));
         let error = run(member, Mode::Inspect, &mut pod).unwrap_err();
         assert!(started.elapsed() >= Duration::from_millis(400));

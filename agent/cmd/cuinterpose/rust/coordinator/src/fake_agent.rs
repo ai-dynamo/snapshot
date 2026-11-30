@@ -56,7 +56,8 @@ struct Session {
     fails: Vec<Rank>,
 }
 
-#[derive(Default)]
+/// Clones serve the same session.
+#[derive(Clone, Default)]
 pub struct FakeAgent {
     session: Arc<(Mutex<Session>, Condvar)>,
 }
@@ -96,6 +97,17 @@ impl FakeAgent {
     }
 
     /// The rank that sent each `fail` request so far.
+    /// Wait until a relay has failed the session, and panic after `timeout`.
+    pub fn wait_for_fail(&self, timeout: Duration) {
+        let (lock, changed) = &*self.session;
+        let session = lock.lock().unwrap();
+        let (session, waited) = changed
+            .wait_timeout_while(session, timeout, |session| session.fails.is_empty())
+            .unwrap();
+        drop(session);
+        assert!(!waited.timed_out(), "no relay failed the session");
+    }
+
     pub fn fails(&self) -> Vec<Rank> {
         self.session.0.lock().unwrap().fails.clone()
     }
