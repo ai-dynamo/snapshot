@@ -101,6 +101,26 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 		"the first get with id 1 is still the one answered, with its empty value")
 }
 
+func TestRelayAnswerOfAGetCarriesItsValueEvenWhenNil(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value []byte
+		want  []byte
+	}{
+		{"a nil value", nil, []byte{}},
+		{"an empty value", []byte{}, []byte{}},
+		{"a value", []byte("records"), []byte("records")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := msgpack.Marshal(&relayAnswer{ID: 1, OK: true, Value: tc.value, hasValue: true})
+			require.NoError(t, err)
+			var got answer
+			require.NoError(t, msgpack.Unmarshal(body, &got))
+			assert.Equal(t, answer{"id": uint64(1), "ok": true, "value": tc.want}, got)
+		})
+	}
+}
+
 func TestRelayFailEndsTheAttemptAsTheMemberWould(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
