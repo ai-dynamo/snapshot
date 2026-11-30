@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
 	"github.com/checkpoint-restore/go-criu/v8/crit/images/fdinfo"
@@ -265,6 +266,26 @@ func TestDecodeFilesImageRejectsSymlink(t *testing.T) {
 	}
 	if _, err := decodeFilesImage(checkpointPath); err == nil {
 		t.Fatal("expected files.img symlink to be rejected")
+	}
+}
+
+func TestDecodeFilesImageRejectsFIFOWithoutWaitingForAWriter(t *testing.T) {
+	checkpointPath := t.TempDir()
+	if err := unix.Mkfifo(filepath.Join(checkpointPath, filesImageFilename), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoded := make(chan error, 1)
+	go func() {
+		_, err := decodeFilesImage(checkpointPath)
+		decoded <- err
+	}()
+	select {
+	case err := <-decoded:
+		if err == nil || !strings.Contains(err.Error(), "files.img is not a regular file") {
+			t.Fatalf("decodeFilesImage = %v, want the FIFO refused as not a regular file", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("decodeFilesImage is waiting for a writer to the FIFO")
 	}
 }
 
