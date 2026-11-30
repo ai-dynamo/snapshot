@@ -402,7 +402,6 @@ func isPodGroupAdmissionWaitReason(reason string) bool {
 	switch reason {
 	case snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup,
 		snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled,
-		snapshotv1alpha1.PodGroupReasonTargetPodPending,
 		snapshotv1alpha1.PodGroupReasonAgentNotReady:
 		return true
 	}
@@ -417,7 +416,7 @@ type podGroupEvent struct {
 }
 
 // podGroupTransitions lists the events for the transitions of a group's
-// conditions from previous to next: Admitted, Released, Ready and Failed
+// conditions from previous to next: Admitted, Ready and Failed
 // turning True, and Ready turning False after it was True, which only a
 // PodGroupSnapshot's can. Each event carries the condition's reason and
 // message, so a reconcile that changes nothing emits nothing.
@@ -428,7 +427,6 @@ func podGroupTransitions(previous, next []metav1.Condition) []podGroupEvent {
 		eventType string
 	}{
 		{snapshotv1alpha1.PodGroupConditionAdmitted, corev1.EventTypeNormal},
-		{snapshotv1alpha1.PodGroupConditionReleased, corev1.EventTypeNormal},
 		{snapshotv1alpha1.PodGroupConditionReady, corev1.EventTypeNormal},
 		{snapshotv1alpha1.PodGroupConditionFailed, corev1.EventTypeWarning},
 	} {
