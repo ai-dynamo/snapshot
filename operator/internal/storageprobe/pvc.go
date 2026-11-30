@@ -14,10 +14,15 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 )
 
 // pvcSteps runs the file system steps of a PVC check. Tests replace it.
 var pvcSteps = runPVCSteps
+
+// inFlight holds the claims whose steps have not returned, keyed by mount path
+// and base path, so a hung mount is checked by one goroutine at a time.
+var inFlight sync.Map
 
 // checkPVC runs the file system steps in a goroutine, because a hung mount
 // blocks them without a way to interrupt, and returns when the context ends.
@@ -28,8 +33,16 @@ func checkPVC(ctx context.Context, clusterID string, store PVC) error {
 	if err := ctx.Err(); err != nil {
 		return &Failure{Step: StepWrite, Err: err}
 	}
+	key := store.MountPath + "\x00" + store.BasePath
+	if _, busy := inFlight.LoadOrStore(key, struct{}{}); busy {
+		return &Failure{Err: fmt.Errorf("a previous check of the claim has not returned")}
+	}
+	steps := pvcSteps
 	done := make(chan error, 1)
-	go func() { done <- pvcSteps(clusterID, store) }()
+	go func() {
+		defer inFlight.Delete(key)
+		done <- steps(clusterID, store)
+	}()
 	select {
 	case err := <-done:
 		return err
