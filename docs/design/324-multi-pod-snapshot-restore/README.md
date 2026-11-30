@@ -1141,11 +1141,11 @@ refused capture leaves its source untouched by Snapshot but possibly unable to
 communicate, which the `Refused` message states.
 
 A group member's capture does not retry, whatever its
-[SNEP-394](../394-capture-retry/README.md) retry budget. Before the commit, a
-failure refuses the attempt, and the owner retries with a new
-`PodGroupSnapshot`, since a session serves one attempt. After the commit, a
-failed dump fails the member with `MemberFailed`, which fails the group. When a
-dump fails, CRIU unlocks the member's network and resumes its workload, while a
+[SNEP-394](../394-capture-retry/README.md) retry budget. A failure fails the
+attempt for the reason above: `Refused` until the member calls the `admitted`
+barrier, and `MemberFailed` from then on, which covers a failed dump. The owner
+retries with a new `PodGroupSnapshot`, since a session serves one attempt. When
+a dump fails, CRIU unlocks the member's network and resumes its workload, while a
 peer that has already dumped stays behind its own lock. Keepalive or an
 application timeout could then close a connection on one side only, and a
 restore would keep it on the other. Repeating a member's dump waits for a test
