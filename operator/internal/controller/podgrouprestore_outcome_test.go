@@ -269,6 +269,12 @@ func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
 			pinned := reconcileRegistration(t, r, restore)
 			require.True(t, restoreHasPins(&pinned.Status))
 			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+			partial := reconcileRegistration(t, r, restore)
+			assert.Equal(t, int32(2), partial.Status.TotalMembers)
+			assert.Equal(t, int32(2), partial.Status.JoinedMembers)
+			assert.Equal(t, int32(1), partial.Status.ReleasedMembers)
+			assert.False(t, podGroupRestoreFinished(&partial.Status))
+
 			peer := restoreReleasedReport
 			if peerFails {
 				peer = restoreFailedReport
@@ -281,8 +287,10 @@ func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
 			if peerFails {
 				requireRestoreOutcome(t, finished, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonMemberFailed)
 				assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, finished.Status.Members[1].Phase)
+				assert.Equal(t, int32(1), finished.Status.ReleasedMembers)
 			} else {
 				requireRestoreOutcome(t, finished, snapshotv1alpha1.PodGroupConditionReady, string(snapshotv1alpha1.RestorePhaseReleased))
+				assert.Equal(t, int32(2), finished.Status.ReleasedMembers)
 			}
 
 			for _, pod := range pods {
@@ -292,6 +300,9 @@ func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
 			assert.Empty(t, got.Status.Pods)
 			assert.Equal(t, finished.Status.Members, got.Status.Members)
 			assert.Equal(t, finished.Status.Conditions, got.Status.Conditions)
+			assert.Equal(t, finished.Status.TotalMembers, got.Status.TotalMembers)
+			assert.Equal(t, finished.Status.JoinedMembers, got.Status.JoinedMembers)
+			assert.Equal(t, finished.Status.ReleasedMembers, got.Status.ReleasedMembers)
 		})
 	}
 }

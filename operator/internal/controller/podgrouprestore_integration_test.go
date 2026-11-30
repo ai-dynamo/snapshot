@@ -98,6 +98,9 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.Len(t, restore.Status.Members, 2)
 	assert.Equal(t, "b", restore.Status.Members[0].ID)
 	assert.Equal(t, "a", restore.Status.Members[1].ID)
+	assert.Equal(t, int32(2), restore.Status.TotalMembers)
+	assert.Equal(t, int32(2), restore.Status.JoinedMembers)
+	assert.Zero(t, restore.Status.ReleasedMembers)
 
 	pins := podGroupRestoreObservation{
 		admission: podGroupAdmission{state: podGroupAdmissionPassed},

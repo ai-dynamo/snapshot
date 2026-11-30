@@ -141,6 +141,37 @@ func TestRestoreFormationUndeclaredMemberPrecedesUnscheduled(t *testing.T) {
 	got := reconcileRegistration(t, r, restore)
 	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "Pod \"restore-a\" names member \"unknown\"")
 	assert.Nil(t, got.Status.FormedTime)
+	assert.Equal(t, int32(1), got.Status.JoinedMembers, "an undeclared ID does not count")
+}
+
+// TestRestoreFormationCountsUniqueClaims checks that two Pods claiming the
+// same declared ID count as one, while the duplicate still blocks formation.
+func TestRestoreFormationCountsUniqueClaims(t *testing.T) {
+	restore, objects, pods, _ := formationFixtures(t, "a", "b")
+	restore.Status.Pods[1].MemberID, pods[1].Labels["member"] = "a", "a"
+	r, _ := registrationReconciler(objects...)
+
+	got := reconcileRegistration(t, r, restore)
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonDuplicateMember, "both name member")
+	assert.Equal(t, int32(2), got.Status.TotalMembers)
+	assert.Equal(t, int32(1), got.Status.JoinedMembers)
+	assert.Zero(t, got.Status.ReleasedMembers)
+}
+
+// TestRestoreFormationCountsBeforeContent checks that the total comes from
+// the snapshot even before it binds its group content.
+func TestRestoreFormationCountsBeforeContent(t *testing.T) {
+	restore, objects := restoreRegistrationFixtures(t, "a", "b")
+	snapshot := objects[0].(*snapshotv1alpha1.PodGroupSnapshot)
+	snapshot.Status = snapshotv1alpha1.PodGroupSnapshotStatus{}
+	r, _ := registrationReconciler(snapshot, restore, restoreRegistrationPod(t, "a"))
+
+	got := reconcileRegistration(t, r, restore)
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot")
+	require.Len(t, got.Status.Pods, 1)
+	assert.Equal(t, int32(2), got.Status.TotalMembers)
+	assert.Zero(t, got.Status.JoinedMembers)
+	assert.Zero(t, got.Status.ReleasedMembers)
 }
 
 // TestRestoreFormationBindsOnce checks the capture's rank order and the

@@ -75,6 +75,29 @@ func registrationBlocker(observed restorePodsObservation) *podGroupCause {
 	return nil
 }
 
+// countFormingRestoreMembers counts distinct claimed IDs from the snapshot
+// spec, which is available before the snapshot has a bound group content.
+// If the snapshot disappears, keep the last observed counts.
+func countFormingRestoreMembers(status *snapshotv1alpha1.PodGroupRestoreStatus, observed restorePodsObservation) {
+	snapshot := observed.source.snapshot
+	if snapshot == nil {
+		return
+	}
+	claimed := make(map[string]struct{})
+	for _, pod := range observed.pods {
+		if pod.candidate && pod.entry.Claimed {
+			claimed[pod.entry.MemberID] = struct{}{}
+		}
+	}
+	status.TotalMembers = int32(len(snapshot.Spec.Members))
+	status.JoinedMembers = 0
+	for _, member := range snapshot.Spec.Members {
+		if _, ok := claimed[member.ID]; ok {
+			status.JoinedMembers++
+		}
+	}
+}
+
 // maxMemberReasonLength is the CRD's limit on a member's reason.
 const maxMemberReasonLength = 1024
 
@@ -151,6 +174,9 @@ func derivePodGroupRestoreStatus(
 
 	attempt := newPodGroupAttempt(&podGroupRestoreKind, restore.Spec.DeadlineSeconds, admission,
 		!restore.DeletionTimestamp.IsZero(), pastDeadline, podGroupRestoreMemberViews(next.Members))
+	next.TotalMembers = int32(attempt.outcomes.members)
+	next.JoinedMembers = next.TotalMembers
+	next.ReleasedMembers = int32(attempt.outcomes.members - attempt.outcomes.notDone)
 	for i := range next.Members {
 		member := &next.Members[i]
 		if isRestorePhaseFinal(member.Phase) {

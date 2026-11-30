@@ -133,6 +133,7 @@ func deriveRestoreFormationStatus(
 	if next.FormedTime != nil {
 		return *next
 	}
+	countFormingRestoreMembers(next, observed.restorePodsObservation)
 
 	if next.FormationStartTime == nil && slices.ContainsFunc(observed.pods, func(pod restorePodObservation) bool {
 		return pod.pod.Spec.NodeName != ""
@@ -166,6 +167,7 @@ func deriveRestoreFormationStatus(
 				Phase:             snapshotv1alpha1.RestorePhasePending,
 			})
 		}
+		next.JoinedMembers = int32(len(next.Members))
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonGroupFormed, fmt.Sprintf("all %d members have joined", len(next.Members))}, now)
 	}
