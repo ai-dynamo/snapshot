@@ -63,6 +63,32 @@ func TestParseGroupRestoreDeclaration(t *testing.T) {
 	}
 }
 
+func TestGroupRestoreSnapshotNameLength(t *testing.T) {
+	dottedName := strings.Repeat("a", 31) + "." + strings.Repeat("b", 31)
+	request := groupTargetRequest()
+	request.SnapshotName = dottedName
+	pod, err := BuildGroupTarget(groupTargetFixture(), request, Options{})
+	if err != nil {
+		t.Fatalf("BuildGroupTarget rejected a 63-character dotted name: %v", err)
+	}
+	declaration, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err != nil || declaration.SnapshotName != dottedName {
+		t.Fatalf("ParseGroupRestoreDeclaration returned snapshot %q, %v, want %q", declaration.SnapshotName, err, dottedName)
+	}
+
+	request.SnapshotName = dottedName + "b"
+	pod.Annotations[RestoreFromGroupAnnotation] = request.SnapshotName
+	const refusal = RestoreFromGroupAnnotation + " must name a PodGroupSnapshot with at most 63 characters"
+	_, err = ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("ParseGroupRestoreDeclaration error = %v, want %q", err, refusal)
+	}
+	_, err = BuildGroupTarget(groupTargetFixture(), request, Options{})
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("BuildGroupTarget error = %v, want %q", err, refusal)
+	}
+}
+
 func TestParseGroupRestoreDeclarationRejectsMalformedIdentity(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

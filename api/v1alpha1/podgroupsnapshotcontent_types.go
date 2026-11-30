@@ -47,6 +47,7 @@ type PodGroupSnapshotContentMemberStatus struct {
 type PodGroupSnapshotContentStatus struct {
 	// Members holds the bindings for declared members. A binding is permanent.
 	// +optional
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
 	// +kubebuilder:validation:XValidation:rule="oldSelf.all(o, self.exists(n, n.id == o.id))",message="bound members cannot be removed"
 	// +listType=map

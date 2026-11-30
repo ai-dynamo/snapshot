@@ -170,8 +170,8 @@ type PodGroupRestoreMemberStatus struct {
 	// +kubebuilder:validation:MaxLength=1024
 	// +kubebuilder:validation:Pattern=`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`
 	Reason string `json:"reason,omitempty"`
-	// Message is at most 1024 characters, so the messages of 256 members fit
-	// in one object; the group's conditions hold longer explanations.
+	// Message explains the phase in at most 1024 characters.
+	// Longer explanations belong in the group's conditions.
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Message string `json:"message,omitempty"`
@@ -237,6 +237,7 @@ type PodGroupRestoreStatus struct {
 	// Members are written once, at formation, one per declared member ID;
 	// their pins and progress keep updating.
 	// +optional
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=map
 	// +listMapKey=id

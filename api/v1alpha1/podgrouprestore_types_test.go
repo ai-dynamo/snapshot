@@ -54,7 +54,7 @@ func TestPodGroupRestoreDeepCopyIsIndependent(t *testing.T) {
 				NodeName:          "node-c",
 				Containers:        []PodGroupRestoreContainerStatus{{Name: "server", ContainerID: "containerd://c1"}},
 				TargetPodIP:       "10.1.9.2",
-				StartedAt:         &startedAt,
+				StartedAt:         startedAt.DeepCopy(),
 				Phase:             RestorePhaseReleased,
 			}},
 			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Released"}},

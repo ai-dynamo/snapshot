@@ -149,8 +149,7 @@ type PodGroupSnapshotMemberStatus struct {
 	// +kubebuilder:validation:Pattern=`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`
 	Reason string `json:"reason,omitempty"`
 
-	// Message is a human-readable explanation of the phase, in at most 1024
-	// characters, so that the messages of 256 members fit in one object.
+	// Message explains the phase in at most 1024 characters.
 	// Longer explanations belong in the group's conditions.
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
@@ -177,6 +176,7 @@ type PodGroupSnapshotStatus struct {
 	// Members reports each member's progress, keyed by ID. An entry names a
 	// member of spec.members and, once written, is never removed.
 	// +optional
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=map
 	// +listMapKey=id

@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 
@@ -77,6 +78,11 @@ func groupSnapshotName(value string) (string, error) {
 	name := strings.TrimSpace(value)
 	if errs := validation.IsDNS1123Subdomain(name); len(errs) != 0 {
 		return "", fmt.Errorf("%s must name a PodGroupSnapshot: %s", RestoreFromGroupAnnotation, strings.Join(errs, "; "))
+	}
+	// The operator copies the snapshot name to a PodGroupRestore label.
+	if len(name) > content.LabelValueMaxLength {
+		return "", fmt.Errorf("%s must name a PodGroupSnapshot with at most %d characters",
+			RestoreFromGroupAnnotation, content.LabelValueMaxLength)
 	}
 	return name, nil
 }

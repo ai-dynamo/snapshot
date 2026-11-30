@@ -522,8 +522,7 @@ spec:
                       type: string
                     message:
                       description: |-
-                        Message is a human-readable explanation of the phase, in at most 1024
-                        characters, so that the messages of 256 members fit in one object.
+                        Message explains the phase in at most 1024 characters.
                         Longer explanations belong in the group's conditions.
                       maxLength: 1024
                       type: string
@@ -600,6 +599,7 @@ spec:
                     rule: '!(oldSelf.phase in [''Checkpointed'', ''Failed'']) || self.phase
                       == oldSelf.phase'
                 maxItems: 256
+                minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
                 - id

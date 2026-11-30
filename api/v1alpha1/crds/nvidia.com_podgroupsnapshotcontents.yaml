@@ -187,6 +187,7 @@ spec:
                   - message: a bound member is immutable
                     rule: self == oldSelf
                 maxItems: 256
+                minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
                 - id

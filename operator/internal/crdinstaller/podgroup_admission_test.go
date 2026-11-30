@@ -124,6 +124,14 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 		})
 	}
 
+	t.Run("empty-status-members", func(t *testing.T) {
+		snapshot := newPodGroupSnapshot("empty-status-members", 1)
+		require.NoError(t, cl.Create(t.Context(), snapshot))
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"status":{"members":[]}}`))
+		requireAdmission(t, cl.Status().Patch(t.Context(), snapshot, patch),
+			"status.members: Invalid value: 0: members in body should have at least 1 item")
+	})
+
 	t.Run("name-fits-a-label-value", func(t *testing.T) {
 		require.NoError(t, cl.Create(t.Context(), newPodGroupSnapshot(pad("long-name", 63), 1)))
 		requireAdmission(t, cl.Create(t.Context(), newPodGroupSnapshot(pad("longer-name", 64), 1)),
@@ -448,6 +456,16 @@ func testRestoreFormationTransitions(t *testing.T, cl client.Client) {
 		})
 	}
 
+	t.Run("empty-status-members", func(t *testing.T) {
+		restore := newPodGroupRestore("empty-status-members")
+		require.NoError(t, cl.Create(t.Context(), restore))
+		patch := client.RawPatch(types.MergePatchType, []byte(
+			`{"status":{"members":[],"formedTime":"2026-10-16T18:02:02Z",`+
+				`"groupContentRef":{"name":"group-content","uid":"group-content-uid"}}}`))
+		requireAdmission(t, cl.Status().Patch(t.Context(), restore, patch),
+			"status.members: Invalid value: 0: members in body should have at least 1 item")
+	})
+
 	t.Run("status-clear", func(t *testing.T) {
 		restore := newPodGroupRestore("status-clear")
 		require.NoError(t, cl.Create(t.Context(), restore))
@@ -721,6 +739,13 @@ func TestPodGroupSnapshotContentAdmission(t *testing.T) {
 		require.NoError(t, cl.Create(t.Context(), content))
 		content.Spec.Members[0], content.Spec.Members[1] = content.Spec.Members[1], content.Spec.Members[0]
 		requireAdmission(t, cl.Update(t.Context(), content), "spec is immutable")
+	})
+	t.Run("empty-status-members", func(t *testing.T) {
+		content := newContent("empty-status-members")
+		require.NoError(t, cl.Create(t.Context(), content))
+		patch := client.RawPatch(types.MergePatchType, []byte(`{"status":{"members":[]}}`))
+		requireAdmission(t, cl.Status().Patch(t.Context(), content, patch),
+			"status.members: Invalid value: 0: members in body should have at least 1 item")
 	})
 	// The membership rules compare both full lists on a later status write.
 	t.Run("status-of-256-longest-members", func(t *testing.T) {
