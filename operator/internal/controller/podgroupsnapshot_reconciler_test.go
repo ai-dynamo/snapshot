@@ -762,6 +762,9 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
+	admitting := getGroup(t, r).Status
+	assert.Zero(t, admitting.CheckpointedMembers)
+	assert.Equal(t, int32(2), admitting.TotalMembers)
 	restartChecks("admitting")
 
 	pgReport(t, r, "a", []metav1.Condition{pgStarted}, nil)
@@ -774,6 +777,11 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	restartChecks("committed")
 
 	pgReport(t, r, "a", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
+	reconcileGroup(t, r)
+	partial := getGroup(t, r).Status
+	assert.Equal(t, int32(1), partial.CheckpointedMembers)
+	assert.Equal(t, int32(2), partial.TotalMembers)
+
 	pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
 	res := reconcileGroup(t, r)
 	assert.Zero(t, res.RequeueAfter, "no deadline requeue once every member is final")
@@ -781,6 +789,8 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	readyCond := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionReady)
 	require.NotNil(t, readyCond)
 	assert.Equal(t, metav1.ConditionTrue, readyCond.Status)
+	assert.Equal(t, int32(2), got.Status.CheckpointedMembers)
+	assert.Equal(t, int32(2), got.Status.TotalMembers)
 	record := getGroupContent(t, r)
 	contentReady := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	require.NotNil(t, contentReady)
@@ -862,6 +872,8 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 		reconcileGroup(t, r)
 		got := getGroup(t, r)
 		require.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[1].Phase)
+		assert.Zero(t, got.Status.CheckpointedMembers)
+		assert.Equal(t, int32(2), got.Status.TotalMembers)
 		require.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
 		require.Empty(t, drainEvents(recorder))
 		return r, recorder
@@ -893,6 +905,19 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, cond.Reason)
 		assert.Equal(t, `member "b" (rank 1) failed with SourcePodGone: SourcePodGone message`, cond.Message)
 		assert.Equal(t, []string{"Warning Refused " + cond.Message}, drainEvents(recorder))
+	})
+
+	t.Run("a checkpointed member counts despite its peer failing", func(t *testing.T) {
+		r, _ := setup(t)
+		pgReport(t, r, "a", []metav1.Condition{pgStarted, pgReady}, []metav1.Condition{pgReady})
+		reconcileGroup(t, r)
+
+		got := getGroup(t, r)
+		assert.Equal(t, int32(1), got.Status.CheckpointedMembers)
+		assert.Equal(t, int32(2), got.Status.TotalMembers)
+		failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
+		require.NotNil(t, failed)
+		assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, failed.Reason)
 	})
 }
 
