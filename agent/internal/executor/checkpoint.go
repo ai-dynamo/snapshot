@@ -144,7 +144,8 @@ type CheckpointRequest struct {
 	StoreID string
 
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
-	// the dump while the workload is still suspended and still dumpable.
+	// the dump while the workload is still suspended and still dumpable. A member of a pod
+	// group never repeats its dump, whatever the budget: see captureCheckpoint.
 	DumpRetriesRemaining int
 
 	// DumpWorthRepeating reports whether repeating could reach a different outcome,
@@ -623,8 +624,15 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	if g != nil {
 		// No member's network freezes while another member still has a step
 		// that needs it. CRIU then drops the Pod's traffic once it freezes the
-		// processes, and keeps it dropped after the dump ends them. A repeated
-		// dump needs no second barrier: every member is already past those steps.
+		// processes, and keeps it dropped after the dump ends them.
+		//
+		// A member does not repeat a failed dump. CRIU unlocks the Pod's network
+		// and resumes its processes when a dump fails, while a peer that already
+		// dumped stays behind its own lock. Keepalive or an application timeout
+		// could then close a connection on this side only, which the restore would
+		// keep on the other. Until a two-Pod test shows repeats are safe, a failed
+		// dump fails the attempt.
+		retriesRemaining = 0
 		barrierStart := time.Now()
 		if err := g.Barrier(ctx, group.NetFreeze); err != nil {
 			return nil, failStep(StepGroupBarrier, err)
