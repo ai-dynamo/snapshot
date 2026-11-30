@@ -79,10 +79,18 @@ impl Session {
 
     /// Take ownership of the socket that the agent passed as descriptor `fd`.
     pub fn inherit(fd: RawFd) -> Result<Self> {
-        // SAFETY: the descriptor is only borrowed until it is checked to be a socket.
+        // A descriptor can be borrowed only while it is open, so F_GETFD, which takes a
+        // raw number, checks that first.
+        // SAFETY: F_GETFD only reads the descriptor's flags.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } == -1 {
+            let error = std::io::Error::last_os_error();
+            bail!("--session-fd {fd} is not an open descriptor: {error}");
+        }
+        // SAFETY: the descriptor is open, and only borrowed until it is checked to be a
+        // socket.
         let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-        let stat = rustix::fs::fstat(borrowed)
-            .with_context(|| format!("--session-fd {fd} is not an open descriptor"))?;
+        let stat =
+            rustix::fs::fstat(borrowed).with_context(|| format!("fstat --session-fd {fd}"))?;
         if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::Socket {
             bail!("--session-fd {fd} is not a socket");
         }
