@@ -528,21 +528,24 @@ waiting period on the workload's lifeline.
 Capture starts when the operator creates the record of the captured set, a
 cluster-scoped `PodGroupSnapshotContent` that lists the member IDs in rank
 order. It is named `podgroupsnapshotcontent-<PodGroupSnapshot UID>`, as a
-single-Pod content is named after its `PodSnapshot`, and the operator records
-it in the `PodGroupSnapshot`'s `status.boundGroupContentName` before it creates
-a member `PodSnapshot` for every Pod in the group. A member's Pod UID is
-optional, as for a standalone `PodSnapshot`: the controller reads each source
-Pod by name when it checks it, and writes the UID it read, which must equal the
-member's when the member names one, into the member `PodSnapshot`'s immutable
-`spec.source.podRef.uid`. The Pod it checked is therefore the Pod that is
-captured, and a Pod replaced since fails that member with `StalePodReference`.
-After an operator restart, or when only some members were created, existing
-member `PodSnapshot`s are adopted with their pins unchanged; one pinned to a Pod
-that has since been replaced fails its member and is never pinned again. One
+single-Pod content is named after its `PodSnapshot`. In one status write, the
+operator records it by name and UID in the `PodGroupSnapshot`'s
+`status.boundGroupContentRef`, and records for each member the source Pod it
+checked, by name and UID with its node, as `status.members[].sourcePod`,
+before it creates a member `PodSnapshot` for every Pod in the group. A member's
+Pod UID is optional, as for a standalone `PodSnapshot`: the controller reads
+each source Pod by name when it checks it, and the UID it reads must equal the
+member's when the member names one. Every member `PodSnapshot` pins the
+recorded `sourcePod` UID in its immutable `spec.source.podRef.uid`, even when
+it is created after an operator restart or a failed create. The Pod that
+admission checked is therefore the Pod that is captured, and a Pod replaced
+since fails that member with `StalePodReference`. Existing member
+`PodSnapshot`s are adopted with their pins unchanged. One
 rule matches a member `PodSnapshot` to its member wherever the operator or an
 agent compares them: its name and containers equal the member's source, and its
-UID equals the member's when the member names one, or otherwise its own
-non-empty pin. Each one is owned by the
+UID equals the member's recorded `sourcePod` UID, so a `PodSnapshot` pinned to
+any other Pod, or to none, matches no member, nor does any before `sourcePod`
+is recorded. Each one is owned by the
 `PodGroupSnapshot` and names the group content in an immutable `spec.podGroup`,
 with the content's name and UID and the member's ID, which the `PodSnapshot`
 controller copies unchanged into the member's `PodSnapshotContent`. The agent
@@ -553,8 +556,8 @@ the membership against the group content, which must exist with that UID and
 declare that member ID, and takes the attempt's live context from the active
 request: it follows the content's `spec.snapshotRef` to the member's
 `PodSnapshot` and that `PodSnapshot`'s controller owner to the
-`PodGroupSnapshot`, which must be bound to the same group content, list that
-member with the content's source Pod, and record the content's `PodSnapshot`
+`PodGroupSnapshot`, which must be bound to the same group content by UID, list
+that member with the content's source Pod, and record the content's `PodSnapshot`
 for it, waiting while the group has not recorded it yet. From the request, it
 reads the member's rank, the group's size, the deadline, and the group's UID,
 which names the session. Each agent
@@ -698,9 +701,10 @@ the `key=value` pairs of the labels that its `restore-group-labels` names,
 sorted by key; the list must not include `nvidia.com/podgroupsnapshot`, which
 Snapshot reserves for the attempt's snapshot name. The first Pod whose
 `restore-from-group` names an existing `PodGroupSnapshot`, and whose
-declaration parses, with every group label and the member label present,
-creates its group's attempt. Scheduling, the node's agent and the destination
-are not required, since they are only reasons why the group hasn't formed. A
+declaration parses, with every group label and the member label present and
+the member label not one of the group labels, creates its group's attempt.
+Scheduling, the node's agent and the destination are not required, since they
+are only reasons why the group hasn't formed. A
 Pod whose declaration doesn't parse joins no attempt, and its agent refuses it
 with `nvidia.com/Restored=False` and `RestoreIncompatible`, setting no other
 condition; a snapshot that doesn't exist
@@ -792,11 +796,16 @@ from formation on: a member's Pod that is lost afterwards fails the attempt
 with `TargetPodDeleted`, and a claimed Pod outside `status.members`, a
 duplicate or an undeclared ID, is ended as a failed attempt's destinations are,
 whereas before formation it waits. `Formed` authorizes nothing by itself:
-pinning, admission and restore follow. Once formed, the attempt fails with
-`Refused` if its `PodGroupSnapshot` is deleted or replaced, and with
-`ArtifactUnavailable` if the snapshot stops being Ready, so a restore never
-waits for its snapshot, whereas deleting the snapshot cancels an attempt that
-is still forming, with `Cancelled`.
+pinning, admission and restore follow. Once formed and until its members are
+pinned, the attempt fails with `Refused` if its `PodGroupSnapshot` is gone or
+replaced, and with `ArtifactUnavailable` if the snapshot stops being Ready, so
+a restore never waits for its snapshot; a deletion that has only started does
+not stop it, since the snapshot's finalizer holds the artifacts. Pinning ends
+the operator's checks of the snapshot's identity and readiness: after it, the
+operator tracks member outcomes and enforces the attempt deadline, and an agent
+that can't read its artifact reports a member failure through the normal
+restore path. Deleting the snapshot cancels an attempt that is still forming,
+with `Cancelled`.
 
 A terminal outcome never changes: `Released` is a member phase, and one member
 can be released while a peer still fails, so the operator observes the attempt
@@ -1385,12 +1394,12 @@ spec:                                   # immutable
     source:
       podRef: {name: llm-worker-1, uid: <uid>, containers: [main]}   # a UID, when given, must match the Pod
 status:                                 # the resource UID names the coordination session
-  boundGroupContentName: podgroupsnapshotcontent-<uid>   # the record, created when capture starts
+  boundGroupContentRef: {name: podgroupsnapshotcontent-<uid>, uid: <uid>}   # the record, when capture starts
   checkpointedMembers: 2
   totalMembers: 2
-  members:                              # keyed by id; startedAt is absent while the source is untouched
-  - {id: worker-0, rank: 0, nodeName: node-a, podSnapshot: {name: llm-tp8-worker-0, uid: <uid>}, startedAt: "2026-10-16T18:02:11Z", phase: Checkpointed}
-  - {id: worker-1, rank: 1, nodeName: node-b, podSnapshot: {name: llm-tp8-worker-1, uid: <uid>}, startedAt: "2026-10-16T18:02:11Z", phase: Checkpointed}
+  members:                              # keyed by id; sourcePod recorded when capture starts; startedAt is absent while the source is untouched
+  - {id: worker-0, rank: 0, sourcePod: {name: llm-worker-0, uid: <uid>, nodeName: node-a}, podSnapshot: {name: llm-tp8-worker-0, uid: <uid>}, startedAt: "2026-10-16T18:02:11Z", phase: Checkpointed}
+  - {id: worker-1, rank: 1, sourcePod: {name: llm-worker-1, uid: <uid>, nodeName: node-b}, podSnapshot: {name: llm-tp8-worker-1, uid: <uid>}, startedAt: "2026-10-16T18:02:11Z", phase: Checkpointed}
   conditions: []                        # Admitted, Ready, Failed
 ---
 apiVersion: nvidia.com/v1alpha1
@@ -1481,7 +1490,11 @@ entries, they feed the printer columns, and they never decide anything. The
 limit of 256 members is not a qualified scale: the cost of the API's validation
 rules and each session's control store are sized for it, alpha qualifies groups
 of 2 to 16 members, and validating a group's status at the maximum size belongs
-to the later scale qualification.
+to the later scale qualification. A group's spec and status are one object and
+must fit the cluster's object size limit, 1.5 MiB by etcd's default: 256
+members with ordinary templates fit with every member's recorded identities and
+a maximum-length message, but a group whose members' templates and failure
+messages are all at their maximum size can exceed it.
 
 The `PodGroupSnapshot` controller creates one owned `PodSnapshot` per member, so
 artifacts, storage, and cleanup reuse the per-Pod pipeline, and deleting the group
@@ -1608,7 +1621,7 @@ remain a compatible addition.
 | --- | --- | --- |
 | `PodGroupSnapshotContent` | New cluster-scoped kind, created by the operator when capture starts: an immutable spec with the member IDs in rank order, and a status that binds each member's content by name and UID, once, and is Ready only when every member is bound, present and Ready | One record of the captured set, separate from the request, that restore reads and a later import can recreate |
 | `PodGroupSnapshot` | New kind: an immutable spec with the members in rank order, each with a `PodSnapshotSource` whose Pod UID is optional and its own container settings, and one `podSnapshotMetadata` for every member's `PodSnapshot` | One capture request, written by an owner or by hand, whose validation cost doesn't grow with its members |
-| `PodGroupSnapshot` status | Adds `boundGroupContentName` and the counters `checkpointedMembers` and `totalMembers`; each member's entry keeps its child `PodSnapshot` and progress, while the binding of its content lives only in the group content | The request reports progress and the outcome; the record holds the captured set |
+| `PodGroupSnapshot` status | Adds `boundGroupContentRef` and the counters `checkpointedMembers` and `totalMembers`; each member's entry keeps the source Pod that admission checked, its child `PodSnapshot` and progress, while the binding of its content lives only in the group content | The request reports progress and the outcome; the record holds the captured set |
 | `PodGroupRestore` | Created only by the operator, at a group's first Pod, named after its snapshot and a hash of the snapshot's UID and the group key, with no owner reference; labeled with its group labels and `nvidia.com/podgroupsnapshot`; an immutable spec with the snapshot, a `matchLabels` selector holding the group key, the formation timeout and the restore deadline; a status that records every Pod that matched, with its validated container mapping, a `Formed` condition that says why the group waits, and, written once at formation, the group content and each member's Pod and mapping; deleted by the operator once none of the Pods it recorded exists | One attempt per group, with no request from the owner, that makes the group's formation visible and bounded |
 | `PodSnapshot` and `PodSnapshotContent` | An optional, immutable `spec.podGroup` (`name`, `uid`, `memberID`) names the group content a member belongs to, set by the group controller and copied unchanged into the content; group-owned children also carry an owner reference, take their settings from the member's template and the group's metadata, pin the Pod UID the group controller checked, and cannot be restored on their own: the agent's standalone preflight refuses them with `RestoreIncompatible`, whatever its settings, and agents that predate groups can't enforce this, so standalone restore of a member is unsupported on them; the agent sets a new `Started` condition on a member's `PodSnapshotContent` before its first irreversible step | The agent checks membership against the group content and reads the attempt's live context from the request, each member keeps its own settings, and the operator learns which sources Snapshot changed |
 | Artifact manifest | Adds an optional `podGroup` section with the capture ID, the member's own ID, the ordered member table of Pod UIDs, containers, and Pod IPs, and the ranks of the members that the Pod shared FABRIC memory with | Restore admission checks that all members come from one capture, builds the IP map from the artifacts, and checks that members that shared FABRIC memory land in one NVLink clique |
@@ -1632,9 +1645,10 @@ The operator needs `get`, `list`, `watch`, `create` and `delete` on
 access to the namespaced kinds, including `create` on `podgrouprestores`; read
 access to Pods, which it indexes by `restore-from-group`, and to the agent Pods;
 and `patch` on Pods, which it uses only to claim a target, conditionally on its
-`resourceVersion`, by writing its binding. Users and the aggregated namespace
-roles get read access to `podgrouprestores` and none to the group content, as
-for `PodSnapshotContent`, so only Snapshot creates attempts. The agents need
+`resourceVersion`, by writing its binding. As for Snapshot's other kinds, the
+chart ships no role for users: cluster admins grant them read access to
+`podgrouprestores` and none to the group content, as for `PodSnapshotContent`,
+so only Snapshot creates attempts. The agents need
 read access to the new kinds. The coordinator has a ServiceAccount of its own,
 which can only read the new kinds and Pods and create TokenReviews.
 
@@ -1744,7 +1758,10 @@ such a restore is unsupported on them, and the guarantee requires an upgraded
 agent. The check is scoped to the nodes a group uses, so an
 unavailable agent elsewhere, or a routine agent rollout, holds no other group.
 Downgrading the agents to a version without groups requires turning groups off
-first.
+first. Turning groups off in turn requires that no group resource remains,
+since their finalizers need the group controllers: stop submitting group work,
+retire the restore Pods, let the controllers finish deleting every group
+resource while their permissions remain, and only then turn the value off.
 
 ### Performance and Scalability
 
@@ -1837,14 +1854,18 @@ settings to its `PodSnapshot`, a check that fails when SNEP-411's settings gain
 a field, sources given without a Pod UID, with a Pod replaced before the checks
 whose replacement is checked and pinned, one replaced between the checks and
 the member's creation that keeps the checked UID and fails with
-`StalePodReference`, and members adopted with their pins unchanged after an
-operator restart or a partial creation,
-the group content, created before any member, with members bound once each
-only through the request's own `PodSnapshot` and every back-reference checked,
-a content that only names the group content never bound, Ready only for the
-complete set, and deleted before the request's finalizer is removed; restore
-groups, including an attempt created by the first Pod whatever the Pods' order,
-concurrent creations that meet at one name, and a name collision reported;
+`StalePodReference`, members adopted with their pins unchanged after an
+operator restart or a partial creation, and members created after a restart
+pinned to the recorded source Pod even when a replacement now holds its name,
+a member `PodSnapshot` pinned to another UID matching no member, a group
+content recreated under the same name with the same member IDs neither adopted
+nor deleted, the group content, created before any member, with members bound
+once each only through the request's own `PodSnapshot` and every back-reference
+checked, a content that only names the group content never bound, Ready only
+for the complete set, and deleted before the request's finalizer is removed;
+restore groups, including an attempt created by the first Pod whatever the
+Pods' order, concurrent creations that meet at one name, and a name collision
+reported;
 group keys, with the same group labels in another order giving one attempt, and
 different label lists giving two attempts that each report `MembersMissing`
 and fail at their own formation timeout; Pods whose member labels differ
@@ -1890,12 +1911,15 @@ same-name snapshot excluded by `spec.snapshotRef.uid`; restore admission that
 matches each artifact by rank, with a renamed member accepted and a reordered
 one refused; validation rules, against a real API server, that refuse
 rebinding or removing a bound member, removing `status.members` or clearing
-the whole status, changing or removing `boundGroupContentName`, and, on a
-restore, rewriting `formationStartTime`, `formedTime`, `groupContentRef` or a
-member's binding, adding or removing a member after formation, a selector with
-expressions, and `containerMappings` that is empty, has a second entry or
+the whole status, changing or removing `boundGroupContentRef` or a member's
+`sourcePod`, recording a `sourcePod` without a node or with an empty one, and,
+on a restore, rewriting `formationStartTime`, `formedTime`, `groupContentRef`
+or a member's binding, adding or removing a member after formation, a selector
+with expressions, and `containerMappings` that is empty, has a second entry or
 repeats a source; the generated CRDs installed on Kubernetes 1.32 and on the
-newest supported version, within the API server's validation cost budget; RBAC that
+newest supported version, within the API server's validation cost budget, and
+accepting the status of 256 members as the operator writes it, at the longest
+spec, and with every member failed and ordinary templates; RBAC that
 refuses a user who creates a `PodGroupRestore`;
 the coordinator's restore ranks, taken from the group content; the agents' phase sequencing, including concurrent members on one
 node, members without cuInterpose, a failed write of the member's record, and a
@@ -2027,6 +2051,14 @@ review that settles the open questions in [Appendix A](#a-open-questions).
   waiting for its claim; a member restores only with its group; one
   `podSnapshotMetadata` serves every member; status counters feed the printer
   columns; and agents' Pod writes are documented as fenced server-side applies.
+- 2026-11-30: After approval, from the implementation's review: a
+  `PodGroupSnapshot` records its group content by name and UID
+  (`boundGroupContentRef`), and each member's checked source Pod with its node
+  when capture starts (`sourcePod`), and a member's `PodSnapshot` or content
+  matches it only with that Pod's UID; a group's spec and status must fit the object
+  size limit; a member label can't also be a group label; the operator's
+  snapshot checks end at pinning; the chart ships no user role; and turning
+  pod groups off needs every group resource deleted first.
 
 ## Alternatives
 
@@ -2357,8 +2389,8 @@ const (
 	CheckpointPhaseFailed        CheckpointPhase = "Failed"
 )
 
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.sourcePod) || (has(self.sourcePod) && self.sourcePod == oldSelf.sourcePod)",message="sourcePod is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.podSnapshot) || (has(self.podSnapshot) && self.podSnapshot == oldSelf.podSnapshot)",message="podSnapshot is immutable"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName == oldSelf.nodeName)",message="nodeName is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.startedAt) || (has(self.startedAt) && self.startedAt == oldSelf.startedAt)",message="startedAt is write-once"
 // +kubebuilder:validation:XValidation:rule="!(oldSelf.phase in ['Checkpointed', 'Failed']) || self.phase == oldSelf.phase",message="final phases are immutable"
 type PodGroupSnapshotMemberStatus struct {
@@ -2367,9 +2399,12 @@ type PodGroupSnapshotMemberStatus struct {
 	ID string `json:"id"`
 	// +kubebuilder:validation:Minimum=0
 	Rank int32 `json:"rank"`
+	// SourcePod is the source Pod that admission checked, with its node,
+	// recorded when capture starts, in the status write that binds the group
+	// content. Every member PodSnapshot pins its UID, and a member's
+	// PodSnapshot or content matches the member only with that UID.
 	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	NodeName string `json:"nodeName,omitempty"`
+	SourcePod *PodGroupMemberSourcePod `json:"sourcePod,omitempty"`
 	// PodSnapshot is the child that the group owns for this member, from which
 	// the operator binds the member's content into the group content.
 	// +optional
@@ -2385,19 +2420,30 @@ type PodGroupSnapshotMemberStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Reason string `json:"reason,omitempty"`
-	// Message is at most 1024 characters, so the messages of 256 members fit
-	// in one object; the group's conditions hold longer explanations.
+	// Message is at most 1024 characters, so the messages of 256 members with
+	// ordinary templates fit in one object; the group's conditions hold longer
+	// explanations.
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Message string `json:"message,omitempty"`
 }
 
-type PodGroupSnapshotStatus struct {
-	// BoundGroupContentName names the PodGroupSnapshotContent that records this
-	// capture, set once when capture starts, before any member is created.
-	// +optional
+// PodGroupMemberSourcePod is the source Pod that admission checked and its
+// node: one decision, recorded and written once as a unit.
+type PodGroupMemberSourcePod struct {
+	ObjectIdentity `json:",inline"`
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
-	BoundGroupContentName string `json:"boundGroupContentName,omitempty"`
+	NodeName string `json:"nodeName"`
+}
+
+type PodGroupSnapshotStatus struct {
+	// BoundGroupContentRef names the PodGroupSnapshotContent that records this
+	// capture, by name and UID. It is set once when capture starts, before any
+	// member is created, in the same status write as each member's sourcePod.
+	// +optional
+	BoundGroupContentRef *ObjectIdentity `json:"boundGroupContentRef,omitempty"`
 	// CheckpointedMembers counts the members in phase Checkpointed, and
 	// TotalMembers the declared members. Both are derived in the same update
 	// as the member entries, which remain the source of truth.
@@ -2428,7 +2474,7 @@ type PodGroupSnapshotStatus struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be no more than 63 characters because its PodGroupRestores carry it as a label value"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.members) || self.status.members.all(m, m.rank < size(self.spec.members) && self.spec.members[m.rank].id == m.id)",message="status.members rank must be the member's position in spec.members"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName) || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName == oldSelf.status.boundGroupContentName)",message="status.boundGroupContentName is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentRef) || (has(self.status) && has(self.status.boundGroupContentRef) && self.status.boundGroupContentRef == oldSelf.status.boundGroupContentRef)",message="status.boundGroupContentRef is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members))",message="status.members cannot be removed"
 type PodGroupSnapshot struct {
 	metav1.TypeMeta   `json:",inline"`
