@@ -32,9 +32,10 @@ type snapshotStoreResolution struct {
 func (r snapshotStoreResolution) Usable() bool { return r.Reason == "" }
 
 // resolveSnapshotStore returns the store a request names, or the default store.
-// While binding is off, only the default store is usable.
+// While binding is off, only the default store is usable. cleanupStoreID is
+// the store ID that artifact cleanup serves; empty skips that check.
 func resolveSnapshotStore(ctx context.Context, reader client.Reader, requested, defaultName string,
-	bindingEnabled bool,
+	bindingEnabled bool, cleanupStoreID string,
 ) (snapshotStoreResolution, error) {
 	name := requested
 	if name == "" {
@@ -60,11 +61,11 @@ func resolveSnapshotStore(ctx context.Context, reader client.Reader, requested, 
 		}
 		return snapshotStoreResolution{}, fmt.Errorf("get SnapshotStore %q: %w", name, err)
 	}
-	return storeUsability(store), nil
+	return storeUsability(store, cleanupStoreID), nil
 }
 
 // storeUsability says whether new content can be bound through the store.
-func storeUsability(store *snapshotv1alpha1.SnapshotStore) snapshotStoreResolution {
+func storeUsability(store *snapshotv1alpha1.SnapshotStore, cleanupStoreID string) snapshotStoreResolution {
 	if !store.DeletionTimestamp.IsZero() {
 		return snapshotStoreResolution{
 			Store:   store,
@@ -86,6 +87,14 @@ func storeUsability(store *snapshotv1alpha1.SnapshotStore) snapshotStoreResoluti
 			Store:   store,
 			Reason:  ReasonStoreNotReady,
 			Message: fmt.Sprintf("store %q has the reclaim policy Retain, which is not supported", store.Name),
+		}
+	}
+	// Artifact cleanup serves one store.
+	if cleanupStoreID != "" && store.Status.StoreID != cleanupStoreID {
+		return snapshotStoreResolution{
+			Store:   store,
+			Reason:  ReasonStoreNotReady,
+			Message: fmt.Sprintf("store %q is not the store in the storage configuration, and artifact cleanup serves only that store", store.Name),
 		}
 	}
 	return snapshotStoreResolution{Store: store}

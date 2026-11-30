@@ -69,6 +69,8 @@ type SnapshotJobReconciler struct {
 	// without a snapshotStoreName uses.
 	BindNewContents  bool
 	DefaultStoreName string
+	// CleanupStoreID is the store ID that artifact cleanup serves.
+	CleanupStoreID string
 }
 
 type snapshotJobFailure struct {
@@ -182,7 +184,7 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 		if err != nil {
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, err), ctrl.Result{}, nil
 		}
-		resolution, err := resolveSnapshotStore(ctx, r.Client, sj.Spec.PodSnapshotTemplate.SnapshotStoreName, r.DefaultStoreName, r.BindNewContents)
+		resolution, err := resolveSnapshotStore(ctx, r.Client, sj.Spec.PodSnapshotTemplate.SnapshotStoreName, r.DefaultStoreName, r.BindNewContents, r.CleanupStoreID)
 		if err != nil {
 			return snapshotJobObservation{}, ctrl.Result{}, err
 		}

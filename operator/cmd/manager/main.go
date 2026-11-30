@@ -168,6 +168,7 @@ func main() {
 		TestFailureAnnotation: *testFailureAnnotation,
 		BindNewContents:       *bindNewContents,
 		DefaultStoreName:      *defaultSnapshotStore,
+		CleanupStoreID:        storeID,
 	}
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
@@ -237,6 +238,7 @@ func main() {
 		SourcePodSeccompProfile: *sourcePodSeccompProfile,
 		BindNewContents:         *bindNewContents,
 		DefaultStoreName:        *defaultSnapshotStore,
+		CleanupStoreID:          storeID,
 	}
 	if err := snapshotJobReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up SnapshotJob controller")

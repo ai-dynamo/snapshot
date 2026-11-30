@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -66,6 +67,21 @@ func TestSnapshotJobWaitsForAStoreThatIsNotReady(t *testing.T) {
 	assert.Equal(t, ReasonStoreNotReady, running.Reason)
 	assert.Contains(t, running.Message, "StoreUnreachable: write: denied")
 	assert.Zero(t, sourceJobCount(t, r), "no source pod starts before the store can be used")
+}
+
+func TestSnapshotJobWaitsForAStoreThatCleanupDoesNotServe(t *testing.T) {
+	sj := minimalSnapshotJob()
+	r := bindingJobReconciler(makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj, readyStore("default")))
+	r.CleanupStoreID = "store-v1-" + strings.Repeat("b", 64)
+
+	updated := snapshotJobAfterReconcile(t, r, sj)
+
+	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
+	running := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+	require.NotNil(t, running)
+	assert.Equal(t, ReasonStoreNotReady, running.Reason)
+	assert.Contains(t, running.Message, "artifact cleanup serves only that store")
+	assert.Zero(t, sourceJobCount(t, r))
 }
 
 func TestSnapshotJobWaitsForAStoreThatIsMissing(t *testing.T) {
