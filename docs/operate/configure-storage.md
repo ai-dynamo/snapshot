@@ -532,8 +532,12 @@ the workload's own GPU memory all come out of the same RAM:
 - Size the requests and limits for the node rather than keeping the defaults,
   which assume a large multi-GPU node. On a DGX Spark serving one model of
   about 30 GB, a 1Gi request and a 48Gi limit for the agent, 8Gi and 64Gi for
-  PageBroker, and `pageBroker.staging.sizeLimit=40Gi` checkpoint NIM
-  workloads of about 27 GiB in about 6 seconds and restore them in 6 to 8.
+  PageBroker, and `pageBroker.staging.sizeLimit=40Gi` checkpoint the
+  Nemotron 3.5 Lightning NIM (about 27 GiB) in about 6 seconds and restore it
+  in 6 to 7. Workloads on an older glibc base (Ubuntu 22.04) don't restore on
+  v0.3.0 yet: see [#1046](https://github.com/ai-dynamo/snapshot/issues/1046).
+- The small requests don't reserve that memory. While checkpoints run, keep
+  other workloads' memory off the node, or raise the requests.
 - Keep `pageBroker.restoreMode` at `direct` (the default): a restore then
   reads the CPU images from the snapshot volume instead of copying them into
   staging.
