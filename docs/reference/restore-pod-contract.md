@@ -216,71 +216,75 @@ Without the proxy:
 ## Group Restore Targets
 
 > [!NOTE]
-> Group restore is alpha. For how a group restores, see
+> Group restore is alpha. See
 > [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
-A group target is the restore Pod of one member of a `PodGroupRestore`. Create
-it with the `nvidia.com/restore-group` scheduling gate, which keeps it
-unscheduled until the operator claims it. A Pod created without the gate is
-never a group target. In Go, `podcontract.BuildGroupTarget` adds the gate and
-shapes the destination container:
+A group restore Pod declares its snapshot and membership at creation. The
+workload controller supplies the labels that identify the group and member.
+
+| Annotation                       | Value |
+|----------------------------------|-------|
+| `nvidia.com/restore-from-group`   | The `PodGroupSnapshot` name in the Pod's namespace. |
+| `nvidia.com/restore-group-labels` | Comma-separated keys of the labels whose values identify the group. |
+| `nvidia.com/restore-member-label` | Key of the label whose value is the member ID. |
+| `nvidia.com/restore-container-map` | Optional `source=destination` pair when the destination container has a different name. |
+
+On Pods with `nvidia.com/restore-from-group`, the agent reports
+`Restored=False` with reason `RestoreIncompatible` for a malformed group
+restore declaration. The operator creates no attempt for that Pod.
+The declaration is malformed when:
+
+- The Pod also carries `nvidia.com/restore-from`.
+- `nvidia.com/restore-from-group` is empty or gives an invalid object name.
+- `nvidia.com/restore-group-labels` is empty, contains an invalid label key,
+  or includes the reserved `nvidia.com/podgroupsnapshot` label.
+- A label named in `nvidia.com/restore-group-labels` is missing from the Pod or
+  has an empty value.
+- `nvidia.com/restore-member-label` is missing or names an invalid or missing
+  label, its value is not a DNS label, or it also appears in
+  `nvidia.com/restore-group-labels`.
+
+A Pod that names a valid snapshot that does not exist waits for that snapshot,
+just as a single-Pod restore does.
+
+Use `podcontract.BuildGroupTarget` to set the annotations and shape the
+destination. It adds the control volume, mount, environment, and
+`restore-complete` startup probe.
 
 ```go
 target, err := podcontract.BuildGroupTarget(
     pod,
-    podcontract.GroupTargetRequest{DestinationContainer: destinationContainer},
+    podcontract.GroupTargetRequest{
+        SnapshotName:         "prepared-model",
+        GroupLabelKeys:       []string{"workload.example.com/replica"},
+        MemberLabelKey:       "workload.example.com/member",
+        SourceContainer:      "main",
+        DestinationContainer: "server",
+    },
     podcontract.Options{SeccompProfile: podcontract.DefaultSeccompLocalhostProfile},
 )
 ```
 
-It adds the control volume, mount, and environment, and always the
-`restore-complete` startup probe, which every group target carries. It writes
-no annotation: do not set `nvidia.com/restore-from`,
-`nvidia.com/restore-container-map`, or `nvidia.com/restore-group-uid` on a
-group target.
+The startup probe checks every second with `failureThreshold: 2147483647`, so
+it does not expire in practice. Once an attempt exists and one of its Pods
+is scheduled, the formation timeout bounds the wait for the group to form.
+The restore deadline bounds the restore from formation. The workload owner
+bounds the wait until the snapshot exists and the first group Pod is
+scheduled. If that wait expires, the owner deletes the Pods.
 
-A group target's probe checks every second and allows 86,401 consecutive
-failures. The first check can run when the container starts, leaving 86,400
-seconds before the last failure: the longest `deadlineSeconds` of a
-`PodGroupRestore`. A target's container starts only after the `PodGroupRestore`
-exists, so the probe cannot expire before the restore's deadline. The node
-agent decides the outcome and stops the workload at the deadline. The probe
-holds the container back until the agent releases it. The operator and the
-agent require `failureThreshold` to be at least
-`PodGroupMaxDeadlineSeconds + 1`. Every other field, including
-`periodSeconds: 1`, must match the restore probe.
+The operator validates each Pod before it claims it. The claim writes only
+`nvidia.com/restore-group-uid` in a patch conditional on the Pod's
+`resourceVersion`. A claimed Pod serves one restore attempt.
 
-Name the destination container in the `PodGroupRestore`, in the target's
-`containerMappings`. The operator claims no target until every target passes
-its checks. It then claims each Pod in one patch: it writes
-`nvidia.com/restore-group-uid` and the mapping as
-`nvidia.com/restore-container-map`, and removes the gate. Do not remove the
-gate yourself.
-
-The patches are separate. A claim that landed stays if a later target changes
-or a later claim is refused, for example by a webhook or a 403. Claims also stay
-if the restore or its snapshot changes right after the claims. The next pass
-can refuse the restore or wait, while claimed Pods can take nodes.
-
-While the restore waits, its `Admitted` condition gives one of these reasons:
-
-| Reason | The restore waits for |
-| --- | --- |
-| `TargetPodPending` | A target Pod to exist, or a claimed Pod to get an IP address and a destination container ID |
-| `TargetPodUnscheduled` | A claimed Pod to be scheduled to a node, for example while the cluster lacks capacity |
-| `AgentNotReady` | The agent on each target's node to be Ready and to advertise the group protocol |
-
-The restore fails with `TargetInUse` when another `PodGroupRestore` claimed a
-target Pod, and with `Refused` when a target Pod cannot be claimed, for example
-a Pod created without the gate. A restore refused before the claim leaves every
-target as it found it. You can name its valid gated targets in a new
-`PodGroupRestore`.
-
-- Do not add an init container that waits for the Pod's peers. No member
-  restores until every target's destination container exists.
-- A claimed Pod serves one restore only. If that restore fails, create a new
-  gated Pod.
-- On a node without the restore proxy, or whose node agent does not support pod
-  groups, the destination's own command runs. Give it an inert command, as
-  described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy),
-  or keep group restores off such nodes.
+- Give the destination an inert command. It runs on nodes without the restore
+  proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
+- Let each destination start independently. An init container that waits for
+  peers can prevent the group from forming.
+- Restore a member only with its group. Agents with group support refuse a
+  standalone restore of a `PodSnapshot` or content with `spec.podGroup` with
+  reason `RestoreIncompatible`. Standalone restore of a member is unsupported
+  on older agents.
+- Use `podcontract.ClassifyRestoreOutcome` to read progress. `GroupPending`,
+  `SnapshotPending`, and `ContentPending` classify as `Pending`.
+- A group member's `restore-complete` contains the attempt UID under `attempt`.
+  The agent uses it to confirm that this attempt released the destination.

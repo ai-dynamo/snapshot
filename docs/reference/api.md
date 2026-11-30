@@ -1,10 +1,7 @@
 # API Reference
 
-Use this page to look up the Snapshot API. It lists the five custom resources,
-`PodSnapshot`, `PodSnapshotContent`, `SnapshotJob`, `PodGroupSnapshot`, and
-`PodGroupRestore`, and the annotations, labels, pod conditions, and control
-volume that work with them. All custom resources are in API group `nvidia.com`,
-version `v1alpha1`.
+This page describes Snapshot's custom resources and the Pod contract for
+checkpoint and restore. The custom resources use `nvidia.com/v1alpha1`.
 
 To see how these fit together, read [Core Concepts](../overview/core-concepts.md).
 To use them in a checkpoint and restore, follow
@@ -19,7 +16,8 @@ To use them in a checkpoint and restore, follow
 | `PodSnapshotContent` | Cluster    | `podsnapcontent`  | The operator only                            |
 | `SnapshotJob`        | Namespaced | `snapjob`         | The caller                                   |
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
-| `PodGroupRestore`    | Namespaced | `podgrouprestore` | The caller                                   |
+| `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
+| `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
 
 Each resource's `spec` is immutable after creation.
 
@@ -34,6 +32,7 @@ The namespaced binding for one container's snapshot; consumed by restore.
 | `source.podRef.name`       | string   | yes      | Name of the source pod, in the same namespace.                                                                      |
 | `source.podRef.uid`        | string   | no       | UID of the source pod, so the agent dumps that exact pod and not a same-named recreation.                           |
 | `source.podRef.containers` | []string | yes      | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must be a DNS label.                                    |
+| `checkpointRetryLimit`     | int32    | no       | Times a failed checkpoint may be retried, over and above the first attempt, to a maximum of 10. Unset defers to `config.checkpoint.defaultRetryLimit`; an explicit `0` asks for no retry and is not the same as unset. |
 | `containers`               | []ContainerSnapshotConfig | no       | Settings for a checkpointed container, by `name`. At most one entry. See [Container settings](#container-settings). |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
 
@@ -59,6 +58,7 @@ when it binds a `PodSnapshot`; callers never create it.
 | `source.podRef`         | PodReference | yes      | The pod to dump (`name` / `uid` / `containers`).                                                                                                                                                                 |
 | `source.nodeName`       | string       | yes      | Node the source pod runs on; selects the node agent that performs the dump.                                                                                                                                      |
 | `storage.storeID`       | string       | no       | Backend-neutral store binding, immutable with the rest of `spec`. When `storage` is present, the ID must be `store-v1-` followed by 64 lowercase hexadecimal characters. Omitted by legacy filesystem producers. |
+| `checkpointRetryLimit`  | int32                     | no       | The `PodSnapshot`'s retry limit, copied here when the content is created. Unset defers to `config.checkpoint.defaultRetryLimit`.                                                          |
 | `containers`            | []ContainerSnapshotConfig | no       | The `PodSnapshot`'s [container settings](#container-settings), with defaults filled in. Every restore of this checkpoint uses them, even after the `PodSnapshot` or `SnapshotJob` changes or is gone.            |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
 
@@ -91,8 +91,9 @@ one declarative object.
 
 | Field                                  | Type            | Required | Default    | Description                                                                                                                                                                             |
 |----------------------------------------|-----------------|----------|------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `podTemplate`                          | PodTemplateSpec | yes      | —          | The workload to run and checkpoint. The controller injects the snapshot contract (control volume, readiness probe, seccomp); image, command, GPU resources, and sidecars are the caller's. |
+| `podTemplate`                          | PodTemplateSpec | yes      | —          | The workload to run and checkpoint. The controller injects the snapshot contract (control volume, readiness probe, and the block-iouring seccomp profile unless `seccomp.applyToSourcePods` is `false`); image, command, GPU resources, and sidecars are the caller's. |
 | `podSnapshotTemplate.targetContainers` | []string        | no       | `["main"]` | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must name a container present in `podTemplate`.                                                                             |
+| `podSnapshotTemplate.checkpointRetryLimit` | int32 | no       | —          | Copied to the generated `PodSnapshot`: times a failed checkpoint may be retried, to a maximum of 10. Unset defers to `config.checkpoint.defaultRetryLimit`.                                                        |
 | `podSnapshotTemplate.containers`       | []ContainerSnapshotConfig | no       | —          | [Container settings](#container-settings), copied to the generated `PodSnapshot`. Each `name` must be in `targetContainers`.                                                            |
 | `activeDeadlineSeconds`                | int64           | no       | `3600`     | Total time allowed for scheduling, quiesce, and dump; applied to the batch/v1 Job.                                                                                                      |
 | `nonTargetArtifacts.containers`        | []string        | no       | —          | Non-target containers that write artifacts to the snapshot volume. Must be nonempty if `nonTargetArtifacts` is set.                                                               |
@@ -170,157 +171,166 @@ explains. Its failures name the steps
 
 ### Pod Group Membership
 
-`PodGroupSnapshotMembership` identifies one member of a coordinated checkpoint:
+`PodGroupSnapshotMembership` identifies a member of a group checkpoint.
 
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `name` | string | yes | Name of the `PodGroupSnapshot`, a valid object name of at most 253 characters. |
-| `uid` | string | yes | UID of the group, 1 to 128 characters. |
-| `memberID` | string | yes | Member ID in the group, a DNS label of at most 63 characters. |
+| Field      | Type   | Required | Description |
+|------------|--------|----------|-------------|
+| `name`     | string | yes      | Name of the cluster-scoped `PodGroupSnapshotContent`, at most 253 characters. |
+| `uid`      | string | yes      | UID of that content, 1 to 128 characters. |
+| `memberID` | string | yes      | Member ID in the group content, a DNS label of at most 63 characters. |
 
-The group controller sets the membership on each member's `PodSnapshot`.
-The snapshot controller copies it unchanged into `PodSnapshotContent`.
-A content with membership is checkpointed with its group, never alone.
-The group is in the snapshot's namespace, or `spec.snapshotRef.namespace` on
-cluster-scoped content. Membership is immutable with the rest of the spec.
+The group controller sets this field on each member's `PodSnapshot`. The
+snapshot controller copies it unchanged into `PodSnapshotContent`. A member is
+checkpointed and restored only with its group. Membership is immutable.
 
 ### PodGroupSnapshot
 
 > [!NOTE]
-> Pod groups are alpha. For how a group checkpoints and restores, see
+> Pod groups are alpha. See
 > [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
-Checkpoints a fixed group of cooperating Pods together, so that a
-`PodGroupRestore` can restore them together. Its `metadata.name` must be at
-most 63 characters.
+A `PodGroupSnapshot` checkpoints a fixed group of Pods together. Its
+`metadata.name` must be at most 63 characters.
 
-`spec`:
+The caller sets these fields in `spec`.
 
-| Field                                      | Type                        | Required | Description                                                                                                                                                                                                            |
-|--------------------------------------------|-----------------------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `deadlineSeconds`                          | int64                       | yes      | Bounds the whole checkpoint, counted from the object's creation: 1 to 86400 (a day). Members still being checkpointed when it expires fail with `DeadlineExceeded`; members already checkpointed keep their snapshots. |
-| `members`                                  | []PodGroupSnapshotMember    | yes      | The Pods to checkpoint together, 1 to 256. A member's position in the list is its rank, which every restore of the group reuses.                                                                                       |
-| `members[].id`                             | string                      | yes      | Names the member from checkpoint to restore: the `PodGroupRestore` target with the same ID restores it. A DNS label, unique in the group.                                                                              |
-| `members[].source.podRef.name`             | string                      | yes      | Name of the source Pod, in the same namespace.                                                                                                                                                                         |
-| `members[].source.podRef.uid`              | string                      | yes      | UID of the source Pod, so a recreated Pod with the same name is never checkpointed in its place.                                                                                                                       |
-| `members[].source.podRef.containers`       | []string                    | yes      | Container to checkpoint. Exactly one in `v1alpha1`; it must be a DNS label.                                                                                                                                            |
-| `members[].podSnapshotTemplate.metadata`   | PodSnapshotTemplateMetadata | no       | `labels` and `annotations` copied to the member's `PodSnapshot`, at most 4096 of each. Keys must be qualified names, and label values at most 63 characters.                                                           |
-| `members[].podSnapshotTemplate.containers` | []ContainerSnapshotConfig   | no       | [Container settings](#container-settings) for the member's checkpointed container. At most one entry, whose `name` must be in `source.podRef.containers`.                                                              |
+| Field                                      | Type                        | Required | Description |
+|--------------------------------------------|-----------------------------|----------|-------------|
+| `deadlineSeconds`                          | int64                       | yes      | Time from creation to complete the checkpoint. From 1 to 86400 seconds. |
+| `podSnapshotMetadata`                      | PodSnapshotTemplateMetadata | no       | Labels and annotations copied to every member's `PodSnapshot`. Uses the `SnapshotJob` template rules. Invalid metadata fails the group with `InvalidSpec`. |
+| `members`                                  | []PodGroupSnapshotMember    | yes      | The Pods to checkpoint together, from 1 to 256. A member's position in the list is its rank. |
+| `members[].id`                             | string                      | yes      | Member ID, a DNS label unique in the group. |
+| `members[].source.podRef.name`              | string                      | yes      | Name of the source Pod in the same namespace. |
+| `members[].source.podRef.uid`               | string                      | no       | UID of the source Pod. The controller pins the UID it checked in the member's `PodSnapshot`. A supplied UID must match that Pod. |
+| `members[].source.podRef.containers`        | []string                    | yes      | Exactly one container to checkpoint. Its name must be a DNS label. |
+| `members[].podSnapshotTemplate.containers` | []ContainerSnapshotConfig   | no       | [Container settings](#container-settings) for the member. At most one entry, whose `name` appears in `source.podRef.containers`. |
 
-A member without a `podSnapshotTemplate` gets the default settings of a
-`PodSnapshot`. The template's labels must not set
-`nvidia.com/snapshot-job` or `nvidia.com/snapshot-job-uid`, which the
-controllers own.
+The operator reports these fields in `status`.
 
-With 256 members whose templates hold very long values, the object and its
-status can exceed the API server's object size limit of about 1.5 MiB.
+| Field                   | Type                           | Description |
+|-------------------------|--------------------------------|-------------|
+| `boundGroupContentName` | string                         | The `PodGroupSnapshotContent` that records the group. Set once when checkpointing starts. |
+| `checkpointedMembers`   | int32                          | Number of members in phase `Checkpointed`. |
+| `totalMembers`          | int32                          | Number of declared members. |
+| `members`               | []PodGroupSnapshotMemberStatus | Member progress, keyed by `id`. An entry cannot be removed once written. |
+| `members[].id`          | string                         | The member's ID in `spec.members`. |
+| `members[].rank`        | int32                          | Position in `spec.members`, from 0 to 255. |
+| `members[].nodeName`    | string                         | Node the source Pod runs on. |
+| `members[].podSnapshot` | ObjectIdentity                 | Name and UID of the member's `PodSnapshot`. |
+| `members[].startedAt`   | time                           | Time of the `Started` condition on the member's `PodSnapshotContent`. |
+| `members[].phase`       | string                         | One of `Pending`, `Admitted`, `Checkpointing`, `Checkpointed`, or `Failed`. Defaults to `Pending`. |
+| `members[].reason`      | string                         | Reason for the member's phase, at most 1024 characters. |
+| `members[].message`     | string                         | Details about the phase, at most 1024 characters. |
+| `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
-`status`:
+The member's `nodeName`, `podSnapshot`, and `startedAt` are write-once.
+`Checkpointed` and `Failed` are final.
 
-| Field                   | Type                           | Description                                                                                                                                                                                                                            |
-|-------------------------|--------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `members`               | []PodGroupSnapshotMemberStatus | Each member's progress, keyed by `id`, at most 256. An entry names a member of `spec.members` and, once written, is never removed.                                                                                                     |
-| `members[].id`          | string                         | The member's ID in `spec.members`.                                                                                                                                                                                                     |
-| `members[].rank`        | int32                          | The member's position in `spec.members`, from 0 to 255.                                                                                                                                                                                |
-| `members[].nodeName`    | string                         | Node the source Pod runs on.                                                                                                                                                                                                           |
-| `members[].podSnapshot` | ObjectIdentity                 | `name` and `uid` of the `PodSnapshot` that the `PodGroupSnapshot` owns for this member.                                                                                                                                                |
-| `members[].content`     | ObjectIdentity                 | `name` and `uid` of the member's `PodSnapshotContent`, which records its snapshot.                                                                                                                                                     |
-| `members[].startedAt`   | time                           | When Snapshot began changing the source Pod: the time of the `Started` condition that the node agent sets on the member's `PodSnapshotContent` before its first irreversible step. Absent means Snapshot never changed the source Pod. |
-| `members[].phase`       | string                         | The member's progress, from the table below. Defaults to `Pending`.                                                                                                                                                                    |
-| `members[].reason`      | string                         | A CamelCase word that explains the phase, such as `DeadlineExceeded` for a `Failed` member, at most 1024 characters. See [Pod Group Conditions](#pod-group-conditions).                                                                |
-| `members[].message`     | string                         | A human-readable explanation of the phase, at most 1024 characters.                                                                                                                                                                    |
-| `conditions`            | []Condition                    | `Admitted`, `Ready`, and `Failed`. See [Pod Group Conditions](#pod-group-conditions).                                                                                                                                                  |
+### PodGroupSnapshotContent
 
-A member's `nodeName`, `podSnapshot`, `content`, and `startedAt` are
-write-once. Its phase is one of these:
+The operator creates this cluster-scoped record when group checkpointing
+starts. Its spec is immutable and lists the member IDs in rank order. The
+record binds each member's content by name and UID.
 
-| Phase           | Meaning                                                        |
-|-----------------|----------------------------------------------------------------|
-| `Pending`       | The member has not yet passed admission.                       |
-| `Admitted`      | The member passed admission and has its `PodSnapshot`.         |
-| `Checkpointing` | The member is being checkpointed.                              |
-| `Checkpointed`  | The member's snapshot is complete. Final.                      |
-| `Failed`        | Checkpointing the member failed; its `reason` says why. Final. |
+| Field                      | Type                                  | Description |
+|----------------------------|---------------------------------------|-------------|
+| `spec.members`             | []PodGroupSnapshotContentMember       | From 1 to 256 members. Each `id` is unique. Its position is its rank. |
+| `status.members`           | []PodGroupSnapshotContentMemberStatus | Bindings keyed by `id`. Each entry names a declared member. |
+| `status.members[].content` | ObjectIdentity                        | Name and UID of the member's `PodSnapshotContent`. A binding cannot change or be removed. |
+| `status.conditions`        | []Condition                           | `Ready` when every declared member is bound and its content exists with the recorded UID and is Ready. |
+
+If the record is ready, the reason is `Checkpointed`. If it is unavailable,
+the reason is `ArtifactUnavailable`. The condition's message names the members
+that prevent readiness and why.
 
 ### PodGroupRestore
 
-Restores every member of a `PodGroupSnapshot` into its own restore Pod, as one
-attempt. A `PodGroupSnapshot` can be restored many times; each
-`PodGroupRestore` is a new attempt with new restore Pods. Each restore Pod must
-be a group target, as
-[Group Restore Targets](restore-pod-contract.md#group-restore-targets)
-describes.
+The operator creates one attempt when it sees the first Pod with a valid group
+declaration and an existing snapshot. See
+[Group Restore Targets](restore-pod-contract.md#group-restore-targets).
 
-`spec`:
+The attempt's name is the snapshot name followed by a hash of the snapshot
+UID and group key. The hash is at least 80 bits. The attempt has no owner
+reference. The operator deletes a finished attempt, or one
+abandoned before its formation clock starts, once none of its recorded Pods
+exists.
 
-| Field                         | Type                    | Required | Description                                                                                                                                                                                                                                            |
-|-------------------------------|-------------------------|----------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `snapshotRef.name`            | string                  | yes      | Name of the `PodGroupSnapshot` to restore, in this namespace, at most 253 characters.                                                                                                                                                                  |
-| `snapshotRef.uid`             | string                  | yes      | UID of that `PodGroupSnapshot`, at most 128 characters, so a recreated one with the same name is never restored in its place.                                                                                                                          |
-| `deadlineSeconds`             | int64                   | yes      | Bounds the whole restore, counted from the object's creation: 1 to 86400 (a day). Members still restoring when it expires fail with `DeadlineExceeded`; members already `Released` keep running.                                                       |
-| `targets`                     | []PodGroupRestoreTarget | yes      | The restore Pods, one for each member of the `PodGroupSnapshot`: 1 to 256, keyed by `id`. Their order carries no meaning.                                                                                                                              |
-| `targets[].id`                | string                  | yes      | ID of the `PodGroupSnapshot` member that this target restores. A DNS label. The target takes that member's rank.                                                                                                                                       |
-| `targets[].podRef.name`       | string                  | yes      | Name of the restore Pod, in this namespace, at most 253 characters. The Pod may not exist yet when the `PodGroupRestore` is created.                                                                                                                   |
-| `targets[].podRef.uid`        | string                  | no       | UID of the restore Pod, at most 128 characters. Without it, the target is the Pod with this name at admission, and its UID is recorded in `status`.                                                                                                    |
-| `targets[].containerMappings` | []ContainerMapping      | no       | Exactly one pair: `source`, the member's checkpointed container, and `destination`, the restore Pod's container that receives its processes. Each is a DNS label. Without it, the checkpointed container restores into the container of the same name. |
+The operator sets these fields in `spec`.
 
-`status`:
+| Field                     | Type          | Description |
+|---------------------------|---------------|-------------|
+| `snapshotRef`              | ObjectIdentity | Name and UID of the `PodGroupSnapshot` in this namespace. |
+| `selector`                 | LabelSelector  | The group's exact label key and value pairs in nonempty `matchLabels`. |
+| `formationTimeoutSeconds`  | int64          | Time to form the group from `status.formationStartTime`. From 1 to 86400 seconds. Defaults to the operator's configured value, 30 minutes. |
+| `deadlineSeconds`          | int64          | Time to restore from `status.formedTime`. From 1 to 86400 seconds. Defaults to the operator's configured value, one hour. |
 
-| Field                   | Type                             | Description                                                                                                                                                                                                                         |
-|-------------------------|----------------------------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `members`               | []PodGroupRestoreMemberStatus    | Each target's progress, keyed by `id`, at most 256. An entry names a target of `spec.targets` and, once written, is never removed.                                                                                                  |
-| `members[].id`          | string                           | The target's ID in `spec.targets`.                                                                                                                                                                                                  |
-| `members[].pod`         | ObjectIdentity                   | `name` and `uid` of the restore Pod, pinned when the operator admits the target.                                                                                                                                                    |
-| `members[].nodeName`    | string                           | Node the restore Pod runs on, pinned at admission.                                                                                                                                                                                  |
-| `members[].containers`  | []PodGroupRestoreContainerStatus | The destination container's `name`, and its runtime `containerID` when the operator pinned it at admission. One entry.                                                                                                              |
-| `members[].targetPodIP` | string                           | The restore Pod's IPv4 address, pinned at admission.                                                                                                                                                                                |
-| `members[].startedAt`   | time                             | When Snapshot began restoring into the restore Pod: the time of the Pod's `nvidia.com/RestoreStarted` condition, which the node agent sets before its first irreversible step. Absent means Snapshot never changed the restore Pod. |
-| `members[].phase`       | string                           | The member's progress, from the table below. Defaults to `Pending`.                                                                                                                                                                 |
-| `members[].reason`      | string                           | A CamelCase word that explains the phase, such as `PodIPChanged` for a `Failed` member, at most 1024 characters. See [Pod Group Conditions](#pod-group-conditions).                                                                 |
-| `members[].message`     | string                           | A human-readable explanation of the phase, at most 1024 characters.                                                                                                                                                                 |
-| `conditions`            | []Condition                      | `Admitted`, `Released`, `Ready`, and `Failed`. See [Pod Group Conditions](#pod-group-conditions).                                                                                                                                   |
+The operator reports these fields in `status`.
 
-A member's `pod`, `nodeName`, `containers`, `targetPodIP`, and `startedAt` are
-write-once. Its phase is one of these:
+| Field                | Type                          | Description |
+|----------------------|-------------------------------|-------------|
+| `formationStartTime` | time                          | Set once when the operator first sees a recorded Pod on a node. |
+| `formedTime`          | time                          | Set once when the group forms. |
+| `groupContentRef`     | ObjectIdentity                | The group content's name and UID, fixed at formation. |
+| `joinedMembers`       | int32                         | Number of distinct declared members with a live claimed Pod while forming. Counts the fixed membership after formation. |
+| `releasedMembers`     | int32                         | Number of members in phase `Released`. |
+| `totalMembers`        | int32                         | Number of declared members. |
+| `pods`                | []PodGroupRestorePod           | Recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. |
+| `members`             | []PodGroupRestoreMemberStatus | Membership keyed by `id`, written once at formation. Pins and progress update as the attempt runs. |
+| `conditions`          | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
-| Phase       | Meaning                                                                                                                                                                      |
-|-------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Pending`   | The member has not yet passed admission.                                                                                                                                     |
-| `Admitted`  | The member passed admission, and its target is claimed and pinned.                                                                                                           |
-| `Restoring` | The member is being restored, or waits for its `postRestore` notification to succeed.                                                                                        |
-| `Released`  | The member reached its release point, its [`restore-complete`](restore-pod-contract.md#group-restore-targets), and any `postRestore` notification has also succeeded. Final. |
-| `Failed`    | The member's restore failed; its `reason` says why. Final.                                                                                                                   |
+Both lists use `containerMappings`, keyed by `source`. When present, it
+contains exactly one source and destination pair. A recorded Pod can lack
+a mapping until validation succeeds. Every formed member has a mapping and
+a `pod` reference with name and UID.
+
+The member's `nodeName`, `containers`, and IPv4 `targetPodIP` are pinned at
+admission. Its `startedAt` records the agent's `nvidia.com/RestoreStarted`
+condition. Failure cleanup can end a destination before a start is recorded.
+The member's `phase` is `Pending`, `Admitted`, `Restoring`, `Released`, or
+`Failed`. `Released` means the agent wrote `restore-complete` and any
+`postRestore` notification succeeded. `Released` and `Failed` are final.
+The `reason` and `message` explain the phase.
 
 ### Pod Group Conditions
 
-Read each condition's `reason` and `message` for detail.
+Read the condition's `reason` and `message` for detail.
 
-| Type       | True when                                                                                                                                                                                      |
-|------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Admitted` | The attempt is committed, with reason `Committed`.                                                                                                                                             |
-| `Released` | It turns True on the first `Released` member of a `PodGroupRestore`, which proves that the agents' release barrier completed. `Released` members keep running whatever happens to their peers. |
-| `Ready`    | Every member of a `PodGroupSnapshot` is `Checkpointed`, or every member of a `PodGroupRestore` is `Released`.                                                                                  |
-| `Failed`   | The attempt failed terminally.                                                                                                                                                                 |
+| Type       | True when |
+|------------|-----------|
+| `Formed`   | The restore group has fixed its membership. The reason is `GroupFormed`. |
+| `Admitted` | The attempt has committed, with reason `Committed`. |
+| `Ready`    | Every group snapshot member is `Checkpointed`, or every group restore member is `Released`. For group content, every member is bound and Ready. |
+| `Failed`   | The attempt failed. |
 
-Before the commit, `Admitted` is `False`: with reason `Admitting` while the
-members' work is created and admitted, and with the reason of the wait or the
-failure otherwise.
+Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
+Once admission starts, the reason is `Admitting` while the members admit,
+or the reason for the wait or failure.
 
-These reasons appear on the conditions and on the members' statuses:
-
-| Reason                 | Meaning                                                                                                                                                                                           |
-|------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `Refused`              | The attempt ended before Snapshot changed any member, for example because admission refused a member.                                                                                             |
-| `DeadlineExceeded`     | `spec.deadlineSeconds` expired.                                                                                                                                                                   |
-| `MemberFailed`         | A member failed after admission, which failed the attempt.                                                                                                                                        |
-| `CoordinatorLost`      | The attempt lost its coordination session, for example because the coordinator restarted.                                                                                                         |
-| `Cancelled`            | The attempt was cancelled because its group was deleted. A group reports it only when no member started; a member can report it after starting, when the deletion raced the commit.               |
-| `ArtifactUnavailable`  | A member's snapshot cannot be restored.                                                                                                                                                           |
-| `TargetInUse`          | The target Pod is already claimed by another `PodGroupRestore`.                                                                                                                                   |
-| `TargetPodPending`     | Admission is waiting for a restore target's Pod: it does not exist yet, or, once claimed, has no IP address or destination container ID yet. The message names each target and what it waits for. |
-| `TargetPodUnscheduled` | Admission is waiting for a claimed restore target's Pod to be scheduled to a node, typically for lack of capacity. The message names each target.                                                 |
-| `TargetPodDeleted`     | A restore member's pinned Pod is gone or was replaced. The member may have no `startedAt`, since the Pod's `nvidia.com/RestoreStarted` condition went with it.                                    |
-| `PodIPChanged`         | A restore Pod's IP or admitted container changed after the operator pinned it.                                                                                                                    |
+| Reason                  | Meaning |
+|-------------------------|---------|
+| `MembersMissing`        | One or more declared restore members have no Pod. |
+| `DuplicateMember`       | More than one Pod names the same member ID. |
+| `MemberNotCaptured`     | A restore Pod names an ID absent from the snapshot. |
+| `PodContractInvalid`    | A recorded restore Pod fails the Pod contract. |
+| `PodNotScheduled`       | A restore Pod has no assigned node. |
+| `NodeNotGroupCapable`   | The node lacks a Ready agent that supports groups. |
+| `DestinationNotRunning` | A destination container is not running. |
+| `SnapshotNotReady`      | The snapshot exists and is waiting to become Ready. |
+| `SourcePodUnscheduled`  | A source Pod has no assigned node. |
+| `AgentNotReady`         | A source node lacks a Ready agent that supports groups. The message names the nodes and why. |
+| `PreviousGroupCleanup`  | Admission waits for an earlier group's member `PodSnapshot`s to be deleted. |
+| `Admitting`            | The attempt waits for the agents to pass the admission barrier. |
+| `Committed`            | The agents passed the admission barrier and a member reported its start. |
+| `FormationTimeout`      | The group failed to form within its formation timeout. |
+| `Refused`               | The attempt ended before Snapshot changed a workload. |
+| `InvalidSpec`           | Group snapshot metadata fails validation. |
+| `DeadlineExceeded`     | The checkpoint or restore deadline expired. |
+| `MemberFailed`         | A member failed and the attempt failed with it. |
+| `CoordinatorLost`      | The attempt lost its coordination session. |
+| `Cancelled`            | The attempt was cancelled because its group was deleted. |
+| `ArtifactUnavailable`  | A member's snapshot cannot be restored. |
+| `TargetPodDeleted`     | A restore Pod was lost or replaced after formation. |
+| `PodIPChanged`         | A restore Pod's IP or destination container changed after pinning. |
 
 ## Restore
 
@@ -350,6 +360,7 @@ listed for selection and debugging.
 | `nvidia.com/snapshot-node`             | `PodSnapshotContent`            | Mirrors `spec.source.nodeName` so each node agent can select its own work.                                     |
 | `nvidia.com/snapshot-job`              | `PodSnapshot`                   | Maps a produced `PodSnapshot` back to the `SnapshotJob` that created it.                                       |
 | `nvidia.com/snapshot-job-uid`          | `SnapshotJob`-created resources | Binds them to one `SnapshotJob` incarnation, since names can be reused.                                        |
+| `nvidia.com/podgroupsnapshot` | `PodGroupRestore` | Holds the snapshot name. Match `spec.snapshotRef.uid` to select one exact snapshot. |
 
 ## The Snapshot-Control Volume
 

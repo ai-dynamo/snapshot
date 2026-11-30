@@ -62,7 +62,7 @@ func TestPodGroupSnapshotRefusalFitsInStatus(t *testing.T) {
 		admission: podGroupRefusal(refusal),
 		deadline:  now.Add(time.Hour),
 	}
-	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, group.Status, now)
+	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, now)
 	require.NoError(t, r.recordStatus(t.Context(), group, desired))
 	t.Logf("status patch: %d bytes", patchSize)
 	assert.Less(t, patchSize, 1<<20, "status patch bytes")

@@ -432,9 +432,10 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 				PodRef:   snapshotv1alpha1.PodReference{Name: pod.Name, UID: pod.UID, Containers: snap.Spec.Source.PodRef.Containers},
 				NodeName: pod.Spec.NodeName,
 			},
-			Storage:    storage,
-			Containers: copyContainerSettings(snap.Spec.Containers),
-			PodGroup:   snap.Spec.PodGroup.DeepCopy(),
+			Storage:              storage,
+			CheckpointRetryLimit: snap.Spec.CheckpointRetryLimit,
+			Containers:           copyContainerSettings(snap.Spec.Containers),
+			PodGroup:             snap.Spec.PodGroup.DeepCopy(),
 		},
 	}
 }

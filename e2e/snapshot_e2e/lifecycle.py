@@ -89,6 +89,7 @@ def create_podsnapshot(
     container: str = CONTAINER,
     *,
     containers: list[dict[str, Any]] | None = None,
+    retry_limit: int | None = None,
 ) -> dict[str, Any]:
     body = {
         "apiVersion": f"{GROUP}/{VERSION}",
@@ -106,6 +107,8 @@ def create_podsnapshot(
     }
     if containers is not None:
         body["spec"]["containers"] = containers
+    if retry_limit is not None:
+        body["spec"]["checkpointRetryLimit"] = retry_limit
     return client.CustomObjectsApi().create_namespaced_custom_object(
         GROUP,
         VERSION,
@@ -164,6 +167,7 @@ def create_snapshotjob(
     active_deadline_seconds: int | None = None,
     non_target_artifacts: dict[str, Any] | None = None,
     containers: list[dict[str, Any]] | None = None,
+    retry_limit: int | None = None,
 ) -> dict[str, Any]:
     spec: dict[str, Any] = {
         "podTemplate": pod_template,
@@ -171,6 +175,8 @@ def create_snapshotjob(
     }
     if containers is not None:
         spec["podSnapshotTemplate"]["containers"] = containers
+    if retry_limit is not None:
+        spec["podSnapshotTemplate"]["checkpointRetryLimit"] = retry_limit
     if active_deadline_seconds is not None:
         spec["activeDeadlineSeconds"] = active_deadline_seconds
     if non_target_artifacts is not None:
@@ -1174,6 +1180,190 @@ def create_artifact_staging_file(
     )
 
 
+NODE_CACHE_VOLUME = "node-cache"
+
+
+def node_cache_host_path(config: k8s.E2EConfig) -> str | None:
+    """The node directory the chart mounts as the node cache, or None when off.
+
+    Read from the agent DaemonSet, so a test follows the install it runs against.
+    """
+    for daemonset in k8s.list_snapshot_daemonsets(
+        config.namespace, config.release, "snapshot-agent"
+    ):
+        for volume in daemonset.spec.template.spec.volumes or []:
+            if volume.name == NODE_CACHE_VOLUME and volume.host_path:
+                return volume.host_path.path
+    return None
+
+
+def _node_cache_pod_spec(
+    config: k8s.E2EConfig, run: TestRun, node: str, script: str, host_path: str, name: str
+) -> dict:
+    """Pod that runs ``script`` on ``node`` with the store and the node cache mounted."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {"name": name, "namespace": config.namespace, "labels": run.labels},
+        "spec": {
+            "nodeName": node,
+            "restartPolicy": "Never",
+            "containers": [
+                {
+                    "name": "copy",
+                    "image": run.image,
+                    "imagePullPolicy": "IfNotPresent",
+                    "command": ["/bin/bash", "-ec", script],
+                    # Checkpoint files belong to root and keep their modes.
+                    "securityContext": {"runAsUser": 0},
+                    "volumeMounts": [
+                        {"name": "store", "mountPath": "/store", "readOnly": True},
+                        {"name": "local", "mountPath": "/local"},
+                    ],
+                }
+            ],
+            "volumes": [
+                {
+                    "name": "store",
+                    "persistentVolumeClaim": {"claimName": config.pvc_name},
+                },
+                {"name": "local", "hostPath": {"path": host_path, "type": "Directory"}},
+            ],
+        },
+    }
+
+
+def run_node_cache_pod(
+    config: k8s.E2EConfig,
+    run: TestRun,
+    node: str,
+    script: str,
+    *,
+    timeout: int = 180,
+) -> None:
+    """Run a script on ``node``, as the administrator in the storage guide does.
+
+    The store is mounted read-only at /store and the node cache at /local.
+    """
+    host_path = node_cache_host_path(config)
+    if host_path is None:
+        raise AssertionError("the node cache is not enabled in this install")
+    name = f"{run.suffix}-copy"
+    k8s.create_pod(_node_cache_pod_spec(config, run, node, script, host_path, name))
+
+    def finished() -> str | None:
+        phase = k8s.read_pod(config.namespace, name).status.phase
+        return phase if phase in TERMINAL_POD_PHASES else None
+
+    try:
+        phase = wait_for(f"node cache pod {config.namespace}/{name}", finished, timeout)
+        if phase != "Succeeded":
+            raise AssertionError(
+                f"node cache pod {name} ended {phase}: "
+                f"{k8s.pod_logs(config.namespace, name)}"
+            )
+    finally:
+        if k8s.delete_pod(config.namespace, name):
+            wait_for_pod_deleted(config.namespace, name)
+
+
+def place_node_cache_copy(
+    config: k8s.E2EConfig,
+    run: TestRun,
+    node: str,
+    content_uid: str,
+    *,
+    manifest_content_uid: str | None = None,
+) -> None:
+    """Place a copy of one checkpoint in the node cache, as the guide says to.
+
+    ``manifest_content_uid`` makes the copy belong to another checkpoint.
+    """
+    source = f"/store/artifacts/{content_uid}/containers/{CONTAINER}"
+    parent = f"/local/artifacts/{content_uid}/containers"
+    incoming = f"/local/.incoming-{content_uid}-{CONTAINER}"
+    steps = [
+        f"rm -rf {shlex.quote(incoming)}",
+        f"cp -a {shlex.quote(source)} {shlex.quote(incoming)}",
+    ]
+    if manifest_content_uid is not None:
+        steps.append(
+            f"sed -i s/{shlex.quote(content_uid)}/{shlex.quote(manifest_content_uid)}/g "
+            f"{shlex.quote(incoming)}/manifest.yaml"
+        )
+    steps += [
+        f"mkdir -p {shlex.quote(parent)}",
+        # -T fails instead of moving the copy into one that is already there.
+        f"mv -T {shlex.quote(incoming)} {shlex.quote(parent)}/{CONTAINER}",
+    ]
+    run_node_cache_pod(config, run, node, " && ".join(steps))
+
+
+def remove_node_cache_copy(
+    config: k8s.E2EConfig,
+    run: TestRun,
+    node: str,
+    content_uid: str,
+) -> None:
+    """Remove a checkpoint's copy from the node cache, in the guide's two steps."""
+    copy = shlex.quote(f"/local/artifacts/{content_uid}")
+    removing = shlex.quote(f"/local/.removing-{content_uid}")
+    incoming = shlex.quote(f"/local/.incoming-{content_uid}-{CONTAINER}")
+    run_node_cache_pod(
+        config,
+        run,
+        node,
+        f"if [ -d {copy} ]; then mv {copy} {removing}; fi && rm -rf {removing} {incoming}",
+    )
+
+
+# Where the chart mounts the memory-backed staging volume in both containers.
+STAGING_DIR = "/pagebroker/staging"
+STAGING_FILLER = f"{STAGING_DIR}/e2e-filler"
+
+
+def fill_staging(config: k8s.E2EConfig, node: str, *, leave_bytes: int) -> str:
+    """Fills the node's staging volume, leaving ``leave_bytes`` free.
+
+    Staging is memory-backed and shared by every capture on the node, so a test
+    that does this must run alone. The chart caps the volume below the writing
+    container's memory limit precisely so filling it reports ENOSPC rather than
+    killing the agent, which is what makes this usable as a fault.
+    """
+    return k8s.exec_command(
+        config.namespace,
+        checkpoint_agent_pod(config, node),
+        "set -eu; "
+        f"avail=$(df -B1 --output=avail {STAGING_DIR} | tail -1); "
+        f"size=$((avail - {leave_bytes})); "
+        '[ "$size" -gt 0 ] || { echo "staging already fuller than the test wants" >&2; exit 1; }; '
+        f"fallocate -l $size {STAGING_FILLER} 2>/dev/null || "
+        f"dd if=/dev/zero of={STAGING_FILLER} bs=1M count=$((size / 1048576)) status=none; "
+        f"df -B1 --output=avail {STAGING_DIR} | tail -1",
+        container=AGENT_CONTAINER,
+    )
+
+
+def drain_staging(config: k8s.E2EConfig, node: str) -> None:
+    """Removes the filler. Safe to call when there is none."""
+    k8s.exec_command(
+        config.namespace,
+        checkpoint_agent_pod(config, node),
+        f"rm -f {STAGING_FILLER}",
+        container=AGENT_CONTAINER,
+    )
+
+
+def agent_startup_log(config: k8s.E2EConfig, node: str) -> str:
+    """The agent's own startup line, which records what it will run with."""
+    return k8s.pod_logs(
+        config.namespace,
+        checkpoint_agent_pod(config, node),
+        container=AGENT_CONTAINER,
+        tail_lines=None,
+    )
+
+
 def host_monitoring_agents(config: k8s.E2EConfig, node: str) -> str:
     """Host-level monitoring agents (Datadog, DCGM) running on ``node``.
 
@@ -1283,8 +1473,14 @@ def assert_restored_state(
       exit 1
     fi
     before=$(awk '/^observation / {{count++}} END {{print count+0}}' {OBSERVATIONS})
-    sleep 12
-    after=$(awk '/^observation / {{count++}} END {{print count+0}}' {OBSERVATIONS})
+    after=$before
+    for ((attempt=0; attempt<12; attempt++)); do
+      sleep 1
+      after=$(awk '/^observation / {{count++}} END {{print count+0}}' {OBSERVATIONS})
+      if test "$after" -gt "$before"; then
+        break
+      fi
+    done
     echo "source_token=$source_token restore_token=$restore_token checkpoint_observations={checkpoint_observations} before=$before after=$after"
     test "$before" -ge "{checkpoint_observations}"
     test "$after" -gt "$before"

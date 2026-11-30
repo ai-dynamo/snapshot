@@ -95,6 +95,7 @@ def source_pod(
     memory_limit: str | None = None,
     handle_sigterm: bool = False,
     hooks_server: bool = False,
+    extra_memory_mb: int | None = None,
 ) -> dict[str, Any]:
     metadata = {
         "name": run.source_pod,
@@ -105,7 +106,13 @@ def source_pod(
     spec = base_pod_spec(
         config,
         run,
-        source_command(run.image, gpu, handle_sigterm=handle_sigterm, hooks_server=hooks_server),
+        source_command(
+            run.image,
+            gpu,
+            handle_sigterm=handle_sigterm,
+            hooks_server=hooks_server,
+            extra_memory_mb=extra_memory_mb,
+        ),
         gpu,
         memory_limit,
     )
@@ -413,7 +420,53 @@ def same_node_affinity(node: str) -> dict[str, Any]:
     }
 
 
-def source_command(image: str, gpu: bool, *, handle_sigterm: bool = False, hooks_server: bool = False) -> str:
+# Written once the extra memory is touched. The source waits for it before it
+# reports ready, so a dump cannot start against a tree that is still growing.
+MEMORY_HELD = f"{STATE_DIR}/memory-held"
+
+# EXTRA_MEMORY makes the source hold the given number of megabytes, so a test
+# knows roughly how large the CRIU image will be. Perl because the workload
+# image has it and has no Python. The memory is written to, not only asked for:
+# CRIU does not dump pages the process never touched. Substituted rather than
+# formatted, because the snippet is full of Perl braces. It runs in the
+# background and is never reaped, so it is part of the tree the dump walks.
+EXTRA_MEMORY = """perl -e '
+  my $mb = $ARGV[0];
+  my @held = map { "x" x (1024 * 1024) } 1 .. $mb;
+  print "[source] holding ${mb}MiB\\n";
+  open(my $marker, ">", $ARGV[1]) or die "$!";
+  print $marker "held\\n";
+  close $marker;
+  sleep while 1;
+' __MEMORY_MB__ __MEMORY_HELD__ &
+memory_pid=$!
+memory_deadline=$(( $(date +%s) + 120 ))
+until [ -f __MEMORY_HELD__ ]; do
+  # A background job that dies takes set -e with it nowhere, so the wait has to
+  # notice on its own: without this the container hangs and the test that was
+  # waiting on it times out saying nothing about why.
+  if ! kill -0 "$memory_pid" 2>/dev/null; then
+    echo "[source] extra memory exited before it was held" >&2
+    exit 1
+  fi
+  if [ "$(date +%s)" -ge "$memory_deadline" ]; then
+    echo "[source] extra memory was not held in time" >&2
+    exit 1
+  fi
+  sleep 0.2
+done
+echo "[source] extra memory held"
+"""
+
+
+def source_command(
+    image: str,
+    gpu: bool,
+    *,
+    handle_sigterm: bool = False,
+    hooks_server: bool = False,
+    extra_memory_mb: int | None = None,
+) -> str:
     # handle_sigterm makes the CPU loop exit with SIGTERM_EXIT on SIGTERM. Off
     # by default, so every other test keeps a workload that only SIGKILL ends.
     if handle_sigterm and gpu:
@@ -425,10 +478,17 @@ def source_command(image: str, gpu: bool, *, handle_sigterm: bool = False, hooks
         if gpu:
             raise ValueError("the lifecycle hooks server runs only in the CPU source")
         server = HOOKS_SERVER
+    extra_memory = ""
+    if extra_memory_mb:
+        if gpu:
+            raise ValueError("only the CPU source carries extra memory")
+        extra_memory = EXTRA_MEMORY.replace("__MEMORY_MB__", str(extra_memory_mb)).replace(
+            "__MEMORY_HELD__", MEMORY_HELD
+        )
     return f"""set -euo pipefail
 echo "[source] image={image}"
 mkdir -p {STATE_DIR}
-{on_sigterm}{server}{state_loop}
+{on_sigterm}{extra_memory}{server}{state_loop}
 """
 
 
