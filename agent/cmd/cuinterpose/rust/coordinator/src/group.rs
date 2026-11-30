@@ -1059,9 +1059,10 @@ mod tests {
         let topology = Topology::validate(&group, Membership::Group).unwrap();
         assert_eq!(carrier(&topology, 0, 1).0, 4096);
         assert_eq!(carrier(&topology, 1, 1).0, 4096);
+        // The error names the creator's rank, since other Pods may reuse its PID.
         let error = refusal(&creator_alone, Membership::Group);
         assert!(
-            error.contains("incomplete multicast device group"),
+            error.starts_with("participant rank 0 pid 1: incomplete multicast device group"),
             "{error}"
         );
     }
