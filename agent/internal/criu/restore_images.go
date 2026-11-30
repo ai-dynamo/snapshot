@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
@@ -115,7 +116,7 @@ func PreservedConnections(checkpointPath string, peers, ipMap IPMap) ([]TCPConne
 	if err != nil {
 		return nil, err
 	}
-	_, _, kept, _ := planTCPPortRewrites(image, peers)
+	kept := keptTCPConnections(inetSockets(image), peers)
 	connections := make([]TCPConnection, 0, len(kept))
 	for _, socket := range kept {
 		local, _ := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
@@ -311,49 +312,72 @@ func planTCPPortRewrites(image *crit.CriuImage, peers IPMap) (
 	kept []*sk_inet.InetSkEntry,
 	forbiddenPorts map[uint32]struct{},
 ) {
-	var sockets []*sk_inet.InetSkEntry
+	sockets := inetSockets(image)
 	forbiddenPorts = make(map[uint32]struct{})
-
-	for _, entry := range image.Entries {
-		file, ok := entry.Message.(*fdinfo.FileEntry)
-		if !ok || file.GetType() != fdinfo.FdTypes_INETSK || file.Isk == nil {
-			continue
-		}
-		sockets = append(sockets, file.Isk)
-		if port := file.Isk.GetSrcPort(); port != 0 {
+	for _, socket := range sockets {
+		if port := socket.GetSrcPort(); port != 0 {
 			forbiddenPorts[port] = struct{}{}
 		}
-		if port := file.Isk.GetDstPort(); port != 0 {
+		if port := socket.GetDstPort(); port != 0 {
 			forbiddenPorts[port] = struct{}{}
 		}
 	}
 
+	kept = keptTCPConnections(sockets, peers)
 	// Keep listener ports stable. Only rewrite connections whose reciprocal
 	// endpoint is also in the image, so both halves retain a valid TCP tuple.
 	for _, socket := range sockets {
-		if !isEstablishedTCP(socket) || !hasSupportedTCPAddresses(socket) {
+		if !isEstablishedTCP(socket) || !hasSupportedTCPAddresses(socket) || slices.Contains(kept, socket) {
 			continue
 		}
-		rewrite := tcpPortRewrite{socket: socket}
-		for _, peer := range sockets {
-			if reciprocalTCPPair(socket, peer) {
-				rewrite.peers = append(rewrite.peers, peer)
-			}
-		}
+		rewrite := tcpPortRewrite{socket: socket, peers: reciprocalTCPSockets(socket, sockets)}
 		if len(rewrite.peers) == 0 {
-			// A connection to another member of the group keeps its tuple: that
-			// member restores the other end from its own image, and the INET
-			// remap plugin moves both addresses to the members' new IPs.
-			if isPeerConnection(socket, peers) {
-				kept = append(kept, socket)
-			} else {
-				disconnects = append(disconnects, socket)
-			}
+			disconnects = append(disconnects, socket)
 		} else if len(rewrite.peers) == 1 && !hasTCPListener(socket, sockets) {
 			rewrites = append(rewrites, rewrite)
 		}
 	}
 	return rewrites, disconnects, kept, forbiddenPorts
+}
+
+// keptTCPConnections returns the connections of sockets that a restore keeps
+// with their tuples for peers: the established connections to another member
+// of the group whose other end is not in the image. That member restores the
+// other end from its own image, and the INET remap plugin moves both addresses
+// to the members' new IPs. The agent holds exactly these before CRIU runs, and
+// nsrestore keeps exactly these when it rewrites the image.
+func keptTCPConnections(sockets []*sk_inet.InetSkEntry, peers IPMap) []*sk_inet.InetSkEntry {
+	var kept []*sk_inet.InetSkEntry
+	for _, socket := range sockets {
+		if isEstablishedTCP(socket) && hasSupportedTCPAddresses(socket) &&
+			isPeerConnection(socket, peers) && len(reciprocalTCPSockets(socket, sockets)) == 0 {
+			kept = append(kept, socket)
+		}
+	}
+	return kept
+}
+
+// inetSockets returns the INET sockets of image.
+func inetSockets(image *crit.CriuImage) []*sk_inet.InetSkEntry {
+	var sockets []*sk_inet.InetSkEntry
+	for _, entry := range image.Entries {
+		file, ok := entry.Message.(*fdinfo.FileEntry)
+		if ok && file.GetType() == fdinfo.FdTypes_INETSK && file.Isk != nil {
+			sockets = append(sockets, file.Isk)
+		}
+	}
+	return sockets
+}
+
+// reciprocalTCPSockets returns the sockets that are socket's other end.
+func reciprocalTCPSockets(socket *sk_inet.InetSkEntry, sockets []*sk_inet.InetSkEntry) []*sk_inet.InetSkEntry {
+	var reciprocal []*sk_inet.InetSkEntry
+	for _, peer := range sockets {
+		if reciprocalTCPPair(socket, peer) {
+			reciprocal = append(reciprocal, peer)
+		}
+	}
+	return reciprocal
 }
 
 func isTCPSocket(socket *sk_inet.InetSkEntry) bool {
