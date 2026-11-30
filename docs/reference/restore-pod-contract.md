@@ -179,8 +179,10 @@ spec:
     - conditionType: nvidia.com/Restored
 ```
 
-Without either, give liveness probes an `initialDelaySeconds` or
-`failureThreshold` that covers the longest restore you expect.
+The readiness gate holds only readiness, not liveness. A Pod that uses it, or
+neither option, still needs liveness probes with an `initialDelaySeconds` or
+`failureThreshold` that covers the longest restore you expect. Only
+`Options.EnableStartupGate` holds back both.
 
 Restore Pods are expected to use `restartPolicy: Never`. A Pod gets one restore:
 a container that starts again in the same Pod finds that restore already used,
