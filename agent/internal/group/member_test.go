@@ -122,7 +122,7 @@ func TestFailEndsTheAttemptForEveryMember(t *testing.T) {
 	}
 }
 
-func TestFailAfterAnAdmittedWaitThatEndedEarlyCountsAsCommitted(t *testing.T) {
+func TestFailAfterAnAdmittedWaitThatEndedEarlyFailsAsMemberFailed(t *testing.T) {
 	members := joinAll(t, 2)
 	// Member 0 arrives, then stops waiting before member 1 arrives.
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
