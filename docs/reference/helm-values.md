@@ -49,6 +49,9 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.s3.prefix`                       | `""`                      | Key prefix inside the bucket; empty is the bucket root.                                                                                                                                                   |
 | `storage.s3.credentialsSecretRef`         | `""`                      | Secret holding a shared-credentials file, mounted into PageBroker and the operator. Empty selects [workload identity](../operate/configure-storage.md#use-workload-identity-for-s3). |
 | `storage.s3.credentialsSecretKey`         | `credentials`             | Key in that Secret holding the credentials file.                                                                                                                                                          |
+| `storage.s3.credentialEndpoint.url`       | `""`                      | `https` URL of an endpoint that exchanges a service-account token for temporary S3 credentials. The endpoint must implement the container-credentials protocol of the S3 clients. Empty disables it. Cannot be combined with `storage.s3.credentialsSecretRef`. See [workload identity](../operate/configure-storage.md#use-workload-identity-for-s3). |
+| `storage.s3.credentialEndpoint.tokenAudience` | `""`                      | Audience of the token presented to the endpoint. Required with `storage.s3.credentialEndpoint.url`. |
+| `storage.s3.credentialEndpoint.tokenExpirationSeconds` | `3600`                    | Lifetime of the token; Kubernetes rotates it before it expires. At least 600. |
 | `storage.s3.addressing`                   | `""`                      | Bucket addressing PageBroker uses: `virtual` (its default when empty) or `path`.                                                                                                                          |
 | `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
 | `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
@@ -142,7 +145,9 @@ payload checksums.
 
 ## Agent Config (`config.*`)
 
-`config.*` renders into the agent ConfigMap.
+`config.*` renders into the agent ConfigMap. The agent reads it at startup, so
+a `helm upgrade` that changes a `config.*` value or `pageBroker.restoreMode`
+restarts the agent pod on each node.
 
 - `config.overlay.exclusions` - Rootfs-diff tar exclusions. Default: `/proc`, `/sys`, `/dev`, `*/.cache/huggingface`, `*/__pycache__`, `*.pyc`. A file the checkpointed processes hold open or mapped at dump time is archived even when an exclusion matches it, so CRIU can reopen it. Other excluded files are not restored; the workload must recreate them if needed.
 - `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`.
