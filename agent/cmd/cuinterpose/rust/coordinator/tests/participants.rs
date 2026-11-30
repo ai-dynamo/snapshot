@@ -15,11 +15,10 @@ use cuinterpose_protocol::{
     Request, Response,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::FdFlags;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -150,14 +149,17 @@ fn pass(command: &mut Command, descriptor: &OwnedFd, number: RawFd) {
     // replacing the source of another.
     let descriptor = rustix::io::fcntl_dupfd_cloexec(descriptor, 64).unwrap();
     let duplicate = move || {
-        // SAFETY: `target` only names the descriptor that dup2 replaces. It is forgotten,
-        // so it never closes anything.
-        let mut target = unsafe { OwnedFd::from_raw_fd(number) };
+        // dup2 and fcntl take raw numbers, so `number` need not be open before dup2.
+        // SAFETY: the closure owns `descriptor`, which stays open.
+        if unsafe { libc::dup2(descriptor.as_raw_fd(), number) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
         // The coordinator inherits the descriptor only without close-on-exec.
-        let result = rustix::io::dup2(&descriptor, &mut target)
-            .and_then(|()| rustix::io::fcntl_setfd(&target, FdFlags::empty()));
-        std::mem::forget(target);
-        result.map_err(Into::into)
+        // SAFETY: F_SETFD only clears the flags of the descriptor dup2 just made.
+        if unsafe { libc::fcntl(number, libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     };
     // SAFETY: The child calls only dup2 and fcntl, which are async-signal-safe, between
     // fork and exec.
@@ -1272,7 +1274,7 @@ fn session_arguments_are_all_or_nothing_and_in_range() {
         "1",
     ];
     let deadline = |value| [&inspect[..], &session[..7], &[value]].concat();
-    let cases: [(Vec<&str>, &[&str]); 8] = [
+    let cases: [(Vec<&str>, &[&str]); 9] = [
         ([&inspect[..], &["--rank", "1"]].concat(), &["--session-fd"]),
         (
             [&inspect[..], &session[..2]].concat(),
@@ -1292,6 +1294,11 @@ fn session_arguments_are_all_or_nothing_and_in_range() {
         (
             [&inspect[..], &session[..]].concat(),
             &["--session-fd 0 is not a socket"],
+        ),
+        // The coordinator inherits no descriptor 63.
+        (
+            [&inspect[..], &["--session-fd", "63"], &session[2..]].concat(),
+            &["--session-fd 63 is not an open descriptor"],
         ),
         (
             [&inspect[..], &["--session-fd=-1"], &session[2..]].concat(),

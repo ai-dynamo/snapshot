@@ -194,6 +194,7 @@ dependencies = [
  "clap",
  "cudarc",
  "cuinterpose-protocol",
+ "libc",
  "rmp-serde",
  "rustix",
  "serde",
