@@ -53,7 +53,6 @@ SETTLE_SECONDS = 5
 POLL_SECONDS = 20
 LIMIT_REFRESH_SECONDS = 60
 REPORT_SECONDS = 60
-API_ERROR_POLLS = 3
 REQUEST_TIMEOUT_SECONDS = 60
 DEFAULT_TIMEOUT_MINUTES = 175
 # The chart's default agent and PageBroker requests (10 CPUs, 33 GiB) plus the
@@ -184,10 +183,15 @@ def refresh_limit(previous: Limit | None, holders: set[str]) -> Limit:
     core = client.CoreV1Api()
     try:
         nodes = core.list_node(_request_timeout=REQUEST_TIMEOUT_SECONDS).items
-        pods = core.list_pod_for_all_namespaces(
-            field_selector="status.phase!=Succeeded,status.phase!=Failed",
-            _request_timeout=REQUEST_TIMEOUT_SECONDS,
-        ).items
+        pods = [
+            pod
+            for node in agent_nodes(nodes)
+            for pod in core.list_pod_for_all_namespaces(
+                field_selector=f"spec.nodeName={node.metadata.name},"
+                "status.phase!=Succeeded,status.phase!=Failed",
+                _request_timeout=REQUEST_TIMEOUT_SECONDS,
+            ).items
+        ]
         fresh = compute_limit(nodes, pods, holders)
     except (*API_ERRORS, CapacityError, ValueError, ArithmeticError) as exc:
         value = previous.value if previous else FALLBACK_LIMIT
@@ -200,6 +204,14 @@ def refresh_limit(previous: Limit | None, holders: set[str]) -> Limit:
     if previous is None or not (previous.computed and fresh.computed) or fresh.value != previous.value:
         log(fresh.detail)
     return fresh
+
+
+def reload_config() -> None:
+    # The runner renews the kubeconfig's short-lived client certificate on disk, not in this process.
+    try:
+        preflight.load_config(None, None)
+    except RuntimeError as exc:
+        log(f"Could not reload the host kubeconfig: {exc}")
 
 
 def queue() -> list[str]:
@@ -222,19 +234,17 @@ def wait(identity: str, timeout_minutes: int) -> int:
     deadline = time.monotonic() + timeout_minutes * 60
     limit: Limit | None = None
     refreshed_at = reported_at = float("-inf")
-    errors = 0
     held_by: list[str] = []
     while True:
         try:
             names = queue()
         except API_ERRORS as exc:
-            errors += 1
-            forbidden = isinstance(exc, ApiException) and exc.status == 403
-            if forbidden or errors >= API_ERROR_POLLS:
+            if isinstance(exc, ApiException) and exc.status == 403:
                 return run_without_slot(exc)
+            # An outage reaches every waiting suite, so giving up here starts them all at once.
             log(f"Could not list the suite slots, retrying: {describe(exc)}")
+            reload_config()
         else:
-            errors = 0
             if limit is None or time.monotonic() - refreshed_at >= LIMIT_REFRESH_SECONDS:
                 limit, refreshed_at = refresh_limit(limit, set(names)), time.monotonic()
             held_by = names[: limit.value]
