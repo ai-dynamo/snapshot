@@ -210,12 +210,17 @@ deletion timestamp.
 The coordinator watches the policies, the Nodes, the `PodSnapshot` objects,
 and the `PodSnapshotContent` objects. It decides again when one of them
 changes and when it starts. A snapshot or a node that is added later is
-therefore selected without a policy change. A node takes part when its agent
-has created the cache status object.
+therefore selected without a policy change.
 
-The agent watches only the cache status object of its own node. It lists a
-copy that is in `spec.snapshots` as `Pending`, and removes a copy that is no
-longer there.
+The coordinator creates the cache status object of a node when a policy
+first selects that node. It deletes the object when the Node is gone, or
+when no policy selects the node and its copies are removed.
+
+The agent watches only the cache status object of its own node. Until the
+object exists, the agent waits. It then fills in the status, lists a copy
+that is in `spec.snapshots` as `Pending`, and removes a copy that is no
+longer there. A selected node that runs no agent gets the object, and
+nothing is filled there.
 
 The coordinator changes the list of a node only after it has read all
 policies, snapshots, and Nodes. If it cannot, it changes nothing. While the
@@ -325,8 +330,9 @@ the first failure and five minutes after the second. These rules apply:
 - After the third failure the copy is `Failed` with the reason
   `RetriesExhausted`, and the agent stops.
 - To try again, the administrator deletes the cache status object of the
-  node. The agent creates it again from its own list of copies, without
-  reading the disk, and every count starts at zero.
+  node. The coordinator creates it again. The agent fills in the status
+  again from its own list of copies, without reading the disk, and every
+  count starts at zero.
 
 ### Removal
 
@@ -446,9 +452,9 @@ Policies add up and never conflict. The label `kubernetes.io/hostname`
 selects one node. A policy can change after it is created.
 
 **`SnapshotNodeCache`.** This is the cache status object. Short name:
-`snapnodecache`. Each agent creates one, with the name of its Node. The
-coordinator writes `spec`. The agent writes `status`, through the status
-subresource. Administrators read it.
+`snapnodecache`. The coordinator creates one for each node that a policy
+selects, with the name of the Node, and writes `spec`. The agent writes
+`status`, through the status subresource. Administrators read it.
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -544,10 +550,10 @@ except where another group is named:
 
 | ClusterRole | Resource | Verbs |
 | --- | --- | --- |
-| Agent | `snapshotnodecaches` | `get`, `list`, `watch`, `create` |
+| Agent | `snapshotnodecaches` | `get`, `list`, `watch` |
 | Agent | `snapshotnodecaches/status` | `update`, `patch` |
 | Operator | `snapshotcachepolicies` | `get`, `list`, `watch` |
-| Operator | `snapshotnodecaches` | `get`, `list`, `watch`, `update`, `patch`, `delete` |
+| Operator | `snapshotnodecaches` | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` |
 | Operator | `nodes` (core group) | `get`, `list`, `watch` |
 
 The chart gives administrators no role. The cluster administrator grants
@@ -594,7 +600,7 @@ Each selected node stores a full copy: a 189 GB snapshot on 50 nodes uses
 about 9.5 TB of local disk. The S3 download in the measurement reached 4 to
 6.5 GB/s. A fill to the disk is not measured yet.
 
-Each node has one cache status object. Its agent writes it when a state
+Each selected node has one cache status object. Its agent writes it when a state
 changes, and once a minute while the node fills. With the default limit, at
 most two nodes do that at a time.
 
