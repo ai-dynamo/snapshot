@@ -430,12 +430,27 @@ spec:
               PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
               the operator writes it.
             properties:
-              boundGroupContentName:
+              boundGroupContentRef:
                 description: |-
-                  BoundGroupContentName names the PodGroupSnapshotContent that records this
-                  capture, set once when capture starts, before any member is created.
-                maxLength: 253
-                type: string
+                  BoundGroupContentRef names the PodGroupSnapshotContent that records this
+                  capture, by name and UID. It is set once when capture starts, before any
+                  member is created, in the same status write as each member's sourcePod.
+                properties:
+                  name:
+                    description: Name of the object.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
               checkpointedMembers:
                 description: |-
                   CheckpointedMembers counts the members in phase Checkpointed, and
@@ -622,10 +637,10 @@ spec:
           rule: '!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status)
             && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n,
             n.id == o.id)))'
-        - message: status.boundGroupContentName is write-once
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName)
-            || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName
-            == oldSelf.status.boundGroupContentName)'
+        - message: status.boundGroupContentRef is write-once
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentRef)
+            || (has(self.status) && has(self.status.boundGroupContentRef) && self.status.boundGroupContentRef
+            == oldSelf.status.boundGroupContentRef)'
     served: true
     storage: true
     subresources:

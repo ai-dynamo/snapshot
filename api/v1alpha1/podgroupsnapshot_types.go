@@ -172,11 +172,11 @@ type PodGroupSnapshotMemberStatus struct {
 // PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
 // the operator writes it.
 type PodGroupSnapshotStatus struct {
-	// BoundGroupContentName names the PodGroupSnapshotContent that records this
-	// capture, set once when capture starts, before any member is created.
+	// BoundGroupContentRef names the PodGroupSnapshotContent that records this
+	// capture, by name and UID. It is set once when capture starts, before any
+	// member is created, in the same status write as each member's sourcePod.
 	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	BoundGroupContentName string `json:"boundGroupContentName,omitempty"`
+	BoundGroupContentRef *ObjectIdentity `json:"boundGroupContentRef,omitempty"`
 
 	// CheckpointedMembers counts the members in phase Checkpointed, and
 	// TotalMembers the declared members. Both are derived in the same update
@@ -209,7 +209,7 @@ type PodGroupSnapshotStatus struct {
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be no more than 63 characters because its PodGroupRestores carry it as a label value"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.members) || self.status.members.all(m, m.rank < size(self.spec.members) && self.spec.members[m.rank].id == m.id)",message="status.members rank must be the member's position in spec.members"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n, n.id == o.id)))",message="status.members entries cannot be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName) || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName == oldSelf.status.boundGroupContentName)",message="status.boundGroupContentName is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentRef) || (has(self.status) && has(self.status.boundGroupContentRef) && self.status.boundGroupContentRef == oldSelf.status.boundGroupContentRef)",message="status.boundGroupContentRef is write-once"
 // +kubebuilder:printcolumn:name="Checkpointed",type=integer,JSONPath=".status.checkpointedMembers"
 // +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=".status.totalMembers"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Ready condition"

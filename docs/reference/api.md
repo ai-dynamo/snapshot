@@ -209,7 +209,7 @@ The operator reports these fields in `status`.
 
 | Field                   | Type                           | Description |
 |-------------------------|--------------------------------|-------------|
-| `boundGroupContentName` | string                         | The `PodGroupSnapshotContent` that records the group. Set once when checkpointing starts. |
+| `boundGroupContentRef`  | ObjectIdentity                 | Name and UID of the `PodGroupSnapshotContent` that records the group. Set once when checkpointing starts. |
 | `checkpointedMembers`   | int32                          | Number of members in phase `Checkpointed`. |
 | `totalMembers`          | int32                          | Number of declared members. |
 | `members`               | []PodGroupSnapshotMemberStatus | Member progress, keyed by `id`. An entry cannot be removed once written. |

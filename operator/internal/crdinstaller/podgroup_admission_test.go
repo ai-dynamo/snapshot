@@ -110,17 +110,18 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 		name   string
 		change func(*snapshotv1.PodGroupSnapshotStatus)
 	}{
-		{"change-bound-content", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentName = "other" }},
-		{"remove-bound-content", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentName = "" }},
+		{"change-bound-content-name", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentRef.Name = "other" }},
+		{"change-bound-content-uid", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentRef.UID = "other-uid" }},
+		{"remove-bound-content", func(s *snapshotv1.PodGroupSnapshotStatus) { s.BoundGroupContentRef = nil }},
 		{"clear-bound-content-status", func(s *snapshotv1.PodGroupSnapshotStatus) { *s = snapshotv1.PodGroupSnapshotStatus{} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			snapshot := newPodGroupSnapshot(tc.name, 1)
 			require.NoError(t, cl.Create(t.Context(), snapshot))
-			snapshot.Status.BoundGroupContentName = "group-content"
+			snapshot.Status.BoundGroupContentRef = objectIdentity("group-content", 1)
 			require.NoError(t, cl.Status().Update(t.Context(), snapshot))
 			tc.change(&snapshot.Status)
-			requireAdmission(t, cl.Status().Update(t.Context(), snapshot), "status.boundGroupContentName is write-once")
+			requireAdmission(t, cl.Status().Update(t.Context(), snapshot), "status.boundGroupContentRef is write-once")
 		})
 	}
 
