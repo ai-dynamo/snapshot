@@ -101,8 +101,12 @@ type relayAnswer struct {
 func (a *relayAnswer) EncodeMsgpack(enc *msgpack.Encoder) error {
 	fields := map[string]any{"id": a.ID, "ok": a.OK}
 	if a.hasValue {
-		// A nil value would encode as nil, not as an empty bin.
-		fields["value"] = append([]byte{}, a.Value...)
+		value := a.Value
+		if value == nil {
+			// A nil value would encode as nil, not as an empty bin.
+			value = []byte{}
+		}
+		fields["value"] = value
 	}
 	if a.Code != "" {
 		fields["code"] = a.Code
