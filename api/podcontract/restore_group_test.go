@@ -143,6 +143,46 @@ func TestBuildGroupTargetOmitsAnIdentityMap(t *testing.T) {
 	}
 }
 
+func TestBuildGroupTargetKeepsMatchingMap(t *testing.T) {
+	pod := groupTargetFixture()
+	pod.Annotations[RestoreContainerMapAnnotation] = "main=server"
+	shaped, err := BuildGroupTarget(pod, groupTargetRequest(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := shaped.Annotations[RestoreContainerMapAnnotation]; got != "main=server" {
+		t.Fatalf("existing %s = %q, want main=server", RestoreContainerMapAnnotation, got)
+	}
+}
+
+func TestBuildGroupTargetRefusesConflictingAnnotations(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value, source string
+	}{
+		{"snapshot", RestoreFromGroupAnnotation, "other", "main"},
+		{"group labels", RestoreGroupLabelsAnnotation, "example.com/other", "main"},
+		{"member label", RestoreMemberLabelAnnotation, "example.com/other", "main"},
+		{"map", RestoreContainerMapAnnotation, "other=server", "main"},
+		{"map when none is needed", RestoreContainerMapAnnotation, "main=server", "server"},
+		{"empty map when none is needed", RestoreContainerMapAnnotation, "", "server"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod, request := groupTargetFixture(), groupTargetRequest()
+			pod.Annotations[tc.key] = tc.value
+			request.SourceContainer = tc.source
+			before := pod.DeepCopy()
+			shaped, err := BuildGroupTarget(pod, request, Options{})
+			want := tc.key + " conflicts"
+			if shaped != nil || err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("BuildGroupTarget returned %#v, %v, want %q", shaped, err, want)
+			}
+			if !reflect.DeepEqual(pod, before) {
+				t.Fatal("builder mutated the input Pod on failure")
+			}
+		})
+	}
+}
+
 func TestBuildGroupTargetRefusesWithoutMutating(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

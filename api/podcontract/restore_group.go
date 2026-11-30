@@ -145,18 +145,28 @@ func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Optio
 		}
 	}
 
+	var containerMap string
+	if source != "" && source != destination {
+		containerMap = (ContainerMapping{Source: source, Destination: destination}).String()
+	}
+
 	result := pod.DeepCopy()
 	if result.Annotations == nil {
-		result.Annotations = make(map[string]string)
+		result.Annotations = make(map[string]string, 4)
 	}
-	result.Annotations[RestoreFromGroupAnnotation] = snapshot
-	result.Annotations[RestoreGroupLabelsAnnotation] = strings.Join(keys, ",")
-	result.Annotations[RestoreMemberLabelAnnotation] = memberLabel
-	if source != "" && source != destination {
-		mapping := ContainerMapping{Source: source, Destination: destination}
-		result.Annotations[RestoreContainerMapAnnotation] = mapping.String()
-	} else {
-		delete(result.Annotations, RestoreContainerMapAnnotation)
+	for _, annotation := range []struct{ key, value string }{
+		{RestoreFromGroupAnnotation, snapshot},
+		{RestoreGroupLabelsAnnotation, strings.Join(keys, ",")},
+		{RestoreMemberLabelAnnotation, memberLabel},
+		{RestoreContainerMapAnnotation, containerMap},
+	} {
+		if existing, found := result.Annotations[annotation.key]; found &&
+			(annotation.value == "" || existing != annotation.value) {
+			return nil, fmt.Errorf("%s conflicts with the requested group restore", annotation.key)
+		}
+		if annotation.value != "" {
+			result.Annotations[annotation.key] = annotation.value
+		}
 	}
 
 	options.EnableStartupGate = true
