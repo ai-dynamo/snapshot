@@ -103,8 +103,9 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
-- `seccomp.applyToSourcePods=false` stops a SnapshotJob source Pod from getting
-  the block-iouring seccomp profile. The default, `true`, is unchanged. On
+- `seccomp.applyToSourcePods=false` stops the operator from adding the
+  block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
+  `podTemplate` sets itself stays. The default, `true`, is unchanged. On
   OpenShift the profile needs an SCC that allows it (#1002). See
   [Install on OpenShift](docs/get-started/installation.md#install-on-openshift).
 - `snapshotctl checkpoint --apply-seccomp-profile=false` and
