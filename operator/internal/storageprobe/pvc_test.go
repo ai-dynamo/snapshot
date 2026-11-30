@@ -110,6 +110,25 @@ func TestPVCCheckReturnsWhenTheClaimHangs(t *testing.T) {
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
+func TestPVCCheckRefusesASecondCheckWhileOneIsStuck(t *testing.T) {
+	release := make(chan struct{})
+	steps := pvcSteps
+	pvcSteps = func(string, PVC) error { <-release; return nil }
+	t.Cleanup(func() { close(release); pvcSteps = steps })
+	store := &PVC{MountPath: t.TempDir(), BasePath: "/"}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	require.Error(t, Default{}.Check(ctx, Target{ClusterID: "c", PVC: store}))
+
+	err := Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: store})
+
+	var failure *Failure
+	require.ErrorAs(t, err, &failure)
+	assert.Contains(t, failure.Error(), "has not returned")
+	pvcSteps = steps
+	assert.NoError(t, Default{}.Check(t.Context(), Target{ClusterID: "c", PVC: &PVC{MountPath: t.TempDir(), BasePath: "/"}}))
+}
+
 func TestPVCCheckStopsOnACancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
