@@ -123,13 +123,12 @@ func TestRelayAnswerOfAGetCarriesItsValueEvenWhenNil(t *testing.T) {
 
 func TestRelayFailEndsTheAttemptAsTheMemberWould(t *testing.T) {
 	for _, tc := range []struct {
-		name        string
-		committed   bool
-		relayReason string
-		want        string
+		name      string
+		committed bool
+		want      string
 	}{
-		{"before the admitted barrier", false, session.ReasonMemberFailed, session.ReasonRefused},
-		{"after the admitted barrier", true, session.ReasonRefused, session.ReasonMemberFailed},
+		{"before the admitted barrier", false, session.ReasonRefused},
+		{"after the admitted barrier", true, session.ReasonMemberFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			members := joinAll(t, 2)
@@ -139,7 +138,7 @@ func TestRelayFailEndsTheAttemptAsTheMemberWould(t *testing.T) {
 			r := openRelay(t, members[0])
 			write(t, r.conn, map[string]any{"op": "get", "id": 7, "key": "inspect.1.cmd", "wait_ms": 60_000})
 
-			write(t, r.conn, map[string]any{"op": "fail", "id": 8, "reason": tc.relayReason})
+			write(t, r.conn, map[string]any{"op": "fail", "id": 8})
 
 			got := []answer{read(t, r.conn), read(t, r.conn)}
 			assert.ElementsMatch(t, []answer{
@@ -184,9 +183,7 @@ func TestRelaysPastTheDeadlineLeaveTheAttemptDeadlineExceeded(t *testing.T) {
 				return m.Admit(ctx, Admission{PodIP: netip.MustParseAddr("10.1.0.1"), RunsRelay: true})
 			})
 			// Inspect runs before the commit, and prepare after it.
-			reason := session.ReasonRefused
 			if tc.mode != "inspect" {
-				reason = session.ReasonMemberFailed
 				each(t, members, func(ctx context.Context, m *Member) error { return m.Barrier(ctx, Admitted) })
 			}
 			// The leader waits for the follower's reply, and the follower for
@@ -197,7 +194,7 @@ func TestRelaysPastTheDeadlineLeaveTheAttemptDeadlineExceeded(t *testing.T) {
 				r := openRelay(t, m)
 				ended[rank] = make(chan answer, 1)
 				go func() {
-					got, err := relayPastDeadline(r.conn, r.args, tc.ahead, keys[rank], tc.mode, reason)
+					got, err := relayPastDeadline(r.conn, r.args, tc.ahead, keys[rank], tc.mode)
 					assert.NoError(t, err)
 					// The relay exits with an error, and its agent fails the
 					// attempt, as a capture or restore does.
@@ -455,8 +452,8 @@ func TestFabricPeersRefusesARecordItCannotUse(t *testing.T) {
 // for key reaches the deadline args give it, by a clock ahead of its member's
 // by ahead. It waits for the session's end with a get of mode.end, which
 // nobody inserts, until 60 seconds past the deadline, and fails the session
-// with reason only if that wait runs out. It returns the last answer it read.
-func relayPastDeadline(conn net.Conn, args []string, ahead time.Duration, key, mode, reason string) (answer, error) {
+// only if that wait runs out. It returns the last answer it read.
+func relayPastDeadline(conn net.Conn, args []string, ahead time.Duration, key, mode string) (answer, error) {
 	seconds, err := strconv.ParseInt(args[5], 10, 64)
 	if err != nil {
 		return nil, err
@@ -491,7 +488,7 @@ func relayPastDeadline(conn net.Conn, args []string, ahead time.Duration, key, m
 	if err != nil || got["code"] != "NOT_YET" {
 		return got, err
 	}
-	return ask(map[string]any{"op": "fail", "id": 3, "reason": reason})
+	return ask(map[string]any{"op": "fail", "id": 3})
 }
 
 // testRelay is the relay's end of a relay socket, as a connection.

@@ -29,10 +29,10 @@ import (
 //
 // The relay asks for four operations, each with an id unique among its pending
 // requests: insert {op, id, key, value}, get {op, id, key, wait_ms}, where a
-// zero wait_ms does not wait, delete {op, id, key}, and fail {op, id, reason}.
+// zero wait_ms does not wait, delete {op, id, key}, and fail {op, id}.
 // Values are bin. Keys are the relay's own: the agent places them in the
 // session's cuinterpose namespace, so a relay reaches nothing else. A fail ends
-// the attempt as the member's own failure would, whatever its reason says:
+// the attempt as the member's own failure would, with the member's reason:
 // Refused until the member calls the admitted barrier, and MemberFailed after.
 // From the session's deadline on, it ends nothing, and is answered once the
 // coordinator's DeadlineExceeded has ended the session. The agent answers each
@@ -81,7 +81,6 @@ type relayRequest struct {
 	Key    string `msgpack:"key,omitempty"`
 	Value  []byte `msgpack:"value,omitempty"`
 	WaitMS uint64 `msgpack:"wait_ms,omitempty"`
-	Reason string `msgpack:"reason,omitempty"`
 }
 
 // relayAnswer is one message to the relay, answering the request with its id.
