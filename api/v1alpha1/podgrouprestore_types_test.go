@@ -28,29 +28,34 @@ func TestSchemeRegistersPodGroupRestoreKinds(t *testing.T) {
 
 // TestPodGroupRestoreDeepCopyIsIndependent verifies the generated deepcopy
 // produces an equal but independent PodGroupRestore, including through the
-// targets' container mappings and the member statuses' pointers and lists.
+// selector, recorded Pods' mappings and the member statuses' pointers and lists.
 func TestPodGroupRestoreDeepCopyIsIndependent(t *testing.T) {
 	startedAt := metav1.NewTime(time.Date(2026, time.October, 16, 18, 20, 40, 0, time.UTC))
 	original := &PodGroupRestore{
 		ObjectMeta: metav1.ObjectMeta{Name: "llm-tp8-r1", Namespace: "serving"},
 		Spec: PodGroupRestoreSpec{
-			SnapshotRef:     ObjectIdentity{Name: "llm-tp8", UID: "snapshot-uid"},
-			DeadlineSeconds: 1500,
-			Targets: []PodGroupRestoreTarget{{
-				ID:                "worker-0",
-				PodRef:            TargetPodReference{Name: "llm-worker-0-r1"},
-				ContainerMappings: []ContainerMapping{{Source: "main", Destination: "server"}},
-			}},
+			SnapshotRef:             ObjectIdentity{Name: "llm-tp8", UID: "snapshot-uid"},
+			DeadlineSeconds:         1500,
+			Selector:                metav1.LabelSelector{MatchLabels: map[string]string{"replica": "1"}},
+			FormationTimeoutSeconds: 1800,
 		},
 		Status: PodGroupRestoreStatus{
+			FormationStartTime: startedAt.DeepCopy(),
+			FormedTime:         startedAt.DeepCopy(),
+			GroupContentRef:    &ObjectIdentity{Name: "group-content", UID: "content-uid"},
+			Pods: []PodGroupRestorePod{{
+				Name: "llm-worker-0-r1", UID: "pod-uid", MemberID: "worker-0",
+				ContainerMappings: []ContainerMapping{{Source: "main", Destination: "server"}},
+			}},
 			Members: []PodGroupRestoreMemberStatus{{
-				ID:          "worker-0",
-				Pod:         &ObjectIdentity{Name: "llm-worker-0-r1", UID: "pod-uid"},
-				NodeName:    "node-c",
-				Containers:  []PodGroupRestoreContainerStatus{{Name: "server", ContainerID: "containerd://c1"}},
-				TargetPodIP: "10.1.9.2",
-				StartedAt:   &startedAt,
-				Phase:       RestorePhaseReleased,
+				ID:                "worker-0",
+				Pod:               ObjectIdentity{Name: "llm-worker-0-r1", UID: "pod-uid"},
+				ContainerMappings: []ContainerMapping{{Source: "main", Destination: "server"}},
+				NodeName:          "node-c",
+				Containers:        []PodGroupRestoreContainerStatus{{Name: "server", ContainerID: "containerd://c1"}},
+				TargetPodIP:       "10.1.9.2",
+				StartedAt:         &startedAt,
+				Phase:             RestorePhaseReleased,
 			}},
 			Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionTrue, Reason: "Released"}},
 		},
@@ -61,18 +66,25 @@ func TestPodGroupRestoreDeepCopyIsIndependent(t *testing.T) {
 		t.Fatalf("DeepCopy is not equal to original")
 	}
 
-	clone.Spec.Targets[0].PodRef.Name = "mutated"
-	clone.Spec.Targets[0].ContainerMappings[0].Destination = "mutated"
+	clone.Spec.Selector.MatchLabels["replica"] = "mutated"
+	clone.Status.FormationStartTime.Time = time.Time{}
+	clone.Status.FormedTime.Time = time.Time{}
+	clone.Status.GroupContentRef.UID = "mutated"
+	clone.Status.Members[0].ContainerMappings[0].Destination = "mutated"
+	clone.Status.Pods[0].ContainerMappings[0].Destination = "mutated"
 	clone.Status.Members[0].Pod.UID = "mutated"
 	clone.Status.Members[0].Containers[0].ContainerID = "mutated"
 	clone.Status.Members[0].StartedAt.Time = time.Time{}
 	clone.Status.Conditions[0].Reason = "Changed"
-	if original.Spec.Targets[0].PodRef.Name != "llm-worker-0-r1" {
-		t.Errorf("mutating clone target changed original: got %q", original.Spec.Targets[0].PodRef.Name)
+	if original.Spec.Selector.MatchLabels["replica"] != "1" ||
+		!original.Status.FormationStartTime.Equal(&startedAt) ||
+		!original.Status.FormedTime.Equal(&startedAt) ||
+		original.Status.GroupContentRef.UID != "content-uid" {
+		t.Error("mutating the clone changed the original selector or formation fields")
 	}
-	if original.Spec.Targets[0].ContainerMappings[0].Destination != "server" {
-		t.Errorf("mutating clone container mappings changed original: got %q",
-			original.Spec.Targets[0].ContainerMappings[0].Destination)
+	if original.Status.Pods[0].ContainerMappings[0].Destination != "server" ||
+		original.Status.Members[0].ContainerMappings[0].Destination != "server" {
+		t.Error("mutating the clone changed the original container mappings")
 	}
 	if original.Status.Members[0].Containers[0].ContainerID != "containerd://c1" {
 		t.Errorf("mutating clone containers changed original: got %q",

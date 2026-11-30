@@ -270,46 +270,37 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 		change  func(*snapshotv1.PodGroupRestoreSpec)
 		refusal string
 	}{
-		{"target-without-uid-or-mappings", nil, ""},
-		{"one-container-mapping", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets[0].ContainerMappings = []snapshotv1.ContainerMapping{{Source: "main", Destination: "server"}}
-		}, ""},
-		{"two-container-mappings", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets[0].ContainerMappings = []snapshotv1.ContainerMapping{
-				{Source: "main", Destination: "server"},
-				{Source: "helper", Destination: "helper"},
+		{"valid-selector", nil, ""},
+		{"expressions", func(s *snapshotv1.PodGroupRestoreSpec) {
+			s.Selector.MatchExpressions = []metav1.LabelSelectorRequirement{
+				{Key: "replica", Operator: metav1.LabelSelectorOpExists},
 			}
-		}, "spec.targets[0].containerMappings: Too many: 2: must have at most 1 item"},
-		{"256-targets-at-maximum-lengths", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets = longestRestoreTargets()
-		}, ""},
-		{"no-targets", func(s *snapshotv1.PodGroupRestoreSpec) { s.Targets = nil }, "spec.targets: Required value"},
-		{"257-targets", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets = restoreTargets(257)
-		}, "must have at most 256 items"},
-		{"duplicate-ids", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets = restoreTargets(2)
-			s.Targets[1].ID = s.Targets[0].ID
-		}, "spec.targets[1]: Duplicate value"},
-		{"id-not-a-dns-label", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets[0].ID = "Worker_0"
-		}, "spec.targets[0].id in body should match"},
+		}, "selector must use matchLabels only"},
+		{"no-labels", func(s *snapshotv1.PodGroupRestoreSpec) {
+			s.Selector.MatchLabels = nil
+		}, "selector must hold the group key"},
 		{"snapshot-ref-without-uid", func(s *snapshotv1.PodGroupRestoreSpec) {
 			s.SnapshotRef.UID = ""
 		}, "spec.snapshotRef.uid in body should be at least 1 chars long"},
-		{"destination-not-a-dns-label", func(s *snapshotv1.PodGroupRestoreSpec) {
-			s.Targets[0].ContainerMappings = []snapshotv1.ContainerMapping{{Source: "main", Destination: "Main"}}
-		}, "spec.targets[0].containerMappings[0].destination in body should match"},
+		{"zero-formation-timeout", func(s *snapshotv1.PodGroupRestoreSpec) {
+			s.FormationTimeoutSeconds = 0
+		}, "spec.formationTimeoutSeconds in body should be greater than or equal to 1"},
+		{"formation-timeout-over-a-day", func(s *snapshotv1.PodGroupRestoreSpec) {
+			s.FormationTimeoutSeconds = 86401
+		}, "spec.formationTimeoutSeconds in body should be less than or equal to 86400"},
 		{"zero-deadline", func(s *snapshotv1.PodGroupRestoreSpec) {
 			s.DeadlineSeconds = 0
 		}, "spec.deadlineSeconds in body should be greater than or equal to 1"},
-		{"deadline-of-a-day", func(s *snapshotv1.PodGroupRestoreSpec) { s.DeadlineSeconds = 86400 }, ""},
+		{"bounds-of-a-day", func(s *snapshotv1.PodGroupRestoreSpec) {
+			s.FormationTimeoutSeconds = 86400
+			s.DeadlineSeconds = 86400
+		}, ""},
 		{"deadline-over-a-day", func(s *snapshotv1.PodGroupRestoreSpec) {
 			s.DeadlineSeconds = 86401
 		}, "spec.deadlineSeconds in body should be less than or equal to 86400"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			restore := newPodGroupRestore(tc.name, 1)
+			restore := newPodGroupRestore(tc.name)
 			if tc.change != nil {
 				tc.change(&restore.Spec)
 			}
@@ -318,22 +309,19 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 	}
 
 	t.Run("spec-is-immutable", func(t *testing.T) {
-		restore := newPodGroupRestore("immutable", 2)
+		restore := newPodGroupRestore("immutable")
 		require.NoError(t, cl.Create(t.Context(), restore))
-		restore.Spec.Targets[0].PodRef.UID = "pinned-by-the-caller"
+		restore.Spec.Selector.MatchLabels["replica"] = "2"
 		requireAdmission(t, cl.Update(t.Context(), restore), "spec is immutable")
 	})
 
-	// A group of 256 targets, with IDs and Pod names at their longest, is
-	// accepted with a status entry per target. The status rules compare every entry with every
-	// target within the API server's runtime cost limits, and the 256
-	// messages, each at the limit, fit in one object.
-	t.Run("status-of-256-longest-targets", func(t *testing.T) {
-		restore := newPodGroupRestore("status-256-entries", 0)
-		restore.Spec.Targets = longestRestoreTargets()
+	// Membership transitions at the API limit must fit the runtime CEL budget.
+	t.Run("status-of-256-members", func(t *testing.T) {
+		restore := newPodGroupRestore("status-256-entries")
 		require.NoError(t, cl.Create(t.Context(), restore))
-		for _, target := range restore.Spec.Targets {
-			restore.Status.Members = append(restore.Status.Members, snapshotv1.PodGroupRestoreMemberStatus{ID: target.ID})
+		formRestore(restore, 256)
+		for i := range restore.Status.Members {
+			restore.Status.Members[i].ID = pad(restore.Status.Members[i].ID, 63)
 		}
 		require.NoError(t, cl.Status().Update(t.Context(), restore))
 		for i := range restore.Status.Members {
@@ -344,9 +332,9 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 	})
 
 	t.Run("phase-defaults-to-pending", func(t *testing.T) {
-		restore := newPodGroupRestore("phase-default", 1)
+		restore := newPodGroupRestore("phase-default")
 		require.NoError(t, cl.Create(t.Context(), restore))
-		restore.Status.Members = []snapshotv1.PodGroupRestoreMemberStatus{{ID: "worker-0"}}
+		formRestore(restore, 1)
 		require.NoError(t, cl.Status().Update(t.Context(), restore))
 		stored := &snapshotv1.PodGroupRestore{}
 		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(restore), stored))
@@ -363,11 +351,13 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 	const finalRestore = "Released and Failed are final phases"
 	const notIPv4 = "members[0].targetPodIP in body must be of type ipv4"
 	cases := []statusCase[member]{
-		{"undeclared-id", nil, func(ms *[]member) {
-			*ms = append(*ms, member{ID: "worker-9"})
-		}, "status.members must name targets of spec.targets"},
-		{"remove-an-entry", nil, func(ms *[]member) { *ms = (*ms)[:1] }, "status.members entries cannot be removed"},
-		{"remove-every-entry", nil, func(ms *[]member) { *ms = nil }, "status.members entries cannot be removed"},
+		{"add-an-entry", nil, func(ms *[]member) { *ms = append(*ms, restoreMember(2)) }, "members are written once"},
+		{"remove-an-entry", nil, func(ms *[]member) { *ms = (*ms)[:1] }, "members are written once"},
+		{"remove-every-entry", nil, func(ms *[]member) { *ms = nil }, "status.members cannot be removed"},
+		{"change-member-id", nil, func(ms *[]member) { (*ms)[0].ID = "other" }, "members are written once"},
+		{"change-pod", nil, func(ms *[]member) { (*ms)[0].Pod.UID = "other" }, "a member's binding is immutable"},
+		{"change-mapping", nil, func(ms *[]member) { (*ms)[0].ContainerMappings[0].Destination = "other" }, "a member's binding is immutable"},
+		{"missing-member-mapping", nil, func(ms *[]member) { (*ms)[0].ContainerMappings = nil }, "containerMappings: Required value"},
 		{"pending-can-advance", nil, setPhase(snapshotv1.RestorePhaseAdmitted), ""},
 		{"released-is-final", setPhase(snapshotv1.RestorePhaseReleased), setPhase(snapshotv1.RestorePhaseFailed), finalRestore},
 		{"failed-is-final", setPhase(snapshotv1.RestorePhaseFailed), setPhase(snapshotv1.RestorePhaseRestoring), finalRestore},
@@ -389,9 +379,6 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 			}
 		}, "status.members[0].containers: Too many: 2: must have at most 1 item"},
 	}
-	cases = append(cases, writeOnceCases("pod",
-		func(m *member, v int) { m.Pod = objectIdentity("pod", v) },
-		func(m *member) { m.Pod = nil })...)
 	cases = append(cases, writeOnceCases("nodeName",
 		func(m *member, v int) { m.NodeName = fmt.Sprintf("node-%d", v) },
 		func(m *member) { m.NodeName = "" })...)
@@ -410,17 +397,131 @@ func TestPodGroupRestoreAdmission(t *testing.T) {
 		func(m *member) { m.StartedAt = nil })...)
 	for _, tc := range cases {
 		t.Run("status-"+tc.name, func(t *testing.T) {
-			restore := newPodGroupRestore(strings.ToLower("status-"+tc.name), 2)
+			restore := newPodGroupRestore(strings.ToLower("status-" + tc.name))
 			require.NoError(t, cl.Create(t.Context(), restore))
-			for _, target := range restore.Spec.Targets {
-				restore.Status.Members = append(restore.Status.Members, member{ID: target.ID})
-			}
+			formRestore(restore, 2)
 			if tc.before != nil {
 				tc.before(&restore.Status.Members)
 			}
 			require.NoError(t, cl.Status().Update(t.Context(), restore))
 			tc.after(&restore.Status.Members)
 			requireAdmission(t, cl.Status().Update(t.Context(), restore), tc.refusal)
+		})
+	}
+	t.Run("formation-transitions", func(t *testing.T) {
+		testRestoreFormationTransitions(t, cl)
+	})
+	t.Run("participant-transitions", func(t *testing.T) {
+		testRestoreParticipantTransitions(t, cl)
+	})
+
+}
+
+func testRestoreFormationTransitions(t *testing.T, cl client.Client) {
+	for _, tc := range []struct {
+		name    string
+		patch   string
+		refusal string
+	}{
+		{"clock-change", `"formationStartTime":"2026-10-16T18:02:10Z"`, "formationStartTime is write-once"},
+		{"clock-removal", `"formationStartTime":null`, "status.formationStartTime cannot be removed"},
+		{"formed-time-change", `"formedTime":"2026-10-16T18:02:10Z"`, "formedTime is write-once"},
+		{"formed-time-removal", `"formedTime":null`, "status.formedTime and status.groupContentRef cannot be removed"},
+		{"content-change", `"groupContentRef":{"name":"group-content-1","uid":"replacement"}`, "groupContentRef is write-once"},
+		{"content-removal", `"groupContentRef":null`, "status.formedTime and status.groupContentRef cannot be removed"},
+		{"members-removal", `"members":null`, "status.members cannot be removed"},
+		{"status-clear", "", "status.formationStartTime cannot be removed"},
+		{"missing-member-pod", `"members":[{"id":"worker-0","containerMappings":[{"source":"main","destination":"server"}]}]`, "pod: Required value"},
+		{"empty-member-mapping", `"members":[{"id":"worker-0","pod":{"name":"pod-0","uid":"pod-uid-0"},"containerMappings":[]}]`, "have at least 1 item"},
+		{"multiple-member-mappings", `"members":[{"id":"worker-0","pod":{"name":"pod-0","uid":"pod-uid-0"},"containerMappings":[{"source":"main","destination":"server"},{"source":"second","destination":"sidecar"}]}]`, "must have at most 1 item"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := newPodGroupRestore(tc.name)
+			require.NoError(t, cl.Create(t.Context(), restore))
+			restore.Status.FormationStartTime = startedAt(1)
+			require.NoError(t, cl.Status().Update(t.Context(), restore))
+			formRestore(restore, 1)
+			require.NoError(t, cl.Status().Update(t.Context(), restore))
+			body := `{"status":{` + tc.patch + `}}`
+			if tc.patch == "" {
+				body = `{"status":null}`
+			}
+			requireAdmission(t, cl.Status().Patch(t.Context(), restore,
+				client.RawPatch(types.MergePatchType, []byte(body))), tc.refusal)
+		})
+	}
+
+	t.Run("formation-fields-written-together", func(t *testing.T) {
+		restore := newPodGroupRestore("formation-fields-written-together")
+		require.NoError(t, cl.Create(t.Context(), restore))
+		restore.Status.FormedTime = startedAt(2)
+		requireAdmission(t, cl.Status().Update(t.Context(), restore),
+			"members, formedTime and groupContentRef are written together")
+	})
+}
+
+func testRestoreParticipantTransitions(t *testing.T, cl client.Client) {
+	t.Run("record-before-mapping", func(t *testing.T) {
+		restore := newPodGroupRestore("record-before-mapping")
+		require.NoError(t, cl.Create(t.Context(), restore))
+		restore.Status.Pods = []snapshotv1.PodGroupRestorePod{{Name: "pod-0", UID: "pod-uid-0", MemberID: "worker-0"}}
+		require.NoError(t, cl.Status().Update(t.Context(), restore))
+		restore.Status.Pods[0].ContainerMappings = restoreMember(0).ContainerMappings
+		require.NoError(t, cl.Status().Update(t.Context(), restore))
+		restore.Status.Pods[0].Claimed = true
+		require.NoError(t, cl.Status().Update(t.Context(), restore))
+		restore.Status.Pods = nil
+		require.NoError(t, cl.Status().Update(t.Context(), restore))
+	})
+	for _, tc := range []struct {
+		name      string
+		count     int
+		repeatUID bool
+		refusal   string
+	}{
+		{"maximum-participants", 512, false, ""},
+		{"too-many-participants", 513, false, "must have at most 512 items"},
+		{"duplicate-participant-uid", 2, true, "Duplicate value"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := newPodGroupRestore(tc.name)
+			require.NoError(t, cl.Create(t.Context(), restore))
+			for i := range tc.count {
+				pod := snapshotv1.PodGroupRestorePod{
+					Name: fmt.Sprintf("pod-%d", i), UID: types.UID(fmt.Sprintf("pod-uid-%d", i)), MemberID: "worker-0",
+				}
+				if tc.repeatUID {
+					pod.UID = "pod-uid-0"
+				}
+				restore.Status.Pods = append(restore.Status.Pods, pod)
+			}
+			requireAdmission(t, cl.Status().Update(t.Context(), restore), tc.refusal)
+		})
+	}
+
+	for _, tc := range []struct {
+		name    string
+		fields  string
+		refusal string
+	}{
+		{"participant-name-change", `"name":"other","memberID":"worker-0"`, "a recorded Pod's identity is immutable"},
+		{"participant-id-change", `"name":"pod-0","memberID":"other"`, "a recorded Pod's identity is immutable"},
+		{"participant-mapping-removal", `"name":"pod-0","memberID":"worker-0"`, "a recorded mapping is immutable"},
+		{"participant-mapping-change", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"other"}]`, "a recorded mapping is immutable"},
+		{"participant-empty-map", `"name":"pod-0","memberID":"worker-0","containerMappings":[]`, "have at least 1 item"},
+		{"participant-two-mappings", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"server"},{"source":"second","destination":"sidecar"}]`, "must have at most 1 item"},
+		{"participant-duplicate-source", `"name":"pod-0","memberID":"worker-0","containerMappings":[{"source":"main","destination":"server"},{"source":"main","destination":"sidecar"}]`, "must have at most 1 item"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore := newPodGroupRestore(tc.name)
+			require.NoError(t, cl.Create(t.Context(), restore))
+			restore.Status.Pods = []snapshotv1.PodGroupRestorePod{{
+				Name: "pod-0", UID: "pod-uid-0", MemberID: "worker-0", ContainerMappings: restoreMember(0).ContainerMappings,
+			}}
+			require.NoError(t, cl.Status().Update(t.Context(), restore))
+			body := `{"status":{"pods":[{"uid":"pod-uid-0",` + tc.fields + `}]}}`
+			requireAdmission(t, cl.Status().Patch(t.Context(), restore,
+				client.RawPatch(types.MergePatchType, []byte(body))), tc.refusal)
 		})
 	}
 }
@@ -515,37 +616,34 @@ func metadataWithLabel(label string) *snapshotv1.PodSnapshotTemplateMetadata {
 	return &snapshotv1.PodSnapshotTemplateMetadata{Labels: map[string]string{label: "x"}}
 }
 
-func newPodGroupRestore(name string, targets int) *snapshotv1.PodGroupRestore {
+func newPodGroupRestore(name string) *snapshotv1.PodGroupRestore {
 	return &snapshotv1.PodGroupRestore{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: podGroupNamespace},
 		Spec: snapshotv1.PodGroupRestoreSpec{
-			SnapshotRef:     snapshotv1.ObjectIdentity{Name: "llm-tp8", UID: "snapshot-uid"},
-			DeadlineSeconds: 1500,
-			Targets:         restoreTargets(targets),
+			SnapshotRef:             snapshotv1.ObjectIdentity{Name: "llm-tp8", UID: "snapshot-uid"},
+			Selector:                metav1.LabelSelector{MatchLabels: map[string]string{"replica": "1"}},
+			FormationTimeoutSeconds: 1800,
+			DeadlineSeconds:         1500,
 		},
 	}
 }
 
-func restoreTargets(n int) []snapshotv1.PodGroupRestoreTarget {
-	targets := make([]snapshotv1.PodGroupRestoreTarget, n)
-	for i := range targets {
-		targets[i] = snapshotv1.PodGroupRestoreTarget{
-			ID:     fmt.Sprintf("worker-%d", i),
-			PodRef: snapshotv1.TargetPodReference{Name: fmt.Sprintf("llm-worker-%d-r1", i)},
-		}
+func restoreMember(i int) snapshotv1.PodGroupRestoreMemberStatus {
+	return snapshotv1.PodGroupRestoreMemberStatus{
+		ID:                fmt.Sprintf("worker-%d", i),
+		Pod:               *objectIdentity("pod", i),
+		ContainerMappings: []snapshotv1.ContainerMapping{{Source: "main", Destination: "server"}},
 	}
-	return targets
 }
 
-// longestRestoreTargets is the largest spec a PodGroupRestore admits: 256
-// targets, with IDs and Pod names at their maximum lengths.
-func longestRestoreTargets() []snapshotv1.PodGroupRestoreTarget {
-	targets := restoreTargets(256)
-	for i := range targets {
-		targets[i].ID = pad(targets[i].ID, 63)
-		targets[i].PodRef.Name = pad(targets[i].PodRef.Name, 253)
+func formRestore(restore *snapshotv1.PodGroupRestore, members int) {
+	restore.Status.FormationStartTime = startedAt(1)
+	restore.Status.FormedTime = startedAt(2)
+	restore.Status.GroupContentRef = objectIdentity("group-content", 1)
+	restore.Status.Members = make([]snapshotv1.PodGroupRestoreMemberStatus, members)
+	for i := range restore.Status.Members {
+		restore.Status.Members[i] = restoreMember(i)
 	}
-	return targets
 }
 
 func objectIdentity(name string, v int) *snapshotv1.ObjectIdentity {

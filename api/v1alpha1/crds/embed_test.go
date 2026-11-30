@@ -343,46 +343,57 @@ func nestedSlice(t *testing.T, object map[string]any, fields ...string) []any {
 	return value
 }
 
-// Kubebuilder markers cannot name a Go constant, so this keeps the two
-// deadlineSeconds maxima equal to v1alpha1.PodGroupMaxDeadlineSeconds.
+// Kubebuilder markers cannot refer to the shared limit constant.
 func TestDeadlineMaximumMatchesTheConstant(t *testing.T) {
 	generated := readCRDDir(t, ".")
-	for _, name := range []string{"nvidia.com_podgroupsnapshots.yaml", "nvidia.com_podgrouprestores.yaml"} {
+	for name, fields := range map[string][]string{
+		"nvidia.com_podgroupsnapshots.yaml": {"deadlineSeconds"},
+		"nvidia.com_podgrouprestores.yaml":  {"deadlineSeconds", "formationTimeoutSeconds"},
+	} {
 		manifestJSON, err := utilyaml.ToJSON([]byte(generated[name]))
 		if err != nil {
 			t.Fatalf("%s: convert to JSON: %v", name, err)
 		}
-		var crd struct {
-			Spec struct {
-				Versions []struct {
-					Name   string `json:"name"`
-					Schema struct {
-						OpenAPIV3Schema struct {
-							Properties struct {
-								Spec struct {
-									Properties struct {
-										DeadlineSeconds struct {
-											Maximum *int64 `json:"maximum"`
-										} `json:"deadlineSeconds"`
-									} `json:"properties"`
-								} `json:"spec"`
-							} `json:"properties"`
-						} `json:"openAPIV3Schema"`
-					} `json:"schema"`
-				} `json:"versions"`
-			} `json:"spec"`
-		}
+		var crd map[string]any
 		if err := json.Unmarshal(manifestJSON, &crd); err != nil {
 			t.Fatalf("%s: decode: %v", name, err)
 		}
-		if len(crd.Spec.Versions) == 0 {
+		versions := nestedSlice(t, crd, "spec", "versions")
+		if len(versions) == 0 {
 			t.Fatalf("%s: no versions", name)
 		}
-		for _, version := range crd.Spec.Versions {
-			maximum := version.Schema.OpenAPIV3Schema.Properties.Spec.Properties.DeadlineSeconds.Maximum
-			if maximum == nil || *maximum != v1alpha1.PodGroupMaxDeadlineSeconds {
-				t.Errorf("%s %s: spec.deadlineSeconds maximum = %v, want %d",
-					name, version.Name, maximum, v1alpha1.PodGroupMaxDeadlineSeconds)
+		for _, version := range versions {
+			schema := nestedMap(t, version.(map[string]any), "schema", "openAPIV3Schema", "properties")
+			for _, field := range fields {
+				limit := nestedMap(t, schema, "spec", "properties", field)["maximum"]
+				if limit != float64(v1alpha1.PodGroupMaxDeadlineSeconds) {
+					t.Errorf("%s: %s maximum = %v, want %d", name, field, limit, v1alpha1.PodGroupMaxDeadlineSeconds)
+				}
+			}
+		}
+	}
+}
+
+func TestRestoreMappingsAreKeyedBySource(t *testing.T) {
+	manifestJSON, err := utilyaml.ToJSON([]byte(readCRDDir(t, ".")["nvidia.com_podgrouprestores.yaml"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd map[string]any
+	if err := json.Unmarshal(manifestJSON, &crd); err != nil {
+		t.Fatal(err)
+	}
+	versions := nestedSlice(t, crd, "spec", "versions")
+	if len(versions) == 0 {
+		t.Fatal("PodGroupRestore CRD has no versions")
+	}
+	for _, version := range versions {
+		status := nestedMap(t, version.(map[string]any), "schema", "openAPIV3Schema", "properties", "status", "properties")
+		for _, field := range []string{"pods", "members"} {
+			mappings := nestedMap(t, status, field, "items", "properties", "containerMappings")
+			keys := nestedSlice(t, mappings, "x-kubernetes-list-map-keys")
+			if mappings["x-kubernetes-list-type"] != "map" || !slices.Equal(keys, []any{"source"}) {
+				t.Errorf("status.%s containerMappings must be keyed by source", field)
 			}
 		}
 	}
