@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"syscall"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -72,9 +73,44 @@ func TestRestoreKeepaliveSetsTheOptionOnTheMatchingSocket(t *testing.T) {
 	}
 }
 
+func TestRestoreKeepaliveLeavesAUDPSocketWithTheSameAddresses(t *testing.T) {
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := net.DialUDP("udp4", nil, server.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	want := keepaliveConnections([]criu.TCPConnection{{
+		Local:     netip.MustParseAddrPort(client.LocalAddr().String()),
+		Remote:    netip.MustParseAddrPort(client.RemoteAddr().String()),
+		KeepAlive: true,
+	}})
+
+	// This process alone: RestoreKeepalive also visits the other processes in
+	// its network namespace, whose sockets a test may not copy.
+	done := make(map[string]bool)
+	copyErr, err := restoreProcessKeepalive(os.Getpid(), want, done)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if errors.Is(copyErr, unix.EPERM) {
+		t.Skipf("pidfd_getfd is not permitted here: %v", copyErr)
+	}
+	if len(done) != 0 {
+		t.Fatalf("set SO_KEEPALIVE on %v, want no socket: the connected one is UDP", done)
+	}
+	if got := keepalive(t, client); got != 0 {
+		t.Fatalf("UDP socket SO_KEEPALIVE = %d, want 0", got)
+	}
+}
+
 func keepalive(t *testing.T, c net.Conn) int {
 	t.Helper()
-	raw, err := c.(*net.TCPConn).SyscallConn()
+	raw, err := c.(syscall.Conn).SyscallConn()
 	if err != nil {
 		t.Fatal(err)
 	}
