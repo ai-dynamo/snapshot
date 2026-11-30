@@ -63,22 +63,25 @@ spec:
                     minLength: 1
                     type: string
                   subPath:
-                    default: /
                     description: |-
-                      SubPath is the directory in the claim that holds the snapshots. The
-                      default, "/", is the whole claim.
+                      SubPath is the directory in the claim that holds the snapshots. It is
+                      relative; empty is the claim root.
                     maxLength: 4096
-                    pattern: ^/
+                    pattern: ^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$
                     type: string
                 required:
                 - claimName
                 type: object
                 x-kubernetes-validations:
                 - message: claimName and subPath are immutable
-                  rule: self.claimName == oldSelf.claimName && self.subPath == oldSelf.subPath
-                - message: subPath must not contain an artifacts, .claims or .. segment
-                  rule: '!self.subPath.split(''/'').exists(p, p == ''artifacts'' ||
-                    p == ''.claims'' || p == ''..'')'
+                  rule: 'self.claimName == oldSelf.claimName && (has(self.subPath)
+                    ? self.subPath : '''') == (has(oldSelf.subPath) ? oldSelf.subPath
+                    : '''')'
+                - message: subPath must not contain a .claims, . or .. segment
+                  rule: '!has(self.subPath) || !self.subPath.split(''/'').exists(p,
+                    p == ''.claims'' || p == ''.'' || p == ''..'')'
+                - message: subPath must not start or end with whitespace
+                  rule: '!has(self.subPath) || self.subPath == self.subPath.trim()'
               reclaimPolicy:
                 default: Delete
                 description: |-
@@ -92,6 +95,7 @@ spec:
                 description: S3 stores snapshots in an S3-compatible bucket.
                 properties:
                   addressing:
+                    default: virtual
                     description: Addressing selects virtual-hosted or path-style bucket
                       addressing.
                     enum:
@@ -164,7 +168,7 @@ spec:
                       Prefix is the key prefix in the bucket that holds the snapshots. It is
                       relative; empty is the bucket root.
                     maxLength: 1024
-                    pattern: ^[^/].*$|^$
+                    pattern: ^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$
                     type: string
                   region:
                     description: Region is the bucket's region.
@@ -181,9 +185,11 @@ spec:
                   rule: 'self.endpoint == oldSelf.endpoint && self.region == oldSelf.region
                     && self.bucket == oldSelf.bucket && (has(self.prefix) ? self.prefix
                     : '''') == (has(oldSelf.prefix) ? oldSelf.prefix : '''')'
-                - message: prefix must not contain an artifacts, .claims or .. segment
+                - message: prefix must not contain a . or .. segment
                   rule: '!has(self.prefix) || !self.prefix.split(''/'').exists(p,
-                    p == ''artifacts'' || p == ''.claims'' || p == ''..'')'
+                    p == ''.'' || p == ''..'')'
+                - message: prefix must not start or end with whitespace
+                  rule: '!has(self.prefix) || self.prefix == self.prefix.trim()'
                 - message: allowHTTP is required for an http:// endpoint
                   rule: '(has(self.allowHTTP) ? self.allowHTTP : false) || !self.endpoint.startsWith(''http://'')'
             type: object
