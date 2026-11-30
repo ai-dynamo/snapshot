@@ -200,7 +200,41 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	ctx = logr.NewContext(ctx, log)
 	checkpointStart := time.Now()
 	log.Info("=== Starting checkpoint operation ===")
+
+	transactionID := uuid.NewString()
+	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
+	committed := false
+	preparationAttempted := false
+	dumpComplete := false
+	var gpu *pagebroker.CustomStorageExecution
+	defer func() {
+		if gpu != nil {
+			defer gpu.Close()
+		}
+		if !preparationAttempted || committed {
+			return
+		}
+		// gpu.Abort is also that execution's teardown, so the GPU path always
+		// releases. A dial failure is no answer from the broker, so a completed
+		// dump is kept, unless it is a pod group member's: the member's failure
+		// fails the attempt, which never runs again, so nothing could publish
+		// the dump.
+		if gpu == nil && dumpComplete && req.Group == nil &&
+			(pagebroker.CommitWorthRetrying(retErr) || pagebroker.IsDialError(retErr)) {
+			return
+		}
+		if gpu != nil {
+			if err := gpu.Abort(ctx); err != nil {
+				retErr = errors.Join(retErr, CleanupFailure(fmt.Errorf("abort PageBroker checkpoint: %w", err)))
+			}
+		} else {
+			retErr = abortCheckpointTransaction(broker, transactionID, retErr)
+		}
+	}()
 	if req.Group != nil {
+		// Deferred after the release of the dump, so it runs first: the other
+		// members learn of the failure without waiting for the PageBroker
+		// abort, which alone can take pageBrokerAbortTimeout.
 		defer func() {
 			// A panic fails the attempt too, or the other members would wait
 			// for this one until the deadline.
@@ -240,36 +274,6 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		return nil, failStep(StepInspectSource, err)
 	}
 	usePageBrokerGPU := cfg.CustomStorageAvailable && len(state.CUDAHostPIDs) > 0
-	transactionID := uuid.NewString()
-	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
-	committed := false
-	preparationAttempted := false
-	dumpComplete := false
-	var gpu *pagebroker.CustomStorageExecution
-	defer func() {
-		if gpu != nil {
-			defer gpu.Close()
-		}
-		if !preparationAttempted || committed {
-			return
-		}
-		// gpu.Abort is also that execution's teardown, so the GPU path always
-		// releases. A dial failure is no answer from the broker, so a completed
-		// dump is kept, unless it is a pod group member's: the member's failure
-		// fails the attempt, which never runs again, so nothing could publish
-		// the dump.
-		if gpu == nil && dumpComplete && req.Group == nil &&
-			(pagebroker.CommitWorthRetrying(retErr) || pagebroker.IsDialError(retErr)) {
-			return
-		}
-		if gpu != nil {
-			if err := gpu.Abort(ctx); err != nil {
-				retErr = errors.Join(retErr, CleanupFailure(fmt.Errorf("abort PageBroker checkpoint: %w", err)))
-			}
-		} else {
-			retErr = abortCheckpointTransaction(broker, transactionID, retErr)
-		}
-	}()
 	var executionContext *pagebroker.GpuContext
 	if usePageBrokerGPU {
 		executionContext, err = pagebroker.NewGPUContext(state.CUDANSPIDs, cuda.GPUUUIDs(state.GPUs), "")
