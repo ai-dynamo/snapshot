@@ -337,6 +337,25 @@ func TestRestoreFormationConfirmsLiveState(t *testing.T) {
 	}
 }
 
+// TestRestoreFormationConfirmsCandidateSet checks for a duplicate Pod that
+// exists on the API server before the cache observes its creation.
+func TestRestoreFormationConfirmsCandidateSet(t *testing.T) {
+	restore, objects, _, _ := formationFixtures(t, "a", "b")
+	restore.Status.FormationStartTime = ptr.To(metav1.Now())
+	duplicate := restoreRegistrationPod(t, "a")
+	duplicate.Name, duplicate.UID = "restore-a-duplicate", "duplicate-uid"
+	cache, _ := registrationReconciler(objects...)
+	live, _ := registrationReconciler(pgObjects(objects, []client.Object{duplicate})...)
+	cache.NonCacheReadClient = live.Client
+
+	got := reconcileRegistration(t, cache, restore)
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonDuplicateMember, "restore-a-duplicate")
+	assert.Nil(t, got.Status.FormedTime)
+	assert.Empty(t, got.Status.Members)
+	require.Len(t, got.Status.Pods, 3)
+	assert.Equal(t, duplicate.UID, got.Status.Pods[2].UID)
+}
+
 // TestRestoreFormationReadySnapshotWithLaggingContent covers a Ready event
 // that reaches the snapshot cache before the bound content update.
 func TestRestoreFormationReadySnapshotWithLaggingContent(t *testing.T) {

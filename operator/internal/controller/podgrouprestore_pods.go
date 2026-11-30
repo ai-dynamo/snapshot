@@ -88,25 +88,27 @@ func (s restoreSource) hasMember(id string) bool {
 }
 
 // observePods keeps each recorded UID until the API server confirms it is
-// gone. The index limits discovery to this snapshot's declared Pods. Read the
-// snapshot live at most once for registration. A formation confirmation reads
-// all recorded Pods live, using the index only to discover new names.
+// gone. The cache index limits ordinary discovery to declared Pods. The live
+// pass also discovers new Pods through the API server before fixing membership.
 func (r *PodGroupRestoreReconciler) observePods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool,
 ) (restorePodsObservation, error) {
 	var out restorePodsObservation
+	var reader client.Reader = r.Client
+	options := []client.ListOption{
+		client.InNamespace(restore.Namespace), client.MatchingLabels(restore.Spec.Selector.MatchLabels),
+	}
+	if confirm {
+		reader = r.NonCacheReadClient
+	} else {
+		options = append(options, client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
+	}
 	var candidates corev1.PodList
-	if err := r.List(ctx, &candidates, client.InNamespace(restore.Namespace),
-		client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name},
-		client.MatchingLabels(restore.Spec.Selector.MatchLabels)); err != nil {
+	if err := reader.List(ctx, &candidates, options...); err != nil {
 		return out, err
 	}
 	if restore.Status.FormedTime != nil && !restoreRegistrationNeedsSource(restore, candidates.Items) {
 		return r.observeRecordedRestorePods(ctx, restore)
-	}
-	var reader client.Reader = r.Client
-	if confirm {
-		reader = r.NonCacheReadClient
 	}
 	source, err := readRestoreSource(ctx, reader, restore)
 	if err != nil {
@@ -162,7 +164,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 			}
 			continue
 		}
-		observed, err := r.observeRestorePod(ctx, restore, &source, pod, false, snapshotv1alpha1.PodGroupRestorePod{})
+		observed, err := r.observeRestorePod(ctx, restore, &source, pod, confirm, snapshotv1alpha1.PodGroupRestorePod{})
 		if err != nil {
 			return out, err
 		}
@@ -214,19 +216,19 @@ func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
 	return out, nil
 }
 
-// recordedPod returns the recorded UID, checking through the API server on
-// a cache miss or during formation confirmation. The bool marks a live read.
+// recordedPod returns the recorded UID. A listed Pod comes from the live list
+// during confirmation. If it is absent or has another UID, look up the exact name.
 func (r *PodGroupRestoreReconciler) recordedPod(
-	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, cached *corev1.Pod, confirm bool,
+	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, listed *corev1.Pod, confirm bool,
 ) (*corev1.Pod, bool, error) {
+	if listed != nil && listed.UID == entry.UID {
+		return listed, confirm, nil
+	}
 	key := client.ObjectKey{Namespace: namespace, Name: entry.Name}
-	if !confirm {
-		if cached == nil {
-			var err error
-			cached, err = readRestorePod(ctx, r.Client, key)
-			if err != nil {
-				return nil, false, err
-			}
+	if !confirm && listed == nil {
+		cached, err := readRestorePod(ctx, r.Client, key)
+		if err != nil {
+			return nil, false, err
 		}
 		if cached != nil && cached.UID == entry.UID {
 			return cached, false, nil

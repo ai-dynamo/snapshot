@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -1492,6 +1493,26 @@ func TestPodGroupSnapshotReconciler_RemovesRecordBeforeFinalizer(t *testing.T) {
 			assert.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(group), group)))
 		})
 	}
+}
+
+// TestPodGroupRestoreHoldEvents wakes the snapshot only when a restore can
+// release its hold, including if it is deleted before reaching an outcome.
+func TestPodGroupRestoreHoldEvents(t *testing.T) {
+	running := &snapshotv1alpha1.PodGroupRestore{}
+	running.Status.Members = []snapshotv1alpha1.PodGroupRestoreMemberStatus{
+		{ID: "a", Phase: snapshotv1alpha1.RestorePhaseRestoring},
+	}
+	failed := running.DeepCopy()
+	failed.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")}
+	finished := failed.DeepCopy()
+	finished.Status.Members[0].Phase = snapshotv1alpha1.RestorePhaseReleased
+
+	p := podGroupRestoreHoldEvents()
+	assert.False(t, p.Create(event.CreateEvent{Object: running}))
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: running, ObjectNew: failed}), "failed peers can still be running")
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: failed, ObjectNew: finished}))
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: finished, ObjectNew: finished.DeepCopy()}))
+	assert.True(t, p.Delete(event.DeleteEvent{Object: running}))
 }
 
 // TestPodGroupSnapshotReconciler_ConfirmsRestoreHold keeps the snapshot and

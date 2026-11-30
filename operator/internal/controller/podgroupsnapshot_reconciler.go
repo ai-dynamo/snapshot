@@ -20,10 +20,13 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -651,8 +654,23 @@ func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(
 			&snapshotv1alpha1.PodGroupRestore{},
 			handler.EnqueueRequestsFromMapFunc(podGroupRestoreToPodGroupSnapshot),
+			builder.WithPredicates(podGroupRestoreHoldEvents()),
 		).
 		Complete(r)
+}
+
+// podGroupRestoreHoldEvents wakes the snapshot when a restore stops holding
+// it, either by finishing its last member or by being deleted.
+func podGroupRestoreHoldEvents() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before := e.ObjectOld.(*snapshotv1alpha1.PodGroupRestore)
+			after := e.ObjectNew.(*snapshotv1alpha1.PodGroupRestore)
+			return !podGroupRestoreFinished(&before.Status) && podGroupRestoreFinished(&after.Status)
+		},
+	}
 }
 
 // podGroupRestoreToPodGroupSnapshot wakes the referenced snapshot when a
