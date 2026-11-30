@@ -34,28 +34,37 @@ func (o RestoreOutcome) Terminal() bool {
 	}
 }
 
-// Stable reasons used on the nvidia.com/Restored Pod condition. Dependency-wait
-// reasons remain agent-internal; consumers should use ClassifyRestoreOutcome.
+// Stable reasons used on the nvidia.com/Restored Pod condition. Consumers
+// should use ClassifyRestoreOutcome to interpret them.
 const (
 	// RestoredCondition is the Pod status condition owned by the Snapshot node
 	// agent.
 	RestoredCondition = "nvidia.com/Restored"
 
 	// RestoreStartedCondition is set to True on a group restore Pod before the
-	// node agent first changes the Pod, under a field manager of its own, and
+	// node agent starts restoring into the Pod, under a field manager of its own, and
 	// never removed; from then on the agent never replays CRIU into the Pod.
 	// Its lastTransitionTime is the member's startedAt in its PodGroupRestore.
+	// Ending an unreleased destination on failure leaves this condition unset.
 	RestoreStartedCondition = "nvidia.com/RestoreStarted"
 
 	// GroupRestoreFailedCondition is set to True on a group restore Pod whose
 	// member fails for a reason of the group: the session's reason, or one of
 	// the agent's group checks such as PodIPChanged. The agent sets it in the
-	// same status update as nvidia.com/Restored, which stays the only signal
+	// same server-side apply as nvidia.com/Restored, which stays the only signal
 	// that the member failed. A member that fails on its own leaves it unset.
 	GroupRestoreFailedCondition = "nvidia.com/GroupRestoreFailed"
 
 	// RestoreReasonInProgress marks active restore execution.
 	RestoreReasonInProgress = "RestoreInProgress"
+	// RestoreReasonGroupPending means the Pod is waiting for its group to form
+	// or to admit the member.
+	RestoreReasonGroupPending = "GroupPending"
+	// RestoreReasonSnapshotPending means the Pod is waiting for its snapshot.
+	RestoreReasonSnapshotPending = "SnapshotPending"
+	// RestoreReasonContentPending means the Pod is waiting for snapshot content.
+	RestoreReasonContentPending = "ContentPending"
+
 	// RestoreReasonSucceeded marks a terminal all-destinations success.
 	RestoreReasonSucceeded = "RestoreSucceeded"
 	// RestoreReasonFailed marks a terminal all-destinations failure.
@@ -85,7 +94,7 @@ func ClassifyRestoreOutcome(conditions []corev1.PodCondition) RestoreOutcome {
 			return RestoreOutcomeFailed
 		case RestoreReasonPartiallySucceeded:
 			return RestoreOutcomePartiallySucceeded
-		case RestoreReasonInProgress:
+		case RestoreReasonInProgress, RestoreReasonGroupPending, RestoreReasonSnapshotPending, RestoreReasonContentPending:
 			return RestoreOutcomePending
 		default:
 			return RestoreOutcomeUnknown
