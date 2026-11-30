@@ -37,7 +37,7 @@ func (c *DefaultSnapshotStoreCreator) Start(ctx context.Context) error {
 	logger := log.FromContext(ctx).WithName("default-snapshot-store")
 	return wait.PollUntilContextCancel(ctx, defaultStoreRetry, true, func(ctx context.Context) (bool, error) {
 		if err := c.Ensure(ctx); err != nil {
-			logger.Error(err, "Failed to check for the default SnapshotStore; retrying")
+			logger.Error(err, "Failed to ensure the default SnapshotStore; retrying")
 			return false, nil
 		}
 		return true, nil
@@ -57,7 +57,7 @@ func (c *DefaultSnapshotStoreCreator) Ensure(ctx context.Context) error {
 				return nil
 			}
 		}
-		logger.Info("The default SnapshotStore does not exist; PodSnapshots that name no store fail with StoreNotFound until it does",
+		logger.Info("The default SnapshotStore does not exist; PodSnapshots that name no store wait with StoreNotFound until it does",
 			"store", c.Name)
 		return nil
 	}
@@ -66,7 +66,16 @@ func (c *DefaultSnapshotStoreCreator) Ensure(ctx context.Context) error {
 		logger.Info("No store is configured, so no default SnapshotStore is created", "store", c.Name)
 		return nil
 	}
-	if err := c.Client.Create(ctx, store); err != nil && !apierrors.IsAlreadyExists(err) {
+	err := c.Client.Create(ctx, store)
+	switch {
+	case apierrors.IsAlreadyExists(err):
+		return nil
+	case apierrors.IsInvalid(err):
+		// The same values are refused on every try.
+		logger.Error(err, "The storage configuration is not a valid SnapshotStore, so no default SnapshotStore is created; "+
+			"change the storage values or create the store", "store", c.Name)
+		return nil
+	case err != nil:
 		return fmt.Errorf("create SnapshotStore %q: %w", c.Name, err)
 	}
 	logger.Info("Created the default SnapshotStore from the storage configuration", "store", c.Name)

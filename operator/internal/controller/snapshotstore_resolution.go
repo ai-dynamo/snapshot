@@ -80,5 +80,13 @@ func storeUsability(store *snapshotv1alpha1.SnapshotStore) snapshotStoreResoluti
 		}
 		return snapshotStoreResolution{Store: store, Reason: ReasonStoreNotReady, Message: message}
 	}
+	// Artifact cleanup does not read the reclaim policy of content.
+	if store.Spec.ReclaimPolicy == snapshotv1alpha1.ReclaimPolicyRetain {
+		return snapshotStoreResolution{
+			Store:   store,
+			Reason:  ReasonStoreNotReady,
+			Message: fmt.Sprintf("store %q has the reclaim policy Retain, which is not supported", store.Name),
+		}
+	}
 	return snapshotStoreResolution{Store: store}
 }
