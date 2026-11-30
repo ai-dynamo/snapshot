@@ -5,10 +5,13 @@
 package snapshotstore
 
 import (
+	"context"
 	"fmt"
 	"sort"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/util/wait"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -40,6 +43,15 @@ type Source interface {
 	Synced() bool
 	Get(name string) (*snapshotv1alpha1.SnapshotStore, bool)
 	List() []*snapshotv1alpha1.SnapshotStore
+}
+
+// WaitSynced waits until the stores are read from the cluster, for at most
+// timeout. It reports whether they are read.
+func WaitSynced(ctx context.Context, source Source, timeout time.Duration) bool {
+	err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, timeout, true, func(context.Context) (bool, error) {
+		return source != nil && source.Synced(), nil
+	})
+	return err == nil
 }
 
 // Resolve returns the store of a binding. A binding that names a store

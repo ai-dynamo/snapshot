@@ -229,6 +229,8 @@ const (
 	// snapshotContentResyncInterval re-drives every PodSnapshotContent work order so a
 	// not-yet-Ready source pod is re-checked for quiesce without a busy loop.
 	snapshotContentResyncInterval = 10 * time.Second
+	// storeSyncTimeout is how long the start waits for the SnapshotStore objects.
+	storeSyncTimeout = 10 * time.Second
 
 	// waitingForCheckpointReadinessReason is the Event on the source Pod when
 	// the agent starts waiting for its checkpoint readiness probe.
@@ -405,9 +407,8 @@ func (w *NodeController) Run(ctx context.Context) error {
 	go dynFactory.Start(w.stopCh)
 	syncFuncs = append(syncFuncs, contentInformer.HasSynced)
 
-	// The agent does not wait for the stores to sync: during an upgrade it can
-	// start before the SnapshotStore CRD exists. Bound content fails with
-	// StoreUnavailable until the stores are read.
+	// The stores are not in syncFuncs: during an upgrade the agent can start
+	// before the SnapshotStore CRD exists. The wait for them is bounded.
 	storeFactory := dynamicinformer.NewDynamicSharedInformerFactory(w.dynClient, snapshotContentResyncInterval)
 	w.stores = snapshotstore.InformerSource{Informer: storeFactory.ForResource(snapshotstore.GVR).Informer()}
 	go storeFactory.Start(w.stopCh)
@@ -449,6 +450,10 @@ func (w *NodeController) Run(ctx context.Context) error {
 
 	if !cache.WaitForCacheSync(w.stopCh, syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
+	}
+	if !snapshotstore.WaitSynced(ctx, w.stores, storeSyncTimeout) {
+		w.log.Info("SnapshotStore objects are not read; bound content fails with StoreUnavailable until they are",
+			"waited", storeSyncTimeout)
 	}
 
 	go w.runRestoreQueue(ctx)

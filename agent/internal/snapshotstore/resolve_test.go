@@ -4,6 +4,8 @@
 package snapshotstore
 
 import (
+	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -184,4 +186,33 @@ func TestInformerSourceReadsStoresFromTheInformer(t *testing.T) {
 	assert.False(t, ok)
 	assert.Len(t, source.List(), 2)
 	assert.False(t, InformerSource{}.Synced())
+}
+
+type lateSource struct {
+	fakeSource
+	synced *atomic.Bool
+}
+
+func (s lateSource) Synced() bool { return s.synced.Load() }
+
+func TestWaitSyncedReturnsWhenTheStoresAreRead(t *testing.T) {
+	synced := &atomic.Bool{}
+	time.AfterFunc(150*time.Millisecond, func() { synced.Store(true) })
+
+	assert.True(t, WaitSynced(context.Background(), lateSource{synced: synced}, 5*time.Second))
+}
+
+func TestWaitSyncedStopsAtTheTimeout(t *testing.T) {
+	start := time.Now()
+
+	assert.False(t, WaitSynced(context.Background(), fakeSource{notSynced: true}, 200*time.Millisecond))
+	assert.False(t, WaitSynced(context.Background(), nil, 200*time.Millisecond))
+	assert.Less(t, time.Since(start), 3*time.Second)
+}
+
+func TestWaitSyncedStopsWhenTheContextEnds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	assert.False(t, WaitSynced(ctx, fakeSource{notSynced: true}, time.Minute))
 }
