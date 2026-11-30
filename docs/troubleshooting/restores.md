@@ -154,8 +154,7 @@ attempt ends as `DeadlineExceeded` instead, whichever member failed.
 - Members linked by GPU memory they shared over NVLink at checkpoint, directly or through other members, are not on GPUs in one NVLink clique, or one of their GPUs is not ready on its NVLink fabric (`must be restored onto GPUs in one NVLink clique`). Separate sets of members, which share no memory with each other directly or through other members, may be in different cliques. The message names the rank, the GPU, and the clique, cluster, or state that differs. Compare `nvidia-smi --query-gpu=uuid,fabric.state,fabric.status,fabric.clusterUuid,fabric.cliqueId --format=csv` on the restore Pods' nodes
 - Another member refused first (`Refused`). Its own restore Pod carries the original error, as shown below
 - A member never arrived, so the attempt's deadline passed (`DeadlineExceeded`)
-
-<!-- Placeholder: the refusal of a hostNetwork member. Add its bullet above once its error text is final. -->
+- The restore Pod sets `hostNetwork`, and its checkpoint kept TCP connections (`a pod group does not keep the TCP connections of a hostNetwork Pod`). Run the restore Pod on the Pod network, without `hostNetwork`
 
 ```bash
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.podIP}'

@@ -154,6 +154,7 @@ member failed.
 - The agent and its cuInterpose come from different builds, so the relays' leader wrote no `inspect.fabric-peers` record at all (`recorded no inspect.fabric-peers`). A record that lists no peers is valid and does not cause this. Use the agent image's own cuInterpose
 - Another member refused first (`Refused`), and its agent's log carries the step
 - A member never arrived, for example one whose `checkpointReadinessProbe` never passed, so the attempt's deadline passed (`DeadlineExceeded`)
+- The source Pod sets `hostNetwork` while the agent keeps TCP connections (`a pod group does not keep the TCP connections of a hostNetwork Pod`). Run the Pod on the Pod network, without `hostNetwork`
 
 ```bash
 kubectl get pod <source-pod> -n <ns> -o jsonpath='{.status.podIP}'
