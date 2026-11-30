@@ -119,7 +119,7 @@ const (
 // action must not name one: writing it would act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
-	case RestoreCompleteFile, RestoreFailedFile, RestoreProxyBinaryName, CUDAJobFileName:
+	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RestoreProxyBinaryName, CUDAJobFileName:
 		return true
 	}
 	return false

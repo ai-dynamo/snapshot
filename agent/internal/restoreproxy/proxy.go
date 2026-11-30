@@ -11,6 +11,7 @@ package restoreproxy
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -24,6 +25,12 @@ import (
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
+
+// signalExitBase is added to a signal's number for the exit code of a process
+// that a signal ended, as a shell reports it.
+const signalExitBase = 128
+
+func signalExitCode(sig syscall.Signal) int { return signalExitBase + int(sig) }
 
 // ForwardedSignals are passed on to the restored process. SIGKILL and SIGSTOP
 // cannot be caught, so kubelet's final SIGKILL takes the whole container down.
@@ -51,25 +58,15 @@ type Config struct {
 	// PollInterval backs up inotify while waiting for the restore.
 	PollInterval time.Duration
 	Log          logr.Logger
-	// Exec replaces the process with the container's command. It is a function
-	// pointer so that tests can override it.
-	Exec func(path string, argv, env []string) error
-	// LookPath finds the container's command on PATH. It is a function pointer
-	// so that tests can override it.
-	LookPath func(file string) (string, error)
 }
 
-// withDefaults returns a copy of the config with what the caller left out
-// filled in: the real Exec and LookPath.
-func (cfg Config) withDefaults() Config {
-	if cfg.Exec == nil {
-		cfg.Exec = syscall.Exec
-	}
-	if cfg.LookPath == nil {
-		cfg.LookPath = exec.LookPath
-	}
-	return cfg
-}
+// execFn and lookPathFn are syscall.Exec and exec.LookPath; tests replace them,
+// as they do watchDirFn, to see what a cold start asks for without replacing
+// the test process.
+var (
+	execFn     = syscall.Exec
+	lookPathFn = exec.LookPath
+)
 
 // ControlDirFromEnv resolves the control directory the restore Pod contract
 // mounts into the container.
@@ -87,10 +84,9 @@ func ControlDirFromEnv() string {
 // It never deletes the restore result files: an emptyDir survives a container
 // restart, and a file left by an earlier container is how a restarted proxy
 // knows the Pod's one restore is spent. The cold-start file is the one it does
-// delete, as soon as it acts on it, so that a restarted container does not
-// find a request the agent made for an earlier one.
+// delete, as soon as it sees it (see checkColdStart), so that a restarted
+// container does not find a request the agent made for an earlier one.
 func Run(cfg Config) int {
-	cfg = cfg.withDefaults()
 	log := cfg.Log
 	// Look before waiting: a restore result already here was left by an earlier
 	// container, so the restore is spent. The same file arriving while the proxy
@@ -101,7 +97,7 @@ func Run(cfg Config) int {
 		return podcontract.RestoreProxyErrorExitCode
 	}
 	if prior.coldStart {
-		return startCold(cfg, 0)
+		return startCold(cfg)
 	}
 	if done {
 		log.Info("Restore already used by an earlier container; restores are not repeatable", "restore_failed", prior.failed)
@@ -114,19 +110,31 @@ func Run(cfg Config) int {
 		log.Error(err, "Failed waiting for restore")
 		return podcontract.RestoreProxyErrorExitCode
 	}
-	if outcome.coldStart {
-		return startCold(cfg, outcome.signal)
-	}
-	if outcome.complete == nil {
-		if outcome.failed {
-			// Normally the agent kills this container first. If it could not,
-			// the marker is the only way out.
-			log.Info("Restore failed; this Pod's restore is spent")
-			return podcontract.RestoreNotRepeatableExitCode
-		}
-		// Nothing to forward to yet. The runtime kills anything CRIU left.
+	// checkRestore returns the first thing it finds, so an outcome is one of
+	// cold start, complete or failed, or none of them when only a signal ended
+	// the wait. A signal wins over all but a restore result.
+	switch {
+	case outcome.complete != nil:
+		// The restore is ok and the workload is running. It gets the signal
+		// too, below.
+	case outcome.failed:
+		// Normally the agent kills this container first. If it could not, the
+		// marker is the only way out.
+		log.Info("Restore failed; this Pod's restore is spent")
+		return podcontract.RestoreNotRepeatableExitCode
+	case outcome.signal != 0:
+		// The container is being stopped before there is a process to forward
+		// to. The runtime kills anything CRIU left. A cold-start request that
+		// came with the signal is already taken, and not acted on: a container
+		// that is being stopped starts nothing.
 		log.Info("Signal before restore completed; exiting", "signal", outcome.signal.String())
-		return 128 + int(outcome.signal)
+		return signalExitCode(outcome.signal)
+	case outcome.coldStart:
+		return startCold(cfg)
+	default:
+		// Not reachable: the wait ends only on a file or a signal.
+		log.Error(errors.New("no restore result and no signal"), "Wait for restore ended with nothing to act on")
+		return podcontract.RestoreProxyErrorExitCode
 	}
 
 	complete, err := podcontract.ParseRestoreComplete(outcome.complete)
@@ -162,34 +170,29 @@ func Run(cfg Config) int {
 	}
 }
 
-// startCold runs the container's own command in place of the restore. It
-// removes the cold-start file first, even if the command then cannot be run, so
-// that a restarted container waits for a restore again instead of finding a
-// stale request. sig is a SIGTERM or SIGINT that arrived with the request: the
-// container is being stopped, so nothing is started.
-func startCold(cfg Config, sig syscall.Signal) int {
+// startCold runs the container's own command in place of the restore. The
+// request is already taken (see checkColdStart), so a restarted container waits for
+// a restore again even if the command cannot be run. A signal that came with
+// the request is Run's to handle, before this: a container that is being
+// stopped starts nothing.
+func startCold(cfg Config) int {
 	log := cfg.Log
-	if err := os.Remove(filepath.Join(cfg.ControlDir, podcontract.ColdStartFile)); err != nil && !os.IsNotExist(err) {
-		log.Error(err, "Cannot remove the cold-start file; not running the command")
-		return podcontract.RestoreProxyErrorExitCode
-	}
-	if sig != 0 {
-		log.Info("Signal with the cold-start request; exiting", "signal", sig.String())
-		return 128 + int(sig)
-	}
 	argv := containerCommand(cfg.Args)
 	if len(argv) == 0 {
 		log.Error(errors.New("no command after the --"), "Cold start requested, but the container has no command to run")
 		return podcontract.RestoreProxyErrorExitCode
 	}
-	path, err := cfg.LookPath(argv[0])
+	path, err := lookPathFn(argv[0])
 	if err != nil {
-		log.Error(err, "Cold start: command not found", "command", argv[0])
-		return podcontract.ColdStartCommandNotFoundExitCode
+		log.Error(err, "Cold start: cannot find the command", "command", argv[0])
+		if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+			return podcontract.ColdStartCommandNotFoundExitCode
+		}
+		return podcontract.ColdStartExecFailedExitCode
 	}
 	log.Info("Cold start: running the container's command", "command", path)
 	// On success Exec does not return.
-	err = cfg.Exec(path, argv, os.Environ())
+	err = execFn(path, argv, os.Environ())
 	log.Error(err, "Cold start: cannot run the command", "command", path)
 	return podcontract.ColdStartExecFailedExitCode
 }
@@ -259,9 +262,11 @@ func waitForRestore(cfg Config) (restoreOutcome, error) {
 				continue
 			}
 			// The restore may have landed or failed in the same instant. Run
-			// decides with its usual order: cold start, complete, then failed,
-			// then the signal. If the directory cannot be read, the signal
-			// still wins: the container is being stopped either way.
+			// decides: a restore result (complete, then failed) wins over the
+			// signal, and without one the signal ends the proxy, even if a
+			// cold-start request came with it. If the directory cannot be
+			// read, the signal still wins: the container is being stopped
+			// either way.
 			next, _, err := checkRestore(cfg.ControlDir)
 			if err != nil {
 				cfg.Log.Error(err, "Cannot recheck control directory after signal")
@@ -277,8 +282,11 @@ func waitForRestore(cfg Config) (restoreOutcome, error) {
 // checkRestore reports whether the agent has published a restore result or a
 // cold-start request. The request is checked first: a restore result left by an
 // earlier container must not hide it.
+//
+// The restore result files are only read. The cold-start request is taken, see
+// checkColdStart.
 func checkRestore(dir string) (restoreOutcome, bool, error) {
-	coldStart, err := fileExists(filepath.Join(dir, podcontract.ColdStartFile))
+	coldStart, err := checkColdStart(dir)
 	if err != nil {
 		return restoreOutcome{}, false, err
 	}
@@ -294,6 +302,22 @@ func checkRestore(dir string) (restoreOutcome, bool, error) {
 	}
 	failed, err := fileExists(filepath.Join(dir, podcontract.RestoreFailedFile))
 	return restoreOutcome{failed: failed}, failed, err
+}
+
+// checkColdStart reports whether the agent has asked for a cold start, and
+// takes the request: the file is removed as it is found, here and nowhere
+// else. A request is acted on once, and a container that starts again does not
+// find one the agent made for an earlier container. Whatever the caller then
+// does with it, even exit because of a signal, the file is gone.
+func checkColdStart(dir string) (bool, error) {
+	err := os.Remove(filepath.Join(dir, podcontract.ColdStartFile))
+	if err == nil {
+		return true, nil
+	}
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	return false, err
 }
 
 // watchDirFn is watchDir; tests replace it to take inotify out of a race.
@@ -376,7 +400,7 @@ func exitCode(status unix.WaitStatus) int {
 	case status.Exited():
 		return status.ExitStatus()
 	case status.Signaled():
-		return 128 + int(status.Signal())
+		return signalExitCode(status.Signal())
 	default:
 		return podcontract.RestoreProxyErrorExitCode
 	}

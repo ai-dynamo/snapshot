@@ -191,6 +191,11 @@ the file, so a restarted container does not find it, then replaces itself with
 the command that follows the `--`, looked up in the container's `PATH`. That
 command is PID 1, with the environment and user the Pod spec gives.
 
+A cold start runs exactly the command in the Pod spec, so on a node with the
+proxy it must be the real workload command. An inert placeholder such as
+`["sleep", "infinity"]` would leave the Pod Running and healthy while it serves
+nothing.
+
 ## Exit codes
 
 The proxy reserves these exit codes:
@@ -217,8 +222,9 @@ and the agent restores the workload beside it. On such nodes:
 
 - Give every destination container an inert, long-running command, such as
   `["sleep", "infinity"]`. The source's command would start the workload from
-  scratch next to the restored one. An inert command also works on nodes with
-  the proxy, which replaces it.
+  scratch next to the restored one. Use this only for Pods that can land on
+  such nodes: on a node with the proxy the command is what a cold start runs
+  (see [Cold start](#cold-start)).
 - Add a liveness probe that checks the workload itself, such as its API.
 
 Without the proxy:

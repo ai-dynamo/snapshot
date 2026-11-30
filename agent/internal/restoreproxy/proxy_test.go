@@ -5,6 +5,8 @@ package restoreproxy
 
 import (
 	"errors"
+	"flag"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,11 +32,19 @@ type proxyRun struct {
 	exit    chan int
 }
 
-func startProxy(t *testing.T, pollInterval time.Duration) *proxyRun {
+// startProxy runs the proxy in its own control directory. args are the proxy's
+// own arguments: "--" and the container's command.
+func startProxy(t *testing.T, pollInterval time.Duration, args ...string) *proxyRun {
 	t.Helper()
-	r := &proxyRun{dir: t.TempDir(), signals: make(chan os.Signal, 4), exit: make(chan int, 1)}
+	return startProxyIn(t, t.TempDir(), pollInterval, args...)
+}
+
+func startProxyIn(t *testing.T, dir string, pollInterval time.Duration, args ...string) *proxyRun {
+	t.Helper()
+	r := &proxyRun{dir: dir, signals: make(chan os.Signal, 4), exit: make(chan int, 1)}
 	cfg := Config{
 		ControlDir:   r.dir,
+		Args:         args,
 		ProcRoot:     "/proc",
 		Signals:      r.signals,
 		PollInterval: pollInterval,
@@ -212,6 +222,7 @@ func TestRunPrefersRestoreFailedOverSignal(t *testing.T) {
 // coldStartFake stands in for the container's command. A real exec does not
 // return, so the fake records what the proxy asked for and returns
 // errExecReplaced: the exit code 126 the proxy then reports is only the fake's.
+// It replaces execFn and lookPathFn until the test ends.
 type coldStartFake struct {
 	dir string
 
@@ -221,37 +232,44 @@ type coldStartFake struct {
 	// triggerGone is whether the cold-start file was already removed when exec
 	// was called.
 	triggerGone bool
-	// execErr is what Exec returns. It defaults to errExecReplaced.
+	// execErr is what exec returns. It defaults to errExecReplaced.
 	execErr error
+	// lookErr, if set, is what the lookup returns for every name.
+	lookErr error
 }
 
 var errExecReplaced = errors.New("exec replaced the process")
 
-func (f *coldStartFake) config(t *testing.T, args []string, signals <-chan os.Signal) Config {
+func newColdStartFake(t *testing.T) *coldStartFake {
 	t.Helper()
-	return Config{
-		ControlDir:   f.dir,
-		Args:         args,
-		ProcRoot:     "/proc",
-		Signals:      signals,
-		PollInterval: time.Hour,
-		Log:          testr.New(t),
-		LookPath: func(file string) (string, error) {
-			if file == "server" || file == "/usr/bin/server" {
-				return "/usr/bin/server", nil
-			}
-			return "", exec.ErrNotFound
-		},
-		Exec: func(path string, argv, _ []string) error {
-			f.execCalled, f.execPath, f.execArgv = true, path, argv
-			_, err := os.Stat(filepath.Join(f.dir, podcontract.ColdStartFile))
-			f.triggerGone = os.IsNotExist(err)
-			if f.execErr != nil {
-				return f.execErr
-			}
-			return errExecReplaced
-		},
+	f := &coldStartFake{dir: t.TempDir()}
+	originalExec, originalLookPath := execFn, lookPathFn
+	t.Cleanup(func() { execFn, lookPathFn = originalExec, originalLookPath })
+	lookPathFn = func(file string) (string, error) {
+		if f.lookErr != nil {
+			return "", f.lookErr
+		}
+		if file == "server" || file == "/usr/bin/server" {
+			return "/usr/bin/server", nil
+		}
+		return "", exec.ErrNotFound
 	}
+	execFn = func(path string, argv, _ []string) error {
+		f.execCalled, f.execPath, f.execArgv = true, path, argv
+		_, err := os.Stat(filepath.Join(f.dir, podcontract.ColdStartFile))
+		f.triggerGone = os.IsNotExist(err)
+		if f.execErr != nil {
+			return f.execErr
+		}
+		return errExecReplaced
+	}
+	return f
+}
+
+// run calls Run directly, for a request that is already there at start.
+func (f *coldStartFake) run(t *testing.T, args []string) int {
+	t.Helper()
+	return Run(Config{ControlDir: f.dir, Args: args, ProcRoot: "/proc", PollInterval: time.Hour, Log: testr.New(t)})
 }
 
 func (f *coldStartFake) requestColdStart(t *testing.T) {
@@ -274,10 +292,10 @@ func TestRunColdStartAtStart(t *testing.T) {
 		"empty argument":          {args: []string{"--", "server", ""}, wantArgv: []string{"server", ""}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := &coldStartFake{dir: t.TempDir()}
+			f := newColdStartFake(t)
 			f.requestColdStart(t)
 
-			code := Run(f.config(t, tc.args, nil))
+			code := f.run(t, tc.args)
 
 			assert.True(t, f.execCalled)
 			assert.Equal(t, "/usr/bin/server", f.execPath)
@@ -293,12 +311,12 @@ func TestRunColdStartAtStart(t *testing.T) {
 func TestRunColdStartWinsOverRestoreFiles(t *testing.T) {
 	for _, name := range []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile} {
 		t.Run(name, func(t *testing.T) {
-			f := &coldStartFake{dir: t.TempDir()}
+			f := newColdStartFake(t)
 			stale := filepath.Join(f.dir, name)
 			require.NoError(t, os.WriteFile(stale, []byte("pid=1\n"), 0o644))
 			f.requestColdStart(t)
 
-			Run(f.config(t, []string{"--", "server"}, nil))
+			f.run(t, []string{"--", "server"})
 
 			assert.True(t, f.execCalled)
 			assert.FileExists(t, stale, "the proxy must never delete a restore result file")
@@ -307,24 +325,14 @@ func TestRunColdStartWinsOverRestoreFiles(t *testing.T) {
 }
 
 func TestRunColdStartWhileWaiting(t *testing.T) {
+	f := newColdStartFake(t)
 	// An hour-long poll means only the inotify watch can wake the proxy.
-	f := &coldStartFake{dir: t.TempDir()}
-	exit := make(chan int, 1)
-	cfg := f.config(t, []string{"--", "server", "--port", "8000"}, nil)
-	go func() { exit <- Run(cfg) }()
-	select {
-	case code := <-exit:
-		t.Fatalf("proxy exited early with %d", code)
-	case <-time.After(200 * time.Millisecond):
-	}
+	r := startProxyIn(t, f.dir, time.Hour, "--", "server", "--port", "8000")
+	r.assertRunning(t)
 
 	f.requestColdStart(t)
 
-	select {
-	case <-exit:
-	case <-time.After(10 * time.Second):
-		t.Fatal("proxy did not act on the cold-start request")
-	}
+	assert.Equal(t, podcontract.ColdStartExecFailedExitCode, r.exitCode(t), "only the fake's exec returns")
 	assert.True(t, f.execCalled)
 	assert.Equal(t, []string{"server", "--port", "8000"}, f.execArgv)
 	assert.True(t, f.triggerGone)
@@ -334,37 +342,44 @@ func TestRunColdStartExitCodes(t *testing.T) {
 	for name, tc := range map[string]struct {
 		args    []string
 		execErr error
+		lookErr error
 		want    int
+		// wantExec is whether the command was found and exec was tried.
+		wantExec bool
 	}{
 		"no arguments":             {args: nil, want: podcontract.RestoreProxyErrorExitCode},
 		"-- and no command":        {args: []string{"--"}, want: podcontract.RestoreProxyErrorExitCode},
 		"arguments without the --": {args: []string{"server"}, want: podcontract.RestoreProxyErrorExitCode},
-		"command not found":        {args: []string{"--", "missing"}, want: podcontract.ColdStartCommandNotFoundExitCode},
-		"exec fails":               {args: []string{"--", "server"}, execErr: syscall.EACCES, want: podcontract.ColdStartExecFailedExitCode},
+		"command not on PATH":      {args: []string{"--", "missing"}, want: podcontract.ColdStartCommandNotFoundExitCode},
+		// exec.LookPath reports a missing path with a "/" as the stat error,
+		// not as exec.ErrNotFound.
+		"path that does not exist":                     {args: []string{"--", "/no/such/command"}, lookErr: &exec.Error{Name: "/no/such/command", Err: fs.ErrNotExist}, want: podcontract.ColdStartCommandNotFoundExitCode},
+		"path that is not executable":                  {args: []string{"--", "/etc/passwd"}, lookErr: &exec.Error{Name: "/etc/passwd", Err: fs.ErrPermission}, want: podcontract.ColdStartExecFailedExitCode},
+		"found only relative to the working directory": {args: []string{"--", "server"}, lookErr: &exec.Error{Name: "server", Err: exec.ErrDot}, want: podcontract.ColdStartExecFailedExitCode},
+		"exec fails": {args: []string{"--", "server"}, execErr: syscall.EACCES, want: podcontract.ColdStartExecFailedExitCode, wantExec: true},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := &coldStartFake{dir: t.TempDir(), execErr: tc.execErr}
+			f := newColdStartFake(t)
+			f.execErr, f.lookErr = tc.execErr, tc.lookErr
 			f.requestColdStart(t)
 
-			code := Run(f.config(t, tc.args, nil))
+			code := f.run(t, tc.args)
 
 			assert.Equal(t, tc.want, code)
 			// Whatever went wrong, a restarted container must not find the request.
 			assert.NoFileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
-			if tc.want != podcontract.ColdStartExecFailedExitCode {
-				assert.False(t, f.execCalled)
-			}
+			assert.Equal(t, tc.wantExec, f.execCalled)
 		})
 	}
 }
 
 func TestRunColdStartDoesNotRunWhenTheRequestCannotBeRemoved(t *testing.T) {
-	f := &coldStartFake{dir: t.TempDir()}
+	f := newColdStartFake(t)
 	// A directory with something in it exists, but cannot be removed.
 	trigger := filepath.Join(f.dir, podcontract.ColdStartFile)
 	require.NoError(t, os.MkdirAll(filepath.Join(trigger, "child"), 0o755))
 
-	code := Run(f.config(t, []string{"--", "server"}, nil))
+	code := f.run(t, []string{"--", "server"})
 
 	assert.Equal(t, podcontract.RestoreProxyErrorExitCode, code)
 	assert.False(t, f.execCalled, "a request that cannot be removed would run the command again on every restart")
@@ -378,28 +393,80 @@ func TestRunColdStartLosesToSignal(t *testing.T) {
 	watchDirFn = func(string, logr.Logger) (<-chan struct{}, func()) { return nil, func() {} }
 	t.Cleanup(func() { watchDirFn = watchDir })
 
-	f := &coldStartFake{dir: t.TempDir()}
-	signals := make(chan os.Signal, 1)
-	exit := make(chan int, 1)
-	cfg := f.config(t, []string{"--", "server"}, signals)
-	go func() { exit <- Run(cfg) }()
-	select {
-	case code := <-exit:
-		t.Fatalf("proxy exited early with %d", code)
-	case <-time.After(200 * time.Millisecond):
-	}
+	f := newColdStartFake(t)
+	r := startProxyIn(t, f.dir, time.Hour, "--", "server")
+	r.assertRunning(t)
 	f.requestColdStart(t)
 
-	signals <- syscall.SIGTERM
+	r.signals <- syscall.SIGTERM
 
-	select {
-	case code := <-exit:
-		assert.Equal(t, 128+int(syscall.SIGTERM), code)
-	case <-time.After(10 * time.Second):
-		t.Fatal("proxy did not exit")
-	}
+	assert.Equal(t, 128+int(syscall.SIGTERM), r.exitCode(t))
 	assert.False(t, f.execCalled)
 	assert.NoFileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
+}
+
+// The tests above replace exec. This one starts the test binary as the proxy,
+// so the real syscall.Exec and exec.LookPath run. What a fake cannot show is how
+// the operating system answers for a command that is missing, cannot be run, or
+// is not a program, and that the command really becomes the process.
+func TestRunColdStartRealExec(t *testing.T) {
+	scratch := t.TempDir()
+	notExecutable := filepath.Join(scratch, "not-executable")
+	require.NoError(t, os.WriteFile(notExecutable, []byte("#!/bin/sh\necho no\n"), 0o644))
+	notAProgram := filepath.Join(scratch, "not-a-program")
+	require.NoError(t, os.WriteFile(notAProgram, []byte("plain text, no shebang\n"), 0o755))
+
+	for name, tc := range map[string]struct {
+		command    []string
+		wantCode   int
+		wantOutput string
+	}{
+		"command and arguments":                 {command: []string{"sh", "-c", `echo "ran $0 $1"; exit 7`, "a", "b"}, wantCode: 7, wantOutput: "ran a b"},
+		"the environment":                       {command: []string{"sh", "-c", `echo "$` + helperValueEnv + `"`}, wantOutput: "from-the-pod"},
+		"not on PATH":                           {command: []string{"no-such-command-for-the-proxy-test"}, wantCode: podcontract.ColdStartCommandNotFoundExitCode},
+		"path that does not exist":              {command: []string{"/no/such/command"}, wantCode: podcontract.ColdStartCommandNotFoundExitCode},
+		"file that is not executable":           {command: []string{notExecutable}, wantCode: podcontract.ColdStartExecFailedExitCode},
+		"a directory":                           {command: []string{scratch}, wantCode: podcontract.ColdStartExecFailedExitCode},
+		"executable file that is not a program": {command: []string{notAProgram}, wantCode: podcontract.ColdStartExecFailedExitCode},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, podcontract.ColdStartFile), nil, 0o644))
+			// The first "--" ends the test binary's own flags; the second is the
+			// proxy's, before the container's command.
+			args := append([]string{"-test.run=^TestHelperProcess$", "--", "--"}, tc.command...)
+			cmd := exec.Command(os.Args[0], args...)
+			cmd.Env = append(os.Environ(), helperDirEnv+"="+dir, helperValueEnv+"=from-the-pod")
+
+			out, err := cmd.CombinedOutput()
+
+			code := 0
+			var exitErr *exec.ExitError
+			if errors.As(err, &exitErr) {
+				code = exitErr.ExitCode()
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCode, code, string(out))
+			assert.Contains(t, string(out), tc.wantOutput)
+			assert.NoFileExists(t, filepath.Join(dir, podcontract.ColdStartFile))
+		})
+	}
+}
+
+const (
+	helperDirEnv   = "RESTORE_PROXY_TEST_HELPER_DIR"
+	helperValueEnv = "RESTORE_PROXY_TEST_VALUE"
+)
+
+// TestHelperProcess is the proxy that TestRunColdStartRealExec starts. It is
+// not a test of its own, and skips unless that test started it.
+func TestHelperProcess(t *testing.T) {
+	dir := os.Getenv(helperDirEnv)
+	if dir == "" {
+		t.Skip("only runs as the process TestRunColdStartRealExec starts")
+	}
+	os.Exit(Run(Config{ControlDir: dir, Args: flag.Args(), ProcRoot: "/proc", PollInterval: time.Hour, Log: logr.Discard()}))
 }
 
 func TestContainerCommand(t *testing.T) {
