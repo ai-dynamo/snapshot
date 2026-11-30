@@ -31,6 +31,13 @@ tests:
     asserts:
       - failedTemplate: {}
 
+  - it: refuses a default store name with an empty part between dots
+    template: templates/operator-deployment.yaml
+    set:
+      storage.defaultStoreName: a..b
+    asserts:
+      - failedTemplate: {}
+
   - it: writes only the location when no access setting is given
     template: templates/configmap.yaml
     set:
