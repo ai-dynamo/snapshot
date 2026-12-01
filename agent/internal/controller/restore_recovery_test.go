@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -110,19 +111,19 @@ func TestRestoreRetryBackoff(t *testing.T) {
 func TestBudgetLeft(t *testing.T) {
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
 	for name, tc := range map[string]struct {
-		record podcontract.ContainerRetryStatus
+		record types.ContainerRetryStatus
 		want   budget
 	}{
 		"less the wait": {
-			record: podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(10 * time.Minute)},
+			record: types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(10 * time.Minute)},
 			want:   budget{attempts: 1, time: 9 * time.Minute},
 		},
 		"the last attempt": {
-			record: podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(10 * time.Minute)},
+			record: types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(10 * time.Minute)},
 			want:   budget{time: 9 * time.Minute},
 		},
 		"no deadline": {
-			record: podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 1},
+			record: types.ContainerRetryStatus{RetryLimit: 1, Attempt: 1},
 			want:   budget{attempts: 1, time: time.Duration(math.MaxInt64)},
 		},
 	} {
@@ -261,7 +262,7 @@ func TestRunRestoreEndsWithoutRetryingWhatNoAttemptChanges(t *testing.T) {
 func TestRunRestoreEndsWhenTheAttemptTimedOut(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, run := newAttemptHarness(t, retryLimit("2"), nil)
-		putAttempts(h.w, h.pod.UID, "main", podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(50 * time.Millisecond), ContainerID: "ctr-abc"})
+		putAttempts(h.w, h.pod.UID, "main", types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(50 * time.Millisecond), ContainerID: "ctr-abc"})
 		restore := h.w.restoreFn
 		h.w.restoreFn = func(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req executor.RestoreRequest, mounter executor.RestoreMounter) (executor.RestoreResult, error) {
 			_, _ = restore(ctx, rt, log, req, mounter)
@@ -339,30 +340,30 @@ func TestRunRestoreWithoutRetriesFailsAsBefore(t *testing.T) {
 
 func TestRunRestoreEndsWhenARetryHasNothingLeft(t *testing.T) {
 	for name, tc := range map[string]struct {
-		record  func(now time.Time) podcontract.ContainerRetryStatus
+		record  func(now time.Time) types.ContainerRetryStatus
 		wantErr string
 	}{
 		"past the deadline": {
-			record: func(now time.Time) podcontract.ContainerRetryStatus {
-				return podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(-5 * time.Second), ContainerID: "ctr-abc"}
+			record: func(now time.Time) types.ContainerRetryStatus {
+				return types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(-5 * time.Second), ContainerID: "ctr-abc"}
 			},
 			wantErr: "restore ran out of time after attempt 1 of 3: restore timed out at",
 		},
 		"over the limit": {
-			record: func(now time.Time) podcontract.ContainerRetryStatus {
-				return podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), ContainerID: "ctr-abc"}
+			record: func(now time.Time) types.ContainerRetryStatus {
+				return types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), ContainerID: "ctr-abc"}
 			},
 			wantErr: "restore used all 2 attempts: attempt 3 is over the limit of 2",
 		},
 		"past the deadline before the retry is due": {
-			record: func(now time.Time) podcontract.ContainerRetryStatus {
-				return podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(5 * time.Second), ContainerID: "ctr-abc"}
+			record: func(now time.Time) types.ContainerRetryStatus {
+				return types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(5 * time.Second), ContainerID: "ctr-abc"}
 			},
 			wantErr: "restore ran out of time after attempt 1 of 3: restore timed out at",
 		},
 		"over the limit before the retry is due": {
-			record: func(now time.Time) podcontract.ContainerRetryStatus {
-				return podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(time.Second), ContainerID: "ctr-abc"}
+			record: func(now time.Time) types.ContainerRetryStatus {
+				return types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(time.Second), ContainerID: "ctr-abc"}
 			},
 			wantErr: "restore used all 2 attempts: attempt 3 is over the limit of 2",
 		},
@@ -449,32 +450,32 @@ func TestRestorePodContainersReportsAFinishedDestinationWhileASiblingWaits(t *te
 }
 
 func TestFailureSummary(t *testing.T) {
-	long := strings.Repeat("a", podcontract.FailureCauseMaxBytes-1) + "é and more"
+	long := strings.Repeat("a", types.FailureCauseMaxBytes-1) + "é and more"
 	for name, tc := range map[string]struct {
 		err  error
-		want podcontract.FailureSummary
+		want types.FailureSummary
 	}{
 		"the cause beneath the step": {
 			err:  &executor.StepError{Step: executor.StepPrepareRestore, Err: storeUnreachable},
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
 		},
 		"a code that names the checkpoint": {
 			err:  untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_CORRUPT, "bad index")),
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_CORRUPT: bad index", SnapshotUnusable: true},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_CORRUPT: bad index", SnapshotUnusable: true},
 		},
 		"a final code that names this node": {
 			err:  untouched(pagebroker.NewFailureError(pagebroker.Failure_ACCESS_DENIED, "no access")),
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ACCESS_DENIED: no access"},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ACCESS_DENIED: no access"},
 		},
 		"a container that stopped during the attempt": {
 			err: stoppedDuringAttempt(untouched(storeUnreachable)),
-			want: podcontract.FailureSummary{
+			want: types.FailureSummary{
 				Step: "preparing PageBroker restore", Cause: "the container stopped during the attempt: PageBroker STORAGE_UNAVAILABLE: store unreachable",
 			},
 		},
 		"a cause longer than the limit": {
 			err:  errors.New(long),
-			want: podcontract.FailureSummary{Cause: strings.Repeat("a", podcontract.FailureCauseMaxBytes-1)},
+			want: types.FailureSummary{Cause: strings.Repeat("a", types.FailureCauseMaxBytes-1)},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -491,19 +492,19 @@ func TestRunRestoreRecordsTheLastFailure(t *testing.T) {
 		limit   string
 		failure error
 		wantErr error
-		want    podcontract.FailureSummary
+		want    types.FailureSummary
 	}{
 		"retried in place": {
 			limit: "2", failure: untouched(storeUnreachable), wantErr: errRetryScheduled,
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
 		},
 		"ended by a changed container": {
 			limit: "2", failure: changedByCRIU,
-			want: podcontract.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"},
+			want: types.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"},
 		},
 		"ended by a final failure": {
 			limit: "2", failure: untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_NOT_FOUND, "gone")),
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_NOT_FOUND: gone", SnapshotUnusable: true},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_NOT_FOUND: gone", SnapshotUnusable: true},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
