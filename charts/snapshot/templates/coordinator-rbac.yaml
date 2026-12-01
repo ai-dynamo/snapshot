@@ -15,7 +15,7 @@ metadata:
     {{- include "snapshot.labels" . | nindent 4 }}
 rules:
   - apiGroups: ["nvidia.com"]
-    resources: ["podgroupsnapshots", "podgrouprestores"]
+    resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]

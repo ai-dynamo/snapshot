@@ -77,9 +77,10 @@ what that means for an upgrade, see
    kubectl logs deployment/<fullname>-operator -n <namespace> | grep coordinator-tls
    ```
 
-2. RBAC. The coordinator runs as the agents' ServiceAccount. It must be able to
-   list and watch both group kinds in every namespace, and to create
-   TokenReviews. Read the ServiceAccount from the agent DaemonSet, and check
+2. RBAC. The coordinator runs as the agents' ServiceAccount. It needs to get,
+   list, and watch `PodGroupSnapshot`, `PodGroupRestore`, and
+   `PodGroupSnapshotContent` resources across the cluster, and to create
+   TokenReviews. Read its ServiceAccount from the agent DaemonSet and check
    its rights:
 
    ```bash
@@ -88,6 +89,8 @@ what that means for an upgrade, see
    kubectl auth can-i watch podgroupsnapshots.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
    kubectl auth can-i list podgrouprestores.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
    kubectl auth can-i watch podgrouprestores.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
+   kubectl auth can-i list podgroupsnapshotcontents.nvidia.com --as=system:serviceaccount:<namespace>:$AGENT_SA
+   kubectl auth can-i watch podgroupsnapshotcontents.nvidia.com --as=system:serviceaccount:<namespace>:$AGENT_SA
    kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<namespace>:$AGENT_SA
    ```
 

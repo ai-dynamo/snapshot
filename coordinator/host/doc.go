@@ -12,8 +12,8 @@
 // The host needs:
 //
 //   - RBAC: its ServiceAccount, the agents', needs get, list and watch on
-//     PodGroupSnapshots and PodGroupRestores, cluster-wide, and create on
-//     TokenReviews, as the ClusterRole below grants. It also reads the API
+//     PodGroupSnapshots, PodGroupRestores, and PodGroupSnapshotContents,
+//     cluster-wide, and create on TokenReviews. It also reads the API
 //     server's ServiceAccount issuer, which Kubernetes's default
 //     system:service-account-issuer-discovery binding lets every
 //     ServiceAccount do.
