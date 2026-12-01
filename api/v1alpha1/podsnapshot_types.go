@@ -38,6 +38,10 @@ const (
 	PodSnapshotConditionStarted = "Started"
 )
 
+// ReasonStalePodReference means the source Pod's UID differs from the pinned
+// UID because the source Pod was replaced.
+const ReasonStalePodReference = "StalePodReference"
+
 // IsPodSnapshotSucceeded reports whether the PodSnapshot's Ready condition is True.
 func IsPodSnapshotSucceeded(s *PodSnapshot) bool {
 	return meta.IsStatusConditionTrue(s.Status.Conditions, PodSnapshotConditionReady)

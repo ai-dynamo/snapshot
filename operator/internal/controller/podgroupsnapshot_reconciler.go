@@ -139,12 +139,17 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			return ctrl.Result{}, removePodGroupFinalizer(ctx, r.Client, group)
 		}
 	} else {
-		nameConflict, err = r.createMemberPodSnapshots(ctx, group, observed, now)
+		nameConflict, err = r.createMemberPodSnapshots(ctx, group, observed)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &group.Status, nameConflict, now)}, nil
+	requeueAfter := podGroupSnapshotRequeue(observed, &group.Status, nameConflict, now)
+	if requeueAfter > 0 && !time.Now().Before(observed.deadline) {
+		// Read member outcomes again if the deadline passed after observation.
+		requeueAfter = time.Nanosecond
+	}
+	return ctrl.Result{RequeueAfter: requeueAfter}, nil
 }
 
 // observe reads the record and each member's PodSnapshot and content.
@@ -292,15 +297,15 @@ func boundContentName(snap *snapshotv1alpha1.PodSnapshot) string {
 
 // createMemberPodSnapshots creates missing member PodSnapshots from the pins
 // recorded at admission, after confirming the group and record are still live.
-// A member whose pinned PodSnapshot is gone is never recreated. The result
+// Each create needs time left before the deadline. A member whose pinned
+// PodSnapshot is gone is never recreated. The result
 // reports whether any member's name is held by a foreign PodSnapshot.
 func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	ctx context.Context,
 	group *snapshotv1alpha1.PodGroupSnapshot,
 	observed podGroupSnapshotObservation,
-	now time.Time,
 ) (bool, error) {
-	if meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) || !now.Before(observed.deadline) {
+	if meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) || !time.Now().Before(observed.deadline) {
 		return false, nil
 	}
 	if group.Status.BoundGroupContentRef == nil || observed.groupContent == nil {
@@ -328,6 +333,9 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	var nameConflict bool
 	var errs []error
 	for _, rank := range ranks {
+		if !time.Now().Before(observed.deadline) {
+			break
+		}
 		sourcePod := live.Status.Members[rank].SourcePod
 		conflict, err := r.createMemberPodSnapshot(ctx, live, rank, record, sourcePod)
 		nameConflict = nameConflict || conflict
