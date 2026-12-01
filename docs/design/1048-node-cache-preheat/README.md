@@ -104,19 +104,18 @@ component is described in detail in [Design Details](#design-details).
    nodes.
 2. The coordinator, a controller in the Snapshot operator, works out which
    copies each node should hold. It writes that list into the cache status
-   object of each node.
-3. The agent on the node sees the list and lists the copy as `Pending`.
-4. The coordinator lets a limited number of nodes fill at the same time. For
+   object of each node, and lists each copy as `Pending`.
+3. The coordinator lets a limited number of nodes fill at the same time. For
    each of them, it creates a task that names the node and the copy.
-5. The agent sees the task and asks PageBroker to fill the copy.
-6. PageBroker downloads the snapshot from the snapshot store into a temporary
+4. The agent on the node sees the task and asks PageBroker to fill the copy.
+5. PageBroker downloads the snapshot from the snapshot store into a temporary
    directory, checks the files, and moves the directory into the node cache.
-7. The agent lists the copy as `Ready` and sets the task to `Succeeded`. The
-   coordinator deletes the task and lets the next node fill.
-8. A restore on the node reads the copy. A restore that starts before step 7
+6. The agent sets the task to `Succeeded`. The coordinator lists the copy as
+   `Ready`, deletes the task, and lets the next node fill.
+7. A restore on the node reads the copy. A restore that starts before step 6
    reads the snapshot store and does not wait.
 
-Illustration I1 shows steps 1 to 7.
+Illustration I1 shows steps 1 to 6.
 
 ```mermaid
 sequenceDiagram
@@ -128,21 +127,21 @@ sequenceDiagram
     end
     participant Store as Snapshot store
     Admin->>Coord: 1. Policy selects the snapshot and the nodes
-    Coord->>Agent: 2. Cache status: the copies this node should hold
-    Agent->>Coord: 3. Cache status: copy is Pending
-    Coord->>Agent: 4. Task: fill the copy from the store
-    Agent->>PB: 5. Fill the copy
-    Store->>PB: 6. Snapshot files
-    PB->>Agent: 6. Copy is in the node cache
-    Agent->>Coord: 7. Cache status: copy is Ready. Task: Succeeded
+    Note over Coord: 2. Cache status: the copy is Pending
+    Coord->>Agent: 3. Task: fill the copy from the store
+    Agent->>PB: 4. Fill the copy
+    Store->>PB: 5. Snapshot files
+    PB->>Agent: 5. Copy is in the node cache
+    Agent->>Coord: 6. Task: Succeeded
+    Note over Coord: 6. Cache status: the copy is Ready
 ```
 
 *I1: One copy, from the policy to `Ready`.*
 
 The administrator, the agent, and the coordinator do not call each other.
 They read and write the policy, the cache status objects, and the tasks. The
-coordinator reads the policy. The agent reads only the cache status object
-and the tasks of its node.
+coordinator reads the policy and writes the cache status objects. The agent
+reads only the tasks of its node, and writes their state.
 
 Later, the coordinator takes the copy off the list when the snapshot is
 deleted or when no policy selects it for the node, and creates a task to
@@ -163,9 +162,10 @@ This proposal has these limitations:
   expected size. It does not check file contents. A damaged copy can fail a
   restore.
 - **Copy deleted by hand:** Deleting a managed copy by hand is not
-  supported. Nothing scans the disk, so the cache status keeps the copy
-  until the agent starts or a restore finds no copy. A restore reads the
-  snapshot store in that case.
+  supported. Nothing scans the disk, so the cache status keeps the copy as
+  `Ready`. A restore that finds no copy reads the snapshot store, and the
+  agent emits a warning event. To fill the copy again, the administrator
+  deletes the cache status object of the node.
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -187,13 +187,13 @@ Four components change:
 - **Node agent:** gains a node cache controller, separate from the
   controller that runs checkpoints and restores, in the same binary and Pod.
   It runs the tasks that the coordinator creates for its node, asks
-  PageBroker to fill and delete copies, and writes the cache status of its
-  node. It starts only when the node cache has a size limit. The restore
-  path no longer selects a copy that is being removed. Below, "the agent"
-  does the work of this controller.
+  PageBroker to fill and delete copies, and writes the state of each task.
+  It starts only when the node cache has a size limit. The restore path no
+  longer selects a copy that is being removed. Below, "the agent" does the
+  work of this controller.
 - **PageBroker:** fills and deletes copies. Today it only reads them.
 - **Operator:** gains the coordinator, which decides which copies each node
-  holds, and creates the tasks.
+  holds, creates the tasks, and writes the cache status objects.
 - **Snapshot API and Helm chart:** add three kinds, three Helm values, and
   permissions ([API](#api)).
 
@@ -222,10 +222,9 @@ The coordinator creates the cache status object of a node when a policy
 first selects that node. It deletes the object when the Node is gone, or
 when no policy selects the node and its copies are removed.
 
-The agent watches only the cache status object and the tasks of its own
-node. Until the object exists, the agent waits. It then fills in the status,
-and lists a copy that is in `spec.snapshots` as `Pending`. A selected node
-that runs no agent gets the object, and nothing is filled there.
+The agent watches only the tasks of its own node. A selected node that runs
+no agent gets the object, and its tasks fail as [Fill Queue](#fill-queue)
+describes.
 
 The coordinator changes the list of a node only after it has read all
 policies, snapshots, and Nodes. If it cannot, it changes nothing. While the
@@ -241,35 +240,39 @@ A copy on a node is managed or manual, never both:
   remove it.
 
 To move a copy from one kind to the other, the administrator changes the
-policy first. A fill never replaces an existing copy. If a copy was placed
-by hand for a snapshot that a policy selects, the fill fails.
+policy first. A fill never replaces an existing copy. If a complete copy is
+already on the node when a policy selects it, the fill takes it over without
+a download.
 
 ### Fill Queue
 
 The tasks are the queue. The coordinator keeps no state outside the API
 objects.
 
-1. The agent lists a copy from `spec.snapshots` as `Pending`.
+1. The coordinator lists a copy from `spec.snapshots` as `Pending` in the
+   status.
 2. The coordinator counts the Fill tasks. While the count is below the limit,
    it creates a Fill task for one `Pending` copy, on a node that has no Fill
    task and is `Ready` in Kubernetes. The order between waiting nodes is not
    defined.
 3. The agent sets the task to `Running` and starts the fill.
-4. When the fill ends, the agent writes the result into the cache status,
-   and then sets the task to `Succeeded` or `Failed`.
-5. The coordinator deletes the finished task. Another node can then fill.
+4. When the fill ends, the agent sets the task to `Succeeded`, with the size
+   of the copy, or to `Failed`, with the reason.
+5. The coordinator writes the result into the cache status and deletes the
+   task. Another node can then fill.
 
 A task is one attempt. A node has at most one Fill task, so it runs one fill
 at a time. The limit does not apply to restores that read the snapshot
-store.
+store. The coordinator records the name of the task with its result, so a
+task is counted once.
 
 While a task is `Running`, the agent writes the task status at least once a
 minute. The coordinator deletes a Fill task that is not `Running` five
 minutes after it was created, and a `Running` Fill task whose status is
-older than five minutes. Deleting a task cancels it. Before the agent moves
-a copy into the node cache, it checks that the task still exists. If the
-task is gone, or the agent cannot read it, the agent cancels the fill, and
-the copy stays `Pending`.
+older than five minutes. Each counts as a failed attempt. Deleting a task
+cancels it. Before the agent moves a copy into the node cache, it checks
+that the task still exists. If the task is gone, or the agent cannot read
+it, the agent cancels the fill.
 
 Illustration I2 shows the states of one copy.
 
@@ -279,7 +282,6 @@ stateDiagram-v2
     Pending --> Ready: a Fill task succeeded
     Pending --> Failed: size limit, or three failed attempts
     Failed --> Pending: room was freed (size limit only)
-    Ready --> Pending: the copy is missing from the disk
     Ready --> [*]: a Remove task succeeded
     Failed --> [*]: a Remove task succeeded
 ```
@@ -296,8 +298,8 @@ One fill follows these steps:
 2. PageBroker reads the list of files and their sizes. With an S3 store, the
    list is the `index.json` of the snapshot. With a PVC store, PageBroker
    lists the snapshot directory.
-3. PageBroker refuses the fill if the snapshot does not fit within the size
-   limit.
+3. PageBroker refuses the fill if the snapshot is larger than
+   `spec.maxBytes` of the task.
 4. PageBroker copies the files, for all containers of the snapshot, into one
    temporary directory, `.fill/`, beside `artifacts/` in the node cache. It
    writes with direct I/O from a fixed set of buffers, so the memory of a
@@ -307,21 +309,24 @@ One fill follows these steps:
 6. The agent checks that the task still exists.
 7. PageBroker renames the directory to its path under `artifacts/`. It never
    replaces an existing copy.
-8. The agent sets the copy to `Ready`, and then the task to `Succeeded`.
+8. The agent sets the task to `Succeeded`, with the size of the copy. The
+   coordinator then lists the copy as `Ready`.
 
 A restore never sees a partial copy, because the copy appears under
 `artifacts/` in one step. A failed or cancelled fill deletes its temporary
-directory.
+directory. If a complete copy is already under `artifacts/`, the task
+succeeds without a download.
 
 **Size limit.** The size in use is the total size of the listed `Ready`
-copies plus the full size of the fill that runs. PageBroker records the
-size of a copy when it fills it, and the cache status holds that size.
-Nothing measures the disk. A refused fill ends its
-task with the reason `SizeLimit`, and the copy is `Failed` with the same
-reason. The agent sets the copy back to `Pending` when a copy is removed
-from the node and when the agent starts. The limit is not a filesystem
-quota: other files on the same disk are not counted. A limit below the size
-in use stops new fills and keeps the existing copies.
+copies. The agent reports the size of a copy when its fill ends, and the
+cache status holds that size. Nothing measures the disk. The coordinator
+writes the free room, the limit minus the size in use, into `spec.maxBytes`
+of a Fill task. A refused fill ends its task with the reason `SizeLimit`,
+and the coordinator sets the copy to `Failed` with the same reason. It sets
+the copy back to `Pending` when a Remove task succeeds on that node. The
+limit is not a filesystem quota: other files on the same disk are not
+counted. A limit below the size in use stops new fills and keeps the
+existing copies.
 
 **Timeout.** The timeout starts when the copy starts, in step 4. When it
 ends, PageBroker stops the fill.
@@ -330,18 +335,19 @@ ends, PageBroker stops the fill.
 coordinator creates the next task one minute after the first failure and
 five minutes after the second. These rules apply:
 
-- A task that fails or reaches the timeout counts as an attempt.
+- A task that fails or reaches the timeout counts as an attempt. So does a
+  task that the coordinator deletes because it did not start or stopped
+  updating.
 - A task that is refused for the size limit, cancelled, or interrupted by a
   restart does not count.
 - The cache status holds the count and the time of the last failure, so a
-  restart of the agent or the operator keeps them.
-- After the third failure the agent sets the copy to `Failed` with the
-  reason `RetriesExhausted`, and the coordinator creates no more tasks for
-  it.
+  restart of the operator keeps them.
+- After the third failure the coordinator sets the copy to `Failed` with the
+  reason `RetriesExhausted`, and creates no more tasks for it.
 - To try again, the administrator deletes the cache status object of the
   node. Its tasks are deleted with it. The coordinator creates the object
-  again. The agent fills in the status again from its own list of copies,
-  without reading the disk, and every count starts at zero.
+  again, and every count starts at zero. A copy that is already on the node
+  is taken over without a download.
 
 ### Removal
 
@@ -362,8 +368,8 @@ One removal follows these steps:
    restore path and the node cache controller share one list in memory. A
    restore is in it from the choice of the source until the restore ends.
 3. PageBroker deletes the directory of the copy.
-4. The agent takes the copy off the cache status, and then sets the task to
-   `Succeeded`. The coordinator deletes the task.
+4. The agent sets the task to `Succeeded`. The coordinator takes the copy
+   off the cache status and deletes the task.
 
 Illustration I3 shows the decision and the steps.
 
@@ -393,17 +399,16 @@ that node. A copy that a policy still selects is not removed.
 
 ### Failure and Recovery
 
-The agent and PageBroker check the disk only when the agent starts, at a
-restore, and for the one copy that a fill or a removal handles. Nothing
-scans the disk at other times.
+The agent and PageBroker check the disk only at a restore, and for the one
+copy that a fill or a removal handles. Nothing scans the disk at other
+times.
 
 - **Agent restart:** The agent asks PageBroker to delete what is left in
-  `.fill/`, checks that each listed copy is on the disk, and corrects the
-  cache status. A Fill task that was running ends as `Failed` with the
-  reason `Interrupted`, and the coordinator creates a new one. The list of
-  restores in [Removal](#removal) is in memory only. An agent restart stops
-  the restores that read a copy. A restore that the new agent continues
-  chooses its source again. A Remove task that was running continues.
+  `.fill/`. A Fill task that was running ends as `Failed` with the reason
+  `Interrupted`, and the coordinator creates a new one. The list of restores
+  in [Removal](#removal) is in memory only. An agent restart stops the
+  restores that read a copy. A restore that the new agent continues chooses
+  its source again. A Remove task that was running continues.
 - **PageBroker restart:** A Fill task that was running ends in the same way.
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
   Nodes, cache status objects, and tasks again and continues. Until then,
@@ -413,16 +418,16 @@ scans the disk at other times.
   last content. The coordinator deletes the object, and its tasks with it,
   when the Node object is deleted.
 - **Full disk:** A fill that cannot write fails and counts as an attempt.
-- **Copy deleted by hand:** The copy stays listed as `Ready` until the agent
-  starts, or until a restore on the node finds no copy. The agent then sets
-  the copy to `Pending`, and the node fills it again while a policy selects
-  it. Deleting a copy by hand is not a supported way to remove it. Change
-  the policy or the node labels.
+- **Copy deleted by hand:** The copy stays listed as `Ready`. A restore on
+  the node that finds no copy reads the snapshot store, and the agent emits
+  a `CopyMissing` event. To fill the copy again, the administrator deletes
+  the cache status object of the node. Deleting a copy by hand is not a
+  supported way to remove it. Change the policy or the node labels.
 
 ### API
 
 The public additions are three kinds, three Helm values, permissions, and
-three events. All three kinds are in `nvidia.com/v1alpha1` and are
+four events. All three kinds are in `nvidia.com/v1alpha1` and are
 cluster-scoped. Existing kinds do not change.
 
 **`SnapshotCachePolicy`.** Administrators write it. Short name:
@@ -463,8 +468,8 @@ selects one node. A policy can change after it is created.
 
 **`SnapshotNodeCache`.** This is the cache status object. Short name:
 `snapnodecache`. The coordinator creates one for each node that a policy
-selects, with the name of the Node, and writes `spec`. The agent writes
-`status`, through the status subresource. Administrators read it.
+selects, with the name of the Node, and writes both `spec` and `status`.
+Agents and administrators read it.
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -486,29 +491,30 @@ spec:
       contentUID: 9a1d7c42-6e2f-4d0b-8a37-0c5b6e4f2d90
       contentName: snapcontent-9a1d7c42
 status:
-  updatedAt: "2026-11-29T14:00:00Z"
-  used: 346Gi
-  maxSize: 500Gi
+  used: 157Gi
+  maxSize: 300Gi
   snapshots:
     - namespace: team-a
       name: llm-base
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       state: Ready
       size: 157Gi
+      lastTask: node-17-b4q9z
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       state: Pending
-      size: 189Gi
       attempts: 1
       lastFailureTime: "2026-11-29T13:58:00Z"
+      lastTask: node-17-m2c8d
       message: "attempt 1 failed: the snapshot store did not answer"
     - namespace: team-b
       name: llm-warm
       contentUID: 9a1d7c42-6e2f-4d0b-8a37-0c5b6e4f2d90
       state: Failed
       reason: SizeLimit
-      message: "needs 189Gi, 154Gi are free under the limit"
+      lastTask: node-17-k7f3s
+      message: "needs 189Gi, 143Gi are free under the limit"
 ```
 
 | Field | Type | Meaning |
@@ -518,7 +524,6 @@ status:
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The agent reads it to fill the copy. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
-| `status.updatedAt` | time | When the agent last wrote the status. |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
 | `status.snapshots` | list, at most 500 entries | One entry for each copy, with `contentUID` as the key. |
@@ -529,7 +534,8 @@ status:
 | `status.snapshots[].message` | string | The last failure, in words. |
 | `status.snapshots[].attempts` | integer | Failed attempts, 0 to 3. |
 | `status.snapshots[].lastFailureTime` | time | When the last attempt failed. |
-| `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill starts. |
+| `status.snapshots[].size` | quantity | The size of the copy, reported when the fill ends. |
+| `status.snapshots[].lastTask` | string | The name of the last task whose result is recorded here. |
 
 `kubectl get snapshotnodecache` shows the name, `used`, `maxSize`, and the
 age.
@@ -556,6 +562,7 @@ spec:
   contentName: snapcontent-3c9e2b74
   source:
     from: Store
+  maxBytes: 153545080832
 status:
   state: Running
   updatedAt: "2026-11-29T14:00:00Z"
@@ -570,9 +577,11 @@ status:
 | `spec.contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.contentName` | string, required | Name of the `PodSnapshotContent`. |
 | `spec.source.from` | enum, required with `Fill` | Where the copy comes from. The only value is `Store`. |
+| `spec.maxBytes` | integer, required with `Fill` | The free room under the size limit, in bytes. |
 | `status.state` | enum | `Running`, `Succeeded`, or `Failed`. Empty until the agent starts the task. |
 | `status.reason` | enum | Only with `Failed`: `FillFailed`, `Timeout`, `SizeLimit`, or `Interrupted`. |
 | `status.message` | string | The failure, in words. |
+| `status.size` | quantity | Only with `Succeeded` on a Fill task: the size of the copy. |
 | `status.updatedAt` | time | When the agent last wrote the status. |
 
 `kubectl get snapshotcachetask` shows the name, the node, the action, the
@@ -587,6 +596,7 @@ types use these new values:
 | `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | The number of nodes that fill from the snapshot store at the same time. |
 | `storage.nodeCache.fillTimeout` | duration, such as `2h` | `2h` | The longest time for one fill attempt. |
 
+The operator receives `maxSize` too, to work out the free room of a node.
 The values apply only when `storage.nodeCache.enabled` is `true`. The number
 of attempts, the delays, the 500 entries, and the two intervals in
 [Fill Queue](#fill-queue) are fixed.
@@ -600,12 +610,12 @@ except where another group is named:
 
 | ClusterRole | Resource | Verbs |
 | --- | --- | --- |
-| Agent | `snapshotnodecaches` | `get`, `list`, `watch` |
-| Agent | `snapshotnodecaches/status` | `update`, `patch` |
+| Agent | `snapshotnodecaches` | `get` |
 | Agent | `snapshotcachetasks` | `get`, `list`, `watch` |
 | Agent | `snapshotcachetasks/status` | `update`, `patch` |
 | Operator | `snapshotcachepolicies` | `get`, `list`, `watch` |
 | Operator | `snapshotnodecaches` | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` |
+| Operator | `snapshotnodecaches/status` | `update`, `patch` |
 | Operator | `snapshotcachetasks` | `get`, `list`, `watch`, `create`, `delete` |
 | Operator | `nodes` (core group) | `get`, `list`, `watch` |
 
@@ -624,9 +634,10 @@ These security rules apply:
 - **Cache status:** The object names snapshots and their namespaces. Restrict
   read access to it as for `PodSnapshotContent`.
 - **Agent permissions:** Kubernetes permissions apply to a kind, not to one
-  object. Each agent writes only the status of its own node and of its own
-  tasks, but its permissions cover those of all nodes. This limit is
-  accepted. The proposal gives an agent no new permission to read policies,
+  object. Each agent writes only the status of its own tasks, but its
+  permissions cover the tasks of all nodes. This limit is accepted. An
+  agent reads the cache status object of its node only to attach an event
+  to it. The proposal gives an agent no new permission to read policies,
   `PodSnapshot` objects, or Nodes.
 - **File operations:** PageBroker writes only under `.fill/` and
   `artifacts/` in the node cache, and receives identities, not paths. A
@@ -653,19 +664,19 @@ Each selected node stores a full copy: a 189 GB snapshot on 50 nodes uses
 about 9.5 TB of local disk. The S3 download in the measurement reached 4 to
 6.5 GB/s. A fill to the disk is not measured yet.
 
-Each selected node has one cache status object. Its agent writes it when a
-state changes. A task exists only while a fill or a removal runs, and its
-agent writes it once a minute. With the default limit, at most two Fill
+Each selected node has one cache status object. The coordinator writes it
+when a state changes. A task exists only while a fill or a removal runs, and
+its agent writes it once a minute. With the default limit, at most two Fill
 tasks exist at a time.
 
 The coordinator is the only component that watches the policies and all
-snapshots. Each agent adds two watches, on the cache status object and on
-the tasks of its own node.
+snapshots. Each agent adds one watch, on the tasks of its own node.
 
 ### Monitoring
 
-The cache status object of a node shows its copies ([API](#api)). The agent
-also emits these events on the cache status object of its node. Each event
+The cache status object of a node shows its copies ([API](#api)). The
+coordinator emits `CopyReady`, `CopyFailed`, and `CopyRemoved` on the cache
+status object of the node, and the agent emits `CopyMissing`. Each event
 names the `PodSnapshot` and the `PodSnapshotContent` UID. Kubernetes lists
 the events of a cluster-scoped object in the `default` namespace.
 
@@ -674,6 +685,7 @@ the events of a cluster-scoped object in the `default` namespace.
 | `CopyReady` | Normal | A fill ended, and the copy is in the node cache. |
 | `CopyFailed` | Warning | A fill attempt failed or was refused. The message gives the cause and the attempt number. |
 | `CopyRemoved` | Normal | The copy was deleted from the node. |
+| `CopyMissing` | Warning | A restore found no copy for a snapshot that the cache status lists as `Ready`. |
 
 The `RestoreSourceSelected` event of SNEP-1001 gains one reason for reading
 the snapshot store: the copy is being removed.
@@ -728,6 +740,9 @@ for an S3 store:
   hold both what a node should hold and the work in progress. It would need
   rules for one fill at a time and for a fill that stopped. A task holds one
   piece of work and is deleted when the work ends.
+- **The agent writes the cache status:** The object would have two writers,
+  and the agent would need write access to it. A task carries what the
+  agent reports, so the coordinator is the only writer.
 - **One status object for each copy:** It makes each object small. It also
   adds one object for each snapshot on each node. One object for each node
   is enough up to 500 copies on a node, and a task exists for a copy only
