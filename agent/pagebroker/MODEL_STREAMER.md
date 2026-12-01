@@ -126,9 +126,11 @@ set `false` only when the staging volume can hold all of these at once:
 - `stagingBytes`, the budget every staged restore draws from.
 - One page per non-empty file in every checkpoint staged at the same time.
   Admission counts each file's logical size, but the filesystem allocates whole
-  pages. On a default tmpfs the page is `getconf PAGESIZE`; on a tmpfs mounted
-  with `huge=always` it is the huge-page size in
-  `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`.
+  pages. Use the huge-page size in
+  `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` when the tmpfs can get
+  huge pages: it is mounted with `huge=always`, `within_size` or `advise`, or
+  `/sys/kernel/mm/transparent_hugepage/shmem_enabled` is `force`. Otherwise use
+  `getconf PAGESIZE`.
 - Every checkpoint capture that can run on the node at the same time. A capture
   reserves one byte until Commit counts its size, so its CRIU and GPU files are
   outside the budget while they are written.
