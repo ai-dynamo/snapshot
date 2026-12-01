@@ -113,17 +113,13 @@ tests:
       - failedTemplate:
           errorPattern: "activeTransactions must be below pageBroker.maxConcurrentRequests"
 
-  - it: writes path addressing to the store and the environment PageBroker checks it against
+  - it: writes path addressing to the file and the environment PageBroker checks it against
     set:
       storage.s3.addressing: path
     asserts:
       - matchRegex:
-          path: data["storage.yaml"]
-          pattern: '\n  addressing: "path"\n'
-        template: templates/configmap.yaml
-      - notMatchRegex:
           path: data["pagebroker-s3.yaml"]
-          pattern: addressing
+          pattern: '^addressing: "path"\n'
         template: templates/configmap.yaml
       - contains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
@@ -137,8 +133,8 @@ tests:
       storage.s3.addressing: virtual
     asserts:
       - matchRegex:
-          path: data["storage.yaml"]
-          pattern: '\n  addressing: "virtual"\n'
+          path: data["pagebroker-s3.yaml"]
+          pattern: '^addressing: "virtual"\n'
         template: templates/configmap.yaml
       - contains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
@@ -171,18 +167,15 @@ tests:
       - failedTemplate:
           errorPattern: "set storage.s3.allowHttp=true"
 
-  - it: writes allowHTTP on the store for a plain-http endpoint when set
+  - it: writes allowHttp for a plain-http endpoint when set
     template: templates/configmap.yaml
     set:
       storage.s3.endpoint: http://s3.example.com
       storage.s3.allowHttp: true
     asserts:
       - matchRegex:
-          path: data["storage.yaml"]
-          pattern: '\n  allowHTTP: true\n'
-      - notMatchRegex:
           path: data["pagebroker-s3.yaml"]
-          pattern: allowHttp
+          pattern: '^allowHttp: true\n'
 
   - it: mounts the CA bundle into PageBroker and names it in the file and the environment
     set:
