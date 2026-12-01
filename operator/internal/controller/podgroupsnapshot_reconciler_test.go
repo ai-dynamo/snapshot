@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -1464,6 +1465,57 @@ func TestPodGroupSnapshotReconciler_ConfirmsBeforeStartingWork(t *testing.T) {
 
 			assert.Equal(t, groupContentName(group), getGroup(t, r).Status.BoundGroupContentRef.Name)
 			assert.Empty(t, listMemberPodSnapshots(t, r), "deletion after the status write prevents member work")
+		})
+	}
+}
+
+func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name                     string
+		expireDuringConfirmation bool
+		wantCreates              []string
+	}{
+		{name: "during live confirmation", expireDuringConfirmation: true},
+		{name: "during first create", wantCreates: []string{"group-a"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				group := pgGroup("a", "b")
+				group.CreationTimestamp = metav1.NewTime(time.Now())
+				group.Spec.DeadlineSeconds = 1
+				deadline := group.CreationTimestamp.Add(time.Second)
+				r, _ := makePodGroupReconciler(t, pgBoundGroup(group)...)
+				r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && tt.expireDuringConfirmation {
+							require.True(t, time.Now().Before(deadline))
+							time.Sleep(time.Until(deadline) + time.Second)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+				var creates []string
+				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
+							creates = append(creates, obj.GetName())
+							if len(creates) == 1 && !tt.expireDuringConfirmation {
+								require.True(t, time.Now().Before(deadline))
+								time.Sleep(time.Until(deadline) + time.Second)
+							}
+						}
+						return c.Create(ctx, obj, opts...)
+					},
+				})
+
+				result := reconcileGroup(t, r)
+
+				assert.True(t, time.Now().After(deadline), "the injected delay passed the deadline")
+				assert.Positive(t, result.RequeueAfter, "the deadline still needs a fresh read")
+				assert.Less(t, result.RequeueAfter, time.Second, "the follow-up runs promptly")
+				assert.Equal(t, tt.wantCreates, creates)
+				assert.Len(t, listMemberPodSnapshots(t, r), len(tt.wantCreates))
+			})
 		})
 	}
 }
