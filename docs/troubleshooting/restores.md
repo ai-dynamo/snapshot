@@ -208,8 +208,8 @@ placeholder for nsrestore to read. Causes are the same as for the bundle mount.
 ### keeping the connections to the pod group's other members
 
 A member of a pod group keeps its TCP connections to the other members. Before
-CRIU runs, the agent drops the packets of those connections in the restore
-Pod's network namespace. CRIU then restores the member and waits, before any
+CRIU runs, the agent drops the packets of those connections with a filter on
+the restore container's cgroup. CRIU then restores the member and waits, before any
 of its processes runs, until every member has restored its sockets
 (`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
 on for the connections that had it, and lets CRIU continue.
@@ -217,7 +217,7 @@ on for the connections that had it, and lets CRIU continue.
 **Likely causes:**
 
 - Another member failed, or the attempt's deadline passed before every member restored its sockets
-- The agent could not write the hold's nftables table in the Pod's network namespace, for example on a node whose kernel lacks nf_tables
+- The agent could not attach the hold's filter to the restore container's cgroup. The node needs cgroup v2 and Linux 5.9 or newer, and the agent needs `CAP_BPF` and `CAP_NET_ADMIN`
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 
 ```bash
