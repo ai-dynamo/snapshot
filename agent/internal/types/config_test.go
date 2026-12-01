@@ -173,8 +173,8 @@ func TestResolveRestoreRetryLimit(t *testing.T) {
 		want     int
 	}{
 		{"absent keeps retry off", "restore:\n  timeoutSeconds: 60\n", 0},
-		{"a configured limit is honoured", "restore:\n  retryLimit: 4\n", 4},
-		{"a configured zero is honoured", "restore:\n  retryLimit: 0\n", 0},
+		{"a configured limit is honoured", "restore:\n  defaultRetryLimit: 4\n", 4},
+		{"a configured zero is honoured", "restore:\n  defaultRetryLimit: 0\n", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var cfg AgentConfig
@@ -187,12 +187,12 @@ func TestResolveRestoreRetryLimit(t *testing.T) {
 }
 
 func TestRestoreSpecRejectsANegativeRetryLimit(t *testing.T) {
-	if err := (&RestoreSpec{TimeoutSeconds: 60, RetryLimit: ptr.To(-1)}).Validate(); err == nil {
-		t.Error("a negative retryLimit should not validate")
+	if err := (&RestoreSpec{TimeoutSeconds: 60, DefaultRetryLimit: ptr.To(-1)}).Validate(); err == nil {
+		t.Error("a negative defaultRetryLimit should not validate")
 	}
 	for _, limit := range []*int{nil, ptr.To(0), ptr.To(5)} {
-		if err := (&RestoreSpec{TimeoutSeconds: 60, RetryLimit: limit}).Validate(); err != nil {
-			t.Errorf("retryLimit %v should validate, got %v", limit, err)
+		if err := (&RestoreSpec{TimeoutSeconds: 60, DefaultRetryLimit: limit}).Validate(); err != nil {
+			t.Errorf("defaultRetryLimit %v should validate, got %v", limit, err)
 		}
 	}
 }
