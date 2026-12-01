@@ -405,34 +405,6 @@ func TestRunColdStartLosesToSignal(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
 }
 
-// The same, when the request and the signal were both there before the proxy
-// first looked: the signal is already waiting, not delivered during a wait.
-func TestRunColdStartAlreadyThereLosesToWaitingSignal(t *testing.T) {
-	for _, sig := range []syscall.Signal{syscall.SIGTERM, syscall.SIGINT} {
-		t.Run(sig.String(), func(t *testing.T) {
-			f := newColdStartFake(t)
-			f.requestColdStart(t)
-			signals := make(chan os.Signal, 2)
-			// A signal that is not a stop is dropped, not mistaken for one.
-			signals <- syscall.SIGHUP
-			signals <- sig
-
-			code := Run(Config{
-				ControlDir:   f.dir,
-				Args:         []string{"--", "server"},
-				ProcRoot:     "/proc",
-				Signals:      signals,
-				PollInterval: time.Hour,
-				Log:          testr.New(t),
-			})
-
-			assert.Equal(t, 128+int(sig), code)
-			assert.False(t, f.execCalled)
-			assert.NoFileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
-		})
-	}
-}
-
 // The tests above replace exec. This one starts the test binary as the proxy,
 // so the real syscall.Exec and exec.LookPath run. What a fake cannot show is how
 // the operating system answers for a command that is missing, cannot be run, or

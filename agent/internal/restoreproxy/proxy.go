@@ -88,10 +88,12 @@ func Run(cfg Config) int {
 		log.Error(err, "Cannot inspect control directory")
 		return podcontract.RestoreProxyErrorExitCode
 	}
-	if prior.coldStart {
+	// What is here before waiting is a cold start, or a result an earlier
+	// container left.
+	switch {
+	case prior.coldStart:
 		return startCold(cfg)
-	}
-	if done {
+	case done:
 		log.Info("Restore already used by an earlier container; restores are not repeatable", "restore_failed", prior.failed)
 		return podcontract.RestoreNotRepeatableExitCode
 	}
@@ -158,15 +160,9 @@ func Run(cfg Config) int {
 	}
 }
 
-// startCold runs the container's own command in place of the restore, unless
-// the container is already stopping.
+// startCold runs the container's own command in place of the restore.
 func startCold(cfg Config) int {
 	log := cfg.Log
-	// A stop signal that is already waiting wins: nothing is started.
-	if sig := pendingStop(cfg.Signals); sig != 0 {
-		log.Info("Signal before cold start; exiting", "signal", sig.String())
-		return signalExitCode(sig)
-	}
 	argv := containerCommand(cfg.Args)
 	if len(argv) == 0 {
 		log.Error(errors.New("no command after the --"), "Cold start requested, but the container has no command to run")
@@ -185,22 +181,6 @@ func startCold(cfg Config) int {
 	err = execFn(path, argv, os.Environ())
 	log.Error(err, "Cold start: cannot run the command", "command", path)
 	return podcontract.ColdStartExecFailedExitCode
-}
-
-// pendingStop returns a SIGTERM or SIGINT already waiting in signals, or 0. It
-// never blocks. Other signals it reads are dropped: a cold start replaces this
-// process, so there is nothing to forward them to.
-func pendingStop(signals <-chan os.Signal) syscall.Signal {
-	for {
-		select {
-		case s := <-signals:
-			if sig, ok := s.(syscall.Signal); ok && (sig == syscall.SIGTERM || sig == syscall.SIGINT) {
-				return sig
-			}
-		default:
-			return 0
-		}
-	}
 }
 
 // containerCommand returns what follows the first "--" in the proxy's
