@@ -32,7 +32,7 @@ The namespaced binding for one container's snapshot; consumed by restore.
 | `source.podRef.name`       | string   | yes      | Name of the source pod, in the same namespace.                                                                      |
 | `source.podRef.uid`        | string   | no       | UID of the source pod, so the agent dumps that exact pod and not a same-named recreation.                           |
 | `source.podRef.containers` | []string | yes      | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must be a DNS label.                                    |
-| `checkpointRetryLimit`     | int32    | no       | Times a failed checkpoint may be retried, over and above the first attempt, to a maximum of 10. Unset defers to `config.checkpoint.defaultRetryLimit`; an explicit `0` asks for no retry and is not the same as unset. |
+| `checkpointRetryLimit`     | int32    | no       | Maximum retries for a failed standalone checkpoint, up to 10. An unset value uses `config.checkpoint.defaultRetryLimit`. Set `0` to disable retries. |
 | `containers`               | []ContainerSnapshotConfig | no       | Settings for a checkpointed container, by `name`. At most one entry. See [Container settings](#container-settings). |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
 
@@ -58,7 +58,7 @@ when it binds a `PodSnapshot`; callers never create it.
 | `source.podRef`         | PodReference | yes      | The pod to dump (`name` / `uid` / `containers`).                                                                                                                                                                 |
 | `source.nodeName`       | string       | yes      | Node the source pod runs on; selects the node agent that performs the dump.                                                                                                                                      |
 | `storage.storeID`       | string       | no       | Backend-neutral store binding, immutable with the rest of `spec`. When `storage` is present, the ID must be `store-v1-` followed by 64 lowercase hexadecimal characters. Omitted by legacy filesystem producers. |
-| `checkpointRetryLimit`  | int32                     | no       | The `PodSnapshot`'s retry limit, copied here when the content is created. Unset defers to `config.checkpoint.defaultRetryLimit`.                                                          |
+| `checkpointRetryLimit`  | int32                     | no       | The retry limit copied from the `PodSnapshot`. For standalone checkpoints, an unset value uses `config.checkpoint.defaultRetryLimit`.                                                          |
 | `containers`            | []ContainerSnapshotConfig | no       | The `PodSnapshot`'s [container settings](#container-settings), with defaults filled in. Every restore of this checkpoint uses them, even after the `PodSnapshot` or `SnapshotJob` changes or is gone.            |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
 
@@ -191,6 +191,10 @@ checkpointed and restored only with its group. Membership is immutable.
 
 A `PodGroupSnapshot` checkpoints a fixed group of Pods together. Its
 `metadata.name` must be at most 63 characters.
+
+The agent never retries a failed group member dump, regardless of
+`checkpointRetryLimit` or the agent's default. See
+[Failure handling in SNEP-324](https://github.com/ai-dynamo/snapshot/blob/e7eedf3a9d7d87389698f6185d44333b525ac2ec/docs/design/324-multi-pod-snapshot-restore/README.md#failure-handling-and-recovery).
 
 The caller sets these fields in `spec`.
 

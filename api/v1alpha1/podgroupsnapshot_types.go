@@ -84,7 +84,8 @@ func PodGroupMemberSourceMatches(declared PodReference, recorded *PodGroupMember
 // PodGroupMemberTemplate holds a member's container settings. Labels and
 // annotations come from the group's podSnapshotMetadata. The controller also
 // sets the PodSnapshot's name, owner reference, membership, and source with
-// the Pod UID it checked.
+// the Pod UID it checked. CheckpointRetryLimit applies only to standalone
+// checkpoints. The agent makes at most one dump attempt per group member.
 type PodGroupMemberTemplate struct {
 	// Containers holds the settings of the member's checkpointed container,
 	// matched by name to source.podRef.containers.
