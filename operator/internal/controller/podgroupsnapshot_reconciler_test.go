@@ -872,13 +872,13 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 		drainEvents(recorder))
 	restartChecks("committed")
 
-	pgReport(t, r, "a", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
+	pgReport(t, r, "a", []metav1.Condition{pgStarted, ready}, nil)
 	reconcileGroup(t, r)
 	partial := getGroup(t, r).Status
 	assert.Equal(t, int32(1), partial.CheckpointedMembers)
 	assert.Equal(t, int32(2), partial.TotalMembers)
 
-	pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
+	pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, nil)
 	res := reconcileGroup(t, r)
 	assert.Zero(t, res.RequeueAfter, "no deadline requeue once every member is final")
 	got = getGroup(t, r)
@@ -934,7 +934,7 @@ func TestPodGroupSnapshotReconciler_DoesNotRecreateLostRecord(t *testing.T) {
 	r, recorder := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
-	pgReport(t, r, "a", []metav1.Condition{pgReady}, []metav1.Condition{pgReady})
+	pgReport(t, r, "a", []metav1.Condition{pgReady}, nil)
 	reconcileGroup(t, r)
 	assert.True(t, meta.IsStatusConditionTrue(getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
 	drainEvents(recorder)
@@ -1073,7 +1073,7 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 
 	t.Run("a checkpointed member counts despite its peer failing", func(t *testing.T) {
 		r, _ := setup(t)
-		pgReport(t, r, "a", []metav1.Condition{pgStarted, pgReady}, []metav1.Condition{pgReady})
+		pgReport(t, r, "a", []metav1.Condition{pgStarted, pgReady}, nil)
 		reconcileGroup(t, r)
 
 		got := getGroup(t, r)
@@ -1210,11 +1210,13 @@ func TestPodGroupSnapshotReconciler_Deletion(t *testing.T) {
 			assert.Nil(t, groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed))
 
 			first := []metav1.Condition{pgStarted, ready}
+			var snapConditions []metav1.Condition
 			if !succeeds {
 				first = []metav1.Condition{pgStarted, pgFailed("CriuDumpFailed")}
+				snapConditions = first
 			}
-			pgReport(t, r, "a", first, first)
-			pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
+			pgReport(t, r, "a", first, snapConditions)
+			pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, nil)
 			reconcileGroup(t, r)
 
 			got := getGroup(t, r)
@@ -1258,8 +1260,8 @@ func TestPodGroupSnapshotReconciler_Deletion(t *testing.T) {
 		assert.Len(t, listMemberPodSnapshots(t, r), 2, "nothing is created or removed")
 
 		t.Run("released once Ready", func(t *testing.T) {
-			pgReport(t, r, "a", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
-			pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, []metav1.Condition{ready})
+			pgReport(t, r, "a", []metav1.Condition{pgStarted, ready}, nil)
+			pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, nil)
 			reconcileGroup(t, r)
 			assert.True(t, gone(t, r))
 		})
@@ -1607,7 +1609,7 @@ func TestPodGroupSnapshotReconciler_RetriesWhenANameIsTaken(t *testing.T) {
 
 func TestPodGroupSnapshotReconciler_BindingsRequireRecordedChild(t *testing.T) {
 	group := pgGroup("a")
-	objs := append(pgBoundGroup(group), pgMemberObjects(group, 0, []metav1.Condition{pgReady}, []metav1.Condition{pgReady})...)
+	objs := append(pgBoundGroup(group), pgMemberObjects(group, 0, nil, []metav1.Condition{pgReady})...)
 	r, _ := makePodGroupReconciler(t, objs...)
 
 	reconcileGroup(t, r)
@@ -1859,7 +1861,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsTheDeadline(t *testing.T) {
 	r, recorder := makeLaggingPodGroupReconciler(t,
 		pgObjects(pgBoundGroup(group), pgMemberObjects(group, 0, nil, started), pgMemberObjects(group, 1, nil, started)),
 		pgObjects(pgBoundGroup(group),
-			pgMemberObjects(group, 0, []metav1.Condition{pgReady}, []metav1.Condition{pgStarted, pgReady}),
+			pgMemberObjects(group, 0, nil, []metav1.Condition{pgStarted, pgReady}),
 			pgMemberObjects(group, 1, nil, started)),
 	)
 
@@ -1875,6 +1877,32 @@ func TestPodGroupSnapshotReconciler_ConfirmsTheDeadline(t *testing.T) {
 	require.NotNil(t, failed)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, failed.Reason)
 	assert.Equal(t, []string{"Warning DeadlineExceeded " + failed.Message}, drainEvents(recorder))
+}
+
+func TestPodGroupSnapshotReconciler_ReadyContentCompletesGroupAtDeadline(t *testing.T) {
+	group := pgGroupPastDeadline(pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing))
+	objs := pgBoundGroup(group)
+	objs[1].(*snapshotv1alpha1.PodGroupSnapshotContent).Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+		ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: "content-a", UID: "content-uid-a"},
+	}}
+	objs = append(objs, pgMemberObjects(group, 0, nil, []metav1.Condition{pgStarted, pgReady})...)
+	r, _ := makePodGroupReconciler(t, objs...)
+
+	reconcileGroup(t, r)
+
+	got := getGroup(t, r)
+	require.Len(t, got.Status.Members, 1)
+	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, got.Status.Members[0].Phase)
+	assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
+	record := getGroupContent(t, r)
+	ready := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionTrue, ready.Status)
+	gotReady := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionReady)
+	require.NotNil(t, gotReady)
+	assert.Equal(t, ready.Status, gotReady.Status)
+	assert.Equal(t, ready.Reason, gotReady.Reason)
+	assert.Equal(t, ready.Message, gotReady.Message)
 }
 
 // TestPodGroupSnapshotReconciler_ConfirmsAMemberOfAFailedGroup: the group
@@ -1897,7 +1925,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsAMemberOfAFailedGroup(t *testing.T) 
 	r, recorder := makeLaggingPodGroupReconciler(t,
 		pgObjects(pgBoundGroup(group), failedA, pgMemberObjects(group, 1, nil, []metav1.Condition{pgStarted})),
 		pgObjects(pgBoundGroup(group), failedA,
-			pgMemberObjects(group, 1, []metav1.Condition{pgReady}, []metav1.Condition{pgStarted, pgReady})),
+			pgMemberObjects(group, 1, nil, []metav1.Condition{pgStarted, pgReady})),
 	)
 
 	reconcileGroup(t, r)
