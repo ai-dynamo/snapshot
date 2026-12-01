@@ -321,6 +321,8 @@ When the receiving application calls `cuMemImportFromShareableHandle`, its shim 
 The shim keeps the other end of the pair, which reports a hangup once the application has closed every copy of the virtual shareable FD.
 Its peer thread watches these ends, so a released export ends as soon as the last copy closes.
 Like a CUDA export FD, an open virtual shareable FD keeps the backing importable after the creator releases its own handles and mappings, while the creator process runs.
+The virtual shareable FD is close-on-exec, and `fstat` reports it as a socket.
+A `shutdown` of both directions of the FD reports the same hangup as the last close, so the shim then treats the FD as closed.
 
 ```mermaid
 sequenceDiagram
@@ -341,8 +343,9 @@ sequenceDiagram
 
 The shim gives each tracked allocation a random 128-bit ID and pairs it with the creator's PID in the container's PID namespace.
 This allocation reference remains stable across checkpoint and restore.
-A legacy IPC handle for an imported allocation preserves this reference.
-Like CUDA, `cuMemExportToShareableHandle` refuses an imported allocation or multicast object.
+A [legacy IPC handle](#ipc-and-mapping-lifetime) carries the same reference.
+Like CUDA, `cuMemExportToShareableHandle` refuses an imported allocation or multicast object, with `CUDA_ERROR_INVALID_VALUE`.
+`cuIpcGetMemHandle` refuses a pointer that `cuIpcOpenMemHandle` returned, with the same error.
 The [appendix](#handle-and-state-formats) specifies the handle encodings.
 
 A reply to a unicast export request includes the full backing size and the CUDA location where the creator allocated it.
@@ -351,6 +354,8 @@ The importer queries `cuMemGetAllocationPropertiesFromHandle` and records its ow
 Tracked sharing uses `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` or [`CU_MEM_HANDLE_TYPE_FABRIC`](#fabric-handles), one handle type per allocation, with pinned DEVICE or HOST_NUMA backing for unicast allocations.
 Multicast objects must also enable exactly one of these exports.
 Imports from processes without CuInterpose must be released, together with their mappings, before checkpoint because the shim cannot reconstruct those external sharing relationships.
+The shim does not track a multicast object that a process imported that way.
+`cuMulticastAddDevice`, the bind calls, and `cuMulticastUnbind` return `CUDA_ERROR_NOT_SUPPORTED` for its handle.
 
 #### Fabric handles
 
@@ -362,6 +367,8 @@ Across nodes, only the agent or the coordination session could answer that looku
 Real handles keep runtime imports in the driver, and restore translates old handles through the table of replacements described below.
 
 The shim records every FABRIC handle that a process exports or imports, and the handle joins each importer to its creator.
+It asks the driver for a handle at the first export of an allocation or multicast object, and returns that recorded handle for every later export.
+This relies on CUDA returning the same handle for every export of one object.
 A handle does not name the process that created its memory.
 The importer therefore records the import under creator PID 0, which is never a process, and an allocation ID derived from the handle.
 It cannot observe the allocation's size or a multicast object's properties, so it records size 0 and empty multicast properties.
@@ -378,8 +385,14 @@ An import of unknown kind appears in its process's records only as an import rec
 
 During restore, each creator exports a new handle for its recreated backing or multicast object and returns the old and new handles to the coordinator.
 Each importer then imports the new handle that replaces the one it recorded, wherever the creator runs.
+Every process of the group receives the table of replacements, whether or not it imports any of the handles.
 Each process keeps every replacement that it receives or exports, and maps a handle replaced in several restores to its newest replacement.
-An import translates its handle through that table first, so a handle that the application kept from before the checkpoint imports the restored memory.
+The table gains one entry for each replaced handle at every restore, and the shim never removes an entry.
+An import translates its handle through that table first.
+A restored process can therefore import a handle from before the checkpoint, whether or not it held that import at the checkpoint, and it gets the restored memory.
+Only the processes that went through the restore hold the table.
+A process that starts after the restore, or runs outside the group, passes a handle from before the checkpoint to the driver unchanged.
+It needs a handle that a creator exported after the restore, which is the new handle, with other bytes than the handle before the checkpoint.
 Restoring a FABRIC import needs a newer CUDA user-mode driver, listed in [FABRIC Memory Sharing](../../get-started/prerequisites.md#fabric-memory-sharing).
 
 #### Creator and checkpoint holder
@@ -409,6 +422,7 @@ It resolves each [FABRIC import](#fabric-handles) to the process that exported t
 A multicast team can therefore have devices in several Pods.
 POSIX sharing cannot cross Pods, because a POSIX import names its creator by PID in the importer's own namespace.
 The coordinator refuses a FABRIC import whose creator is not in the group, no longer holds the allocation, or exported another kind.
+It validates only the records of the group's processes, so it does not detect a process outside the group that imported the group's FABRIC memory, as [FABRIC handle sharing](#fabric-handle-sharing) describes.
 An import of unknown kind takes its creator's kind, so preparation inspects before `BEGIN_CHECKPOINT`, which carries those kinds to each process.
 A coordinator started without a session runs its Pod alone, as a group of one, so FABRIC sharing between the processes of its one container checkpoints and restores, and a Pod that imports FABRIC memory from another Pod is refused at inspection, before anything changes.
 
@@ -712,6 +726,8 @@ Because resources can still change after inspection, the coordinator validates t
 
 `BEGIN_CHECKPOINT` requires an active process with no outstanding driver calls that temporarily released the state lock.
 It prevents changes to tracked resources before returning the process's records.
+From then until `RESTORE_MULTICAST_BINDINGS` completes, every intercepted CUDA call in the process returns `CUDA_ERROR_NOT_READY`.
+No request returns a process from checkpoint mode to the active phase.
 `PREPARE_MULTICAST` removes exports, mappings, bindings, and multicast handles.
 After the carriers hold the shared bytes, `PREPARE_UNICAST` waits for pending file-descriptor sends to peers to finish.
 It then removes shared exports and mappings and releases shared driver handles.
@@ -773,7 +789,8 @@ CRIU also restores namespace PIDs, shim records, and host carriers.
 `RESTORE_UNICAST` reconnects the other holders to that same backing at their original addresses.
 For each reconstruction phase, the coordinator sends requests across the group and waits for every participant's reply before advancing.
 Creators of FABRIC memory return the new handles that replace their recorded ones in `LOAD_ALLOCATIONS` and `RESTORE_MULTICAST_CREATORS`.
-The coordinator keeps a table of old and new handles and sends it with every later phase, and the final comparison applies the table to the captured records.
+The coordinator keeps a table of old and new handles and sends it with `RESTORE_UNICAST` and `RESTORE_MULTICAST_IMPORTERS`.
+The final comparison applies the table to the captured records.
 
 Multicast reconstruction requires four separate group barriers:
 
@@ -1152,6 +1169,7 @@ Read-only inspection is different because it leaves the source workload unchange
 Preparation starts with such an inspection, so a preparation that fails before it starts a `BEGIN_CHECKPOINT` exchange with any process has changed nothing either.
 The coordinator then exits with status 3, and the agent fails the capture and leaves the source workload running.
 From the first `BEGIN_CHECKPOINT` exchange on, the agent terminates the source workload if preparation fails, a reply is lost, or a signal ends the coordinator.
+This includes a `BEGIN_CHECKPOINT` that the first process refuses, although no process has changed by then.
 Callers that run the coordinator directly must enforce the same rule.
 
 An application operation can return an ordinary driver error when it has not irreversibly changed tracked state.
@@ -1202,6 +1220,9 @@ If `cuinterpose.pids` is explicitly empty, restore needs no coordinator state fi
 Checkpoints captured without CuInterpose omit the `cuinterpose` entry.
 
 The coordinator reports successful preparation only after durably publishing `cuinterpose.state` without replacing an existing file.
+It encodes the file when preparation ends, after the processes released their shared memory.
+A Pod whose records exceed the 32 MiB limit of the [state format](#handle-and-state-formats) fails there with `message exceeds size limit`, and its source cannot resume.
+Each process checks only its own records against that limit before it enters checkpoint mode.
 On restore, it requires the captured participant PID set and verifies that reconstructed resource records match the checkpoint.
 
 CRIU restores the shim's in-memory state, so both libraries must be available at their original paths with the SHA-256 hashes recorded in the manifest.
