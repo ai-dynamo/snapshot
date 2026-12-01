@@ -16,3 +16,38 @@ tests:
             apiGroups: [""]
             resources: ["pods/status"]
             verbs: ["patch"]
+
+  - it: allows the agent to read pod group resources when enabled
+    set:
+      podGroups.enabled: true
+      rbac.create: true
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+            verbs: ["get", "list", "watch"]
+
+  - it: omits group read access by default
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+            verbs: ["get", "list", "watch"]
+
+  - it: omits the agent roles when creating RBAC is disabled
+    set:
+      podGroups.enabled: true
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 0
