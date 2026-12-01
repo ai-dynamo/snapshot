@@ -189,7 +189,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores/status"]
-            verbs: ["get", "update", "patch"]
+            verbs: ["patch"]
       - contains:
           path: rules
           content:
