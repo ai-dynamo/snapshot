@@ -29,8 +29,9 @@ func TestReconcileFailsWhatItEnsures(t *testing.T) {
 	g := newSnapshot("snapshot-uid", "a", "b")
 	g.CreationTimestamp = metav1.Now()
 	g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{
-		{ID: "a", NodeName: node, PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-a", UID: "podsnapshot-a"}},
-		{ID: "b", Rank: 1, NodeName: node, Phase: v1alpha1.CheckpointPhaseFailed,
+		{ID: "a", SourcePod: newSourcePod("a", node),
+			PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-a", UID: "podsnapshot-a"}},
+		{ID: "b", Rank: 1, SourcePod: newSourcePod("b", node), Phase: v1alpha1.CheckpointPhaseFailed,
 			Reason: v1alpha1.ReasonPodSnapshotDeleted},
 	}
 	coord := coordinatortest.Start(t)

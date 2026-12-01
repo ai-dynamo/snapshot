@@ -68,7 +68,11 @@ func captureAttempt(group *v1alpha1.PodGroupSnapshot) attempt {
 	everyFinal := true
 	for rank, m := range group.Spec.Members {
 		status := statuses[m.ID]
-		a.add(m.ID, rank, status.NodeName)
+		node := ""
+		if status.SourcePod != nil {
+			node = status.SourcePod.NodeName
+		}
+		a.add(m.ID, rank, node)
 		a.memberWork = a.memberWork || status.PodSnapshot != nil
 		everyFinal = everyFinal &&
 			(status.Phase == v1alpha1.CheckpointPhaseCheckpointed || status.Phase == v1alpha1.CheckpointPhaseFailed)

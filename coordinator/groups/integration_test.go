@@ -185,7 +185,7 @@ func createCapture(t *testing.T, members []member, pinned, finalizer bool) *v1al
 	}
 	require.NoError(t, k8s.Create(ctx, g))
 	for rank, m := range members {
-		status := v1alpha1.PodGroupSnapshotMemberStatus{ID: m.id, Rank: int32(rank), NodeName: m.node,
+		status := v1alpha1.PodGroupSnapshotMemberStatus{ID: m.id, Rank: int32(rank), SourcePod: newSourcePod(m.id, m.node),
 			Phase: v1alpha1.CheckpointPhaseCheckpointing}
 		if pinned {
 			status.PodSnapshot = &v1alpha1.ObjectIdentity{Name: g.Name + "-" + m.id,
@@ -392,7 +392,7 @@ func TestSessionNode(t *testing.T) {
 		g := createCapture(t, []member{{"a", ""}, {"b", names[1]}}, true, false)
 		hosts[0].awaitSeen(t, g.UID, func(a *attempt) bool { return a.memberWork })
 		hosts[0].requireNotHeld(t, g.UID)
-		g.Status.Members[0].NodeName = names[0]
+		g.Status.Members[0].SourcePod = newSourcePod("a", names[0])
 		require.NoError(t, k8s.Status().Update(within(t), g))
 		hosts[0].awaitHeld(t, g.UID, true)
 		hosts[1].requireNotHeld(t, g.UID)

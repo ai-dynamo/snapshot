@@ -50,6 +50,17 @@ func newRestore(snapshot *v1alpha1.PodGroupSnapshot, ids ...string) *v1alpha1.Po
 	return r
 }
 
+// newSourcePod returns a member's source pin once its node has been recorded.
+func newSourcePod(id, node string) *v1alpha1.PodGroupMemberSourcePod {
+	if node == "" {
+		return nil
+	}
+	return &v1alpha1.PodGroupMemberSourcePod{
+		ObjectIdentity: v1alpha1.ObjectIdentity{Name: "pod-" + id, UID: types.UID("pod-uid-" + id)},
+		NodeName:       node,
+	}
+}
+
 // failed is a Failed condition that is True.
 var failed = []metav1.Condition{{Type: v1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue,
 	Reason: v1alpha1.PodGroupReasonMemberFailed}}
@@ -60,8 +71,9 @@ func TestCaptureAttempt(t *testing.T) {
 	t.Run("ranks, nodes and deadline", func(t *testing.T) {
 		g := newSnapshot("snapshot-uid", "b", "a", "c")
 		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{
-			{ID: "a", Rank: 1, NodeName: "node-a"},
-			{ID: "b", Rank: 0, NodeName: "node-b"},
+			{ID: "a", Rank: 1, SourcePod: newSourcePod("a", "node-a")},
+			{ID: "b", Rank: 0, SourcePod: newSourcePod("b", "node-b")},
+			{ID: "c", Rank: 2},
 		}
 		a := captureAttempt(g)
 		assert.Equal(t, types.UID("snapshot-uid"), a.spec.UID)
@@ -69,7 +81,7 @@ func TestCaptureAttempt(t *testing.T) {
 			"a capture's ranks are its spec order")
 		assert.Equal(t, created.Add(10*time.Minute), a.spec.Deadline)
 		assert.Equal(t, map[string]string{"a": "node-a", "b": "node-b", "c": ""}, a.nodes,
-			"a member with no status yet has no node")
+			"a member with no source pin yet has no node")
 		assert.Equal(t, "node-b", a.sessionNode)
 		assert.True(t, a.ensurable)
 		assert.False(t, a.memberWork)
@@ -79,15 +91,16 @@ func TestCaptureAttempt(t *testing.T) {
 
 	t.Run("the rank-0 member's node is not known yet", func(t *testing.T) {
 		g := newSnapshot("snapshot-uid", "a", "b")
-		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "b", Rank: 1, NodeName: "node-b"}}
+		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "b", Rank: 1, SourcePod: newSourcePod("b", "node-b")}}
 		assert.Empty(t, captureAttempt(g).sessionNode)
 	})
 
 	t.Run("member work exists once a member PodSnapshot is pinned", func(t *testing.T) {
 		g := newSnapshot("snapshot-uid", "a", "b")
 		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{
-			{ID: "a", NodeName: "node-a"},
-			{ID: "b", Rank: 1, NodeName: "node-b", PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-b", UID: "ps"}},
+			{ID: "a", SourcePod: newSourcePod("a", "node-a")},
+			{ID: "b", Rank: 1, SourcePod: newSourcePod("b", "node-b"),
+				PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-b", UID: "ps"}},
 		}
 		assert.True(t, captureAttempt(g).memberWork)
 	})

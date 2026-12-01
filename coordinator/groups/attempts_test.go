@@ -50,7 +50,7 @@ func assertAttempt(t *testing.T, want attempt, got *attempt) {
 func TestAttempts(t *testing.T) {
 	ctx := context.Background()
 	snapshot := newSnapshot("snapshot-uid", "a", "b")
-	snapshot.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "a", NodeName: "node-a"}}
+	snapshot.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "a", SourcePod: newSourcePod("a", "node-a")}}
 	restore := newRestore(snapshot, "b", "a")
 	restore.Status.Members = []v1alpha1.PodGroupRestoreMemberStatus{{ID: "b", NodeName: "node-b"}}
 	as := fakeAttempts(t, snapshot, restore)
