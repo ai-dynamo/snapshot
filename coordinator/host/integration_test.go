@@ -457,8 +457,11 @@ func (k *cluster) grantRBAC(t *testing.T) {
 	_, err := k.admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "snapshot-coordinator"},
 		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{"nvidia.com"}, Resources: []string{"podgroupsnapshots", "podgrouprestores"},
-				Verbs: []string{"get", "list", "watch"}},
+			{
+				APIGroups: []string{"nvidia.com"},
+				Resources: []string{"podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
 			{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"},
 				Verbs: []string{"create"}},
 		},
