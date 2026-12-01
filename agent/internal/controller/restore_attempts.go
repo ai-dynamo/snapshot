@@ -11,6 +11,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -32,14 +33,14 @@ func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 	value, _ := w.attemptSeeds.LoadOrStore(pod.UID, &attemptSeed{})
 	seed := value.(*attemptSeed)
 	seed.once.Do(func() {
-		status, found, err := podcontract.RestoreRetryStatusFromAnnotations(pod.Annotations)
+		status, found, err := types.RestoreRetryStatusFromAnnotations(pod.Annotations)
 		if err != nil {
 			seed.err = err
 			return
 		}
 		if found {
 			// Counted as written, so a write that leaves no records still removes it.
-			w.retryStatusWritten.Store(pod.UID, retryStatusDigest(pod.Annotations[podcontract.RestoreRetryStatusAnnotation]))
+			w.retryStatusWritten.Store(pod.UID, retryStatusDigest(pod.Annotations[types.RestoreRetryStatusAnnotation]))
 		}
 		for container, entry := range status {
 			if entry.PodUID != pod.UID {
@@ -47,7 +48,7 @@ func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 			}
 			if entry.ContainerID == "" {
 				seed.err = fmt.Errorf("%s entry for container %q has no container ID",
-					podcontract.RestoreRetryStatusAnnotation, container)
+					types.RestoreRetryStatusAnnotation, container)
 				return
 			}
 			w.restoreAttemptRecords.LoadOrStore(restoreContainerKey(pod.UID, container), entry)
@@ -58,7 +59,7 @@ func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 
 // loadAttempts returns the destination's attempt record, and false when it
 // has none yet.
-func (op *restoreOperation) loadAttempts() (*podcontract.ContainerRetryStatus, bool, error) {
+func (op *restoreOperation) loadAttempts() (*types.ContainerRetryStatus, bool, error) {
 	if err := op.controller.seedAttempts(op.pod); err != nil {
 		return nil, false, err
 	}
@@ -66,13 +67,13 @@ func (op *restoreOperation) loadAttempts() (*podcontract.ContainerRetryStatus, b
 	if !found {
 		return nil, false, nil
 	}
-	record := value.(podcontract.ContainerRetryStatus)
+	record := value.(types.ContainerRetryStatus)
 	return &record, true, nil
 }
 
 // storeAttempts keeps the destination's record and queues the Pod's retry
 // status annotation for a write, which runs outside the restore.
-func (op *restoreOperation) storeAttempts(record *podcontract.ContainerRetryStatus) {
+func (op *restoreOperation) storeAttempts(record *types.ContainerRetryStatus) {
 	op.controller.restoreAttemptRecords.Store(restoreContainerKey(op.pod.UID, op.destination), *record)
 	op.controller.queueRetryStatus(op.pod)
 }
@@ -88,7 +89,7 @@ func (op *restoreOperation) storeAttempts(record *podcontract.ContainerRetryStat
 // since one agent never runs two passes of a Pod at once. The attempt runs
 // again within the same deadline and keeps its number, as an agent restart
 // always repeated it.
-func (op *restoreOperation) startAttempt(ctx context.Context) (*podcontract.ContainerRetryStatus, error) {
+func (op *restoreOperation) startAttempt(ctx context.Context) (*types.ContainerRetryStatus, error) {
 	now := op.controller.nowFn()
 	limit, err := op.retryLimit()
 	if err != nil {
@@ -132,8 +133,8 @@ func (op *restoreOperation) startAttempt(ctx context.Context) (*podcontract.Cont
 
 // firstAttempt is attempt 1 of a restore, with the limit and the deadline
 // that ends every attempt.
-func (op *restoreOperation) firstAttempt(limit int, now time.Time) *podcontract.ContainerRetryStatus {
-	record := &podcontract.ContainerRetryStatus{
+func (op *restoreOperation) firstAttempt(limit int, now time.Time) *types.ContainerRetryStatus {
+	record := &types.ContainerRetryStatus{
 		Attempt:     1,
 		RetryLimit:  limit,
 		ContainerID: op.containerID,
@@ -147,7 +148,7 @@ func (op *restoreOperation) firstAttempt(limit int, now time.Time) *podcontract.
 
 // announceAttempt emits RestoreRequested for every attempt that starts. A
 // restore that allows retries names the attempt in it.
-func (op *restoreOperation) announceAttempt(ctx context.Context, record *podcontract.ContainerRetryStatus) {
+func (op *restoreOperation) announceAttempt(ctx context.Context, record *types.ContainerRetryStatus) {
 	keysAndValues := []any{
 		"content_uid", op.artifact.ContentUID,
 		"source_container", op.artifact.SourceContainerName,
