@@ -6,6 +6,7 @@ package executor
 import (
 	"context"
 	"errors"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -133,3 +134,15 @@ func TestKeptConnectionsStopWhenTheirContextEnds(t *testing.T) {
 		t.Fatal("serve = nil, want an error once its context ended")
 	}
 }
+
+// fakeHold stands in for a cgrouphold.Hold, which only a privileged process can
+// install.
+type fakeHold struct {
+	files []*os.File
+}
+
+func (h *fakeHold) Files() []*os.File { return h.files }
+
+func (h *fakeHold) Dropped() (ingress, egress uint64, err error) { return 3, 5, nil }
+
+func (h *fakeHold) Lift() error { return nil }

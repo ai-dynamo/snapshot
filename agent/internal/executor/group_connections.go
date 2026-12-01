@@ -27,6 +27,7 @@ import (
 
 // connectionHold is a cgrouphold.Hold.
 type connectionHold interface {
+	Files() []*os.File
 	Dropped() (ingress, egress uint64, err error)
 	Lift() error
 }
@@ -63,9 +64,16 @@ var installHoldFunc = func(cgroupPath string, connections []criu.TCPConnection) 
 // The hold is on the cgroup of the restore Pod's container, into which CRIU
 // moves the restored processes before they create their sockets. The agent has
 // the hold's links from the install until its lift, which detaches the
-// programs: in serve once every member has restored its sockets, or in close
-// when the restore failed before that. The hold is not pinned, so the kernel
-// removes it when the agent exits.
+// programs whoever else has the links: in serve once every member has restored
+// its sockets, or in close when the restore failed before that. nsrestore
+// inherits a copy of the links, as does the nsenter that starts it and exits
+// with it, and does nothing with them. They keep the hold in place for as long
+// as nsrestore lives when the agent dies before its lift: nsrestore then gets
+// no answer, aborts the CRIU restore, which ends the restored processes, and
+// exits, and the kernel removes the hold with the last copy. The links are
+// close-on-exec in nsrestore, so CRIU and the restored processes never have
+// them, and the hold is not pinned, so no hold outlasts both the agent and
+// nsrestore.
 type keptConnections struct {
 	log     logr.Logger
 	attempt string
@@ -185,11 +193,19 @@ func peerSyncSocket() (agent, nsrestore *os.File, err error) {
 	return os.NewFile(uintptr(fds[0]), "peer-sync-agent"), os.NewFile(uintptr(fds[1]), "peer-sync-nsrestore"), nil
 }
 
-// inherit passes nsrestore the peer IPs and its end of the peer sync socket.
+// inherit passes nsrestore the peer IPs, its end of the peer sync socket, and
+// the hold's links.
 func (k *keptConnections) inherit(cmd *exec.Cmd) {
 	cmd.Args = append(cmd.Args, "--peer-ips", k.peers.String(),
 		"--peer-sync-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
 	cmd.ExtraFiles = append(cmd.ExtraFiles, k.nsrestore)
+	if k.hold == nil {
+		return
+	}
+	for _, link := range k.hold.Files() {
+		cmd.Args = append(cmd.Args, "--hold-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
+		cmd.ExtraFiles = append(cmd.ExtraFiles, link)
+	}
 }
 
 // serve waits for nsrestore to report its restored sockets, then for every
