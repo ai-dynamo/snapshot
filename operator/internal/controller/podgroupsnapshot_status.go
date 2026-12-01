@@ -10,7 +10,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -25,10 +24,8 @@ type podGroupMemberObservation struct {
 	// content is the member's content. An existing binding selects it by
 	// name and UID. Before binding, it must point back to the PodSnapshot.
 	content *snapshotv1alpha1.PodSnapshotContent
-	// nodeName is the node the member's source Pod runs on, when known.
-	nodeName string
-	// sourceUID is the source Pod that admission checked.
-	sourceUID types.UID
+	// sourcePod is the Pod and node that admission checked.
+	sourcePod *snapshotv1alpha1.PodGroupMemberSourcePod
 	// podSnapshotDeleted is true when the observation found the member's
 	// pinned PodSnapshot gone, or replaced by another object, while the member
 	// was unfinished. It fails the member for good, so Reconcile records it
@@ -99,8 +96,8 @@ var podGroupSnapshotKind = podGroupKind{
 //	Pending        otherwise
 //
 // Checkpointed and Failed are final, and podSnapshot and startedAt
-// are write-once: the API server refuses to change them, so they carry over and
-// are only ever filled in. startedAt is the lastTransitionTime of the content's
+// are write-once. sourcePod is recorded with the group content binding and
+// carried forward. startedAt is the lastTransitionTime of the content's
 // Started condition, copied whenever it is seen, even on a member that is
 // already Failed, since a member can fail before the operator ever sees it
 // Checkpointing. Phases never move back, because Checkpointing and Admitted
@@ -165,6 +162,20 @@ func derivePodGroupSnapshotStatus(
 	return *next
 }
 
+// bindPodGroupSnapshotContent records the capture's content and every source
+// Pod checked by admission in one status.
+func bindPodGroupSnapshotContent(
+	status snapshotv1alpha1.PodGroupSnapshotStatus, observed podGroupSnapshotObservation,
+) snapshotv1alpha1.PodGroupSnapshotStatus {
+	bound := status.DeepCopy()
+	record := observed.groupContent
+	bound.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
+	for rank := range bound.Members {
+		bound.Members[rank].SourcePod = observed.member(rank).sourcePod.DeepCopy()
+	}
+	return *bound
+}
+
 // podGroupSnapshotChangeIsIrreversible reports whether recording derived over
 // the persisted status of a PodGroupSnapshot would make an irreversible
 // decision (see isIrreversiblePodGroupChange). deleting says whether the group
@@ -221,9 +232,6 @@ func deriveMemberStatus(
 		snap, content = nil, nil
 	}
 
-	if m.NodeName == "" {
-		m.NodeName = observed.nodeName
-	}
 	if snap != nil && m.PodSnapshot == nil {
 		m.PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: snap.Name, UID: snap.UID}
 	}
@@ -276,7 +284,8 @@ func derivePodGroupSnapshotContentStatus(
 	observed podGroupSnapshotObservation, previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time,
 ) *snapshotv1alpha1.PodGroupSnapshotContentStatus {
 	record := observed.groupContent
-	if record == nil || previous.BoundGroupContentName == "" {
+	ref := previous.BoundGroupContentRef
+	if record == nil || ref == nil || record.Name != ref.Name || record.UID != ref.UID {
 		return nil
 	}
 	pins := make(map[string]*snapshotv1alpha1.ObjectIdentity, len(previous.Members))
