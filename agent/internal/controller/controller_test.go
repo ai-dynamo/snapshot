@@ -2009,6 +2009,59 @@ func TestRestoreDestinations(t *testing.T) {
 	})
 }
 
+func TestRestoreDestinationsForGroup(t *testing.T) {
+	pod := restorePod(map[string]string{
+		podcontract.RestoreFromGroupAnnotation:   "pair",
+		podcontract.RestoreGroupLabelsAnnotation: "replica",
+		podcontract.RestoreMemberLabelAnnotation: "member",
+	})
+	pod.Labels = map[string]string{"replica": "1", "member": "worker"}
+	t.Run("explicit map before any claim or snapshot", func(t *testing.T) {
+		target := pod.DeepCopy()
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		w := makeTestController(t, target)
+		got, err := w.RestoreDestinations(t.Context(), target)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"engine"}, got)
+
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine,main=copy"
+		_, err = w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "names 2 destinations")
+
+		delete(target.Labels, "member")
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		_, err = w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "invalid member ID")
+	})
+
+	t.Run("implicit map uses the binding for the member label", func(t *testing.T) {
+		_, content := readySnapshotObjects()
+		groupContent := &snapshotv1alpha1.PodGroupSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: "group-content", UID: "group-content-uid"},
+			Status: snapshotv1alpha1.PodGroupSnapshotContentStatus{
+				Members: []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+					ID: "worker", Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
+				}},
+			},
+		}
+		snapshot := &snapshotv1alpha1.PodGroupSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "pair", Namespace: pod.Namespace},
+			Status: snapshotv1alpha1.PodGroupSnapshotStatus{
+				BoundGroupContentRef: &snapshotv1alpha1.ObjectIdentity{Name: groupContent.Name, UID: groupContent.UID},
+			},
+		}
+		w := makeTestController(t, pod, snapshot, groupContent, content)
+		got, err := w.RestoreDestinations(t.Context(), pod)
+		require.NoError(t, err)
+		assert.Equal(t, content.Spec.Source.PodRef.Containers, got)
+
+		snapshot.Status.BoundGroupContentRef.UID = "replaced"
+		require.NoError(t, w.client.Update(t.Context(), snapshot))
+		_, err = w.RestoreDestinations(t.Context(), pod)
+		require.ErrorContains(t, err, "not replaced")
+	})
+}
+
 func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{

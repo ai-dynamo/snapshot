@@ -785,13 +785,16 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 	return nil
 }
 
-// RestoreDestinations returns the names of the containers a restore Pod
-// restores into. When the Pod carries no container map, the destination is the
-// captured container, which the PodSnapshot's spec names. That spec is set at
-// creation and immutable, so this works while the snapshot is still being
-// taken. It checks nothing else: the restore itself still runs the full
-// preflight, including the bound PodSnapshotContent.
+// RestoreDestinations resolves the NRI callback's destinations. A group Pod
+// can resolve its destination as soon as it declares a restore.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
+	if _, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; declared {
+		mapping, err := w.resolveDeclaredGroupMapping(ctx, pod)
+		if err != nil {
+			return nil, err
+		}
+		return []string{mapping.Destination}, nil
+	}
 	source := ""
 	if _, mapped := pod.Annotations[podcontract.RestoreContainerMapAnnotation]; !mapped {
 		snapshot, err := w.getPodSnapshotFromPod(ctx, pod)

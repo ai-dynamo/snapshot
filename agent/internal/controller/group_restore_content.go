@@ -1,0 +1,80 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ai-dynamo/snapshot/api/podcontract"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+)
+
+// resolveDeclaredGroupMapping resolves the container while NRI is creating it.
+// The operator claims the Pod and saves its mapping separately.
+func (w *NodeController) resolveDeclaredGroupMapping(ctx context.Context, pod *corev1.Pod) (podcontract.ContainerMapping, error) {
+	decl, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err != nil {
+		return podcontract.ContainerMapping{}, err
+	}
+	if _, explicit := pod.Annotations[podcontract.RestoreContainerMapAnnotation]; explicit {
+		return podcontract.ResolveGroupRestoreMapping(pod.Annotations, "")
+	}
+
+	snapshot := &snapshotv1alpha1.PodGroupSnapshot{}
+	key := client.ObjectKey{Namespace: pod.Namespace, Name: decl.SnapshotName}
+	if err := w.client.Get(ctx, key, snapshot); err != nil {
+		return podcontract.ContainerMapping{}, fmt.Errorf("read PodGroupSnapshot %s: %w", key, err)
+	}
+	if snapshot.Status.BoundGroupContentRef == nil {
+		return podcontract.ContainerMapping{}, fmt.Errorf("PodGroupSnapshot %s has no bound group content", key)
+	}
+	groupContent, err := w.readGroupRestoreContent(ctx, *snapshot.Status.BoundGroupContentRef)
+	if err != nil {
+		return podcontract.ContainerMapping{}, err
+	}
+	content, err := w.readGroupMemberContent(ctx, groupContent, decl.MemberID)
+	if err != nil {
+		return podcontract.ContainerMapping{}, err
+	}
+	source, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	if err != nil {
+		return podcontract.ContainerMapping{}, err
+	}
+	return podcontract.ResolveGroupRestoreMapping(pod.Annotations, source)
+}
+
+// readGroupRestoreContent follows a name and UID to the captured group record.
+func (w *NodeController) readGroupRestoreContent(ctx context.Context, ref snapshotv1alpha1.ObjectIdentity) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
+	content := &snapshotv1alpha1.PodGroupSnapshotContent{}
+	if err := w.client.Get(ctx, client.ObjectKey{Name: ref.Name}, content); err != nil {
+		return nil, fmt.Errorf("read PodGroupSnapshotContent %s: %w", ref.Name, err)
+	}
+	if content.UID != ref.UID {
+		return nil, fmt.Errorf("PodGroupSnapshotContent %s has UID %s, not %s", ref.Name, content.UID, ref.UID)
+	}
+	return content, nil
+}
+
+// readGroupMemberContent follows the captured group's binding for one member.
+func (w *NodeController) readGroupMemberContent(ctx context.Context, groupContent *snapshotv1alpha1.PodGroupSnapshotContent, id string) (*snapshotv1alpha1.PodSnapshotContent, error) {
+	for _, member := range groupContent.Status.Members {
+		if member.ID != id {
+			continue
+		}
+		content := &snapshotv1alpha1.PodSnapshotContent{}
+		ref := member.Content
+		if err := w.client.Get(ctx, client.ObjectKey{Name: ref.Name}, content); err != nil {
+			return nil, fmt.Errorf("read PodSnapshotContent %s for member %q: %w", ref.Name, id, err)
+		}
+		if content.UID != ref.UID {
+			return nil, fmt.Errorf("PodSnapshotContent %s has UID %s, not %s", ref.Name, content.UID, ref.UID)
+		}
+		return content, nil
+	}
+	return nil, fmt.Errorf("PodGroupSnapshotContent %s has no bound content for member %q", groupContent.Name, id)
+}
