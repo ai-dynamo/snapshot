@@ -1,22 +1,20 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package host runs SNEP-324's Snapshot coordinator in an agent's Pod. Run
-// wires package groups, package agentauth and package server together in a
-// controller-runtime manager, in the order package groups gives, and serves the
-// health endpoint the Pod's probes read. Every agent Pod runs it in a
-// container, non-root with no capabilities, that shares the agent's
-// ServiceAccount and the host's network, PID and IPC namespaces. It serves the
-// sessions of the attempts whose rank-0 member runs on the agent's node.
+// Package host runs SNEP-324's Snapshot coordinator in its own Pod. Run
+// wires package groups, package agentauth, and package server together in a
+// controller-runtime manager and serves the Pod's health endpoint. The
+// coordinator runs as non-root on the Pod network and serves sessions for
+// attempts whose rank-0 member runs on its node.
 //
 // The host needs:
 //
-//   - RBAC: its ServiceAccount, the agents', needs get, list and watch on
-//     PodGroupSnapshots, PodGroupRestores, and PodGroupSnapshotContents,
-//     cluster-wide, and create on TokenReviews. It also reads the API
-//     server's ServiceAccount issuer, which Kubernetes's default
-//     system:service-account-issuer-discovery binding lets every
-//     ServiceAccount do.
+//   - RBAC: the coordinator's own ServiceAccount needs get, list, and watch
+//     on PodGroupSnapshots, PodGroupRestores, and PodGroupSnapshotContents,
+//     cluster-wide, and create on TokenReviews. Kubernetes's default
+//     system:service-account-issuer-discovery binding grants access to the
+//     API server's issuer discovery endpoints. Config.ServiceAccount names
+//     the agents' separate ServiceAccount, whose tokens the coordinator admits.
 //   - Files: tls.crt and tls.key in Config.TLSDir, the client listener's
 //     serving certificate and its key, as the volume of a kubernetes.io/tls
 //     Secret holds them. Run waits for both to exist, as when the Secret
@@ -24,13 +22,11 @@
 //     but not ready meanwhile. A certificate replaced there is served to new
 //     connections without a restart.
 //   - Ports: Config.Port for the agents and Config.HealthPort for the health
-//     endpoint, both on Config.Host, the node's IP, and on no other address.
-//     The agent's Pod uses the host's network, so both are ports on the node,
-//     which a NetworkPolicy may not cover: TLS and the token check guard the
-//     client port. The health endpoint serves /healthz, which is ok while the
-//     process runs, and /readyz, which is ok once the coordinator has ensured
-//     the sessions its node serves and admits clients. Run opens no other
-//     port, and serves no metrics.
+//     endpoint, both on Config.Host, the coordinator Pod's IP. TLS and the
+//     token check guard the client port. The /healthz probe succeeds while
+//     the process runs. The /readyz probe succeeds once the coordinator
+//     has ensured its node's sessions and admits clients. Run opens only
+//     those two ports.
 //   - A writable temporary directory, $TMPDIR or else /tmp: the sessions'
 //     control buckets live in a file store in its snapshot-coordinator
 //     subdirectory, which Config.MaxBytes bounds, and which Run empties when
