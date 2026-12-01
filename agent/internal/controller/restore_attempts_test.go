@@ -19,34 +19,35 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 // putAttempts keeps record in the agent's memory, as it holds a destination's
 // record once an attempt started.
-func putAttempts(w *NodeController, uid ktypes.UID, container string, record podcontract.ContainerRetryStatus) {
+func putAttempts(w *NodeController, uid ktypes.UID, container string, record types.ContainerRetryStatus) {
 	w.restoreAttemptRecords.Store(restoreContainerKey(uid, container), record)
 }
 
 // savedAttempts returns the destination's record in the agent's memory, nil
 // when it has none.
-func savedAttempts(w *NodeController, uid ktypes.UID, container string) *podcontract.ContainerRetryStatus {
+func savedAttempts(w *NodeController, uid ktypes.UID, container string) *types.ContainerRetryStatus {
 	value, ok := w.restoreAttemptRecords.Load(restoreContainerKey(uid, container))
 	if !ok {
 		return nil
 	}
-	record := value.(podcontract.ContainerRetryStatus)
+	record := value.(types.ContainerRetryStatus)
 	return &record
 }
 
 // leaveRetryStatus sets the retry status annotation an earlier agent left on
 // the Pod.
-func leaveRetryStatus(t *testing.T, pod *corev1.Pod, status podcontract.RestoreRetryStatus) {
+func leaveRetryStatus(t *testing.T, pod *corev1.Pod, status types.RestoreRetryStatus) {
 	t.Helper()
-	value, err := podcontract.FormatRestoreRetryStatus(status)
+	value, err := types.FormatRestoreRetryStatus(status)
 	require.NoError(t, err)
-	pod.Annotations[podcontract.RestoreRetryStatusAnnotation] = value
+	pod.Annotations[types.RestoreRetryStatusAnnotation] = value
 }
 
 // attemptHarness runs one restore attempt of the Pod's "main" container.
@@ -61,7 +62,7 @@ type attemptHarness struct {
 	restores int
 	deadline time.Time
 	// seen is the record as the attempt saw it when it started.
-	seen  *podcontract.ContainerRetryStatus
+	seen  *types.ContainerRetryStatus
 	calls []string
 }
 
@@ -116,7 +117,7 @@ func TestRunRestoreSavesTheFirstAttemptBeforeRunningIt(t *testing.T) {
 
 			require.NoError(t, run())
 
-			want := podcontract.ContainerRetryStatus{RetryLimit: tc.wantRetryLimit, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: h.pod.UID}
+			want := types.ContainerRetryStatus{RetryLimit: tc.wantRetryLimit, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: h.pod.UID}
 			require.NotNil(t, h.seen, "the record must be saved before the attempt runs")
 			assert.Equal(t, want, *h.seen)
 			assert.True(t, want.Deadline.Equal(h.deadline), "the attempt's context ends at %s, want the record's %s", h.deadline, want.Deadline)
@@ -141,8 +142,8 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			annotations := map[string]string{
-				podcontract.RestoreFromAnnotation:        "snapshot-a",
-				podcontract.RestoreRetryStatusAnnotation: "not the retry status",
+				podcontract.RestoreFromAnnotation:  "snapshot-a",
+				types.RestoreRetryStatusAnnotation: "not the retry status",
 			}
 			if tc.annotation != "" {
 				annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
@@ -165,7 +166,7 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 func TestRunRestoreRepeatsAnInterruptedAttemptWithinItsDeadline(t *testing.T) {
 	h, run := newAttemptHarness(t, retryLimit("5"), nil)
 	first := h.now.Add(-50 * time.Second).Add(time.Minute)
-	leaveRetryStatus(t, h.pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{
 		"main": {Attempt: 1, RetryLimit: 2, Deadline: first, ContainerID: "ctr-abc", PodUID: h.pod.UID},
 	})
 
@@ -182,14 +183,14 @@ func TestRunRestoreRepeatsAnInterruptedAttemptWithinItsDeadline(t *testing.T) {
 // that Pod's attempts, not this one's.
 func TestRunRestoreIgnoresTheRetryStatusOfAnotherPod(t *testing.T) {
 	h, run := newAttemptHarness(t, retryLimit("2"), nil)
-	leaveRetryStatus(t, h.pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{
 		"main": {Attempt: 3, RetryLimit: 2, Deadline: h.now.Add(-time.Hour), ContainerID: "ctr-abc", PodUID: "another-pod-uid"},
 	})
 
 	require.NoError(t, run())
 
 	require.Equal(t, 1, h.restores)
-	assert.Equal(t, podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: h.pod.UID}, *h.seen)
+	assert.Equal(t, types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: h.pod.UID}, *h.seen)
 }
 
 func TestRunRestoreEndsWhenItsDeadlinePassedBeforeTheAttempt(t *testing.T) {
@@ -199,7 +200,7 @@ func TestRunRestoreEndsWhenItsDeadlinePassedBeforeTheAttempt(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, run := newAttemptHarness(t, retryLimit("2"), nil)
-			putAttempts(h.w, h.pod.UID, "main", podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(-before), ContainerID: "ctr-abc"})
+			putAttempts(h.w, h.pod.UID, "main", types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(-before), ContainerID: "ctr-abc"})
 
 			err := run()
 
@@ -241,7 +242,7 @@ func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
 		value string
 		want  string
 	}{
-		"not JSON":         {value: "attempt=1", want: "parse " + podcontract.RestoreRetryStatusAnnotation},
+		"not JSON":         {value: "attempt=1", want: "parse " + types.RestoreRetryStatusAnnotation},
 		"attempt 0":        {value: `{"main":{"attempt":0,"retryLimit":2}}`, want: "has attempt 0"},
 		"a negative limit": {value: `{"main":{"attempt":1,"retryLimit":-5}}`, want: "retry limit -5"},
 		"no container ID": {
@@ -251,7 +252,7 @@ func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, run := newAttemptHarness(t, retryLimit("2"), nil)
-			h.pod.Annotations[podcontract.RestoreRetryStatusAnnotation] = tc.value
+			h.pod.Annotations[types.RestoreRetryStatusAnnotation] = tc.value
 
 			err := run()
 
@@ -307,19 +308,19 @@ func TestRetryLimit(t *testing.T) {
 }
 
 func TestLoadAttempts(t *testing.T) {
-	inMemory := podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, ContainerID: "ctr-abc", PodUID: "restore-pod-uid"}
-	left := podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 3, ContainerID: "ctr-old", PodUID: "restore-pod-uid"}
+	inMemory := types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, ContainerID: "ctr-abc", PodUID: "restore-pod-uid"}
+	left := types.ContainerRetryStatus{Attempt: 1, RetryLimit: 3, ContainerID: "ctr-old", PodUID: "restore-pod-uid"}
 	for name, tc := range map[string]struct {
-		memory    *podcontract.ContainerRetryStatus
-		status    podcontract.RestoreRetryStatus
-		want      *podcontract.ContainerRetryStatus
+		memory    *types.ContainerRetryStatus
+		status    types.RestoreRetryStatus
+		want      *types.ContainerRetryStatus
 		wantFound bool
 	}{
 		"no record":                  {},
 		"a record in memory":         {memory: &inMemory, want: &inMemory, wantFound: true},
-		"a record the Pod carries":   {status: podcontract.RestoreRetryStatus{"main": left}, want: &left, wantFound: true},
-		"memory over the Pod":        {memory: &inMemory, status: podcontract.RestoreRetryStatus{"main": left}, want: &inMemory, wantFound: true},
-		"another container's record": {status: podcontract.RestoreRetryStatus{"sidecar": left}},
+		"a record the Pod carries":   {status: types.RestoreRetryStatus{"main": left}, want: &left, wantFound: true},
+		"memory over the Pod":        {memory: &inMemory, status: types.RestoreRetryStatus{"main": left}, want: &inMemory, wantFound: true},
+		"another container's record": {status: types.RestoreRetryStatus{"sidecar": left}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			op := newAttemptOperation(t, nil)
@@ -344,7 +345,7 @@ func TestLoadAttempts(t *testing.T) {
 // entries of destinations it has not restored since.
 func TestLoadAttemptsReadsThePodOnce(t *testing.T) {
 	op := newAttemptOperation(t, nil)
-	leaveRetryStatus(t, op.pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, op.pod, types.RestoreRetryStatus{
 		"main":    {Attempt: 2, RetryLimit: 3, ContainerID: "ctr-main", PodUID: op.pod.UID},
 		"sidecar": {Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID},
 	})
@@ -352,97 +353,97 @@ func TestLoadAttemptsReadsThePodOnce(t *testing.T) {
 	_, found, err := op.loadAttempts()
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Equal(t, &podcontract.ContainerRetryStatus{Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID}, savedAttempts(op.controller, op.pod.UID, "sidecar"))
+	assert.Equal(t, &types.ContainerRetryStatus{Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID}, savedAttempts(op.controller, op.pod.UID, "sidecar"))
 
-	op.pod.Annotations[podcontract.RestoreRetryStatusAnnotation] = "not the retry status"
+	op.pod.Annotations[types.RestoreRetryStatusAnnotation] = "not the retry status"
 	got, found, err := op.loadAttempts()
 	require.NoError(t, err)
 	require.True(t, found)
-	assert.Equal(t, &podcontract.ContainerRetryStatus{Attempt: 2, RetryLimit: 3, ContainerID: "ctr-main", PodUID: op.pod.UID}, got)
+	assert.Equal(t, &types.ContainerRetryStatus{Attempt: 2, RetryLimit: 3, ContainerID: "ctr-main", PodUID: op.pod.UID}, got)
 }
 
 func TestStartAttempt(t *testing.T) {
 	now := time.Date(2026, 11, 9, 12, 0, 0, 0, time.UTC)
-	lastFailure := &podcontract.FailureSummary{Step: "restore", Cause: "PageBroker STORAGE_UNAVAILABLE"}
+	lastFailure := &types.FailureSummary{Step: "restore", Cause: "PageBroker STORAGE_UNAVAILABLE"}
 	for name, tc := range map[string]struct {
 		annotation    string
 		timeout       int
-		record        *podcontract.ContainerRetryStatus
-		want          *podcontract.ContainerRetryStatus
+		record        *types.ContainerRetryStatus
+		want          *types.ContainerRetryStatus
 		wantErr       string
 		wantExhausted bool
 	}{
 		"the first attempt": {
 			annotation: "2", timeout: 60,
-			want: &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: "restore-pod-uid"},
+			want: &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), ContainerID: "ctr-abc", PodUID: "restore-pod-uid"},
 		},
 		"the first attempt without a timeout": {
 			annotation: "2",
-			want:       &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, ContainerID: "ctr-abc", PodUID: "restore-pod-uid"},
+			want:       &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, ContainerID: "ctr-abc", PodUID: "restore-pod-uid"},
 		},
 		"an interrupted attempt keeps its limit and deadline": {
 			annotation: "5", timeout: 60,
-			record: &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(30 * time.Second), ContainerID: "ctr-old"},
-			want:   &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(30 * time.Second), ContainerID: "ctr-abc"},
+			record: &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(30 * time.Second), ContainerID: "ctr-old"},
+			want:   &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(30 * time.Second), ContainerID: "ctr-abc"},
 		},
 		"an interrupted attempt without a timeout": {
 			annotation: "1", timeout: 60,
-			record: &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, ContainerID: "ctr-old"},
-			want:   &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, ContainerID: "ctr-abc"},
+			record: &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, ContainerID: "ctr-old"},
+			want:   &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, ContainerID: "ctr-abc"},
 		},
 		"the deadline passed": {
 			annotation: "1", timeout: 60,
-			record:        &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(-time.Second), ContainerID: "ctr-old"},
+			record:        &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(-time.Second), ContainerID: "ctr-old"},
 			wantErr:       "restore ran out of time after attempt 2 of 2: restore timed out at 2026-11-09T11:59:59Z, before attempt 2 could start",
 			wantExhausted: true,
 		},
 		"the deadline is now": {
 			annotation: "1", timeout: 60,
-			record:        &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now, ContainerID: "ctr-old"},
+			record:        &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now, ContainerID: "ctr-old"},
 			wantErr:       "restore timed out at",
 			wantExhausted: true,
 		},
 		"a retry not due yet": {
 			annotation: "2", timeout: 60,
-			record:  &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), RetryAt: now.Add(time.Second), LastFailure: lastFailure, ContainerID: "ctr-abc"},
+			record:  &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), RetryAt: now.Add(time.Second), LastFailure: lastFailure, ContainerID: "ctr-abc"},
 			wantErr: errRetryScheduled.Error(),
 		},
 		"a due retry starts the next attempt with the record's limit": {
 			annotation: "5", timeout: 60,
-			record: &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), LastFailure: lastFailure, ContainerID: "ctr-old"},
-			want:   &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(time.Minute), LastFailure: lastFailure, ContainerID: "ctr-abc"},
+			record: &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), LastFailure: lastFailure, ContainerID: "ctr-old"},
+			want:   &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(time.Minute), LastFailure: lastFailure, ContainerID: "ctr-abc"},
 		},
 		"a retry due now starts": {
 			annotation: "2", timeout: 60,
-			record: &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), RetryAt: now, ContainerID: "ctr-abc"},
-			want:   &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(time.Minute), ContainerID: "ctr-abc"},
+			record: &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(time.Minute), RetryAt: now, ContainerID: "ctr-abc"},
+			want:   &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(time.Minute), ContainerID: "ctr-abc"},
 		},
 		"the last retry starts": {
 			annotation: "2", timeout: 60,
-			record: &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), ContainerID: "ctr-abc"},
-			want:   &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 3, Deadline: now.Add(time.Minute), ContainerID: "ctr-abc"},
+			record: &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), ContainerID: "ctr-abc"},
+			want:   &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 3, Deadline: now.Add(time.Minute), ContainerID: "ctr-abc"},
 		},
 		"a due retry past the deadline": {
 			annotation: "2", timeout: 60,
-			record:        &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(-5 * time.Second), ContainerID: "ctr-abc"},
+			record:        &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(-5 * time.Second), ContainerID: "ctr-abc"},
 			wantErr:       "restore ran out of time after attempt 1 of 3: restore timed out at 2026-11-09T11:59:59Z, before attempt 2 could start",
 			wantExhausted: true,
 		},
 		"a due retry over the limit": {
 			annotation: "1", timeout: 60,
-			record:        &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), ContainerID: "ctr-abc"},
+			record:        &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(-time.Second), ContainerID: "ctr-abc"},
 			wantErr:       "restore used all 2 attempts: attempt 3 is over the limit of 2",
 			wantExhausted: true,
 		},
 		"a retry past the deadline before it is due": {
 			annotation: "2", timeout: 60,
-			record:        &podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(5 * time.Second), ContainerID: "ctr-abc"},
+			record:        &types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: now.Add(-time.Second), RetryAt: now.Add(5 * time.Second), ContainerID: "ctr-abc"},
 			wantErr:       "restore ran out of time after attempt 1 of 3: restore timed out at 2026-11-09T11:59:59Z, before attempt 2 could start",
 			wantExhausted: true,
 		},
 		"a retry over the limit before it is due": {
 			annotation: "1", timeout: 60,
-			record:        &podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(time.Second), ContainerID: "ctr-abc"},
+			record:        &types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: now.Add(time.Minute), RetryAt: now.Add(time.Second), ContainerID: "ctr-abc"},
 			wantErr:       "restore used all 2 attempts: attempt 3 is over the limit of 2",
 			wantExhausted: true,
 		},
@@ -485,15 +486,15 @@ func TestStartAttempt(t *testing.T) {
 
 func TestAnnounceAttempt(t *testing.T) {
 	for name, tc := range map[string]struct {
-		record podcontract.ContainerRetryStatus
+		record types.ContainerRetryStatus
 		want   string
 	}{
 		"a restore without retries": {
-			record: podcontract.ContainerRetryStatus{Attempt: 1},
+			record: types.ContainerRetryStatus{Attempt: 1},
 			want:   "Restore requested from PodSnapshot snapshot-a for destination main",
 		},
 		"a retry": {
-			record: podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: time.Now().Add(time.Minute)},
+			record: types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: time.Now().Add(time.Minute)},
 			want:   "Restore requested from PodSnapshot snapshot-a for destination main (attempt 2 of 3)",
 		},
 	} {
@@ -512,8 +513,8 @@ func TestAnnounceAttempt(t *testing.T) {
 
 func TestForgetAttempts(t *testing.T) {
 	op := newAttemptOperation(t, nil)
-	putAttempts(op.controller, op.pod.UID, "main", podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 1, ContainerID: "ctr-abc"})
-	putAttempts(op.controller, op.pod.UID, "sidecar", podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 1, ContainerID: "ctr-sidecar"})
+	putAttempts(op.controller, op.pod.UID, "main", types.ContainerRetryStatus{RetryLimit: 1, Attempt: 1, ContainerID: "ctr-abc"})
+	putAttempts(op.controller, op.pod.UID, "sidecar", types.ContainerRetryStatus{RetryLimit: 1, Attempt: 1, ContainerID: "ctr-sidecar"})
 
 	op.forgetAttempts()
 

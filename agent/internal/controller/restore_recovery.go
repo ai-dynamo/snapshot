@@ -14,7 +14,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
-	"github.com/ai-dynamo/snapshot/api/podcontract"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
 const (
@@ -106,7 +106,7 @@ func restoreRetryBackoff(attempt int) time.Duration {
 	return min(backoff, restoreRetryMaxBackoff)
 }
 
-func budgetLeft(record *podcontract.ContainerRetryStatus, now time.Time) budget {
+func budgetLeft(record *types.ContainerRetryStatus, now time.Time) budget {
 	left := budget{attempts: record.RetryLimit + 1 - record.Attempt, time: time.Duration(math.MaxInt64)}
 	if !record.Deadline.IsZero() {
 		left.time = record.Deadline.Sub(now) - restoreRetryBackoff(record.Attempt)
@@ -135,7 +135,7 @@ func restoreFailureOf(err error) *executor.RestoreFailure {
 // ends the restore, including a failure that changed the container. A stop
 // changed it, whether it was reported during the attempt, as containerStopped
 // says, or the runtime shows it now.
-func (op *restoreOperation) attemptFailed(ctx, restoreCtx context.Context, record *podcontract.ContainerRetryStatus, err error, containerStopped bool) error {
+func (op *restoreOperation) attemptFailed(ctx, restoreCtx context.Context, record *types.ContainerRetryStatus, err error, containerStopped bool) error {
 	failure := restoreFailureOf(err)
 	if containerStopped || (!failure.ContainerChanged && record.RetryLimit > 0 && !op.containerRunning(ctx)) {
 		failure = stoppedDuringAttempt(failure)
@@ -188,7 +188,7 @@ func (op *restoreOperation) containerRunning(ctx context.Context) bool {
 // ends so that an attempt does not run on for a container that is gone.
 // endAttempt reports whether that happened. A restore that allows no retries
 // runs as before.
-func (op *restoreOperation) watchContainer(ctx context.Context, record *podcontract.ContainerRetryStatus) (attemptCtx context.Context, endAttempt func() bool) {
+func (op *restoreOperation) watchContainer(ctx context.Context, record *types.ContainerRetryStatus) (attemptCtx context.Context, endAttempt func() bool) {
 	if record.RetryLimit == 0 {
 		return ctx, func() bool { return false }
 	}
@@ -213,7 +213,7 @@ func stoppedDuringAttempt(f *executor.RestoreFailure) *executor.RestoreFailure {
 
 // reportFailedAttempt emits RestoreAttemptFailed for a restore that allows
 // retries. With a limit of 0 the restore fails as it always has.
-func (op *restoreOperation) reportFailedAttempt(ctx context.Context, record *podcontract.ContainerRetryStatus, f *executor.RestoreFailure, recovery string) {
+func (op *restoreOperation) reportFailedAttempt(ctx context.Context, record *types.ContainerRetryStatus, f *executor.RestoreFailure, recovery string) {
 	op.log.Info("Restore attempt failed", "step", string(f.Step), "error", f.Error(), "recovery", recovery)
 	if record.RetryLimit == 0 {
 		return
@@ -225,7 +225,7 @@ func (op *restoreOperation) reportFailedAttempt(ctx context.Context, record *pod
 // retriesExhausted emits RestoreRetriesExhausted for a restore that allowed
 // retries and returns the error that ends it. A restore can run out of
 // attempts or, with attempts left, out of time.
-func (op *restoreOperation) retriesExhausted(ctx context.Context, record *podcontract.ContainerRetryStatus, outOfTime bool, cause error) error {
+func (op *restoreOperation) retriesExhausted(ctx context.Context, record *types.ContainerRetryStatus, outOfTime bool, cause error) error {
 	if record.RetryLimit == 0 {
 		return cause
 	}
