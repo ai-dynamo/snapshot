@@ -502,6 +502,41 @@ func TestPreflightRestore(t *testing.T) {
 	assert.Equal(t, []podcontract.ContainerMapping{{Source: "main", Destination: "main"}}, plan.mappings)
 }
 
+func TestStandaloneRestoreRefusesGroupMembership(t *testing.T) {
+	for _, field := range []string{"PodSnapshot", "PodSnapshotContent"} {
+		t.Run(field, func(t *testing.T) {
+			pod := restorePod(map[string]string{
+				podcontract.RestoreFromAnnotation: "snapshot-a", podcontract.SkipCompatCheckAnnotation: "true",
+			})
+			snapshot, content := readySnapshotObjects()
+			membership := &snapshotv1alpha1.PodGroupSnapshotMembership{
+				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+				MemberID:       "leader",
+			}
+			if field == "PodSnapshot" {
+				snapshot.Spec.PodGroup = membership
+				// Membership can be refused even before the snapshot is Ready.
+				snapshot.Status = snapshotv1alpha1.PodSnapshotStatus{}
+			} else {
+				content.Spec.PodGroup = membership
+				content.Status = snapshotv1alpha1.PodSnapshotContentStatus{}
+			}
+			w := makeTestController(t, pod, snapshot, content)
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				t.Fatal("standalone restore must not execute for a group member")
+				return executor.RestoreResult{}, nil
+			}
+			require.Nil(t, w.podGroups)
+			require.True(t, w.skipCompatCheckRequested(pod))
+
+			assert.False(t, w.reconcileRestorePod(t.Context(), pod))
+			payload := string(lastPodStatusApply(t, w).GetPatch())
+			assert.Contains(t, payload, podcontract.RestoreReasonIncompatible)
+			assert.Contains(t, payload, "Member leader of PodGroupSnapshotContent captured-pair restores only with its group")
+		})
+	}
+}
+
 func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
 	pod := multiRestorePod()
 	snapshot, content := readySnapshotObjects()

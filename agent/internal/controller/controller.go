@@ -671,12 +671,18 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	if err != nil {
 		return nil, err
 	}
+	if membership := snapshot.Spec.PodGroup; membership != nil {
+		return nil, &standaloneGroupMemberError{membership: membership}
+	}
 	if err := validatePodSnapshotForRestore(snapshot); err != nil {
 		return nil, err
 	}
 	content, err := w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
 	if err != nil {
 		return nil, err
+	}
+	if membership := content.Spec.PodGroup; membership != nil {
+		return nil, &standaloneGroupMemberError{membership: membership}
 	}
 	if err := validatePodSnapshotContentForRestore(content); err != nil {
 		return nil, err
@@ -1615,7 +1621,26 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 	return err != nil
 }
 
+// standaloneGroupMemberError refuses a restore requested through the
+// standalone path for an immutable group member.
+type standaloneGroupMemberError struct {
+	membership *snapshotv1alpha1.PodGroupSnapshotMembership
+}
+
+func (e *standaloneGroupMemberError) Error() string {
+	return fmt.Sprintf("Member %s of PodGroupSnapshotContent %s restores only with its group",
+		e.membership.MemberID, e.membership.Name)
+}
+
 func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *corev1.Pod, cause error) bool {
+	var groupMember *standaloneGroupMemberError
+	if errors.As(cause, &groupMember) {
+		message := groupMember.Error()
+		if condition := findRestoredCondition(pod); restoreRefused(pod) && condition.Message == message {
+			return w.removeRestoreFinalizerWithEvent(ctx, pod)
+		}
+		return w.finishRestore(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, message) != nil
+	}
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
 		return w.refuseRestore(ctx, pod, incompatible)
