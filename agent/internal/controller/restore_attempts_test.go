@@ -112,7 +112,7 @@ func TestRunRestoreSavesTheFirstAttemptBeforeRunningIt(t *testing.T) {
 				annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
 			}
 			h, run := newAttemptHarness(t, annotations, nil)
-			h.w.config.Restore.RetryLimit = tc.agentDefault
+			h.w.config.Restore.DefaultRetryLimit = tc.agentDefault
 
 			require.NoError(t, run())
 
@@ -148,7 +148,7 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 				annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
 			}
 			h, run := newAttemptHarness(t, annotations, tc.restoreErr)
-			h.w.config.Restore.RetryLimit = tc.agentDefault
+			h.w.config.Restore.DefaultRetryLimit = tc.agentDefault
 
 			assert.ErrorIs(t, run(), tc.restoreErr)
 
@@ -292,7 +292,7 @@ func TestRetryLimit(t *testing.T) {
 			if tc.annotation != "" {
 				op.pod.Annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
 			}
-			op.controller.config.Restore.RetryLimit = tc.agentDefault
+			op.controller.config.Restore.DefaultRetryLimit = tc.agentDefault
 
 			got, err := op.retryLimit()
 
