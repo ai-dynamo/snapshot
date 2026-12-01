@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -29,11 +30,14 @@ type restoreFormationObservation struct {
 // observeFormation checks the formation prerequisites in order. Only a group
 // with a complete, scheduled membership needs a node-agent lookup.
 func (r *PodGroupRestoreReconciler) observeFormation(
-	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool,
+	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool, registrationErr error,
 ) (restoreFormationObservation, error) {
 	pods, err := r.observePods(ctx, restore, confirm)
+	if registrationErr != nil {
+		pods.registrationErr = errors.Join(registrationErr, pods.registrationErr)
+	}
 	out := restoreFormationObservation{restorePodsObservation: pods}
-	if err != nil || restore.Status.FormedTime != nil {
+	if err != nil || pods.registrationErr != nil || restore.Status.FormedTime != nil {
 		return out, err
 	}
 	out.blocker = registrationBlocker(pods)
@@ -129,11 +133,13 @@ func deriveRestoreFormationStatus(
 	restore *snapshotv1alpha1.PodGroupRestore, observed restoreFormationObservation, now time.Time,
 ) snapshotv1alpha1.PodGroupRestoreStatus {
 	next := restore.Status.DeepCopy()
-	next.Pods = observed.podRecords()
+	next.Pods = observed.podRecords(restore.Status.Pods)
 	if next.FormedTime != nil {
 		return *next
 	}
-	countFormingRestoreMembers(next, observed.restorePodsObservation)
+	if observed.registrationErr == nil {
+		countFormingRestoreMembers(next, observed.restorePodsObservation)
+	}
 
 	if next.FormationStartTime == nil && slices.ContainsFunc(observed.pods, func(pod restorePodObservation) bool {
 		return pod.pod.Spec.NodeName != ""

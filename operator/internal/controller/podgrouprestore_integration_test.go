@@ -78,7 +78,7 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	ctx := t.Context()
 	restore, objects, _, _ := formationFixtures(t, "b", "a")
 	cached, _ := registrationReconciler(objects...)
-	observed, err := cached.observeFormation(ctx, restore, true)
+	observed, err := cached.observeFormation(ctx, restore, true, nil)
 	require.NoError(t, err)
 	require.Len(t, observed.members, 2)
 

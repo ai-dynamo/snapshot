@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -33,16 +34,33 @@ type restorePodObservation struct {
 
 // restorePodsObservation contains the observations used to derive registration status.
 type restorePodsObservation struct {
-	source       restoreSource
-	pods         []restorePodObservation
-	limitReached bool
+	source          restoreSource
+	pods            []restorePodObservation
+	limitReached    bool
+	registrationErr error
 }
 
-// podRecords returns the observed records for the next status write.
-func (o restorePodsObservation) podRecords() []snapshotv1alpha1.PodGroupRestorePod {
+// podRecords returns the observed identities. A registration error keeps
+// saved entries and defers new mappings until a clean reconcile.
+func (o restorePodsObservation) podRecords(previous []snapshotv1alpha1.PodGroupRestorePod) []snapshotv1alpha1.PodGroupRestorePod {
+	var saved map[types.UID]snapshotv1alpha1.PodGroupRestorePod
+	if o.registrationErr != nil {
+		saved = make(map[types.UID]snapshotv1alpha1.PodGroupRestorePod, len(previous))
+		for _, entry := range previous {
+			saved[entry.UID] = entry
+		}
+	}
 	var records []snapshotv1alpha1.PodGroupRestorePod
 	for _, pod := range o.pods {
-		records = append(records, pod.entry)
+		entry := pod.entry
+		if o.registrationErr != nil {
+			if old, ok := saved[entry.UID]; ok {
+				entry = old
+			} else {
+				entry.ContainerMappings = nil
+			}
+		}
+		records = append(records, entry)
 	}
 	return records
 }
@@ -56,6 +74,7 @@ type restoreSource struct {
 }
 
 // readRestoreSource reads the snapshot and its bound record by their UIDs.
+// If reading the content fails, the returned source still has the snapshot.
 func readRestoreSource(
 	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore,
 ) (restoreSource, error) {
@@ -90,6 +109,7 @@ func (s restoreSource) hasMember(id string) bool {
 // observePods keeps each recorded UID until the API server confirms it is
 // gone. The cache index limits ordinary discovery to declared Pods. The live
 // pass also discovers new Pods through the API server before fixing membership.
+// Mapping errors still allow the pass to observe Pod identities.
 func (r *PodGroupRestoreReconciler) observePods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool,
 ) (restorePodsObservation, error) {
@@ -111,21 +131,21 @@ func (r *PodGroupRestoreReconciler) observePods(
 		return r.observeRecordedRestorePods(ctx, restore)
 	}
 	source, err := readRestoreSource(ctx, reader, restore)
-	if err != nil {
-		return out, err
-	}
 	source.live = confirm
 	// The snapshot and its content have different watches. A Ready snapshot
 	// can reach the cache before its content or bindings.
-	if !confirm && source.snapshot != nil &&
+	if err == nil && !confirm && source.snapshot != nil &&
 		meta.IsStatusConditionTrue(source.snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) &&
 		(source.content == nil || len(source.bindings) < len(source.content.Spec.Members)) {
 		source, err = readRestoreSource(ctx, r.NonCacheReadClient, restore)
-		if err != nil {
-			return out, err
-		}
 		source.live = true
 	}
+	// A snapshot read error prevents cancellation or expiry decisions
+	// before formation. Content reads only affect registration.
+	if err != nil && source.snapshot == nil && restore.Status.FormedTime == nil {
+		return out, err
+	}
+	out.source, out.registrationErr = source, err
 	slices.SortFunc(candidates.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
 	byName := make(map[string]*corev1.Pod, len(candidates.Items))
 	for i := range candidates.Items {
@@ -141,9 +161,9 @@ func (r *PodGroupRestoreReconciler) observePods(
 		if pod == nil {
 			continue
 		}
-		observed, err := r.observeRestorePod(ctx, restore, &source, pod, live, entry)
+		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, live, entry)
 		if err != nil {
-			return out, err
+			out.registrationErr = errors.Join(out.registrationErr, err)
 		}
 		if observed.entry.UID != "" {
 			out.pods = append(out.pods, observed)
@@ -158,21 +178,20 @@ func (r *PodGroupRestoreReconciler) observePods(
 			continue
 		}
 		if len(out.pods) >= maxRestorePods {
-			if _, ok := restorePodDeclaration(pod, restore, source); ok {
+			if _, ok := restorePodDeclaration(pod, restore, out.source); ok {
 				out.limitReached = true
 				break
 			}
 			continue
 		}
-		observed, err := r.observeRestorePod(ctx, restore, &source, pod, confirm, snapshotv1alpha1.PodGroupRestorePod{})
+		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, confirm, snapshotv1alpha1.PodGroupRestorePod{})
 		if err != nil {
-			return out, err
+			out.registrationErr = errors.Join(out.registrationErr, err)
 		}
 		if observed.entry.UID != "" {
 			out.pods = append(out.pods, observed)
 		}
 	}
-	out.source = source
 	return out, nil
 }
 
@@ -290,28 +309,36 @@ func (r *PodGroupRestoreReconciler) observeRestorePod(
 	}
 	if !isLive {
 		live, err := readRestorePod(ctx, r.NonCacheReadClient, client.ObjectKeyFromObject(pod))
-		if err != nil || live == nil || live.UID != pod.UID {
-			return restorePodObservation{}, err
+		if err != nil {
+			return out, err
+		}
+		if live == nil || live.UID != pod.UID {
+			return restorePodObservation{}, nil
 		}
 		pod = live
 	}
+	var contentErr error
 	if !source.live {
 		live, err := readRestoreSource(ctx, r.NonCacheReadClient, restore)
-		if err != nil {
+		if err != nil && live.snapshot == nil {
 			return out, err
 		}
 		live.live = true
 		*source = live
+		contentErr = err
 	}
 	declaration, matches = restorePodDeclaration(pod, restore, *source)
 	claimUID, _, _ = podcontract.RestoreGroupClaimOf(pod.Annotations)
 	out.pod, out.entry.Claimed = pod, claimUID == restore.UID
 	out.candidate = matches && (entry.UID == "" || entry.MemberID == declaration.MemberID)
 	if !out.candidate {
-		return out, nil
+		return out, contentErr
 	}
 	if entry.UID == "" {
 		out.entry.Name, out.entry.UID, out.entry.MemberID = pod.Name, pod.UID, declaration.MemberID
+	}
+	if contentErr != nil {
+		return out, contentErr
 	}
 	if len(entry.ContainerMappings) != 0 {
 		r.prepareClaim(restore, &out, podcontract.ContainerMapping(entry.ContainerMappings[0]))

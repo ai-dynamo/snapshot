@@ -4,6 +4,8 @@
 package controller
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -12,11 +14,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -312,6 +316,261 @@ func TestRestoreFormationTimesOut(t *testing.T) {
 	assert.Equal(t, got.Status.FormationStartTime, later.Status.FormationStartTime)
 }
 
+func TestRestoreFormationRegistrationError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		expired      bool
+		groupContent bool
+	}{
+		{name: "start the clock without forming"},
+		{name: "record the formation timeout", expired: true},
+		{name: "record the formation timeout when the live group content read fails", expired: true, groupContent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore, objects, _, _ := formationFixtures(t, "a", "b")
+			restore.Status.Pods[0].Claimed = false // The claim is visible on the Pod only.
+			if tc.expired {
+				start := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+				restore.Status.FormationStartTime = &start
+			}
+			extra := restoreRegistrationPod(t, "b")
+			extra.Name, extra.UID = "restore-b-extra", "uid-b-extra"
+			r, _ := registrationReconciler(append(objects, extra)...)
+			readErr := errors.New("read content for the extra Pod")
+			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					switch obj.(type) {
+					case *snapshotv1alpha1.PodGroupSnapshotContent:
+						if tc.groupContent {
+							return readErr
+						}
+					case *snapshotv1alpha1.PodSnapshotContent:
+						if key.Name == "content-b" {
+							if !tc.expired {
+								// The live set can form once the extra Pod disappears.
+								require.NoError(t, c.Delete(ctx, extra))
+							}
+							return readErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			key := client.ObjectKeyFromObject(restore)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			want := restore.Status.Pods
+			if tc.expired {
+				want = append(slices.Clone(want), snapshotv1alpha1.PodGroupRestorePod{
+					Name: extra.Name, UID: extra.UID, MemberID: "b",
+				})
+			}
+			assert.Equal(t, want, got.Status.Pods)
+			require.NotNil(t, got.Status.FormationStartTime)
+			assert.Nil(t, got.Status.FormedTime)
+			assert.Nil(t, got.Status.GroupContentRef)
+			if tc.expired {
+				assert.True(t, restore.Status.FormationStartTime.Equal(got.Status.FormationStartTime))
+				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(extra), extra))
+				assert.NotContains(t, extra.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			} else {
+				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+				formed := reconcileRegistration(t, r, restore)
+				require.NotNil(t, formed.Status.FormedTime, "the remaining members can form on retry")
+			}
+		})
+	}
+}
+
+func TestRestoreFormationStartsClockForNewPodDespiteRegistrationError(t *testing.T) {
+	for _, failing := range []int{0, 1} {
+		t.Run(fmt.Sprintf("member %d fails", failing), func(t *testing.T) {
+			restore, objects, pods, _ := formationFixtures(t, "a", "b")
+			restore.Status.Pods = nil
+			for _, pod := range pods {
+				delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			}
+			r, _ := registrationReconciler(objects...)
+			readErr := errors.New("read member content")
+			failingContent := "content-" + pods[failing].Labels["member"]
+			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == failingContent {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			key := client.ObjectKeyFromObject(restore)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			require.NotNil(t, got.Status.FormationStartTime)
+			assert.Nil(t, got.Status.FormedTime)
+			require.Len(t, got.Status.Pods, len(pods))
+			for i, pod := range pods {
+				assert.Equal(t, snapshotv1alpha1.PodGroupRestorePod{
+					Name: pod.Name, UID: pod.UID, MemberID: pod.Labels["member"],
+				}, got.Status.Pods[i])
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+				assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			}
+		})
+	}
+}
+
+func TestRestoreFormationTimesOutWhenArtifactReadKeepsFailing(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		groupContent bool
+	}{
+		{name: "member content"},
+		{name: "group content", groupContent: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore, objects, pods, _ := formationFixtures(t, "a")
+			pod := pods[0]
+			restore.Status.Pods = nil
+			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			now := time.Now().Truncate(time.Second)
+			setPodGroupCondition(&restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse,
+				podGroupCause{snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a"}, now)
+			r, _ := registrationReconciler(objects...)
+			readErr := errors.New("artifact read unavailable")
+			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					_, groupContent := obj.(*snapshotv1alpha1.PodGroupSnapshotContent)
+					_, memberContent := obj.(*snapshotv1alpha1.PodSnapshotContent)
+					if (tc.groupContent && groupContent) || (!tc.groupContent && memberContent) {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			key := client.ObjectKeyFromObject(restore)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			require.NotNil(t, got.Status.FormationStartTime)
+			assert.Nil(t, got.Status.FormedTime)
+			requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a")
+			want := []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+			assert.Equal(t, want, got.Status.Pods)
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+
+			start := metav1.NewTime(now.Add(-time.Hour))
+			got.Status.FormationStartTime = &start
+			require.NoError(t, r.Status().Update(t.Context(), got))
+			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, readErr)
+			require.NoError(t, r.Get(t.Context(), key, got))
+			requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
+			requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a")
+			assert.Equal(t, want, got.Status.Pods)
+		})
+	}
+}
+
+func TestRestoreFormationKeepsSavedIdentityWhenPodVerificationFails(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		recorded   bool
+		sourceRead bool
+	}{
+		{name: "live Pod read fails for a new Pod"},
+		{name: "live Pod read fails for a recorded Pod", recorded: true},
+		{name: "live snapshot read fails for a new Pod", sourceRead: true},
+		{name: "live snapshot read fails for a recorded Pod", recorded: true, sourceRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore, objects, pods, _ := formationFixtures(t, "a")
+			if tc.recorded {
+				start := metav1.NewTime(time.Now().Truncate(time.Second))
+				restore.Status.FormationStartTime = &start
+			} else {
+				restore.Status.Pods = nil
+			}
+			pod := pods[0]
+			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			r, _ := registrationReconciler(objects...)
+			readErr := errors.New("Pod verification unavailable")
+			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					_, podRead := obj.(*corev1.Pod)
+					_, snapshotRead := obj.(*snapshotv1alpha1.PodGroupSnapshot)
+					if (!tc.sourceRead && podRead) || (tc.sourceRead && snapshotRead) {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					t.Error("a registration error alone must not force live confirmation")
+					return c.List(ctx, list, opts...)
+				},
+			})
+
+			key := client.ObjectKeyFromObject(restore)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.True(t, got.DeletionTimestamp.IsZero(), "cleanup is deferred on error")
+			assert.Equal(t, restore.Status.Pods, got.Status.Pods)
+			assert.Equal(t, restore.Status.FormationStartTime, got.Status.FormationStartTime)
+			assert.Nil(t, got.Status.FormedTime)
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+		})
+	}
+}
+
+func TestRestoreFormationCancelsAfterRegistrationError(t *testing.T) {
+	restore, objects, _, _ := formationFixtures(t, "a")
+	start := metav1.NewTime(time.Now().Add(-time.Hour))
+	restore.Status.FormationStartTime = &start
+	extra := restoreRegistrationPod(t, "a")
+	extra.Name, extra.UID = "restore-a-extra", "uid-a-extra"
+	r, _ := registrationReconciler(append(objects, extra)...)
+	readErr := errors.New("read group content")
+	snapshotReads := 0
+	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *snapshotv1alpha1.PodGroupSnapshot:
+				snapshotReads++
+				if snapshotReads > 1 {
+					resource := snapshotv1alpha1.GroupVersion.WithResource("podgroupsnapshots").GroupResource()
+					return apierrors.NewNotFound(resource, key.Name)
+				}
+			case *snapshotv1alpha1.PodGroupSnapshotContent:
+				return readErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	key := client.ObjectKeyFromObject(restore)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.ErrorIs(t, err, readErr)
+	assert.Equal(t, 2, snapshotReads, "confirmation sees that the snapshot disappeared")
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, r.Get(t.Context(), key, got))
+	requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonCancelled, `PodGroupSnapshot "group" is gone`)
+	assert.Equal(t, restore.Status.Pods, got.Status.Pods)
+}
+
 // TestRestoreFormationConfirmsLiveState checks the API server confirmation
 // when the cache could form or cancel using stale information.
 func TestRestoreFormationConfirmsLiveState(t *testing.T) {
@@ -404,7 +663,7 @@ func TestRestoreFormationReadySnapshotWithLaggingContent(t *testing.T) {
 			live, _ := registrationReconciler(objects...)
 			cache.NonCacheReadClient = live.Client
 
-			observed, err := cache.observeFormation(t.Context(), restore, false)
+			observed, err := cache.observeFormation(t.Context(), restore, false, nil)
 			require.NoError(t, err)
 			require.Len(t, observed.pods, 1)
 			assert.Equal(t, []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},

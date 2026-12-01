@@ -58,13 +58,14 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return r.reconcileFormedRestore(ctx, restore)
 	}
 
-	observed, err := r.observeFormation(ctx, restore, false)
+	observed, err := r.observeFormation(ctx, restore, false, nil)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	desired := deriveRestoreFormationStatus(restore, observed, time.Now())
 	if formationNeedsConfirmation(restore.Status, desired) {
-		observed, err = r.observeFormation(ctx, restore, true)
+		// A clean live read cannot clear a registration error from this pass.
+		observed, err = r.observeFormation(ctx, restore, true, observed.registrationErr)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -72,6 +73,9 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
+	}
+	if observed.registrationErr != nil {
+		return ctrl.Result{}, observed.registrationErr
 	}
 	if restoreAcceptsPods(restore) {
 		if err := r.claimPods(ctx, restore, observed.pods); err != nil {
@@ -91,7 +95,7 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 		return err
 	}
 	next := restore.Status.DeepCopy()
-	next.Pods = observed.podRecords()
+	next.Pods = observed.podRecords(restore.Status.Pods)
 	if !restore.DeletionTimestamp.IsZero() && !podGroupRestoreFinished(next) && !restoreAbandoned(next) {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupRestoreKind.cancelledMessage}, time.Now())

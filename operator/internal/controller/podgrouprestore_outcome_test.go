@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -253,6 +254,61 @@ func TestRestoreOutcomeConfirmsLiveReport(t *testing.T) {
 	assert.Equal(t, pods[0].UID, got.Status.Pods[0].UID)
 	require.NotNil(t, got.Status.Members[0].StartedAt)
 	assert.True(t, pgStartedAt.Equal(got.Status.Members[0].StartedAt))
+}
+
+func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expired bool
+	}{
+		{name: "record a member release"},
+		{name: "record a member release and the deadline", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+			r, _ := registrationReconciler(objects...)
+			pinned := reconcileRegistration(t, r, restore)
+			require.True(t, restoreHasPins(&pinned.Status))
+			if tc.expired {
+				past := metav1.NewTime(time.Now().Add(-2 * time.Hour))
+				pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
+				require.NoError(t, r.Status().Update(t.Context(), pinned))
+			}
+			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+			late := restoreRegistrationPod(t, "b")
+			late.Name, late.UID = "restore-b-late", "uid-b-late"
+			require.NoError(t, r.Create(t.Context(), late))
+			readErr := errors.New("read the snapshot for a late Pod")
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			key := client.ObjectKeyFromObject(restore)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
+			require.Len(t, got.Status.Members, 2)
+			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
+			assert.Equal(t, int32(1), got.Status.ReleasedMembers)
+			if tc.expired {
+				requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
+				assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
+			} else {
+				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+				assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, got.Status.Members[1].Phase)
+			}
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
+			assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
+		})
+	}
 }
 
 // TestRestoreTerminalOutcomeSurvivesScaleDown keeps Ready or the first
