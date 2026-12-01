@@ -1155,11 +1155,13 @@ fails the attempt for the reason above: `Refused` until the member calls the
 `admitted` barrier, and `MemberFailed` from then on, which covers a failed dump.
 Past the deadline, the attempt ends with `DeadlineExceeded` instead. The owner
 retries with a new `PodGroupSnapshot`, since a session serves one attempt. When
-a dump fails, CRIU unlocks the member's network and resumes its workload, while a
-peer that has already dumped stays behind its own lock. Keepalive or an
-application timeout could then close a connection on one side only, and a
-restore would keep it on the other. Repeating a member's dump waits for a test
-with two Pods and an open TCP connection that shows the members stay
+a dump fails, CRIU unlocks the member's network and resumes its processes, while a
+peer that has already dumped stays behind its own lock. Keepalive, retransmission
+or an application timeout could then close a connection on one side only, and a
+restore would keep it on the other. This holds even when the workload's GPU state
+stays suspended, the case in which SNEP-394 repeats only the dump: the kernel's
+TCP timers run whether or not the processes do. Repeating a member's dump waits
+for a test with two Pods and an open TCP connection that shows the members stay
 consistent.
 
 A failed restore can leave some members running, and its status cannot always
