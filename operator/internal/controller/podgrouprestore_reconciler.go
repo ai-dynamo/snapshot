@@ -184,20 +184,15 @@ func (r *PodGroupRestoreReconciler) recordStatus(
 	return patchPodGroupStatus(ctx, r.Client, r.Recorder, original, restore, original.Status.Conditions, desired.Conditions)
 }
 
-// SetupWithManager watches each attempt, the Pods that declare or claim it,
+// SetupWithManager watches each attempt, the Pods it records, claims or matches,
 // and the snapshot whose readiness or deletion affects formation.
 func (r *PodGroupRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := validatePodGroupAgents(r.AgentNamespace, r.AgentSelector); err != nil {
 		return err
 	}
-	podEvents := handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)
-	podDeletes := handler.EnqueueRequestsFromMapFunc(r.deletedPodToGroupRestores)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupRestore{}).
-		Watches(&corev1.Pod{}, handler.Funcs{
-			CreateFunc: podEvents.Create, UpdateFunc: podEvents.Update,
-			DeleteFunc: podDeletes.Delete, GenericFunc: podEvents.Generic,
-		}).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)).
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.snapshotToGroupRestores)).
 		Complete(r)
 }
@@ -217,10 +212,19 @@ func (r *PodGroupRestoreReconciler) snapshotToGroupRestores(ctx context.Context,
 	return requests
 }
 
-// podToGroupRestores wakes the attempt in the claim and the one computed from
-// the declaration. Both may apply when the Pod's declaration changes.
+// podToGroupRestores wakes attempts that recorded this Pod and those named by
+// its claim or declaration. The recorded UID still works if either was removed.
 func (r *PodGroupRestoreReconciler) podToGroupRestores(ctx context.Context, obj client.Object) []reconcile.Request {
 	var requests []reconcile.Request
+	var recorded snapshotv1alpha1.PodGroupRestoreList
+	if err := r.List(ctx, &recorded, client.InNamespace(obj.GetNamespace()),
+		client.MatchingFields{podGroupRestoreRecordedPodUIDField: string(obj.GetUID())}); err != nil {
+		log.FromContext(ctx).Error(err, "List PodGroupRestores for a recorded Pod", "pod", client.ObjectKeyFromObject(obj))
+	} else {
+		for i := range recorded.Items {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&recorded.Items[i])})
+		}
+	}
 	if uid, claimed, err := podcontract.RestoreGroupClaimOf(obj.GetAnnotations()); claimed && err == nil {
 		var list snapshotv1alpha1.PodGroupRestoreList
 		if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace()),
@@ -228,7 +232,10 @@ func (r *PodGroupRestoreReconciler) podToGroupRestores(ctx context.Context, obj 
 			log.FromContext(ctx).Error(err, "List PodGroupRestores for a claimed Pod", "pod", client.ObjectKeyFromObject(obj))
 		} else {
 			for i := range list.Items {
-				requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+				req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
+				if !slices.Contains(requests, req) {
+					requests = append(requests, req)
+				}
 			}
 		}
 	}
@@ -253,25 +260,6 @@ func (r *PodGroupRestoreReconciler) podToGroupRestores(ctx context.Context, obj 
 	}}
 	if !slices.Contains(requests, req) {
 		requests = append(requests, req)
-	}
-	return requests
-}
-
-// deletedPodToGroupRestores also wakes attempts that recorded this UID, even
-// if the Pod's declaration has changed or its snapshot is gone.
-func (r *PodGroupRestoreReconciler) deletedPodToGroupRestores(ctx context.Context, obj client.Object) []reconcile.Request {
-	requests := r.podToGroupRestores(ctx, obj)
-	var list snapshotv1alpha1.PodGroupRestoreList
-	if err := r.List(ctx, &list, client.InNamespace(obj.GetNamespace()),
-		client.MatchingFields{podGroupRestoreRecordedPodUIDField: string(obj.GetUID())}); err != nil {
-		log.FromContext(ctx).Error(err, "List PodGroupRestores for a deleted Pod", "pod", client.ObjectKeyFromObject(obj))
-		return requests
-	}
-	for i := range list.Items {
-		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])}
-		if !slices.Contains(requests, req) {
-			requests = append(requests, req)
-		}
 	}
 	return requests
 }
