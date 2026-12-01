@@ -256,6 +256,49 @@ func TestRestoreOutcomeConfirmsLiveReport(t *testing.T) {
 	assert.True(t, pgStartedAt.Equal(got.Status.Members[0].StartedAt))
 }
 
+func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
+	attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+	r, _ := registrationReconciler(objects...)
+	pinned := reconcileRegistration(t, r, attempt)
+	require.True(t, restoreHasPins(&pinned.Status))
+	// B's release makes the reconcile confirm both reports live.
+	writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, restoreReleasedReport)
+	deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
+	formed := metav1.NewTime(deadline.Add(-time.Duration(pinned.Spec.DeadlineSeconds) * time.Second))
+	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &formed, &formed
+	require.NoError(t, r.Status().Update(t.Context(), pinned))
+	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, ok := obj.(*corev1.Pod); ok {
+				switch key.Name {
+				case pods[0].Name:
+					// A releases after its report was read, but before the deadline.
+					writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+					require.True(t, time.Now().Before(deadline), "A's release lands before the deadline")
+				case pods[1].Name:
+					time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
+				}
+			}
+			return nil
+		},
+	})
+
+	got := reconcileRegistration(t, r, attempt)
+
+	require.False(t, time.Now().Before(deadline), "the live confirmation crossed the deadline")
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, got.Status.Members[0].Phase)
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[1].Phase)
+
+	r.NonCacheReadClient = r.Client
+	got = reconcileRegistration(t, r, attempt)
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
+	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionReady, string(snapshotv1alpha1.RestorePhaseReleased))
+}
+
 func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {
 	for _, tc := range []struct {
 		name    string

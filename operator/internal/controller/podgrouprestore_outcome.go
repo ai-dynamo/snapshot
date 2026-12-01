@@ -54,18 +54,19 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if incompleteErr == nil {
 		records = pods.podRecords(records)
 	}
-	observed, err := observeRestoreMembers(ctx, r.Client, restore, time.Now())
+	// A read that crosses the deadline may miss an earlier member's release.
+	now := time.Now()
+	observed, err := observeRestoreMembers(ctx, r.Client, restore, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	now := time.Now()
 	desired := derivePodGroupRestoreStatus(restore, records, observed, now)
 	if podGroupRestoreChangeIsIrreversible(restore, &desired) {
-		observed, err = observeRestoreMembers(ctx, r.NonCacheReadClient, restore, time.Now())
+		now = time.Now()
+		observed, err = observeRestoreMembers(ctx, r.NonCacheReadClient, restore, now)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
-		now = time.Now()
 		desired = derivePodGroupRestoreStatus(restore, records, observed, now)
 	}
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
