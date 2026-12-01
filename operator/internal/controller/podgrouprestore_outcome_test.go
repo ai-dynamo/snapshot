@@ -119,6 +119,42 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonAdmitting, cond.Reason)
 }
 
+func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
+	restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+	deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
+	formed := metav1.NewTime(deadline.Add(-time.Duration(restore.Spec.DeadlineSeconds) * time.Second))
+	restore.Status.FormationStartTime, restore.Status.FormedTime = &formed, &formed
+	r, _ := registrationReconciler(objects...)
+	podReads := 0
+	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				podReads++
+				if podReads == 1 {
+					require.True(t, time.Now().Before(deadline), "live confirmation starts before expiry")
+				}
+				if key.Name == pods[1].Name {
+					time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
+				}
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	got := reconcileRegistration(t, r, restore)
+
+	require.Equal(t, len(pods), podReads)
+	require.False(t, time.Now().Before(deadline), "live confirmation crosses the deadline")
+	for _, member := range got.Status.Members {
+		assert.Empty(t, member.NodeName)
+		assert.Empty(t, member.Containers)
+		assert.Empty(t, member.TargetPodIP)
+		assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, member.Phase)
+		assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, member.Reason)
+	}
+	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
+}
+
 // TestRestoreSnapshotCheckedBeforePins covers missing, replaced, unready and
 // deleting snapshots at the pinning boundary.
 func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {

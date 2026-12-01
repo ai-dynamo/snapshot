@@ -69,6 +69,12 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 		}
 		desired = derivePodGroupRestoreStatus(restore, records, observed, now)
 	}
+	if !restoreHasPins(&restore.Status) && restoreHasPins(&desired) {
+		// With no saved pins, no member has started work or reported release.
+		if pinTime := time.Now(); !pinTime.Before(observed.deadline) {
+			desired = derivePodGroupRestoreStatus(restore, records, observed, pinTime)
+		}
+	}
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
 	}
