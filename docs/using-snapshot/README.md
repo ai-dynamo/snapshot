@@ -13,6 +13,9 @@ and ready without cold-starting.
 | Checkpoint a running pod | Create a snapshot of the source replica, with a `PodSnapshot` or a `SnapshotJob` | [Checkpoint a Pod](checkpoint.md) |
 | Restore a new pod from the snapshot | Start a new replica from the snapshot | [Restore a Pod](restore.md) |
 
+To keep the model weights out of a vLLM snapshot, see
+[Reload vLLM Weights with ModelExpress](supported-frameworks/vllm-modelexpress.md).
+
 ## What This Page Covers
 
 This page is the setup for the whole flow. You do it once, before you prepare the workload:

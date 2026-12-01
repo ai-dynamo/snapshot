@@ -26,6 +26,7 @@ This page lists every page in the Snapshot documentation, grouped by section.
 
 - [Using Snapshot](using-snapshot/README.md) - The checkpoint and restore flow, with a recipe for each inference framework.
 - [Prepare a vLLM Workload](using-snapshot/supported-frameworks/vllm.md) - Make a vLLM workload snapshot-ready.
+- [Reload vLLM Weights with ModelExpress](using-snapshot/supported-frameworks/vllm-modelexpress.md) - Checkpoint vLLM without its weights and reload them from a running replica.
 - [Prepare an SGLang Workload](using-snapshot/supported-frameworks/sglang.md) - Make an SGLang workload snapshot-ready.
 - [Prepare a TensorRT-LLM Workload](using-snapshot/supported-frameworks/tensorrt-llm.md) - Make a TensorRT-LLM workload snapshot-ready.
 - [Use Your Own Engine or Image](using-snapshot/supported-frameworks/use-your-own-engine-or-image.md) - Use an engine other than vLLM, SGLang, or TensorRT-LLM.

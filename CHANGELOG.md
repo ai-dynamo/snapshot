@@ -34,6 +34,11 @@ commit-level history for each release is on its
 
 ### Added
 
+- vLLM weight reload with ModelExpress: a guide that checkpoints vLLM without
+  its model weights and reloads them through ModelExpress, from a running
+  replica over RDMA or from the model cache. See
+  [Reload vLLM Weights with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.
