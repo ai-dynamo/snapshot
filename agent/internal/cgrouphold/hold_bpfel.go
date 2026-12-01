@@ -35,6 +35,7 @@ const (
 	holdMapHeld         = "held"
 	holdProgHoldEgress  = "hold_egress"
 	holdProgHoldIngress = "hold_ingress"
+	holdVarDropAll      = "drop_all"
 )
 
 // loadHold returns the embedded CollectionSpec for hold.
@@ -95,6 +96,7 @@ type holdMapSpecs struct {
 //
 // It can be passed ebpf.CollectionSpec.Assign.
 type holdVariableSpecs struct {
+	DropAll *ebpf.VariableSpec `ebpf:"drop_all"`
 }
 
 // holdObjects contains all objects after they have been loaded into the kernel.
@@ -132,6 +134,7 @@ func (m *holdMaps) Close() error {
 //
 // It can be passed to loadHoldObjects or ebpf.CollectionSpec.LoadAndAssign.
 type holdVariables struct {
+	DropAll *ebpf.Variable `ebpf:"drop_all"`
 }
 
 // holdPrograms contains all programs after they have been loaded into the kernel.
