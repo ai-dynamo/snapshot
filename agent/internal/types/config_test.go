@@ -151,7 +151,7 @@ func TestResolveRetryLimit(t *testing.T) {
 		requested  *int32
 		want       int
 	}{
-		{"neither set takes the default", nil, nil, DefaultCheckpointRetryLimit},
+		{"neither set takes the default", nil, nil, defaultCheckpointRetryLimit},
 		{"the cluster default applies when the request is silent", ptr.To(3), nil, 3},
 		{"a configured zero is honoured", ptr.To(0), nil, 0},
 		{"an explicit request wins", ptr.To(3), ptr.To(int32(1)), 1},
