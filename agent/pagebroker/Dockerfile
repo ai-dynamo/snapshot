@@ -55,42 +55,40 @@ RUN find /tmp/nixl/subprojects -type f \( -iname 'license*' -o -iname 'copying*'
       done < /tmp/nixl-notices > /nixl-runtime/THIRD-PARTY-NOTICES.txt
 RUN git -C /tmp/nvtx rev-parse HEAD > /NVTX_COMMIT
 
-# Download the release SDK inside the PageBroker build so every image builder
-# uses the same checksummed headers and library without preparing local inputs.
-FROM ${DOCKER_PROXY}library/${PAGEBROKER_BUILD_IMAGE} AS model-streamer-amd64
+# Build the SDK from a Model Streamer commit that is not in a release. The build
+# image is the one Model Streamer builds its releases in.
+FROM ghcr.io/dsx-ai-factory/model-streamer/devcontainer@sha256:1157f3d77a0c3e2fca118a7d3040c5d80378ad5dcedbb526a2327efa1fb62e44 AS model-streamer-amd64
 ARG MODEL_STREAMER_ARCH=x86_64
 
-FROM ${DOCKER_PROXY}library/${PAGEBROKER_BUILD_IMAGE} AS model-streamer-arm64
+FROM ghcr.io/dsx-ai-factory/model-streamer/devcontainer@sha256:1157f3d77a0c3e2fca118a7d3040c5d80378ad5dcedbb526a2327efa1fb62e44 AS model-streamer-arm64
 ARG MODEL_STREAMER_ARCH=aarch64
 
 # Docker and the SDK use different architecture names.
 FROM model-streamer-${TARGETARCH} AS model-streamer-install
 ARG TARGETARCH
 ARG MODEL_STREAMER_VERSION=0.17.0
-ARG MODEL_STREAMER_REF=dd9e5d34f966cc2667c9f0505262050b4bedc35a
+ARG MODEL_STREAMER_REF=822103f19e218d6926a3e7d82b5a213741b2031c
+RUN git init /tmp/model-streamer && cd /tmp/model-streamer \
+    && git remote add origin https://github.com/dsx-ai-factory/model-streamer.git \
+    && git fetch --depth 1 origin ${MODEL_STREAMER_REF} \
+    && test "$(git rev-parse FETCH_HEAD)" = "${MODEL_STREAMER_REF}" \
+    && git checkout --detach ${MODEL_STREAMER_REF}
+RUN make -C /tmp/model-streamer/cpp build_streamer build_s3 ARCH=${MODEL_STREAMER_ARCH}
 WORKDIR /opt/model-streamer-sdk
-COPY model-streamer-sdk.${TARGETARCH}.sha256 /tmp/model-streamer-sdk.sha256
-ADD https://github.com/dsx-ai-factory/model-streamer/releases/download/${MODEL_STREAMER_VERSION}/runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}.tar.gz ./sdk.tar.gz
-RUN sha256sum -c /tmp/model-streamer-sdk.sha256 \
-    && tar -xzf sdk.tar.gz --strip-components=1 \
-      runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}/include \
-      runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}/lib/libstreamer.so \
-      runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}/lib/libstreamers3.so \
-      runai-model-streamer-cpp-sdk-${MODEL_STREAMER_VERSION}-linux-${MODEL_STREAMER_ARCH}/LICENSE \
-    && rm sdk.tar.gz \
-    && mkdir -p legal \
-    && mv LICENSE legal/LICENSE \
-    && cp /tmp/model-streamer-sdk.sha256 legal/SDK.sha256 \
-    && printf '%s\n' "${MODEL_STREAMER_VERSION}" > legal/VERSION \
+RUN mkdir -p include/streamer lib legal \
+    && cp /tmp/model-streamer/cpp/streamer/api/streamer/*.h include/streamer/ \
+    && cp /tmp/model-streamer/cpp/bazel-bin/streamer/libstreamer.so /tmp/model-streamer/cpp/bazel-bin/s3/libstreamers3.so lib/ \
+    && cp /tmp/model-streamer/LICENSE legal/LICENSE \
+    && printf '%s+%s\n' "${MODEL_STREAMER_VERSION}" "${MODEL_STREAMER_REF}" > legal/VERSION \
     && printf '%s\n' "${MODEL_STREAMER_REF}" > legal/REVISION \
-    && printf 'Release: https://github.com/dsx-ai-factory/model-streamer/releases/tag/%s\nBuild: https://github.com/dsx-ai-factory/model-streamer/blob/%s/.devcontainer/Dockerfile\n' \
-      "${MODEL_STREAMER_VERSION}" "${MODEL_STREAMER_REF}" > legal/UPSTREAM.txt
+    && printf 'Source: https://github.com/dsx-ai-factory/model-streamer/tree/%s\nBuild: https://github.com/dsx-ai-factory/model-streamer/blob/%s/.devcontainer/Dockerfile\n' \
+      "${MODEL_STREAMER_REF}" "${MODEL_STREAMER_REF}" > legal/UPSTREAM.txt
 
 # Preserve corresponding sources for the core library and its statically linked
 # I/O dependencies. These archives are attribution inputs, not build inputs.
 # Dependency versions and checksums follow Model Streamer's pinned build (see
 # legal/UPSTREAM.txt); changing these archives does not change the prebuilt SDK.
-ADD --checksum=sha256:c344e2ee677a3c3e4cb65fc7ab1e04918d85c2f7268e9d4465a895cea2082499 https://codeload.github.com/dsx-ai-factory/model-streamer/tar.gz/${MODEL_STREAMER_REF} /opt/model-streamer-sdk/legal/source/model-streamer.tar.gz
+ADD --checksum=sha256:196c1c58ada59238a81aea24a89328bc9ef73c1d8fc92b6bd0e2fd2f030d50b6 https://codeload.github.com/dsx-ai-factory/model-streamer/tar.gz/${MODEL_STREAMER_REF} /opt/model-streamer-sdk/legal/source/model-streamer.tar.gz
 ADD --checksum=sha256:2c44d1c5fd0d43752287c9ae1eb9c023f04ef848ea8d4aafa46e9aedb678200b https://deb.debian.org/debian/pool/main/liba/libaio/libaio_0.3.113.orig.tar.gz /opt/model-streamer-sdk/legal/source/libaio.tar.gz
 ADD --checksum=sha256:5f80964108981c6ad979c735f0b4877d5f49914c2a062f8e88282f26bf61de0c https://github.com/axboe/liburing/archive/refs/tags/liburing-2.14.tar.gz /opt/model-streamer-sdk/legal/source/liburing.tar.gz
 
