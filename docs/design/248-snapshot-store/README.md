@@ -232,14 +232,14 @@ type SnapshotStoreSpec struct {
 // the operator and every node agent.
 // +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && self.?subPath.orValue('') == oldSelf.?subPath.orValue('')",message="claimName and subPath are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.subPath) || !self.subPath.split('/').exists(p, p == '.claims' || p == '.' || p == '..')",message="subPath must not contain a .claims, . or .. segment"
-// +kubebuilder:validation:XValidation:rule="!has(self.subPath) || self.subPath == self.subPath.trim()",message="subPath must not start or end with whitespace"
 type PVCStoreSpec struct {
     // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:MaxLength=253
     ClaimName string `json:"claimName"`
-    // A relative directory inside the claim; empty is the claim root.
+    // A relative directory inside the claim; empty is the claim root. Each
+    // part has only letters, digits, '_', '-' and '.'.
     // +kubebuilder:validation:MaxLength=4096
-    // +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
+    // +kubebuilder:validation:Pattern=`^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$`
     SubPath string `json:"subPath,omitempty"`
 }
 
@@ -251,9 +251,11 @@ type PVCStoreSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.prefix) || self.prefix == self.prefix.trim()",message="prefix must not start or end with whitespace"
 // +kubebuilder:validation:XValidation:rule="self.?allowHTTP.orValue(false) || !self.endpoint.startsWith('http://')",message="allowHTTP is required for an http:// endpoint"
 type S3StoreSpec struct {
-    // An absolute http(s) URL with no path, query, fragment or userinfo.
+    // An absolute http(s) URL with no path, query, fragment or userinfo. The
+    // host is a name, an IPv4 address or a bracketed IPv6 address, and the
+    // port is a number.
     // +kubebuilder:validation:MaxLength=2048
-    // +kubebuilder:validation:Pattern=`^https?://[^/?#@]+$`
+    // +kubebuilder:validation:Pattern=`^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$`
     Endpoint string `json:"endpoint"`
     // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:MaxLength=255
@@ -321,13 +323,15 @@ reads the new name. The digest hashes the value and not the key, so
 
 `Ready` carries the reasons `ClaimNotMounted`, `CredentialsUnavailable`,
 `DuplicateStore`, `InvalidLocation`, `RestoreSettingsMismatch`,
-`StoreUnreachable`, and `Terminating`.
+`StoreTerminating`, and `StoreUnreachable`.
 
 #### Request and content fields
 
 `PodSnapshot` (`spec`) and the `SnapshotJob` template
 (`spec.podSnapshotTemplate`) get an optional `snapshotStoreName` field. An
-empty value selects the default store.
+empty value selects the default store. Any other value is a DNS subdomain name
+of at most 63 characters, the form of a store name, so a value that no store
+can have is refused at creation.
 
 `PodSnapshotContent.spec.storage` has the type `CheckpointStorageBinding`.
 Today, the type has one field, `storeID`, which is the digest of the location.
@@ -447,6 +451,12 @@ the snapshots of another store. Between clusters, a location can be shared.
   trailing whitespace, a backslash, and a control character. The identity code
   rejects the last three too, so a value that could never be Ready is refused
   at creation.
+- **Characters in a `subPath`.** Each part of a `subPath` has only letters,
+  digits, `_`, `-`, and `.`. These are the characters that the privileged
+  mount helper accepts in a path, and a direct restore mounts a directory
+  below the `subPath`. A space, other punctuation, and a non-ASCII letter are
+  rejected. A `prefix` keeps the wider rule above, because a prefix is never
+  mounted and existing buckets use such characters.
 - **Nesting.** Every store keeps its snapshots in its own `artifacts/`
   directory, and no store should sit inside that directory of another store.
   The API does not check this, because the single store of a release without
@@ -595,8 +605,11 @@ claims apart from any directory that a store or the operator's cleanup uses at
 the root of the default claim, such as `artifacts/` or `non-target-artifacts/`.
 A store on the default claim can use any `subPath` that avoids that segment.
 Every store path is below `/checkpoints`, the one source root that the
-privileged mount helper accepts. The direct restore of a snapshot on a listed
-claim therefore needs no change to the helper.
+privileged mount helper accepts. The helper also accepts only letters, digits,
+`_`, `-`, and `.` in each part of a path. A claim name and a `subPath` have
+only those characters; see [Store uniqueness](#store-uniqueness). The direct
+restore of a snapshot on a listed claim therefore needs no change to the
+helper.
 
 Before any I/O on a PVC store, the agent confirms from its mount table that the
 mount path of the claim, `/checkpoints` or `/checkpoints/.claims/<claimName>`,
@@ -929,7 +942,8 @@ work after a `helm upgrade` with the previous values:
 
 1. The operator applies the new CRD, finds no store, and creates the default
    store, named `default`, from the same `storage.*` values. The operator
-   seeds the cleaned `prefix`, so `team/` becomes `team`. The `storeID` is
+   seeds the normalized `endpoint` and the cleaned `prefix`, so `HTTPS://`
+   becomes `https://` and `team/` becomes `team`. The `storeID` is
    therefore byte-identical to the one recorded on every bound
    `PodSnapshotContent`, because the identity code hashes the cleaned value.
 2. Existing content is not rewritten. Content that has a `storeID` but no store
@@ -1009,6 +1023,8 @@ touched.
   `prefix` is accepted. An absent `subPath` is the claim root. A `subPath` or
   `prefix` with a leading or trailing `/`, a `//`, or a `.` segment, leading or
   trailing whitespace, a backslash, or a control character is rejected. A
+  `subPath` with a space inside, other punctuation, or a non-ASCII letter is
+  rejected, and the same `prefix` is accepted. A
   reference without `key` gets the default key, and an empty `key` is rejected.
 - **Operator:** The default store seeded from a prefix with a trailing `/`
   has the same `storeID` as before. Ready and NotReady for each reason.
