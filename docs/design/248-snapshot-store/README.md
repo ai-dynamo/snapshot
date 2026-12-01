@@ -112,8 +112,8 @@ one location, and the cluster never holds two objects for the same location.
 any credentials in a Secret in the Snapshot namespace, and creates a
 `SnapshotStore`. The Snapshot namespace is the namespace in which the operator
 and the agents run, which is the Helm release namespace. A `SnapshotStore` is
-cluster-scoped. A second installation in the same cluster therefore resolves
-the same object's claim and Secret in its own namespace. The operator computes
+cluster-scoped. A cluster supports one Snapshot installation, because the
+store, its status, and its finalizer are cluster-wide. The operator computes
 the `storeID` and refuses a location that another store in the cluster already
 holds. The operator then runs the access check: it writes, reads, lists, and
 deletes a test object at the location. When the check passes, the operator
@@ -283,6 +283,7 @@ type SecretKeyRef struct {
     // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:MaxLength=253
     Name string `json:"name"`
+    // +kubebuilder:validation:MinLength=1
     // +kubebuilder:default=credentials
     Key string `json:"key,omitempty"`
 }
@@ -292,6 +293,7 @@ type ConfigMapKeyRef struct {
     // +kubebuilder:validation:MinLength=1
     // +kubebuilder:validation:MaxLength=253
     Name string `json:"name"`
+    // +kubebuilder:validation:MinLength=1
     // +kubebuilder:default=ca.crt
     Key string `json:"key,omitempty"`
 }
@@ -339,7 +341,8 @@ binding sets one. Content bound before `SnapshotStore` existed has neither
 field. The operator never rewrites such content, because the content `spec` is
 immutable. The operator finds the store of such content by matching its
 `storeID` against the stores. The empty policy of such content means `Delete`,
-as today.
+as today. The `spec` of the content is immutable as a whole, so these fields
+need no rule of their own.
 
 ```go
 // PodSnapshotContentSpec.Storage; immutable once set.
@@ -375,20 +378,20 @@ type CheckpointStorageBinding struct {
    watch on `SnapshotStore` picks up later changes. This check is the
    authority: the job check is early, and this check is where the `storeID`
    is frozen.
-4. The reconciler creates the `PodSnapshotContent` with
-   `spec.storage.storeID`, `snapshotStoreName`, and `reclaimPolicy`, and
-   labels it `nvidia.com/snapshot-store=<name>`. The reconciler then reads
-   the store again from the API server. If the store is terminating or gone,
-   the reconciler deletes the new content and fails the snapshot with
-   `StoreTerminating`. If the store has another `status.storeID` than the one
-   frozen at step 3, because a new store took the name, the reconciler deletes
-   the content in the same way and fails the snapshot with `StoreNotFound`.
-   That content holds no data, so its deletion does not need the `storeID`
-   match that other deletions need. If the reconciler stops after it creates
-   the content,
-   or the read or the delete fails, the next reconcile of the `PodSnapshot`
-   repeats this read. It deletes content that it created against a store that
-   is gone or terminating.
+4. The reconciler creates the `PodSnapshotContent` with `spec.storage.storeID`,
+   `snapshotStoreName`, and `reclaimPolicy`, and labels it
+   `nvidia.com/snapshot-store=<name>`. The reconciler then reads the store again
+   from the API server. If the store is terminating or gone, the reconciler
+   deletes the new content and fails the snapshot with `StoreTerminating`. If
+   the store has another `status.storeID` than the one frozen at step 3, because
+   a new store took the name, the reconciler deletes the content in the same way
+   and fails the snapshot with `StoreNotFound`. That content holds no data, so
+   its deletion does not need the `storeID` match that other deletions need. If
+   the store is gone, no store finalizer waits on the content, so the deletion
+   completes. If the reconciler stops after it creates the content, or the read
+   or the delete fails, the next reconcile of the `PodSnapshot` repeats this
+   read. It deletes content that it created against a store that is gone or
+   terminating.
 5. The store reconciler removes the `nvidia.com/snapshotstore-protection`
    finalizer only when two conditions hold: the store is terminating, and no
    content references the store. Content references a store when it names the
@@ -632,17 +635,18 @@ mounts no claim at `/checkpoints`, so it has nowhere to keep them. Non-target
 artifacts are not supported there, even when the job names a PVC store.
 
 S3 payload restores do not use the S3 client cache. They go through the native
-restore engine, which holds one session per PageBroker process and reads its
-CA bundle and addressing mode once, at start. A session is fixed to one
-endpoint, one region, and one set of credentials for its whole life. Restores
-whose stores share all three run in parallel in one session, as today. That
-includes stores in the same region that use the same workload identity. When
-the next restore differs in any of the three, or when the credentials have
-changed, that restore waits until the running restores drain. PageBroker then
-ends the session and starts a session with the new settings. This reuses the
-path that replaces a failed session today. Until restores run in parallel
-across sessions, a long restore delays the other restores, and a waiting
-transaction can expire.
+restore engine, which holds one session per PageBroker process and reads its CA
+bundle and addressing mode once, at start. A session is fixed to one endpoint,
+one region, and one set of credentials for its whole life. Restores whose stores
+share all three run in parallel in one session, as today. That includes stores
+in the same region that use the same workload identity. When the next restore
+differs in any of the three, or when the credentials have changed, that restore
+waits until the running restores drain. While it waits, new restores on the
+current session queue behind it, so the wait is bounded by the restores that
+already run. PageBroker then ends the session and starts a session with the new
+settings. This reuses the path that replaces a failed session today. Until
+restores run in parallel across sessions, a long restore delays the other
+restores, and a waiting transaction can expire.
 
 The addressing mode and the CA bundle of the engine are fixed at start and
 shared by every session. An S3 store that differs in either could checkpoint
@@ -677,7 +681,8 @@ design adds no file exchange between the two. The agent passes the credentials
 in the request:
 
 1. At Prepare, the agent reads the store's Secret, and the CA bundle ConfigMap
-   if set, with an uncached `Get`.
+   if set, with an uncached `Get`. A Forbidden read fails the operation with
+   `StoreUnavailable`.
 2. The agent puts their contents in `S3Storage.credentials` and
    `S3Storage.ca_bundle` on every call that carries a `StorageBackend`. The
    credentials are in the shared-credentials format that PageBroker parses
@@ -768,18 +773,19 @@ this proposal does not change it.
   cluster ID; and full access to `snapshotstores` and their status.
 - **Credentials.** Secrets live in the Snapshot namespace and replace the S3
   file mounts of today. A namespaced Role gives the agent `get`, and neither
-  process caches the contents. A store is not reserved for a namespace; see
-  the risk row. The operator maintains the agent's Role so that its
-  `resourceNames` list only the Secrets and ConfigMaps that stores reference.
-  Every node can still read the credentials of every store. An empty
-  `resourceNames` list allows every object of the kind. When no store
-  references a Secret, the operator therefore removes the Secret rule from the
-  Role, and likewise the ConfigMap rule. The agent's ClusterRole gets
-  `get`/`list`/`watch` on `snapshotstores`, and `get` on the `kube-system`
-  namespace for the cluster ID that the agent puts in `.origin`. A store
-  without a Secret uses the workload identity of the service accounts. The
-  agent holds a Secret only in memory and sends it only over the local socket.
-  Neither process writes a Secret to a volume or a log.
+  process caches the contents. A store is not reserved for a namespace; see the
+  risk row. The operator maintains the agent's Role so that its `resourceNames`
+  list only the Secrets and ConfigMaps that stores reference. The operator
+  updates the Role before it sets `Ready=True` on a store, so the agent can read
+  the Secret at the first binding. Every node can still read the credentials of
+  every store. An empty `resourceNames` list allows every object of the kind.
+  When no store references a Secret, the operator therefore removes the Secret
+  rule from the Role, and likewise the ConfigMap rule. The agent's ClusterRole
+  gets `get`/`list`/`watch` on `snapshotstores`, and `get` on the `kube-system`
+  namespace for the cluster ID that the agent puts in `.origin`. A store without
+  a Secret uses the workload identity of the service accounts. The agent holds a
+  Secret only in memory and sends it only over the local socket. Neither process
+  writes a Secret to a volume or a log.
 - **PageBroker.** No Kubernetes client, RBAC, or long-lived credentials.
   PageBroker trusts the agent on the local socket, as today.
 - **Shared stores.** Every cluster that shares a store holds credentials that
@@ -819,31 +825,31 @@ mount, until the retry lands. To add a claim, follow these steps: add the claim,
 the agent DaemonSet and the operator Deployment to finish rolling, and then
 create the store.
 
-A claim name is all that `claimNames` needs, because the chart derives the
-rest. For each name, the chart adds a volume and a mount at
+A claim name is all that `claimNames` needs, because the chart derives the rest.
+For each name, the chart adds a volume and a mount at
 `/checkpoints/.claims/<claimName>` to the operator and to the agent and
-PageBroker containers of the agent pod, as it already does for the default
-claim at `/checkpoints`. Kubernetes mounts them when those pods restart. The
-name is unique in the namespace and is a valid path segment, so no two claims
-share a path, and nobody has to choose one. The listed claims are mounted
-inside the mount of the default claim, so Kubernetes creates an empty
-`.claims/<claimName>` directory in the default claim. The reserved parent is
-what keeps a claim from hiding a directory at the claim root; see
-[Store uniqueness](#store-uniqueness). The chart refuses a list that contains
-`storage.pvc.name`, because one claim name would then map to two paths.
-`storage.pvc.name`, the single claim at `/checkpoints`, is deprecated as a
-store location: `claimNames` replaces it for stores. It still names the claim
-that holds non-target artifacts, and a dedicated value takes that over before
-`storage.pvc.name` is removed. When `storage.pvc.name` is removed,
-`/checkpoints` holds only `.claims/` with the mounts of the listed claims. The
-chart writes the claim names into the agent's `config.yaml` and into the
-operator's `--pvc-claim-names` flag, so the `claimName` of a store always
-resolves to the directory that was mounted. The claims must already exist in
-the Snapshot namespace and be mountable on every agent node. On install and
-upgrade, the chart looks up each listed claim and fails when a claim does not
-exist or is not bound. A wrong name is therefore an error message and not a
-pod that cannot start. A dry run cannot look claims up, so it skips the check.
-The list is the whole set, so an upgrade repeats the claims that it keeps:
+PageBroker containers of the agent pod, as it already does for the default claim
+at `/checkpoints`. Kubernetes mounts them when those pods restart. The name is
+unique in the namespace and is a valid path segment, so no two claims share a
+path, and nobody has to choose one. The listed claims are mounted inside the
+mount of the default claim, so Kubernetes creates an empty `.claims/<claimName>`
+directory in the default claim. The reserved parent is what keeps a claim from
+hiding a directory at the claim root; see [Store uniqueness](#store-uniqueness).
+The chart refuses a list that contains `storage.pvc.name`, because one claim
+name would then map to two paths. `storage.pvc.name`, the single claim at
+`/checkpoints`, is deprecated as a store location: `claimNames` replaces it for
+stores. It still names the claim that holds non-target artifacts, and a
+dedicated value takes that over before `storage.pvc.name` is removed. When
+`storage.pvc.name` is removed, `/checkpoints` holds only `.claims/` with the
+mounts of the listed claims. The chart writes the claim names into the agent's
+`config.yaml` and into the operator's `--pvc-claim-names` flag, so the
+`claimName` of a store always resolves to the directory that was mounted. The
+claims must already exist in the Snapshot namespace and be mountable on every
+agent node. On install and upgrade, the chart looks up each listed claim and
+fails when a claim does not exist or is not bound. A wrong name is therefore an
+error message and not a pod that cannot start. `helm template` and a dry run
+cannot look claims up, so they skip the check. The list is the whole set, so an
+upgrade repeats the claims that it keeps:
 
 ```yaml
 storage:
@@ -996,14 +1002,14 @@ touched.
 
 ### Test Plan
 
-- **API:** CEL rejects two store blocks, no store block, a move between
-  blocks, a location change, a name over 63 characters, a `.claims` segment in
-  `subPath`, an `http://` endpoint without `allowHTTP`, an
-  `addressing` value outside the enum, and each `api/storage` limit. An update
-  that drops an empty `prefix` is accepted. An absent `subPath` is the claim
-  root. A `subPath` or `prefix` with a leading or trailing `/`, a `//`, or a
-  `.` segment, leading or trailing whitespace, a backslash, or a control
-  character is rejected. A reference without `key` gets the default key.
+- **API:** CEL rejects two store blocks, no store block, a move between blocks,
+  a location change, a name over 63 characters, a `.claims` segment in
+  `subPath`, an `http://` endpoint without `allowHTTP`, an `addressing` value
+  outside the enum, and each `api/storage` limit. An update that drops an empty
+  `prefix` is accepted. An absent `subPath` is the claim root. A `subPath` or
+  `prefix` with a leading or trailing `/`, a `//`, or a `.` segment, leading or
+  trailing whitespace, a backslash, or a control character is rejected. A
+  reference without `key` gets the default key, and an empty `key` is rejected.
 - **Operator:** The default store seeded from a prefix with a trailing `/`
   has the same `storeID` as before. Ready and NotReady for each reason.
   Digest detection, including two stores created at the same time. The access check runs inside
@@ -1056,8 +1062,9 @@ touched.
 - **PageBroker:** per-request `StorageBackend`, client cache, and two stores
   live. `.origin` is written before the first object and never overwritten.
   Credentials from the request are not written to disk or to a transaction
-  record. Restores from stores that differ in endpoint, region, or
-  credentials queue and run in turn. Stores that share them restore in
+  record. Restores from stores that differ in endpoint, region, or credentials
+  queue and run in turn. A waiting restore starts after the running restores
+  end, even when new restores arrive. Stores that share them restore in
   parallel. With a store that has no Secret, an upload and a restore each run
   past one token lifetime.
 - **End to end:** two S3 stores and one PVC store in one cluster, with a
