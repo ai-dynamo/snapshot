@@ -1,6 +1,15 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+// Package tcphold gives the TCP connections that a group restore held their
+// keepalive back.
+//
+// The members of a group finish their restores seconds apart, and each keeps its
+// connections to the others exactly as dumped. Until every member has restored
+// its sockets, a hold drops every packet of those connections, so a keepalive
+// probe would go unanswered and could abort a connection. The restore
+// therefore restores them without SO_KEEPALIVE, and the agent turns it back on
+// once the hold is lifted.
 package tcphold
 
 import (

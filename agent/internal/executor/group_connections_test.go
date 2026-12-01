@@ -6,7 +6,12 @@ package executor
 import (
 	"context"
 	"errors"
+	"io"
 	"net/netip"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +19,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
 // startKept serves a group member's peer sync socket with no connections to
@@ -171,6 +177,144 @@ func TestKeptConnectionsStopWhenTheirContextEnds(t *testing.T) {
 	}
 }
 
+// fakeHold stands in for a cgrouphold.Hold, which only a privileged process can
+// install.
+type fakeHold struct {
+	files []*os.File
+	// liftErrs fails the lifts, in order.
+	liftErrs []error
+	lifts    int
+}
+
+func (h *fakeHold) Files() []*os.File { return h.files }
+
+func (h *fakeHold) Dropped() (ingress, egress uint64, err error) { return 3, 5, nil }
+
+func (h *fakeHold) Lift() error {
+	h.lifts++
+	if h.lifts <= len(h.liftErrs) {
+		return h.liftErrs[h.lifts-1]
+	}
+	return nil
+}
+
+// stubInstallHold replaces the install of a hold with one that returns hold
+// and records what it was asked to hold, and where.
+func stubInstallHold(t *testing.T, hold connectionHold) (cgroupPath *string, held *[]criu.TCPConnection) {
+	t.Helper()
+	original := installHoldFunc
+	t.Cleanup(func() { installHoldFunc = original })
+	cgroupPath, held = new(string), new([]criu.TCPConnection)
+	installHoldFunc = func(path string, connections []criu.TCPConnection) (connectionHold, error) {
+		*cgroupPath, *held = path, connections
+		return hold, nil
+	}
+	return cgroupPath, held
+}
+
+func keptConnection(local, remote string) criu.TCPConnection {
+	return criu.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)}
+}
+
+func TestKeptConnectionsHoldEveryConnectionOnThePlaceholdersCgroup(t *testing.T) {
+	const cgroupRoot = "/kubepods.slice/kubepods-pod0f2c.slice/cri-containerd-5256.scope"
+	manifest := &types.CheckpointManifest{}
+	connections := []criu.TCPConnection{
+		keptConnection("100.66.1.10:40000", "100.66.2.20:6001"),
+		keptConnection("100.66.1.10:6000", "100.66.2.20:50000"),
+	}
+
+	t.Run("a member that keeps connections", func(t *testing.T) {
+		cgroupPath, held := stubInstallHold(t, &fakeHold{})
+		k := newTestKept(t, nil)
+		k.connections = connections
+		if err := k.install(manifest, cgroupRoot); err != nil {
+			t.Fatal(err)
+		}
+		if want := "/sys/fs/cgroup" + cgroupRoot; *cgroupPath != want {
+			t.Errorf("the hold is on %q, want the placeholder's cgroup %q", *cgroupPath, want)
+		}
+		if !slices.Equal(*held, connections) {
+			t.Errorf("the hold has %v, want every kept connection %v", *held, connections)
+		}
+	})
+	t.Run("a member that keeps none", func(t *testing.T) {
+		stubInstallHold(t, nil)
+		installHoldFunc = func(string, []criu.TCPConnection) (connectionHold, error) {
+			t.Error("a hold was installed, want none without a connection to hold")
+			return nil, nil
+		}
+		k := newTestKept(t, nil)
+		// Such a member needs no cgroup either.
+		if err := k.install(manifest, ""); err != nil {
+			t.Fatal(err)
+		}
+	})
+	for name, tc := range map[string]struct {
+		cgroupRoot, mode, want string
+	}{
+		"a placeholder whose cgroup is not known": {want: "check that the node uses cgroup v2"},
+		"a capture that leaves the restored processes in the agent's cgroup": {
+			cgroupRoot: cgroupRoot, mode: "ignore", want: `manageCgroupsMode "ignore"`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stubInstallHold(t, &fakeHold{})
+			k := newTestKept(t, nil)
+			k.connections = connections
+			manifest := &types.CheckpointManifest{}
+			manifest.CRIUDump.CRIU.ManageCgroupsMode = tc.mode
+			if err := k.install(manifest, tc.cgroupRoot); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("install = %v, want a refusal about %q", err, tc.want)
+			}
+			if k.hold != nil {
+				t.Error("the refused member has a hold")
+			}
+		})
+	}
+}
+
+func TestKeptConnectionsPassTheHoldsLinksToNSRestore(t *testing.T) {
+	// Each link is a pipe here, so that what nsrestore inherits can be told
+	// apart by writing to it.
+	var links, readers []*os.File
+	for range 2 {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { reader.Close(); writer.Close() })
+		links, readers = append(links, writer), append(readers, reader)
+	}
+	k := newTestKept(t, nil)
+	k.hold = &fakeHold{files: links}
+
+	// In nsrestore's place, a shell writes to each descriptor that --hold-fd
+	// names the descriptor's number.
+	cmd := exec.Command("sh", "-c", `while [ $# -gt 1 ]; do [ "$1" != --hold-fd ] || printf %s "$2" >&"$2"; shift; done`)
+	cmd.ExtraFiles = []*os.File{os.Stdin}
+	k.inherit(cmd)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the process that inherits the links: %v\n%s", err, output)
+	}
+	for i, reader := range readers {
+		_ = links[i].Close()
+		got, err := io.ReadAll(reader)
+		// The links follow the descriptor that the command already had and
+		// the peer sync socket.
+		if want := strconv.Itoa(firstExtraFileDescriptor + 2 + i); err != nil || string(got) != want {
+			t.Errorf("link %d received %q, %v, want %q from the descriptor that --hold-fd names", i, got, err, want)
+		}
+	}
+
+	without := newTestKept(t, nil)
+	cmd = exec.Command("true")
+	without.inherit(cmd)
+	if slices.Contains(cmd.Args, "--hold-fd") || len(cmd.ExtraFiles) != 1 {
+		t.Errorf("a member without a hold passes %v and %d files, want the peer sync socket alone", cmd.Args, len(cmd.ExtraFiles))
+	}
+}
+
 func TestKeptConnectionsLiftTheHoldUntilALiftSucceeds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -186,31 +330,29 @@ func TestKeptConnectionsLiftTheHoldUntilALiftSucceeds(t *testing.T) {
 			barrierErr: errors.New("session failed"),
 			wantLifts:  1,
 		},
-		{name: "the first lift failed", liftErrs: []error{errors.New("netlink failed")}, wantLifts: 2},
+		{name: "the first lift failed", liftErrs: []error{errors.New("detach failed")}, wantLifts: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lifts := 0
-			original := liftHoldFunc
-			t.Cleanup(func() { liftHoldFunc = original })
-			liftHoldFunc = func(int, string) error {
-				lifts++
-				if lifts <= len(tc.liftErrs) {
-					return tc.liftErrs[lifts-1]
-				}
-				return nil
-			}
-			k := newTestKept(t, func(context.Context) error { return tc.barrierErr })
-			k.connections = []criu.TCPConnection{{
-				Local: netip.MustParseAddrPort("100.66.1.10:40000"), Remote: netip.MustParseAddrPort("100.66.2.20:6001"),
-			}}
+			hold := &fakeHold{liftErrs: tc.liftErrs}
+			lifted := make(chan int, 1)
+			k := newTestKept(t, func(context.Context) error {
+				// The hold is in place until every member restored its sockets.
+				lifted <- hold.lifts
+				return tc.barrierErr
+			})
+			k.connections = []criu.TCPConnection{keptConnection("100.66.1.10:40000", "100.66.2.20:6001")}
+			k.hold = hold
 			k.start(context.Background())
 			_ = await(t, nsrestoreSide(k))
 			_ = k.wait(nil)
+			if got := <-lifted; got != 0 {
+				t.Fatalf("the hold was lifted %d times before the barrier, want it in place", got)
+			}
 
 			// As the restore does once nsrestore has exited.
 			k.close()
-			if lifts != tc.wantLifts {
-				t.Fatalf("the hold was lifted %d times, want %d", lifts, tc.wantLifts)
+			if hold.lifts != tc.wantLifts {
+				t.Fatalf("the hold was lifted %d times, want %d", hold.lifts, tc.wantLifts)
 			}
 		})
 	}

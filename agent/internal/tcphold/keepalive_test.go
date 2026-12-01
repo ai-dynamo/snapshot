@@ -326,3 +326,7 @@ func TestKeepaliveNotFoundNamesTheMissingConnections(t *testing.T) {
 		}
 	}
 }
+
+func connection(local, remote string) criu.TCPConnection {
+	return criu.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)}
+}
