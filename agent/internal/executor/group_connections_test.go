@@ -6,6 +6,11 @@ package executor
 import (
 	"context"
 	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -131,6 +136,59 @@ func TestKeptConnectionsStopWhenTheirContextEnds(t *testing.T) {
 	cancel()
 	if err := await(t, k.served); err == nil {
 		t.Fatal("serve = nil, want an error once its context ended")
+	}
+}
+
+// fakeHold stands in for a cgrouphold.Hold, which only a privileged process can
+// install.
+type fakeHold struct {
+	files []*os.File
+}
+
+func (h *fakeHold) Files() []*os.File { return h.files }
+
+func (h *fakeHold) Dropped() (ingress, egress uint64, err error) { return 3, 5, nil }
+
+func (h *fakeHold) Lift() error { return nil }
+
+func TestKeptConnectionsPassTheHoldsLinksToNSRestore(t *testing.T) {
+	// Each link is a pipe here, so that what nsrestore inherits can be told
+	// apart by writing to it.
+	var links, readers []*os.File
+	for range 2 {
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { reader.Close(); writer.Close() })
+		links, readers = append(links, writer), append(readers, reader)
+	}
+	k := newTestKept(t, nil)
+	k.hold = &fakeHold{files: links}
+
+	// In nsrestore's place, a shell writes to each descriptor that --hold-fd
+	// names the descriptor's number.
+	cmd := exec.Command("sh", "-c", `while [ $# -gt 1 ]; do [ "$1" != --hold-fd ] || printf %s "$2" >&"$2"; shift; done`)
+	cmd.ExtraFiles = []*os.File{os.Stdin}
+	k.inherit(cmd)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("the process that inherits the links: %v\n%s", err, output)
+	}
+	for i, reader := range readers {
+		_ = links[i].Close()
+		got, err := io.ReadAll(reader)
+		// The links follow the descriptor that the command already had and
+		// the peer sync socket.
+		if want := strconv.Itoa(firstExtraFileDescriptor + 2 + i); err != nil || string(got) != want {
+			t.Errorf("link %d received %q, %v, want %q from the descriptor that --hold-fd names", i, got, err, want)
+		}
+	}
+
+	without := newTestKept(t, nil)
+	cmd = exec.Command("true")
+	without.inherit(cmd)
+	if slices.Contains(cmd.Args, "--hold-fd") || len(cmd.ExtraFiles) != 1 {
+		t.Errorf("a member without a hold passes %v and %d files, want the peer sync socket alone", cmd.Args, len(cmd.ExtraFiles))
 	}
 }
 

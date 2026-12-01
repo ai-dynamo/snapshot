@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -230,5 +231,38 @@ func TestCustomStorageOptionsValidateDescriptors(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestKeepHoldLinksKeepsThemFromTheProcessesItStarts(t *testing.T) {
+	// A descriptor arrives from the agent without close-on-exec, as this copy
+	// is.
+	link, err := unix.Dup(int(os.Stdin.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(link)
+
+	if err := keepHoldLinks([]int{link}); err != nil {
+		t.Fatal(err)
+	}
+	if flags, err := unix.FcntlInt(uintptr(link), unix.F_GETFD, 0); err != nil || flags&unix.FD_CLOEXEC == 0 {
+		t.Fatalf("the link is not close-on-exec: %v", err)
+	}
+	// CRIU and the processes it restores start like this one.
+	child := exec.Command("test", "!", "-e", "/proc/self/fd/"+strconv.Itoa(link))
+	if output, err := child.CombinedOutput(); err != nil {
+		t.Fatalf("a process that nsrestore started has the link: %v\n%s", err, output)
+	}
+
+	closed, err := unix.Dup(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unix.Close(closed)
+	for name, fd := range map[string]int{"a descriptor that is not open": closed, "standard error": 2} {
+		if err := keepHoldLinks([]int{fd}); err == nil {
+			t.Errorf("keepHoldLinks accepted %s", name)
+		}
 	}
 }
