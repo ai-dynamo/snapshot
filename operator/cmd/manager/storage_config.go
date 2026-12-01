@@ -14,10 +14,14 @@ import (
 )
 
 // mustStorageConfig reads configPath and returns its decoded form alongside
-// the store ID it configures. On invalid configuration, it logs the error
-// and exits with status 1.
-func mustStorageConfig(configPath string) (storage.Config, string) {
+// the store ID it configures. The S3 access settings at accessPath are added
+// to an S3 store. On invalid configuration, it logs the error and exits with
+// status 1.
+func mustStorageConfig(configPath, accessPath string) (storage.Config, string) {
 	cfg, err := loadStorageConfig(configPath)
+	if err == nil {
+		err = applyS3AccessSettings(&cfg, accessPath)
+	}
 	if err != nil {
 		ctrl.Log.Error(err, "invalid storage configuration")
 		os.Exit(1)
@@ -55,6 +59,36 @@ func loadStorageConfig(configPath string) (storage.Config, error) {
 		return storage.Config{}, fmt.Errorf("decode storage configuration: %w", err)
 	}
 	return cfg, nil
+}
+
+// s3AccessSettings say how the S3 store is reached. The chart renders them in
+// s3-access.yaml, apart from the location in storage.yaml.
+type s3AccessSettings struct {
+	CredentialsSecretRef *storage.KeyRef `json:"credentialsSecretRef,omitempty"`
+	Addressing           string          `json:"addressing,omitempty"`
+	AllowHTTP            bool            `json:"allowHTTP,omitempty"`
+	CABundleConfigMapRef *storage.KeyRef `json:"caBundleConfigMapRef,omitempty"`
+}
+
+// applyS3AccessSettings reads the settings at accessPath into the S3 store of
+// cfg. An empty path or a configuration without an S3 store reads nothing.
+func applyS3AccessSettings(cfg *storage.Config, accessPath string) error {
+	if accessPath == "" || cfg.S3 == nil {
+		return nil
+	}
+	data, err := os.ReadFile(accessPath)
+	if err != nil {
+		return fmt.Errorf("read S3 access settings: %w", err)
+	}
+	var access s3AccessSettings
+	if err := yaml.UnmarshalStrict(data, &access); err != nil {
+		return fmt.Errorf("decode S3 access settings: %w", err)
+	}
+	cfg.S3.CredentialsSecretRef = access.CredentialsSecretRef
+	cfg.S3.Addressing = access.Addressing
+	cfg.S3.AllowHTTP = access.AllowHTTP
+	cfg.S3.CABundleConfigMapRef = access.CABundleConfigMapRef
+	return nil
 }
 
 // configuredStoreID validates the deployment's resolved backend configuration

@@ -73,7 +73,7 @@ func TestMustStorageConfigReturnsID(t *testing.T) {
 		{name: "s3 configured", path: s3Path, want: "store-v1-"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, storeID := mustStorageConfig(tc.path)
+			_, storeID := mustStorageConfig(tc.path, "")
 			if tc.name == "s3 configured" {
 				assert.True(t, strings.HasPrefix(storeID, tc.want))
 				return
@@ -87,7 +87,7 @@ func TestMustStorageConfigExitsOnInvalidConfiguration(t *testing.T) {
 	// Exercise os.Exit in a subprocess so it cannot terminate the test runner.
 	if os.Getenv("SNAPSHOT_TEST_STORAGE_CONFIG_EXIT") == "1" {
 		ctrl.SetLogger(zap.New())
-		mustStorageConfig(os.Getenv("SNAPSHOT_TEST_STORAGE_CONFIG_PATH"))
+		mustStorageConfig(os.Getenv("SNAPSHOT_TEST_STORAGE_CONFIG_PATH"), "")
 		os.Exit(0) // Returning instead of exiting must fail the parent assertion.
 	}
 	executable, err := os.Executable()
@@ -174,21 +174,31 @@ func TestConfiguredStoreIDMissingFileDoesNotFallBackToLegacy(t *testing.T) {
 	assert.Empty(t, id)
 }
 
-func TestStorageConfigDecodesTheS3AccessSettings(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "storage.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+`  credentialsSecretRef:
-    name: s3-credentials
-    key: creds
-  addressing: path
-  allowHTTP: true
-  caBundleConfigMapRef:
-    name: s3-ca
-    key: ca.crt
-`), 0o600))
+func writeS3Config(t *testing.T, access string) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "storage.yaml")
+	accessPath := filepath.Join(dir, "s3-access.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML), 0o600))
+	require.NoError(t, os.WriteFile(accessPath, []byte(access), 0o600))
+	return configPath, accessPath
+}
 
+func TestS3AccessSettingsAreAddedToTheS3Store(t *testing.T) {
+	configPath, accessPath := writeS3Config(t, `credentialsSecretRef:
+  name: s3-credentials
+  key: creds
+addressing: path
+allowHTTP: true
+caBundleConfigMapRef:
+  name: s3-ca
+  key: ca.crt
+`)
 	cfg, err := loadStorageConfig(configPath)
-
 	require.NoError(t, err)
+
+	require.NoError(t, applyS3AccessSettings(&cfg, accessPath))
+
 	assert.Equal(t, "s3-credentials", cfg.S3.CredentialsSecretRef.Name)
 	assert.Equal(t, "creds", cfg.S3.CredentialsSecretRef.Key)
 	assert.Equal(t, "path", cfg.S3.Addressing)
@@ -196,12 +206,43 @@ func TestStorageConfigDecodesTheS3AccessSettings(t *testing.T) {
 	assert.Equal(t, "s3-ca", cfg.S3.CABundleConfigMapRef.Name)
 }
 
-func TestStorageConfigRejectsAnUnknownAddressingMode(t *testing.T) {
-	configPath := filepath.Join(t.TempDir(), "storage.yaml")
-	require.NoError(t, os.WriteFile(configPath, []byte(s3StorageYAML+"  addressing: dual\n"), 0o600))
-
+func TestS3AccessSettingsMayBeEmptyOrLeftOut(t *testing.T) {
+	configPath, accessPath := writeS3Config(t, "{}\n")
 	cfg, err := loadStorageConfig(configPath)
 	require.NoError(t, err)
+
+	require.NoError(t, applyS3AccessSettings(&cfg, accessPath))
+	require.NoError(t, applyS3AccessSettings(&cfg, ""))
+
+	assert.Nil(t, cfg.S3.CredentialsSecretRef)
+	assert.Empty(t, cfg.S3.Addressing)
+	assert.False(t, cfg.S3.AllowHTTP)
+}
+
+func TestS3AccessSettingsAreNotReadForAPVCStore(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "storage.yaml")
+	require.NoError(t, os.WriteFile(configPath, []byte(pvcStorageYAML), 0o600))
+	cfg, err := loadStorageConfig(configPath)
+	require.NoError(t, err)
+
+	require.NoError(t, applyS3AccessSettings(&cfg, filepath.Join(t.TempDir(), "missing.yaml")))
+}
+
+func TestS3AccessSettingsRejectUnknownFieldsAndAMissingFile(t *testing.T) {
+	configPath, accessPath := writeS3Config(t, "unknown: true\n")
+	cfg, err := loadStorageConfig(configPath)
+	require.NoError(t, err)
+
+	require.ErrorContains(t, applyS3AccessSettings(&cfg, accessPath), "decode S3 access settings")
+	require.ErrorIs(t, applyS3AccessSettings(&cfg, filepath.Join(t.TempDir(), "missing.yaml")), os.ErrNotExist)
+}
+
+func TestStorageConfigRejectsAnUnknownAddressingMode(t *testing.T) {
+	configPath, accessPath := writeS3Config(t, "addressing: dual\n")
+	cfg, err := loadStorageConfig(configPath)
+	require.NoError(t, err)
+	require.NoError(t, applyS3AccessSettings(&cfg, accessPath))
+
 	_, err = configuredStoreID(cfg, configPath)
 
 	require.ErrorContains(t, err, "addressing must be path or virtual")
