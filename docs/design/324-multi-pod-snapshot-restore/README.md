@@ -532,7 +532,13 @@ single-Pod content is named after its `PodSnapshot`. In one status write, the
 operator records it by name and UID in the `PodGroupSnapshot`'s
 `status.boundGroupContentRef`, and records for each member the source Pod it
 checked, by name and UID with its node, as `status.members[].sourcePod`,
-before it creates a member `PodSnapshot` for every Pod in the group. A member's
+before it creates a member `PodSnapshot` for every Pod in the group. If the
+operator restarts after creating the group content and before that status
+write, the request is still unbound, so admission checks the sources again, and
+the operator adopts the group content at its derived name only if it lists the
+request's member IDs in rank order; one with other members is left alone, with
+a conflict event. Once bound, the operator accepts the group content only with
+the recorded UID. A member's
 Pod UID is optional, as for a standalone `PodSnapshot`: the controller reads
 each source Pod by name when it checks it, and the UID it reads must equal the
 member's when the member names one. Every member `PodSnapshot` pins the
@@ -542,10 +548,11 @@ admission checked is therefore the Pod that is captured, and a Pod replaced
 since fails that member with `StalePodReference`. Existing member
 `PodSnapshot`s are adopted with their pins unchanged. One
 rule matches a member `PodSnapshot` to its member wherever the operator or an
-agent compares them: its name and containers equal the member's source, and its
-UID equals the member's recorded `sourcePod` UID, so a `PodSnapshot` pinned to
-any other Pod, or to none, matches no member, nor does any before `sourcePod`
-is recorded. Each one is owned by the
+agent compares them: its `spec.source.podRef.name` and
+`spec.source.podRef.containers` equal the member's source, and its
+`spec.source.podRef.uid` equals the member's recorded `sourcePod` UID, so a
+`PodSnapshot` pinned to any other Pod, or to none, matches no member, nor does
+any before `sourcePod` is recorded. Each one is owned by the
 `PodGroupSnapshot` and names the group content in an immutable `spec.podGroup`,
 with the content's name and UID and the member's ID, which the `PodSnapshot`
 controller copies unchanged into the member's `PodSnapshotContent`. The agent
@@ -1493,10 +1500,13 @@ limit of 256 members is not a qualified scale: the cost of the API's validation
 rules and each session's control store are sized for it, alpha qualifies groups
 of 2 to 16 members, and validating a group's status at the maximum size belongs
 to the later scale qualification. A group's spec and status are one object and
-must fit the cluster's object size limit, 1.5 MiB by etcd's default: 256
-members with ordinary templates fit with every member's recorded identities and
-a maximum-length message, but a group whose members' templates and failure
-messages are all at their maximum size can exceed it.
+must fit the cluster's object size limit, 1.5 MiB by etcd's default. The
+implementation's tests show two 256-member cases fit: the longest spec through
+each status write the operator makes, and every member failed with a
+maximum-length message and ordinary templates. Larger templates and messages
+can exceed the limit. If a status write would exceed it, the API server refuses
+the write: the last recorded status stays in place, and normal cleanup can be
+blocked while writes keep failing.
 
 The `PodGroupSnapshot` controller creates one owned `PodSnapshot` per member, so
 artifacts, storage, and cleanup reuse the per-Pod pipeline, and deleting the group
@@ -1856,8 +1866,9 @@ settings to its `PodSnapshot`, a check that fails when SNEP-411's settings gain
 a field, sources given without a Pod UID, with a Pod replaced before the checks
 whose replacement is checked and pinned, one replaced between the checks and
 the member's creation that keeps the checked UID and fails with
-`StalePodReference`, members adopted with their pins unchanged after an
-operator restart or a partial creation, and members created after a restart
+`StalePodReference`, a group content created before an operator restart that
+lost the binding write adopted only when its member IDs match, members adopted
+with their pins unchanged after an operator restart or a partial creation, and members created after a restart
 pinned to the recorded source Pod even when a replacement now holds its name,
 a member `PodSnapshot` pinned to another UID matching no member, a group
 content recreated under the same name with the same member IDs neither adopted
@@ -2014,6 +2025,12 @@ review that settles the open questions in [Appendix A](#a-open-questions).
 
 **GA** is not planned by this SNEP.
 
+**Follow-up work**, outside these criteria: a cold-start fallback, that is how
+an owner falls back to a cold start when a group restore is refused or fails,
+and what Snapshot reports to drive it; retrying a failed group restore, which
+today needs new Pods for the whole group; and import, which
+[Appendix A](#a-open-questions) describes (question 5).
+
 ## Implementation History
 
 - 2026-09: Tracking issue #324 and the first draft of this SNEP.
@@ -2061,6 +2078,11 @@ review that settles the open questions in [Appendix A](#a-open-questions).
   size limit; a member label can't also be a group label; the operator's
   snapshot checks end at pinning; the chart ships no user role; and turning
   pod groups off needs every group resource deleted first.
+- 2026-12-01: From the reviews of #325 and #811: how a group content created
+  before a lost binding write is adopted; the matching rule names
+  `spec.source.podRef.uid`; what happens when a status write would exceed the
+  object size limit; and the follow-up work (cold-start fallback, restore
+  retry, import).
 
 ## Alternatives
 
@@ -2373,7 +2395,7 @@ type PodGroupSnapshotSpec struct {
 	// Members in rank order: list order is the rank. The list is atomic, so
 	// CEL compares it in order and the spec's immutability rule also refuses
 	// a reorder; the rule above keeps member IDs unique. The CEL cost of the
-	// rules, the status, and each session's control store are sized for 256.
+	// rules and each session's control store are sized for 256.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=atomic
@@ -2422,8 +2444,7 @@ type PodGroupSnapshotMemberStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Reason string `json:"reason,omitempty"`
-	// Message is at most 1024 characters, so the messages of 256 members with
-	// ordinary templates fit in one object; the group's conditions hold longer
+	// Message is at most 1024 characters; the group's conditions hold longer
 	// explanations.
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
