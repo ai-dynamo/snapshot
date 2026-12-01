@@ -30,14 +30,14 @@ type restoreFormationObservation struct {
 // observeFormation checks the formation prerequisites in order. Only a group
 // with a complete, scheduled membership needs a node-agent lookup.
 func (r *PodGroupRestoreReconciler) observeFormation(
-	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool, registrationErr error,
+	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool, incompleteErr error,
 ) (restoreFormationObservation, error) {
 	pods, err := r.observePods(ctx, restore, confirm)
-	if registrationErr != nil {
-		pods.registrationErr = errors.Join(registrationErr, pods.registrationErr)
+	if incompleteErr != nil {
+		pods.incompleteErr = errors.Join(incompleteErr, pods.incompleteErr)
 	}
 	out := restoreFormationObservation{restorePodsObservation: pods}
-	if err != nil || pods.registrationErr != nil || restore.Status.FormedTime != nil {
+	if err != nil || pods.incompleteErr != nil || restore.Status.FormedTime != nil {
 		return out, err
 	}
 	out.blocker = registrationBlocker(pods)
@@ -71,7 +71,8 @@ func (r *PodGroupRestoreReconciler) observeFormation(
 	}
 	wait, err := waitForPodGroupAgents(ctx, reader, r.AgentNamespace, r.AgentSelector, nodes)
 	if err != nil {
-		return out, err
+		out.incompleteErr = err
+		return out, nil
 	}
 	if wait != nil {
 		out.blocker = &podGroupCause{snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, wait.message}
@@ -137,12 +138,12 @@ func deriveRestoreFormationStatus(
 	if next.FormedTime != nil {
 		return *next
 	}
-	if observed.registrationErr == nil {
+	if observed.incompleteErr == nil {
 		countFormingRestoreMembers(next, observed.restorePodsObservation)
 	}
 
 	if next.FormationStartTime == nil && slices.ContainsFunc(observed.pods, func(pod restorePodObservation) bool {
-		return pod.pod.Spec.NodeName != ""
+		return pod.pod != nil && pod.pod.Spec.NodeName != ""
 	}) {
 		start := metav1.NewTime(now.Truncate(time.Second))
 		next.FormationStartTime = &start

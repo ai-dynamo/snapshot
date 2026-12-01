@@ -311,6 +311,60 @@ func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {
 	}
 }
 
+func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		lateCandidate bool
+	}{
+		{name: "observe recorded Pods only"},
+		{name: "observe a new candidate", lateCandidate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+			r, _ := registrationReconciler(objects...)
+			pinned := reconcileRegistration(t, r, attempt)
+			require.True(t, restoreHasPins(&pinned.Status))
+			past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
+			pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
+			entry := snapshotv1alpha1.PodGroupRestorePod{Name: "restore-b-retired", UID: "uid-b-retired", MemberID: "b"}
+			pinned.Status.Pods = append(pinned.Status.Pods, entry)
+			require.NoError(t, r.Status().Update(t.Context(), pinned))
+			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+			readErr := errors.New("live Pod lookup failed")
+			failLivePodRead(r, client.ObjectKey{Namespace: attempt.Namespace, Name: entry.Name}, readErr)
+
+			wantPods := pinned.Status.Pods
+			var late *corev1.Pod
+			if tc.lateCandidate {
+				late = restoreRegistrationPod(t, "b")
+				late.Name, late.UID = "restore-b-late", "uid-b-late"
+				require.NoError(t, r.Create(t.Context(), late))
+				wantPods = append(wantPods, snapshotv1alpha1.PodGroupRestorePod{
+					Name: late.Name, UID: late.UID, MemberID: "b",
+				})
+			}
+
+			key := client.ObjectKeyFromObject(attempt)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.Equal(t, wantPods, got.Status.Pods)
+			require.Len(t, got.Status.Members, 2)
+			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
+			assert.Equal(t, int32(1), got.Status.ReleasedMembers)
+			requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
+			assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, got.Status.Members[1].Phase)
+			assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
+			if late != nil {
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
+				assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			}
+		})
+	}
+}
+
 // TestRestoreTerminalOutcomeSurvivesScaleDown keeps Ready or the first
 // failure when members disappear, including a peer released before failure.
 func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {

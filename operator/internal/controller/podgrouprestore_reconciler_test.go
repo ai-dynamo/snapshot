@@ -93,6 +93,18 @@ func registrationReconciler(objs ...client.Object) (*PodGroupRestoreReconciler, 
 	}, recorder
 }
 
+// failLivePodRead makes the API server lookup of one Pod fail.
+func failLivePodRead(r *PodGroupRestoreReconciler, key client.ObjectKey, readErr error) {
+	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, wanted client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok && wanted == key {
+				return readErr
+			}
+			return c.Get(ctx, wanted, obj, opts...)
+		},
+	})
+}
+
 // reconcileRegistration runs the attempt and returns its stored state.
 func reconcileRegistration(t *testing.T, r *PodGroupRestoreReconciler, attempt *snapshotv1alpha1.PodGroupRestore) *snapshotv1alpha1.PodGroupRestore {
 	t.Helper()
@@ -455,6 +467,27 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 			assert.NotContains(t, replacement.Annotations, podcontract.RestoreGroupUIDAnnotation)
 		})
 	}
+}
+
+func TestRestoreCleanupKeepsFinalizerWhenRecordedPodReadFails(t *testing.T) {
+	attempt, objects := restoreRegistrationFixtures(t, "a")
+	now := metav1.Now()
+	attempt.DeletionTimestamp = &now
+	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: "restore-a", UID: "uid-a", MemberID: "a"}}
+	r, _ := registrationReconciler(append(objects, attempt)...)
+	readErr := errors.New("live Pod lookup failed")
+	failLivePodRead(r, client.ObjectKey{Namespace: attempt.Namespace, Name: "restore-a"}, readErr)
+
+	key := client.ObjectKeyFromObject(attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.ErrorIs(t, err, readErr)
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, r.Get(t.Context(), key, got))
+	requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonCancelled, podGroupRestoreKind.cancelledMessage)
+	assert.Equal(t, attempt.Status.Pods, got.Status.Pods)
+	assert.Equal(t, attempt.Finalizers, got.Finalizers)
+	assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
 }
 
 // TestRestoreCleanupAbandoned checks that a forming attempt with no remaining

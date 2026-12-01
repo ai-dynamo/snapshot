@@ -45,7 +45,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if restoreAcceptsPods(restore) {
 		pods, err = r.observePods(ctx, restore, false)
 	} else {
-		pods, err = r.observeRecordedRestorePods(ctx, restore)
+		pods = r.observeRecordedRestorePods(ctx, restore)
 	}
 	if err != nil {
 		return ctrl.Result{}, err
@@ -68,8 +68,8 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
 	}
-	if pods.registrationErr != nil {
-		return ctrl.Result{}, pods.registrationErr
+	if pods.incompleteErr != nil {
+		return ctrl.Result{}, pods.incompleteErr
 	}
 	if err := r.cleanupRestore(ctx, restore); err != nil {
 		return ctrl.Result{}, err

@@ -23,7 +23,8 @@ import (
 // maxRestorePods is the API's limit on registered Pods, including duplicates.
 const maxRestorePods = 512
 
-// restorePodObservation holds a live identity, its record, and any proposed claim.
+// restorePodObservation holds a Pod's record and any proposed claim.
+// The Pod is absent when its recorded identity could not be verified.
 type restorePodObservation struct {
 	pod       *corev1.Pod
 	entry     snapshotv1alpha1.PodGroupRestorePod
@@ -34,17 +35,21 @@ type restorePodObservation struct {
 
 // restorePodsObservation contains the observations used to derive registration status.
 type restorePodsObservation struct {
-	source          restoreSource
-	pods            []restorePodObservation
-	limitReached    bool
-	registrationErr error
+	source       restoreSource
+	pods         []restorePodObservation
+	limitReached bool
+
+	// With incompleteErr set, the pass can still record verified identities and
+	// outcomes. New mappings, claims, formation, and cleanup wait for a
+	// successful pass. The reconcile returns the error after recording status.
+	incompleteErr error
 }
 
-// podRecords returns the observed identities. A registration error keeps
-// saved entries and defers new mappings until a clean reconcile.
+// podRecords returns the observed identities. An incomplete observation
+// keeps saved entries and defers new mappings until a clean reconcile.
 func (o restorePodsObservation) podRecords(previous []snapshotv1alpha1.PodGroupRestorePod) []snapshotv1alpha1.PodGroupRestorePod {
 	var saved map[types.UID]snapshotv1alpha1.PodGroupRestorePod
-	if o.registrationErr != nil {
+	if o.incompleteErr != nil {
 		saved = make(map[types.UID]snapshotv1alpha1.PodGroupRestorePod, len(previous))
 		for _, entry := range previous {
 			saved[entry.UID] = entry
@@ -53,7 +58,7 @@ func (o restorePodsObservation) podRecords(previous []snapshotv1alpha1.PodGroupR
 	var records []snapshotv1alpha1.PodGroupRestorePod
 	for _, pod := range o.pods {
 		entry := pod.entry
-		if o.registrationErr != nil {
+		if o.incompleteErr != nil {
 			if old, ok := saved[entry.UID]; ok {
 				entry = old
 			} else {
@@ -128,7 +133,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 		return out, err
 	}
 	if restore.Status.FormedTime != nil && !restoreRegistrationNeedsSource(restore, candidates.Items) {
-		return r.observeRecordedRestorePods(ctx, restore)
+		return r.observeRecordedRestorePods(ctx, restore), nil
 	}
 	source, err := readRestoreSource(ctx, reader, restore)
 	source.live = confirm
@@ -145,7 +150,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 	if err != nil && source.snapshot == nil && restore.Status.FormedTime == nil {
 		return out, err
 	}
-	out.source, out.registrationErr = source, err
+	out.source, out.incompleteErr = source, err
 	slices.SortFunc(candidates.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
 	byName := make(map[string]*corev1.Pod, len(candidates.Items))
 	for i := range candidates.Items {
@@ -156,14 +161,16 @@ func (r *PodGroupRestoreReconciler) observePods(
 	for _, entry := range restore.Status.Pods {
 		pod, live, err := r.recordedPod(ctx, restore.Namespace, entry, byName[entry.Name], confirm)
 		if err != nil {
-			return out, err
+			out.incompleteErr = errors.Join(out.incompleteErr, err)
+			out.pods = append(out.pods, restorePodObservation{entry: entry})
+			continue
 		}
 		if pod == nil {
 			continue
 		}
 		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, live, entry)
 		if err != nil {
-			out.registrationErr = errors.Join(out.registrationErr, err)
+			out.incompleteErr = errors.Join(out.incompleteErr, err)
 		}
 		if observed.entry.UID != "" {
 			out.pods = append(out.pods, observed)
@@ -186,7 +193,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 		}
 		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, confirm, snapshotv1alpha1.PodGroupRestorePod{})
 		if err != nil {
-			out.registrationErr = errors.Join(out.registrationErr, err)
+			out.incompleteErr = errors.Join(out.incompleteErr, err)
 		}
 		if observed.entry.UID != "" {
 			out.pods = append(out.pods, observed)
@@ -217,12 +224,14 @@ func restoreRegistrationNeedsSource(restore *snapshotv1alpha1.PodGroupRestore, c
 // exist, even after an attempt stops taking new registrations.
 func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
-) (restorePodsObservation, error) {
+) restorePodsObservation {
 	var out restorePodsObservation
 	for _, entry := range restore.Status.Pods {
 		pod, _, err := r.recordedPod(ctx, restore.Namespace, entry, nil, false)
 		if err != nil {
-			return out, err
+			out.incompleteErr = errors.Join(out.incompleteErr, err)
+			out.pods = append(out.pods, restorePodObservation{entry: entry})
+			continue
 		}
 		if pod != nil {
 			if restoreAcceptsPods(restore) {
@@ -232,7 +241,7 @@ func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
 			out.pods = append(out.pods, restorePodObservation{pod: pod, entry: entry})
 		}
 	}
-	return out, nil
+	return out
 }
 
 // recordedPod returns the recorded UID. A listed Pod comes from the live list

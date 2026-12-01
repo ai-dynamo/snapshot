@@ -316,6 +316,80 @@ func TestRestoreFormationTimesOut(t *testing.T) {
 	assert.Equal(t, got.Status.FormationStartTime, later.Status.FormationStartTime)
 }
 
+func TestRestoreFormationKeepsRecordWhenPodLookupFails(t *testing.T) {
+	for _, clockStarted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ClockStarted=%t", clockStarted), func(t *testing.T) {
+			attempt, objects := restoreRegistrationFixtures(t, "a")
+			entry := snapshotv1alpha1.PodGroupRestorePod{
+				Name: "restore-a", UID: "uid-a", MemberID: "a", Claimed: true,
+				ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+			}
+			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{entry}
+			if clockStarted {
+				start := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
+				attempt.Status.FormationStartTime = &start
+			}
+			r, _ := registrationReconciler(append(objects, attempt)...)
+			readErr := errors.New("live Pod lookup failed")
+			failLivePodRead(r, client.ObjectKey{Namespace: attempt.Namespace, Name: entry.Name}, readErr)
+
+			key := client.ObjectKeyFromObject(attempt)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.Equal(t, attempt.Status.Pods, got.Status.Pods)
+			assert.Equal(t, attempt.Status.FormationStartTime, got.Status.FormationStartTime)
+			if clockStarted {
+				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
+			} else {
+				assert.Equal(t, attempt.Status.Conditions, got.Status.Conditions)
+				assert.Nil(t, got.Status.FormedTime)
+			}
+		})
+	}
+}
+
+func TestRestoreFormationStartsClockWhenLiveAgentListFails(t *testing.T) {
+	attempt, objects, _, _ := formationFixtures(t, "a")
+	setPodGroupCondition(&attempt.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse,
+		podGroupCause{snapshotv1alpha1.PodGroupReasonPodNotScheduled, "waiting for the Pod to be scheduled"},
+		time.Now().Truncate(time.Second))
+	r, _ := registrationReconciler(objects...)
+	readErr := errors.New("agent list unavailable")
+	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			options := (&client.ListOptions{}).ApplyOptions(opts)
+			if _, ok := list.(*corev1.PodList); ok && options.Namespace == r.AgentNamespace {
+				return readErr
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				t.Error("an incomplete observation must not patch a Pod")
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+
+	key := client.ObjectKeyFromObject(attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.ErrorIs(t, err, readErr)
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, r.Get(t.Context(), key, got))
+	require.NotNil(t, got.Status.FormationStartTime)
+	assert.Equal(t, attempt.Status.Conditions, got.Status.Conditions)
+	assert.Equal(t, attempt.Status.Pods, got.Status.Pods)
+	assert.Nil(t, got.Status.FormedTime)
+	assert.Nil(t, got.Status.GroupContentRef)
+	assert.Empty(t, got.Status.Members)
+}
+
 func TestRestoreFormationRegistrationError(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -515,7 +589,7 @@ func TestRestoreFormationKeepsSavedIdentityWhenPodVerificationFails(t *testing.T
 					return c.Get(ctx, key, obj, opts...)
 				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					t.Error("a registration error alone must not force live confirmation")
+					t.Error("an incomplete observation alone must not force live confirmation")
 					return c.List(ctx, list, opts...)
 				},
 			})

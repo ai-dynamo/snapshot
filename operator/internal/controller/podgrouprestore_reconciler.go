@@ -64,8 +64,8 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	desired := deriveRestoreFormationStatus(restore, observed, time.Now())
 	if formationNeedsConfirmation(restore.Status, desired) {
-		// A clean live read cannot clear a registration error from this pass.
-		observed, err = r.observeFormation(ctx, restore, true, observed.registrationErr)
+		// A clean live read does not clear an error from this pass.
+		observed, err = r.observeFormation(ctx, restore, true, observed.incompleteErr)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -74,8 +74,8 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
 	}
-	if observed.registrationErr != nil {
-		return ctrl.Result{}, observed.registrationErr
+	if observed.incompleteErr != nil {
+		return ctrl.Result{}, observed.incompleteErr
 	}
 	if restoreAcceptsPods(restore) {
 		if err := r.claimPods(ctx, restore, observed.pods); err != nil {
@@ -90,10 +90,7 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 // reconcileInactiveRestore prunes recorded Pods and cleans up an ended attempt.
 func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
-	observed, err := r.observeRecordedRestorePods(ctx, restore)
-	if err != nil {
-		return err
-	}
+	observed := r.observeRecordedRestorePods(ctx, restore)
 	next := restore.Status.DeepCopy()
 	next.Pods = observed.podRecords(restore.Status.Pods)
 	if !restore.DeletionTimestamp.IsZero() && !podGroupRestoreFinished(next) && !restoreAbandoned(next) {
@@ -102,6 +99,9 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 	}
 	if err := r.recordStatus(ctx, restore, *next); err != nil {
 		return err
+	}
+	if observed.incompleteErr != nil {
+		return observed.incompleteErr
 	}
 	return r.cleanupRestore(ctx, restore)
 }
