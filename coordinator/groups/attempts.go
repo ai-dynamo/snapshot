@@ -22,22 +22,20 @@ const (
 	// up.
 	uidField = "metadata.uid"
 
-	// snapshotRefField indexes PodGroupRestores by spec.snapshotRef.uid, which
-	// snapshotRequests looks up.
-	snapshotRefField = "spec.snapshotRef.uid"
+	// groupContentRefField indexes formed restores by their group content's UID.
+	groupContentRefField = "status.groupContentRef.uid"
 )
 
 // indexUID returns the index values of an object under uidField.
 func indexUID(obj client.Object) []string { return []string{string(obj.GetUID())} }
 
-// indexSnapshotRef returns the index values of a PodGroupRestore under
-// snapshotRefField.
-func indexSnapshotRef(obj client.Object) []string {
+// indexGroupContentRef returns the UID recorded at formation.
+func indexGroupContentRef(obj client.Object) []string {
 	restore, ok := obj.(*v1alpha1.PodGroupRestore)
-	if !ok {
+	if !ok || restore.Status.GroupContentRef == nil {
 		return nil
 	}
-	return []string{string(restore.Spec.SnapshotRef.UID)}
+	return []string{string(restore.Status.GroupContentRef.UID)}
 }
 
 // The kinds of a group resource, which a request names.
@@ -83,8 +81,10 @@ func NewAttempts(ctx context.Context, mgr manager.Manager) (*Attempts, error) {
 			return nil, fmt.Errorf("index %T by UID: %w", obj, err)
 		}
 	}
-	if err := indexer.IndexField(ctx, &v1alpha1.PodGroupRestore{}, snapshotRefField, indexSnapshotRef); err != nil {
-		return nil, fmt.Errorf("index the PodGroupRestores by the PodGroupSnapshot they restore: %w", err)
+	if err := indexer.IndexField(
+		ctx, &v1alpha1.PodGroupRestore{}, groupContentRefField, indexGroupContentRef,
+	); err != nil {
+		return nil, fmt.Errorf("index the PodGroupRestores by their recorded group content: %w", err)
 	}
 	return &Attempts{reader: mgr.GetCache()}, nil
 }
@@ -100,10 +100,8 @@ func (as *Attempts) MemberNodes(ctx context.Context, uid types.UID) (map[string]
 	return a.nodes, nil
 }
 
-// get returns the attempt of the group resource with uid, of either kind. It
-// returns nil and an error wrapping session.ErrNotFound when no resource in the
-// cache has that UID, or when it is a restore that has no attempt (see
-// restoreAttempt).
+// get reads the attempt of the group resource with uid. It returns an error
+// wrapping session.ErrNotFound when no group resource has that UID.
 func (as *Attempts) get(ctx context.Context, uid types.UID) (*attempt, error) {
 	var snapshots v1alpha1.PodGroupSnapshotList
 	if err := as.reader.List(ctx, &snapshots, client.MatchingFields{uidField: string(uid)}); err != nil {
@@ -118,27 +116,23 @@ func (as *Attempts) get(ctx context.Context, uid types.UID) (*attempt, error) {
 		return nil, fmt.Errorf("list the PodGroupRestores with UID %s: %w", uid, err)
 	}
 	if len(restores.Items) > 0 {
-		if a, err := as.restore(ctx, &restores.Items[0]); err != nil || a != nil {
-			return a, err
-		}
+		a := restoreAttempt(&restores.Items[0])
+		return &a, nil
 	}
 	return nil, fmt.Errorf("attempt %s: %w", uid, session.ErrNotFound)
 }
 
-// restore returns the attempt of a PodGroupRestore, reading the
-// PodGroupSnapshot it restores, or nil if it has none.
-func (as *Attempts) restore(ctx context.Context, restore *v1alpha1.PodGroupRestore) (*attempt, error) {
-	snapshot := &v1alpha1.PodGroupSnapshot{}
-	key := types.NamespacedName{Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name}
-	switch err := as.reader.Get(ctx, key, snapshot); {
-	case apierrors.IsNotFound(err):
-		snapshot = nil
-	case err != nil:
-		return nil, fmt.Errorf("get the PodGroupSnapshot %s of PodGroupRestore %s: %w", key, restore.Name, err)
+// resolveRestoreRanks reads the content needed to create a restore session.
+// The attempt remains unranked while the content is missing or mismatched.
+func (as *Attempts) resolveRestoreRanks(ctx context.Context, a *attempt) error {
+	content := &v1alpha1.PodGroupSnapshotContent{}
+	key := client.ObjectKey{Name: a.groupContentRef.Name}
+	if err := as.reader.Get(ctx, key, content); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get group content %s for restore %s: %w", key.Name, a.spec.UID, err)
 	}
-	a, ok := restoreAttempt(restore, snapshot)
-	if !ok {
-		return nil, nil
-	}
-	return &a, nil
+	a.rankRestore(content)
+	return nil
 }

@@ -78,7 +78,9 @@ func Setup(mgr manager.Manager, attempts *Attempts, cfg Config) error {
 			return req.logger(log)
 		}).
 		WatchesRawSource(source.TypedKind(cache, &v1alpha1.PodGroupSnapshot{},
-			handler.TypedEnqueueRequestsFromMapFunc(snapshotRequests(attempts.reader, log)))).
+			enqueue[*v1alpha1.PodGroupSnapshot](snapshotKind))).
+		WatchesRawSource(source.TypedKind(cache, &v1alpha1.PodGroupSnapshotContent{},
+			handler.TypedEnqueueRequestsFromMapFunc(groupContentRequests(attempts.reader, log)))).
 		WatchesRawSource(source.TypedKind(cache, &v1alpha1.PodGroupRestore{},
 			enqueue[*v1alpha1.PodGroupRestore](restoreKind))).
 		Complete(r)

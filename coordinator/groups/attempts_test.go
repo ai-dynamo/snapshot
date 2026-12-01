@@ -25,7 +25,7 @@ func fakeReader(t *testing.T, objs ...client.Object) *fake.ClientBuilder {
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).
 		WithIndex(&v1alpha1.PodGroupSnapshot{}, uidField, indexUID).
 		WithIndex(&v1alpha1.PodGroupRestore{}, uidField, indexUID).
-		WithIndex(&v1alpha1.PodGroupRestore{}, snapshotRefField, indexSnapshotRef)
+		WithIndex(&v1alpha1.PodGroupRestore{}, groupContentRefField, indexGroupContentRef)
 }
 
 // fakeAttempts returns Attempts that read objs, indexed as Setup indexes them.
@@ -51,8 +51,9 @@ func TestAttempts(t *testing.T) {
 	ctx := context.Background()
 	snapshot := newSnapshot("snapshot-uid", "a", "b")
 	snapshot.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "a", SourcePod: newSourcePod("a", "node-a")}}
-	restore := newRestore(snapshot, "b", "a")
-	restore.Status.Members = []v1alpha1.PodGroupRestoreMemberStatus{{ID: "b", NodeName: "node-b"}}
+	content := newGroupContent("content-uid", "a", "b")
+	restore := newRestore(content, "b", "a")
+	restore.Status.Members[0].NodeName = "node-b"
 	as := fakeAttempts(t, snapshot, restore)
 
 	t.Run("get", func(t *testing.T) {
@@ -61,9 +62,7 @@ func TestAttempts(t *testing.T) {
 		assertAttempt(t, captureAttempt(snapshot), a)
 		a, err = as.get(ctx, restore.UID)
 		require.NoError(t, err)
-		want, ok := restoreAttempt(restore, snapshot)
-		require.True(t, ok)
-		assertAttempt(t, want, a)
+		assertAttempt(t, restoreAttempt(restore), a)
 		a, err = as.get(ctx, "unknown")
 		require.ErrorIs(t, err, session.ErrNotFound)
 		assert.Nil(t, a)
@@ -80,26 +79,4 @@ func TestAttempts(t *testing.T) {
 		require.ErrorIs(t, err, session.ErrNotFound)
 	})
 
-	t.Run("a restore whose PodGroupSnapshot is gone is read from the restore alone", func(t *testing.T) {
-		as := fakeAttempts(t, restore)
-		a, err := as.get(ctx, restore.UID)
-		require.NoError(t, err)
-		want, ok := restoreAttempt(restore, nil)
-		require.True(t, ok)
-		assertAttempt(t, want, a)
-		assert.False(t, a.ensurable)
-		nodes, err := as.MemberNodes(ctx, restore.UID)
-		require.NoError(t, err)
-		assert.Equal(t, map[string]string{"a": "", "b": "node-b"}, nodes)
-	})
-
-	t.Run("a restore whose targets are not its PodGroupSnapshot's members has no attempt", func(t *testing.T) {
-		mismatched := newRestore(snapshot, "a")
-		as := fakeAttempts(t, snapshot, mismatched)
-		a, err := as.get(ctx, mismatched.UID)
-		require.ErrorIs(t, err, session.ErrNotFound)
-		assert.Nil(t, a)
-		_, err = as.MemberNodes(ctx, mismatched.UID)
-		require.ErrorIs(t, err, session.ErrNotFound)
-	})
 }
