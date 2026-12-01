@@ -52,6 +52,17 @@ jobs:
         working-directory: operator
         run: go test ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
 
+  # Docker compiles the BPF programs, so this is not part of make check.
+  cgrouphold:
+    name: cgrouphold generated BPF object
+    needs: check
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: make -C agent cgrouphold-check-generated
+
   test:
     runs-on: ubuntu-24.04
     steps:
