@@ -20,6 +20,7 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	clientgotesting "k8s.io/client-go/testing"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -63,12 +64,12 @@ func appliedMetadata(t *testing.T, action clientgotesting.PatchAction) metav1.Ob
 
 // publishedRetryStatus returns the retry status on the Pod in the API, and
 // false when it has none.
-func publishedRetryStatus(t *testing.T, w *NodeController, pod *corev1.Pod) (podcontract.RestoreRetryStatus, bool) {
+func publishedRetryStatus(t *testing.T, w *NodeController, pod *corev1.Pod) (types.RestoreRetryStatus, bool) {
 	t.Helper()
 	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.Equal(t, "snapshot-a", live.Annotations[podcontract.RestoreFromAnnotation], "the apply dropped another annotation")
-	status, found, err := podcontract.RestoreRetryStatusFromAnnotations(live.Annotations)
+	status, found, err := types.RestoreRetryStatusFromAnnotations(live.Annotations)
 	require.NoError(t, err)
 	return status, found
 }
@@ -88,11 +89,11 @@ func newRetryStatusController(t *testing.T) (*NodeController, *corev1.Pod) {
 // write goes out in that one write, with every destination's entry.
 func TestWriteRetryStatusWritesEveryDestinationOnce(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 2, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 2, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
 	w.queueRetryStatus(pod)
-	putAttempts(w, pod.UID, "engine-1", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-1-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-1", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-1-id", PodUID: pod.UID})
 	w.queueRetryStatus(pod)
-	putAttempts(w, "another-pod-uid", "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "other-id", PodUID: "another-pod-uid"})
+	putAttempts(w, "another-pod-uid", "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "other-id", PodUID: "another-pod-uid"})
 
 	writeQueuedRetryStatus(w)
 
@@ -104,7 +105,7 @@ func TestWriteRetryStatusWritesEveryDestinationOnce(t *testing.T) {
 	assert.Len(t, metadata.Annotations, 1, "the apply owns more than the retry status")
 	status, found := publishedRetryStatus(t, w, pod)
 	require.True(t, found)
-	assert.Equal(t, podcontract.RestoreRetryStatus{
+	assert.Equal(t, types.RestoreRetryStatus{
 		"engine-0": {Attempt: 2, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID},
 		"engine-1": {Attempt: 1, RetryLimit: 2, ContainerID: "engine-1-id", PodUID: pod.UID},
 	}, status)
@@ -112,13 +113,13 @@ func TestWriteRetryStatusWritesEveryDestinationOnce(t *testing.T) {
 
 func TestWriteRetryStatusSkipsAValueAlreadyWritten(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
 	w.queueRetryStatus(pod)
 	writeQueuedRetryStatus(w)
 	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	written, _ := w.retryStatusWritten.Load(pod.UID)
-	assert.Equal(t, retryStatusDigest(live.Annotations[podcontract.RestoreRetryStatusAnnotation]), written)
+	assert.Equal(t, retryStatusDigest(live.Annotations[types.RestoreRetryStatusAnnotation]), written)
 
 	w.queueRetryStatus(pod)
 	writeQueuedRetryStatus(w)
@@ -128,7 +129,7 @@ func TestWriteRetryStatusSkipsAValueAlreadyWritten(t *testing.T) {
 
 func TestWriteRetryStatusRemovesTheAnnotationWithNoRecordsLeft(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
 	w.queueRetryStatus(pod)
 	writeQueuedRetryStatus(w)
 
@@ -147,7 +148,7 @@ func TestWriteRetryStatusRemovesTheAnnotationWithNoRecordsLeft(t *testing.T) {
 // the record, as after a refusal.
 func TestWriteRetryStatusRemovesAnEntryAnEarlierAgentWrote(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	leaveRetryStatus(t, pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, pod, types.RestoreRetryStatus{
 		"engine-0": {Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID},
 	})
 	op := w.newRestoreOperation(pod, retryStatusPlan(), "engine-0", "engine-0-id", w.nowFn())
@@ -174,7 +175,7 @@ func TestWriteRetryStatusWritesNothingForAPodWithNoRecords(t *testing.T) {
 
 func TestWriteRetryStatusRetriesAFailedWriteThenReportsIt(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
 	writes := 0
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
 		if action.GetSubresource() != "" {
@@ -200,7 +201,7 @@ func TestWriteRetryStatusRetriesAFailedWriteThenReportsIt(t *testing.T) {
 
 func TestWriteRetryStatusDropsAPodThatIsGone(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Resource: "pods"}, pod.Name)
 	})
@@ -214,7 +215,7 @@ func TestWriteRetryStatusDropsAPodThatIsGone(t *testing.T) {
 
 func TestWriteRetryStatusGivesUpOnShutdown(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
 	ctx, cancel := context.WithCancel(context.Background())
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
 		cancel()
@@ -245,8 +246,8 @@ func TestRunRetryStatusQueueStopsWhenTheQueueShutsDown(t *testing.T) {
 // starts a new restore.
 func TestForgetRestorePodForgetsItsAttempts(t *testing.T) {
 	w, pod := newRetryStatusController(t)
-	putAttempts(w, pod.UID, "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
-	putAttempts(w, "another-pod-uid", "engine-0", podcontract.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "other-id", PodUID: "another-pod-uid"})
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	putAttempts(w, "another-pod-uid", "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "other-id", PodUID: "another-pod-uid"})
 	op := w.newRestoreOperation(pod, retryStatusPlan(), "engine-0", "engine-0-id", w.nowFn())
 	_, _, err := op.loadAttempts()
 	require.NoError(t, err)
