@@ -4,6 +4,7 @@
 package podcontract
 
 import (
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -13,554 +14,375 @@ import (
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-const gangGate = "example.com/gang"
+func groupTargetRequest() GroupTargetRequest {
+	return GroupTargetRequest{
+		SnapshotName: "prepared-model", GroupLabelKeys: []string{"example.com/replica", "example.com/zone"},
+		MemberLabelKey: "example.com/member", DestinationContainer: "server", SourceContainer: "main",
+	}
+}
 
-// groupTargetFixture returns an owner's Pod whose destination container,
-// server, is not named after the checkpointed container, main.
 func groupTargetFixture() *corev1.Pod {
 	pod := restorePodFixture()
 	pod.Spec.Containers[0].Name = "server"
+	pod.Labels = map[string]string{"example.com/replica": "1", "example.com/zone": "a", "example.com/member": "worker-0"}
 	return pod
 }
 
-func toServer() GroupTargetRequest {
-	return GroupTargetRequest{DestinationContainer: "server"}
-}
-
-// gatedGroupTarget returns the fixture as BuildGroupTarget shapes it.
-func gatedGroupTarget(t *testing.T) *corev1.Pod {
+func builtGroupTarget(t *testing.T) *corev1.Pod {
 	t.Helper()
-	pod, err := BuildGroupTarget(groupTargetFixture(), toServer(), Options{})
+	pod, err := BuildGroupTarget(groupTargetFixture(), groupTargetRequest(), Options{})
 	if err != nil {
-		t.Fatalf("BuildGroupTarget() failed: %v", err)
+		t.Fatalf("BuildGroupTarget: %v", err)
 	}
 	return pod
 }
 
-func restoreGroupGates(pod *corev1.Pod) int {
-	count := 0
-	for _, gate := range pod.Spec.SchedulingGates {
-		if gate.Name == RestoreGroupSchedulingGate {
-			count++
+func TestParseGroupRestoreDeclaration(t *testing.T) {
+	pod := builtGroupTarget(t)
+	want := GroupRestoreDeclaration{
+		SnapshotName: "prepared-model", GroupKey: "example.com/replica=1,example.com/zone=a",
+		MatchLabels: map[string]string{"example.com/replica": "1", "example.com/zone": "a"}, MemberID: "worker-0",
+	}
+	pod.Annotations[RestoreContainerMapAnnotation] = "not a mapping"
+	for _, order := range []string{
+		"example.com/replica,example.com/zone",
+		"example.com/zone, example.com/replica,example.com/zone",
+	} {
+		pod.Annotations[RestoreGroupLabelsAnnotation] = order
+		got, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("ParseGroupRestoreDeclaration(%q) = %#v, %v, want %#v", order, got, err, want)
 		}
 	}
-	return count
+	pod.Annotations[RestoreGroupLabelsAnnotation] = "example.com/replica"
+	pod.Annotations[RestoreMemberLabelAnnotation] = "example.com/alternate"
+	pod.Labels["example.com/alternate"] = "worker-1"
+	got, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err != nil || got.GroupKey != "example.com/replica=1" || got.MemberID != "worker-1" {
+		t.Fatalf("ParseGroupRestoreDeclaration with different label keys = %#v, %v", got, err)
+	}
+}
+
+func TestGroupRestoreSnapshotNameLength(t *testing.T) {
+	dottedName := strings.Repeat("a", 31) + "." + strings.Repeat("b", 31)
+	request := groupTargetRequest()
+	request.SnapshotName = dottedName
+	pod, err := BuildGroupTarget(groupTargetFixture(), request, Options{})
+	if err != nil {
+		t.Fatalf("BuildGroupTarget rejected a 63-character dotted name: %v", err)
+	}
+	declaration, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err != nil || declaration.SnapshotName != dottedName {
+		t.Fatalf("ParseGroupRestoreDeclaration returned snapshot %q, %v, want %q", declaration.SnapshotName, err, dottedName)
+	}
+
+	request.SnapshotName = dottedName + "b"
+	pod.Annotations[RestoreFromGroupAnnotation] = request.SnapshotName
+	const refusal = RestoreFromGroupAnnotation + " must name a PodGroupSnapshot with at most 63 characters"
+	_, err = ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("ParseGroupRestoreDeclaration error = %v, want %q", err, refusal)
+	}
+	_, err = BuildGroupTarget(groupTargetFixture(), request, Options{})
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("BuildGroupTarget error = %v, want %q", err, refusal)
+	}
+}
+
+func TestParseGroupRestoreDeclarationRejectsMalformedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(*corev1.Pod)
+		refusal string
+	}{
+		{"no snapshot", func(p *corev1.Pod) { delete(p.Annotations, RestoreFromGroupAnnotation) },
+			RestoreFromGroupAnnotation + " must name a PodGroupSnapshot"},
+		{"invalid snapshot name", func(p *corev1.Pod) { p.Annotations[RestoreFromGroupAnnotation] = "bad/name" },
+			RestoreFromGroupAnnotation + " must name a PodGroupSnapshot"},
+		{"standalone declaration", func(p *corev1.Pod) { p.Annotations[RestoreFromAnnotation] = "standalone" },
+			"must not carry " + RestoreFromAnnotation},
+		{"empty list", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "" },
+			RestoreGroupLabelsAnnotation + ` must name a label key, got ""`},
+		{"empty key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "example.com/replica," },
+			RestoreGroupLabelsAnnotation + ` must name a label key, got ""`},
+		{"invalid key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "a/b/c" },
+			RestoreGroupLabelsAnnotation + ` must name a label key, got "a/b/c"`},
+		{"missing group label", func(p *corev1.Pod) { delete(p.Labels, "example.com/zone") },
+			RestoreGroupLabelsAnnotation + ` names label "example.com/zone" with no value`},
+		{"empty group value", func(p *corev1.Pod) { p.Labels["example.com/zone"] = "" },
+			RestoreGroupLabelsAnnotation + ` names label "example.com/zone" with no value`},
+		{"reserved label", func(p *corev1.Pod) {
+			p.Annotations[RestoreGroupLabelsAnnotation] = v1alpha1.PodGroupSnapshotLabel
+			p.Labels[v1alpha1.PodGroupSnapshotLabel] = "prepared-model"
+		}, RestoreGroupLabelsAnnotation + " must not name reserved label " + v1alpha1.PodGroupSnapshotLabel},
+		{"no member key", func(p *corev1.Pod) { delete(p.Annotations, RestoreMemberLabelAnnotation) },
+			RestoreMemberLabelAnnotation + ` must name a label key, got ""`},
+		{"invalid member key", func(p *corev1.Pod) { p.Annotations[RestoreMemberLabelAnnotation] = "a/b/c" },
+			RestoreMemberLabelAnnotation + ` must name a label key, got "a/b/c"`},
+		{"missing member label", func(p *corev1.Pod) { delete(p.Labels, "example.com/member") },
+			`names label "example.com/member" with an invalid member ID ""`},
+		{"empty member ID", func(p *corev1.Pod) { p.Labels["example.com/member"] = "" },
+			`names label "example.com/member" with an invalid member ID ""`},
+		{"invalid member ID", func(p *corev1.Pod) { p.Labels["example.com/member"] = "Worker_0" },
+			`names label "example.com/member" with an invalid member ID "Worker_0"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := builtGroupTarget(t)
+			tc.change(pod)
+			_, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+			if err == nil || !strings.Contains(err.Error(), tc.refusal) {
+				t.Fatalf("ParseGroupRestoreDeclaration error = %v, want %q", err, tc.refusal)
+			}
+		})
+	}
+}
+
+func TestGroupRestoreRefusesMemberLabelInGroupKey(t *testing.T) {
+	pod := builtGroupTarget(t)
+	pod.Annotations[RestoreMemberLabelAnnotation] = "example.com/zone"
+	request := groupTargetRequest()
+	request.MemberLabelKey = "example.com/zone"
+	const refusal = RestoreMemberLabelAnnotation + ` names label "example.com/zone", which is also a group label`
+	_, err := ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("ParseGroupRestoreDeclaration error = %v, want %q", err, refusal)
+	}
+	_, err = BuildGroupTarget(groupTargetFixture(), request, Options{})
+	if err == nil || !strings.Contains(err.Error(), refusal) {
+		t.Errorf("BuildGroupTarget error = %v, want %q", err, refusal)
+	}
 }
 
 func TestBuildGroupTargetShapesTheDestination(t *testing.T) {
-	original := groupTargetFixture()
-	before := original.DeepCopy()
-
-	shaped, err := BuildGroupTarget(original, toServer(), Options{SeccompProfile: DefaultSeccompLocalhostProfile})
+	pod := groupTargetFixture()
+	pod.Labels = nil // A template's controller supplies the labels on creation.
+	pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: "example.com/gang"}}
+	before := pod.DeepCopy()
+	options := Options{SeccompProfile: DefaultSeccompLocalhostProfile}
+	request := groupTargetRequest()
+	shaped, err := BuildGroupTarget(pod, request, options)
 	if err != nil {
-		t.Fatalf("BuildGroupTarget() failed: %v", err)
+		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(original, before) {
-		t.Fatal("BuildGroupTarget() mutated its input")
+	want := map[string]string{
+		"example.com/team":         "inference",
+		RestoreFromGroupAnnotation: "prepared-model", RestoreGroupLabelsAnnotation: "example.com/replica,example.com/zone",
+		RestoreMemberLabelAnnotation: "example.com/member", RestoreContainerMapAnnotation: "main=server",
 	}
-	if !reflect.DeepEqual(shaped.Annotations, before.Annotations) {
-		t.Fatalf("BuildGroupTarget() wrote annotations: %v", shaped.Annotations)
+	if !reflect.DeepEqual(shaped.Annotations, want) ||
+		!reflect.DeepEqual(shaped.Spec.SchedulingGates, before.Spec.SchedulingGates) {
+		t.Fatalf("unexpected annotations or scheduling gates: %#v, %#v", shaped.Annotations, shaped.Spec.SchedulingGates)
 	}
-	if got := restoreGroupGates(shaped); got != 1 || len(shaped.Spec.SchedulingGates) != 1 {
-		t.Fatalf("scheduling gates = %v, want %s once", shaped.Spec.SchedulingGates, RestoreGroupSchedulingGate)
+	container := findContainer(&shaped.Spec, "server")
+	if !reflect.DeepEqual(container.StartupProbe, canonicalRestoreStartupProbe(math.MaxInt32)) ||
+		!matchesLocalhostSeccompProfile(container.SecurityContext.SeccompProfile, options.SeccompProfile) {
+		t.Fatal("unexpected startup probe or seccomp profile")
 	}
-	if !HasRestoreGroupGate(shaped) {
-		t.Fatal("HasRestoreGroupGate() = false on a built group target")
+	if err := ValidateGroupTarget(shaped, ContainerMapping{Source: "main", Destination: "server"}); err != nil {
+		t.Fatal(err)
 	}
-	if len(shaped.Spec.Volumes) != 1 || shaped.Spec.Volumes[0].EmptyDir == nil {
-		t.Fatalf("expected one snapshot control emptyDir, got %#v", shaped.Spec.Volumes)
+	again, err := BuildGroupTarget(shaped, request, options)
+	if err != nil || !reflect.DeepEqual(shaped, again) {
+		t.Fatalf("second BuildGroupTarget was not idempotent: %v", err)
 	}
-	server := &shaped.Spec.Containers[0]
-	if len(server.VolumeMounts) != 1 || server.VolumeMounts[0].SubPath != "server" {
-		t.Fatalf("unexpected snapshot control mount: %#v", server.VolumeMounts)
+	if !reflect.DeepEqual(pod, before) {
+		t.Fatal("builder mutated the input Pod")
 	}
-	for _, name := range []string{SnapshotControlDirEnv, LegacySnapshotControlDirEnv} {
-		if got := restoreEnvValue(server.Env, name); got != SnapshotControlMountPath {
-			t.Fatalf("%s = %q, want %q", name, got, SnapshotControlMountPath)
+}
+
+func TestBuildGroupTargetOmitsAnIdentityMap(t *testing.T) {
+	for _, source := range []string{"", "server"} {
+		request := groupTargetRequest()
+		request.SourceContainer = source
+		pod, err := BuildGroupTarget(groupTargetFixture(), request, Options{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, found := pod.Annotations[RestoreContainerMapAnnotation]; found {
+			t.Fatalf("unexpected mapping for source %q", source)
 		}
 	}
-	if !reflect.DeepEqual(server.StartupProbe, canonicalRestoreStartupProbe(groupRestoreStartupFailureThreshold)) {
-		t.Fatalf("a group target lacks the restore startup probe: %#v", server.StartupProbe)
-	}
-	if server.SecurityContext == nil ||
-		!matchesLocalhostSeccompProfile(server.SecurityContext.SeccompProfile, DefaultSeccompLocalhostProfile) {
-		t.Fatalf("destination is missing the requested seccomp profile: %#v", server.SecurityContext)
-	}
-	if !reflect.DeepEqual(shaped.Spec.Containers[1], before.Spec.Containers[1]) {
-		t.Fatal("non-destination sidecar was modified")
-	}
-	if err := ValidateGroupTarget(shaped, toServer()); err != nil {
-		t.Fatalf("ValidateGroupTarget() rejected builder output: %v", err)
-	}
-
-	again, err := BuildGroupTarget(shaped, toServer(), Options{SeccompProfile: DefaultSeccompLocalhostProfile})
-	if err != nil {
-		t.Fatalf("second BuildGroupTarget() failed: %v", err)
-	}
-	if !reflect.DeepEqual(shaped, again) {
-		t.Fatal("BuildGroupTarget() is not idempotent")
-	}
 }
 
-func TestBuildGroupTargetAlwaysAddsTheStartupProbe(t *testing.T) {
+func TestBuildGroupTargetKeepsMatchingMap(t *testing.T) {
 	pod := groupTargetFixture()
-	pod.Spec.Containers[0].StartupProbe = &corev1.Probe{
-		ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/startup"}},
-	}
-	shaped, err := BuildGroupTarget(pod, toServer(), Options{EnableStartupGate: false})
+	pod.Annotations[RestoreContainerMapAnnotation] = "main=server"
+	shaped, err := BuildGroupTarget(pod, groupTargetRequest(), Options{})
 	if err != nil {
-		t.Fatalf("BuildGroupTarget() failed: %v", err)
+		t.Fatal(err)
 	}
-	want := canonicalRestoreStartupProbe(groupRestoreStartupFailureThreshold)
-	if !reflect.DeepEqual(shaped.Spec.Containers[0].StartupProbe, want) {
-		t.Fatalf("startup probe = %#v, want the restore startup probe", shaped.Spec.Containers[0].StartupProbe)
-	}
-	if shaped.Spec.Containers[0].SecurityContext != nil {
-		t.Fatal("an empty SeccompProfile changed the destination's security context")
+	if got := shaped.Annotations[RestoreContainerMapAnnotation]; got != "main=server" {
+		t.Fatalf("existing %s = %q, want main=server", RestoreContainerMapAnnotation, got)
 	}
 }
 
-func TestGroupTargetProbeBudgetIsTheLongestDeadline(t *testing.T) {
-	shaped, err := BuildGroupTarget(groupTargetFixture(), toServer(), Options{})
-	if err != nil {
-		t.Fatalf("BuildGroupTarget() failed: %v", err)
-	}
-	probe := shaped.Spec.Containers[0].StartupProbe
-	if probe.FailureThreshold != 86401 || probe.PeriodSeconds != 1 {
-		t.Fatalf("group probe = %d failures at a period of %ds, want 86401 at 1s",
-			probe.FailureThreshold, probe.PeriodSeconds)
-	}
-	standalone := canonicalRestoreStartupProbe(restoreStartupFailureThreshold)
-	if standalone.FailureThreshold != 1800 {
-		t.Fatalf("standalone failure threshold = %d, want 1800", standalone.FailureThreshold)
-	}
-	group := probe.DeepCopy()
-	group.FailureThreshold = standalone.FailureThreshold
-	if !reflect.DeepEqual(group, standalone) {
-		t.Fatalf("group and standalone probes differ beyond the threshold: %#v and %#v", probe, standalone)
-	}
-}
-
-func TestBuildGroupTargetAddsTheGateOnce(t *testing.T) {
-	pod := groupTargetFixture()
-	pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: gangGate}, {Name: RestoreGroupSchedulingGate}}
-	shaped, err := BuildGroupTarget(pod, toServer(), Options{})
-	if err != nil {
-		t.Fatalf("BuildGroupTarget() failed: %v", err)
-	}
-	if !reflect.DeepEqual(shaped.Spec.SchedulingGates, pod.Spec.SchedulingGates) {
-		t.Fatalf("scheduling gates = %v, want %v", shaped.Spec.SchedulingGates, pod.Spec.SchedulingGates)
-	}
-}
-
-func TestBuildGroupTargetRefusesAtomically(t *testing.T) {
+func TestBuildGroupTargetRefusesConflictingAnnotations(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		mutate  func(*corev1.Pod)
-		request GroupTargetRequest
-		refusal string
+		name, key, value, source string
 	}{
-		{
-			name:    "restore-from",
-			mutate:  func(pod *corev1.Pod) { pod.Annotations[RestoreFromAnnotation] = "snapshot-a" },
-			request: toServer(),
-			refusal: "must not carry " + RestoreFromAnnotation,
-		},
-		{
-			name:    "an existing binding",
-			mutate:  func(pod *corev1.Pod) { pod.Annotations[RestoreGroupUIDAnnotation] = "uid-r1" },
-			request: toServer(),
-			refusal: "must not carry " + RestoreGroupUIDAnnotation,
-		},
-		{
-			name:    "an existing map",
-			mutate:  func(pod *corev1.Pod) { pod.Annotations[RestoreContainerMapAnnotation] = "main=server" },
-			request: toServer(),
-			refusal: "must not carry " + RestoreContainerMapAnnotation,
-		},
-		{
-			name:    "a missing destination",
-			request: GroupTargetRequest{DestinationContainer: "missing"},
-			refusal: "no destination container named",
-		},
-		{
-			name:    "no destination",
-			request: GroupTargetRequest{},
-			refusal: "invalid restore destination container",
-		},
-		{
-			name:    "an invalid destination",
-			request: GroupTargetRequest{DestinationContainer: "Server"},
-			refusal: "invalid restore destination container",
-		},
-		{
-			name: "a conflicting control mount",
-			mutate: func(pod *corev1.Pod) {
-				pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{
-					Name: SnapshotControlVolumeName, MountPath: "/wrong", SubPath: "server",
-				}}
-			},
-			request: toServer(),
-			refusal: "requires volume",
-		},
+		{"snapshot", RestoreFromGroupAnnotation, "other", "main"},
+		{"group labels", RestoreGroupLabelsAnnotation, "example.com/other", "main"},
+		{"member label", RestoreMemberLabelAnnotation, "example.com/other", "main"},
+		{"map", RestoreContainerMapAnnotation, "other=server", "main"},
+		{"map when none is needed", RestoreContainerMapAnnotation, "main=server", "server"},
+		{"empty map when none is needed", RestoreContainerMapAnnotation, "", "server"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := groupTargetFixture()
-			if tc.mutate != nil {
-				tc.mutate(pod)
-			}
+			pod, request := groupTargetFixture(), groupTargetRequest()
+			pod.Annotations[tc.key] = tc.value
+			request.SourceContainer = tc.source
 			before := pod.DeepCopy()
-
-			_, err := BuildGroupTarget(pod, tc.request, Options{})
-			if err == nil || !strings.Contains(err.Error(), tc.refusal) {
-				t.Fatalf("BuildGroupTarget() error = %v, want one containing %q", err, tc.refusal)
+			shaped, err := BuildGroupTarget(pod, request, Options{})
+			want := tc.key + " conflicts"
+			if shaped != nil || err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("BuildGroupTarget returned %#v, %v, want %q", shaped, err, want)
 			}
 			if !reflect.DeepEqual(pod, before) {
-				t.Fatal("BuildGroupTarget() mutated input after failure")
+				t.Fatal("builder mutated the input Pod on failure")
 			}
 		})
 	}
 }
 
-func TestValidateGroupTarget(t *testing.T) {
-	valid, err := BuildGroupTarget(groupTargetFixture(), toServer(),
-		Options{SeccompProfile: DefaultSeccompLocalhostProfile})
-	if err != nil {
-		t.Fatalf("BuildGroupTarget() failed: %v", err)
-	}
-
-	for name, mutate := range map[string]func(*corev1.Pod){
-		"as built": func(*corev1.Pod) {},
-		"without the producer's seccomp profile": func(pod *corev1.Pod) {
-			pod.Spec.Containers[0].SecurityContext = nil
-		},
-		"claimed, without the gate": func(pod *corev1.Pod) {
-			pod.Spec.SchedulingGates = nil
-			pod.Annotations[RestoreGroupUIDAnnotation] = "uid-r1"
-			pod.Annotations[RestoreContainerMapAnnotation] = "main=server"
-		},
-	} {
-		t.Run("accepts a Pod "+name, func(t *testing.T) {
-			pod := valid.DeepCopy()
-			mutate(pod)
-			if err := ValidateGroupTarget(pod, toServer()); err != nil {
-				t.Fatalf("ValidateGroupTarget() failed: %v", err)
-			}
-		})
-	}
-
-	for name, tc := range map[string]struct {
-		mutate  func(*corev1.Pod)
-		request GroupTargetRequest
-	}{
-		"no startup probe": {
-			mutate: func(pod *corev1.Pod) { pod.Spec.Containers[0].StartupProbe = nil },
-		},
-		"another startup probe": {
-			mutate: func(pod *corev1.Pod) { pod.Spec.Containers[0].StartupProbe.FailureThreshold = 7200 },
-		},
-		"the standalone startup probe": {
-			mutate: func(pod *corev1.Pod) {
-				pod.Spec.Containers[0].StartupProbe = canonicalRestoreStartupProbe(restoreStartupFailureThreshold)
-			},
-		},
-		"no control volume": {
-			mutate: func(pod *corev1.Pod) { pod.Spec.Volumes = nil },
-		},
-		"another control mount": {
-			mutate: func(pod *corev1.Pod) { pod.Spec.Containers[0].VolumeMounts[0].SubPath = "other" },
-		},
-		"no control environment": {
-			mutate: func(pod *corev1.Pod) {
-				pod.Spec.Containers[0].Env = removeRestoreEnv(pod.Spec.Containers[0].Env, SnapshotControlDirEnv)
-			},
-		},
-		"another destination": {
-			request: GroupTargetRequest{DestinationContainer: "sidecar"},
-		},
-		"a missing destination": {
-			request: GroupTargetRequest{DestinationContainer: "missing"},
-		},
-		"an invalid destination": {
-			request: GroupTargetRequest{DestinationContainer: "Server"},
-		},
-	} {
-		t.Run("refuses "+name, func(t *testing.T) {
-			pod := valid.DeepCopy()
-			if tc.mutate != nil {
-				tc.mutate(pod)
-			}
-			request := tc.request
-			if request == (GroupTargetRequest{}) {
-				request = toServer()
-			}
-			if err := ValidateGroupTarget(pod, request); err == nil {
-				t.Fatal("ValidateGroupTarget() unexpectedly succeeded")
-			}
-		})
-	}
-}
-
-func TestGroupTargetStartupProbeBudget(t *testing.T) {
-	const longestDeadline = v1alpha1.PodGroupMaxDeadlineSeconds
-
+func TestBuildGroupTargetRefusesWithoutMutating(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		failures  int32
-		period    int32
-		timeout   int32
-		wantError bool
+		name   string
+		change func(*corev1.Pod, *GroupTargetRequest)
 	}{
-		{name: "the minimum", failures: longestDeadline + 1, period: 1, timeout: 1},
-		{name: "a larger threshold", failures: longestDeadline + 2, period: 1, timeout: 1},
-		{name: "the longest deadline", failures: longestDeadline, period: 1, timeout: 1, wantError: true},
-		{name: "one check per day", failures: 1, period: longestDeadline, timeout: 1, wantError: true},
-		{name: "a longer period", failures: longestDeadline + 1, period: 2, timeout: 1, wantError: true},
-		{name: "a budget exceeding int32", failures: longestDeadline, period: 1 << 20, timeout: 1, wantError: true},
-		{name: "a shorter budget", failures: longestDeadline - 1, period: 1, timeout: 1, wantError: true},
-		{name: "a different canonical field", failures: longestDeadline + 1, period: 1, timeout: 2, wantError: true},
-		{name: "a zero period", failures: longestDeadline + 1, timeout: 1, wantError: true},
-		{name: "negative budget fields", failures: -longestDeadline, period: -1, timeout: 1, wantError: true},
+		{"standalone", func(p *corev1.Pod, _ *GroupTargetRequest) {
+			p.Annotations = map[string]string{RestoreFromAnnotation: "plain"}
+		}},
+		{"claimed", func(p *corev1.Pod, _ *GroupTargetRequest) {
+			p.Annotations = map[string]string{RestoreGroupUIDAnnotation: "uid"}
+		}},
+		{"unknown destination", func(_ *corev1.Pod, r *GroupTargetRequest) { r.DestinationContainer = "missing" }},
+		{"invalid destination", func(_ *corev1.Pod, r *GroupTargetRequest) { r.DestinationContainer = "Server" }},
+		{"invalid source", func(_ *corev1.Pod, r *GroupTargetRequest) { r.SourceContainer = "Main" }},
+		{"no group keys", func(_ *corev1.Pod, r *GroupTargetRequest) { r.GroupLabelKeys = nil }},
+		{"no member key", func(_ *corev1.Pod, r *GroupTargetRequest) { r.MemberLabelKey = "" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod := gatedGroupTarget(t)
-			probe := pod.Spec.Containers[0].StartupProbe
-			probe.FailureThreshold, probe.PeriodSeconds, probe.TimeoutSeconds = tc.failures, tc.period, tc.timeout
-			if err := ValidateGroupTarget(pod, toServer()); (err != nil) != tc.wantError {
-				t.Errorf("ValidateGroupTarget() = %v, want error %t", err, tc.wantError)
+			pod, request := groupTargetFixture(), groupTargetRequest()
+			tc.change(pod, &request)
+			before := pod.DeepCopy()
+			if shaped, err := BuildGroupTarget(pod, request, Options{}); shaped != nil || err == nil {
+				t.Fatalf("BuildGroupTarget returned %#v, %v", shaped, err)
 			}
-			_, err := ClaimGroupTarget(pod, RestoreGroupClaim{
-				UID: "uid-r1", Mapping: ContainerMapping{Source: "main", Destination: "server"},
-			})
-			if (err != nil) != tc.wantError {
-				t.Errorf("ClaimGroupTarget() = %v, want error %t", err, tc.wantError)
+			if !reflect.DeepEqual(pod, before) {
+				t.Fatal("builder mutated the input Pod on failure")
 			}
 		})
 	}
 }
 
-func TestClaimGroupTarget(t *testing.T) {
-	claim := RestoreGroupClaim{UID: "uid-r1", Mapping: ContainerMapping{Source: "main", Destination: "server"}}
-
-	t.Run("writes the claim and removes only its gate", func(t *testing.T) {
-		gated := gatedGroupTarget(t)
-		gated.Spec.SchedulingGates = append([]corev1.PodSchedulingGate{{Name: gangGate}}, gated.Spec.SchedulingGates...)
-		before := gated.DeepCopy()
-
-		claimed, err := ClaimGroupTarget(gated, claim)
-		if err != nil {
-			t.Fatalf("ClaimGroupTarget() failed: %v", err)
-		}
-		if !reflect.DeepEqual(gated, before) {
-			t.Fatal("ClaimGroupTarget() mutated its input")
-		}
-		want := before.DeepCopy()
-		want.Annotations[RestoreGroupUIDAnnotation] = "uid-r1"
-		want.Annotations[RestoreContainerMapAnnotation] = "main=server"
-		want.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: gangGate}}
-		if !reflect.DeepEqual(claimed, want) {
-			t.Fatalf("ClaimGroupTarget() changed more than the claim:\n got %#v\nwant %#v", claimed, want)
-		}
-		if HasRestoreGroupGate(claimed) {
-			t.Fatal("HasRestoreGroupGate() = true on a claimed Pod")
-		}
-	})
-
-	t.Run("writes the pair of a same-name mapping", func(t *testing.T) {
-		pod, err := BuildGroupTarget(restorePodFixture(), GroupTargetRequest{DestinationContainer: "main"}, Options{})
-		if err != nil {
-			t.Fatalf("BuildGroupTarget() failed: %v", err)
-		}
-		pod.Annotations = nil
-		claimed, err := ClaimGroupTarget(pod, RestoreGroupClaim{
-			UID: "uid-r1", Mapping: ContainerMapping{Source: "main", Destination: "main"},
-		})
-		if err != nil {
-			t.Fatalf("ClaimGroupTarget() failed: %v", err)
-		}
-		if got := claimed.Annotations[RestoreContainerMapAnnotation]; got != "main=main" {
-			t.Fatalf("%s = %q, want main=main", RestoreContainerMapAnnotation, got)
-		}
-		if claimed.Spec.SchedulingGates != nil {
-			t.Fatalf("scheduling gates = %v, want none", claimed.Spec.SchedulingGates)
-		}
-	})
-
+func TestResolveGroupRestoreMapping(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		mutate  func(*corev1.Pod)
-		claim   RestoreGroupClaim
-		refusal string
+		name   string
+		raw    string
+		source string
+		want   ContainerMapping
+		err    string
 	}{
-		{
-			name:    "no gate",
-			mutate:  func(pod *corev1.Pod) { pod.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: gangGate}} },
-			claim:   claim,
-			refusal: "no " + RestoreGroupSchedulingGate + " scheduling gate",
-		},
-		{
-			name:    "an existing binding",
-			mutate:  func(pod *corev1.Pod) { pod.Annotations[RestoreGroupUIDAnnotation] = "uid-r0" },
-			claim:   claim,
-			refusal: "must not carry " + RestoreGroupUIDAnnotation,
-		},
-		{
-			name:    "an existing map",
-			mutate:  func(pod *corev1.Pod) { pod.Annotations[RestoreContainerMapAnnotation] = "main=server" },
-			claim:   claim,
-			refusal: "must not carry " + RestoreContainerMapAnnotation,
-		},
-		{
-			name:    "restore-from",
-			mutate:  func(pod *corev1.Pod) { pod.Annotations[RestoreFromAnnotation] = "snapshot-a" },
-			claim:   claim,
-			refusal: "must not carry " + RestoreFromAnnotation,
-		},
-		{
-			name:    "an empty UID",
-			claim:   RestoreGroupClaim{Mapping: claim.Mapping},
-			refusal: "needs the UID",
-		},
-		{
-			name:    "an invalid source",
-			claim:   RestoreGroupClaim{UID: claim.UID, Mapping: ContainerMapping{Source: "Main", Destination: "server"}},
-			refusal: "invalid restore source container",
-		},
-		{
-			name:    "an invalid destination",
-			claim:   RestoreGroupClaim{UID: claim.UID, Mapping: ContainerMapping{Source: "main", Destination: ""}},
-			refusal: "invalid restore destination container",
-		},
-		{
-			name:    "a missing destination",
-			claim:   RestoreGroupClaim{UID: claim.UID, Mapping: ContainerMapping{Source: "main", Destination: "missing"}},
-			refusal: "no destination container named",
-		},
-		{
-			name:    "a destination without the control mount",
-			mutate:  func(pod *corev1.Pod) { pod.Spec.Containers[0].VolumeMounts = nil },
-			claim:   claim,
-			refusal: "is missing " + SnapshotControlVolumeName,
-		},
-		{
-			name: "a destination with the standalone startup probe",
-			mutate: func(pod *corev1.Pod) {
-				pod.Spec.Containers[0].StartupProbe = canonicalRestoreStartupProbe(restoreStartupFailureThreshold)
-			},
-			claim:   claim,
-			refusal: "restore startup gate",
-		},
-		{
-			name:    "a destination without the startup probe",
-			mutate:  func(pod *corev1.Pod) { pod.Spec.Containers[0].StartupProbe = nil },
-			claim:   claim,
-			refusal: "restore startup gate",
-		},
+		{"default", "", "main", ContainerMapping{Source: "main", Destination: "main"}, ""},
+		{"unresolved default", "", "", ContainerMapping{}, "needs the checkpointed container name"},
+		{"explicit without lookup", "main=server", "", ContainerMapping{Source: "main", Destination: "server"}, ""},
+		{"explicit known source", "main=server", "main", ContainerMapping{Source: "main", Destination: "server"}, ""},
+		{"fan-out", "main=engine-0,main=engine-1", "main", ContainerMapping{}, "names 2 destinations (engine-0, engine-1)"},
+		{"wrong source", "main=server", "other", ContainerMapping{}, "does not match captured container"},
+		{"malformed pair", "main", "main", ContainerMapping{}, "expected source=destination"},
+		{"invalid destination", "main=Server", "", ContainerMapping{}, "invalid restore destination"},
 	} {
-		t.Run("refuses "+tc.name, func(t *testing.T) {
-			pod := gatedGroupTarget(t)
-			if tc.mutate != nil {
-				tc.mutate(pod)
+		t.Run(tc.name, func(t *testing.T) {
+			annotations := map[string]string{}
+			if tc.raw != "" {
+				annotations[RestoreContainerMapAnnotation] = tc.raw
 			}
-			before := pod.DeepCopy()
-			_, err := ClaimGroupTarget(pod, tc.claim)
-			if err == nil || !strings.Contains(err.Error(), tc.refusal) {
-				t.Fatalf("ClaimGroupTarget() error = %v, want one containing %q", err, tc.refusal)
-			}
-			if !reflect.DeepEqual(pod, before) {
-				t.Fatal("ClaimGroupTarget() mutated input after failure")
+			got, err := ResolveGroupRestoreMapping(annotations, tc.source)
+			if tc.err != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.err) {
+					t.Fatalf("ResolveGroupRestoreMapping error = %v, want %q", err, tc.err)
+				}
+			} else if got != tc.want || err != nil {
+				t.Fatalf("ResolveGroupRestoreMapping = %#v, %v, want %#v", got, err, tc.want)
 			}
 		})
 	}
+}
 
-	t.Run("refuses a nil Pod", func(t *testing.T) {
-		if _, err := ClaimGroupTarget(nil, claim); err == nil {
-			t.Fatal("ClaimGroupTarget(nil) unexpectedly succeeded")
+func TestValidateGroupTargetRejectsInvalidPod(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*corev1.Pod)
+	}{
+		{"no volume", func(p *corev1.Pod) { p.Spec.Volumes = nil }},
+		{"no mount", func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = nil }},
+		{"no environment", func(p *corev1.Pod) { p.Spec.Containers[0].Env = nil }},
+		{"no probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe = nil }},
+		{"short probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.FailureThreshold-- }},
+		{"wrong probe interval", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.PeriodSeconds = 2 }},
+		{"no destination", func(p *corev1.Pod) { p.Spec.Containers = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := builtGroupTarget(t)
+			tc.change(pod)
+			if err := ValidateGroupTarget(pod, ContainerMapping{Source: "main", Destination: "server"}); err == nil {
+				t.Fatal("accepted an invalid group restore Pod")
+			}
+		})
+	}
+}
+
+func TestClaimGroupTargetOnlyWritesUID(t *testing.T) {
+	pod := builtGroupTarget(t)
+	before := pod.DeepCopy()
+	want := pod.DeepCopy()
+	want.Annotations[RestoreGroupUIDAnnotation] = "attempt"
+	got, err := ClaimGroupTarget(pod, "attempt", ContainerMapping{Source: "main", Destination: "server"})
+	if err != nil || !reflect.DeepEqual(got, want) || !reflect.DeepEqual(pod, before) {
+		t.Fatalf("ClaimGroupTarget modified more than the returned claim annotation: %v", err)
+	}
+	if uid, found, err := RestoreGroupClaimOf(got.Annotations); uid != "attempt" || !found || err != nil {
+		t.Fatalf("RestoreGroupClaimOf = %q, %t, %v", uid, found, err)
+	}
+}
+
+func TestClaimGroupTargetRejectsInvalidInputs(t *testing.T) {
+	mapping := ContainerMapping{Source: "main", Destination: "server"}
+	pod := builtGroupTarget(t)
+	if _, err := ClaimGroupTarget(pod, "", mapping); err == nil {
+		t.Error("claim accepted an empty UID")
+	}
+	if _, err := ClaimGroupTarget(pod, "attempt", ContainerMapping{Source: "Main", Destination: "server"}); err == nil {
+		t.Error("claim accepted an invalid source")
+	}
+	pod.Spec.Containers[0].StartupProbe = nil
+	if _, err := ClaimGroupTarget(pod, "attempt", mapping); err == nil {
+		t.Error("claim accepted a Pod without the group probe")
+	}
+	for _, annotation := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation} {
+		pod := builtGroupTarget(t)
+		pod.Annotations[annotation] = ""
+		if _, err := ClaimGroupTarget(pod, "attempt", mapping); err == nil || !strings.Contains(err.Error(), annotation) {
+			t.Errorf("claim error = %v, want refusal for %s", err, annotation)
 		}
-	})
+	}
 }
 
 func TestRestoreGroupClaimOf(t *testing.T) {
-	claimed := func(uid, containerMap string) map[string]string {
-		return map[string]string{RestoreGroupUIDAnnotation: uid, RestoreContainerMapAnnotation: containerMap}
+	if uid, found, err := RestoreGroupClaimOf(nil); uid != "" || found || err != nil {
+		t.Fatalf("missing claim = %q, %t, %v", uid, found, err)
 	}
-
-	t.Run("not claimed", func(t *testing.T) {
-		for name, annotations := range map[string]map[string]string{
-			"no annotations":       nil,
-			"a standalone restore": {RestoreFromAnnotation: "snapshot-a", RestoreContainerMapAnnotation: "main=a,main=b"},
-			"a map alone":          {RestoreContainerMapAnnotation: "main=server"},
-		} {
-			t.Run(name, func(t *testing.T) {
-				claim, found, err := RestoreGroupClaimOf(annotations)
-				if found || err != nil || claim != (RestoreGroupClaim{}) {
-					t.Fatalf("RestoreGroupClaimOf() = %+v, %v, %v; want no claim", claim, found, err)
-				}
-			})
-		}
-	})
-
-	t.Run("a claim", func(t *testing.T) {
-		claim, found, err := RestoreGroupClaimOf(claimed("uid-r1", "main=server"))
-		want := RestoreGroupClaim{UID: "uid-r1", Mapping: ContainerMapping{Source: "main", Destination: "server"}}
-		if err != nil || !found || claim != want {
-			t.Fatalf("RestoreGroupClaimOf() = %+v, %v, %v; want %+v", claim, found, err, want)
-		}
-	})
-
-	withRestoreFrom := claimed("uid-r1", "main=server")
-	withRestoreFrom[RestoreFromAnnotation] = "snapshot-a"
-	for _, tc := range []struct {
-		name        string
-		annotations map[string]string
-		refusal     string
-	}{
-		{"restore-from beside the binding", withRestoreFrom, "must not carry " + RestoreFromAnnotation},
-		{"a binding without a map", map[string]string{RestoreGroupUIDAnnotation: "uid-r1"},
-			"must carry " + RestoreContainerMapAnnotation},
-		{"two pairs", claimed("uid-r1", "main=server,main=backup"), "exactly one pair, not 2"},
-		{"an empty map", claimed("uid-r1", ""), "expected source=destination"},
-		{"a pair without a destination", claimed("uid-r1", "main"), "expected source=destination"},
-		{"an empty binding", claimed("", "main=server"), RestoreGroupUIDAnnotation + " is empty"},
-		{"an invalid source", claimed("uid-r1", "Main=server"), "invalid restore source container"},
-		{"an invalid destination", claimed("uid-r1", "main=Server"), "invalid restore destination container"},
-	} {
-		t.Run("refuses "+tc.name, func(t *testing.T) {
-			claim, found, err := RestoreGroupClaimOf(tc.annotations)
-			if err == nil || !strings.Contains(err.Error(), tc.refusal) {
-				t.Fatalf("RestoreGroupClaimOf() error = %v, want one containing %q", err, tc.refusal)
-			}
-			if !found {
-				t.Fatal("a bound Pod with an invalid claim was reported as unclaimed")
-			}
-			if claim != (RestoreGroupClaim{}) {
-				t.Fatalf("RestoreGroupClaimOf() returned %+v with its error", claim)
-			}
-		})
+	ann := map[string]string{RestoreGroupUIDAnnotation: "attempt"}
+	if uid, found, err := RestoreGroupClaimOf(ann); uid != "attempt" || !found || err != nil {
+		t.Fatalf("claim without map = %q, %t, %v", uid, found, err)
 	}
-}
-
-func TestRestoreGroupClaimRoundTrip(t *testing.T) {
-	for _, mapping := range []ContainerMapping{
-		{Source: "main", Destination: "server"},
-		{Source: "main", Destination: "main"},
-	} {
-		t.Run(mapping.String(), func(t *testing.T) {
-			pod := restorePodFixture()
-			pod.Spec.Containers[0].Name = mapping.Destination
-			pod, err := BuildGroupTarget(pod, GroupTargetRequest{DestinationContainer: mapping.Destination}, Options{})
-			if err != nil {
-				t.Fatalf("BuildGroupTarget() failed: %v", err)
-			}
-			want := RestoreGroupClaim{UID: "uid-r1", Mapping: mapping}
-			claimed, err := ClaimGroupTarget(pod, want)
-			if err != nil {
-				t.Fatalf("ClaimGroupTarget() failed: %v", err)
-			}
-			got, found, err := RestoreGroupClaimOf(claimed.Annotations)
-			if err != nil || !found || got != want {
-				t.Fatalf("RestoreGroupClaimOf(ClaimGroupTarget()) = %+v, %v, %v; want %+v", got, found, err, want)
-			}
-		})
+	ann[RestoreGroupUIDAnnotation] = ""
+	if _, found, err := RestoreGroupClaimOf(ann); !found || err == nil {
+		t.Fatal("empty claim was accepted")
+	}
+	ann[RestoreGroupUIDAnnotation] = "attempt"
+	ann[RestoreFromAnnotation] = "standalone"
+	if _, found, err := RestoreGroupClaimOf(ann); !found || err == nil {
+		t.Fatal("claim was accepted alongside a standalone declaration")
 	}
 }

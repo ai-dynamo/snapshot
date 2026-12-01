@@ -40,7 +40,7 @@
 //
 //	rules:
 //	- apiGroups: ["nvidia.com"]
-//	  resources: ["podgroupsnapshots", "podgrouprestores"]
+//	  resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
 //	  verbs: ["get", "list", "watch"]
 //	- apiGroups: ["authentication.k8s.io"]
 //	  resources: ["tokenreviews"]

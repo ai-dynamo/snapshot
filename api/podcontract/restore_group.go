@@ -5,247 +5,295 @@ package podcontract
 
 import (
 	"fmt"
-	"reflect"
+	"math"
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/validate/content"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// groupRestoreStartupFailureThreshold allows the longest group deadline even
-// when the first startup probe runs immediately, leaving one fewer period
-// than failures before the container can be stopped.
-const groupRestoreStartupFailureThreshold = v1alpha1.PodGroupMaxDeadlineSeconds + 1
+// The API's largest startup probe failure threshold keeps the probe from
+// expiring in practice. Snapshot's deadlines and the owner bound the wait.
+const groupRestoreStartupFailureThreshold int32 = math.MaxInt32
 
-// GroupTargetRequest names the container of a group restore target that
-// receives the member's processes.
-type GroupTargetRequest struct {
-	DestinationContainer string
+// GroupRestoreDeclaration identifies the snapshot, group, and member of a
+// restore Pod. MatchLabels holds the labels that give the GroupKey its value.
+type GroupRestoreDeclaration struct {
+	SnapshotName string
+	// GroupKey joins key=value pairs with commas, sorted by key. A key listed
+	// more than once contributes one pair. This format must stay stable:
+	// the operator hashes it into the attempt name, and changing it would
+	// split a forming group across two attempts.
+	GroupKey    string
+	MatchLabels map[string]string
+	MemberID    string
 }
 
-// BuildGroupTarget returns a deep copy of pod shaped as a group restore target,
-// for an owner to create: a Pod template, or a Pod-creation webhook. It adds
-// RestoreGroupSchedulingGate once, so a Pod that already carries it keeps one,
-// and shapes the destination container as Build does for a standalone
-// restore: the control volume, mount and environment, and the seccomp profile
-// when options.SeccompProfile is set. It always adds the restore startup
-// probe, which a group target needs whatever options.EnableStartupGate says.
-// The probe checks every second and allows one more failure than the longest
-// group deadline, since its first check can run as soon as the container starts.
-//
-// It writes no annotation: the operator writes the claim. It therefore
-// refuses a Pod that carries RestoreFromAnnotation, RestoreGroupUIDAnnotation
-// or RestoreContainerMapAnnotation, and a destination that is not a valid
-// container name or not in the Pod. The caller's Pod is never mutated,
-// including when it refuses one.
-func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Options) (*corev1.Pod, error) {
-	if pod == nil {
-		return nil, fmt.Errorf("restore pod is nil")
+// ParseGroupRestoreDeclaration reads the identity of a declared group restore
+// Pod. The container mapping is resolved separately, so a Pod with an invalid
+// mapping can still be recorded in its group.
+func ParseGroupRestoreDeclaration(annotations, labels map[string]string) (GroupRestoreDeclaration, error) {
+	if _, found := annotations[RestoreFromAnnotation]; found {
+		return GroupRestoreDeclaration{}, fmt.Errorf("a group restore Pod must not carry %s", RestoreFromAnnotation)
 	}
-	destination, err := groupTargetDestination(request)
+	snapshot, err := groupSnapshotName(annotations[RestoreFromGroupAnnotation])
 	if err != nil {
-		return nil, err
+		return GroupRestoreDeclaration{}, err
 	}
-	for _, key := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation, RestoreContainerMapAnnotation} {
-		if _, found := pod.Annotations[key]; found {
-			return nil, fmt.Errorf("a group target must not carry %s when it is created", key)
+	keys, err := groupLabelKeys(strings.Split(annotations[RestoreGroupLabelsAnnotation], ","))
+	if err != nil {
+		return GroupRestoreDeclaration{}, err
+	}
+	matchLabels := make(map[string]string, len(keys))
+	pairs := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value := labels[key]
+		if value == "" {
+			return GroupRestoreDeclaration{}, fmt.Errorf("%s names label %q with no value", RestoreGroupLabelsAnnotation, key)
 		}
+		matchLabels[key] = value
+		pairs = append(pairs, key+"="+value)
 	}
-	options.EnableStartupGate = true
-	result := pod.DeepCopy()
-	if !HasRestoreGroupGate(result) {
-		result.Spec.SchedulingGates = append(result.Spec.SchedulingGates,
-			corev1.PodSchedulingGate{Name: RestoreGroupSchedulingGate})
-	}
-	destinations := []string{destination}
-	if err := ensureRestorePodSpec(&result.Spec, destinations, options,
-		groupRestoreStartupFailureThreshold); err != nil {
-		return nil, err
-	}
-	if err := validateGroupTarget(&result.Spec, destinations, options); err != nil {
-		return nil, fmt.Errorf("validate shaped group target: %w", err)
-	}
-	return result, nil
-}
-
-// ValidateGroupTarget verifies that pod has the shape of a group restore
-// target for request: the control volume, and on the destination container
-// the control mount and environment and the group's restore startup probe.
-// Like Validate, it leaves the seccomp profile to the producer. It checks
-// neither RestoreGroupSchedulingGate nor the claim, which change during the
-// Pod's life. It is for owners and tests: ClaimGroupTarget makes the same
-// check. It performs no API read and never mutates the Pod.
-func ValidateGroupTarget(pod *corev1.Pod, request GroupTargetRequest) error {
-	if pod == nil {
-		return fmt.Errorf("restore pod is nil")
-	}
-	destination, err := groupTargetDestination(request)
+	memberLabel, err := groupMemberLabel(annotations[RestoreMemberLabelAnnotation], keys)
 	if err != nil {
-		return err
+		return GroupRestoreDeclaration{}, err
 	}
-	return validateGroupTarget(&pod.Spec, []string{destination}, Options{})
+	memberID := labels[memberLabel]
+	if err := validation.IsDNS1123Label(memberID); len(err) != 0 {
+		return GroupRestoreDeclaration{}, fmt.Errorf("%s names label %q with an invalid member ID %q: %s",
+			RestoreMemberLabelAnnotation, memberLabel, memberID, strings.Join(err, "; "))
+	}
+	return GroupRestoreDeclaration{
+		SnapshotName: snapshot, GroupKey: strings.Join(pairs, ","),
+		MatchLabels: matchLabels, MemberID: memberID,
+	}, nil
 }
 
-func groupTargetDestination(request GroupTargetRequest) (string, error) {
-	destination := strings.TrimSpace(request.DestinationContainer)
-	if err := validateRestoreContainerName("destination", destination); err != nil {
+func groupSnapshotName(value string) (string, error) {
+	name := strings.TrimSpace(value)
+	if errs := validation.IsDNS1123Subdomain(name); len(errs) != 0 {
+		return "", fmt.Errorf("%s must name a PodGroupSnapshot: %s", RestoreFromGroupAnnotation, strings.Join(errs, "; "))
+	}
+	// The operator copies the snapshot name to a PodGroupRestore label.
+	if len(name) > content.LabelValueMaxLength {
+		return "", fmt.Errorf("%s must name a PodGroupSnapshot with at most %d characters",
+			RestoreFromGroupAnnotation, content.LabelValueMaxLength)
+	}
+	return name, nil
+}
+
+func groupLabelKeys(raw []string) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%s must name at least one label", RestoreGroupLabelsAnnotation)
+	}
+	keys := make([]string, 0, len(raw))
+	for _, rawKey := range raw {
+		key := strings.TrimSpace(rawKey)
+		if err := validateGroupLabelKey(RestoreGroupLabelsAnnotation, key); err != nil {
+			return nil, err
+		}
+		if key == v1alpha1.PodGroupSnapshotLabel {
+			return nil, fmt.Errorf("%s must not name reserved label %s", RestoreGroupLabelsAnnotation, key)
+		}
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return slices.Compact(keys), nil
+}
+
+func groupMemberLabel(raw string, groupKeys []string) (string, error) {
+	key := strings.TrimSpace(raw)
+	if err := validateGroupLabelKey(RestoreMemberLabelAnnotation, key); err != nil {
 		return "", err
 	}
-	return destination, nil
+	if slices.Contains(groupKeys, key) {
+		return "", fmt.Errorf("%s names label %q, which is also a group label", RestoreMemberLabelAnnotation, key)
+	}
+	return key, nil
 }
 
-// validateGroupTarget checks the destinations of a group target: the minimum
-// protocol, a restore startup probe that allows the longest deadline, and the
-// seccomp profile that options ask for.
-func validateGroupTarget(spec *corev1.PodSpec, destinations []string, options Options) error {
-	if err := validateRestoreDestinations(spec, destinations); err != nil {
-		return err
-	}
-	for _, name := range destinations {
-		container := findContainer(spec, name)
-		if err := validateGroupRestoreStartupProbe(container); err != nil {
-			return err
-		}
-		if err := validateContainerSeccompProfile(container, options.SeccompProfile); err != nil {
-			return err
-		}
+func validateGroupLabelKey(annotation, key string) error {
+	if errs := validation.IsQualifiedName(key); len(errs) != 0 {
+		return fmt.Errorf("%s must name a label key, got %q: %s", annotation, key, strings.Join(errs, "; "))
 	}
 	return nil
 }
 
-// validateGroupRestoreStartupProbe keeps the restore probe's canonical fields
-// except its failure threshold, which must exceed the longest group deadline.
-// The first check can run immediately; every later check is one second apart.
-func validateGroupRestoreStartupProbe(container *corev1.Container) error {
-	probe := container.StartupProbe
-	if probe != nil && probe.FailureThreshold >= groupRestoreStartupFailureThreshold {
-		expected := canonicalRestoreStartupProbe(probe.FailureThreshold)
-		if reflect.DeepEqual(probe, expected) {
-			return nil
-		}
-	}
-	return fmt.Errorf("container %q has a conflicting restore startup gate", container.Name)
+// GroupTargetRequest describes a restore Pod template. SourceContainer may be
+// empty when the destination has the checkpointed container's name.
+type GroupTargetRequest struct {
+	SnapshotName         string
+	GroupLabelKeys       []string
+	MemberLabelKey       string
+	SourceContainer      string
+	DestinationContainer string
 }
 
-// HasRestoreGroupGate reports whether pod still carries
-// RestoreGroupSchedulingGate: it is a group target that no PodGroupRestore has
-// claimed yet.
-func HasRestoreGroupGate(pod *corev1.Pod) bool {
-	if pod == nil {
-		return false
-	}
-	for _, gate := range pod.Spec.SchedulingGates {
-		if gate.Name == RestoreGroupSchedulingGate {
-			return true
-		}
-	}
-	return false
-}
-
-// RestoreGroupClaim is what the operator's claim writes on a group target.
-type RestoreGroupClaim struct {
-	// UID is the UID of the PodGroupRestore that claims the Pod, written to
-	// RestoreGroupUIDAnnotation.
-	UID types.UID
-
-	// Mapping is the target's mapping from the PodGroupRestore, written to
-	// RestoreContainerMapAnnotation as exactly one pair.
-	Mapping ContainerMapping
-}
-
-// ClaimGroupTarget returns a deep copy of pod that differs from it only by the
-// claim: RestoreGroupUIDAnnotation and a single-pair
-// RestoreContainerMapAnnotation are written, and RestoreGroupSchedulingGate is
-// removed. Other scheduling gates, such as a gang scheduler's, stay. It refuses
-// a Pod without the gate, a Pod that already carries a binding, a map or
-// RestoreFromAnnotation, an empty UID, a mapping whose names are not valid
-// container names, and a Pod that ValidateGroupTarget refuses for the
-// mapping's destination. Once the gate is gone the Pod can run, and the NRI
-// plugin can prepare only a destination that exists and is shaped, so a claim
-// never leaves a Pod that would run its original command instead.
-//
-// It performs no API call. The operator sends the difference between pod and
-// the result as a patch conditional on the Pod's resourceVersion, so the
-// binding, the map and the gate's removal land together, before the Pod can
-// be scheduled. A patch carries only what the claim changes: fields that this
-// API version does not know stay on the Pod as they are, which an update of
-// the whole Pod would drop.
-func ClaimGroupTarget(pod *corev1.Pod, claim RestoreGroupClaim) (*corev1.Pod, error) {
+// BuildGroupTarget declares a group restore and shapes its destination on a
+// deep copy. The workload controller sets the labels on each Pod. The
+// one-second startup probe uses the largest failure threshold so the operator
+// can bound formation and restore.
+func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Options) (*corev1.Pod, error) {
 	if pod == nil {
 		return nil, fmt.Errorf("restore pod is nil")
 	}
-	if !HasRestoreGroupGate(pod) {
-		return nil, fmt.Errorf("the Pod is not an unclaimed group target: it has no %s scheduling gate",
-			RestoreGroupSchedulingGate)
-	}
-	for _, key := range []string{RestoreGroupUIDAnnotation, RestoreContainerMapAnnotation, RestoreFromAnnotation} {
+	for _, key := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation} {
 		if _, found := pod.Annotations[key]; found {
-			return nil, fmt.Errorf("a group target to claim must not carry %s", key)
+			return nil, fmt.Errorf("a group restore Pod must not carry %s when it is created", key)
 		}
 	}
-	if strings.TrimSpace(string(claim.UID)) == "" {
-		return nil, fmt.Errorf("a claim needs the UID of its PodGroupRestore")
-	}
-	if err := validateContainerMappingNames(claim.Mapping); err != nil {
+	snapshot, err := groupSnapshotName(request.SnapshotName)
+	if err != nil {
 		return nil, err
 	}
-	if err := validateGroupTarget(&pod.Spec, []string{claim.Mapping.Destination}, Options{}); err != nil {
-		return nil, fmt.Errorf("the claim's destination is not a group target's: %w", err)
+	keys, err := groupLabelKeys(request.GroupLabelKeys)
+	if err != nil {
+		return nil, err
+	}
+	memberLabel, err := groupMemberLabel(request.MemberLabelKey, keys)
+	if err != nil {
+		return nil, err
+	}
+	source := strings.TrimSpace(request.SourceContainer)
+	destination := strings.TrimSpace(request.DestinationContainer)
+	if err := validateRestoreContainerName("destination", destination); err != nil {
+		return nil, err
+	}
+	if source != "" {
+		if err := validateRestoreContainerName("source", source); err != nil {
+			return nil, err
+		}
+	}
+
+	var containerMap string
+	if source != "" && source != destination {
+		containerMap = (ContainerMapping{Source: source, Destination: destination}).String()
 	}
 
 	result := pod.DeepCopy()
 	if result.Annotations == nil {
-		result.Annotations = make(map[string]string, 2)
+		result.Annotations = make(map[string]string, 4)
 	}
-	result.Annotations[RestoreGroupUIDAnnotation] = string(claim.UID)
-	result.Annotations[RestoreContainerMapAnnotation] = claim.Mapping.String()
-	gates := make([]corev1.PodSchedulingGate, 0, len(result.Spec.SchedulingGates))
-	for _, gate := range result.Spec.SchedulingGates {
-		if gate.Name != RestoreGroupSchedulingGate {
-			gates = append(gates, gate)
+	for _, annotation := range []struct{ key, value string }{
+		{RestoreFromGroupAnnotation, snapshot},
+		{RestoreGroupLabelsAnnotation, strings.Join(keys, ",")},
+		{RestoreMemberLabelAnnotation, memberLabel},
+		{RestoreContainerMapAnnotation, containerMap},
+	} {
+		if existing, found := result.Annotations[annotation.key]; found &&
+			(annotation.value == "" || existing != annotation.value) {
+			return nil, fmt.Errorf("%s conflicts with the requested group restore", annotation.key)
+		}
+		if annotation.value != "" {
+			result.Annotations[annotation.key] = annotation.value
 		}
 	}
-	if len(gates) == 0 {
-		gates = nil
+
+	options.EnableStartupGate = true
+	destinations := []string{destination}
+	if err := ensureRestorePodSpec(&result.Spec, destinations, options, groupRestoreStartupFailureThreshold); err != nil {
+		return nil, err
 	}
-	result.Spec.SchedulingGates = gates
+	if err := validateCanonicalDestinations(&result.Spec, destinations, options,
+		groupRestoreStartupFailureThreshold); err != nil {
+		return nil, fmt.Errorf("validate shaped group restore Pod: %w", err)
+	}
 	return result, nil
 }
 
-// RestoreGroupClaimOf reads the claim of a group target from its annotations.
-// It takes annotations rather than a Pod because the NRI plugin has only the
-// sandbox's, which the claim reaches before the Pod is scheduled. It returns
-// found == false, and no error, when the Pod carries no
-// RestoreGroupUIDAnnotation: no PodGroupRestore has claimed it. A claimed Pod
-// must carry a RestoreContainerMapAnnotation of exactly one pair, must not
-// carry RestoreFromAnnotation, and must use valid names: an error means that
-// the Pod is bound but its claim is invalid.
-func RestoreGroupClaimOf(annotations map[string]string) (claim RestoreGroupClaim, found bool, err error) {
-	uid, bound := annotations[RestoreGroupUIDAnnotation]
-	if !bound {
-		return RestoreGroupClaim{}, false, nil
+// ResolveGroupRestoreMapping returns the single container mapping for a group
+// member. Only the NRI plugin may pass an empty capturedSource with an
+// explicit map, which skips the source check. Callers that store the mapping,
+// such as the operator recording status.pods, must supply the captured
+// container. Without an explicit map, that name is also the destination.
+func ResolveGroupRestoreMapping(annotations map[string]string, capturedSource string) (ContainerMapping, error) {
+	capturedSource = strings.TrimSpace(capturedSource)
+	if _, explicit := annotations[RestoreContainerMapAnnotation]; !explicit && capturedSource == "" {
+		return ContainerMapping{}, fmt.Errorf("a group restore without %s needs the checkpointed container name",
+			RestoreContainerMapAnnotation)
 	}
-	if _, found := annotations[RestoreFromAnnotation]; found {
-		return RestoreGroupClaim{}, true, fmt.Errorf("a claimed group target must not carry %s", RestoreFromAnnotation)
-	}
-	if strings.TrimSpace(uid) == "" {
-		return RestoreGroupClaim{}, true, fmt.Errorf("%s is empty", RestoreGroupUIDAnnotation)
-	}
-	if _, found := annotations[RestoreContainerMapAnnotation]; !found {
-		return RestoreGroupClaim{}, true, fmt.Errorf("a claimed group target must carry %s", RestoreContainerMapAnnotation)
-	}
-	mappings, err := ContainerMappingsFromAnnotations(annotations, "")
+	mappings, err := ContainerMappingsFromAnnotations(annotations, capturedSource)
 	if err != nil {
-		return RestoreGroupClaim{}, true, err
+		return ContainerMapping{}, err
 	}
 	if len(mappings) != 1 {
-		return RestoreGroupClaim{}, true, fmt.Errorf("%s of a claimed group target must hold exactly one pair, not %d",
-			RestoreContainerMapAnnotation, len(mappings))
+		return ContainerMapping{}, fmt.Errorf("%s names %d destinations (%s); a group member restores into one",
+			RestoreContainerMapAnnotation, len(mappings), strings.Join(destinationsOf(mappings), ", "))
 	}
-	if err := validateContainerMappingNames(mappings[0]); err != nil {
-		return RestoreGroupClaim{}, true, err
+	mapping := mappings[0]
+	if err := validateContainerMappingNames(mapping); err != nil {
+		return ContainerMapping{}, err
 	}
-	return RestoreGroupClaim{UID: types.UID(uid), Mapping: mappings[0]}, true, nil
+	if capturedSource != "" && mapping.Source != capturedSource {
+		return ContainerMapping{}, fmt.Errorf("restore source container %q does not match captured container %q",
+			mapping.Source, capturedSource)
+	}
+	return mapping, nil
+}
+
+// ValidateGroupTarget checks the mapping, control volume, mount, environment,
+// and group restore startup probe on the destination. The caller supplies the
+// resolved mapping. It performs no API read and never mutates the Pod.
+func ValidateGroupTarget(pod *corev1.Pod, mapping ContainerMapping) error {
+	if pod == nil {
+		return fmt.Errorf("restore pod is nil")
+	}
+	if err := validateContainerMappingNames(mapping); err != nil {
+		return err
+	}
+	destinations := []string{mapping.Destination}
+	if err := validateRestoreDestinations(&pod.Spec, destinations); err != nil {
+		return err
+	}
+	return validateCanonicalDestinations(&pod.Spec, destinations, Options{EnableStartupGate: true},
+		groupRestoreStartupFailureThreshold)
+}
+
+// ClaimGroupTarget validates the destination and returns a deep copy with only
+// RestoreGroupUIDAnnotation added. The operator sends the difference as a
+// patch conditional on the Pod's resourceVersion. A patch preserves fields
+// this API version does not know.
+func ClaimGroupTarget(pod *corev1.Pod, uid types.UID, mapping ContainerMapping) (*corev1.Pod, error) {
+	if pod == nil {
+		return nil, fmt.Errorf("restore pod is nil")
+	}
+	for _, key := range []string{RestoreGroupUIDAnnotation, RestoreFromAnnotation} {
+		if _, found := pod.Annotations[key]; found {
+			return nil, fmt.Errorf("a group restore Pod to claim must not carry %s", key)
+		}
+	}
+	if strings.TrimSpace(string(uid)) == "" {
+		return nil, fmt.Errorf("a claim needs the UID of its PodGroupRestore")
+	}
+	if err := ValidateGroupTarget(pod, mapping); err != nil {
+		return nil, err
+	}
+	result := pod.DeepCopy()
+	if result.Annotations == nil {
+		result.Annotations = make(map[string]string)
+	}
+	result.Annotations[RestoreGroupUIDAnnotation] = string(uid)
+	return result, nil
+}
+
+// RestoreGroupClaimOf reads the attempt UID from a Pod's annotations. A
+// missing claim returns found=false. An invalid claim returns found=true and
+// an error.
+func RestoreGroupClaimOf(annotations map[string]string) (types.UID, bool, error) {
+	uid, found := annotations[RestoreGroupUIDAnnotation]
+	if !found {
+		return "", false, nil
+	}
+	if _, standalone := annotations[RestoreFromAnnotation]; standalone {
+		return "", true, fmt.Errorf("a claimed group restore Pod must not carry %s", RestoreFromAnnotation)
+	}
+	if strings.TrimSpace(uid) == "" {
+		return "", true, fmt.Errorf("%s is empty", RestoreGroupUIDAnnotation)
+	}
+	return types.UID(uid), true, nil
 }

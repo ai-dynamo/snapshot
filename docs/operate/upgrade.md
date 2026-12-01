@@ -93,11 +93,12 @@ kubectl logs deployment/snapshot-operator --namespace snapshot --container crd-i
 
 ```text
 Applied CRD  {"name": "podgrouprestores.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "podgroupsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 5}
+CRDs already up to date, no changes applied  {"count": 6}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
