@@ -622,9 +622,12 @@ stage on huge pages, mount a tmpfs on each node yourself and set
 `pageBroker.staging.hostPath` to its path:
 
 ```bash
-# On every node that runs the agent, for example in the node's boot config.
+# On every node that runs the agent, in the node's boot config, ordered
+# before the kubelet starts.
 mkdir -p /mnt/snapshot-staging
 mount -t tmpfs -o size=200G,huge=always,mode=0700 tmpfs /mnt/snapshot-staging
+# Confirm that the path is the tmpfs, not a directory on the root disk.
+findmnt --target /mnt/snapshot-staging --types tmpfs
 ```
 
 ```bash
@@ -643,6 +646,12 @@ containers, in place of the `emptyDir`'s staging directory. The control socket
 stays in the `emptyDir`. The volume type is `Directory`, so on a node without
 the directory the agent Pod stays in `ContainerCreating`, rather than staging on
 the node's root disk.
+
+`Directory` only checks that the path exists, so mount the tmpfs before the
+agent Pod starts. The Pod binds the directory it finds at start, and a tmpfs
+mounted over it later does not reach the Pod: staging stays on the root disk,
+unbounded by the tmpfs size. If you mount the tmpfs after the agent Pod
+started, delete the agent Pod on that node so its DaemonSet recreates it.
 
 The kubelet no longer bounds this volume, so the tmpfs `size=` is the cap from
 [Why the Staging Volume Needs a Cap](#why-the-staging-volume-needs-a-cap). Mount
