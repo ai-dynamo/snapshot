@@ -562,7 +562,7 @@ func TestStoreIsKeptWhileContentNamesIt(t *testing.T) {
 	store := f.get(t, "default")
 	assert.Contains(t, store.Finalizers, SnapshotStoreProtectionFinalizer)
 	cond := f.ready(t, "default")
-	assert.Equal(t, ReasonTerminating, cond.Reason)
+	assert.Equal(t, ReasonStoreTerminating, cond.Reason)
 	assert.Equal(t, "1 PodSnapshotContent object still uses this store", cond.Message)
 	assert.Equal(t, storeTerminatingRecheck, result.RequeueAfter)
 	assert.NotEmpty(t, f.recorder.Events)
@@ -577,7 +577,7 @@ func TestStoreIsKeptWhileContentWithoutAStoreNameCarriesItsStoreID(t *testing.T)
 
 	f.reconcile(t, "default")
 
-	assert.Equal(t, ReasonTerminating, f.ready(t, "default").Reason)
+	assert.Equal(t, ReasonStoreTerminating, f.ready(t, "default").Reason)
 }
 
 func TestRefusedDuplicateIsReleasedDespiteTheOriginalStoresContent(t *testing.T) {
@@ -595,7 +595,7 @@ func TestRefusedDuplicateIsReleasedDespiteTheOriginalStoresContent(t *testing.T)
 
 	require.NoError(t, f.c.Delete(t.Context(), f.get(t, "first")))
 	f.reconcile(t, "first")
-	assert.Equal(t, ReasonTerminating, f.ready(t, "first").Reason)
+	assert.Equal(t, ReasonStoreTerminating, f.ready(t, "first").Reason)
 }
 
 func TestInvalidLocationClearsAStaleStoreID(t *testing.T) {
@@ -639,7 +639,7 @@ func TestStoreIsReleasedAfterItsLastContentIsDeleted(t *testing.T) {
 	require.NoError(t, f.c.Create(t.Context(), content))
 	require.NoError(t, f.c.Delete(t.Context(), f.get(t, "default")))
 	f.reconcile(t, "default")
-	require.Equal(t, ReasonTerminating, f.ready(t, "default").Reason)
+	require.Equal(t, ReasonStoreTerminating, f.ready(t, "default").Reason)
 
 	require.NoError(t, f.c.Delete(t.Context(), content))
 	f.reconcile(t, "default")
@@ -659,7 +659,7 @@ func TestTerminatingStoreIsProtectedEvenWhenBindingIsOff(t *testing.T) {
 
 	f.reconcile(t, "other")
 
-	assert.Equal(t, ReasonTerminating, f.ready(t, "other").Reason)
+	assert.Equal(t, ReasonStoreTerminating, f.ready(t, "other").Reason)
 }
 
 func TestReconcileOfAMissingStoreForgetsIt(t *testing.T) {

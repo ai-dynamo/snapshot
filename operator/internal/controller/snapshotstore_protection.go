@@ -48,11 +48,11 @@ func (r *SnapshotStoreReconciler) reconcileDeletion(ctx context.Context,
 	if users > 0 {
 		message := usersMessage(users)
 		previousReason := readyReason(store)
-		if err := r.setReady(ctx, store, storeID, metav1.ConditionFalse, ReasonTerminating, message); err != nil {
+		if err := r.setReady(ctx, store, storeID, metav1.ConditionFalse, ReasonStoreTerminating, message); err != nil {
 			return ctrl.Result{}, err
 		}
-		if previousReason != ReasonTerminating {
-			r.Recorder.Event(store, corev1.EventTypeWarning, ReasonTerminating, message)
+		if previousReason != ReasonStoreTerminating {
+			r.Recorder.Event(store, corev1.EventTypeWarning, ReasonStoreTerminating, message)
 		}
 		return ctrl.Result{RequeueAfter: storeTerminatingRecheck}, nil
 	}
