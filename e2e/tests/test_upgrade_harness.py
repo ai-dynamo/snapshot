@@ -242,6 +242,7 @@ def test_every_generated_crd_has_a_schema_to_compare() -> None:
 
     assert [path.name for path in files] == [
         "nvidia.com_podgrouprestores.yaml",
+        "nvidia.com_podgroupsnapshotcontents.yaml",
         "nvidia.com_podgroupsnapshots.yaml",
         "nvidia.com_podsnapshotcontents.yaml",
         "nvidia.com_podsnapshots.yaml",
