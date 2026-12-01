@@ -201,7 +201,7 @@ The caller sets these fields in `spec`.
 | `members`                                  | []PodGroupSnapshotMember    | yes      | The Pods to checkpoint together, from 1 to 256. A member's position in the list is its rank. |
 | `members[].id`                             | string                      | yes      | Member ID, a DNS label unique in the group. |
 | `members[].source.podRef.name`              | string                      | yes      | Name of the source Pod in the same namespace. |
-| `members[].source.podRef.uid`               | string                      | no       | UID of the source Pod. The controller pins the UID it checked in the member's `PodSnapshot`. A supplied UID must match that Pod. |
+| `members[].source.podRef.uid`               | string                      | no       | UID of the source Pod. The controller records the Pod it checked in `status.members[].sourcePod` and pins its UID in the member's `PodSnapshot`. A supplied UID must match that Pod. |
 | `members[].source.podRef.containers`        | []string                    | yes      | Exactly one container to checkpoint. Its name must be a DNS label. |
 | `members[].podSnapshotTemplate.containers` | []ContainerSnapshotConfig   | no       | [Container settings](#container-settings) for the member. At most one entry, whose `name` appears in `source.podRef.containers`. |
 
@@ -209,13 +209,13 @@ The operator reports these fields in `status`.
 
 | Field                   | Type                           | Description |
 |-------------------------|--------------------------------|-------------|
-| `boundGroupContentName` | string                         | The `PodGroupSnapshotContent` that records the group. Set once when checkpointing starts. |
+| `boundGroupContentRef`  | ObjectIdentity                 | Name and UID of the `PodGroupSnapshotContent` that records the group. Set once when checkpointing starts. |
 | `checkpointedMembers`   | int32                          | Number of members in phase `Checkpointed`. |
 | `totalMembers`          | int32                          | Number of declared members. |
 | `members`               | []PodGroupSnapshotMemberStatus | Member progress, keyed by `id`. An entry cannot be removed once written. |
 | `members[].id`          | string                         | The member's ID in `spec.members`. |
 | `members[].rank`        | int32                          | Position in `spec.members`, from 0 to 255. |
-| `members[].nodeName`    | string                         | Node the source Pod runs on. |
+| `members[].sourcePod`   | PodGroupMemberSourcePod        | Name, UID and `nodeName` of the source Pod the controller checked, recorded together when checkpointing starts. The member's `PodSnapshot` must pin this UID. |
 | `members[].podSnapshot` | ObjectIdentity                 | Name and UID of the member's `PodSnapshot`. |
 | `members[].startedAt`   | time                           | Time of the `Started` condition on the member's `PodSnapshotContent`. |
 | `members[].phase`       | string                         | One of `Pending`, `Admitted`, `Checkpointing`, `Checkpointed`, or `Failed`. Defaults to `Pending`. |
@@ -223,7 +223,7 @@ The operator reports these fields in `status`.
 | `members[].message`     | string                         | Details about the phase, at most 1024 characters. |
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
-The member's `nodeName`, `podSnapshot`, and `startedAt` are write-once.
+The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
 `Checkpointed` and `Failed` are final.
 
 ### PodGroupSnapshotContent
