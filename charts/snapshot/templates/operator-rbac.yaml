@@ -63,13 +63,13 @@ rules:
     verbs: ["get", "list", "watch", "update", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgroupsnapshots/status"]
-    verbs: ["get", "update", "patch"]
+    verbs: ["patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgroupsnapshotcontents"]
     verbs: ["get", "list", "watch", "create", "delete"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgroupsnapshotcontents/status"]
-    verbs: ["get", "update", "patch"]
+    verbs: ["patch"]
   # Owner references on member PodSnapshots block their owner's deletion,
   # which needs update on the owner's finalizers.
   - apiGroups: ["nvidia.com"]

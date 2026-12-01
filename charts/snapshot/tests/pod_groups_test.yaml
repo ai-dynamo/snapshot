@@ -150,7 +150,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots/status"]
-            verbs: ["get", "update", "patch"]
+            verbs: ["patch"]
       - contains:
           path: rules
           content:
@@ -168,7 +168,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshotcontents/status"]
-            verbs: ["get", "update", "patch"]
+            verbs: ["patch"]
 
   - it: grants the operator access to PodGroupRestores, their status and finalizers
     template: templates/operator-rbac.yaml

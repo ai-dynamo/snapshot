@@ -224,6 +224,8 @@ The operator reports these fields in `status`.
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
 The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
+A member reaches `Checkpointed` when its bound `PodSnapshotContent` matches
+the recorded UID and is Ready.
 `Checkpointed` and `Failed` are final.
 
 ### PodGroupSnapshotContent

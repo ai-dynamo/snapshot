@@ -72,7 +72,7 @@ func pgContent(id string, conditions ...metav1.Condition) *snapshotv1alpha1.PodS
 // pgCheckpointed observes a member whose snapshot is complete and restorable.
 func pgCheckpointed(id string) podGroupMemberObservation {
 	return podGroupMemberObservation{
-		podSnapshot: pgSnap(id, pgReady),
+		podSnapshot: pgSnap(id),
 		content:     pgContent(id, pgStarted, pgReady),
 	}
 }
@@ -168,6 +168,8 @@ func TestBindPodGroupSnapshotContent(t *testing.T) {
 func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 	refused := podGroupAdmission{podGroupAdmissionRefused, snapshotv1alpha1.PodGroupReasonRefused, "source Pod is gone"}
 	otherStart := metav1.NewTime(pgNow.Add(-time.Second))
+	replacement := pgContent("a", pgReady)
+	replacement.UID = "replacement-content-uid"
 
 	for _, tc := range []struct {
 		name         string
@@ -193,7 +195,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 		},
 		{
-			name:   "a Ready PodSnapshot with a bound content is Checkpointed",
+			name:   "a Ready bound content makes its member Checkpointed",
 			member: pgCheckpointed("a"),
 			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed),
 		},
@@ -205,8 +207,13 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			want: pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 		},
 		{
-			name:   "a Failed PodSnapshot fails the member with its reason and message",
-			member: podGroupMemberObservation{podSnapshot: pgSnap("a", pgFailed("SourcePodGone"))},
+			name:   "a Ready replacement content cannot complete the member",
+			member: podGroupMemberObservation{podSnapshot: pgSnap("a", pgReady), content: replacement},
+			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
+		},
+		{
+			name:   "a Failed PodSnapshot overrides a Ready bound content",
+			member: podGroupMemberObservation{podSnapshot: pgSnap("a", pgFailed("SourcePodGone")), content: pgContent("a", pgReady)},
 			want: func() snapshotv1alpha1.PodGroupSnapshotMemberStatus {
 				m := pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseFailed)
 				m.Reason, m.Message = "SourcePodGone", "SourcePodGone message"
@@ -239,7 +246,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			}(),
 		},
 		{
-			name:         "the deadline leaves a member whose PodSnapshot is Ready Checkpointed",
+			name:         "the deadline leaves a member with a Ready bound content Checkpointed",
 			member:       pgCheckpointed("a"),
 			pastDeadline: true,
 			want:         pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed),
@@ -551,7 +558,7 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 				Reason: snapshotv1alpha1.PodGroupReasonAgentNotReady, Message: `node "node-a": agent Pod "agent-1" is not Ready`,
 			}}},
 			wantReason: snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
-			wantMessage: `the deadline of 600 seconds passed while admission was waiting: ` +
+			wantMessage: `the deadline of 600 seconds passed before admission completed; last admission check: ` +
 				`node "node-a": agent Pod "agent-1" is not Ready`,
 		},
 		{

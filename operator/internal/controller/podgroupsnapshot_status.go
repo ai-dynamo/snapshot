@@ -74,7 +74,7 @@ var podGroupSnapshotKind = podGroupKind{
 	cancelledMemberMessage: podGroupCancelledMemberMessage,
 	cancelledMessage:       podGroupCancelledMessage,
 	committedMessage:       "the agents passed their admitted barrier, and the checkpoint has started",
-	admittingMessage:       "member PodSnapshots are created; waiting for the agents to pass their admitted barrier",
+	admittingMessage:       "creating member PodSnapshots and waiting for the agents to complete admission",
 }
 
 // derivePodGroupSnapshotStatus computes a PodGroupSnapshot's status from its
@@ -92,7 +92,7 @@ var podGroupSnapshotKind = podGroupKind{
 //	               before any member started and the member has no PodSnapshot,
 //	               and the member is not Checkpointed: that cause's reason, with
 //	               a fixed message pointing to the group's Failed condition
-//	Checkpointed   its PodSnapshot is Ready and its content is bound in the record
+//	Checkpointed   its content is bound in the record and is Ready
 //	Checkpointing  it has startedAt
 //	Admitted       it has a PodSnapshot: pins podSnapshot
 //	Pending        otherwise
@@ -255,8 +255,8 @@ func deriveMemberStatus(
 	case observed.podSnapshotDeleted && m.PodSnapshot != nil:
 		m.Phase, m.Reason = snapshotv1alpha1.CheckpointPhaseFailed, snapshotv1alpha1.ReasonPodSnapshotDeleted
 		m.Message = fmt.Sprintf("PodSnapshot %q was deleted before the member was checkpointed", m.PodSnapshot.Name)
-	case snap != nil && snapshotv1alpha1.IsPodSnapshotSucceeded(snap) &&
-		binding.UID != "" && binding.Name == boundContentName(snap):
+	case content != nil && binding.UID != "" && content.UID == binding.UID &&
+		content.Name == binding.Name && snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
 		m.Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
 	case m.StartedAt != nil:
 		m.Phase = snapshotv1alpha1.CheckpointPhaseCheckpointing

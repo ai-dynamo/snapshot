@@ -384,12 +384,11 @@ func podGroupMemberFailureMessage(m *podGroupMemberView) string {
 }
 
 // deadlineMessage says how far the group got by its deadline. A group that
-// never got past admission says what admission was waiting for, which is the
-// usual reason a deadline expires that early.
+// never got past admission reports the last recorded admission check.
 func (a *podGroupAttempt) deadlineMessage(conditions []metav1.Condition) string {
 	if admitted := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionAdmitted); admitted != nil &&
 		admitted.Status == metav1.ConditionFalse && isPodGroupAdmissionWaitReason(admitted.Reason) {
-		return fmt.Sprintf("the deadline of %d seconds passed while admission was waiting: %s",
+		return fmt.Sprintf("the deadline of %d seconds passed before admission completed; last admission check: %s",
 			a.deadlineSeconds, admitted.Message)
 	}
 	return fmt.Sprintf("the deadline of %d seconds passed with %d of %d members not %s",
