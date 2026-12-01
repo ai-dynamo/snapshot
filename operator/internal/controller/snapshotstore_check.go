@@ -20,6 +20,8 @@ import (
 func (r *SnapshotStoreReconciler) checkStore(ctx context.Context,
 	store *snapshotv1alpha1.SnapshotStore,
 ) (string, string) {
+	ctx, cancel := context.WithTimeout(ctx, r.checkTimeout())
+	defer cancel()
 	target := storageprobe.Target{ClusterID: r.ClusterID}
 	switch {
 	case store.Spec.PVC != nil:
@@ -56,8 +58,6 @@ func (r *SnapshotStoreReconciler) checkStore(ctx context.Context,
 		return ReasonInvalidLocation, "exactly one of pvc or s3 must be set"
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, r.checkTimeout())
-	defer cancel()
 	err := r.Prober.Check(ctx, target)
 	if err == nil {
 		return "", ""
