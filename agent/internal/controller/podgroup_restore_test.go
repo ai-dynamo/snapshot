@@ -1060,6 +1060,29 @@ func TestGroupRestoreIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 		"restore.timeoutSeconds does not bound a member, so it fails as the group does")
 }
 
+func TestGroupRestoreStopsDiscoveringTheCoordinatorWhenItsAttemptFails(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := rg.pods[0]
+	w, k, _ := groupRestoreController(t, nil, rg, nil)
+	w.podGroups.configFn = func(ctx context.Context, _, _ string, node group.SessionNode) (coordinator.Config, error) {
+		before, err := node(ctx)
+		require.NoError(t, err)
+		require.Equal(t, testNodeName, before)
+		failRestoreAttempt(rg)
+		require.NoError(t, w.podGroups.restores.Update(mustUnstructured(t, rg.restore)))
+		_, err = node(ctx)
+		require.ErrorIs(t, err, group.ErrNoAttempt)
+		return coordinator.Config{}, err
+	}
+
+	assert.True(t, serveTarget(t, w, pod), "stop waiting and queue cleanup")
+	assert.Empty(t, k.list())
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, []int{7}, k.list())
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonCancelled,
+		podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition).Reason)
+}
+
 func TestGroupRestoreDoesNotReleaseAfterItsDeadline(t *testing.T) {
 	rg := newRestoreGroup(t)
 	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)

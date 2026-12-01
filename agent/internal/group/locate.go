@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"time"
 
@@ -34,23 +35,22 @@ const (
 	// audience the coordinators admit.
 	TokenFile = "/var/run/secrets/snapshot-coordinator/token"
 
-	// DefaultPort is the coordinators' client port, on each node's IP.
+	// DefaultPort is the coordinators' client port.
 	DefaultPort = 4224
 )
 
 // locateInterval spaces the reads of a Locator that waits for the
-// coordinator's node or its agent Pod.
+// coordinator's Pod on the session's node.
 const locateInterval = 2 * time.Second
 
 // Locator builds the coordinator.Config that a member of an attempt connects
-// with. The coordinator of an attempt runs in the agent Pod on the node of the
-// attempt's rank-0 member, as the group resource's status records it. That
-// Pod uses the host's network, so its IP is the node's.
+// with. The coordinator runs in its own Pod on the node of rank 0, as the
+// group resource's status records it.
 type Locator struct {
-	// Client reads the agent Pods.
+	// Client reads the coordinator Pods.
 	Client kubernetes.Interface
 
-	// Namespace and Selector select the agent Pods, one on each node.
+	// Namespace and Selector select the coordinator Pods, one on each node.
 	Namespace string
 	Selector  labels.Selector
 
@@ -65,8 +65,7 @@ type Locator struct {
 	// TokenFile.
 	CAFile, TokenFile string
 
-	// Interval spaces the reads while the coordinator's node, or its agent
-	// Pod's IP, is not known yet. Zero means two seconds.
+	// Interval spaces the reads while the coordinator's node or Ready Pod is not known yet. Zero means two seconds.
 	Interval time.Duration
 
 	// Log receives the waits. It is handed to the connection too, which
@@ -85,7 +84,7 @@ var ErrNoAttempt = errors.New("the attempt's group resource is gone")
 
 // Config returns the Config that connects member to the attempt, the UID of
 // its group resource. It waits while sessionNode reports no node, and then
-// while that node has no agent Pod with an IP, until ctx is done. A read that
+// while that node has no Ready coordinator Pod with an IP, until ctx is done. A read that
 // fails is waited out as well, except ErrNoAttempt, which ends the wait.
 func (l *Locator) Config(ctx context.Context, attempt, member string, sessionNode SessionNode) (coordinator.Config, error) {
 	log := l.Log.WithValues("attempt", attempt, "member", member)
@@ -131,29 +130,17 @@ func (l *Locator) locate(ctx context.Context, sessionNode SessionNode) (ip, wait
 		FieldSelector: fields.OneTermEqualSelector("spec.nodeName", node).String(),
 	})
 	if err != nil {
-		return "", fmt.Sprintf("listing the agent Pods on node %s failed: %v", node, err), nil
+		return "", fmt.Sprintf("listing the coordinator Pods on node %s failed: %v", node, err), nil
 	}
-	if ip := agentIP(pods.Items); ip != "" {
-		return ip, "", nil
-	}
-	return "", fmt.Sprintf("node %s has no agent Pod with an IP", node), nil
-}
-
-// agentIP returns the IP of an agent Pod on the node. During a rollout the old
-// Pod and the new one share the node's IP, so any of them will do, and one
-// that is not being deleted is taken first.
-func agentIP(pods []corev1.Pod) string {
-	ip := ""
-	for i := range pods {
-		switch {
-		case pods[i].Status.PodIP == "":
-		case pods[i].DeletionTimestamp == nil:
-			return pods[i].Status.PodIP
-		case ip == "":
-			ip = pods[i].Status.PodIP
+	for _, pod := range pods.Items {
+		if pod.DeletionTimestamp == nil && pod.Status.PodIP != "" &&
+			slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+				return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
+			}) {
+			return pod.Status.PodIP, "", nil
 		}
 	}
-	return ip
+	return "", fmt.Sprintf("node %s has no Ready coordinator Pod with an IP", node), nil
 }
 
 func (l *Locator) config(attempt, member, ip string) coordinator.Config {

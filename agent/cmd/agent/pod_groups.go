@@ -15,29 +15,28 @@ import (
 )
 
 // podGroupConfig turns on the agent's part in pod groups, and tells it how to
-// reach the coordinator of a group: the agent Pod on the node of the group's
-// rank-0 member. Without --enable-pod-groups none of it is required, and
+// reach the coordinator Pod on the node of the group's rank-0 member. Without --enable-pod-groups none of it is required, and
 // nothing of pod groups runs.
 type podGroupConfig struct {
-	enabled        bool
-	agentNamespace string
-	agentSelector  string
-	serverName     string
-	port           int
+	enabled             bool
+	agentNamespace      string
+	coordinatorSelector string
+	serverName          string
+	port                int
 }
 
 func bindPodGroupFlags(flags *flag.FlagSet) *podGroupConfig {
 	cfg := &podGroupConfig{}
 	flags.BoolVar(&cfg.enabled, "enable-pod-groups", false,
-		"Checkpoint and restore the members of pod groups on this node (alpha); requires --agent-namespace, --agent-selector and --coordinator-server-name")
+		"Checkpoint and restore the members of pod groups on this node (alpha); requires --agent-namespace, --coordinator-selector and --coordinator-server-name")
 	flags.StringVar(&cfg.agentNamespace, "agent-namespace", "",
-		"Namespace of the node agent Pods, whose coordinators hold the pod groups' sessions")
-	flags.StringVar(&cfg.agentSelector, "agent-selector", "",
-		"Label selector of the node agent Pods")
+		"Release namespace containing the coordinator Pods")
+	flags.StringVar(&cfg.coordinatorSelector, "coordinator-selector", "",
+		"Label selector of the coordinator Pods")
 	flags.StringVar(&cfg.serverName, "coordinator-server-name", "",
 		"Name that the coordinators' serving certificate carries")
 	flags.IntVar(&cfg.port, "coordinator-port", group.DefaultPort,
-		"Port the coordinators accept agents on, on each node's IP")
+		"Port the coordinators accept node agents on")
 	return cfg
 }
 
@@ -52,13 +51,13 @@ func (c *podGroupConfig) locator(log logr.Logger) (group.Locator, error) {
 	case c.port <= 0 || c.port > 65535:
 		return group.Locator{}, fmt.Errorf("--coordinator-port %d is not a port", c.port)
 	}
-	selector, err := labels.Parse(c.agentSelector)
+	selector, err := labels.Parse(c.coordinatorSelector)
 	if err != nil {
-		return group.Locator{}, fmt.Errorf("parse --agent-selector: %w", err)
+		return group.Locator{}, fmt.Errorf("parse --coordinator-selector: %w", err)
 	}
 	if selector.Empty() {
-		// An empty selector would take every Pod in the namespace for an agent.
-		return group.Locator{}, errors.New("--agent-selector is required with --enable-pod-groups")
+		// An empty selector would match every Pod in the namespace.
+		return group.Locator{}, errors.New("--coordinator-selector is required with --enable-pod-groups")
 	}
 	return group.Locator{
 		Namespace:  c.agentNamespace,

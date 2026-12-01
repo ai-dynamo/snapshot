@@ -130,12 +130,11 @@ spec:
             - "--runtime-socket"
             - {{ $socket | quote }}
             {{- if (.Values.podGroups).enabled }}
-            # How this agent reaches the coordinator of a pod group: the agent
-            # Pod, selected as the DaemonSet selects it, on the node of the
-            # group's rank-0 member, at that node's IP and coordinator.port.
+            # The agent connects to the coordinator Pod on the rank-0
+            # member's node, using the Pod's IP and coordinator.port.
             - --enable-pod-groups
             - --agent-namespace=$(POD_NAMESPACE)
-            - {{ printf "--agent-selector=%s" (include "snapshot.agentPodSelector" .) | quote }}
+            - {{ printf "--coordinator-selector=%s" (include "snapshot.coordinatorPodSelector" .) | quote }}
             - {{ printf "--coordinator-server-name=%s" (include "snapshot.coordinatorServerName" .) | quote }}
             - {{ printf "--coordinator-port=%d" (int64 .Values.coordinator.port) | quote }}
             {{- end }}

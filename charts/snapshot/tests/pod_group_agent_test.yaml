@@ -99,7 +99,7 @@ tests:
           content: --agent-namespace=$(POD_NAMESPACE)
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --agent-selector=app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=snapshot,app.kubernetes.io/component=snapshot-agent
+          content: --coordinator-selector=app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=snapshot,app.kubernetes.io/component=snapshot-coordinator
       - contains:
           path: spec.template.spec.containers[0].args
           content: --coordinator-server-name=snapshot-coordinator.snapshot-system
@@ -132,7 +132,7 @@ tests:
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --agent-selector=app.kubernetes.io/name=snap,app.kubernetes.io/instance=snapshot,app.kubernetes.io/component=snapshot-agent
+          content: --coordinator-selector=app.kubernetes.io/name=snap,app.kubernetes.io/instance=snapshot,app.kubernetes.io/component=snapshot-coordinator
       - equal:
           path: spec.selector.matchLabels
           value:
@@ -148,7 +148,7 @@ tests:
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --agent-selector=app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=1e3,app.kubernetes.io/component=snapshot-agent
+          content: --coordinator-selector=app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=1e3,app.kubernetes.io/component=snapshot-coordinator
 
   - it: passes coordinator.port and your own server name
     set:

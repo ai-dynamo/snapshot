@@ -30,12 +30,12 @@ func TestPodGroupFlagsAreOffByDefault(t *testing.T) {
 
 func TestPodGroupFlagsBuildTheLocator(t *testing.T) {
 	cfg := parsePodGroupFlags(t, "--enable-pod-groups", "--agent-namespace=snapshot-system",
-		"--agent-selector=app.kubernetes.io/component=snapshot-agent,app.kubernetes.io/instance=snapshot",
+		"--coordinator-selector=app.kubernetes.io/component=snapshot-coordinator,app.kubernetes.io/instance=snapshot",
 		"--coordinator-server-name=snapshot-coordinator.snapshot-system", "--coordinator-port=4300")
 	locator, err := cfg.locator(logr.Discard())
 	require.NoError(t, err)
 	assert.Equal(t, "snapshot-system", locator.Namespace)
-	assert.Equal(t, "app.kubernetes.io/component=snapshot-agent,app.kubernetes.io/instance=snapshot", locator.Selector.String())
+	assert.Equal(t, "app.kubernetes.io/component=snapshot-coordinator,app.kubernetes.io/instance=snapshot", locator.Selector.String())
 	assert.Equal(t, "snapshot-coordinator.snapshot-system", locator.ServerName)
 	assert.Equal(t, 4300, locator.Port)
 	assert.Empty(t, locator.CAFile, "the chart's paths are the default")
@@ -43,16 +43,16 @@ func TestPodGroupFlagsBuildTheLocator(t *testing.T) {
 
 func TestPodGroupFlagsRefuseAnIncompleteConfiguration(t *testing.T) {
 	complete := []string{"--enable-pod-groups", "--agent-namespace=snapshot-system",
-		"--agent-selector=app.kubernetes.io/component=snapshot-agent", "--coordinator-server-name=coordinator"}
+		"--coordinator-selector=app.kubernetes.io/component=snapshot-coordinator", "--coordinator-server-name=coordinator"}
 	for name, tc := range map[string]struct {
 		drop  string
 		extra string
 		want  string
 	}{
 		"no namespace":   {drop: complete[1], want: "--agent-namespace is required"},
-		"no selector":    {drop: complete[2], want: "--agent-selector is required"},
+		"no selector":    {drop: complete[2], want: "--coordinator-selector is required"},
 		"no server name": {drop: complete[3], want: "--coordinator-server-name is required"},
-		"a bad selector": {extra: "--agent-selector=a in (", want: "parse --agent-selector"},
+		"a bad selector": {extra: "--coordinator-selector=a in (", want: "parse --coordinator-selector"},
 		"a bad port":     {extra: "--coordinator-port=0", want: "is not a port"},
 	} {
 		t.Run(name, func(t *testing.T) {

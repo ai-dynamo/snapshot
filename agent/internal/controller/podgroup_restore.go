@@ -218,6 +218,15 @@ func restoreMemberOf(restore *snapshotv1alpha1.PodGroupRestore, uid ktypes.UID) 
 // node from the attempt's immutable runtime pins.
 func (w *NodeController) restoreSessionNode(m *restoreMember) group.SessionNode {
 	return func(ctx context.Context) (string, error) {
+		// An attempt update may queue this Pod while discovery still owns
+		// its work item. Stop polling so that cleanup can run next.
+		restore, err := w.findGroupRestore(ctx, m.restore.Namespace, m.attempt())
+		if err != nil {
+			return "", err
+		}
+		if reason, message := groupDestinationEndReason(restore, m, m.attempt()); reason != "" {
+			return "", fmt.Errorf("%s: %w", message, group.ErrNoAttempt)
+		}
 		content, err := w.groupContentForRestore(ctx, m.restore)
 		if apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("%w: %w", err, group.ErrNoAttempt)
@@ -615,6 +624,9 @@ func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, p
 
 	g, err := w.joinAttempt(restoreCtx, m.attempt(), m.id, w.restoreSessionNode(m))
 	if err != nil {
+		if errors.Is(err, group.ErrNoAttempt) {
+			return true
+		}
 		reason, ofGroup := joinFailureReason(err, m.deadline, w.nowFn())
 		groupReason := ""
 		if ofGroup {

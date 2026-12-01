@@ -31,15 +31,17 @@ import (
 	clienttesting "k8s.io/client-go/testing"
 )
 
-const agentNamespace = "snapshot-system"
+const releaseNamespace = "snapshot-system"
 
-var agentLabels = map[string]string{"app.kubernetes.io/component": "snapshot-agent"}
+var coordinatorLabels = map[string]string{"app.kubernetes.io/component": "snapshot-coordinator"}
 
-func agentPod(name, node, ip string) *corev1.Pod {
+func coordinatorPod(name, node, ip string) *corev1.Pod {
 	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: agentNamespace, Labels: agentLabels},
-		Spec:       corev1.PodSpec{NodeName: node, HostNetwork: true},
-		Status:     corev1.PodStatus{PodIP: ip},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: releaseNamespace, Labels: coordinatorLabels},
+		Spec:       corev1.PodSpec{NodeName: node},
+		Status: corev1.PodStatus{PodIP: ip, Conditions: []corev1.PodCondition{
+			{Type: corev1.PodReady, Status: corev1.ConditionTrue},
+		}},
 	}
 }
 
@@ -47,8 +49,8 @@ func testLocator(t *testing.T, objects ...runtime.Object) (*Locator, *fake.Clien
 	client := fake.NewClientset(objects...)
 	return &Locator{
 		Client:     client,
-		Namespace:  agentNamespace,
-		Selector:   labels.SelectorFromSet(agentLabels),
+		Namespace:  releaseNamespace,
+		Selector:   labels.SelectorFromSet(coordinatorLabels),
 		Port:       DefaultPort,
 		ServerName: "snapshot-coordinator.snapshot-system",
 		CAFile:     filepath.Join(t.TempDir(), "ca.crt"),
@@ -59,7 +61,9 @@ func testLocator(t *testing.T, objects ...runtime.Object) (*Locator, *fake.Clien
 }
 
 func TestLocatorWaitsForTheRankZeroNode(t *testing.T) {
-	l, client := testLocator(t, agentPod("agent-a", "node-a", "10.0.0.5"))
+	agent := coordinatorPod("agent-a", "node-a", "10.0.0.4")
+	agent.Labels = map[string]string{"app.kubernetes.io/component": "snapshot-agent"}
+	l, client := testLocator(t, agent, coordinatorPod("coordinator-a", "node-a", "10.0.0.5"))
 	var reads atomic.Int32
 	sessionNode := func(context.Context) (string, error) {
 		if reads.Add(1) < 3 {
@@ -82,19 +86,19 @@ func TestLocatorWaitsForTheRankZeroNode(t *testing.T) {
 			lists = append(lists, list)
 		}
 	}
-	require.Len(t, lists, 1, "the agent Pods are read once the node is known")
-	assert.Equal(t, agentNamespace, lists[0].GetNamespace())
+	require.Len(t, lists, 1, "the coordinator Pods are read once the node is known")
+	assert.Equal(t, releaseNamespace, lists[0].GetNamespace())
 	assert.Equal(t, "spec.nodeName=node-a", lists[0].GetListRestrictions().Fields.String())
-	assert.Equal(t, "app.kubernetes.io/component=snapshot-agent", lists[0].GetListRestrictions().Labels.String())
+	assert.Equal(t, "app.kubernetes.io/component=snapshot-coordinator", lists[0].GetListRestrictions().Labels.String())
 }
 
-func TestLocatorWaitsForTheAgentPodsIP(t *testing.T) {
-	l, client := testLocator(t, agentPod("agent-a", "node-a", ""))
+func TestLocatorWaitsForTheCoordinatorPodsIP(t *testing.T) {
+	l, client := testLocator(t, coordinatorPod("coordinator-a", "node-a", ""))
 	var reads atomic.Int32
 	sessionNode := func(ctx context.Context) (string, error) {
 		if reads.Add(1) == 3 {
-			pod := agentPod("agent-a", "node-a", "10.0.0.5")
-			if _, err := client.CoreV1().Pods(agentNamespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
+			pod := coordinatorPod("coordinator-a", "node-a", "10.0.0.5")
+			if _, err := client.CoreV1().Pods(releaseNamespace).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
 				return "", err
 			}
 		}
@@ -108,18 +112,42 @@ func TestLocatorWaitsForTheAgentPodsIP(t *testing.T) {
 }
 
 func TestLocatorFormatsAnIPv6Address(t *testing.T) {
-	l, _ := testLocator(t, agentPod("agent-a", "node-a", "fd00::5"))
+	l, _ := testLocator(t, coordinatorPod("coordinator-a", "node-a", "fd00::5"))
 	cfg, err := l.Config(within(t), "attempt-1", "member-0", func(context.Context) (string, error) { return "node-a", nil })
 	require.NoError(t, err)
 	assert.Equal(t, []string{"tls://[fd00::5]:4224"}, cfg.URLs)
 }
 
-func TestLocatorPrefersAnAgentPodThatIsNotBeingDeleted(t *testing.T) {
-	old := agentPod("agent-old", "node-a", "10.0.0.4")
-	old.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-	assert.Equal(t, "10.0.0.5", agentIP([]corev1.Pod{*old, *agentPod("agent-new", "node-a", "10.0.0.5")}))
-	assert.Equal(t, "10.0.0.4", agentIP([]corev1.Pod{*old}), "a Pod being deleted still has the node's IP")
-	assert.Empty(t, agentIP(nil))
+func TestLocatorWaitsForAReadyCoordinatorDuringRollout(t *testing.T) {
+	for name, oldPresent := range map[string]bool{"without an old Pod": false, "with an old terminating Pod": true} {
+		t.Run(name, func(t *testing.T) {
+			next := coordinatorPod("coordinator-new", "node-a", "10.0.0.5")
+			next.Status.Conditions[0].Status = corev1.ConditionFalse
+			objects := []runtime.Object{next}
+			if oldPresent {
+				old := coordinatorPod("coordinator-old", "node-a", "10.0.0.4")
+				old.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+				objects = append(objects, old)
+			}
+			l, client := testLocator(t, objects...)
+			var reads int
+			node := func(ctx context.Context) (string, error) {
+				reads++
+				if reads == 3 {
+					ready := next.DeepCopy()
+					ready.Status.Conditions[0].Status = corev1.ConditionTrue
+					if _, err := client.CoreV1().Pods(releaseNamespace).UpdateStatus(ctx, ready, metav1.UpdateOptions{}); err != nil {
+						return "", err
+					}
+				}
+				return "node-a", nil
+			}
+			cfg, err := l.Config(within(t), "attempt-1", "member-0", node)
+			require.NoError(t, err)
+			assert.Equal(t, 3, reads)
+			assert.Equal(t, []string{"tls://10.0.0.5:4224"}, cfg.URLs)
+		})
+	}
 }
 
 func TestLocatorStopsWaiting(t *testing.T) {
@@ -138,7 +166,7 @@ func TestLocatorStopsWaiting(t *testing.T) {
 		require.ErrorIs(t, err, ErrNoAttempt)
 	})
 	t.Run("not while a read of the group resource fails", func(t *testing.T) {
-		l, _ := testLocator(t, agentPod("agent-a", "node-a", "10.0.0.5"))
+		l, _ := testLocator(t, coordinatorPod("coordinator-a", "node-a", "10.0.0.5"))
 		var reads atomic.Int32
 		cfg, err := l.Config(within(t), "attempt-1", "member-0", func(context.Context) (string, error) {
 			if reads.Add(1) < 3 {
@@ -152,7 +180,7 @@ func TestLocatorStopsWaiting(t *testing.T) {
 }
 
 func TestLocatorReadsTheCAAndTheTokenOnEveryConnect(t *testing.T) {
-	l, _ := testLocator(t, agentPod("agent-a", "node-a", "10.0.0.5"))
+	l, _ := testLocator(t, coordinatorPod("coordinator-a", "node-a", "10.0.0.5"))
 	cfg, err := l.Config(within(t), "attempt-1", "member-0", func(context.Context) (string, error) { return "node-a", nil })
 	require.NoError(t, err)
 

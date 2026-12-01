@@ -70,7 +70,7 @@ type podGroups struct {
 
 // EnablePodGroups makes the agent take part in pod groups: it checkpoints the
 // members of PodGroupSnapshots and restores the targets of PodGroupRestores on
-// its node, and joins their attempts through locator, which reads the agent
+// its node, and joins their attempts through locator, which reads the coordinator
 // Pods with the controller's client unless it has its own. Without it, nothing
 // of pod groups runs. Call it before Run.
 func (w *NodeController) EnablePodGroups(locator group.Locator) {
