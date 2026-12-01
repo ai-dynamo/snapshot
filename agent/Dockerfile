@@ -195,17 +195,19 @@ RUN /usr/local/bin/cuinterpose-launch --library /usr/local/lib/snapshot/libcuint
 FROM scratch AS cuinterpose-export
 COPY --from=cuinterpose-builder /cuinterpose/build/ /
 
-# The GPU test binary runs on a GPU host from build/, beside the artifacts it tests.
+# The GPU test binaries run on a GPU host from build/, beside the artifacts they test.
 FROM cuinterpose-builder AS cuinterpose-gpu-tests-builder
 RUN cd rust \
-    && cargo test --locked -p cuinterpose-gpu-tests --test gpu --target "$(uname -m)-unknown-linux-gnu" \
-       --no-run --message-format=json > /tmp/gpu-tests.json \
-    && executable=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/gpu-tests.json) \
-    && install -m 0755 "$executable" /cuinterpose-gpu-tests
+    && for suite in gpu fabric; do \
+         cargo test --locked -p cuinterpose-gpu-tests --test "$suite" --target "$(uname -m)-unknown-linux-gnu" \
+           --no-run --message-format=json > "/tmp/$suite-tests.json" \
+         && executable=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "/tmp/$suite-tests.json") \
+         && install -m 0755 "$executable" "/cuinterpose-$suite-tests" || exit 1; \
+       done
 
-# The export holds the binary with the artifacts from the same build, so they match.
+# The export holds the binaries with the artifacts from the same build, so they match.
 FROM cuinterpose-export AS cuinterpose-gpu-tests
-COPY --from=cuinterpose-gpu-tests-builder /cuinterpose-gpu-tests /cuinterpose-gpu-tests
+COPY --from=cuinterpose-gpu-tests-builder /cuinterpose-gpu-tests /cuinterpose-fabric-tests /
 
 # =============================================================================
 # Stage: CRIU Builder - Build CRIU with CUDA plugin
