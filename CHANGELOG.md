@@ -166,10 +166,10 @@ commit-level history for each release is on its
 - `PodSnapshotContent.status.source` records the GPU model nvidia-smi reports
   on nodes whose driver procfs names the GPU `Unknown`, such as DGX Spark (GB10)
   with driver 580 (#921). It keeps `Unknown` when nvidia-smi in the container
-  cannot name the GPU. The `gpu-model` restore check treats `Unknown` on either
-  side as no model, as it does an empty name: checkpoints that recorded it
-  restore onto the same GPUs, and the check never refuses it against another
-  model.
+  cannot name the GPU. The `gpu-model` restore check compares no models, not
+  even named ones, when any GPU on either side has an empty name or reads
+  `Unknown`. It therefore does not refuse existing checkpoints that recorded
+  `Unknown`. Other restore checks still apply.
 
 ### Fixed
 
