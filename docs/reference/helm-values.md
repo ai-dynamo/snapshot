@@ -153,6 +153,30 @@ Pod groups are alpha. See
 |---------------------|---------|-------------|
 | `podGroups.enabled` | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
 
+### Turn Pod Groups Off
+
+Each `PodGroupSnapshot` holds a finalizer that only the operator's group
+controller removes. Delete all group resources while the controller and its
+permissions are still deployed. Follow these steps before turning off
+`podGroups.enabled`.
+
+1. Stop creating `PodGroupSnapshot` objects.
+2. Delete every `PodGroupSnapshot`. A deleted `PodGroupSnapshot` is
+   unavailable for restore. The following command waits for them to be gone.
+
+   ```bash
+   kubectl delete podgroupsnapshots --all --all-namespaces
+   ```
+
+3. Check that every `PodGroupSnapshot` is gone. The following command prints
+   `No resources found` when the list is empty.
+
+   ```bash
+   kubectl get podgroupsnapshots --all-namespaces
+   ```
+
+4. Set `podGroups.enabled=false` with `helm upgrade`.
+
 ## Agent Config (`config.*`)
 
 `config.*` renders into the agent ConfigMap. The agent reads it at startup, so

@@ -205,6 +205,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Delete group resources before disabling pod groups so the controller can
+	// remove their finalizers.
 	if podGroups.enabled {
 		podGroupSnapshotReconciler := &controller.PodGroupSnapshotReconciler{
 			Client:             mgr.GetClient(),
