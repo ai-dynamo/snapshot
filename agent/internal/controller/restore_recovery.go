@@ -179,7 +179,7 @@ func (op *restoreOperation) attemptFailed(ctx, restoreCtx context.Context, recor
 
 // recordLastFailure saves the failure that ended the restore for the retry
 // status. A restore without retries keeps no record.
-func (op *restoreOperation) recordLastFailure(record *podcontract.ContainerRetryStatus, f *executor.RestoreFailure) {
+func (op *restoreOperation) recordLastFailure(record *types.ContainerRetryStatus, f *executor.RestoreFailure) {
 	if record.RetryLimit == 0 {
 		return
 	}
@@ -189,10 +189,10 @@ func (op *restoreOperation) recordLastFailure(record *podcontract.ContainerRetry
 
 // failureSummary is a failed attempt as the retry status annotation reports
 // it. The cause comes from beneath the step, which the summary names apart.
-func failureSummary(f *executor.RestoreFailure) *podcontract.FailureSummary {
-	return &podcontract.FailureSummary{
+func failureSummary(f *executor.RestoreFailure) *types.FailureSummary {
+	return &types.FailureSummary{
 		Step:             string(f.Step),
-		Cause:            truncateUTF8(f.Cause.Error(), podcontract.FailureCauseMaxBytes),
+		Cause:            truncateUTF8(f.Cause.Error(), types.FailureCauseMaxBytes),
 		SnapshotUnusable: snapshotUnusableCodes[failureCode(f.Cause)],
 	}
 }

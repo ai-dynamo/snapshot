@@ -450,32 +450,32 @@ func TestRestorePodContainersReportsAFinishedDestinationWhileASiblingWaits(t *te
 }
 
 func TestFailureSummary(t *testing.T) {
-	long := strings.Repeat("a", podcontract.FailureCauseMaxBytes-1) + "é and more"
+	long := strings.Repeat("a", types.FailureCauseMaxBytes-1) + "é and more"
 	for name, tc := range map[string]struct {
 		err  error
-		want podcontract.FailureSummary
+		want types.FailureSummary
 	}{
 		"the cause beneath the step": {
 			err:  &executor.StepError{Step: executor.StepPrepareRestore, Err: storeUnreachable},
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
 		},
 		"a code that names the checkpoint": {
 			err:  untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_CORRUPT, "bad index")),
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_CORRUPT: bad index", SnapshotUnusable: true},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_CORRUPT: bad index", SnapshotUnusable: true},
 		},
 		"a final code that names this node": {
 			err:  untouched(pagebroker.NewFailureError(pagebroker.Failure_ACCESS_DENIED, "no access")),
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ACCESS_DENIED: no access"},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ACCESS_DENIED: no access"},
 		},
 		"a container that stopped during the attempt": {
 			err: stoppedDuringAttempt(untouched(storeUnreachable)),
-			want: podcontract.FailureSummary{
+			want: types.FailureSummary{
 				Step: "preparing PageBroker restore", Cause: "the container stopped during the attempt: PageBroker STORAGE_UNAVAILABLE: store unreachable",
 			},
 		},
 		"a cause longer than the limit": {
 			err:  errors.New(long),
-			want: podcontract.FailureSummary{Cause: strings.Repeat("a", podcontract.FailureCauseMaxBytes-1)},
+			want: types.FailureSummary{Cause: strings.Repeat("a", types.FailureCauseMaxBytes-1)},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -492,19 +492,19 @@ func TestRunRestoreRecordsTheLastFailure(t *testing.T) {
 		limit   string
 		failure error
 		wantErr error
-		want    podcontract.FailureSummary
+		want    types.FailureSummary
 	}{
 		"retried in place": {
 			limit: "2", failure: untouched(storeUnreachable), wantErr: errRetryScheduled,
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"},
 		},
 		"ended by a changed container": {
 			limit: "2", failure: changedByCRIU,
-			want: podcontract.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"},
+			want: types.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"},
 		},
 		"ended by a final failure": {
 			limit: "2", failure: untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_NOT_FOUND, "gone")),
-			want: podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_NOT_FOUND: gone", SnapshotUnusable: true},
+			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_NOT_FOUND: gone", SnapshotUnusable: true},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

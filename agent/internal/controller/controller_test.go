@@ -727,9 +727,9 @@ func TestRestorePodContainersRecordsEveryDestinationsLastFailure(t *testing.T) {
 
 	status, found := publishedRetryStatus(t, w, pod)
 	require.True(t, found)
-	assert.Equal(t, &podcontract.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"}, status["engine-0"].LastFailure)
+	assert.Equal(t, &types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"}, status["engine-0"].LastFailure)
 	assert.False(t, status["engine-0"].RetryAt.IsZero())
-	assert.Equal(t, &podcontract.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"}, status["engine-1"].LastFailure)
+	assert.Equal(t, &types.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"}, status["engine-1"].LastFailure)
 	assert.True(t, status["engine-1"].RetryAt.IsZero())
 
 	writes := len(retryStatusApplies(w))
