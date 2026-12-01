@@ -333,15 +333,11 @@ func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
 			readErr := errors.New("live Pod lookup failed")
 			failLivePodRead(r, client.ObjectKey{Namespace: attempt.Namespace, Name: entry.Name}, readErr)
 
-			wantPods := pinned.Status.Pods
 			var late *corev1.Pod
 			if tc.lateCandidate {
 				late = restoreRegistrationPod(t, "b")
 				late.Name, late.UID = "restore-b-late", "uid-b-late"
 				require.NoError(t, r.Create(t.Context(), late))
-				wantPods = append(wantPods, snapshotv1alpha1.PodGroupRestorePod{
-					Name: late.Name, UID: late.UID, MemberID: "b",
-				})
 			}
 
 			key := client.ObjectKeyFromObject(attempt)
@@ -350,7 +346,7 @@ func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
 			require.ErrorIs(t, err, readErr)
 			got := &snapshotv1alpha1.PodGroupRestore{}
 			require.NoError(t, r.Get(t.Context(), key, got))
-			assert.Equal(t, wantPods, got.Status.Pods)
+			assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
 			require.Len(t, got.Status.Members, 2)
 			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
 			assert.Equal(t, int32(1), got.Status.ReleasedMembers)
@@ -363,6 +359,66 @@ func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRestoreOutcomeSurvivesCandidateListError(t *testing.T) {
+	attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+	r, _ := registrationReconciler(objects...)
+	pinned := reconcileRegistration(t, r, attempt)
+	require.True(t, restoreHasPins(&pinned.Status))
+	past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
+	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
+	require.NoError(t, r.Status().Update(t.Context(), pinned))
+	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+	late := restoreRegistrationPod(t, "b")
+	late.Name, late.UID = "restore-b-late", "uid-b-late"
+	require.NoError(t, r.Create(t.Context(), late))
+	listErr := errors.New("list restore candidates")
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				return listErr
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	key := client.ObjectKeyFromObject(attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.ErrorIs(t, err, listErr)
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, r.Get(t.Context(), key, got))
+	assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
+	require.Len(t, got.Status.Members, 2)
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
+	assert.Equal(t, int32(1), got.Status.ReleasedMembers)
+	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
+	assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
+}
+
+func TestRestoreOutcomeRequiresAllFixedMemberReads(t *testing.T) {
+	attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+	r, _ := registrationReconciler(objects...)
+	pinned := reconcileRegistration(t, r, attempt)
+	require.True(t, restoreHasPins(&pinned.Status))
+	past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
+	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
+	require.NoError(t, r.Status().Update(t.Context(), pinned))
+	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+	readErr := errors.New("read fixed member from API server")
+	failLivePodRead(r, client.ObjectKeyFromObject(pods[1]), readErr)
+
+	key := client.ObjectKeyFromObject(attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.ErrorIs(t, err, readErr)
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, r.Get(t.Context(), key, got))
+	assert.Equal(t, pinned.ResourceVersion, got.ResourceVersion, "the failed live confirmation leaves status as saved")
+	assert.Equal(t, pinned.Status, got.Status)
 }
 
 // TestRestoreTerminalOutcomeSurvivesScaleDown keeps Ready or the first

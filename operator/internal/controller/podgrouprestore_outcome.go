@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -47,10 +48,12 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	} else {
 		pods = r.observeRecordedRestorePods(ctx, restore)
 	}
-	if err != nil {
-		return ctrl.Result{}, err
+	// Registration is independent of the fixed members' outcomes.
+	incompleteErr := errors.Join(err, pods.incompleteErr)
+	records := restore.Status.Pods
+	if incompleteErr == nil {
+		records = pods.podRecords(records)
 	}
-	records := pods.podRecords(restore.Status.Pods)
 	observed, err := observeRestoreMembers(ctx, r.Client, restore, time.Now())
 	if err != nil {
 		return ctrl.Result{}, err
@@ -68,8 +71,8 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if err := r.recordStatus(ctx, restore, desired); err != nil {
 		return ctrl.Result{}, err
 	}
-	if pods.incompleteErr != nil {
-		return ctrl.Result{}, pods.incompleteErr
+	if incompleteErr != nil {
+		return ctrl.Result{}, incompleteErr
 	}
 	if err := r.cleanupRestore(ctx, restore); err != nil {
 		return ctrl.Result{}, err
