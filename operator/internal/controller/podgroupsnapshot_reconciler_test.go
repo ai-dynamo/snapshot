@@ -536,6 +536,44 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 		assert.Len(t, listMemberPodSnapshots(t, r), 2)
 	})
 
+	t.Run("the first unready agent is stable across list order", func(t *testing.T) {
+		first := pgAgent("node-1", false, ptr.To("v1"))
+		last := first.DeepCopy()
+		first.Name, last.Name = "agent-a", "agent-z"
+		r, _ := makePodGroupReconciler(t, pgGroup("a"), pgSourcePod("a", "node-1"), first, last)
+		firstListed := last.Name
+		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if err := c.List(ctx, list, opts...); err != nil {
+					return err
+				}
+				if pods, ok := list.(*corev1.PodList); ok {
+					require.Len(t, pods.Items, 2)
+					if pods.Items[0].Name != firstListed {
+						pods.Items[0], pods.Items[1] = pods.Items[1], pods.Items[0]
+					}
+				}
+				return nil
+			},
+		})
+		r.NonCacheReadClient = r.Client
+
+		reconcileGroup(t, r)
+
+		got := getGroup(t, r)
+		admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
+		require.NotNil(t, admitted)
+		assert.Equal(t, snapshotv1alpha1.PodGroupReasonAgentNotReady, admitted.Reason)
+		assert.Equal(t, `waiting for the node agent on 1 node(s): node "node-1": agent Pod "agent-a" is not Ready`, admitted.Message)
+
+		firstListed = first.Name
+		reconcileGroup(t, r)
+
+		again := getGroup(t, r)
+		assert.Equal(t, got.Status, again.Status)
+		assert.Equal(t, got.ResourceVersion, again.ResourceVersion)
+	})
+
 	t.Run("every blocking node is named", func(t *testing.T) {
 		r, _ := makePodGroupReconciler(t, pgGroup("a", "b", "c"),
 			pgSourcePod("a", "node-2"), pgSourcePod("b", "node-1"), pgSourcePod("c", "node-3"),
