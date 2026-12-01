@@ -227,6 +227,10 @@ CRIU logged.
 The agent log carries the CRIU error. Check the source pod against the
 [supported frameworks](../using-snapshot/README.md).
 
+A member of a pod group does not repeat a failed dump, whatever the
+checkpoint's retry limit. The failure ends the attempt for every member, and
+the next capture needs a new `PodGroupSnapshot`.
+
 ### capturing rootfs diff
 
 After the dump, the agent records the container's upper directory as a rootfs
