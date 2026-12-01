@@ -15,7 +15,7 @@ for the details, discussion, and progress.
 > This roadmap states intent, not commitment. Plans change with community
 > feedback, with the schedules of the projects Snapshot works with (inference
 > engines, NVIDIA drivers), and with what we learn from real deployments. Last
-> updated: 2026-11-25.
+> updated: 2026-12-01.
 
 ## How to Read This Roadmap
 
@@ -57,6 +57,15 @@ quarter. They delivered the following items.
   ([#411](https://github.com/ai-dynamo/snapshot/issues/411),
   [vllm-project/vllm#62570](https://github.com/vllm-project/vllm/pull/62570)).
 
+These items are merged and will be in the next release.
+
+- **Node-local copies.** A restore reads a copy of the snapshot on the node's
+  fast local storage, such as NVMe, when there is one, and reads the snapshot
+  store when there is not. Administrators place the copies with their own tools
+  ([#1001](https://github.com/ai-dynamo/snapshot/issues/1001)).
+- **Checkpoint retries.** A failed checkpoint is retried, up to a retry limit
+  ([#319](https://github.com/ai-dynamo/snapshot/issues/319)).
+
 ### In Progress
 
 The following items are under way.
@@ -72,11 +81,10 @@ The following items are under way.
   multi-node NVLink. This needs NVIDIA driver support for sharing GPU memory
   across nodes ([#611](https://github.com/ai-dynamo/snapshot/issues/611),
   [#759](https://github.com/ai-dynamo/snapshot/issues/759)).
-- **Retries and fallback.** A failed checkpoint or restore is retried, and a
-  restore that cannot succeed falls back to a normal cold start instead of
-  leaving the workload stuck
-  ([#319](https://github.com/ai-dynamo/snapshot/issues/319),
-  [#244](https://github.com/ai-dynamo/snapshot/issues/244),
+- **Restore retries and fallback.** A failed restore is retried, and a restore
+  that cannot succeed falls back to a normal cold start instead of leaving the
+  workload stuck
+  ([#244](https://github.com/ai-dynamo/snapshot/issues/244),
   [#247](https://github.com/ai-dynamo/snapshot/issues/247), design proposals
   [#836](https://github.com/ai-dynamo/snapshot/pull/836) and [#800](https://github.com/ai-dynamo/snapshot/pull/800)).
 - **Reuse snapshots.** Restore a workload from a snapshot that already exists,
@@ -99,12 +107,6 @@ The following items are under way.
   weights to new replicas over the network, so a new replica restores faster
   from a smaller snapshot
   ([#927](https://github.com/ai-dynamo/snapshot/issues/927)).
-- **Node-local copies.** A restore reads a copy of the snapshot on the node's
-  fast local storage, such as NVMe, when there is one, and reads the snapshot
-  store when there is not. Administrators place the copies with their own tools
-  ([#1001](https://github.com/ai-dynamo/snapshot/issues/1001),
-  [#644](https://github.com/ai-dynamo/snapshot/issues/644), design proposal
-  [#918](https://github.com/ai-dynamo/snapshot/pull/918)).
 - **Storage per workload (object storage).** A workload can use its own
   S3-compatible bucket as its snapshot store instead of the cluster default
   ([#248](https://github.com/ai-dynamo/snapshot/issues/248), design proposal
@@ -130,7 +132,8 @@ These items are planned. Scope and order may shift as Q4 work lands.
   ahead of a scale-up, so even the first restore on those nodes is fast.
   Snapshot status shows which nodes hold a copy and whether each one succeeded,
   and a copy can be deleted on specific nodes
-  ([#1048](https://github.com/ai-dynamo/snapshot/issues/1048)).
+  ([#1048](https://github.com/ai-dynamo/snapshot/issues/1048), design proposal
+  [#918](https://github.com/ai-dynamo/snapshot/pull/918)).
 - **Node-local store.** Keep snapshots on each node's own disk, with no shared
   store ([#1007](https://github.com/ai-dynamo/snapshot/issues/1007)).
 - **Faster checkpoints.** Take checkpoints faster ([#576](https://github.com/ai-dynamo/snapshot/issues/576),
