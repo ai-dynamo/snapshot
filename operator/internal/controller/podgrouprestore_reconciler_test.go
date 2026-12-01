@@ -334,8 +334,37 @@ func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 	assert.Equal(t, corev1.PodRunning, pod.Status.Phase)
 }
 
+func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
+	attempt, objs := restoreRegistrationFixtures(t, "a")
+	pod := restoreRegistrationPod(t, "a")
+	pod.Spec.NodeName = "node-a"
+	r, recorder := registrationReconciler(append(objs, attempt, pod)...)
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			require.Equal(t, client.ObjectKeyFromObject(pod), client.ObjectKeyFromObject(obj))
+			require.NoError(t, c.Delete(ctx, pod))
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	key := client.ObjectKeyFromObject(attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.True(t, apierrors.IsNotFound(err), "%v", err)
+	assert.Empty(t, drainEvents(recorder))
+	recorded := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, r.Get(t.Context(), key, recorded))
+	require.Len(t, recorded.Status.Pods, 1)
+	assert.Equal(t, pod.UID, recorded.Status.Pods[0].UID)
+	assert.False(t, recorded.Status.Pods[0].Claimed)
+
+	got := reconcileRegistration(t, r, attempt)
+	assert.Empty(t, got.Status.Pods)
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for members to join: a")
+	assert.Empty(t, drainEvents(recorder))
+}
+
 // TestRestoreRegistrationReportsClaimRefusal checks the Warning Event for a
-// claim rejected for a reason other than an optimistic lock conflict.
+// forbidden claim patch.
 func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
 	attempt, objs := restoreRegistrationFixtures(t, "a")
 	pod := restoreRegistrationPod(t, "a")

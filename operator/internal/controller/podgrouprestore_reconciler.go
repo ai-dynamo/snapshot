@@ -140,7 +140,7 @@ func restoreAcceptsPods(restore *snapshotv1alpha1.PodGroupRestore) bool {
 
 // claimPods applies each prepared patch after status is recorded. If the
 // status needed no write, the live check still fences a claim on the current
-// attempt. A Pod conflict requeues for a fresh read and validation.
+// attempt. A conflict or a missing Pod requeues for a fresh observation.
 func (r *PodGroupRestoreReconciler) claimPods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, pods []restorePodObservation,
 ) error {
@@ -162,7 +162,7 @@ func (r *PodGroupRestoreReconciler) claimPods(
 		patch := client.MergeFromWithOptions(pod.pod, client.MergeFromWithOptimisticLock{})
 		if err := r.Patch(ctx, pod.claim, patch); err != nil {
 			err = fmt.Errorf("claim Pod %q: %w", pod.pod.Name, err)
-			if !apierrors.IsConflict(err) {
+			if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 				r.Recorder.Event(restore, corev1.EventTypeWarning, "ClaimFailed", err.Error())
 			}
 			errs = append(errs, err)
