@@ -321,6 +321,7 @@ or the reason for the wait or failure.
 | `Refused`               | The attempt ended before Snapshot changed a workload. |
 | `InvalidSpec`           | Group snapshot metadata fails validation. |
 | `DeadlineExceeded`     | The checkpoint or restore deadline expired. |
+| `StalePodReference`     | A member's source Pod was replaced after the controller checked it. |
 | `MemberFailed`         | A member failed and the attempt failed with it. |
 | `CoordinatorLost`      | The attempt lost its coordination session. |
 | `Cancelled`            | The attempt was cancelled because its group was deleted. |
