@@ -280,10 +280,10 @@ this way must avoid these cases:
 - **Do not import FABRIC memory in a process that Snapshot does not checkpoint
   together with the creator.** Snapshot does not detect that process. After a
   restore it still uses the old memory, the restored creator uses new memory,
-  and neither sees an error. <!-- PROBE-P3 -->
+  and neither sees an error.
 - **Do not give a FABRIC handle from before the checkpoint to a process that
   starts after the restore.** Restored processes can import it. A new process
-  needs a handle that the creator exported after the restore. <!-- PROBE-P2 -->
+  needs a handle that the creator exported after the restore.
 
 For every case and the error that it returns, see
 [Multi-GPU support](../design/multi-gpu/README.md#sharing-behavior-across-checkpoint-and-restore).
