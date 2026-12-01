@@ -127,6 +127,7 @@ func newManager(t *testing.T, modify ...func(*manager.Options)) manager.Manager 
 	opts := manager.Options{
 		Scheme:  scheme,
 		Logger:  logr.Discard(),
+		Cache:   cache.Options{ReaderFailOnMissingInformer: true},
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		// Every host runs the same controller in one process.
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
@@ -149,6 +150,32 @@ func run(t *testing.T, mgr manager.Manager) {
 		stop()
 		require.NoError(t, <-done)
 	})
+}
+
+// TestNewAttemptsRegistersGroupInformers checks that strict cache reads
+// work with NewAttempts alone, before Setup registers the controller's watches.
+func TestNewAttemptsRegistersGroupInformers(t *testing.T) {
+	ctx := within(t)
+	mgr := newManager(t)
+	_, err := NewAttempts(ctx, mgr)
+	require.NoError(t, err)
+
+	run(t, mgr)
+	groupCache := mgr.GetCache()
+	require.True(t, groupCache.WaitForCacheSync(ctx))
+
+	for _, tt := range []struct {
+		object    client.Object
+		namespace string
+	}{
+		{&v1alpha1.PodGroupSnapshot{}, "default"},
+		{&v1alpha1.PodGroupRestore{}, "default"},
+		{&v1alpha1.PodGroupSnapshotContent{}, ""},
+	} {
+		key := client.ObjectKey{Namespace: tt.namespace, Name: "absent"}
+		err := groupCache.Get(ctx, key, tt.object)
+		require.True(t, err == nil || apierrors.IsNotFound(err), "read %T: %v", tt.object, err)
+	}
 }
 
 // nodes returns n node names of the test's own.
@@ -185,7 +212,7 @@ func createCapture(t *testing.T, members []member, pinned, finalizer bool) *v1al
 	}
 	require.NoError(t, k8s.Create(ctx, g))
 	for rank, m := range members {
-		status := v1alpha1.PodGroupSnapshotMemberStatus{ID: m.id, Rank: int32(rank), NodeName: m.node,
+		status := v1alpha1.PodGroupSnapshotMemberStatus{ID: m.id, Rank: int32(rank), SourcePod: newSourcePod(m.id, m.node),
 			Phase: v1alpha1.CheckpointPhaseCheckpointing}
 		if pinned {
 			status.PodSnapshot = &v1alpha1.ObjectIdentity{Name: g.Name + "-" + m.id,
@@ -207,9 +234,8 @@ func checkpointed(t *testing.T, g *v1alpha1.PodGroupSnapshot) {
 	require.NoError(t, k8s.Status().Update(within(t), g))
 }
 
-// readySnapshot creates a PodGroupSnapshot of the member IDs ids, in rank
-// order, and makes it Ready, as it is when the operator admits a restore of
-// it. No node serves its own attempt.
+// readySnapshot creates a Ready PodGroupSnapshot and its bound group content.
+// The content lists ids in rank order. No node serves the capture attempt.
 func readySnapshot(t *testing.T, ids []string) *v1alpha1.PodGroupSnapshot {
 	t.Helper()
 	members := make([]member, len(ids))
@@ -217,6 +243,11 @@ func readySnapshot(t *testing.T, ids []string) *v1alpha1.PodGroupSnapshot {
 		members[i] = member{id: id}
 	}
 	g := createCapture(t, members, true, false)
+	content := newGroupContent("", ids...)
+	content.Name = "podgroupsnapshotcontent-" + string(g.UID)
+	ctx := within(t)
+	require.NoError(t, k8s.Create(ctx, content))
+	g.Status.BoundGroupContentRef = &v1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
 	for i := range g.Status.Members {
 		g.Status.Members[i].Phase = v1alpha1.CheckpointPhaseCheckpointed
 	}
@@ -226,8 +257,8 @@ func readySnapshot(t *testing.T, ids []string) *v1alpha1.PodGroupSnapshot {
 	return g
 }
 
-// createRestore creates a PodGroupRestore of snapshot whose targets, listed in
-// the order of members, are pinned to their nodes, as each of opts changes it.
+// createRestore creates and forms a PodGroupRestore of snapshot. Its status
+// lists the members in the given order and pins those with a known node.
 func createRestore(t *testing.T, snapshot *v1alpha1.PodGroupSnapshot, members []member,
 	opts ...func(*v1alpha1.PodGroupRestore)) *v1alpha1.PodGroupRestore {
 	t.Helper()
@@ -235,22 +266,32 @@ func createRestore(t *testing.T, snapshot *v1alpha1.PodGroupSnapshot, members []
 	r := &v1alpha1.PodGroupRestore{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "default", GenerateName: "restore-"},
 		Spec: v1alpha1.PodGroupRestoreSpec{
-			SnapshotRef:     v1alpha1.ObjectIdentity{Name: snapshot.Name, UID: snapshot.UID},
-			DeadlineSeconds: 600,
+			SnapshotRef:             v1alpha1.ObjectIdentity{Name: snapshot.Name, UID: snapshot.UID},
+			Selector:                metav1.LabelSelector{MatchLabels: map[string]string{"restore-group": "test"}},
+			FormationTimeoutSeconds: 600,
+			DeadlineSeconds:         600,
 		},
-	}
-	for _, m := range members {
-		r.Spec.Targets = append(r.Spec.Targets, v1alpha1.PodGroupRestoreTarget{ID: m.id,
-			PodRef: v1alpha1.TargetPodReference{Name: "restore-pod-" + m.id}})
 	}
 	for _, opt := range opts {
 		opt(r)
 	}
 	require.NoError(t, k8s.Create(ctx, r))
+	formed := metav1.Now()
+	r.Status.FormedTime = &formed
+	r.Status.GroupContentRef = snapshot.Status.BoundGroupContentRef.DeepCopy()
+	meta.SetStatusCondition(&r.Status.Conditions, metav1.Condition{Type: v1alpha1.PodGroupConditionFormed,
+		Status: metav1.ConditionTrue, Reason: v1alpha1.PodGroupReasonGroupFormed})
 	for _, m := range members {
-		r.Status.Members = append(r.Status.Members, v1alpha1.PodGroupRestoreMemberStatus{ID: m.id,
-			NodeName: m.node, Phase: v1alpha1.RestorePhaseAdmitted,
-			Pod: &v1alpha1.ObjectIdentity{Name: "restore-pod-" + m.id, UID: types.UID("restore-pod-uid-" + m.id)}})
+		status := restoreMember(m.id)
+		if m.node != "" {
+			status.NodeName = m.node
+			status.Containers = []v1alpha1.PodGroupRestoreContainerStatus{{
+				Name: "main", ContainerID: "containerd://" + m.id,
+			}}
+			status.TargetPodIP = "10.0.0.1"
+			status.Phase = v1alpha1.RestorePhaseAdmitted
+		}
+		r.Status.Members = append(r.Status.Members, status)
 	}
 	require.NoError(t, k8s.Status().Update(ctx, r))
 	return r
@@ -360,8 +401,7 @@ func within(t *testing.T) context.Context {
 
 // TestSessionNode covers where a session lives: on the coordinator of the
 // node of its attempt's rank-0 member, once member work exists, and nowhere
-// else. A capture's ranks are its spec order; a restore's are its
-// PodGroupSnapshot's.
+// else. A capture takes its ranks from its spec, a restore from its content.
 func TestSessionNode(t *testing.T) {
 	names := nodes(t, 2)
 	hosts := []*host{startHost(t, names[0], coordinatortest.Start(t)), startHost(t, names[1], coordinatortest.Start(t))}
@@ -392,7 +432,7 @@ func TestSessionNode(t *testing.T) {
 		g := createCapture(t, []member{{"a", ""}, {"b", names[1]}}, true, false)
 		hosts[0].awaitSeen(t, g.UID, func(a *attempt) bool { return a.memberWork })
 		hosts[0].requireNotHeld(t, g.UID)
-		g.Status.Members[0].NodeName = names[0]
+		g.Status.Members[0].SourcePod = newSourcePod("a", names[0])
 		require.NoError(t, k8s.Status().Update(within(t), g))
 		hosts[0].awaitHeld(t, g.UID, true)
 		hosts[1].requireNotHeld(t, g.UID)
@@ -570,57 +610,44 @@ func (r *relay) release() {
 	r.held = false
 }
 
-// visibleLabel is the label a host that hideSnapshots configures waits for
-// before its cache shows a PodGroupSnapshot.
+// visibleLabel marks a group content that hideGroupContents lets into the cache.
 const visibleLabel = "groups.coordinator.test/visible"
 
-// hideSnapshots configures a host's cache to show a PodGroupSnapshot, to its
-// reads and its events alike, only once the snapshot carries visibleLabel, as
-// an informer that lags the others would.
-func hideSnapshots(opts *manager.Options) {
+// hideGroupContents hides group content from cache reads and watches until
+// the test marks it visible.
+func hideGroupContents(opts *manager.Options) {
 	opts.Cache.ByObject = map[client.Object]cache.ByObject{
-		&v1alpha1.PodGroupSnapshot{}: {Label: labels.SelectorFromSet(labels.Set{visibleLabel: "true"})},
+		&v1alpha1.PodGroupSnapshotContent{}: {Label: labels.SelectorFromSet(labels.Set{visibleLabel: "true"})},
 	}
 }
 
-// showSnapshot labels snapshot with visibleLabel, which shows it to a host that
-// hideSnapshots configures.
-func showSnapshot(t *testing.T, snapshot *v1alpha1.PodGroupSnapshot) {
-	t.Helper()
-	patch := client.MergeFrom(snapshot.DeepCopy())
-	snapshot.Labels = map[string]string{visibleLabel: "true"}
-	require.NoError(t, k8s.Patch(within(t), snapshot, patch))
-}
-
-// TestRestoreAndSnapshotOrder covers a restore whose attempt reads its
-// PodGroupSnapshot, which the host's cache may show after the restore, since
-// client-go promises no order between informers. The snapshot's own event then
-// reconciles the restore, with no further event of the restore's.
-func TestRestoreAndSnapshotOrder(t *testing.T) {
+// TestRestoreAndGroupContentOrder covers independent informer ordering. A
+// group-content event wakes a formed, pinned restore without a restore update.
+func TestRestoreAndGroupContentOrder(t *testing.T) {
 	names := nodes(t, 2)
 	members := func(node string) []member { return []member{{"a", node}, {"b", node}} }
 
-	t.Run("the snapshot shows first", func(t *testing.T) {
+	t.Run("the content shows first", func(t *testing.T) {
 		h := startHost(t, names[0], coordinatortest.Start(t))
 		r := createRestore(t, readySnapshot(t, []string{"a", "b"}), members(names[0]))
 		h.awaitHeld(t, r.UID, true)
 	})
 
 	t.Run("the restore shows first", func(t *testing.T) {
-		h := startHost(t, names[1], coordinatortest.Start(t), hideSnapshots)
-		snapshot := readySnapshot(t, []string{"a", "b"})
-		r := createRestore(t, snapshot, members(names[1]))
-		require.Eventually(t, func() bool {
-			var cached v1alpha1.PodGroupRestore
-			err := h.cache.Get(context.Background(), client.ObjectKeyFromObject(r), &cached)
-			return err == nil && len(cached.Status.Members) > 0 && cached.Status.Members[0].Pod != nil
-		}, timeout, 10*time.Millisecond, "the host's cache must show the pinned restore")
-		a, err := h.attempts.get(context.Background(), r.UID)
-		require.NoError(t, err)
-		require.False(t, a.ensurable, "the host's cache must hide the snapshot")
+		h := startHost(t, names[1], coordinatortest.Start(t), hideGroupContents)
+		r := createRestore(t, readySnapshot(t, []string{"a", "b"}), members(names[1]))
+		h.awaitSeen(t, r.UID, func(a *attempt) bool { return a.memberWork && a.groupContentRef != nil })
+
+		ctx := within(t)
+		content := &v1alpha1.PodGroupSnapshotContent{}
+		key := client.ObjectKey{Name: r.Status.GroupContentRef.Name}
+		require.True(t, apierrors.IsNotFound(h.cache.Get(ctx, key, content)), "the host's cache must hide the content")
 		h.requireNotHeld(t, r.UID)
 
-		showSnapshot(t, snapshot)
+		require.NoError(t, k8s.Get(ctx, key, content))
+		patch := client.MergeFrom(content.DeepCopy())
+		content.Labels = map[string]string{visibleLabel: "true"}
+		require.NoError(t, k8s.Patch(ctx, content, patch))
 		h.awaitHeld(t, r.UID, true)
 	})
 }
@@ -895,11 +922,9 @@ func TestFinal(t *testing.T) {
 	})
 }
 
-// TestSnapshotDeletedUnderRestore covers a released restore whose
-// PodGroupSnapshot is deleted, which the in-use finalizer allows once the
-// restore is finished. The released members may still rendezvous through the
-// session, so it stays, with its members' nodes, until it ends.
-func TestSnapshotDeletedUnderRestore(t *testing.T) {
+// TestRestoreOutlivesSnapshotAndContent covers the members' post-release
+// rendezvous after the snapshot and its group content are gone.
+func TestRestoreOutlivesSnapshotAndContent(t *testing.T) {
 	names := nodes(t, 1)
 	h := startHost(t, names[0], coordinatortest.Start(t))
 	ctx := within(t)
@@ -912,7 +937,13 @@ func TestSnapshotDeletedUnderRestore(t *testing.T) {
 	}
 	require.NoError(t, k8s.Status().Update(ctx, r))
 	require.NoError(t, k8s.Delete(ctx, snapshot))
-	h.awaitSeen(t, r.UID, func(a *attempt) bool { return a.final && !a.ensurable })
+	key := client.ObjectKey{Name: r.Status.GroupContentRef.Name}
+	content := &v1alpha1.PodGroupSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: key.Name}}
+	require.NoError(t, k8s.Delete(ctx, content))
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(h.cache.Get(ctx, key, &v1alpha1.PodGroupSnapshotContent{}))
+	}, timeout, 10*time.Millisecond)
+	h.awaitSeen(t, r.UID, func(a *attempt) bool { return a.final })
 	h.requireNotEnded(t, r.UID)
 	nodes, err := h.attempts.MemberNodes(ctx, r.UID)
 	require.NoError(t, err)

@@ -10,7 +10,6 @@ import (
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 )
@@ -32,22 +31,58 @@ func newSnapshot(uid types.UID, ids ...string) *v1alpha1.PodGroupSnapshot {
 	return g
 }
 
-// newRestore returns a PodGroupRestore of snapshot's members, with the targets
-// ids, in that order, a deadline 5 minutes after its creation, and no status.
-func newRestore(snapshot *v1alpha1.PodGroupSnapshot, ids ...string) *v1alpha1.PodGroupRestore {
+// newGroupContent returns a group content with its members in rank order.
+func newGroupContent(uid types.UID, ids ...string) *v1alpha1.PodGroupSnapshotContent {
+	content := &v1alpha1.PodGroupSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "group-content", UID: uid},
+	}
+	for _, id := range ids {
+		content.Spec.Members = append(content.Spec.Members, v1alpha1.PodGroupSnapshotContentMember{ID: id})
+	}
+	return content
+}
+
+// restoreMember returns a formed member before its runtime pins are written.
+func restoreMember(id string) v1alpha1.PodGroupRestoreMemberStatus {
+	return v1alpha1.PodGroupRestoreMemberStatus{
+		ID:                id,
+		Pod:               v1alpha1.ObjectIdentity{Name: "restore-pod-" + id, UID: types.UID("restore-pod-uid-" + id)},
+		ContainerMappings: []v1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+		Phase:             v1alpha1.RestorePhasePending,
+	}
+}
+
+// newRestore returns a formed restore of ids, in status order, with its
+// deadline five minutes after formation and without runtime pins.
+func newRestore(content *v1alpha1.PodGroupSnapshotContent, ids ...string) *v1alpha1.PodGroupRestore {
+	formed := metav1.NewTime(created.Add(time.Minute))
 	r := &v1alpha1.PodGroupRestore{
 		ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "restore", UID: "restore-uid",
 			CreationTimestamp: metav1.NewTime(created)},
 		Spec: v1alpha1.PodGroupRestoreSpec{
-			SnapshotRef:     v1alpha1.ObjectIdentity{Name: snapshot.Name, UID: snapshot.UID},
+			SnapshotRef:     v1alpha1.ObjectIdentity{Name: "group", UID: "snapshot-uid"},
 			DeadlineSeconds: 300,
+		},
+		Status: v1alpha1.PodGroupRestoreStatus{
+			FormedTime:      &formed,
+			GroupContentRef: &v1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
 		},
 	}
 	for _, id := range ids {
-		r.Spec.Targets = append(r.Spec.Targets, v1alpha1.PodGroupRestoreTarget{ID: id,
-			PodRef: v1alpha1.TargetPodReference{Name: id}})
+		r.Status.Members = append(r.Status.Members, restoreMember(id))
 	}
 	return r
+}
+
+// newSourcePod returns a member's source pin once its node has been recorded.
+func newSourcePod(id, node string) *v1alpha1.PodGroupMemberSourcePod {
+	if node == "" {
+		return nil
+	}
+	return &v1alpha1.PodGroupMemberSourcePod{
+		ObjectIdentity: v1alpha1.ObjectIdentity{Name: "pod-" + id, UID: types.UID("pod-uid-" + id)},
+		NodeName:       node,
+	}
 }
 
 // failed is a Failed condition that is True.
@@ -60,8 +95,9 @@ func TestCaptureAttempt(t *testing.T) {
 	t.Run("ranks, nodes and deadline", func(t *testing.T) {
 		g := newSnapshot("snapshot-uid", "b", "a", "c")
 		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{
-			{ID: "a", Rank: 1, NodeName: "node-a"},
-			{ID: "b", Rank: 0, NodeName: "node-b"},
+			{ID: "a", Rank: 1, SourcePod: newSourcePod("a", "node-a")},
+			{ID: "b", Rank: 0, SourcePod: newSourcePod("b", "node-b")},
+			{ID: "c", Rank: 2},
 		}
 		a := captureAttempt(g)
 		assert.Equal(t, types.UID("snapshot-uid"), a.spec.UID)
@@ -69,7 +105,7 @@ func TestCaptureAttempt(t *testing.T) {
 			"a capture's ranks are its spec order")
 		assert.Equal(t, created.Add(10*time.Minute), a.spec.Deadline)
 		assert.Equal(t, map[string]string{"a": "node-a", "b": "node-b", "c": ""}, a.nodes,
-			"a member with no status yet has no node")
+			"a member with no source pin yet has no node")
 		assert.Equal(t, "node-b", a.sessionNode)
 		assert.True(t, a.ensurable)
 		assert.False(t, a.memberWork)
@@ -79,15 +115,16 @@ func TestCaptureAttempt(t *testing.T) {
 
 	t.Run("the rank-0 member's node is not known yet", func(t *testing.T) {
 		g := newSnapshot("snapshot-uid", "a", "b")
-		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "b", Rank: 1, NodeName: "node-b"}}
+		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{ID: "b", Rank: 1, SourcePod: newSourcePod("b", "node-b")}}
 		assert.Empty(t, captureAttempt(g).sessionNode)
 	})
 
 	t.Run("member work exists once a member PodSnapshot is pinned", func(t *testing.T) {
 		g := newSnapshot("snapshot-uid", "a", "b")
 		g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{
-			{ID: "a", NodeName: "node-a"},
-			{ID: "b", Rank: 1, NodeName: "node-b", PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-b", UID: "ps"}},
+			{ID: "a", SourcePod: newSourcePod("a", "node-a")},
+			{ID: "b", Rank: 1, SourcePod: newSourcePod("b", "node-b"),
+				PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-b", UID: "ps"}},
 		}
 		assert.True(t, captureAttempt(g).memberWork)
 	})
@@ -151,81 +188,54 @@ func TestCaptureAttempt(t *testing.T) {
 }
 
 func TestRestoreAttempt(t *testing.T) {
-	now := metav1.NewTime(created.Add(time.Minute))
-	snapshot := newSnapshot("snapshot-uid", "b", "a", "c")
+	content := newGroupContent("content-uid", "b", "a", "c")
 
-	t.Run("ranks come from the PodGroupSnapshot", func(t *testing.T) {
-		r := newRestore(snapshot, "a", "c", "b")
-		r.Status.Members = []v1alpha1.PodGroupRestoreMemberStatus{
-			{ID: "a", NodeName: "node-a"},
-			{ID: "b", NodeName: "node-b"},
-		}
-		a, ok := restoreAttempt(r, snapshot)
-		require.True(t, ok)
+	t.Run("ranks come from the content and the deadline runs from formation", func(t *testing.T) {
+		r := newRestore(content, "a", "c", "b")
+		r.Status.Members[0].NodeName = "node-a"
+		r.Status.Members[2].NodeName = "node-b"
+
+		a := restoreAttempt(r)
 		assert.Equal(t, types.UID("restore-uid"), a.spec.UID)
-		assert.Equal(t, []session.Member{{ID: "b", Rank: 0}, {ID: "a", Rank: 1}, {ID: "c", Rank: 2}},
-			a.spec.Members)
-		assert.Equal(t, created.Add(5*time.Minute), a.spec.Deadline)
+		assert.Equal(t, created.Add(6*time.Minute), a.spec.Deadline)
 		assert.Equal(t, map[string]string{"a": "node-a", "b": "node-b", "c": ""}, a.nodes,
-			"a member not pinned yet has no node")
-		assert.Equal(t, "node-b", a.sessionNode)
-		assert.True(t, a.ensurable)
-		assert.False(t, a.memberWork)
+			"a member without runtime pins has no node")
+		assert.True(t, a.memberWork)
+		assert.False(t, a.ensurable)
+		assert.Empty(t, a.spec.Members)
+		assert.Empty(t, a.sessionNode)
 		assert.False(t, a.final)
 		assert.False(t, a.deleting)
+
+		a.rankRestore(content)
+		assert.True(t, a.ensurable)
+		assert.Equal(t, "node-b", a.sessionNode)
+		assert.Equal(t, []session.Member{{ID: "b", Rank: 0}, {ID: "a", Rank: 1}, {ID: "c", Rank: 2}},
+			a.spec.Members)
 	})
 
-	t.Run("no attempt", func(t *testing.T) {
-		for name, r := range map[string]*v1alpha1.PodGroupRestore{
-			"a member has no target": newRestore(snapshot, "a", "b"),
-			"a target is no member":  newRestore(snapshot, "a", "b", "d"),
-			"a target too many":      newRestore(snapshot, "a", "b", "c", "d"),
-		} {
-			t.Run(name, func(t *testing.T) {
-				_, ok := restoreAttempt(r, snapshot)
-				assert.False(t, ok)
-			})
-		}
+	t.Run("formation alone creates no member work", func(t *testing.T) {
+		a := restoreAttempt(newRestore(content, "a", "b", "c"))
+		a.rankRestore(content)
+		assert.True(t, a.ensurable)
+		assert.False(t, a.memberWork)
+		assert.Empty(t, a.sessionNode)
 	})
 
-	recreated := newSnapshot("recreated-uid", "b", "a", "c")
-	for name, gone := range map[string]*v1alpha1.PodGroupSnapshot{
-		"the PodGroupSnapshot is missing":    nil,
-		"the PodGroupSnapshot was recreated": recreated,
-	} {
-		t.Run(name+": the attempt is read from the restore alone", func(t *testing.T) {
-			r := newRestore(snapshot, "c", "a", "b")
-			r.DeletionTimestamp = &now
-			r.Status.Members = []v1alpha1.PodGroupRestoreMemberStatus{
-				{ID: "a", NodeName: "node-a", Phase: v1alpha1.RestorePhaseFailed, Reason: "TargetPodDeleted",
-					Pod: &v1alpha1.ObjectIdentity{Name: "a", UID: "pod-a"}},
-				{ID: "b", NodeName: "node-b", Phase: v1alpha1.RestorePhaseReleased},
-				{ID: "c", NodeName: "node-c", Phase: v1alpha1.RestorePhaseFailed, Reason: "PodIPChanged"},
-			}
-			a, ok := restoreAttempt(r, gone)
-			require.True(t, ok)
-			assert.False(t, a.ensurable)
-			assert.Equal(t, types.UID("restore-uid"), a.spec.UID)
-			assert.Empty(t, a.spec.Members, "the ranks are not known")
-			assert.Equal(t, created.Add(5*time.Minute), a.spec.Deadline)
-			assert.Equal(t, map[string]string{"a": "node-a", "b": "node-b", "c": "node-c"}, a.nodes)
-			assert.Empty(t, a.sessionNode)
-			assert.True(t, a.memberWork)
-			assert.True(t, a.final)
-			assert.True(t, a.deleting)
-			assert.NotEmpty(t, a.failureReason)
-		})
-	}
+	t.Run("outcomes and deletion need no group content", func(t *testing.T) {
+		r := newRestore(content, "a", "b", "c")
+		now := metav1.NewTime(created.Add(2 * time.Minute))
+		r.DeletionTimestamp = &now
+		r.Status.Members[0].Phase = v1alpha1.RestorePhaseFailed
+		r.Status.Members[0].Reason = v1alpha1.PodGroupReasonTargetPodDeleted
+		r.Status.Members[1].Phase = v1alpha1.RestorePhaseReleased
+		r.Status.Members[2].Phase = v1alpha1.RestorePhaseReleased
 
-	t.Run("member work exists once the members are pinned", func(t *testing.T) {
-		r := newRestore(snapshot, "a", "b", "c")
-		for _, id := range []string{"a", "b", "c"} {
-			r.Status.Members = append(r.Status.Members, v1alpha1.PodGroupRestoreMemberStatus{ID: id,
-				NodeName: "node-" + id, Pod: &v1alpha1.ObjectIdentity{Name: id, UID: types.UID("pod-" + id)}})
-		}
-		a, ok := restoreAttempt(r, snapshot)
-		require.True(t, ok)
-		assert.True(t, a.memberWork)
+		a := restoreAttempt(r)
+		assert.True(t, a.final)
+		assert.True(t, a.deleting)
+		assert.Equal(t, session.ReasonRefused, a.failureReason)
+		assert.False(t, a.ensurable)
 	})
 
 	for _, tt := range []struct {
@@ -234,61 +244,23 @@ func TestRestoreAttempt(t *testing.T) {
 		conditions []metav1.Condition
 		final      bool
 	}{
-		{"no member final", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseRestoring, v1alpha1.RestorePhaseRestoring,
-			v1alpha1.RestorePhaseAdmitted}, nil, false},
-		{"one member final", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseReleased, v1alpha1.RestorePhaseRestoring,
-			v1alpha1.RestorePhaseRestoring}, nil, false},
-		{"every member final", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseReleased, v1alpha1.RestorePhaseFailed,
-			v1alpha1.RestorePhaseReleased}, nil, true},
-		{"a member with no status", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseReleased,
-			v1alpha1.RestorePhaseReleased}, nil, false},
-		{"Failed", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseRestoring, v1alpha1.RestorePhaseRestoring,
-			v1alpha1.RestorePhaseRestoring}, failed, true},
+		{"no member final", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseRestoring, v1alpha1.RestorePhaseAdmitted},
+			nil, false},
+		{"one member final", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseReleased, v1alpha1.RestorePhaseRestoring},
+			nil, false},
+		{"every member final", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseReleased, v1alpha1.RestorePhaseFailed},
+			nil, true},
+		{"a member is pending", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseReleased}, nil, false},
+		{"Failed", []v1alpha1.RestorePhase{v1alpha1.RestorePhaseRestoring, v1alpha1.RestorePhaseAdmitted},
+			failed, true},
 	} {
 		t.Run("final: "+tt.name, func(t *testing.T) {
-			r := newRestore(snapshot, "a", "b", "c")
+			r := newRestore(content, "a", "b")
 			for i, phase := range tt.phases {
-				r.Status.Members = append(r.Status.Members, v1alpha1.PodGroupRestoreMemberStatus{
-					ID: r.Spec.Targets[i].ID, Phase: phase})
+				r.Status.Members[i].Phase = phase
 			}
 			r.Status.Conditions = tt.conditions
-			a, ok := restoreAttempt(r, snapshot)
-			require.True(t, ok)
-			assert.Equal(t, tt.final, a.final)
-		})
-	}
-
-	t.Run("deleting", func(t *testing.T) {
-		r := newRestore(snapshot, "a", "b", "c")
-		r.DeletionTimestamp = &now
-		a, ok := restoreAttempt(r, snapshot)
-		require.True(t, ok)
-		assert.True(t, a.deleting)
-	})
-
-	for _, tt := range []struct {
-		name     string
-		statuses []v1alpha1.PodGroupRestoreMemberStatus
-		failed   bool
-	}{
-		{"no member failed", []v1alpha1.PodGroupRestoreMemberStatus{
-			{ID: "a", Phase: v1alpha1.RestorePhaseRestoring},
-			{ID: "b", Phase: v1alpha1.RestorePhaseReleased},
-		}, false},
-		{"a member failed", []v1alpha1.PodGroupRestoreMemberStatus{
-			{ID: "b", Phase: v1alpha1.RestorePhaseRestoring},
-			{ID: "c", Phase: v1alpha1.RestorePhaseFailed, Reason: "PodIPChanged"},
-		}, true},
-		{"a failed member that records no reason", []v1alpha1.PodGroupRestoreMemberStatus{
-			{ID: "a", Phase: v1alpha1.RestorePhaseFailed},
-		}, true},
-	} {
-		t.Run("failed: "+tt.name, func(t *testing.T) {
-			r := newRestore(snapshot, "a", "b", "c")
-			r.Status.Members = tt.statuses
-			a, ok := restoreAttempt(r, snapshot)
-			require.True(t, ok)
-			assert.Equal(t, tt.failed, a.failureReason != "")
+			assert.Equal(t, tt.final, restoreAttempt(r).final)
 		})
 	}
 }
@@ -314,20 +286,17 @@ func TestAttemptFailureReasons(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			g := newSnapshot("snapshot-uid", "a", "b")
-			r := newRestore(g, "a", "b")
+			r := newRestore(newGroupContent("content-uid", "a", "b"), "a", "b")
 			for i, reason := range tt.reasons {
 				id := g.Spec.Members[i].ID
 				g.Status.Members = append(g.Status.Members, v1alpha1.PodGroupSnapshotMemberStatus{
 					ID: id, Rank: int32(i), Phase: v1alpha1.CheckpointPhaseFailed, Reason: reason,
 				})
-				r.Status.Members = append(r.Status.Members, v1alpha1.PodGroupRestoreMemberStatus{
-					ID: id, Phase: v1alpha1.RestorePhaseFailed, Reason: reason,
-				})
+				r.Status.Members[i].Phase = v1alpha1.RestorePhaseFailed
+				r.Status.Members[i].Reason = reason
 			}
 			assert.Equal(t, tt.want, captureAttempt(g).failureReason)
-			a, ok := restoreAttempt(r, g)
-			require.True(t, ok)
-			assert.Equal(t, tt.want, a.failureReason)
+			assert.Equal(t, tt.want, restoreAttempt(r).failureReason)
 		})
 	}
 }

@@ -42,8 +42,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req request) (reconcile.Resu
 	defer r.mu.Unlock()
 	a, err := r.attempts.get(ctx, req.uid)
 	if errors.Is(err, session.ErrNotFound) {
-		// The resource is gone, another UID has taken its name, or it is a
-		// restore that has no attempt.
+		// The resource is gone or another UID has taken its name.
 		a, err = nil, nil
 	}
 	if err != nil {
@@ -51,6 +50,11 @@ func (r *reconciler) Reconcile(ctx context.Context, req request) (reconcile.Resu
 	}
 	var h held
 	h.ended, h.session = r.server.Ended(req.uid)
+	if !h.session && a != nil && a.groupContentRef != nil {
+		if err := r.attempts.resolveRestoreRanks(ctx, a); err != nil {
+			return reconcile.Result{}, err
+		}
+	}
 	now := r.clock.Now()
 	act, again := decide(a, r.node, h, now)
 	if act == ensure {
@@ -80,23 +84,19 @@ func enqueue[T client.Object](kind string) handler.TypedEventHandler[T, request]
 	})
 }
 
-// snapshotRequests maps every event of a PodGroupSnapshot to its own request
-// and to the request of each PodGroupRestore that reads it, by UID. A
-// restore's attempt reads its PodGroupSnapshot, and the cache may show the
-// restore first, whose reconcile then finds an attempt it cannot ensure: the
-// snapshot's event reconciles it again. When the restores cannot be listed,
-// the event maps to the snapshot's own request alone, and the failure is
-// logged.
-func snapshotRequests(reader client.Reader, log logr.Logger) handler.TypedMapFunc[*v1alpha1.PodGroupSnapshot, request] {
-	return func(ctx context.Context, snapshot *v1alpha1.PodGroupSnapshot) []request {
-		reqs := []request{requestFor(snapshotKind, snapshot)}
+// groupContentRequests wakes restores whose recorded content becomes visible
+// in the cache. The content can be shared by restores in several namespaces.
+func groupContentRequests(
+	reader client.Reader, log logr.Logger,
+) handler.TypedMapFunc[*v1alpha1.PodGroupSnapshotContent, request] {
+	return func(ctx context.Context, content *v1alpha1.PodGroupSnapshotContent) []request {
 		var restores v1alpha1.PodGroupRestoreList
-		if err := reader.List(ctx, &restores, client.InNamespace(snapshot.Namespace),
-			client.MatchingFields{snapshotRefField: string(snapshot.UID)}); err != nil {
-			reqs[0].logger(log).Error(err,
-				"Listing the PodGroupRestores of a PodGroupSnapshot failed; reconciling the snapshot alone")
-			return reqs
+		if err := reader.List(ctx, &restores, client.MatchingFields{groupContentRefField: string(content.UID)}); err != nil {
+			log.Error(err, "Listing the PodGroupRestores of a group content failed",
+				"groupContent", content.Name, "uid", content.UID)
+			return nil
 		}
+		reqs := make([]request, 0, len(restores.Items))
 		for i := range restores.Items {
 			reqs = append(reqs, requestFor(restoreKind, &restores.Items[i]))
 		}

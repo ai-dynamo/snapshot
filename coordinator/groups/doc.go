@@ -6,7 +6,9 @@
 // removes the sessions of the attempts its node serves, those whose rank-0
 // member runs on it, as the group's status records. It is the only package
 // of the coordinator that knows the kinds' shapes, and Attempts.MemberNodes
-// answers the Authorizer's lookup from them.
+// answers the Authorizer's lookup from them. To create a restore session, it
+// reads the ranks from the group content recorded at formation. Member nodes
+// and an existing session's lifetime come from the restore alone.
 //
 // The server needs an Authorizer, which reads the attempts, so a host builds
 // its parts in this order, all before it starts its manager:
@@ -22,11 +24,11 @@
 // startup tries to ensure the session of every unfinished attempt the node
 // serves before it marks the server ready.
 //
-// The host's ServiceAccount needs get, list, and watch on both kinds,
+// The host's ServiceAccount needs get, list, and watch on the group resources,
 // cluster-wide, as a ClusterRole grants them:
 //
 //	rules:
 //	- apiGroups: ["nvidia.com"]
-//	  resources: ["podgroupsnapshots", "podgrouprestores"]
+//	  resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
 //	  verbs: ["get", "list", "watch"]
 package groups

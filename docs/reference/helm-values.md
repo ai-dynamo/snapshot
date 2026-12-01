@@ -31,31 +31,37 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 
 ## Storage
 
-| Value                                     | Default        | Description                                                                                                                                                                                               |
-|-------------------------------------------|----------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `pageBroker.restoreMode`                  | `direct`       | PageBroker restore source: `staged` copies CPU images into staging, `direct` reads the original artifact.                                                                                                 |
-| `storage.type`                            | `pvc`          | Snapshot store backend: `pvc` or `s3`.                                                                                                                                                                  |
-| `storage.pvc.create`                      | `true`         | Create the PVC; set `false` to use an existing one.                                                                                                                                                       |
-| `storage.pvc.name`                        | `snapshot-pvc` | Shared PVC name.                                                                                                                                                                                          |
-| `storage.pvc.size`                        | `1Ti`          | Requested size.                                                                                                                                                                                           |
-| `storage.pvc.storageClass`                | `""`           | Storage class; empty uses the cluster default. Must support `ReadWriteMany`.                                                                                                                              |
-| `storage.pvc.basePath`                    | `/checkpoints` | Fixed agent mount path; cannot be changed.                                                                                                                                                                |
-| `storage.s3.endpoint`                     | `""`           | Required with `storage.type: s3`. S3-compatible endpoint, an absolute http(s) URL.                                                                                                                        |
-| `storage.s3.region`                       | `""`           | Required with `storage.type: s3`. Bucket region.                                                                                                                                                          |
-| `storage.s3.bucket`                       | `""`           | Required with `storage.type: s3`. Bucket holding the snapshots.                                                                                                                                         |
-| `storage.s3.prefix`                       | `""`           | Key prefix inside the bucket; empty is the bucket root.                                                                                                                                                   |
-| `storage.s3.credentialsSecretRef`         | `""`           | Required with `storage.type: s3`. Secret holding a shared-credentials file, mounted into PageBroker and the operator.                                                                                     |
-| `storage.s3.credentialsSecretKey`         | `credentials`  | Key in that Secret holding the credentials file.                                                                                                                                                          |
-| `storage.s3.addressing`                   | `""`           | Bucket addressing PageBroker uses: `virtual` (its default when empty) or `path`.                                                                                                                          |
-| `storage.s3.allowHttp`                    | `false`        | Accept a plain-http endpoint.                                                                                                                                                                             |
-| `storage.s3.caBundleConfigMapRef`         | `""`           | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
-| `storage.s3.caBundleConfigMapKey`         | `ca.crt`       | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
-| `pageBroker.artifactAddressing`           | `false`        | Pass store configuration to a compatible PageBroker artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                             |
-| `operator.bindNewContents`                | `false`        | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
-| `pageBroker.s3.limits`                    | `{}`           | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
-| `pageBroker.transferEngine.modelStreamer` | `{}`           | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
-| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000` | S3 restore batch and shared admission budget in bytes; an oversized file runs alone. Does not cap total staging memory. |
-| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3` | Retained batches per S3 restore, including preparation in progress; 1–20. Does not increase native download admission limits. |
+| Value                                     | Default                   | Description                                                                                                                                                                                               |
+|-------------------------------------------|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `pageBroker.restoreMode`                  | `direct`                  | PageBroker restore source: `staged` copies CPU images into staging, `direct` reads the original artifact. A copy in the node cache is always read in place.                                               |
+| `storage.type`                            | `pvc`                     | Snapshot store backend: `pvc` or `s3`.                                                                                                                                                                  |
+| `storage.pvc.create`                      | `true`                    | Create the PVC; set `false` to use an existing one.                                                                                                                                                       |
+| `storage.pvc.name`                        | `snapshot-pvc`            | Shared PVC name.                                                                                                                                                                                          |
+| `storage.pvc.size`                        | `1Ti`                     | Requested size.                                                                                                                                                                                           |
+| `storage.pvc.storageClass`                | `""`                      | Storage class; empty uses the cluster default. Must support `ReadWriteMany`.                                                                                                                              |
+| `storage.pvc.basePath`                    | `/checkpoints`            | Fixed agent mount path; cannot be changed.                                                                                                                                                                |
+| `storage.nodeCache.enabled`               | `false`                   | Restore from a checkpoint copy on the node's local disk when one is there. See [Node Cache](../operate/configure-storage.md#node-cache).                                                                  |
+| `storage.nodeCache.path`                  | `/var/lib/snapshot/cache` | Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent.                                                                  |
+| `storage.nodeCache.createIfMissing`       | `true`                    | Create the directory, empty, on a node that does not have it. With `false`, the agent Pod does not start on such a node.                                                                                  |
+| `storage.s3.endpoint`                     | `""`                      | Required with `storage.type: s3`. S3-compatible endpoint, an absolute http(s) URL.                                                                                                                        |
+| `storage.s3.region`                       | `""`                      | Required with `storage.type: s3`. Bucket region.                                                                                                                                                          |
+| `storage.s3.bucket`                       | `""`                      | Required with `storage.type: s3`. Bucket holding the snapshots.                                                                                                                                         |
+| `storage.s3.prefix`                       | `""`                      | Key prefix inside the bucket; empty is the bucket root.                                                                                                                                                   |
+| `storage.s3.credentialsSecretRef`         | `""`                      | Secret holding a shared-credentials file, mounted into PageBroker and the operator. Empty selects [workload identity](../operate/configure-storage.md#use-workload-identity-for-s3). |
+| `storage.s3.credentialsSecretKey`         | `credentials`             | Key in that Secret holding the credentials file.                                                                                                                                                          |
+| `storage.s3.credentialEndpoint.url`       | `""`                      | `https` URL of an endpoint that exchanges a service-account token for temporary S3 credentials. The endpoint must implement the container-credentials protocol of the S3 clients. Empty disables it. Cannot be combined with `storage.s3.credentialsSecretRef`. See [workload identity](../operate/configure-storage.md#use-workload-identity-for-s3). |
+| `storage.s3.credentialEndpoint.tokenAudience` | `""`                      | Audience of the token presented to the endpoint. Required with `storage.s3.credentialEndpoint.url`. |
+| `storage.s3.credentialEndpoint.tokenExpirationSeconds` | `3600`                    | Lifetime of the token; Kubernetes rotates it before it expires. At least 600. |
+| `storage.s3.addressing`                   | `""`                      | Bucket addressing PageBroker uses: `virtual` (its default when empty) or `path`.                                                                                                                          |
+| `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
+| `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
+| `storage.s3.caBundleConfigMapKey`         | `ca.crt`                  | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
+| `pageBroker.artifactAddressing`           | `false`                   | Pass store configuration to a compatible PageBroker artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                             |
+| `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
+| `pageBroker.s3.limits`                    | `{}`                      | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
+| `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
+| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch and shared admission budget in bytes; an oversized file runs alone. Does not cap total staging memory. |
+| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Retained batches per S3 restore, including preparation in progress; 1–20. Does not increase native download admission limits. |
 
 ## S3 Transfer Limits
 
@@ -83,17 +89,29 @@ uses CustomStorage for checkpoints when the driver supports it; otherwise a
 checkpoint uses the driver-managed format. The agent runs CRIU. GPU payloads
 are read directly from the original snapshot.
 `pageBroker.restoreMode` selects whether CRIU reads CPU images directly (the
-default) or from tmpfs staging. Restore uses the format recorded in the snapshot.
+default) or from tmpfs staging. A copy in the node cache is always read
+directly. Restore uses the format recorded in the snapshot.
 
 | Value                              | Default                                    | Description                                       |
 |------------------------------------|--------------------------------------------|---------------------------------------------------|
 | `pageBroker.maxConcurrentRequests` | `16`                                       | Concurrent control request limit.                 |
-| `pageBroker.transferBufferCount`   | `32`                                       | Persistent ring slots per visible GPU.            |
-| `pageBroker.transferChunkBytes`    | `134217728`                                | Bytes per slot before allocation rounding.        |
-| `pageBroker.maxPinnedBytes`        | `0`                                        | Total pinned memory limit. Zero sets no limit.    |
+| `pageBroker.stagingBytesPerGPU`    | `4294967296`                               | Pinned transfer memory per visible GPU (4 GiB).   |
 | `pageBroker.resources`             | 8 CPU / 32Gi request, 32 CPU / 256Gi limit | Resources for the broker and embedded GPU engine. |
 
-The default rings reserve 4 GiB per GPU, or 32 GiB for eight GPUs, plus overhead.
+PageBroker splits this memory into 128 MiB slots that all GPUs share,
+preferring memory on the target GPU's NUMA node, so a GPU that is ready can use
+slots that another GPU is not using. Each slot holds one read in flight, and
+PageBroker runs one transfer worker for every 16 slots, from 1 to 16 workers:
+16 on an eight-GPU node and 4 on a two-GPU node with the defaults. The value
+must be a multiple of 134217728 (128 MiB). To trade restore speed for host
+memory, change `stagingBytesPerGPU`.
+
+`stagingBytesPerGPU` replaces `transferBufferCount`, `transferChunkBytes` and
+`maxPinnedBytes` from v0.3.0. The chart refuses to render while any of them is
+set. To keep a tuned budget, set `stagingBytesPerGPU` to the old
+`transferBufferCount` × `transferChunkBytes`.
+
+The default reserves 4 GiB per GPU, or 32 GiB for eight GPUs, plus overhead.
 PageBroker checks the memory budget before it reports GPU readiness. It checks
 manifest structure and exact extent lengths. It does not generate or verify GPU
 payload checksums.
@@ -106,6 +124,7 @@ payload checksums.
 | `operator.nodeSelector` | `{}` | Node selector for the operator pod. |
 | `operator.affinity` | `{}` | Affinity rules for the operator pod. |
 | `operator.tolerations` | `[]` | Tolerations for the operator pod. |
+| `operator.serviceAccount.annotations` | `{}` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create: true`, and a change does not restart the operator; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
 ## Agent DaemonSet and Access
 
@@ -114,37 +133,36 @@ payload checksums.
 | `daemonset.snapshotLogLevel`   | `info`                                  | Agent log level (`trace`/`debug`/`info`/`warn`/`error`).                                                                                  |
 | `daemonset.resources` | 2 CPU / 1Gi request, 4 CPU / 64Gi limit | Agent resource requests and limits. The memory limit also bounds the largest CRIU image, which CRIU writes into PageBroker staging. A GPU CustomStorage checkpoint writes directly to the PVC instead and is not bound by this. |
 | `pageBroker.staging.sizeLimit` | `56Gi` | Cap on the memory-backed staging volume shared by the agent and PageBroker, used for a checkpoint (except GPU CustomStorage) and a staged restore. |
-| `daemonset.nodeSelector`       | `nvidia.com/gpu.present: "true"`        | Targets GPU nodes.                                                                                                                        |
-| `daemonset.tolerations`        | GPU + `dedicated`                       | Node tolerations.                                                                                                                         |
-| `daemonset.affinity` | `{}` | Affinity for the agent pod. The chart adds `kubernetes.io/arch In (amd64, arm64)` to every non-empty required node selector term, so a term with `example.com/pool DoesNotExist` keeps the agent off those nodes on supported architectures. Empty and null terms still match no nodes. |
+| `daemonset.nodeSelector`       | `nvidia.com/gpu.present: "true"`        | Node selector for the agent and coordinator Pods. |
+| `daemonset.tolerations` | `nvidia.com/gpu` and `dedicated` | Node tolerations for the agent and coordinator. The chart also gives both a toleration for all taints. |
+| `daemonset.affinity` | `{}` | The agent and coordinator share node affinity, including the supported architectures (amd64 and arm64) in each non-empty required term. Pod affinity and anti-affinity rules apply to the agent. To select only agent Pods, match `app.kubernetes.io/component: snapshot-agent`. Empty and null node selector terms match no nodes. |
 | `daemonset.runtimeClassName`   | `nvidia`                                | RuntimeClass for the agent pod; `""` omits it, for nodes where the NVIDIA runtime is containerd's default.                                |
-| `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the agent image; empty for the public GHCR image.                                                                        |
-| `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; set `false` on RHCOS 9.6+).                                                 |
-| `rbac.create`                  | `true`                                  | Create agent and operator RBAC.                                                                                                           |
+| `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the image the agent and coordinator share. |
+| `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; on RHCOS 9.6+, set `false` and `seccomp.applyToSourcePods=false`).          |
+| `seccomp.applyToSourcePods`    | `true`                                  | Set the block-iouring seccomp profile on SnapshotJob source Pods; `false` sets none and keeps any profile the `podTemplate` sets itself. On OpenShift, see [Install on OpenShift](../get-started/installation.md#install-on-openshift). |
+| `rbac.create`                  | `true`                                  | Create RBAC for the agent, operator, and any enabled coordinator. |
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
+| `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
 ## Pod Groups
 
-Pod groups are alpha. With `podGroups.enabled`, each agent pod runs the pod
-group coordinator in a container of its own, `coordinator`, which listens on
-the node's IP. It runs as a non-root user with no capabilities, on the host's
-network, so it cannot bind a port below 1024. It shares the agent's
-ServiceAccount, and with it the agent's API rights. See
+Pod groups are alpha. See
+[SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+
+With `podGroups.enabled`, the chart runs the coordinator in the
+`<fullname>-coordinator` DaemonSet on the Pod network. The agent and
+coordinator DaemonSets report readiness independently. See
 [Prerequisites](../get-started/prerequisites.md#pod-groups).
 
-After turning on `podGroups.enabled`, which restarts every agent Pod, wait for
-`kubectl rollout status daemonset/<fullname>-agent --namespace <namespace>`
-to finish before creating group resources, since a target on a node whose
-agent does not support pod groups yet runs its own command (see
-[Group Restore Targets](restore-pod-contract.md#group-restore-targets)).
+Before you create group resources, verify that both DaemonSets are ready and
+that the operator and agents support pod groups. See
+[Group Restore Targets](restore-pod-contract.md#group-restore-targets).
 
 | Value                                 | Default                                     | Description                                                                                                                        |
 |---------------------------------------|---------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
-| `podGroups.enabled`                   | `false`                                     | Turn pod groups on, with everything the chart deploys for them. The chart installs their CRDs either way.                          |
-| `coordinator.runAsUser`               | `47293`                                     | Dedicated coordinator UID. Pick an ID that no workload on the nodes uses. |
-| `coordinator.runAsGroup`              | `47293`                                     | Dedicated coordinator GID. Pick an ID that no workload on the nodes uses. |
-| `coordinator.port`                    | `4224`                                      | Port agents connect to over TLS, on the node's IP. 1024 to 65535.                                                                  |
-| `coordinator.healthPort`              | `4225`                                      | Port of the coordinator's health endpoint, on the node's IP. 1024 to 65535. The agent pod is ready only once the coordinator is.   |
+| `podGroups.enabled`                   | `false`                                     | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+| `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535. |
+| `coordinator.healthPort`              | `4225`                                      | Port for health probes on the coordinator Pod's IP. 1024 to 65535. |
 | `coordinator.maxMemoryBytes`          | `1073741824`                                | Shared data cap in bytes, at least `maxValueBytes` and about 8 MiB. Also bounds control storage and session count; size memory for both stores and reply buffers below.                  |
 | `coordinator.maxValueBytes`           | `32505856`                                  | Largest value an agent may write, in bytes. Each concurrently reading member also needs a reply buffer, about 62 MiB at this default; see sizing below.                                                                          |
 | `coordinator.maxLibraryValueBytes`    | `4096`                                      | Largest value, in bytes, a communication library may write to a session.                                                           |
@@ -156,10 +174,14 @@ agent does not support pod groups yet runs its own command (see
 | `coordinator.tls.trust.key`           | `ca.crt`                                    | Key holding the CA bundle in your ConfigMap or Secret.                                                                             |
 | `coordinator.tls.serverName`          | `""`                                        | DNS name your serving certificate carries, which agents verify. It is never resolved. Empty: `<fullname>-coordinator.<namespace>`. |
 
-With `podGroups.enabled`, the chart also deploys these:
+With `podGroups.enabled`, the coordinator uses its own ServiceAccount,
+`<fullname>-coordinator`. The `serviceAccount.*` values configure the agents'
+account. Choose an agent account name distinct from the coordinator's.
+
+The chart also deploys these resources:
 
 - With `rbac.create`, the coordinator's ClusterRole and ClusterRoleBinding,
-  `<fullname>-agent-coordinator`, for the agents' ServiceAccount.
+  both named `<fullname>-coordinator`.
 - The operator's issuer of the coordinator's TLS certificate, unless you bring
   your own. With `rbac.create`, its Role and RoleBinding,
   `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
@@ -235,10 +257,13 @@ deleted:
 
 ## Agent Config (`config.*`)
 
-`config.*` renders into the agent ConfigMap.
+`config.*` renders into the agent ConfigMap. The agent reads it at startup, so
+a `helm upgrade` that changes a `config.*` value or `pageBroker.restoreMode`
+restarts the agent pod on each node.
 
 - `config.overlay.exclusions` - Rootfs-diff tar exclusions. Default: `/proc`, `/sys`, `/dev`, `*/.cache/huggingface`, `*/__pycache__`, `*.pyc`. A file the checkpointed processes hold open or mapped at dump time is archived even when an exclusion matches it, so CRIU can reopen it. Other excluded files are not restored; the workload must recreate them if needed.
 - `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`. A member of a `PodGroupSnapshot` is bounded by the group's `deadlineSeconds` instead.
+- `config.checkpoint.defaultRetryLimit` - Times a failed checkpoint may be retried, beyond the first attempt. Default `0`, which keeps retry off. It applies to a request that asks for no particular number; a `PodSnapshot` sets its own with `spec.checkpointRetryLimit`. It is a default, not a ceiling: a request may ask for more, including when this is `0`. Both are capped at 10, since each fresh attempt suspends the workload again. The agent refuses to start on a value outside 0 to 10, and the chart's schema rejects one at install. `config.checkpoint.timeoutSeconds` above covers every attempt together, and a fresh attempt waits 5 seconds, doubling to at most 60, before it starts, so a large limit ends at that deadline, as `CheckpointTimeout`, rather than with `RetriesExhausted`. See [A Checkpoint Fails with `RetriesExhausted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
 - `config.restore.timeoutSeconds` - Maximum seconds for a restore before the agent marks it failed. Default `7200`. A target of a `PodGroupRestore` is bounded by the group's `deadlineSeconds` instead.
 
 `config.criu.*` - CRIU options:

@@ -16,11 +16,10 @@ Review the [Prerequisites](prerequisites.md) before installing.
 - The snapshot volume claim, `snapshot-pvc`, or the wiring to an existing claim.
 - Cluster-scoped RBAC for the agent and the operator.
 - The seccomp profile that CRIU needs.
-- With `podGroups.enabled` (alpha), the pod group coordinator: a container in
-  each agent pod, non-root with no capabilities, that listens on the node's IP,
-  on ports `4224` and `4225` by default, and its RBAC. By default, the operator
-  also issues the coordinator's TLS certificate. See
-  [Security Boundaries](../overview/architecture-overview.md#security-boundaries).
+- With `podGroups.enabled` (alpha), the coordinator DaemonSet and its
+  ServiceAccount. With `rbac.create`, the chart creates its ClusterRole and
+  ClusterRoleBinding. The operator issues the TLS certificate by default.
+  See [Pod Groups](../reference/helm-values.md#pod-groups).
 
 ## Allow the Privileged Node Agent
 
@@ -68,15 +67,16 @@ other options.
 
 - Each agent pod runs two containers: the agent and the PageBroker sidecar.
   PageBroker stages snapshot data in memory and publishes it to the snapshot
-  volume. With `podGroups.enabled`, the pod also runs a third container, the
-  pod group coordinator. See [Pod Groups](../reference/helm-values.md#pod-groups).
+  volume.
 - By default, the agent pod requests 10 CPU and 33Gi of memory on each GPU node.
-  The coordinator adds a request of 100m CPU and 128Mi of memory, and has its
-  own limit of 1 CPU and 2Gi of memory.
 - The pod's memory limit sets the largest snapshot it can take.
 
 See [PageBroker Staging](../operate/configure-storage.md#pagebroker-staging) for how to
 size it.
+
+Each coordinator Pod requests 100m CPU and 128Mi of memory by default. Its
+limits are 1 CPU and 2Gi of memory. See
+[Pod Groups](../reference/helm-values.md#pod-groups).
 
 ## Install on OpenShift
 
@@ -85,8 +85,9 @@ container runtime and its security rules. Set these values when you install:
 
 - `runtime.type=crio`. OpenShift uses CRI-O as its container runtime.
 - `openshift.enabled=true`. This creates the SCC-use RBAC and the required-SCC
-  pod annotations for both components. The agent uses the `privileged` SCC, and
-  the operator uses `anyuid`.
+  Pod annotations for the agent and operator. The agent uses the `privileged`
+  SCC, and the operator uses `anyuid`. With pod groups enabled, the coordinator
+  uses `restricted-v2` and gets its user ID from the namespace's range.
 
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
@@ -120,6 +121,56 @@ helm install snapshot oci://ghcr.io/ai-dynamo/snapshot/snapshot \
   --set runtime.type=crio \
   --set openshift.enabled=true
 ```
+
+### Allow the Source Pod Seccomp Profile
+
+A SnapshotJob source Pod gets the `profiles/block-iouring.json` seccomp profile
+by default. The `restricted-v2` SCC, which OpenShift gives most workloads,
+allows only `runtime/default`. OpenShift then refuses the source Pod, and the
+source Job shows a `FailedCreate` event.
+
+To run source Pods under `restricted-v2` on RHCOS 9.6 or newer, set these
+values. These kernels already block io_uring, and source Pods get the cluster
+default profile instead. A seccomp profile that the SnapshotJob `podTemplate`
+sets itself stays, so remove it from the template to get the cluster default.
+
+- `seccomp.deploy=false`
+- `seccomp.applyToSourcePods=false`
+
+The values apply only to SnapshotJobs created after the change. The operator
+does not change an existing source Job, so a SnapshotJob whose source Pod was
+refused stays blocked. Delete that SnapshotJob and create it again.
+
+`snapshotctl checkpoint` and `snapshotctl restore` set the same profile. Pass
+`--apply-seccomp-profile=false` to both to run them under `restricted-v2`. See
+[`snapshotctl` CLI](../reference/cli.md#checkpoint).
+
+To keep the profile on older nodes, create an SCC that allows it. This command
+copies `restricted-v2` and adds the profile:
+
+```bash
+oc get scc restricted-v2 --output json \
+  | jq '.metadata = {name: "snapshot-workload"}
+      | .seccompProfiles += ["localhost/profiles/block-iouring.json"]' \
+  | oc apply --filename -
+```
+
+Grant it to the service account the SnapshotJob `podTemplate` runs as. That is
+`default` unless the template sets `serviceAccountName`:
+
+```bash
+export WORKLOAD_NAMESPACE=<namespace>
+
+oc adm policy add-scc-to-user snapshot-workload \
+  --serviceaccount default --namespace "${WORKLOAD_NAMESPACE}"
+```
+
+The [restore Pod examples](../reference/restore-pod-contract.md) set the same
+profile, but Snapshot does not require it on a restore Pod. On RHCOS 9.6 or
+newer, leave `seccompProfile` out, and the restore Pod runs under
+`restricted-v2`. A restore Pod that keeps the profile
+needs the same SCC. The `openshift.io/scc` annotation on a Pod names the SCC it
+runs under.
 
 ## Install on RKE2 and k3s
 
@@ -178,8 +229,13 @@ kubectl rollout status daemonset/snapshot-agent --namespace snapshot
 
 The operator and the `snapshot-agent` DaemonSet become ready once the node agent
 and its PageBroker sidecar are running on each GPU node. Each agent pod reports
-`2/2` containers ready, or `3/3` with `podGroups.enabled`. The snapshot volume
-claim reports `Bound`.
+`2/2` containers ready. The snapshot volume claim reports `Bound`.
+
+With `podGroups.enabled`, check the coordinator DaemonSet separately:
+
+```bash
+kubectl rollout status daemonset/snapshot-coordinator --namespace snapshot
+```
 
 ## Uninstall
 

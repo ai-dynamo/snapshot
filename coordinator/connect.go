@@ -26,8 +26,8 @@ import (
 
 // Config is what a member needs to connect to its session.
 type Config struct {
-	// URLs are the coordinator's client URLs, such as tls://10.0.0.12:4224, a
-	// node's IP. The client connects to any of them, and reconnects to any of
+	// URLs are the coordinator's client URLs, such as tls://10.0.0.12:4224
+	// on the Pod network. The client connects to any of them, and reconnects to any of
 	// them.
 	URLs []string
 

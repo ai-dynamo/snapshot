@@ -50,14 +50,14 @@ const recheck = 5 * time.Second
 // decide returns what to do to the session of attempt a, on the coordinator of
 // node, which holds h of it, at now, and how long until the reconciler should
 // look again, or zero for no sooner than the next change. a is nil when the
-// group resource is gone, when another UID holds its name, or when it is a
-// restore that has no attempt. The first row that matches wins:
+// group resource is gone or another UID holds its name. The first row that
+// matches wins:
 //
 //	remove  a is nil, and the coordinator holds the session
 //	remove  a is final, and its session has ended or its deadline has passed
 //	cancel  a's deletion has started, and its session is still open
 //	fail    a has a Failed member, and its session is still open
-//	none    a is not ensurable: a restore whose PodGroupSnapshot is gone
+//	none    a is not ensurable: the ranks needed to create a session are unknown
 //	ensure  node runs a's rank-0 member, member work exists, a is not final,
 //	        and the coordinator holds no session
 //	none    otherwise

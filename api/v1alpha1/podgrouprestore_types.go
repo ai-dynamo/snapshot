@@ -8,91 +8,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// PodGroupRestoreSpec defines the desired state of PodGroupRestore: the
-// PodGroupSnapshot to restore, and the Pod that receives each of its members.
-// The API server checks its shape. The operator checks the rest before it
-// admits the restore: that the targets match the snapshot's members one to
-// one and name distinct Pods, and that each target Pod exists, is a group
-// target that no PodGroupRestore has claimed, and has the destination that its
-// mapping names. Only then does it claim each target Pod for this
-// PodGroupRestore.
-type PodGroupRestoreSpec struct {
-	// SnapshotRef names the PodGroupSnapshot to restore, in this namespace.
-	// Its UID is required, so a recreated PodGroupSnapshot with the same name
-	// is never restored in its place.
-	// +kubebuilder:validation:Required
-	SnapshotRef ObjectIdentity `json:"snapshotRef"`
-
-	// DeadlineSeconds bounds the whole restore, counted from the
-	// PodGroupRestore's creation, and is at most a day. Members still restoring
-	// when it expires fail with DeadlineExceeded; members already released keep
-	// running.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=86400
-	DeadlineSeconds int64 `json:"deadlineSeconds"`
-
-	// Targets are the restore Pods, one for each member of the
-	// PodGroupSnapshot. Their order carries no meaning.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=256
-	// +listType=map
-	// +listMapKey=id
-	Targets []PodGroupRestoreTarget `json:"targets"`
-}
-
-// PodGroupRestoreTarget is the restore Pod for one member of the
-// PodGroupSnapshot, and where its processes go. A target's rank is the rank of
-// the snapshot member with the same ID; the restore never restates it. The
-// operator projects the mapping onto the Pod, as its
-// nvidia.com/restore-container-map annotation, when it claims the Pod.
-type PodGroupRestoreTarget struct {
-	// ID is the ID of the PodGroupSnapshot member that this target restores.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	ID string `json:"id"`
-
-	// PodRef names the restore Pod, in this namespace.
-	// +kubebuilder:validation:Required
-	PodRef TargetPodReference `json:"podRef"`
-
-	// ContainerMappings maps the member's checkpointed container to the
-	// restore Pod's container that receives its processes. When it is
-	// omitted, the checkpointed container restores into the container of the
-	// same name. It holds one entry, as PodReference.Containers does. It is
-	// the only source of the mapping: the operator writes it onto the Pod as
-	// nvidia.com/restore-container-map, always as one pair, when it claims
-	// the Pod, and the owner never writes that annotation on a group target.
-	// +optional
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=1
-	// +listType=map
-	// +listMapKey=source
-	ContainerMappings []ContainerMapping `json:"containerMappings,omitempty"`
-}
-
-// TargetPodReference names a restore Pod, which may not exist yet when the
-// PodGroupRestore is created.
-type TargetPodReference struct {
-	// Name of the restore Pod.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
-	Name string `json:"name"`
-
-	// UID of the restore Pod. When it is omitted, the operator admits the Pod
-	// that has this name at admission time, and records its UID in status.
-	// +optional
-	// +kubebuilder:validation:Type=string
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=128
-	UID types.UID `json:"uid,omitempty"`
-}
-
 // ContainerMapping maps a member's checkpointed container to the restore Pod's
 // container that receives its processes.
 type ContainerMapping struct {
@@ -109,6 +24,35 @@ type ContainerMapping struct {
 	// +kubebuilder:validation:MaxLength=63
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Destination string `json:"destination"`
+}
+
+// PodGroupRestoreSpec is written by the operator when it creates the attempt,
+// at its group's first Pod, and never changes.
+// +kubebuilder:validation:XValidation:rule="!has(self.selector.matchExpressions) || size(self.selector.matchExpressions) == 0",message="selector must use matchLabels only"
+// +kubebuilder:validation:XValidation:rule="has(self.selector.matchLabels) && size(self.selector.matchLabels) > 0",message="selector must hold the group key"
+type PodGroupRestoreSpec struct {
+	// SnapshotRef names the PodGroupSnapshot by name and UID in this namespace.
+	// +kubebuilder:validation:Required
+	SnapshotRef ObjectIdentity `json:"snapshotRef"`
+	// Selector holds the group key in matchLabels. It lists candidate Pods; a
+	// Pod belongs to the attempt only when its own group key equals
+	// matchLabels exactly.
+	// +kubebuilder:validation:Required
+	Selector metav1.LabelSelector `json:"selector"`
+	// FormationTimeoutSeconds bounds formation, counted from
+	// status.formationStartTime, to at most a day; the operator sets it from
+	// its configuration.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
+	// +kubebuilder:validation:Required
+	FormationTimeoutSeconds int64 `json:"formationTimeoutSeconds"`
+	// DeadlineSeconds bounds the restore, counted from status.formedTime, to
+	// at most a day, PodGroupMaxDeadlineSeconds; the operator sets it from its
+	// configuration.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=86400
+	// +kubebuilder:validation:Required
+	DeadlineSeconds int64 `json:"deadlineSeconds"`
 }
 
 // RestorePhase is a member's progress through a PodGroupRestore. Released and
@@ -133,67 +77,100 @@ const (
 	RestorePhaseFailed RestorePhase = "Failed"
 )
 
-// PodGroupRestoreMemberStatus is the observed state of one target. Its
-// bindings and startedAt are write-once, and its phase stops changing once
-// final.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.pod) || (has(self.pod) && self.pod == oldSelf.pod)",message="pod is write-once"
+// PodGroupRestorePod records a Pod that matched the attempt while it was
+// unfinished, before the operator claims it. ContainerMappings is written
+// once, when the Pod passes the Pod contract check, and is absent until then;
+// Claimed reports what the operator last observed and authorizes nothing.
+// +kubebuilder:validation:XValidation:rule="self.name == oldSelf.name && self.memberID == oldSelf.memberID",message="a recorded Pod's identity is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.containerMappings) || (has(self.containerMappings) && self.containerMappings == oldSelf.containerMappings)",message="a recorded mapping is immutable"
+type PodGroupRestorePod struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	// +kubebuilder:validation:Required
+	Name string `json:"name"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=128
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Required
+	UID types.UID `json:"uid"`
+	// MemberID is the value of the Pod's own member label.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:Required
+	MemberID string `json:"memberID"`
+	// ContainerMappings is keyed by source, so each captured container has
+	// exactly one destination, because a member is one rank. Its cap of one
+	// entry limits sources, like PodReference.Containers. It is omitted, never
+	// empty, while the mapping isn't validated.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1
+	// +listType=map
+	// +listMapKey=source
+	ContainerMappings []ContainerMapping `json:"containerMappings,omitempty"`
+	// +optional
+	Claimed bool `json:"claimed,omitempty"`
+}
+
+// +kubebuilder:validation:XValidation:rule="self.pod == oldSelf.pod && self.containerMappings == oldSelf.containerMappings",message="a member's binding is immutable"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName == oldSelf.nodeName)",message="nodeName is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.containers) || (has(self.containers) && self.containers == oldSelf.containers)",message="containers is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.targetPodIP) || (has(self.targetPodIP) && self.targetPodIP == oldSelf.targetPodIP)",message="targetPodIP is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.startedAt) || (has(self.startedAt) && self.startedAt == oldSelf.startedAt)",message="startedAt is write-once"
 // +kubebuilder:validation:XValidation:rule="!(oldSelf.phase in ['Released', 'Failed']) || self.phase == oldSelf.phase",message="Released and Failed are final phases"
 type PodGroupRestoreMemberStatus struct {
-	// ID is the target's ID in spec.targets.
-	// +kubebuilder:validation:Required
+	// ID is a member ID that the group content declares, whose rank this
+	// member takes.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:Required
 	ID string `json:"id"`
-
-	// Pod is the restore Pod, pinned when the operator admits the target.
-	// +optional
-	Pod *ObjectIdentity `json:"pod,omitempty"`
-
-	// NodeName is the node the restore Pod runs on, pinned at admission.
+	// Pod and ContainerMappings are the member's binding, copied at formation
+	// from its status.pods entry and never resolved again.
+	// +kubebuilder:validation:Required
+	Pod ObjectIdentity `json:"pod"`
+	// ContainerMappings has one entry per checkpointed container, capped at
+	// one like PodReference.Containers. Each source has one destination
+	// because a member is one rank.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=1
+	// +listType=map
+	// +listMapKey=source
+	// +kubebuilder:validation:Required
+	ContainerMappings []ContainerMapping `json:"containerMappings"`
+	// NodeName, Containers, and TargetPodIP are pinned by the operator from
+	// the Pod's status when it records the member Admitted.
 	// +optional
 	// +kubebuilder:validation:MaxLength=253
 	NodeName string `json:"nodeName,omitempty"`
-
-	// Containers are the restore Pod's destination containers, each with the
-	// runtime ID it had at admission, when the operator pinned it. It holds
-	// one entry, as the container mappings do.
+	// Containers are the restore Pod's destination containers, with the ID
+	// each had at admission. Capped at one entry, like the mappings.
 	// +optional
 	// +kubebuilder:validation:MaxItems=1
 	// +listType=map
 	// +listMapKey=name
 	Containers []PodGroupRestoreContainerStatus `json:"containers,omitempty"`
-
-	// TargetPodIP is the restore Pod's IPv4 address, pinned at admission.
 	// +optional
 	// +kubebuilder:validation:MaxLength=15
 	// +kubebuilder:validation:Format=ipv4
 	TargetPodIP string `json:"targetPodIP,omitempty"`
-
-	// StartedAt is when Snapshot began restoring into the restore Pod: the
-	// time of the restore Pod's nvidia.com/RestoreStarted condition, which the
-	// node agent sets before its first irreversible step. Absent means
-	// Snapshot never changed the restore Pod.
+	// StartedAt is the lastTransitionTime of the restore Pod's
+	// nvidia.com/RestoreStarted condition, which the agent sets before the
+	// member's first irreversible step. Absent means no restore start was
+	// recorded; a failed attempt may still have ended the destination.
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
-
-	// Phase is the member's progress through the restore.
 	// +optional
 	// +kubebuilder:default=Pending
 	Phase RestorePhase `json:"phase,omitempty"`
-
-	// Reason is a CamelCase word that explains the phase, such as
-	// PodIPChanged for a Failed member.
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	// +kubebuilder:validation:Pattern=`^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$`
 	Reason string `json:"reason,omitempty"`
-
-	// Message is a human-readable explanation of the phase, in at most 1024
-	// characters, so that the messages of 256 members fit in one object.
+	// Message explains the phase in at most 1024 characters.
 	// Longer explanations belong in the group's conditions.
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
@@ -217,52 +194,91 @@ type PodGroupRestoreContainerStatus struct {
 	ContainerID string `json:"containerID"`
 }
 
-// PodGroupRestoreStatus defines the observed state of PodGroupRestore. Only the
-// operator writes it.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.formationStartTime) || (has(self.formationStartTime) && self.formationStartTime == oldSelf.formationStartTime)",message="formationStartTime is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.formedTime) || (has(self.formedTime) && self.formedTime == oldSelf.formedTime)",message="formedTime is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.groupContentRef) || (has(self.groupContentRef) && self.groupContentRef == oldSelf.groupContentRef)",message="groupContentRef is write-once"
+// +kubebuilder:validation:XValidation:rule="has(self.members) == has(self.formedTime) && has(self.members) == has(self.groupContentRef)",message="members, formedTime and groupContentRef are written together, at formation"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.members) || (has(self.members) && size(self.members) == size(oldSelf.members) && oldSelf.members.all(o, self.members.exists(n, n.id == o.id)))",message="members are written once, at formation"
 type PodGroupRestoreStatus struct {
-	// Members reports each target's progress, keyed by ID. An entry names a
-	// target of spec.targets and, once written, is never removed.
+	// FormationStartTime is written once, from the operator's clock, when it
+	// first sees a recorded Pod with a node; the formation timeout counts
+	// from it.
 	// +optional
+	FormationStartTime *metav1.Time `json:"formationStartTime,omitempty"`
+	// FormedTime is written once, at formation; the restore deadline counts
+	// from it.
+	// +optional
+	FormedTime *metav1.Time `json:"formedTime,omitempty"`
+	// GroupContentRef is the PodGroupSnapshotContent that the snapshot was
+	// bound to at formation; members and ranks come from it.
+	// +optional
+	GroupContentRef *ObjectIdentity `json:"groupContentRef,omitempty"`
+	// JoinedMembers counts the declared member IDs that have a live claimed
+	// Pod while the group forms, and the fixed membership afterwards;
+	// ReleasedMembers the members in phase Released; TotalMembers the
+	// capture's members. They keep their final values once the attempt has
+	// finished, report progress, and never decide formation.
+	// +optional
+	JoinedMembers int32 `json:"joinedMembers,omitempty"`
+	// +optional
+	ReleasedMembers int32 `json:"releasedMembers,omitempty"`
+	// +optional
+	TotalMembers int32 `json:"totalMembers,omitempty"`
+	// Pods lists every Pod that matched while the attempt was unfinished, with
+	// room for duplicates and replacements; an entry is pruned once a read
+	// from the API server confirms its Pod is gone, and the operator deletes a
+	// finished attempt, or one abandoned before formationStartTime, once none
+	// is left.
+	// +optional
+	// +kubebuilder:validation:MaxItems=512
+	// +listType=map
+	// +listMapKey=uid
+	Pods []PodGroupRestorePod `json:"pods,omitempty"`
+	// Members are written once, at formation, one per declared member ID;
+	// their pins and progress keep updating.
+	// +optional
+	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=map
 	// +listMapKey=id
 	Members []PodGroupRestoreMemberStatus `json:"members,omitempty"`
-
-	// Conditions reflect the latest observations of the PodGroupRestore's
-	// state. Types: Admitted, Released, Ready, Failed.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
+// PodGroupRestore is one restore attempt of one group. The operator creates
+// it at the group's first Pod, named after its snapshot and a hash, of at
+// least 80 bits, of the snapshot's UID and the group key, with no owner
+// reference, and deletes it, once it has finished or was abandoned before
+// its formation clock started, when none of the Pods it
+// recorded exists.
+//
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:scope=Namespaced,shortName=podgrouprestore
-// +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.members) || self.status.members.all(m, self.spec.targets.exists(t, t.id == m.id))",message="status.members must name targets of spec.targets"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n, n.id == o.id)))",message="status.members entries cannot be removed"
-// +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Ready condition"
-// +kubebuilder:printcolumn:name="Reason",type="string",JSONPath=".status.conditions[?(@.type=='Failed')].reason",description="Failure reason"
-// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
-
-// PodGroupRestore restores every member of a PodGroupSnapshot into its own
-// restore Pod, as one attempt. A PodGroupSnapshot can be restored many times;
-// each PodGroupRestore is a new attempt with new restore Pods.
-//
-// No conversion: this type exists only in v1alpha1 (no other API version), so
-// it is not part of any conversion scheme.
+// +kubebuilder:printcolumn:name="Joined",type=integer,JSONPath=`.status.joinedMembers`
+// +kubebuilder:printcolumn:name="Released",type=integer,JSONPath=`.status.releasedMembers`
+// +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=`.status.totalMembers`
+// +kubebuilder:printcolumn:name="Formed",type=string,JSONPath=`.status.conditions[?(@.type=="Formed")].reason`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+// +kubebuilder:printcolumn:name="Reason",type=string,JSONPath=`.status.conditions[?(@.type=="Failed")].reason`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.formationStartTime) || (has(self.status) && has(self.status.formationStartTime))",message="status.formationStartTime cannot be removed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.formedTime) || (has(self.status) && has(self.status.formedTime) && has(self.status.groupContentRef))",message="status.formedTime and status.groupContentRef cannot be removed"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members))",message="status.members cannot be removed"
 type PodGroupRestore struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-
-	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="spec is immutable"
-	Spec   PodGroupRestoreSpec   `json:"spec"`
+	// +kubebuilder:validation:Required
+	Spec PodGroupRestoreSpec `json:"spec"`
+	// +optional
 	Status PodGroupRestoreStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true
-
 // PodGroupRestoreList contains a list of PodGroupRestore.
 type PodGroupRestoreList struct {
 	metav1.TypeMeta `json:",inline"`

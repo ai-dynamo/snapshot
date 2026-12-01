@@ -121,8 +121,8 @@ RUN mkdir -p /go-src && go mod vendor -o /go-src/vendor
 # =============================================================================
 # Stage: Coordinator builder - Build snapshot-coordinator from its own module
 # =============================================================================
-# The coordinator runs in a container of its own in the agent's Pod, from this
-# image. Its module has its own go.mod, and depends on the api module via
+# The coordinator runs in its own Pod using this image.
+# Its module has its own go.mod and depends on the api module via
 # `replace => ../api`, so the two sit side by side at /coordinator and /api,
 # from their named build contexts. It builds on go-base's toolchain image;
 # go-base, which every agent build runs, checks that GO_VERSION matches

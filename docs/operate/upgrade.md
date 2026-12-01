@@ -50,20 +50,17 @@ agent needs.
 
 ### Pod Groups
 
-With `podGroups.enabled`, the pod group coordinator runs in the agent pod, and
-rolls out with it:
+With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
+of the agent. Helm still waits for the coordinator when you use `--wait`.
+See [A Coordinator Pod Stays Unready](../troubleshooting/agent.md#a-coordinator-pod-stays-unready).
 
-- A coordinator that never becomes ready stalls the agent DaemonSet's rollout
-  after one node, since the agent pod is ready only once the coordinator is.
-  Then `helm upgrade --wait` or `--atomic` fails or rolls back. For the usual
-  causes, see
-  [An Agent Pod Stays Unready with Pod Groups Enabled](../troubleshooting/agent.md#an-agent-pod-stays-unready-with-pod-groups-enabled).
-- A pod that already holds `coordinator.port` or `coordinator.healthPort` on a
-  node keeps the whole agent pod off that node, single-pod snapshots included.
-- Changing `podGroups.enabled` or any `coordinator.*` value restarts the agent
-  pod on every node,
-  which interrupts single-pod work in flight. Change those values in a quiet
-  window.
+Values used only by the coordinator, such as `coordinator.resources` and
+`coordinator.healthPort`, roll the coordinator Pods. Switching between
+built-in and external TLS also rolls the operator. Agents with pod group
+support use `coordinator.port` and the trust settings to connect.
+
+The coordinator listens on its Pod's IP, so other services on the node can
+use the same port numbers.
 
 ## Supported Upgrades
 
@@ -93,11 +90,12 @@ kubectl logs deployment/snapshot-operator --namespace snapshot --container crd-i
 
 ```text
 Applied CRD  {"name": "podgrouprestores.nvidia.com", "action": "unchanged"}
+Applied CRD  {"name": "podgroupsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 5}
+CRDs already up to date, no changes applied  {"count": 6}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
