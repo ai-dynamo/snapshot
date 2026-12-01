@@ -34,6 +34,8 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
 	storageConfigPath := flag.String("snapshot-storage-config", "", "Path to resolved storage configuration shared with PageBroker")
+	s3AccessSettingsPath := flag.String("snapshot-s3-access-settings", "",
+		"Path to the access settings of the configured S3 store (credentials Secret, addressing, HTTP permission, CA bundle ConfigMap)")
 	artifactCleanupConfig := bindArtifactCleanupFlags(flag.CommandLine)
 	artifactCleanupS3CredentialsPath, artifactCleanupS3CABundlePath := bindArtifactCleanupS3Flags(flag.CommandLine)
 	cuInterposeConfig := bindCuInterposeFlags(flag.CommandLine)
@@ -55,7 +57,7 @@ func main() {
 	releaseName := flag.String("release-name", "",
 		"Helm release name, used to label the PageBroker S3 configuration ConfigMap this binary writes outside Helm's own apply step")
 	pageBrokerS3SettingsPath := flag.String("pagebroker-s3-settings", "",
-		"Path to the PageBroker-only S3 settings (CA file, limits) merged into the configuration ConfigMap")
+		"Path to the PageBroker-only S3 settings (addressing, CA file, HTTP permission, limits) merged into the configuration ConfigMap")
 	sourcePodSeccompProfile := flag.String("source-pod-seccomp-profile", podcontract.DefaultSeccompLocalhostProfile,
 		"Kubelet-local seccomp profile set on SnapshotJob source Pods; empty leaves the Pod template's seccomp settings unchanged")
 	flag.Parse()
@@ -63,7 +65,7 @@ func main() {
 		ctrl.Log.Error(err, "invalid pod group configuration")
 		os.Exit(1)
 	}
-	storageCfg, storeID := mustStorageConfig(*storageConfigPath)
+	storageCfg, storeID := mustStorageConfig(*storageConfigPath, *s3AccessSettingsPath)
 	if err := validateContentBinding(storeID, *bindNewContents); err != nil {
 		ctrl.Log.Error(err, "invalid content binding configuration")
 		os.Exit(1)

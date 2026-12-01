@@ -38,38 +38,44 @@ data:
       # The entire claim is used; this is not the container-local mount path.
       basePath: "/"
     {{- else }}
-    # The store as the operator sees it. The first four fields locate it and
-    # give the store ID (api/storage.S3.StoreID); the rest say how to reach
-    # it. The operator writes the ID and the connection settings into the
-    # ConfigMap PageBroker actually reads, and copies all of it into the
-    # default SnapshotStore. See operator/cmd/manager/pagebroker_storage_config.go.
+    # Raw connection fields only: the operator computes the store ID from
+    # these (api/storage.S3.StoreID) and writes it separately into the
+    # ConfigMap PageBroker actually reads. See
+    # operator/cmd/manager/pagebroker_storage_config.go.
     s3:
       endpoint: {{ required "storage.s3.endpoint is required" .Values.storage.s3.endpoint | quote }}
       region: {{ required "storage.s3.region is required" .Values.storage.s3.region | quote }}
       bucket: {{ required "storage.s3.bucket is required" .Values.storage.s3.bucket | quote }}
       prefix: {{ .Values.storage.s3.prefix | default "" | quote }}
-      {{- with .Values.storage.s3.credentialsSecretRef }}
-      credentialsSecretRef:
-        name: {{ . | quote }}
-        key: {{ $.Values.storage.s3.credentialsSecretKey | quote }}
-      {{- end }}
-      {{- with .Values.storage.s3.addressing }}
-      addressing: {{ . | quote }}
-      {{- end }}
-      {{- if .Values.storage.s3.allowHttp }}
-      allowHTTP: true
-      {{- end }}
-      {{- with .Values.storage.s3.caBundleConfigMapRef }}
-      caBundleConfigMapRef:
-        name: {{ . | quote }}
-        key: {{ $.Values.storage.s3.caBundleConfigMapKey | quote }}
-      {{- end }}
     {{- end }}
   {{- if eq .Values.storage.type "s3" }}
-  # Settings only PageBroker uses: where its CA bundle is mounted and its
-  # transfer limits. The operator merges them into the JSON file PageBroker
-  # reads; the DaemonSet sets the environment PageBroker checks them against.
+  # How the store is reached. The operator copies these settings into the
+  # default SnapshotStore.
+  s3-access.yaml: |
+    {{- $access := dict }}
+    {{- with .Values.storage.s3.credentialsSecretRef }}
+    {{- $_ := set $access "credentialsSecretRef" (dict "name" . "key" $.Values.storage.s3.credentialsSecretKey) }}
+    {{- end }}
+    {{- with .Values.storage.s3.addressing }}
+    {{- $_ := set $access "addressing" . }}
+    {{- end }}
+    {{- if .Values.storage.s3.allowHttp }}
+    {{- $_ := set $access "allowHTTP" true }}
+    {{- end }}
+    {{- with .Values.storage.s3.caBundleConfigMapRef }}
+    {{- $_ := set $access "caBundleConfigMapRef" (dict "name" . "key" $.Values.storage.s3.caBundleConfigMapKey) }}
+    {{- end }}
+    {{- toYaml $access | nindent 4 }}
+  # PageBroker-only S3 settings, none of them a store identity input. The
+  # operator merges them into the JSON file PageBroker reads; the DaemonSet
+  # sets the environment PageBroker checks them against.
   pagebroker-s3.yaml: |
+    {{- with .Values.storage.s3.addressing }}
+    addressing: {{ . | quote }}
+    {{- end }}
+    {{- if .Values.storage.s3.allowHttp }}
+    allowHttp: true
+    {{- end }}
     {{- if .Values.storage.s3.caBundleConfigMapRef }}
     caFile: {{ include "snapshot.s3CABundlePath" . | quote }}
     {{- end }}

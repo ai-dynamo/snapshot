@@ -13,12 +13,12 @@ import (
 )
 
 // pageBrokerS3Settings are the members of PageBroker's S3 configuration that
-// only PageBroker uses: the path its CA bundle is mounted at and its transfer
-// limits. The chart renders them beside storage.yaml. Addressing and the http
-// permission come from the store in storage.yaml.
+// are not store identity inputs. The chart renders them beside storage.yaml.
 type pageBrokerS3Settings struct {
-	CAFile string              `json:"caFile,omitempty"`
-	Limits *pageBrokerS3Limits `json:"limits,omitempty"`
+	Addressing string              `json:"addressing,omitempty"`
+	AllowHTTP  bool                `json:"allowHttp,omitempty"`
+	CAFile     string              `json:"caFile,omitempty"`
+	Limits     *pageBrokerS3Limits `json:"limits,omitempty"`
 }
 
 // pageBrokerS3Limits mirrors PageBroker's "limits" object. PageBroker applies
@@ -56,6 +56,11 @@ func loadPageBrokerS3Settings(path string) (pageBrokerS3Settings, error) {
 }
 
 func (s pageBrokerS3Settings) validate() error {
+	switch s.Addressing {
+	case "", "path", "virtual":
+	default:
+		return fmt.Errorf("PageBroker S3 addressing must be path or virtual, got %q", s.Addressing)
+	}
 	if s.CAFile != "" && !filepath.IsAbs(s.CAFile) {
 		return fmt.Errorf("PageBroker S3 caFile must be an absolute path, got %q", s.CAFile)
 	}
