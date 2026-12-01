@@ -18,6 +18,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -132,7 +133,7 @@ func TestRunRestoreEndsOnlyTheAttemptInTheStoppedContainer(t *testing.T) {
 func TestRunRestoreDoesNotTakeTheDeadlineForAStop(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h, run := newAttemptHarness(t, retryLimit("2"), nil)
-		putAttempts(h.w, h.pod.UID, "main", podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(50 * time.Millisecond), ContainerID: "ctr-abc"})
+		putAttempts(h.w, h.pod.UID, "main", types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(50 * time.Millisecond), ContainerID: "ctr-abc"})
 		h.w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, _ executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 			<-ctx.Done()
 			return executor.RestoreResult{}, untouched(ctx.Err())
