@@ -146,6 +146,11 @@ spec:
               readOnly: true
             - name: pagebroker
               mountPath: /pagebroker
+            {{- if include "snapshot.stagingHostPath" . }}
+            # Staging on a node tmpfs, mounted over the emptyDir's staging path.
+            - name: pagebroker-staging
+              mountPath: {{ include "snapshot.pageBrokerStagingPath" . | quote }}
+            {{- end }}
             {{- if eq .Values.storage.type "pvc" }}
             # Every agent owns direct access to the shared checkpoint store.
             - name: checkpoints
@@ -266,6 +271,11 @@ spec:
               readOnly: true
             - name: pagebroker
               mountPath: /pagebroker
+            {{- if include "snapshot.stagingHostPath" . }}
+            # Staging on a node tmpfs, mounted over the emptyDir's staging path.
+            - name: pagebroker-staging
+              mountPath: {{ include "snapshot.pageBrokerStagingPath" . | quote }}
+            {{- end }}
             {{- if eq .Values.storage.type "pvc" }}
             - name: checkpoints
               mountPath: {{ .Values.storage.pvc.basePath }}
@@ -322,6 +332,15 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ include "snapshot.stagingSizeLimit" . | quote }}
+        {{- with include "snapshot.stagingHostPath" . }}
+        # The kubelet mounts an emptyDir tmpfs with default options, so huge
+        # pages need a tmpfs the node mounts itself. Directory, not
+        # DirectoryOrCreate: staging must never land on the node's root disk.
+        - name: pagebroker-staging
+          hostPath:
+            path: {{ . | quote }}
+            type: Directory
+        {{- end }}
         {{- if .Values.seccomp.deploy }}
         # Seccomp profile ConfigMap (used by initContainer)
         - name: seccomp-profiles

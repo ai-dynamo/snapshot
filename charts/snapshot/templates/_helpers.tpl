@@ -198,6 +198,21 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- define "snapshot.pageBrokerControlPath" -}}/pagebroker/control{{- end -}}
 {{- define "snapshot.pageBrokerStagingPath" -}}/pagebroker/staging{{- end -}}
 
+{{/*
+Node directory for PageBroker staging, or empty for the emptyDir. Fails unless
+the path is absolute and normalized, so a typo cannot mount an unintended
+directory.
+*/}}
+{{- define "snapshot.stagingHostPath" -}}
+{{- $path := ((.Values.pageBroker).staging | default dict).hostPath | default "" | toString -}}
+{{- if $path -}}
+{{- if or (not (hasPrefix "/" $path)) (ne (clean $path) $path) (eq $path "/") -}}
+{{- fail (printf "pageBroker.staging.hostPath must be an absolute path to a directory, got %q" $path) -}}
+{{- end -}}
+{{- $path -}}
+{{- end -}}
+{{- end -}}
+
 {{/* Name of the ConfigMap the operator writes PageBroker's resolved S3
      configuration into (operator/cmd/manager/pagebroker_storage_config.go).
      Referenced from the DaemonSet volume, the operator Deployment's args and

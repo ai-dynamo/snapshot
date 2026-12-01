@@ -1,0 +1,71 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: PageBroker staging on a node tmpfs
+templates:
+  - templates/daemonset.yaml
+tests:
+  - it: stages in the emptyDir by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker-staging")]
+      - notExists:
+          path: spec.template.spec.containers[?(@.name=="agent")].volumeMounts[?(@.name=="pagebroker-staging")]
+      - notExists:
+          path: spec.template.spec.containers[?(@.name=="pagebroker")].volumeMounts[?(@.name=="pagebroker-staging")]
+
+  - it: mounts the node directory over the staging path in both containers
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker-staging")].hostPath
+          value:
+            path: /mnt/snapshot-staging
+            type: Directory
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="agent")].volumeMounts[?(@.name=="pagebroker-staging")].mountPath
+          value: /pagebroker/staging
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="pagebroker")].volumeMounts[?(@.name=="pagebroker-staging")].mountPath
+          value: /pagebroker/staging
+      # The control socket stays in the emptyDir.
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker")].emptyDir.medium
+          value: Memory
+
+  - it: keeps sizeLimit as the staging budget source with a node directory
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker")].emptyDir.sizeLimit
+          value: 56Gi
+
+  - it: is unaffected when pageBroker.staging is explicitly null
+    set:
+      pageBroker.staging: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker-staging")]
+
+  - it: rejects a relative path
+    set:
+      pageBroker.staging.hostPath: mnt/staging
+    asserts:
+      - failedTemplate:
+          errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "mnt/staging"'
+
+  - it: rejects a path that is not normalized
+    set:
+      pageBroker.staging.hostPath: /mnt/../etc
+    asserts:
+      - failedTemplate:
+          errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "/mnt/../etc"'
+
+  - it: rejects the root directory
+    set:
+      pageBroker.staging.hostPath: /
+    asserts:
+      - failedTemplate:
+          errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "/"'

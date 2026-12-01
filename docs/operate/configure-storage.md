@@ -611,6 +611,41 @@ and it has no way to know the size of a snapshot before CRIU writes it. The head
 of the agent. Leaving `sizeLimit` missing, null, or empty falls back to the
 chart's `56Gi` default, not the node's allocatable memory.
 
+### Stage on a Node tmpfs
+
+The kubelet mounts the staging `emptyDir` with default tmpfs options, so it uses
+the kernel's default page size unless
+`/sys/kernel/mm/transparent_hugepage/shmem_enabled` is `force` on the node. A
+staged S3 restore of a large snapshot writes and frees every page of it, and
+on 4 KiB pages that is much slower than on 2 MiB transparent huge pages. To
+stage on huge pages, mount a tmpfs on each node yourself and set
+`pageBroker.staging.hostPath` to its path:
+
+```bash
+# On every node that runs the agent, for example in the node's boot config.
+mkdir -p /mnt/snapshot-staging
+mount -t tmpfs -o size=200G,huge=always,mode=0700 tmpfs /mnt/snapshot-staging
+```
+
+```bash
+helm upgrade snapshot ... \
+  --set pageBroker.staging.hostPath=/mnt/snapshot-staging \
+  --set pageBroker.staging.sizeLimit=200Gi
+```
+
+The chart mounts that directory at the staging path in the agent and PageBroker
+containers, in place of the `emptyDir`'s staging directory. The control socket
+stays in the `emptyDir`. The volume type is `Directory`, so on a node without
+the directory the agent Pod stays in `ContainerCreating`, rather than staging on
+the node's root disk.
+
+The kubelet no longer bounds this volume, so the tmpfs `size=` is the cap from
+[Why the Staging Volume Needs a Cap](#why-the-staging-volume-needs-a-cap). Mount
+it no larger than the `sizeLimit` the chart renders after
+[How the Cap Is Chosen](#how-the-cap-is-chosen). Its pages are still charged to
+the container that writes them. `pageBroker.staging.sizeLimit` still sets the
+default S3 `stagingBytes`, so keep it equal to the tmpfs size.
+
 ### Upgrade from a Chart Without PageBroker
 
 When upgrading from a chart that shipped without PageBroker, do not use
