@@ -185,7 +185,10 @@ func TestParseRestoreComplete(t *testing.T) {
 }
 
 func TestIsReservedControlFile(t *testing.T) {
-	for _, name := range []string{RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RestoreProxyBinaryName, CUDAJobFileName} {
+	reserved := []string{
+		RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RestoreProxyBinaryName, CUDAJobFileName,
+	}
+	for _, name := range reserved {
 		if !IsReservedControlFile(name) {
 			t.Errorf("IsReservedControlFile(%q) = false, want true", name)
 		}

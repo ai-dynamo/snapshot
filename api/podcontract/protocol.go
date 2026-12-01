@@ -126,9 +126,9 @@ func IsReservedControlFile(name string) bool {
 }
 
 // Exit codes reserved by the restore proxy. Every other code is the restored
-// workload's own, or 128 plus the signal number that killed it. After a cold
-// start (see ColdStartFile) the proxy has become the container's own command,
-// so its code is that command's own.
+// workload's own, or SignalExitCodeBase plus the signal that killed it. After
+// a cold start (see ColdStartFile) the proxy has become the container's own
+// command, so its code is that command's own.
 const (
 	// RestoreNotRepeatableExitCode means this Pod's one restore is spent: the
 	// proxy found RestoreCompleteFile or RestoreFailedFile at start, left by an
@@ -147,6 +147,10 @@ const (
 	// ColdStartExecFailedExitCode means a cold start was requested and the
 	// container's command could not run.
 	ColdStartExecFailedExitCode = 126
+
+	// SignalExitCodeBase plus a signal's number is the exit code of a process
+	// that signal ended, as a shell reports it.
+	SignalExitCodeBase = 128
 )
 
 // RestoreComplete is the content of RestoreCompleteFile.
