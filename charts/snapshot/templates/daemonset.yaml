@@ -88,7 +88,11 @@ spec:
       {{- end }}
       {{- $stagingHostPath := include "snapshot.stagingHostPath" . }}
       {{- if or .Values.seccomp.deploy $stagingHostPath }}
-      {{- $initContainer := .Values.daemonset.initContainer | default dict }}
+      {{- $initContainer := .Values.daemonset.initContainer }}
+      {{- if not $initContainer }}
+      {{- /* A null daemonset.initContainer keeps the values.yaml defaults; keep these in step with them. */}}
+      {{- $initContainer = dict "resources" (dict "limits" (dict "cpu" "100m" "memory" "64Mi") "requests" (dict "cpu" "10m" "memory" "16Mi")) }}
+      {{- end }}
       {{- $initImage := $initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
       initContainers:
       {{- if .Values.seccomp.deploy }}

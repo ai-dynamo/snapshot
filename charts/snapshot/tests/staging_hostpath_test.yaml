@@ -152,3 +152,48 @@ tests:
       - equal:
           path: spec.template.spec.initContainers[?(@.name=="check-staging")].imagePullPolicy
           value: IfNotPresent
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].resources
+          value: &initResources
+            limits:
+              cpu: 100m
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="deploy-seccomp")].resources
+          value: *initResources
+
+  # The null fallback above copies these defaults, so this fails if they drift.
+  - it: gives the init containers the values.yaml resources by default
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].resources
+          value:
+            limits:
+              cpu: 100m
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
+
+  - it: keeps an explicit initContainer resources override
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      daemonset.initContainer.resources:
+        limits:
+          memory: 32Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].resources
+          # Helm merges the override with the defaults.
+          value:
+            limits:
+              cpu: 100m
+              memory: 32Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
