@@ -13,10 +13,10 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// RestoreRetryLimitAnnotation overrides the node agent's restore.retryLimit
-// for one restore Pod: how many more attempts a destination container gets
-// after its first restore attempt fails. Its value is a non-negative
-// integer, and 0 means one attempt.
+// RestoreRetryLimitAnnotation overrides the node agent's
+// restore.defaultRetryLimit for one restore Pod: how many more attempts a
+// destination container gets after its first restore attempt fails. Its value
+// is a non-negative integer, and 0 means one attempt.
 const RestoreRetryLimitAnnotation = "nvidia.com/restore-retry-limit"
 
 // RestoreRetryLimitFromAnnotations returns the retry limit a restore Pod sets.
