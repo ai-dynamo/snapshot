@@ -68,7 +68,39 @@ func (w *NodeController) captureMemberOf(ctx context.Context, content *snapshotv
 	if snapshot.UID == "" {
 		return nil, invalidMember("group member content %s has no PodSnapshot UID", content.Name)
 	}
-	key := client.ObjectKey{Namespace: snapshot.Namespace, Name: ref.Name}
+	groupContent := &snapshotv1alpha1.PodGroupSnapshotContent{}
+	contentKey := client.ObjectKey{Name: ref.Name}
+	if err := w.client.Get(ctx, contentKey, groupContent); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, invalidMember("PodGroupSnapshotContent %s is gone", ref.Name)
+		}
+		return nil, fmt.Errorf("read PodGroupSnapshotContent %s: %w", ref.Name, err)
+	}
+	if groupContent.UID != ref.UID {
+		return nil, invalidMember("PodGroupSnapshotContent %s has UID %s, not %s", ref.Name, groupContent.UID, ref.UID)
+	}
+	if !slices.ContainsFunc(groupContent.Spec.Members, func(m snapshotv1alpha1.PodGroupSnapshotContentMember) bool {
+		return m.ID == ref.MemberID
+	}) {
+		return nil, invalidMember("PodGroupSnapshotContent %s has no member %q", ref.Name, ref.MemberID)
+	}
+
+	child := &snapshotv1alpha1.PodSnapshot{}
+	childKey := client.ObjectKey{Namespace: snapshot.Namespace, Name: snapshot.Name}
+	if err := w.client.Get(ctx, childKey, child); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, invalidMember("PodSnapshot %s is gone", childKey)
+		}
+		return nil, fmt.Errorf("read PodSnapshot %s: %w", childKey, err)
+	}
+	if child.UID != snapshot.UID {
+		return nil, invalidMember("PodSnapshot %s has UID %s, not %s", childKey, child.UID, snapshot.UID)
+	}
+	owner := metav1.GetControllerOf(child)
+	if owner == nil || owner.APIVersion != snapshotv1alpha1.GroupVersion.String() || owner.Kind != snapshotv1alpha1.KindPodGroupSnapshot {
+		return nil, invalidMember("PodSnapshot %s has no PodGroupSnapshot controller", childKey)
+	}
+	key := client.ObjectKey{Namespace: snapshot.Namespace, Name: owner.Name}
 	podGroup := &snapshotv1alpha1.PodGroupSnapshot{}
 	if err := w.client.Get(ctx, key, podGroup); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -76,8 +108,11 @@ func (w *NodeController) captureMemberOf(ctx context.Context, content *snapshotv
 		}
 		return nil, fmt.Errorf("read PodGroupSnapshot %s: %w", key, err)
 	}
-	if podGroup.UID != ref.UID {
-		return nil, invalidMember("PodGroupSnapshot %s has UID %s, not %s", key, podGroup.UID, ref.UID)
+	if podGroup.UID != owner.UID {
+		return nil, invalidMember("PodGroupSnapshot %s has UID %s, not %s", key, podGroup.UID, owner.UID)
+	}
+	if bound := podGroup.Status.BoundGroupContentRef; bound == nil || bound.Name != ref.Name || bound.UID != ref.UID {
+		return nil, invalidMember("PodGroupSnapshot %s is not bound to PodGroupSnapshotContent %s (UID %s)", key, ref.Name, ref.UID)
 	}
 	rank := slices.IndexFunc(podGroup.Spec.Members, func(m snapshotv1alpha1.PodGroupSnapshotMember) bool {
 		return m.ID == ref.MemberID
@@ -85,13 +120,8 @@ func (w *NodeController) captureMemberOf(ctx context.Context, content *snapshotv
 	if rank < 0 {
 		return nil, invalidMember("PodGroupSnapshot %s has no member %q", key, ref.MemberID)
 	}
-	source, captured := podGroup.Spec.Members[rank].Source.PodRef, content.Spec.Source.PodRef
-	if source.Name != captured.Name || source.UID != captured.UID || !slices.Equal(source.Containers, captured.Containers) {
-		return nil, invalidMember("member %q of PodGroupSnapshot %s has source Pod %s (uid %s), not %s (uid %s), or different containers",
-			ref.MemberID, key, source.Name, source.UID, captured.Name, captured.UID)
-	}
 	member := &captureMember{
-		group: key, attempt: ref.UID, id: ref.MemberID,
+		group: key, attempt: podGroup.UID, id: ref.MemberID,
 		deadline: podGroup.CreationTimestamp.Add(time.Duration(podGroup.Spec.DeadlineSeconds) * time.Second),
 	}
 	i := slices.IndexFunc(podGroup.Status.Members, func(m snapshotv1alpha1.PodGroupSnapshotMemberStatus) bool {
@@ -104,6 +134,11 @@ func (w *NodeController) captureMemberOf(ctx context.Context, content *snapshotv
 	if pin.Name != snapshot.Name || pin.UID != snapshot.UID {
 		return nil, invalidMember("member %q of PodGroupSnapshot %s pins PodSnapshot %s (uid %s), not %s (uid %s)",
 			ref.MemberID, key, pin.Name, pin.UID, snapshot.Name, snapshot.UID)
+	}
+	if !snapshotv1alpha1.PodGroupMemberSourceMatches(
+		podGroup.Spec.Members[rank].Source.PodRef, podGroup.Status.Members[i].SourcePod, content.Spec.Source.PodRef,
+	) {
+		return nil, invalidMember("member %q of PodGroupSnapshot %s does not match the recorded source Pod", ref.MemberID, key)
 	}
 	member.pinned = true
 	return member, nil
@@ -137,8 +172,8 @@ func (w *NodeController) captureSessionNode(m *captureMember) group.SessionNode 
 		}
 		rankZero := podGroup.Spec.Members[0].ID
 		for _, status := range podGroup.Status.Members {
-			if status.ID == rankZero {
-				return status.NodeName, nil
+			if status.ID == rankZero && status.SourcePod != nil {
+				return status.SourcePod.NodeName, nil
 			}
 		}
 		return "", nil
@@ -220,9 +255,9 @@ func contentStarted(content *snapshotv1alpha1.PodSnapshotContent) bool {
 // so a member that runs out of time fails as the group does.
 //
 // There is no second attempt: the session is single-use, and a member that
-// fails fails the attempt for every member. Repeats of the dump against the
-// suspended workload still spend the capture's retry budget. On success the
-// member leaves the attempt off the queue worker.
+// fails fails the attempt for every member. A failed dump can leave
+// peer connections inconsistent, so the dump gets one attempt regardless of
+// the configured retry limit. On success the member leaves off the queue worker.
 //
 // A failed member reports its own reason, or the attempt's when it failed
 // because the attempt ended. A member that never started is left as Snapshot
@@ -261,7 +296,6 @@ func (w *NodeController) runGroupCheckpoint(
 	if content.Spec.Storage != nil {
 		storeID = content.Spec.Storage.StoreID
 	}
-	budget := w.config.Checkpoint.ResolveRetryLimit()
 	artifact, err := w.checkpointFn(captureCtx, CheckpointParams{
 		Pod:                  pod,
 		ContainerName:        containerName,
@@ -272,13 +306,7 @@ func (w *NodeController) runGroupCheckpoint(
 		StartedAt:            time.Now(),
 		CuInterposeRequested: cuInterposeRequested,
 		StoreID:              storeID,
-		DumpRetriesRemaining: budget,
-		DumpWorthRepeating:   w.dumpWorthRepeating(ctx, containerPID),
-		OnDumpRepeat: func(repeat int, dumpErr error) {
-			refined, _ := w.refineFullStaging(ctx, classifyCaptureFailure(dumpErr), dumpErr, containerPID)
-			w.reportAttemptFailed(ctx, logger, pod, refined.reason, repeat, budget, dumpErr)
-		},
-		Group: g,
+		Group:                g,
 		Committed: func(ctx context.Context) error {
 			if err := w.recordCaptureStarted(ctx, content); err != nil {
 				return err

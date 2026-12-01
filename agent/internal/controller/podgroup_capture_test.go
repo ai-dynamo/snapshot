@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -45,10 +46,11 @@ const captureGroupUID = types.UID("capture-group-uid")
 // captureGroup is a PodGroupSnapshot of two members, leader and worker, each
 // with its PodSnapshot, its content on node-a and its source Pod.
 type captureGroup struct {
-	group    *snapshotv1alpha1.PodGroupSnapshot
-	snaps    []*snapshotv1alpha1.PodSnapshot
-	contents []*snapshotv1alpha1.PodSnapshotContent
-	pods     []*corev1.Pod
+	group        *snapshotv1alpha1.PodGroupSnapshot
+	groupContent *snapshotv1alpha1.PodGroupSnapshotContent
+	snaps        []*snapshotv1alpha1.PodSnapshot
+	contents     []*snapshotv1alpha1.PodSnapshotContent
+	pods         []*corev1.Pod
 }
 
 var captureMemberIDs = []string{"leader", "worker"}
@@ -59,14 +61,24 @@ func newCaptureGroup() *captureGroup {
 			CreationTimestamp: metav1.Now()},
 		Spec: snapshotv1alpha1.PodGroupSnapshotSpec{DeadlineSeconds: 600},
 	}}
+	g.groupContent = &snapshotv1alpha1.PodGroupSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "group-content", UID: "group-content-uid"},
+	}
+	groupContentRef := snapshotv1alpha1.ObjectIdentity{Name: g.groupContent.Name, UID: g.groupContent.UID}
+	g.group.Status.BoundGroupContentRef = &groupContentRef
 	for rank, id := range captureMemberIDs {
+		g.groupContent.Spec.Members = append(g.groupContent.Spec.Members, snapshotv1alpha1.PodGroupSnapshotContentMember{ID: id})
 		podName := fmt.Sprintf("worker-%d", rank)
 		podUID := types.UID(podName + "-uid")
 		g.group.Spec.Members = append(g.group.Spec.Members, snapshotv1alpha1.PodGroupSnapshotMember{
 			ID: id, Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}},
 		})
 		g.group.Status.Members = append(g.group.Status.Members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-			ID: id, Rank: int32(rank), NodeName: "node-a",
+			ID: id, Rank: int32(rank),
+			SourcePod: &snapshotv1alpha1.PodGroupMemberSourcePod{
+				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: podName, UID: podUID},
+				NodeName:       "node-a",
+			},
 		})
 		snap := &snapshotv1alpha1.PodSnapshot{ObjectMeta: metav1.ObjectMeta{
 			Name: "pair-" + id, Namespace: "inference", UID: types.UID("pair-" + id + "-uid"),
@@ -74,7 +86,7 @@ func newCaptureGroup() *captureGroup {
 				snapshotv1alpha1.GroupVersion.WithKind(snapshotv1alpha1.KindPodGroupSnapshot))},
 		}}
 		snap.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
-			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: g.group.Name, UID: g.group.UID},
+			ObjectIdentity: groupContentRef,
 			MemberID:       id,
 		}
 		g.group.Status.Members[rank].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: snap.Name, UID: snap.UID}
@@ -94,7 +106,7 @@ func newCaptureGroup() *captureGroup {
 }
 
 func (g *captureGroup) objects() []client.Object {
-	objs := []client.Object{g.group}
+	objs := []client.Object{g.group, g.groupContent}
 	for i := range g.snaps {
 		objs = append(objs, g.snaps[i], g.contents[i], g.pods[i])
 	}
@@ -306,6 +318,25 @@ func TestGroupCheckpointOfTwoMembersThroughTheirSession(t *testing.T) {
 		"worker admitted, started recorded: false", "worker committed, started recorded: true", "worker dumped",
 	}, executor.steps(), "Started is written between the admitted barrier and the member's next step")
 	assert.Empty(t, k.list())
+}
+
+func TestGroupCheckpointDoesNotRetryAFailedDump(t *testing.T) {
+	g := newCaptureGroup()
+	g.contents[0].Spec.CheckpointRetryLimit = ptr.To(int32(3))
+	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
+	calls := 0
+	w, _ := groupCaptureController(t, srv, g, func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		calls++
+		assert.Zero(t, params.DumpRetriesRemaining)
+		return nil, errors.New("dump failed")
+	}, nil)
+	w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
+
+	require.NoError(t, w.reconcileCapture(within(t), g.contents[0].Name))
+	failed := condition(getContent(t, w, g.contents[0].Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Contains(t, failed.Message, "dump failed")
+	assert.Equal(t, 1, calls)
 }
 
 func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
@@ -679,14 +710,7 @@ func TestGroupCheckpointIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 func TestCaptureMemberOf(t *testing.T) {
 	t.Run("a registered member", func(t *testing.T) {
 		g := newCaptureGroup()
-		w, _ := groupCaptureController(t, nil, g, nil, &interceptor.Funcs{
-			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, readsSnapshot := obj.(*snapshotv1alpha1.PodSnapshot); readsSnapshot {
-					t.Fatal("recognition read a PodSnapshot")
-				}
-				return c.Get(ctx, key, obj, opts...)
-			},
-		})
+		w, _ := groupCaptureController(t, nil, g, nil, nil)
 		member, err := w.captureMemberOf(within(t), g.contents[1])
 		require.NoError(t, err)
 		require.NotNil(t, member)
@@ -716,35 +740,27 @@ func TestCaptureMemberOf(t *testing.T) {
 		assert.Zero(t, reads)
 	})
 
-	for _, metadata := range []string{"removed", "changed"} {
-		t.Run("child metadata "+metadata+" does not affect recognition", func(t *testing.T) {
-			g := newCaptureGroup()
-			g.snaps[0].Labels, g.snaps[0].OwnerReferences = nil, nil
-			if metadata == "changed" {
-				g.snaps[0].Labels = map[string]string{
-					"nvidia.com/snapshot-podgroup":        "another",
-					"nvidia.com/snapshot-podgroup-member": "stranger",
-				}
-				g.snaps[0].OwnerReferences = []metav1.OwnerReference{{
-					APIVersion: snapshotv1alpha1.GroupVersion.String(), Kind: snapshotv1alpha1.KindPodGroupSnapshot,
-					Name: "another", UID: "another-uid",
-				}}
-			}
-			w, _ := groupCaptureController(t, nil, g, nil, nil)
-			member, err := w.captureMemberOf(within(t), g.contents[0])
-			require.NoError(t, err)
-			require.NotNil(t, member)
-			assert.True(t, member.pinned)
-			assert.Equal(t, captureGroupUID, member.attempt)
-			assert.Equal(t, captureMemberIDs[0], member.id)
-		})
-	}
+	t.Run("rank zero has no recorded source", func(t *testing.T) {
+		g := newCaptureGroup()
+		g.group.Status.Members[0].SourcePod = nil
+		w, _ := groupCaptureController(t, nil, g, nil, nil)
+		member, err := w.captureMemberOf(within(t), g.contents[1])
+		require.NoError(t, err)
+		require.NotNil(t, member)
+		node, err := w.captureSessionNode(member)(within(t))
+		require.NoError(t, err)
+		assert.Empty(t, node)
+	})
 
 	for name, tc := range map[string]struct {
 		modify func(*captureGroup)
 		off    bool
 		want   string
 	}{
+		"replaced group content":              {modify: func(g *captureGroup) { g.groupContent.UID = "replacement" }, want: "has UID replacement"},
+		"bound to another group content UID":  {modify: func(g *captureGroup) { g.group.Status.BoundGroupContentRef.UID = "replacement" }, want: "is not bound"},
+		"recorded another source UID":         {modify: func(g *captureGroup) { g.group.Status.Members[0].SourcePod.UID = "replacement" }, want: "recorded source Pod"},
+		"unowned child":                       {modify: func(g *captureGroup) { g.snaps[0].OwnerReferences = nil }, want: "has no PodGroupSnapshot controller"},
 		"pod groups off":                      {off: true, want: "pod groups are off"},
 		"missing group":                       {modify: func(g *captureGroup) { g.group.Name = "elsewhere" }, want: "is gone"},
 		"replaced group":                      {modify: func(g *captureGroup) { g.group.UID = "replacement" }, want: "has UID replacement"},
