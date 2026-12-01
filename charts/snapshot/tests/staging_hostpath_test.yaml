@@ -130,3 +130,25 @@ tests:
       - equal:
           path: spec.template.spec.initContainers[?(@.name=="check-staging")].env[1].value
           value: "214748364800"
+
+  # The init image is read only when an init container renders, so a null
+  # initContainer still renders with seccomp off, as it does without this value.
+  - it: renders with a null initContainer and no init containers
+    set:
+      seccomp.deploy: false
+      daemonset.initContainer: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  - it: uses the default init image with a null initContainer
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      daemonset.initContainer: null
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].image
+          value: busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].imagePullPolicy
+          value: IfNotPresent

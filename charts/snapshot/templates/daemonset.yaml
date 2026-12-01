@@ -86,11 +86,11 @@ spec:
       # when empty, for nodes where that runtime is containerd's default.
       runtimeClassName: {{ . | quote }}
       {{- end }}
-      {{- $initImage := .Values.daemonset.initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
       {{- $stagingHostPath := include "snapshot.stagingHostPath" . }}
       {{- if or .Values.seccomp.deploy $stagingHostPath }}
+      {{- $initContainer := .Values.daemonset.initContainer | default dict }}
+      {{- $initImage := $initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
       initContainers:
-      {{- end }}
       {{- if .Values.seccomp.deploy }}
         # Deploy seccomp profile to host before starting the agent
         # This profile blocks io_uring syscalls that CRIU doesn't support
@@ -98,8 +98,8 @@ spec:
           image: {{ $initImage }}
           # A digest cannot move, so re-pulling it every start is wasted work;
           # anything else can, so keep pulling.
-          imagePullPolicy: {{ .Values.daemonset.initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
-          {{- with .Values.daemonset.initContainer.resources }}
+          imagePullPolicy: {{ $initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
+          {{- with $initContainer.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -125,8 +125,8 @@ spec:
         # kubelet retries this container, and a retry sees a tmpfs mounted since.
         - name: check-staging
           image: {{ $initImage }}
-          imagePullPolicy: {{ .Values.daemonset.initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
-          {{- with .Values.daemonset.initContainer.resources }}
+          imagePullPolicy: {{ $initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
+          {{- with $initContainer.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -155,6 +155,7 @@ spec:
             - name: pagebroker-staging
               mountPath: /staging
               readOnly: true
+      {{- end }}
       {{- end }}
       containers:
         - name: agent
