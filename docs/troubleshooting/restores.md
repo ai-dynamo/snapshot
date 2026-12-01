@@ -35,10 +35,10 @@ backing store can differ; only the path inside the container has to match.
 
 ## A Group Restore Pod Stays at `GroupPending`
 
-The restore Pod's `PodGroupRestore` has not pinned it yet. The operator pins
-every target at once, after each target is scheduled and its destination
-container has an ID. Check the `PodGroupRestore`'s `Admitted` condition for
-the target it waits on:
+Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
+group and member labels that its declaration names. Once the operator creates
+a `PodGroupRestore`, its `Formed` condition says what the group is waiting for.
+A formed group can still wait for the operator to pin its destinations.
 
 ```bash
 kubectl get podgrouprestore <name> -n <ns> -o jsonpath='{.status.conditions}'
@@ -52,20 +52,24 @@ message of `nvidia.com/Restored` for a reason of the member's own:
 
 | Reason | Cause | What to do |
 | --- | --- | --- |
-| `PodIPChanged` | The Pod, its destination container, or its IP is not the one the operator pinned, for example after a container restart | Create new gated Pods and a new `PodGroupRestore` |
-| `CoordinatorUnreachable` | The node agent could not join the group's attempt. The agent's log shows what it waited for | Check that the agent Pod on the rank-0 member's node is Ready |
+| `PodIPChanged` | The Pod, its destination container, or its IP is not the one the operator pinned, for example after a container restart | Retire the replica and create new restore Pods |
+| `CoordinatorUnreachable` | The node agent could not join the group's attempt. The agent's log shows what it waited for | Check that the coordinator Pod on the rank-0 member's node is Ready |
 
-A target that fails before the restore starts is left as Snapshot found it,
-and its peers fail with `Refused`. A claimed Pod serves one restore only, so
-create new targets to try again.
+The agent ends the failed attempt's claimed destinations that have yet to
+be released. Retire the whole replica before retrying, including any
+released members that are still running.
 
 ## A Group Restore Pod Fails After the Agent Restarted
 
 The node agent restarted after it set `nvidia.com/RestoreStarted` and before
 it wrote `restore-complete`. The restore may have run partway, so the agent
 fails the member and never restores into the Pod again. The
-`nvidia.com/Restored` message says so. Create new targets and a new
-`PodGroupRestore`.
+`nvidia.com/Restored` message says so. Retire the replica and create new restore
+Pods. The operator creates the next attempt.
+
+A standalone restore of a group member is refused before CRIU with
+`RestoreIncompatible`. The `nvidia.com/Restored` message identifies the group
+content and member. Restore it with its group.
 
 ## Restore Fails at a Step
 
@@ -104,13 +108,12 @@ Re-take the checkpoint with the agent version that will restore it.
 The artifact's content UID and container name must match what the restore
 annotation asked for, and a GPU checkpoint taken through PageBroker
 CustomStorage can only be restored on a node whose agent has CustomStorage
-available. A checkpoint of a pod group's member restores only with its group.
+available.
 
 **Likely causes:**
 
 - The restore mapping names a container that was not the one checkpointed
 - The restore pod landed on a node without CustomStorage support
-- The checkpoint was captured as a member of a pod group, and the restore pod restores it on its own
 
 Check the container mapping on the restore pod against the `PodSnapshot`, and
 the node's agent configuration.

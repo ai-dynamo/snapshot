@@ -276,6 +276,24 @@ The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's
 `resourceVersion`. A claimed Pod serves one restore attempt.
 
+On nodes with the restore proxy, the runtime callback uses the Pod's
+declaration to choose the destination and makes the proxy its PID 1. This
+can happen before the operator claims the Pod. If the callback cannot resolve
+the destination, kubelet retries container creation.
+
+The agent reports `Restored=False` with `GroupPending` while the Pod waits
+for its claim, formation, or pins. It restores a formed member only into
+the pinned Pod and destination container, on the pinned node and primary IP.
+Before it changes the workload, the agent sets `nvidia.com/RestoreStarted`.
+After release it writes the attempt UID in `restore-complete` under `attempt`.
+
+The agent reports a group failure reason in `nvidia.com/GroupRestoreFailed`.
+If the attempt failed or the API server confirms it is gone, the agent ends
+each destination on its node that still carries the attempt's claim.
+A destination with a matching release marker keeps running. The same cleanup
+applies to a claimed Pod outside the formed membership. The workload
+controller retires the replica and creates new Pods to retry.
+
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
 - Let each destination start independently. An init container that waits for
@@ -286,5 +304,3 @@ The operator validates each Pod before it claims it. The claim writes only
   on older agents.
 - Use `podcontract.ClassifyRestoreOutcome` to read progress. `GroupPending`,
   `SnapshotPending`, and `ContentPending` classify as `Pending`.
-- A group member's `restore-complete` contains the attempt UID under `attempt`.
-  The agent uses it to confirm that this attempt released the destination.
