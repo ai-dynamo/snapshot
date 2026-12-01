@@ -86,11 +86,14 @@ spec:
       # when empty, for nodes where that runtime is containerd's default.
       runtimeClassName: {{ . | quote }}
       {{- end }}
-      {{- if .Values.seccomp.deploy }}
+      {{- $initImage := .Values.daemonset.initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
+      {{- $stagingHostPath := include "snapshot.stagingHostPath" . }}
+      {{- if or .Values.seccomp.deploy $stagingHostPath }}
       initContainers:
+      {{- end }}
+      {{- if .Values.seccomp.deploy }}
         # Deploy seccomp profile to host before starting the agent
         # This profile blocks io_uring syscalls that CRIU doesn't support
-        {{- $initImage := .Values.daemonset.initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
         - name: deploy-seccomp
           image: {{ $initImage }}
           # A digest cannot move, so re-pulling it every start is wasted work;
@@ -113,6 +116,45 @@ spec:
               readOnly: true
             - name: host-seccomp
               mountPath: /host-seccomp
+      {{- end }}
+      {{- if $stagingHostPath }}
+        # Staging on a node directory is bounded only if that directory is a
+        # tmpfs no larger than the staging cap. A container binds the mount it
+        # finds when it is created, so the agent and PageBroker must not start
+        # before the tmpfs is there. Failing here keeps them from starting; the
+        # kubelet retries this container, and a retry sees a tmpfs mounted since.
+        - name: check-staging
+          image: {{ $initImage }}
+          imagePullPolicy: {{ .Values.daemonset.initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
+          {{- with .Values.daemonset.initContainer.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: STAGING_HOST_PATH
+              value: {{ $stagingHostPath | quote }}
+            - name: STAGING_CAP_BYTES
+              value: {{ include "snapshot.stagingCapBytes" . | quote }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              type=$(stat -f -c %T /staging)
+              if [ "$type" != tmpfs ]; then
+                echo "pageBroker.staging.hostPath $STAGING_HOST_PATH is on $type, not a tmpfs. Mount a tmpfs there; this check retries until it is." >&2
+                exit 1
+              fi
+              size=$(( $(stat -f -c %b /staging) * $(stat -f -c %S /staging) ))
+              if [ "$size" -gt "$STAGING_CAP_BYTES" ]; then
+                echo "The tmpfs at $STAGING_HOST_PATH holds $size bytes, more than the staging cap of $STAGING_CAP_BYTES bytes. Mount it no larger than the cap, or raise the cap as in Size the Staging Volume." >&2
+                exit 1
+              fi
+              echo "Staging on the tmpfs at $STAGING_HOST_PATH, $size bytes"
+          volumeMounts:
+            - name: pagebroker-staging
+              mountPath: /staging
+              readOnly: true
       {{- end }}
       containers:
         - name: agent

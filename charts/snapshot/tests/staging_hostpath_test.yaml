@@ -69,3 +69,64 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "/"'
+
+  - it: adds no staging check without a node directory
+    set:
+      seccomp.deploy: false
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  - it: checks the node directory before the agent and PageBroker start
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].volumeMounts
+          value:
+            - name: pagebroker-staging
+              mountPath: /staging
+              readOnly: true
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].env
+          value:
+            - name: STAGING_HOST_PATH
+              value: /mnt/snapshot-staging
+            - name: STAGING_CAP_BYTES
+              value: "60129542144" # the 56Gi default
+      # The seccomp init container still comes first.
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: deploy-seccomp
+
+  - it: checks the node directory without the seccomp init container
+    set:
+      seccomp.deploy: false
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: check-staging
+
+  # The check uses the cap the chart renders, not the configured sizeLimit.
+  - it: checks against the lowered cap when a memory limit is smaller
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      pageBroker.staging.sizeLimit: 200Gi
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].env[1].value
+          value: "60129542144" # 64Gi agent limit less 8Gi
+
+  - it: checks against the configured cap when both limits leave headroom
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 224Gi
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].env[1].value
+          value: "214748364800"
