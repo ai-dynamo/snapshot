@@ -137,11 +137,10 @@ func Run(ctx context.Context, cfg Config) (err error) {
 
 // newManager returns the manager the coordinator runs in. Every node's
 // coordinator serves its own sessions, so there is no leader election, and the
-// group resources live in their owners' namespaces, so the cache is
-// cluster-wide. The cache reads only the kinds whose informers have started,
-// the group kinds, which NewAttempts indexes and which the ServiceAccount may
-// list. The manager opens no port: Run serves the health endpoint itself, from
-// before the manager starts.
+// group resources span namespaces, so the cache is cluster-wide. The cache
+// reads only the group kinds whose informers NewAttempts registers. The
+// ServiceAccount can list those kinds. The manager opens no port. Run serves
+// the health endpoint before the manager starts.
 func newManager(cfg Config) (manager.Manager, error) {
 	scheme := runtime.NewScheme()
 	if err := v1alpha1.AddToScheme(scheme); err != nil {

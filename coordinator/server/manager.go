@@ -37,7 +37,7 @@ type Spec struct {
 	// accepts and ranks covering 0 to len(Members)-1, in any order.
 	Members []session.Member
 
-	// Deadline bounds the whole attempt, counted from the resource's creation.
+	// Deadline is the absolute time the caller sets for the attempt to end.
 	Deadline time.Time
 }
 

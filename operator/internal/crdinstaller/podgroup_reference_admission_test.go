@@ -5,7 +5,11 @@
 
 package crdinstaller_test
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
 
 func TestPodGroupReferenceNamesAdmission(t *testing.T) {
 	cl := startPodGroupEnv(t)
@@ -23,19 +27,24 @@ func TestPodGroupReferenceNamesAdmission(t *testing.T) {
 			{"dotted", "group.example", true},
 		} {
 			t.Run(field+"-"+tc.name, func(t *testing.T) {
-				restore := newPodGroupRestore("reference-"+field+"-"+tc.name, 1)
-				path := "spec.snapshotRef.name"
+				restore := newPodGroupRestore("reference-" + field + "-" + tc.name)
 				if field == "snapshot" {
 					restore.Spec.SnapshotRef.Name = tc.value
-				} else {
-					restore.Spec.Targets[0].PodRef.Name = tc.value
-					path = "spec.targets[0].podRef.name"
+					refusal := ""
+					if !tc.valid {
+						refusal = "spec.snapshotRef.name"
+					}
+					requireAdmission(t, cl.Create(t.Context(), restore), refusal)
+					return
 				}
+				require.NoError(t, cl.Create(t.Context(), restore))
+				formRestore(restore, 1)
+				restore.Status.Members[0].Pod.Name = tc.value
 				refusal := ""
 				if !tc.valid {
-					refusal = path
+					refusal = "status.members[0].pod.name"
 				}
-				requireAdmission(t, cl.Create(t.Context(), restore), refusal)
+				requireAdmission(t, cl.Status().Update(t.Context(), restore), refusal)
 			})
 		}
 	}

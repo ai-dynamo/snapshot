@@ -457,8 +457,11 @@ func (k *cluster) grantRBAC(t *testing.T) {
 	_, err := k.admin.RbacV1().ClusterRoles().Create(ctx, &rbacv1.ClusterRole{
 		ObjectMeta: metav1.ObjectMeta{Name: "snapshot-coordinator"},
 		Rules: []rbacv1.PolicyRule{
-			{APIGroups: []string{"nvidia.com"}, Resources: []string{"podgroupsnapshots", "podgrouprestores"},
-				Verbs: []string{"get", "list", "watch"}},
+			{
+				APIGroups: []string{"nvidia.com"},
+				Resources: []string{"podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"},
+				Verbs:     []string{"get", "list", "watch"},
+			},
 			{APIGroups: []string{"authentication.k8s.io"}, Resources: []string{"tokenreviews"},
 				Verbs: []string{"create"}},
 		},
@@ -541,10 +544,21 @@ func (k *cluster) createCapture(t *testing.T, finalizer bool, members ...member)
 	}
 	require.NoError(t, k.k8s.Create(ctx, g))
 	for rank, m := range members {
-		g.Status.Members = append(g.Status.Members, v1alpha1.PodGroupSnapshotMemberStatus{ID: m.id,
-			Rank: int32(rank), NodeName: m.node, Phase: v1alpha1.CheckpointPhaseCheckpointing,
+		status := v1alpha1.PodGroupSnapshotMemberStatus{
+			ID:    m.id,
+			Rank:  int32(rank),
+			Phase: v1alpha1.CheckpointPhaseCheckpointing,
 			PodSnapshot: &v1alpha1.ObjectIdentity{Name: g.Name + "-" + m.id,
-				UID: types.UID("podsnapshot-uid-" + m.id)}})
+				UID: types.UID("podsnapshot-uid-" + m.id)},
+		}
+		if m.node != "" {
+			source := g.Spec.Members[rank].Source.PodRef
+			status.SourcePod = &v1alpha1.PodGroupMemberSourcePod{
+				ObjectIdentity: v1alpha1.ObjectIdentity{Name: source.Name, UID: source.UID},
+				NodeName:       m.node,
+			}
+		}
+		g.Status.Members = append(g.Status.Members, status)
 	}
 	require.NoError(t, k.k8s.Status().Update(ctx, g))
 	return g

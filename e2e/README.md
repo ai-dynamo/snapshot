@@ -40,13 +40,68 @@ there, runs the environment check, then runs the snapshot lifecycle tests.
 The workflow resolves the latest published Snapshot operator/agent image tag and
 passes it through `SNAPSHOT_E2E_SNAPSHOT_TAG`.
 
+The GPU suites share one host cluster, and each installs a Snapshot agent on
+every GPU node. Before a GPU, framework, or upgrade suite creates its vCluster,
+`snapshot_e2e.infra.suite_slot` creates the suite's host namespace and waits
+for a suite slot. Suites start in the order their host namespaces were created.
+The slot count is how many suites fit in the room other workloads leave on the
+tightest GPU node and in the free GPUs on the nodes the suite's workloads can
+use. Once two or more fit, one is kept as headroom. When the count cannot be
+worked out, because the nodes or Pods cannot be read, no GPU node qualifies, or
+a request cannot be parsed, the suite keeps its last count, or uses 6 slots if
+it has none yet. A suite waiting for a slot logs how the count was worked out.
+A suite that finds no slot in 175 minutes fails with a `No suite slot` error
+that names the suites holding the slots. A suite that
+cannot list the host namespaces keeps waiting and tries again. A suite that is
+not allowed to list them runs without a slot and warns
+`Running without a suite slot`.
+
+To see the suites in line, oldest first, run this against the host cluster:
+
+```bash
+kubectl get namespaces -l snapshot-e2e=true --sort-by=.metadata.creationTimestamp
+```
+
+A suite frees its slot when its cleanup deletes its host namespace, even when
+the suite fails or is cancelled. A run that loses its runner keeps its slot
+until a later suite deletes host namespaces older than 12 hours.
+
+Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
+scheduler puts it on a node with no other suite's control plane when it can.
+The slot count uses only the room on the GPU nodes.
+
+### Pull requests
+
+Pull requests are tested by `e2e-pr.yaml` on their copy-pr-bot mirror branch
+(`pull-request/<number>`), because the GPU runners accept push events but not
+`pull_request`. A pull request from a trusted author with signed commits is
+mirrored automatically; any other needs a maintainer's `/ok to test <sha>`.
+
+On each mirror push the workflow first checks whether the pull request touches
+the images, chart, CRDs, harness, or these workflows, comparing against where it
+branched from `main`. If it does, the CPU suite runs while the operator, agent,
+and pagebroker images are built from the mirrored commit and pushed to GHCR as
+`v0.0.0-pull-request-<number>-g<sha8>`. The GPU suite in `e2e.yaml` and the
+framework suites in `e2e-frameworks.yaml` run only once both succeed, and
+install those images rather than main's. They install them under a tag that
+the `Verify candidate images` job adds for each run attempt,
+`v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
+new images under the per-commit tag, and a node that resolved that tag in an
+earlier attempt can keep returning the earlier images. Each suite receives the
+build recorded in `SNAPSHOT_E2E_IMAGE_DIGESTS`, a JSON object keyed `operator`,
+`agent`, and `pagebroker`. With it set, `setup.py` uses `imagePullPolicy: Always` and verifies the running content against the recorded image's platform manifest. Registry mirrors and provenance-only differences do not cause a mismatch. Registry reads allow three attempts for transient failures; different content or a failed lookup fails setup.
+
+The native GPU workflow runs independent lifecycle tests with two workers, then runs `serial` tests alone. Both phases report test durations and upload JUnit results.
+
+The `PR E2E` check passes only when every suite the change needed passed, or
+when the change needed none of them. The scheduled registry prune deletes
+pull request images seven days after they are pushed.
+
 ### CPU Mode (k3d)
 
-`e2e-cpu.yaml` runs on every pull request, where no GPU cluster is available.
-It builds the operator, agent, and PageBroker images from the pull request,
-creates a k3d cluster, pushes the images to its disposable registry,
-installs the chart through the same `setup.py` phases the GPU workflow uses, and
-runs `pytest -m cpu`.
+`e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart and running `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+
+`hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
 explicit mode requires direct setup and exactly one ready, schedulable node.
@@ -68,6 +123,10 @@ What the script does contribute is `hack/k3d-cpu-e2e.sh helm-set`, which prints
 the chart values this cluster needs (k3s keeps containerd outside the
 conventional paths, and a single node has to fit the workload pods) in the
 newline-separated form `SNAPSHOT_E2E_HELM_SET` accepts.
+
+Those values also turn on the node cache (`storage.nodeCache`), with a node
+directory the script bind-mounts into the cluster. The node cache tests place
+and remove their copies there, and skip on an install without the setting.
 
 `make cpu-e2e` runs the whole sequence on a linux/amd64 Docker host — build,
 cluster, install, tests — and deletes the cluster afterwards:
@@ -142,8 +201,8 @@ it with the credentials Secret and a default bucket, then prints the chart value
 `SNAPSHOT_E2E_S3_ACCESS_KEY` and `SNAPSHOT_E2E_S3_SECRET_KEY`, because the store listens
 on the node network and must not use a default login; the workflow generates both per job.
 The store runs on the host
-network because the agent pod, which hosts PageBroker, does too and cannot resolve
-cluster service names. The job derives `SNAPSHOT_E2E_S3_PORT` and
+network, where the agent pod, which hosts PageBroker, runs too and reaches it at
+the node address. The job derives `SNAPSHOT_E2E_S3_PORT` and
 `SNAPSHOT_E2E_S3_CONSOLE_PORT` from the run id, so two runs on one node do not collide. In S3 mode
 the test needs no S3 client of its own: it checks the descriptor in the
 PodSnapshotContent status and that nothing was written to the checkpoint volume.
@@ -263,9 +322,9 @@ and checks that their operator and agent images and chart are published. It
 prints a JSON list of `{tag, chart_version}` and drops the version under test:
 
 ```bash
-# Latest release
+# Latest published release
 python3 hack/resolve-snapshot-image-tag.py --from ""
-# Newest patch release of each of the last 3 minor versions
+# Newest published patch release of each of the last 3 minor versions
 python3 hack/resolve-snapshot-image-tag.py --from-minor-versions 3
 # Specific release tags and main commits
 python3 hack/resolve-snapshot-image-tag.py --from v0.1.0,1a2b3c4d
@@ -273,6 +332,12 @@ python3 hack/resolve-snapshot-image-tag.py --from v0.1.0,1a2b3c4d
 
 Only main and release-branch commits are published, so a feature-branch commit
 cannot be used. Set `GH_TOKEN` to avoid GitHub API rate limits.
+
+A version you name with `--from` must be published, or the script fails. When
+the script picks the releases itself, it passes over a release that has no
+images or chart in GHCR and prints a warning. It then takes the next patch
+release down in the same minor version, and leaves out a minor version that has
+no published release.
 
 ## Upgrade Tests
 
@@ -343,7 +408,8 @@ and upgrades to the version under test.
 The versions to upgrade from are the newest patch release of each of the last
 `UPGRADE_FROM_MINOR_VERSIONS` (3) minor versions, prereleases excluded. With
 fewer minor versions, the newest patch release of each existing minor version
-is tested.
+is tested. The run passes over a release that has no images or chart in GHCR.
+See [Installing a Published Version](#installing-a-published-version).
 
 | Trigger | Profile | Configs | Skipping |
 | --- | --- | --- | --- |
@@ -550,15 +616,14 @@ The dashboard deployment summary links to the resulting Pages URL.
 
 #### Viewing a pull request's benchmark preview
 
-1. Get an `E2E Framework Tests` run against your PR. This does not happen
-   automatically: first dispatch `push-artifacts.yaml` (Actions tab,
-   `workflow_dispatch`) on your PR's source branch to build its own
-   operator/agent/pagebroker images, then dispatch
+1. Get an `E2E Framework Tests` run against your PR. The framework suites in
+   `PR E2E` do not publish a preview: dispatch
    `.github/workflows/e2e-frameworks.yaml` (`workflow_dispatch`, `ref`: your
    PR's `pull-request/<number>` mirror branch, created by `copy-pr-bot`) with
-   `snapshot_tag` set to the tag `push-artifacts.yaml` just built. Dispatching
-   against the `pull-request/<number>` branch (not your source branch) is what
-   keys the benchmark preview to your PR.
+   `snapshot_tag` set to the `v0.0.0-pull-request-<number>-g<sha8>` tag that
+   `PR E2E` built for the commit. Dispatching against the
+   `pull-request/<number>` branch (not your source branch) is what keys the
+   benchmark preview to your PR.
 2. Wait for it to finish, then open the **E2E Benchmark Dashboard** workflow
    run it triggers (`.github/workflows/e2e-benchmark-pages.yaml`, via
    `workflow_run`) -- filter the Actions tab to that workflow and your PR's
