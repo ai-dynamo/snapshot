@@ -18,6 +18,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -25,16 +26,16 @@ import (
 var changedByCRIU = &executor.RestoreFailure{Step: executor.StepRestoreCRIU, Cause: errors.New("criu restore failed"), ContainerChanged: true}
 
 // interrupted is the record an agent leaves when it stops during attempt 1.
-func (h *attemptHarness) interrupted(containerID string) podcontract.ContainerRetryStatus {
-	return podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: containerID}
+func (h *attemptHarness) interrupted(containerID string) types.ContainerRetryStatus {
+	return types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(time.Minute), ContainerID: containerID}
 }
 
 // leaveAttempts sets the retry status an agent left for the destination
 // before it stopped.
-func (h *attemptHarness) leaveAttempts(t *testing.T, record podcontract.ContainerRetryStatus) {
+func (h *attemptHarness) leaveAttempts(t *testing.T, record types.ContainerRetryStatus) {
 	t.Helper()
 	record.PodUID = h.pod.UID
-	leaveRetryStatus(t, h.pod, podcontract.RestoreRetryStatus{"main": record})
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{"main": record})
 }
 
 // restartAgent stands in for an agent restart: the Pod keeps the retry status
@@ -72,27 +73,27 @@ func (h *attemptHarness) runStopping(failure error) error {
 // destination runs now.
 func TestRunRestoreRepeatsAnInterruptedAttempt(t *testing.T) {
 	for name, tc := range map[string]struct {
-		record      func(*attemptHarness) podcontract.ContainerRetryStatus
+		record      func(*attemptHarness) types.ContainerRetryStatus
 		wantAttempt int
 	}{
 		"with retries": {
-			record:      func(h *attemptHarness) podcontract.ContainerRetryStatus { return h.interrupted("ctr-abc") },
+			record:      func(h *attemptHarness) types.ContainerRetryStatus { return h.interrupted("ctr-abc") },
 			wantAttempt: 1,
 		},
 		"a retry in place that had started": {
-			record: func(h *attemptHarness) podcontract.ContainerRetryStatus {
-				return podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc"}
+			record: func(h *attemptHarness) types.ContainerRetryStatus {
+				return types.ContainerRetryStatus{RetryLimit: 2, Attempt: 2, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc"}
 			},
 			wantAttempt: 2,
 		},
 		"the last attempt": {
-			record: func(h *attemptHarness) podcontract.ContainerRetryStatus {
-				return podcontract.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc"}
+			record: func(h *attemptHarness) types.ContainerRetryStatus {
+				return types.ContainerRetryStatus{RetryLimit: 1, Attempt: 2, Deadline: h.now.Add(time.Minute), ContainerID: "ctr-abc"}
 			},
 			wantAttempt: 2,
 		},
 		"in a container kubelet started since": {
-			record:      func(h *attemptHarness) podcontract.ContainerRetryStatus { return h.interrupted("ctr-old") },
+			record:      func(h *attemptHarness) types.ContainerRetryStatus { return h.interrupted("ctr-old") },
 			wantAttempt: 1,
 		},
 	} {
@@ -119,7 +120,7 @@ func TestRunRestoreRepeatsAnInterruptedAttempt(t *testing.T) {
 func TestRunRestoreEndsAnInterruptedAttemptPastItsDeadline(t *testing.T) {
 	h, run := newAttemptHarness(t, retryLimit("2"), nil)
 	h.recovering = true
-	h.leaveAttempts(t, podcontract.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(-time.Second), ContainerID: "ctr-abc"})
+	h.leaveAttempts(t, types.ContainerRetryStatus{RetryLimit: 2, Attempt: 1, Deadline: h.now.Add(-time.Second), ContainerID: "ctr-abc"})
 
 	err := run()
 
