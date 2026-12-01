@@ -112,9 +112,9 @@ commit-level history for each release is on its
   `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
   seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
   [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
-- Restore retry: `config.restore.retryLimit` (default `0`), or the restore
-  Pod's `nvidia.com/restore-retry-limit`, gives each destination container
-  more restore attempts after the first fails. All attempts share
+- Restore retry: `config.restore.defaultRetryLimit` (default `0`), or the
+  restore Pod's `nvidia.com/restore-retry-limit`, gives each destination
+  container more restore attempts after the first fails. All attempts share
   `config.restore.timeoutSeconds`. Each failed attempt gets a
   `RestoreAttemptFailed` event, and `nvidia.com/restore-retry-status` holds the
   last failure. Only a failure that left the container untouched is retried,
