@@ -19,7 +19,7 @@
         "restore": {
           "type": "object",
           "properties": {
-            "retryLimit": {
+            "defaultRetryLimit": {
               "type": "integer",
               "minimum": 0
             }
