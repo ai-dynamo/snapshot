@@ -95,6 +95,25 @@ bucket instead, set `storage.type: s3`.
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
   legacy local-path checkpoint mode. The chart fails the render without it. See
   [Enable Artifact Addressing](#enable-artifact-addressing) for the rollout order
+- A bucket with versioning keeps an old version and a delete marker for every
+  object that Snapshot deletes. That covers each deleted snapshot and the test
+  object of the store access check, which the operator writes and deletes every
+  ten minutes. Add a lifecycle rule under `<prefix>/artifacts/`, as in this
+  example for the prefix `team-a`:
+
+  ```json
+  {
+    "Rules": [
+      {
+        "ID": "snapshot-expire-old-versions",
+        "Status": "Enabled",
+        "Filter": { "Prefix": "team-a/artifacts/" },
+        "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+        "Expiration": { "ExpiredObjectDeleteMarker": true }
+      }
+    ]
+  }
+  ```
 
 ### Required S3 Settings
 
