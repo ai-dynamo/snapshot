@@ -138,6 +138,7 @@ The main operational constraints are:
 | Virtual shareable FD | The FD from `cuMemExportToShareableHandle` is a socket that carries an allocation reference. Pass it, duplicate it, and close it as usual, but do not read from it. A read removes the reference, and later imports of that FD fail. See [Interposing VMM sharing](#interposing-vmm-sharing). |
 | Creator lifetime | Imports of a virtual shareable FD need the process that created the allocation. Unlike a CUDA export FD, it does not keep the memory importable after that process exits. |
 | Checkpoint during a hand-off | If the creator released its allocation before checkpoint, its open virtual shareable FDs cannot be imported after restore. The shim then writes `cuinterpose: checkpoint dropped` and the number of exports to the application's stderr. |
+| FABRIC creator | A checkpoint needs the process that created each FABRIC allocation or multicast object, in a Pod of the group and still holding it. Only the creator saves and restores the memory. Inspection refuses an import whose creator has exited, or has released the allocation and its mappings, before anything changes. |
 
 ## Background
 
@@ -811,10 +812,11 @@ After `BEGIN_CHECKPOINT`, the leader therefore computes the relation again, and 
 At capture, each agent whose Pod runs a coordinator reads its own rank's entry after the inspection and records it in its artifact's manifest as `podGroup.fabricPeers`.
 A missing key refuses the capture, which happens only with a coordinator older than the agent.
 At restore admission, a member whose manifest lists peers reads where its restore container's GPUs are in their NVLink fabric.
-The agent runs `nvidia-smi --query-gpu` for `fabric.state`, `fabric.status`, `fabric.clusterUuid`, and `fabric.cliqueId`.
-It queries at each admission instead of once at startup, since the restore container's GPUs are known only then.
-A GPU's fabric state can also change, for example when the GPU registers with its fabric again or its fabric degrades.
-The query takes about 40 ms.
+The agent runs `nvidia-smi --query-gpu` for `fabric.state`, `fabric.status`, `fabric.clusterUuid`, and `fabric.cliqueId` of every GPU of the node.
+One query serves every restore that asks while it runs, and the agent reuses its result for 30 seconds, but only for GPUs that were ready.
+It reads a GPU again when the last query did not list it or found it not ready, since a GPU may still be registering when the agent starts.
+A GPU's fabric state can also change later, for example when its fabric degrades.
+A restore that reuses a result from before the change passes admission, and fails later if its members cannot share their GPU memory.
 The member publishes the result with its peers in its admission, as `fabric: {peers, gpus: [{uuid, clusterUUID, cliqueID, state, status}]}`.
 Before the `admitted` barrier, it checks every member that shared FABRIC memory with it, directly or through others, in rank order, so all of them reach the same verdict.
 Every GPU of those members must be registered with its fabric, with state `Completed` and status `Success`.
