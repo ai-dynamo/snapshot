@@ -3,18 +3,23 @@
 
 //! FABRIC memory and multicast objects shared by two processes on one node, on a real
 //! driver. A FABRIC import starts without a kind: the shim learns it from the first call
-//! that only one kind accepts, or at checkpoint from its creator's records.
+//! that only one kind accepts, or at checkpoint from its creator's records. The two
+//! processes are one Pod alone, or two Pods that checkpoint and restore as a group.
 //!
 //! These tests need FABRIC handle support, which needs an IMEX channel, so they run in
 //! their own binary: `cargo test -p cuinterpose-gpu-tests --test fabric -- --test-threads=1`.
 
+#[path = "../../../coordinator/src/fake_agent.rs"]
+mod fake_agent;
+
 use cuinterpose_gpu_tests::process::{self, channel, pid, spawn};
 use cuinterpose_gpu_tests::sys::{
-    self, CUdevice_attribute, CUmemAllocationHandleType, CUmemAllocationProp,
+    self, CUdevice_attribute, CUdeviceptr, CUmemAllocationHandleType, CUmemAllocationProp,
     CUmemGenericAllocationHandle, CUmulticastObjectProp, CUresult,
 };
 use cuinterpose_gpu_tests::{cu, cuda, shim};
-use cuinterpose_protocol::{FABRIC_HANDLE_BYTES, FabricKind, Record};
+use cuinterpose_protocol::{FABRIC_HANDLE_BYTES, FabricHandle, FabricKind, Record};
+use fake_agent::FakeAgent;
 
 const FABRIC: CUmemAllocationHandleType = CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_FABRIC;
 const CONTENTS: &[u8] = b"shared through a fabric handle";
@@ -148,6 +153,223 @@ fn memory_mapped_before_any_multicast_call_takes_its_kind_from_the_creator() {
         child.send(&"stop");
         child.wait();
     }
+}
+
+/// The FABRIC handles that `records` export or import, in order.
+fn handles(records: &[Record]) -> Vec<FabricHandle> {
+    let mut handles: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::FabricExport { handle, .. } | Record::FabricImport { handle, .. } => {
+                Some(*handle)
+            }
+            _ => None,
+        })
+        .collect();
+    handles.sort();
+    handles
+}
+
+/// Runs one coordinator action for `pods` as a group, each Pod's coordinator through its
+/// own session socket of `agent`, and requires every one to succeed.
+fn relay(agent: &FakeAgent, action: &str, pods: &[shim::Pod]) {
+    let results = shim::coordinate_group(action, pods, |rank| agent.attach(rank));
+    for (pod, result) in pods.iter().zip(results) {
+        assert!(
+            result.success,
+            "coordinator {action} of rank {} failed:\n{}",
+            pod.rank, result.stderr
+        );
+    }
+    assert!(agent.fails().is_empty(), "{action}");
+}
+
+/// Checkpoints and restores `pods` as a group, as `shim::checkpoint` does for a Pod
+/// alone, with a native checkpoint of `pids`, every process of the Pods, in between.
+/// Inspection and preparation share the capture's session, which this returns, and the
+/// restore has a session of its own.
+fn checkpoint_group(pods: &[shim::Pod], pids: &[u32]) -> FakeAgent {
+    let capture = FakeAgent::default();
+    for action in ["--inspect", "--prepare"] {
+        relay(&capture, action, pods);
+    }
+    shim::native_checkpoint(pids, &[]);
+    relay(&FakeAgent::default(), "--restore", pods);
+    capture
+}
+
+#[test]
+fn memory_and_a_multicast_object_shared_by_two_pods_restore_as_a_group() {
+    match process::role().as_deref() {
+        Some("creator") => return creator(),
+        Some("importer") => return importer(),
+        _ => {}
+    }
+    require_fabric();
+    // Each Pod has its own control sockets and its own coordinator: rank 0 creates and
+    // rank 1 imports.
+    let mut pods = [shim::Pod::new(0), shim::Pod::new(1)];
+    let creator = pods[0].spawn("creator");
+    let importer = pods[1].spawn("importer");
+    let mut exported = Vec::new();
+    for _ in 0..2 {
+        let (bytes, size) = creator.recv::<(Vec<u8>, usize)>();
+        importer.send(&(&bytes, size));
+        exported.push(FabricHandle(bytes.try_into().unwrap()));
+    }
+    exported.sort();
+    assert_eq!(importer.recv::<String>(), "added");
+    for step in ["bind", "map"] {
+        for child in [&creator, &importer] {
+            child.command(&step);
+        }
+    }
+    // A group without rank 0 holds no creator of rank 1's imports, so its inspection
+    // refuses the capture, which leaves the processes as they were.
+    let alone = FakeAgent::default();
+    let refused = &shim::coordinate_group("--inspect", &pods[1..], |rank| alone.attach(rank))[0];
+    assert!(!refused.success);
+    for error in ["participant rank 1 pid", "has no exporter in the group"] {
+        assert!(refused.stderr.contains(error), "{}", refused.stderr);
+    }
+    assert_eq!(alone.fails(), [1]);
+    let capture = checkpoint_group(&pods, &[creator.pid(), importer.pid()]);
+    // Inspection told each agent its rank's FABRIC peers: {0: [1], 1: [0]}.
+    let peers = capture.value("inspect.fabric-peers").unwrap();
+    assert_eq!(peers, b"\x82\x00\x91\x01\x01\x91\x00");
+    // Each Pod saved its own records, with the handles that the application passed on.
+    let saved = [pods[0].saved(), pods[1].saved()];
+    for (state, child) in saved.iter().zip([&creator, &importer]) {
+        assert_eq!(state.keys().collect::<Vec<_>>(), [&child.pid()]);
+        assert_eq!(handles(&state[&child.pid()]), exported);
+    }
+    // The leader classified rank 1's memory import from the records of rank 0's creator.
+    let mut kinds: Vec<_> = saved[1][&importer.pid()]
+        .iter()
+        .filter_map(|record| match record {
+            Record::FabricImport { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    kinds.sort();
+    assert_eq!(
+        kinds,
+        [Some(FabricKind::Memory), Some(FabricKind::Multicast)]
+    );
+    for child in [&creator, &importer] {
+        child.command(&"restored");
+    }
+    // Rank 0 exported new handles, which rank 1 imported in place of the checkpointed ones.
+    let restored = handles(&pods[0].records()[&creator.pid()]);
+    assert_eq!(restored.len(), 2);
+    assert!(restored.iter().all(|handle| !exported.contains(handle)));
+    assert_eq!(handles(&pods[1].records()[&importer.pid()]), restored);
+    for child in [importer, creator] {
+        child.send(&"stop");
+        child.wait();
+    }
+}
+
+#[test]
+fn handle_exported_before_a_group_checkpoint_imports_the_restored_memory() {
+    match process::role().as_deref() {
+        Some("owner") => return owner(),
+        Some("holder") => return holder(),
+        _ => {}
+    }
+    require_fabric();
+    let mut pods = [shim::Pod::new(0), shim::Pod::new(1)];
+    let owner = pods[0].spawn("owner");
+    let holder = pods[1].spawn("holder");
+    // Before the checkpoint, rank 1 imports only the first of rank 0's two allocations.
+    let (held, spare, size) = owner.recv::<(Vec<u8>, Vec<u8>, usize)>();
+    holder.send(&(&held, size));
+    assert_eq!(holder.recv::<String>(), "imported");
+    checkpoint_group(&pods, &[owner.pid(), holder.pid()]);
+    // An export after the restore returns the handle that replaced the checkpointed one.
+    owner.send(&"restored");
+    let replaced = owner.recv::<Vec<u8>>();
+    assert!(replaced != held && replaced != spare);
+    // An application may still pass on a checkpointed handle, so rank 1 imports both of
+    // them anew, and the replacement.
+    holder.send(&"restored");
+    holder.command(&[held, spare, replaced]);
+    owner.command(&"written");
+    for child in [holder, owner] {
+        child.send(&"stop");
+        child.wait();
+    }
+}
+
+/// Creates and exports two FABRIC allocations on GPU 0. After the restore it writes to
+/// the second, exports the first again, and reads what the holder wrote to the first.
+fn owner() {
+    cu!(cuInit(0));
+    cuda::make_primary_current(0);
+    let properties = memory_properties(0);
+    let (held, held_address, size) = cuda::create_mapped(&properties, None);
+    let (spare, spare_address, _) = cuda::create_mapped(&properties, None);
+    for address in [held_address, spare_address] {
+        cuda::write_bytes(address, CONTENTS);
+    }
+    channel().send(&(export(held), export(spare), size));
+    expect("restored");
+    cuda::assert_bytes(held_address, CONTENTS, "owner after restore");
+    cuda::write_bytes(spare_address, WRITTEN);
+    channel().send(&export(held));
+    expect("written");
+    cuda::assert_bytes(held_address, WRITTEN, "owner after the holder's write");
+    channel().send(&"ok");
+    expect("stop");
+    for (memory, address) in [(held, held_address), (spare, spare_address)] {
+        cuda::unmap(address, size);
+        cu!(cuMemRelease(memory));
+    }
+}
+
+/// Holds an import of the owner's first allocation through the checkpoint on GPU 1.
+/// After the restore it releases that import and imports the checkpointed handles anew.
+fn holder() {
+    cu!(cuInit(0));
+    cuda::make_primary_current(1);
+    let (bytes, size) = channel().recv::<(Vec<u8>, usize)>();
+    let memory = import(&bytes);
+    let address = cuda::map(memory, size, cuda::device(1));
+    cuda::assert_bytes(address, CONTENTS, "holder before checkpoint");
+    channel().send(&"imported");
+    expect("restored");
+    cuda::assert_bytes(address, CONTENTS, "holder after restore");
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(memory));
+    let [held, spare, replaced] = channel().recv::<[Vec<u8>; 3]>();
+    // Each import is new to the driver, since this process holds no other import of the
+    // memory. A handle that it never imported names the restored memory, not the memory
+    // that the checkpoint released: the owner wrote to it after the restore.
+    imported(&spare, size, |address| {
+        cuda::assert_bytes(address, WRITTEN, "handle that was never imported");
+    });
+    imported(&replaced, size, |address| {
+        cuda::assert_bytes(address, CONTENTS, "handle exported after the restore");
+    });
+    // So does the handle that this process held through the checkpoint: the owner reads
+    // this write. The import stays mapped to the end, because the driver, with or
+    // without the shim, fails a read through a later mapping at the address of an
+    // unmapped mapping that was written to.
+    imported(&held, size, |address| {
+        cuda::assert_bytes(address, CONTENTS, "handle that was held");
+        cuda::write_bytes(address, WRITTEN);
+        channel().send(&"ok");
+        expect("stop");
+    });
+}
+
+/// Imports `bytes`, maps the import on GPU 1 for `body`, and releases it.
+fn imported(bytes: &[u8], size: usize, body: impl FnOnce(CUdeviceptr)) {
+    let memory = import(bytes);
+    let address = cuda::map(memory, size, cuda::device(1));
+    body(address);
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(memory));
 }
 
 /// Creates FABRIC memory and a multicast object on GPU 0, and binds a member to it.

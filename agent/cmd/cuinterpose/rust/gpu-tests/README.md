@@ -34,6 +34,44 @@ A host without Rust can run a prebuilt binary. `make gpu-tests` writes the artif
 `build/cuinterpose-gpu-tests`, which tests the artifacts beside it, from one build. Copy
 `build/` to the GPU host and run `build/cuinterpose-gpu-tests --test-threads=1`.
 
+## FABRIC tests
+
+The tests in `tests/fabric` share FABRIC memory and FABRIC multicast objects between
+processes. They are a binary of their own, which `make test-gpu` and CI do not run. Run
+it by hand on a node whose GPUs are in an NVLink fabric, such as GB300. It needs what the
+other tests need, and:
+
+| Needs | Notes |
+| --- | --- |
+| Two GPUs that support FABRIC handles | Missing support fails the run instead of skipping it |
+| An IMEX channel | In Kubernetes, a ComputeDomain channel claim of the test Pod |
+| CUDA user-mode driver 620.58 or newer | `libcuda.so` and the matching `libnvidia-ptxjitcompiler.so`, first on `LD_LIBRARY_PATH` |
+
+From `agent/cmd/cuinterpose/rust`:
+
+```sh
+cargo test --locked -p cuinterpose-gpu-tests --test fabric -- --test-threads=1
+```
+
+`make gpu-tests` also writes `build/cuinterpose-fabric-tests`. On a GPU host without Rust,
+run `build/cuinterpose-fabric-tests --test-threads=1`, or only the group tests with
+`build/cuinterpose-fabric-tests --test-threads=1 group`.
+
+| Test | Covers |
+| --- | --- |
+| `memory_mapped_before_any_multicast_call_takes_its_kind_from_the_creator` | One Pod alone: FABRIC memory and a multicast object that two processes share, through a native checkpoint |
+| `multicast_object_that_a_process_only_maps_takes_its_kind_from_the_creator` | One Pod alone: a multicast object that the importer only maps |
+| `memory_and_a_multicast_object_shared_by_two_pods_restore_as_a_group` | Two Pods as a group: rank 0 creates and rank 1 imports. Also a rank that is refused without its creator's rank |
+| `handle_exported_before_a_group_checkpoint_imports_the_restored_memory` | Two Pods as a group: after the restore, rank 1 imports anew the handles that rank 0 exported before the checkpoint |
+
+A group test runs two Pods on one node without Kubernetes. A Pod is a set of scenario
+processes with a control socket directory of its own, and a coordinator of its own that
+runs as the relay of the Pod's rank (`--session-fd`, `--rank`, `--relay-ranks 0,1`,
+`--deadline`). `coordinator/src/fake_agent.rs` serves the session sockets in the test
+process, as the agent does. The test runs `--inspect`, `--prepare`, a native checkpoint
+of both Pods' processes, and `--restore` on both ranks. `shim::Pod` and
+`shim::coordinate_group` hold the mechanism.
+
 ## How a test runs
 
 The frontend must be preloaded before a process resolves any CUDA symbol, so the test

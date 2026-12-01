@@ -12,7 +12,8 @@
 //! should perform.
 //!
 //! Every process of one test shares its work directory, which holds the control socket
-//! directory, checkpoints, and compiled fixtures.
+//! directory, checkpoints, and compiled fixtures. A test of a group of Pods starts each
+//! Pod's processes with a control socket directory of that Pod's own.
 
 use crate::shim;
 use cuinterpose_protocol::{receive, send, socket_path};
@@ -63,8 +64,13 @@ pub fn work_dir() -> PathBuf {
     }
 }
 
+/// The control socket directory of this process: the one that its starter chose, or the
+/// test's own.
 pub fn socket_dir() -> PathBuf {
-    work_dir().join("sockets")
+    match env::var_os(SOCKET_DIR).filter(|_| role().is_some()) {
+        Some(directory) => directory.into(),
+        None => work_dir().join("sockets"),
+    }
 }
 
 /// This process's PID, which names its control socket.
@@ -83,6 +89,7 @@ pub struct Options {
     unshimmed: bool,
     env: Vec<(String, String)>,
     cwd: Option<PathBuf>,
+    socket_dir: Option<PathBuf>,
 }
 
 impl Options {
@@ -104,12 +111,20 @@ impl Options {
         self
     }
 
+    /// Starts the process in another Pod, whose control sockets are in `directory`.
+    pub fn socket_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.socket_dir = Some(directory.into());
+        self
+    }
+
     fn apply(&self, command: &mut Command) {
         if self.unshimmed {
             command.env_remove("LD_PRELOAD");
         } else {
             command.env("LD_PRELOAD", &shim::artifacts().frontend);
         }
+        let sockets = self.socket_dir.clone().unwrap_or_else(socket_dir);
+        command.env(SOCKET_DIR, sockets);
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
         if let Some(directory) = &self.cwd {
             command.current_dir(directory);
@@ -143,7 +158,7 @@ pub fn run_executable(path: &Path, arguments: &[&str], options: Options) -> Stri
         shim::require_test_environment();
     }
     let mut command = Command::new(path);
-    command.args(arguments).env(SOCKET_DIR, socket_dir());
+    command.args(arguments);
     options.apply(&mut command);
     Child::start(command, format!("{} {arguments:?}", path.display()), None).wait()
 }
@@ -171,7 +186,6 @@ pub fn spawn_with(role: &str, options: Options) -> Child {
     command
         .env(CHANNEL, inherited.to_string())
         .env(WORK_DIR, work_dir())
-        .env(SOCKET_DIR, socket_dir())
         // A relative build directory would not resolve from a child's working directory.
         .env(shim::BUILD_DIR, build);
     // SAFETY: fcntl is async-signal-safe, and the descriptor stays open until spawn
