@@ -66,6 +66,37 @@ const (
 	PodGroupReasonCancelled = "Cancelled"
 )
 
+// Reasons on the Admitted condition while the attempt has not committed: a
+// capture waits for a source Pod to be scheduled, for the agent on a member's
+// node, or for the members of an earlier group of the same name to be deleted,
+// then for the agents' admitted barrier. A restore attempt first waits on its
+// Formed condition, and once formed only for the barrier. Committed marks the
+// first startedAt, which shows the commit.
+const (
+	// PodGroupReasonSourcePodUnscheduled means admission is waiting for a
+	// member's source Pod to be scheduled to a node.
+	PodGroupReasonSourcePodUnscheduled = "SourcePodUnscheduled"
+	// PodGroupReasonAgentNotReady means admission is waiting for the node agent
+	// of a member's node: no agent Pod runs there, it is not Ready, or it does
+	// not support a compatible group protocol. The condition's message names
+	// each node and why. The attempt waits until the agent is ready or the
+	// deadline expires.
+	PodGroupReasonAgentNotReady = "AgentNotReady"
+	// PodGroupReasonPreviousGroupCleanup means admission is waiting for a
+	// PodSnapshot at a member's name to be deleted: it belongs to an earlier
+	// PodGroupSnapshot of the same name, whose PodSnapshots garbage collection
+	// is removing. The condition's message names each one.
+	PodGroupReasonPreviousGroupCleanup = "PreviousGroupCleanup"
+	// PodGroupReasonAdmitting means the operator has started creating the
+	// members' work, and the attempt is waiting for the agents to pass their
+	// admitted barrier.
+	PodGroupReasonAdmitting = "Admitting"
+	// PodGroupReasonCommitted means the agents passed their admitted barrier,
+	// so the attempt is committed: a member's agent has started changing its
+	// source.
+	PodGroupReasonCommitted = "Committed"
+)
+
 // Reasons on a PodGroupRestore's Formed condition. While it is False, they name
 // what blocks formation, and the message names the members, Pods or nodes;
 // GroupFormed marks True.

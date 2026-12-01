@@ -312,6 +312,11 @@ or the reason for the wait or failure.
 | `NodeNotGroupCapable`   | The node lacks a Ready agent that supports groups. |
 | `DestinationNotRunning` | A destination container is not running. |
 | `SnapshotNotReady`      | The snapshot exists and is waiting to become Ready. |
+| `SourcePodUnscheduled`  | A source Pod has no assigned node. |
+| `AgentNotReady`         | A source node lacks a Ready agent that supports groups. The message names the nodes and why. |
+| `PreviousGroupCleanup`  | Admission waits for an earlier group's member `PodSnapshot`s to be deleted. |
+| `Admitting`            | The attempt waits for the agents to pass the admission barrier. |
+| `Committed`            | The agents passed the admission barrier and a member reported its start. |
 | `FormationTimeout`      | The group failed to form within its formation timeout. |
 | `Refused`               | The attempt ended before Snapshot changed a workload. |
 | `InvalidSpec`           | Group snapshot metadata fails validation. |
