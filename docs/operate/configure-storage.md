@@ -630,8 +630,13 @@ mount -t tmpfs -o size=200G,huge=always,mode=0700 tmpfs /mnt/snapshot-staging
 ```bash
 helm upgrade snapshot ... \
   --set pageBroker.staging.hostPath=/mnt/snapshot-staging \
-  --set pageBroker.staging.sizeLimit=200Gi
+  --set pageBroker.staging.sizeLimit=200Gi \
+  --set daemonset.resources.limits.memory=224Gi
 ```
+
+The agent memory limit is raised with the cap, as in
+[Size the Staging Volume](#size-the-staging-volume); at the default `64Gi` the
+chart would lower the cap to `56Gi`, below the tmpfs.
 
 The chart mounts that directory at the staging path in the agent and PageBroker
 containers, in place of the `emptyDir`'s staging directory. The control socket
