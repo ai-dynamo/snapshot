@@ -146,7 +146,7 @@ The main operational constraints are:
 | Checkpoint during a hand-off | If the creator released its allocation before checkpoint, its open virtual shareable FDs cannot be imported after restore. The shim then writes `cuinterpose: checkpoint dropped` and the number of exports to the application's stderr. |
 | FABRIC creator | A checkpoint needs the process that created each FABRIC allocation or multicast object, in a Pod of the group and still holding it. Only the creator saves and restores the memory. Inspection refuses an import whose creator has exited, or has released the allocation and its mappings, before anything changes. |
 | FABRIC importer outside the group | Every process that imports a group's FABRIC memory or multicast object must be in the group. The coordinator does not detect an importer outside it. After a restore that importer keeps the old memory, the restored creator uses new memory, and neither sees an error. |
-| FABRIC handle from before the checkpoint | Only a restored process can import it, and it gets the restored memory. A process that starts after the restore, or runs outside the group, needs a handle that the creator exported after the restore. |
+| FABRIC handle from before the checkpoint | Only a restored process can import it and get the restored memory. A process that starts after the restore, or runs outside the group, needs a handle that the creator exported after the restore. With the old handle its import fails, or attaches to the old memory while a process on another node, outside the group, still holds it. |
 
 [Sharing behavior across checkpoint and restore](#sharing-behavior-across-checkpoint-and-restore) lists the behavior of each sharing mechanism in full.
 
@@ -1181,9 +1181,9 @@ These paths end an attempt or a workload:
 
 | Trigger | Effect |
 | --- | --- |
-| Inspection refuses | Nothing changed. The checkpoint fails, and the source keeps running. |
+| `--inspect` refuses, before the agent starts `--prepare` | Nothing changed. The checkpoint fails, and the source keeps running. |
 | `cuinterpose.state` exists in the checkpoint directory | `--prepare` refuses before any process enters checkpoint mode, and asks for a new checkpoint directory. |
-| Any failure after the agent starts `--prepare` | The agent terminates the source, with the reason `its shared GPU mappings were removed and cannot be restored`. |
+| Any failure after the agent starts `--prepare`, including a refusal by the inspection that `--prepare` begins with | The agent terminates the source, with the reason `its shared GPU mappings were removed and cannot be restored`. |
 | A process entered checkpoint mode | Every intercepted CUDA call in it returns `CUDA_ERROR_NOT_READY` until `RESTORE_MULTICAST_BINDINGS` completes. |
 | An intercepted call is blocked in the driver, for example a bind that waits for a device or a FABRIC import that waits for the fabric manager | `INSPECT` and `BEGIN_CHECKPOINT` refuse with `CUDA_ERROR_NOT_READY`. |
 | A preparation or restore step fails inside a process | The shim writes `cuinterpose: unrecoverable state change:` and the error, and aborts the process. |
