@@ -5,12 +5,16 @@ package cuda
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
@@ -84,44 +88,121 @@ func TestParseNvidiaSmiFabric(t *testing.T) {
 }
 
 func TestReadGPUFabric(t *testing.T) {
-	asked := filepath.Join(t.TempDir(), "asked")
-	installFakeNvidiaSMI(t, `
-test "$#" = 4
-test "$1" = "-i"
-test "$3" = "`+fabricQuery+`"
-test "$4" = "--format=csv,noheader"
-echo "$2" > `+asked+`
-cat <<'EOF'
-`+gb300Fabric+`EOF
-`)
+	queries := fakeNodeFabric(t, `cat <<'EOF'
+`+gb300Fabric+`EOF`)
 
 	got, err := ReadGPUFabric(context.Background(),
 		[]string{"GPU-00000000-0000-4000-8000-000000000003", "GPU-00000000-0000-4000-8000-000000000000"})
 	require.NoError(t, err)
-	recorded, err := os.ReadFile(asked)
-	require.NoError(t, err)
-	assert.Equal(t, "GPU-00000000-0000-4000-8000-000000000003,GPU-00000000-0000-4000-8000-000000000000\n", string(recorded),
-		"nvidia-smi reads only the GPUs asked for")
 	// In the order asked for, not in the order nvidia-smi lists them.
 	assert.Equal(t, []string{"GPU-00000000-0000-4000-8000-000000000003", "GPU-00000000-0000-4000-8000-000000000000"},
 		[]string{got[0].UUID, got[1].UUID})
 
+	got, err = ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-4000-8000-000000000001"})
+	require.NoError(t, err)
+	assert.True(t, got[0].Ready())
+	assert.Equal(t, 1, queries(), "one query serves another restore's GPUs")
+
 	_, err = ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-4000-8000-000000000003", "GPU-b"})
 	require.EqualError(t, err, "nvidia-smi did not report the NVLink fabric of GPU GPU-b")
+	assert.Equal(t, 2, queries(), "a GPU that the last query did not list is read again")
+}
+
+func TestReadGPUFabricReadsAgainAfterItsLifetime(t *testing.T) {
+	queries := fakeNodeFabric(t, `echo "GPU-a, Completed, Success, cluster-a, 1"`)
+	read := func() {
+		t.Helper()
+		got, err := ReadGPUFabric(context.Background(), []string{"GPU-a"})
+		require.NoError(t, err)
+		require.True(t, got[0].Ready())
+	}
+
+	read()
+	read()
+	require.Equal(t, 1, queries())
+
+	nodeFabric.Lock()
+	nodeFabric.readAt = nodeFabric.readAt.Add(-fabricLifetime)
+	nodeFabric.Unlock()
+	read()
+	assert.Equal(t, 2, queries())
+}
+
+func TestReadGPUFabricReadsAGPUThatWasNotReadyAgain(t *testing.T) {
+	// The GPU registers with its fabric between the first query and the next.
+	queries := fakeNodeFabric(t, `if [ "$(wc -l < "$queries")" -eq 1 ]; then
+  echo "GPU-a, In Progress, N/A, N/A, N/A"
+else
+  echo "GPU-a, Completed, Success, cluster-a, 1"
+fi`)
+
+	for _, wantReady := range []bool{false, true, true} {
+		got, err := ReadGPUFabric(context.Background(), []string{"GPU-a"})
+		require.NoError(t, err)
+		assert.Equal(t, wantReady, got[0].Ready())
+	}
+	assert.Equal(t, 2, queries(), "only a ready GPU is reused")
+}
+
+func TestReadGPUFabricSharesOneQueryAmongRestores(t *testing.T) {
+	// The query outlasts every restore's arrival.
+	queries := fakeNodeFabric(t, `sleep 0.2
+cat <<'EOF'
+`+gb300Fabric+`EOF`)
+
+	var restores errgroup.Group
+	for range 8 {
+		restores.Go(func() error {
+			_, err := ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-4000-8000-000000000002"})
+			return err
+		})
+	}
+	require.NoError(t, restores.Wait())
+	assert.Equal(t, 1, queries())
 }
 
 func TestReadGPUFabricSaysWhyNvidiaSMIFailed(t *testing.T) {
-	// What nvidia-smi prints, on stdout, when it knows none of the GPUs asked
-	// for, as for a GPU that is no longer on the node.
-	installFakeNvidiaSMI(t, `echo 'No devices were found'; exit 6`)
+	// What nvidia-smi prints, on stdout, when it finds no GPU.
+	queries := fakeNodeFabric(t, `echo 'No devices were found'; exit 6`)
 
-	_, err := ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-0000-0000-000000000000"})
-	require.EqualError(t, err, "nvidia-smi "+fabricQuery+": exit status 6: No devices were found")
+	for range 2 {
+		_, err := ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-0000-0000-000000000000"})
+		require.EqualError(t, err, "nvidia-smi "+fabricQuery+": exit status 6: No devices were found")
+	}
+	assert.Equal(t, 2, queries(), "a failed query is not reused")
 }
 
-func installFakeNvidiaSMI(t *testing.T, body string) {
+// fakeNodeFabric installs an nvidia-smi that answers fabricQuery for every GPU
+// of the node with body, which may read the file $queries. It forgets what
+// ReadGPUFabric read before, and returns how many times nvidia-smi has run.
+func fakeNodeFabric(t *testing.T, body string) (queries func() int) {
 	t.Helper()
+	forget := func() {
+		nodeFabric.Lock()
+		nodeFabric.gpus, nodeFabric.readAt = nil, time.Time{}
+		nodeFabric.Unlock()
+	}
+	forget()
+	t.Cleanup(forget)
+
 	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte("#!/bin/sh\nset -eu\n"+body+"\n"), 0o755))
+	log := filepath.Join(dir, "queries")
+	script := `#!/bin/sh
+set -eu
+test "$#" = 2
+test "$1" = "` + fabricQuery + `"
+test "$2" = "--format=csv,noheader"
+queries='` + log + `'
+echo query >> "$queries"
+` + body + "\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nvidia-smi"), []byte(script), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return func() int {
+		recorded, err := os.ReadFile(log)
+		if errors.Is(err, os.ErrNotExist) {
+			return 0
+		}
+		require.NoError(t, err)
+		return strings.Count(string(recorded), "\n")
+	}
 }
