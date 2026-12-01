@@ -204,16 +204,23 @@ func (m *Member) Fail(ctx context.Context) error {
 // early would fail the attempt once the grace period passed. It returns once
 // the session has ended, or ctx has.
 func (m *Member) Leave(ctx context.Context) error {
-	err := m.session.Leave(ctx)
-	if err == nil {
-		select {
-		case <-m.session.Done():
-			if !errors.Is(m.session.Err(), session.ErrClosed) {
-				err = m.session.Err()
-			}
-		case <-ctx.Done():
-			err = ctx.Err()
+	if err := m.session.Leave(ctx); err != nil {
+		return errors.Join(err, m.session.Close())
+	}
+	return m.WaitForEnd(ctx)
+}
+
+// WaitForEnd keeps the member connected until the coordinator ends the
+// session or ctx is done, without reporting an outcome to the coordinator.
+func (m *Member) WaitForEnd(ctx context.Context) error {
+	var err error
+	select {
+	case <-m.session.Done():
+		if !errors.Is(m.session.Err(), session.ErrClosed) {
+			err = m.session.Err()
 		}
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
 	return errors.Join(err, m.session.Close())
 }

@@ -212,6 +212,63 @@ func controlSentinelExists(procRoot string, hostPID int, name string) (bool, err
 	return true, nil
 }
 
+// ReadControlSentinel reads a small regular file from the container's control
+// volume. A missing file returns nil, while an inaccessible volume is an error.
+func ReadControlSentinel(hostPID int, name string) ([]byte, error) {
+	return readControlSentinel(HostProcPath, hostPID, name)
+}
+
+func readControlSentinel(procRoot string, hostPID int, name string) ([]byte, error) {
+	dir, err := openContainerControlDir(procRoot, hostPID)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return readSentinelInDir(dir, name)
+}
+
+// ReadPodControlSentinel uses kubelet's control-volume path when the
+// destination's PID is unavailable.
+func ReadPodControlSentinel(podUID, containerName, name string) ([]byte, error) {
+	dir, err := OpenPodControlDir(podUID, containerName)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return readSentinelInDir(dir, name)
+}
+
+func readSentinelInDir(dir *os.File, name string) ([]byte, error) {
+	if name == "" || name != filepath.Base(name) || name == ".." {
+		return nil, fmt.Errorf("invalid control sentinel name %q", name)
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open control sentinel %s in %s: %w", name, dir.Name(), err)
+	}
+	file := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("control sentinel %s is not a regular file", file.Name())
+	}
+	const maxSize = 4096
+	data, err := io.ReadAll(io.LimitReader(file, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSize {
+		return nil, fmt.Errorf("control sentinel %s exceeds %d bytes", file.Name(), maxSize)
+	}
+	return data, nil
+}
+
 // RemoveControlSentinel removes a sentinel from the snapshot-control mount at
 // dir. The directory must exist: a missing file is already removed, but a
 // missing mount is an error so callers do not confuse "cannot see the volume"

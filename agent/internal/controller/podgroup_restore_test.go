@@ -55,9 +55,8 @@ const (
 // restoreGroup is a PodGroupRestore of a two-member PodGroupSnapshot, leader
 // and worker, into two claimed targets on node-a, pinned unless unpinned.
 type restoreGroup struct {
-	captured *snapshotv1alpha1.PodGroupSnapshot
+	captured *snapshotv1alpha1.PodGroupSnapshotContent
 	restore  *snapshotv1alpha1.PodGroupRestore
-	snaps    []*snapshotv1alpha1.PodSnapshot
 	contents []*snapshotv1alpha1.PodSnapshotContent
 	pods     []*corev1.Pod
 }
@@ -66,26 +65,23 @@ func newRestoreGroup(t *testing.T) *restoreGroup {
 	t.Helper()
 	now := metav1.Now()
 	rg := &restoreGroup{
-		captured: &snapshotv1alpha1.PodGroupSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "pair", Namespace: "inference", UID: capturedGroup}},
+		captured: &snapshotv1alpha1.PodGroupSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: "captured-pair", UID: capturedGroup}},
 		restore: &snapshotv1alpha1.PodGroupRestore{
-			ObjectMeta: metav1.ObjectMeta{Name: "pair-again", Namespace: "inference", UID: restoreGroupUID, CreationTimestamp: now},
+			ObjectMeta: metav1.ObjectMeta{Name: "pair-again", Namespace: "inference", UID: restoreGroupUID, CreationTimestamp: metav1.NewTime(now.Add(-time.Hour))},
 			Spec: snapshotv1alpha1.PodGroupRestoreSpec{
-				SnapshotRef:     snapshotv1alpha1.ObjectIdentity{Name: "pair", UID: capturedGroup},
+				SnapshotRef:     snapshotv1alpha1.ObjectIdentity{Name: "pair", UID: "request-uid"},
 				DeadlineSeconds: 600,
 			},
 		},
 	}
+	rg.restore.Status.FormedTime = &now
+	rg.restore.Status.GroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: rg.captured.Name, UID: rg.captured.UID}
 	for rank, id := range captureMemberIDs {
 		contentName := "content-" + id
-		snap := &snapshotv1alpha1.PodSnapshot{
-			ObjectMeta: metav1.ObjectMeta{Name: "pair-" + id, Namespace: "inference", UID: types.UID("pair-" + id + "-uid")},
-			Status: snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: &contentName,
-				Conditions: []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Captured"}}},
-		}
 		content := &snapshotv1alpha1.PodSnapshotContent{
 			ObjectMeta: metav1.ObjectMeta{Name: contentName, UID: types.UID(contentName + "-uid")},
 			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-				PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: snap.UID},
+				PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "pair-" + id, UID: types.UID("pair-" + id + "-uid")},
 				Source: snapshotv1alpha1.PodSnapshotContentSource{
 					PodRef: snapshotv1alpha1.PodReference{Name: fmt.Sprintf("worker-%d", rank), Containers: []string{"main"}}, NodeName: "source-node"},
 				Storage: &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store"},
@@ -96,21 +92,24 @@ func newRestoreGroup(t *testing.T) *restoreGroup {
 					{ContainerName: "main", ArtifactHandle: "handle-" + id}}},
 			},
 		}
-		rg.snaps, rg.contents = append(rg.snaps, snap), append(rg.contents, content)
-		rg.captured.Spec.Members = append(rg.captured.Spec.Members, snapshotv1alpha1.PodGroupSnapshotMember{ID: id})
-		rg.captured.Status.Members = append(rg.captured.Status.Members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-			ID: id, Rank: int32(rank), PodSnapshot: &snapshotv1alpha1.ObjectIdentity{Name: snap.Name, UID: snap.UID},
+		rg.contents = append(rg.contents, content)
+		rg.captured.Spec.Members = append(rg.captured.Spec.Members, snapshotv1alpha1.PodGroupSnapshotContentMember{ID: id})
+		rg.captured.Status.Members = append(rg.captured.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
+			ID: id, Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
 		})
 
 		pod := groupTarget(t, fmt.Sprintf("target-%d", rank), fmt.Sprintf("10.1.0.%d", rank+1))
+		pod.Labels["member"] = id
 		rg.pods = append(rg.pods, pod)
-		rg.restore.Spec.Targets = append(rg.restore.Spec.Targets, snapshotv1alpha1.PodGroupRestoreTarget{
-			ID: id, PodRef: snapshotv1alpha1.TargetPodReference{Name: pod.Name},
+		mapping := []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "engine"}}
+		rg.restore.Status.Pods = append(rg.restore.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
+			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true, ContainerMappings: mapping,
 		})
 		rg.restore.Status.Members = append(rg.restore.Status.Members, snapshotv1alpha1.PodGroupRestoreMemberStatus{
-			ID: id, Pod: &snapshotv1alpha1.ObjectIdentity{Name: pod.Name, UID: pod.UID}, NodeName: "node-a",
-			Containers:  []snapshotv1alpha1.PodGroupRestoreContainerStatus{{Name: "engine", ContainerID: pod.Status.ContainerStatuses[0].ContainerID}},
-			TargetPodIP: pod.Status.PodIP, Phase: snapshotv1alpha1.RestorePhaseAdmitted,
+			ID: id, Pod: snapshotv1alpha1.ObjectIdentity{Name: pod.Name, UID: pod.UID}, NodeName: testNodeName,
+			ContainerMappings: mapping,
+			Containers:        []snapshotv1alpha1.PodGroupRestoreContainerStatus{{Name: "engine", ContainerID: pod.Status.ContainerStatuses[0].ContainerID}},
+			TargetPodIP:       pod.Status.PodIP, Phase: snapshotv1alpha1.RestorePhaseAdmitted,
 		})
 	}
 	return rg
@@ -123,11 +122,13 @@ func groupTarget(t *testing.T, name, ip string) *corev1.Pod {
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "inference", UID: types.UID(name + "-uid")},
 		Spec:       corev1.PodSpec{NodeName: testNodeName, Containers: []corev1.Container{{Name: "engine", Image: "workload:1"}}},
 	}
-	built, err := podcontract.BuildGroupTarget(pod, podcontract.GroupTargetRequest{DestinationContainer: "engine"}, podcontract.Options{})
+	pod.Labels = map[string]string{"replica": "1", "member": name}
+	built, err := podcontract.BuildGroupTarget(pod, podcontract.GroupTargetRequest{
+		SnapshotName: "pair", GroupLabelKeys: []string{"replica"}, MemberLabelKey: "member",
+		SourceContainer: "main", DestinationContainer: "engine",
+	}, podcontract.Options{})
 	require.NoError(t, err)
-	claimed, err := podcontract.ClaimGroupTarget(built, podcontract.RestoreGroupClaim{
-		UID: restoreGroupUID, Mapping: podcontract.ContainerMapping{Source: "main", Destination: "engine"},
-	})
+	claimed, err := podcontract.ClaimGroupTarget(built, restoreGroupUID, podcontract.ContainerMapping{Source: "main", Destination: "engine"})
 	require.NoError(t, err)
 	claimed.Status = corev1.PodStatus{
 		Phase: corev1.PodRunning,
@@ -140,7 +141,18 @@ func groupTarget(t *testing.T, name, ip string) *corev1.Pod {
 	return claimed
 }
 
-func (rg *restoreGroup) unpin() { rg.restore.Status.Members = nil }
+func (rg *restoreGroup) unpin() {
+	for i := range rg.restore.Status.Members {
+		rg.restore.Status.Members[i].Containers = nil
+		rg.restore.Status.Members[i].TargetPodIP = ""
+		rg.restore.Status.Members[i].NodeName = ""
+	}
+}
+
+func (rg *restoreGroup) unform() {
+	rg.restore.Status.FormedTime, rg.restore.Status.GroupContentRef = nil, nil
+	rg.restore.Status.Members = nil
+}
 
 // groupRestoreController is a controller with pod groups on, whose targets
 // join srv, and whose restores restoreFn runs.
@@ -149,8 +161,8 @@ func groupRestoreController(t *testing.T, srv *coordinatortest.Coordinator, rg *
 ) (*NodeController, *kills, *sentinels) {
 	t.Helper()
 	objects := []runtime.Object{rg.captured}
-	for i := range rg.snaps {
-		objects = append(objects, rg.snaps[i], rg.contents[i])
+	for _, content := range rg.contents {
+		objects = append(objects, content)
 	}
 	w := makeTestController(t, nil, objects...)
 	pods := make([]runtime.Object, len(rg.pods))
@@ -165,7 +177,9 @@ func groupRestoreController(t *testing.T, srv *coordinatortest.Coordinator, rg *
 	w.sendSignalFn = k.signal
 	s := &sentinels{}
 	w.writeControlSentinelFn = s.write
-	w.controlSentinelExistsFn = s.exists
+	w.readControlSentinelFn = s.read
+	w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) { return s.read(7, name) }
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error { return nil }
 	restores := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{uidIndex: func(obj any) ([]string, error) {
 		accessor, err := metaAccessor(obj)
 		if err != nil {
@@ -180,7 +194,7 @@ func groupRestoreController(t *testing.T, srv *coordinatortest.Coordinator, rg *
 			if err != nil {
 				return coordinator.Config{}, err
 			}
-			if node != "node-a" {
+			if node != testNodeName {
 				return coordinator.Config{}, fmt.Errorf("the session's node is %q", node)
 			}
 			if srv == nil {
@@ -197,9 +211,10 @@ func groupRestoreController(t *testing.T, srv *coordinatortest.Coordinator, rg *
 // sentinels records the control files a test's controller writes, and
 // answers whether restore-complete exists.
 type sentinels struct {
-	mu       sync.Mutex
-	written  map[string]string
-	complete bool
+	mu              sync.Mutex
+	written         map[string]string
+	complete        bool
+	releasedAttempt types.UID
 }
 
 func (s *sentinels) write(pid int, name string, data []byte) error {
@@ -212,7 +227,19 @@ func (s *sentinels) write(pid int, name string, data []byte) error {
 	return nil
 }
 
-func (s *sentinels) exists(int, string) (bool, error) { return s.complete, nil }
+func (s *sentinels) read(pid int, name string) ([]byte, error) {
+	if !s.complete {
+		if marker := s.get(fmt.Sprintf("%d/%s", pid, name)); marker != "" {
+			return []byte(marker), nil
+		}
+		return nil, nil
+	}
+	attempt := s.releasedAttempt
+	if attempt == "" {
+		attempt = restoreGroupUID
+	}
+	return podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: 8, Attempt: attempt}), nil
+}
 
 func (s *sentinels) get(key string) string {
 	s.mu.Lock()
@@ -312,8 +339,7 @@ func serveTarget(t *testing.T, w *NodeController, pod *corev1.Pod) bool {
 	t.Helper()
 	current, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
-	claim, _, err := podcontract.RestoreGroupClaimOf(current.Annotations)
-	return w.processGroupRestorePod(within(t), current, claim, err)
+	return w.processGroupRestorePod(within(t), current)
 }
 
 func podCondition(t *testing.T, w *NodeController, name string, conditionType string) *corev1.PodCondition {
@@ -353,6 +379,12 @@ func TestGroupRestoreOfTwoMembersThroughTheirSession(t *testing.T) {
 	assert.Equal(t, "pid=42\nattempt=restore-group-uid\npid=42\nattempt=restore-group-uid\n",
 		s.get("7/"+podcontract.RestoreCompleteFile), "restore-complete names the attempt that released the member")
 	assert.Empty(t, k.list())
+	events := eventsForReason(w.clientset.(*fake.Clientset), restoreRequestedReason)
+	require.Len(t, events, 2)
+	assert.ElementsMatch(t, []string{
+		"Restore requested from PodSnapshot pair-leader for destination engine, as member leader of PodGroupRestore pair-again",
+		"Restore requested from PodSnapshot pair-worker for destination engine, as member worker of PodGroupRestore pair-again",
+	}, []string{events[0].Message, events[1].Message})
 	assertFieldManagers(t, w)
 }
 
@@ -392,6 +424,319 @@ func TestGroupRestoreWaitsForItsPin(t *testing.T) {
 	actions := len(w.clientset.(*fake.Clientset).Actions())
 	assert.False(t, serveTarget(t, w, rg.pods[0]))
 	assert.Len(t, w.clientset.(*fake.Clientset).Actions(), actions+1, "an unchanged wait is not written again")
+}
+
+func TestDeclaredGroupRestoreWaitsForClaim(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			want := reasonGroupPending
+			if !valid {
+				delete(pod.Labels, "member")
+				want = podcontract.RestoreReasonIncompatible
+			}
+			w, k, _ := groupRestoreController(t, nil, rg, nil)
+			index := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, index.Add(pod))
+			w.restorePodLister = corev1listers.NewPodLister(index)
+
+			w.enqueueRestorePod(pod)
+			require.Equal(t, 1, w.restoreQueue.Len())
+			key, shutdown := w.restoreQueue.Get()
+			require.False(t, shutdown)
+			w.processRestoreQueueItem(t.Context(), key)
+			condition := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, condition)
+			assert.Equal(t, corev1.ConditionFalse, condition.Status)
+			assert.Equal(t, want, condition.Reason)
+			assert.Nil(t, podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition))
+			assert.Empty(t, k.list())
+		})
+	}
+}
+
+func TestClaimedGroupRestoreWaitsForFormation(t *testing.T) {
+	rg := newRestoreGroup(t)
+	rg.unform()
+	w, k, _ := groupRestoreController(t, nil, rg, nil)
+	assert.False(t, serveTarget(t, w, rg.pods[0]))
+	got := podCondition(t, w, rg.pods[0].Name, podcontract.RestoredCondition)
+	require.NotNil(t, got)
+	assert.Equal(t, reasonGroupPending, got.Reason)
+	assert.Empty(t, k.list())
+}
+
+func failRestoreAttempt(rg *restoreGroup) {
+	rg.restore.Status.Conditions = []metav1.Condition{{
+		Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue,
+		Reason: snapshotv1alpha1.PodGroupReasonCancelled, Message: "attempt cancelled",
+	}}
+}
+
+func TestFailedAttemptEndsOnlyUnreleasedClaimedDestinations(t *testing.T) {
+	for name, tc := range map[string]struct {
+		editLive func(*corev1.Pod)
+		stale    bool
+		released bool
+		wantEnd  bool
+	}{
+		"declared Pod with its saved mapping": {wantEnd: true},
+		"claim remains after declaration removal": {
+			editLive: func(pod *corev1.Pod) {
+				delete(pod.Annotations, podcontract.RestoreFromGroupAnnotation)
+				pod.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=other"
+			},
+			wantEnd: true,
+		},
+		"a standalone declaration was added after the claim": {
+			editLive: func(pod *corev1.Pod) {
+				delete(pod.Annotations, podcontract.RestoreFromGroupAnnotation)
+				pod.Annotations[podcontract.RestoreFromAnnotation] = "another-snapshot"
+			},
+			wantEnd: true,
+		},
+		"the live claim changed": {
+			stale: true,
+			editLive: func(pod *corev1.Pod) {
+				pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = "other-attempt"
+			},
+		},
+		"the live Pod was replaced": {
+			stale:    true,
+			editLive: func(pod *corev1.Pod) { pod.UID = "replacement" },
+		},
+		"released destination": {released: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			rg.unform()
+			failRestoreAttempt(rg)
+			cached := rg.pods[0].DeepCopy()
+			if tc.editLive != nil {
+				tc.editLive(rg.pods[0])
+			}
+			if !tc.stale {
+				cached = rg.pods[0].DeepCopy()
+			}
+			w, k, s := groupRestoreController(t, nil, rg, nil)
+			s.complete = tc.released
+
+			require.True(t, w.groupTargetRelevant(cached))
+			assert.False(t, w.processGroupRestorePod(t.Context(), cached))
+			if tc.wantEnd {
+				assert.Equal(t, []int{7}, k.list())
+				assert.Equal(t, string(restoreFailedSentinelContents), s.get("7/"+podcontract.RestoreFailedFile))
+				assert.Equal(t, []string{"target-0-engine"}, w.runtime.(*fakeRuntime).resolvedContainerIDs)
+				got := podCondition(t, w, cached.Name, podcontract.RestoredCondition)
+				require.NotNil(t, got)
+				assert.Equal(t, corev1.ConditionFalse, got.Status)
+				assert.Equal(t, podcontract.RestoreReasonFailed, got.Reason)
+				assert.Equal(t, snapshotv1alpha1.PodGroupReasonCancelled,
+					podCondition(t, w, cached.Name, podcontract.GroupRestoreFailedCondition).Reason)
+			} else {
+				assert.Empty(t, k.list())
+				assert.Nil(t, podCondition(t, w, cached.Name, podcontract.RestoredCondition))
+			}
+		})
+	}
+}
+
+func TestFormedAttemptEndsClaimedPodOutsideMembership(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := groupTarget(t, "duplicate", "10.1.0.9")
+	rg.pods = append(rg.pods, pod)
+	rg.restore.Status.Pods = append(rg.restore.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
+		Name: pod.Name, UID: pod.UID, MemberID: "leader", Claimed: true,
+		ContainerMappings: rg.restore.Status.Members[0].ContainerMappings,
+	})
+	w, k, _ := groupRestoreController(t, nil, rg, nil)
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, []int{7}, k.list())
+	assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDuplicateMember,
+		podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition).Reason)
+}
+
+func TestGroupRestoreCacheMissConfirmsAttemptLive(t *testing.T) {
+	for name, tc := range map[string]struct {
+		live, listError, released, otherMarker, ambiguous bool
+		wantEnd                                           bool
+	}{
+		"live attempt is pending":                         {live: true},
+		"live List failed":                                {listError: true},
+		"orphaned attempt after restart":                  {wantEnd: true},
+		"released orphan after restart":                   {released: true},
+		"another attempt's marker does not prove release": {otherMarker: true, wantEnd: true},
+		"ambiguous orphan's destination":                  {ambiguous: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			rg.unform()
+			pod := rg.pods[0]
+			if tc.ambiguous {
+				other := pod.Spec.Containers[0].DeepCopy()
+				other.Name = "other"
+				for i := range other.VolumeMounts {
+					if other.VolumeMounts[i].Name == podcontract.SnapshotControlVolumeName {
+						other.VolumeMounts[i].SubPath = other.Name
+					}
+				}
+				pod.Spec.Containers = append(pod.Spec.Containers, *other)
+			}
+			w, k, s := groupRestoreController(t, nil, rg, nil)
+			require.NoError(t, w.podGroups.restores.Delete(mustUnstructured(t, rg.restore)))
+			if tc.live {
+				require.NoError(t, w.client.Create(t.Context(), rg.restore))
+			}
+			if tc.listError {
+				w.client = interceptor.NewClient(w.client.(client.WithWatch), interceptor.Funcs{
+					List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+						return errors.New("API unavailable")
+					},
+				})
+			}
+			s.complete = tc.released || tc.otherMarker
+			if tc.otherMarker {
+				s.releasedAttempt = "some-other-attempt"
+			}
+
+			assert.Equal(t, tc.listError, serveTarget(t, w, pod))
+			got := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			switch {
+			case tc.wantEnd:
+				assert.Equal(t, []int{7}, k.list())
+				require.NotNil(t, got)
+				assert.Equal(t, podcontract.RestoreReasonFailed, got.Reason)
+			case tc.live:
+				assert.Empty(t, k.list())
+				require.NotNil(t, got)
+				assert.Equal(t, reasonGroupPending, got.Reason)
+			case tc.ambiguous:
+				assert.Empty(t, k.list())
+				require.NotNil(t, got)
+				assert.Contains(t, got.Message, "cannot identify a single restore destination")
+			default:
+				assert.Empty(t, k.list())
+				assert.Nil(t, got)
+			}
+		})
+	}
+}
+
+func TestReleasedGroupDestinationSurvivesRuntimeLookupFailure(t *testing.T) {
+	rg := newRestoreGroup(t)
+	rg.unform()
+	failRestoreAttempt(rg)
+	w, k, s := groupRestoreController(t, nil, rg, nil)
+	w.runtime.(*fakeRuntime).resolveContainerPID = 0
+	s.complete = true
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Fatal("a released destination must not get a failure marker")
+		return nil
+	}
+
+	assert.False(t, serveTarget(t, w, rg.pods[0]))
+	assert.Empty(t, k.list())
+	assert.Nil(t, podCondition(t, w, rg.pods[0].Name, podcontract.RestoredCondition))
+}
+
+func TestTerminatedReleasedDestinationKeepsItsOutcome(t *testing.T) {
+	for _, reported := range []bool{true, false} {
+		t.Run(fmt.Sprintf("reported=%t", reported), func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			failRestoreAttempt(rg)
+			pod := rg.pods[0]
+			markStarted(pod)
+			want := podcontract.RestoreReasonInProgress
+			if reported {
+				want = podcontract.RestoreReasonSucceeded
+				findRestoredCondition(pod).Status = corev1.ConditionTrue
+				findRestoredCondition(pod).Reason = want
+			}
+			pod.Status.Phase = corev1.PodSucceeded
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+				Terminated: &corev1.ContainerStateTerminated{},
+			}
+			w, k, sentinels := groupRestoreController(t, nil, rg, nil)
+			sentinels.complete = true
+			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+				t.Fatal("a released destination must not get a failure marker")
+				return nil
+			}
+
+			assert.False(t, serveTarget(t, w, pod))
+			assert.Equal(t, want, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+			assert.Nil(t, podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition))
+			assert.Empty(t, k.list())
+		})
+	}
+}
+
+func TestEndingGroupDestinationRetriesRuntimeAndReleaseReads(t *testing.T) {
+	rg := newRestoreGroup(t)
+	rg.unform()
+	failRestoreAttempt(rg)
+	w, k, s := groupRestoreController(t, nil, rg, nil)
+	pod := rg.pods[0]
+	nodeRuntime := w.runtime.(*fakeRuntime)
+	nodeRuntime.resolveContainerPID = 0
+	hostMarkers := 0
+	w.writePodControlSentinelFn = func(_, _, name string, _ []byte) error {
+		assert.Equal(t, podcontract.RestoreFailedFile, name)
+		hostMarkers++
+		return nil
+	}
+	assert.True(t, serveTarget(t, w, pod))
+	assert.Equal(t, 1, hostMarkers)
+	assert.Empty(t, k.list())
+	assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+
+	nodeRuntime.resolveContainerPID = 7
+	w.readControlSentinelFn = func(int, string) ([]byte, error) { return nil, errors.New("control mount unavailable") }
+	assert.True(t, serveTarget(t, w, pod))
+	assert.Empty(t, k.list())
+	assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+
+	w.readControlSentinelFn = s.read
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, []int{7}, k.list())
+	assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, []int{7}, k.list(), "the recorded outcome does not replay process termination")
+}
+
+func TestEndingGroupDestinationWaitsForARestartingContainer(t *testing.T) {
+	rg := newRestoreGroup(t)
+	rg.unform()
+	failRestoreAttempt(rg)
+	pod := rg.pods[0]
+	pod.Spec.RestartPolicy = corev1.RestartPolicyNever
+	restart := corev1.ContainerRestartPolicyAlways
+	pod.Spec.Containers[0].RestartPolicy = &restart
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: 1},
+	}
+	w, k, _ := groupRestoreController(t, nil, rg, nil)
+	nodeRuntime := w.runtime.(*fakeRuntime)
+	nodeRuntime.resolveContainerPID = 0
+
+	assert.True(t, serveTarget(t, w, pod))
+	assert.Empty(t, k.list())
+	assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+		Running: &corev1.ContainerStateRunning{StartedAt: metav1.Now()},
+	}
+	pod.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+	_, err := w.clientset.CoreV1().Pods(pod.Namespace).UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	nodeRuntime.resolveContainerPID = 7
+
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, []int{7}, k.list())
+	assert.Contains(t, nodeRuntime.resolvedContainerIDs, "replacement")
 }
 
 func TestGroupRestoreReasons(t *testing.T) {
@@ -473,7 +818,7 @@ func TestGroupRestoreReportsEveryPreflightFailure(t *testing.T) {
 				rg.pods = append(rg.pods, groupTarget(t, "stranger", "10.1.0.9"))
 				return rg.pods[len(rg.pods)-1]
 			},
-			want: "has no target for it",
+			want: "formed without this Pod",
 		},
 		"a Pod that is not Pending or Running": {
 			target: func(_ *testing.T, rg *restoreGroup) *corev1.Pod {
@@ -526,28 +871,28 @@ func TestGroupRestoreWaitsOutATransientRead(t *testing.T) {
 	failing.Store("")
 	failReads(w, func(obj client.Object) error {
 		switch obj.(type) {
-		case *snapshotv1alpha1.PodGroupSnapshot:
-			if failing.Load() == "PodGroupSnapshot" {
+		case *snapshotv1alpha1.PodGroupSnapshotContent:
+			if failing.Load() == "PodGroupSnapshotContent" {
 				return apierrors.NewTooManyRequests("the API server is throttling", 1)
 			}
-		case *snapshotv1alpha1.PodSnapshot:
-			if failing.Load() == "PodSnapshot" {
-				return apierrors.NewServerTimeout(schema.GroupResource{Group: "nvidia.com", Resource: "podsnapshots"}, "get", 1)
+		case *snapshotv1alpha1.PodSnapshotContent:
+			if failing.Load() == "PodSnapshotContent" {
+				return apierrors.NewServerTimeout(schema.GroupResource{Group: "nvidia.com", Resource: "podsnapshotcontents"}, "get", 1)
 			}
 		}
 		return nil
 	})
 
 	for kind, want := range map[string]string{
-		"PodGroupSnapshot": "Unable to read PodGroupSnapshot inference/pair; retrying",
-		"PodSnapshot":      "Unable to read PodSnapshot inference/pair-leader of member leader; retrying",
+		"PodGroupSnapshotContent": "Unable to read PodGroupSnapshotContent captured-pair; retrying",
+		"PodSnapshotContent":      "Unable to read PodSnapshotContent content-leader; retrying",
 	} {
 		failing.Store(kind)
 		assert.True(t, serveTarget(t, w, rg.pods[0]), "a failed read of the %s is tried again", kind)
 		restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
 		require.NotNil(t, restored)
 		assert.Equal(t, reasonGroupPending, restored.Reason)
-		assert.Equal(t, want, restored.Message)
+		assert.Contains(t, restored.Message, want)
 		assert.Nil(t, podCondition(t, w, "target-0", podcontract.GroupRestoreFailedCondition))
 	}
 	waitForLeaving(t, w)
@@ -563,10 +908,10 @@ func TestGroupRestoreWaitsOutATransientRead(t *testing.T) {
 	assert.Empty(t, k.list())
 }
 
-func TestGroupRestoreFailsWhenItsSnapshotIsGone(t *testing.T) {
+func TestGroupRestoreFailsWhenItsContentIsGone(t *testing.T) {
 	for kind, gone := range map[string]func(client.Object) bool{
-		"PodGroupSnapshot": func(obj client.Object) bool { _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); return ok },
-		"PodSnapshot":      func(obj client.Object) bool { _, ok := obj.(*snapshotv1alpha1.PodSnapshot); return ok },
+		"PodGroupSnapshotContent": func(obj client.Object) bool { _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); return ok },
+		"PodSnapshotContent":      func(obj client.Object) bool { _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); return ok },
 	} {
 		t.Run(kind, func(t *testing.T) {
 			rg := newRestoreGroup(t)
@@ -668,12 +1013,36 @@ func TestGroupRestoreIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 	w.config.Restore.TimeoutSeconds = 60
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	claim, _, err := podcontract.RestoreGroupClaimOf(rg.pods[0].Annotations)
-	require.NoError(t, err)
-
-	w.processGroupRestorePod(ctx, rg.pods[0], claim, nil)
-	assert.WithinDuration(t, rg.restore.CreationTimestamp.Add(600*time.Second), deadline, time.Second,
+	w.processGroupRestorePod(ctx, rg.pods[0])
+	assert.WithinDuration(t, rg.restore.Status.FormedTime.Add(600*time.Second), deadline, time.Second,
 		"restore.timeoutSeconds does not bound a member, so it fails as the group does")
+}
+
+func TestGroupRestoreDoesNotReleaseAfterItsDeadline(t *testing.T) {
+	rg := newRestoreGroup(t)
+	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+	deadline := rg.restore.Status.FormedTime.Add(600 * time.Second)
+	var w *NodeController
+	w, k, s := groupRestoreController(t, srv, rg,
+		func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+			require.NoError(t, req.Committed(ctx))
+			w.nowFn = func() time.Time { return deadline }
+			return executor.RestoreResult{PlaceholderHostPID: 7, RestoredPID: 42}, nil
+		})
+
+	assert.False(t, serveTarget(t, w, rg.pods[0]))
+	assert.Empty(t, s.get("7/"+podcontract.RestoreCompleteFile))
+	assert.Equal(t, []int{7}, k.list())
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
+		podCondition(t, w, rg.pods[0].Name, podcontract.GroupRestoreFailedCondition).Reason)
+
+	// The local clock reached the deadline first. The session's outcome
+	// is still available for the coordinator's deadline decision.
+	peer, err := coordinator.Connect(within(t), srv.Config(restoreGroupUID, "worker"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = peer.Close() })
+	require.NoError(t, peer.Fail(within(t), session.ReasonDeadlineExceeded))
+	waitForLeaving(t, w)
 }
 
 func TestGroupRestoreAfterARestart(t *testing.T) {
@@ -699,20 +1068,20 @@ func TestGroupRestoreAfterARestart(t *testing.T) {
 		assert.NotNil(t, podCondition(t, w, "target-0", podcontract.RestoreStartedCondition))
 	})
 
-	t.Run("a released member waits out a failed read of its snapshot", func(t *testing.T) {
+	t.Run("a released member waits out a failed read of its content", func(t *testing.T) {
 		rg := newRestoreGroup(t)
 		started(rg.pods[0])
 		restoreFn := &memberRestore{}
 		w, k, s := groupRestoreController(t, nil, rg, restoreFn.fn)
 		s.complete = true
 		failReads(w, func(obj client.Object) error {
-			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
 				return apierrors.NewTooManyRequests("the API server is throttling", 1)
 			}
 			return nil
 		})
 
-		assert.True(t, serveTarget(t, w, rg.pods[0]), "its post-restore action needs the snapshot, so it tries again")
+		assert.True(t, serveTarget(t, w, rg.pods[0]), "its post-restore action needs the bound content, so it tries again")
 		assert.Equal(t, podcontract.RestoreReasonInProgress, podCondition(t, w, "target-0", podcontract.RestoredCondition).Reason)
 		assert.Empty(t, k.list())
 	})
@@ -745,40 +1114,32 @@ func TestGroupRestoreAfterARestart(t *testing.T) {
 
 func TestRestoreMemberOf(t *testing.T) {
 	rg := newRestoreGroup(t)
+	// Status is a map list. Its order does not decide ranks.
+	rg.restore.Status.Members[0], rg.restore.Status.Members[1] = rg.restore.Status.Members[1], rg.restore.Status.Members[0]
+	rg.restore.Status.Members[1].NodeName = "coordinator-node"
 	w, _, _ := groupRestoreController(t, nil, rg, nil)
-	claim, bound, err := podcontract.RestoreGroupClaimOf(rg.pods[1].Annotations)
+	attempt, err := w.findGroupRestore(t.Context(), rg.restore.Namespace, restoreGroupUID)
 	require.NoError(t, err)
-	require.True(t, bound)
+	require.NotNil(t, attempt)
+	member := restoreMemberOf(attempt, rg.pods[1].UID)
+	require.NotNil(t, member)
+	assert.Equal(t, "worker", member.id)
+	assert.Equal(t, restoreGroupUID, member.attempt())
+	require.NotNil(t, member.pin)
+	assert.Equal(t, rg.pods[1].UID, fence(member, rg.pods[1]))
+	assert.WithinDuration(t, rg.restore.Status.FormedTime.Add(600*time.Second), member.deadline, time.Second)
+	node, err := w.restoreSessionNode(member)(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "coordinator-node", node)
 
-	m, err := w.restoreMemberOf(rg.pods[1], claim)
-	require.NoError(t, err)
-	require.NotNil(t, m)
-	assert.Equal(t, "worker", m.id)
-	assert.Equal(t, restoreGroupUID, m.attempt())
-	require.NotNil(t, m.pin)
-	assert.Equal(t, rg.pods[1].UID, fence(m, rg.pods[1]))
-	assert.WithinDuration(t, rg.restore.CreationTimestamp.Add(600*time.Second), m.deadline, time.Second)
-	node, err := w.restoreSessionNode(m)(within(t))
-	require.NoError(t, err)
-	assert.Equal(t, "node-a", node)
-
-	stranger := groupTarget(t, "stranger", "10.1.0.9")
-	_, err = w.restoreMemberOf(stranger, claim)
-	require.ErrorContains(t, err, "has no target for it")
-
-	other := claim
-	other.UID = "unknown-uid"
-	m, err = w.restoreMemberOf(rg.pods[0], other)
-	require.NoError(t, err)
-	assert.Nil(t, m, "a PodGroupRestore the agent has not seen is waited for")
-
-	unpinned := newRestoreGroup(t)
-	unpinned.unpin()
-	w, _, _ = groupRestoreController(t, nil, unpinned, nil)
-	m, err = w.restoreMemberOf(unpinned.pods[0], claim)
-	require.NoError(t, err)
-	assert.Nil(t, m.pin)
-	assert.Equal(t, unpinned.pods[0].UID, fence(m, unpinned.pods[0]), "before the pin, writes are fenced on the Pod read")
+	assert.Nil(t, restoreMemberOf(attempt, "other-pod"))
+	rg.unpin()
+	member = restoreMemberOf(rg.restore, rg.pods[0].UID)
+	require.NotNil(t, member)
+	assert.Nil(t, member.pin)
+	assert.Equal(t, rg.pods[0].UID, fence(member, rg.pods[0]))
+	rg.unform()
+	assert.Nil(t, restoreMemberOf(rg.restore, rg.pods[0].UID))
 }
 
 func TestCheckGroupPin(t *testing.T) {
@@ -796,6 +1157,19 @@ func TestCheckGroupPin(t *testing.T) {
 		"the pinned Pod and container": {},
 		"another Pod": {
 			modify:     func(_ *corev1.Pod, pin *snapshotv1alpha1.PodGroupRestoreMemberStatus) { pin.Pod.UID = "replaced" },
+			wantReason: snapshotv1alpha1.PodGroupReasonPodIPChanged,
+			reads:      1,
+		},
+		"another node": {
+			modify:     func(_ *corev1.Pod, pin *snapshotv1alpha1.PodGroupRestoreMemberStatus) { pin.NodeName = "other-node" },
+			wantReason: snapshotv1alpha1.PodGroupReasonPodIPChanged,
+			reads:      1,
+		},
+		"the pinned IPv4 becomes secondary": {
+			modify: func(pod *corev1.Pod, _ *snapshotv1alpha1.PodGroupRestoreMemberStatus) {
+				pod.Status.PodIPs = []corev1.PodIP{{IP: "fd00::10"}, {IP: pod.Status.PodIP}}
+				pod.Status.PodIP = "fd00::10"
+			},
 			wantReason: snapshotv1alpha1.PodGroupReasonPodIPChanged,
 			reads:      1,
 		},
@@ -847,9 +1221,12 @@ func TestCheckGroupPin(t *testing.T) {
 				tc.modify(rg.pods[0], &rg.restore.Status.Members[0])
 			}
 			w, _, _ := groupRestoreController(t, nil, rg, nil)
-			claim, _, _ := podcontract.RestoreGroupClaimOf(rg.pods[0].Annotations)
-			m, err := w.restoreMemberOf(rg.pods[0], claim)
-			require.NoError(t, err)
+			// Read the fixed binding before changing the cached or live Pod.
+			m := restoreMemberOf(rg.restore, rg.restore.Status.Members[0].Pod.UID)
+			require.NotNil(t, m)
+			if m.pin == nil {
+				m.pin = &rg.restore.Status.Members[0]
+			}
 			pod := rg.pods[0].DeepCopy()
 			if tc.stale != nil {
 				tc.stale(pod)
@@ -945,14 +1322,14 @@ func TestCheckGroupPinConfirmsAMismatch(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			rg := newRestoreGroup(t)
 			w, _, _ := groupRestoreController(t, nil, rg, nil)
-			claim, _, _ := podcontract.RestoreGroupClaimOf(rg.pods[0].Annotations)
-			m, err := w.restoreMemberOf(rg.pods[0], claim)
-			require.NoError(t, err)
+			// Read the fixed binding before changing the cached or live Pod.
+			m := restoreMemberOf(rg.restore, rg.restore.Status.Members[0].Pod.UID)
+			require.NotNil(t, m)
 			tc.apiServer(w.clientset.(*fake.Clientset), rg.pods[0])
 			cached := rg.pods[0].DeepCopy()
 			cached.Status.PodIP = "10.9.9.9"
 
-			_, err = w.checkGroupPin(within(t), cached, m)
+			_, err := w.checkGroupPin(within(t), cached, m)
 			assert.Equal(t, 1, podReads(w), "one read decides")
 			if tc.wantWait != "" {
 				var pending *restorePendingError
@@ -1074,6 +1451,7 @@ func TestCheckPodGroupRestoresReadable(t *testing.T) {
 
 func TestEnqueueGroupTargets(t *testing.T) {
 	rg := newRestoreGroup(t)
+	rg.restore.Status.Members = rg.restore.Status.Members[1:]
 	w, _, _ := groupRestoreController(t, nil, rg, nil)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	other := groupTarget(t, "target-1", "10.1.0.2")
@@ -1154,20 +1532,20 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 		port  intstr.IntOrString
 		reads func(client.Object) error
 	}{
-		"its PodGroupSnapshot is gone": {
+		"its PodGroupSnapshotContent is gone": {
 			port: intstr.FromInt32(8000),
 			reads: func(obj client.Object) error {
-				if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
-					return apierrors.NewNotFound(schema.GroupResource{Group: "nvidia.com", Resource: "podgroupsnapshots"}, "pair")
+				if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
+					return apierrors.NewNotFound(schema.GroupResource{Group: "nvidia.com", Resource: "podgroupsnapshotcontents"}, obj.GetName())
 				}
 				return nil
 			},
 		},
-		"its PodSnapshot is gone": {
+		"its PodSnapshotContent is gone": {
 			port: intstr.FromInt32(8000),
 			reads: func(obj client.Object) error {
-				if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
-					return apierrors.NewNotFound(schema.GroupResource{Group: "nvidia.com", Resource: "podsnapshots"}, obj.GetName())
+				if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
+					return apierrors.NewNotFound(schema.GroupResource{Group: "nvidia.com", Resource: "podsnapshotcontents"}, obj.GetName())
 				}
 				return nil
 			},
@@ -1231,7 +1609,8 @@ func TestGroupRestoreRecoveryKeepsTheAttemptsDeadline(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			rg := newRestoreGroup(t)
-			rg.restore.CreationTimestamp = metav1.NewTime(time.Now().Add(tc.created)) // a 10-minute deadline
+			formed := metav1.NewTime(time.Now().Add(tc.created))
+			rg.restore.Status.FormedTime = &formed // a 10-minute deadline
 			markStarted(rg.pods[0])
 			withPostRestore(rg, intstr.FromInt32(8000))
 			w, k, s := groupRestoreController(t, nil, rg, (&memberRestore{}).fn)
@@ -1255,7 +1634,7 @@ func throttleSnapshotReads(w *NodeController) *atomic.Int32 {
 	reads := &atomic.Int32{}
 	failReads(w, func(obj client.Object) error {
 		switch obj.(type) {
-		case *snapshotv1alpha1.PodGroupSnapshot, *snapshotv1alpha1.PodSnapshot:
+		case *snapshotv1alpha1.PodGroupSnapshotContent, *snapshotv1alpha1.PodSnapshotContent:
 			reads.Add(1)
 			return apierrors.NewTooManyRequests("the API server is throttling", 1)
 		}
@@ -1298,7 +1677,8 @@ func TestGroupRestoreRecoveryStopsWaitingForItsSnapshotAtTheDeadline(t *testing.
 	} {
 		t.Run(name, func(t *testing.T) {
 			rg := newRestoreGroup(t)
-			rg.restore.CreationTimestamp = metav1.NewTime(time.Now().Add(tc.created)) // a 10-minute deadline
+			formed := metav1.NewTime(time.Now().Add(tc.created))
+			rg.restore.Status.FormedTime = &formed // a 10-minute deadline
 			markStarted(rg.pods[0])
 			withPostRestore(rg, intstr.FromInt32(8000))
 			w, k, s := groupRestoreController(t, nil, rg, (&memberRestore{}).fn)

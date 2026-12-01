@@ -95,11 +95,15 @@ func (w *NodeController) joinAttempt(ctx context.Context, attempt ktypes.UID, me
 // connection until the session ends, which the slowest member, or the
 // session's deadline, decides; ctx is the agent's, so a shutdown closes it.
 func (w *NodeController) leaveAttempt(ctx context.Context, log logr.Logger, g *group.Member) {
+	w.finishAttemptInBackground(ctx, log, g.Attempt(), g.Leave)
+}
+
+func (w *NodeController) finishAttemptInBackground(ctx context.Context, log logr.Logger, attempt string, finish func(context.Context) error) {
 	w.podGroups.leaving.Add(1)
 	go func() {
 		defer w.podGroups.leaving.Done()
-		if err := g.Leave(ctx); err != nil && ctx.Err() == nil {
-			log.Info("The pod group's attempt ended without every member done", "attempt", g.Attempt(), "error", err.Error())
+		if err := finish(ctx); err != nil && ctx.Err() == nil {
+			log.Info("The pod group's attempt ended without every member done", "attempt", attempt, "error", err.Error())
 		}
 	}()
 }

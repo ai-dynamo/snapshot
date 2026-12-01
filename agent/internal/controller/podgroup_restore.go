@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -82,6 +83,7 @@ func (w *NodeController) startPodGroupRestoreInformer() (cache.InformerSynced, e
 	if _, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    w.enqueueGroupTargets,
 		UpdateFunc: func(_, obj any) { w.enqueueGroupTargets(obj) },
+		DeleteFunc: w.enqueueGroupTargets,
 	}); err != nil {
 		return nil, fmt.Errorf("add PodGroupRestore informer handler: %w", err)
 	}
@@ -107,13 +109,17 @@ func (w *NodeController) enqueueGroupTargets(obj any) {
 	if !ok || w.restorePodLister == nil {
 		return
 	}
-	for _, target := range restore.Spec.Targets {
-		pod, err := w.restorePodLister.Pods(restore.Namespace).Get(target.PodRef.Name)
-		if err != nil || pod.Spec.NodeName != w.config.NodeName ||
-			pod.Annotations[podcontract.RestoreGroupUIDAnnotation] != string(restore.UID) {
-			continue
+	enqueue := func(name string, uid ktypes.UID) {
+		pod, err := w.restorePodLister.Pods(restore.Namespace).Get(name)
+		if err == nil && pod.UID == uid && pod.Spec.NodeName == w.config.NodeName {
+			w.restoreQueue.Add(client.ObjectKeyFromObject(pod))
 		}
-		w.restoreQueue.Add(client.ObjectKeyFromObject(pod))
+	}
+	for _, member := range restore.Status.Members {
+		enqueue(member.Pod.Name, member.Pod.UID)
+	}
+	for _, pod := range restore.Status.Pods {
+		enqueue(pod.Name, pod.UID)
 	}
 }
 
@@ -132,105 +138,98 @@ func podGroupRestoreFromInformerObj(obj any) (*snapshotv1alpha1.PodGroupRestore,
 	return restore, true
 }
 
-// groupTargetRelevant reports whether pod is a claimed group target on this
-// node that the agent serves.
+// groupTargetRelevant reports whether this node serves the Pod's declared
+// group restore or a claim that remains after the declaration was edited.
 func (w *NodeController) groupTargetRelevant(pod *corev1.Pod) bool {
-	if w.podGroups == nil || pod.Spec.NodeName != w.config.NodeName {
-		return false
-	}
-	_, bound := pod.Annotations[podcontract.RestoreGroupUIDAnnotation]
-	return bound
+	_, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]
+	_, claimed := pod.Annotations[podcontract.RestoreGroupUIDAnnotation]
+	return w.podGroups != nil && pod.Spec.NodeName == w.config.NodeName && (declared || claimed)
 }
 
-// restoreMember is a claimed group target's part in its PodGroupRestore.
+// restoreMember is a formed attempt's fixed binding to one Pod.
 type restoreMember struct {
-	restore *snapshotv1alpha1.PodGroupRestore
-	claim   podcontract.RestoreGroupClaim
-	// id is the ID of the target whose podRef names the Pod: the member of the
-	// PodGroupSnapshot it restores.
-	id string
-	// pin is the member's status once the operator pinned it, or nil.
-	pin *snapshotv1alpha1.PodGroupRestoreMemberStatus
-	// deadline is the PodGroupRestore's creation plus spec.deadlineSeconds.
+	restore  *snapshotv1alpha1.PodGroupRestore
+	id       string
+	mapping  podcontract.ContainerMapping
+	pin      *snapshotv1alpha1.PodGroupRestoreMemberStatus
 	deadline time.Time
 }
 
 func (m *restoreMember) attempt() ktypes.UID { return m.restore.UID }
 
-// fence returns the UID that every write on the Pod is fenced on: the pinned
-// Pod's, or, before the pin, the UID of the Pod the agent read.
+// fence returns the pinned Pod's UID, or the UID observed before pinning.
 func fence(m *restoreMember, pod *corev1.Pod) ktypes.UID {
-	if m != nil && m.pin != nil && m.pin.Pod != nil {
+	if m != nil && m.pin != nil {
 		return m.pin.Pod.UID
 	}
 	return pod.UID
 }
 
-// restoreMemberOf finds the PodGroupRestore that pod's binding names, by UID,
-// and the target whose podRef names the Pod. It returns nil while the agent
-// has not seen the PodGroupRestore.
-func (w *NodeController) restoreMemberOf(pod *corev1.Pod, claim podcontract.RestoreGroupClaim) (*restoreMember, error) {
-	objs, err := w.podGroups.restores.ByIndex(uidIndex, string(claim.UID))
+// findGroupRestore serves cache hits, and confirms a cache miss against the
+// API before treating a claim as orphaned.
+func (w *NodeController) findGroupRestore(ctx context.Context, namespace string, uid ktypes.UID) (*snapshotv1alpha1.PodGroupRestore, error) {
+	objs, err := w.podGroups.restores.ByIndex(uidIndex, string(uid))
 	if err != nil {
-		return nil, fmt.Errorf("look up PodGroupRestore %s: %w", claim.UID, err)
+		return nil, fmt.Errorf("look up PodGroupRestore %s: %w", uid, err)
 	}
-	var restore *snapshotv1alpha1.PodGroupRestore
 	for _, obj := range objs {
-		if r, ok := podGroupRestoreFromInformerObj(obj); ok && r.Namespace == pod.Namespace {
-			restore = r
+		if restore, ok := podGroupRestoreFromInformerObj(obj); ok && restore.Namespace == namespace {
+			return restore, nil
 		}
 	}
-	if restore == nil {
-		return nil, nil
+	list := &snapshotv1alpha1.PodGroupRestoreList{}
+	if err := w.client.List(ctx, list, client.InNamespace(namespace)); err != nil {
+		return nil, fmt.Errorf("confirm whether PodGroupRestore %s exists: %w", uid, err)
 	}
-	i := slices.IndexFunc(restore.Spec.Targets, func(t snapshotv1alpha1.PodGroupRestoreTarget) bool {
-		return t.PodRef.Name == pod.Name && (t.PodRef.UID == "" || t.PodRef.UID == pod.UID)
-	})
-	if i < 0 {
-		return nil, fmt.Errorf("PodGroupRestore %s/%s, which claims the Pod, has no target for it", restore.Namespace, restore.Name)
-	}
-	m := &restoreMember{
-		restore:  restore,
-		claim:    claim,
-		id:       restore.Spec.Targets[i].ID,
-		deadline: restore.CreationTimestamp.Add(time.Duration(restore.Spec.DeadlineSeconds) * time.Second),
-	}
-	for j := range restore.Status.Members {
-		if status := &restore.Status.Members[j]; status.ID == m.id && status.Pod != nil {
-			m.pin = status
+	for i := range list.Items {
+		if list.Items[i].UID == uid {
+			return &list.Items[i], nil
 		}
 	}
-	return m, nil
+	return nil, nil
 }
 
-// restoreSessionNode reads the node of the rank-0 member of m's attempt: the
-// first member of the PodGroupSnapshot it restores, as its PodGroupRestore's
-// status pins it.
+// restoreMemberOf matches only a formed attempt's immutable Pod UID binding.
+func restoreMemberOf(restore *snapshotv1alpha1.PodGroupRestore, uid ktypes.UID) *restoreMember {
+	if restore.Status.FormedTime == nil {
+		return nil
+	}
+	for i := range restore.Status.Members {
+		member := &restore.Status.Members[i]
+		if member.Pod.UID != uid {
+			continue
+		}
+		m := &restoreMember{
+			restore: restore, id: member.ID,
+			deadline: restore.Status.FormedTime.Add(time.Duration(restore.Spec.DeadlineSeconds) * time.Second),
+		}
+		if len(member.ContainerMappings) == 1 {
+			m.mapping = podcontract.ContainerMapping(member.ContainerMappings[0])
+		}
+		if member.NodeName != "" && member.TargetPodIP != "" && len(member.Containers) != 0 {
+			m.pin = member
+		}
+		return m
+	}
+	return nil
+}
+
+// restoreSessionNode reads rank zero from the bound group content and its
+// node from the attempt's immutable runtime pins.
 func (w *NodeController) restoreSessionNode(m *restoreMember) group.SessionNode {
 	return func(ctx context.Context) (string, error) {
-		podGroup, err := w.restoredPodGroup(ctx, m)
-		if apierrors.IsNotFound(err) || errors.Is(err, errReplacedPodGroup) {
+		content, err := w.groupContentForRestore(ctx, m.restore)
+		if apierrors.IsNotFound(err) {
 			return "", fmt.Errorf("%w: %w", err, group.ErrNoAttempt)
 		}
 		if err != nil {
 			return "", err
 		}
-		if len(podGroup.Spec.Members) == 0 {
-			return "", nil
-		}
-		rankZero := podGroup.Spec.Members[0].ID
-		objs, err := w.podGroups.restores.ByIndex(uidIndex, string(m.attempt()))
-		if err != nil {
-			return "", err
-		}
-		for _, obj := range objs {
-			restore, ok := podGroupRestoreFromInformerObj(obj)
-			if !ok {
-				continue
-			}
-			for _, status := range restore.Status.Members {
-				if status.ID == rankZero {
-					return status.NodeName, nil
+		if len(content.Spec.Members) > 0 {
+			rankZero := content.Spec.Members[0].ID
+			for _, member := range m.restore.Status.Members {
+				if member.ID == rankZero {
+					return member.NodeName, nil
 				}
 			}
 		}
@@ -238,31 +237,13 @@ func (w *NodeController) restoreSessionNode(m *restoreMember) group.SessionNode 
 	}
 }
 
-// restoredPodGroup reads the PodGroupSnapshot that m's PodGroupRestore names,
-// and checks its UID. The operator's in-use finalizer keeps it while the
-// restore is unfinished, so a PodGroupSnapshot that is gone or replaced fails
-// the member. A read that fails otherwise is pending: the target tries again.
-func (w *NodeController) restoredPodGroup(ctx context.Context, m *restoreMember) (*snapshotv1alpha1.PodGroupSnapshot, error) {
-	ref := m.restore.Spec.SnapshotRef
-	key := client.ObjectKey{Namespace: m.restore.Namespace, Name: ref.Name}
-	podGroup := &snapshotv1alpha1.PodGroupSnapshot{}
-	if err := w.client.Get(ctx, key, podGroup); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("PodGroupSnapshot %s, which PodGroupRestore %s restores, is gone: %w", key, m.restore.Name, err)
-		}
-		w.log.Error(err, "Failed to read the PodGroupSnapshot of a group restore", "podGroupSnapshot", key.String())
-		return nil, newRestorePendingError(reasonGroupPending, fmt.Sprintf("Unable to read PodGroupSnapshot %s; retrying", key))
+func (w *NodeController) groupContentForRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
+	ref := restore.Status.GroupContentRef
+	if ref == nil {
+		return nil, fmt.Errorf("PodGroupRestore %s has no bound group content", restore.Name)
 	}
-	if podGroup.UID != ref.UID {
-		return nil, fmt.Errorf("PodGroupSnapshot %s has UID %s, not the %s that PodGroupRestore %s names: %w",
-			key, podGroup.UID, ref.UID, m.restore.Name, errReplacedPodGroup)
-	}
-	return podGroup, nil
+	return w.readGroupRestoreContent(ctx, *ref)
 }
-
-// errReplacedPodGroup reports a PodGroupSnapshot that is not the one a
-// PodGroupRestore names.
-var errReplacedPodGroup = errors.New("the PodGroupSnapshot was replaced")
 
 // restoreOutcome is the end of a group target's restore, as its report says.
 type restoreOutcome struct {
@@ -274,6 +255,8 @@ type restoreOutcome struct {
 	// groupReason, when set, goes on nvidia.com/GroupRestoreFailed: the
 	// session's reason, or one of the agent's group checks.
 	groupReason string
+	// endedAttempt is set after ending a destination, even if status needs retrying.
+	endedAttempt ktypes.UID
 }
 
 func succeededOutcome(m *restoreMember, pod *corev1.Pod, message string) *restoreOutcome {
@@ -299,19 +282,53 @@ func groupCheckFailed(reason, format string, args ...any) error {
 	return &groupCheckError{reason: reason, err: fmt.Errorf(format, args...)}
 }
 
-// processGroupRestorePod serves one claimed group target, as
-// processRestoreQueueItem does a Pod restored on its own. Every condition it
-// writes on the Pod is fenced (see targetstatus). It reports whether the Pod
-// should be looked at again after restoreSafetyRequeueInterval.
-func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1.Pod, claim podcontract.RestoreGroupClaim, claimErr error) bool {
-	log := w.log.WithValues("pod", client.ObjectKeyFromObject(pod).String(), "attempt", claim.UID)
+// processGroupRestorePod serves a declared or claimed group restore on the
+// Pod's queue key. Its return value requests a safety requeue.
+func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1.Pod) bool {
+	claim, _, claimErr := podcontract.RestoreGroupClaimOf(pod.Annotations)
+	// A conflicting declaration can prevent work from starting, but does
+	// not revoke a claim that authorizes cleanup.
 	if claimErr != nil {
-		// The operator never writes such a binding, and the NRI plugin refuses
-		// to create the Pod's containers, so nothing runs in it.
-		log.Error(claimErr, "Restore Pod has an invalid pod group binding")
-		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning,
-			podcontract.RestoreReasonFailed, fmt.Sprintf("Invalid pod group binding: %v", claimErr))
-		return false
+		raw := pod.Annotations[podcontract.RestoreGroupUIDAnnotation]
+		if strings.TrimSpace(raw) != "" {
+			claim = ktypes.UID(raw)
+		}
+	}
+	log := w.log.WithValues("pod", client.ObjectKeyFromObject(pod).String(), "attempt", claim)
+	if pod.DeletionTimestamp != nil {
+		return w.removeRestoreFinalizerWithEvent(ctx, pod)
+	}
+	if claim == "" {
+		if claimErr == nil {
+			_, claimErr = podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+		}
+		if claimErr != nil {
+			return w.reportGroupRestoreWait(ctx, log, pod, podcontract.RestoreReasonIncompatible, claimErr.Error())
+		}
+		return w.reportGroupRestoreWait(ctx, log, pod, reasonGroupPending, "Waiting for the operator to claim this Pod")
+	}
+
+	restore, err := w.findGroupRestore(ctx, pod.Namespace, claim)
+	if err != nil {
+		log.Error(err, "Cannot look up the restore attempt; checking again")
+		return true
+	}
+	var member *restoreMember
+	if restore != nil {
+		member = restoreMemberOf(restore, pod.UID)
+	}
+	reason, message := groupDestinationEndReason(restore, member, claim)
+	if reason != "" {
+		if outcome := w.pendingRestoreOutcome(pod); outcome != nil && outcome.endedAttempt == claim {
+			if w.restoreHandled(pod) {
+				return w.removeRestoreFinalizerWithEvent(ctx, pod)
+			}
+			return w.finishGroupRestore(ctx, log, pod, outcome) != nil
+		}
+		released, retry := w.endGroupDestination(ctx, log, pod, restore, claim, reason, message)
+		if !released {
+			return retry
+		}
 	}
 	if w.restoreHandled(pod) {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
@@ -322,28 +339,30 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 	if isRestoreTerminal(pod) {
 		return w.handleTerminalRestorePod(ctx, pod)
 	}
-	if pod.DeletionTimestamp != nil {
-		return w.removeRestoreFinalizerWithEvent(ctx, pod)
-	}
-	member, err := w.restoreMemberOf(pod, claim)
-	if err != nil {
-		return w.handleGroupPreflightError(ctx, log, pod, nil, err)
+	if claimErr != nil && reason == "" {
+		return w.reportGroupRestoreWait(ctx, log, pod, podcontract.RestoreReasonIncompatible, claimErr.Error())
 	}
 	if member == nil {
-		w.reportGroupPending(ctx, log, pod, nil, fmt.Sprintf("Waiting for PodGroupRestore %s, which claims this Pod", claim.UID))
-		return false
+		if reason != "" {
+			// The destination was already released and there is no remaining
+			// member work to recover.
+			return w.removeRestoreFinalizerWithEvent(ctx, pod)
+		}
+		return w.reportGroupRestoreWait(ctx, log, pod, reasonGroupPending, "Waiting for the restore group to form")
 	}
 	log = log.WithValues("member", member.id)
-	if restoreStarted(pod) {
+	if member.pin != nil && restoreStarted(pod) {
 		return w.recoverStartedGroupRestore(ctx, log, pod, member)
+	}
+	if reason != "" {
+		return w.removeRestoreFinalizerWithEvent(ctx, pod)
 	}
 	if !isRestorePodActive(pod) {
 		return w.handleGroupPreflightError(ctx, log, pod, member,
 			fmt.Errorf("pod %s/%s is not eligible for restore in phase %s; expected Pending or Running", pod.Namespace, pod.Name, pod.Status.Phase))
 	}
 	if member.pin == nil {
-		w.reportGroupPending(ctx, log, pod, member, fmt.Sprintf("Waiting for PodGroupRestore %s to pin this Pod", member.restore.Name))
-		return false
+		return w.reportGroupRestoreWait(ctx, log, pod, reasonGroupPending, fmt.Sprintf("Waiting for PodGroupRestore %s to pin this Pod", member.restore.Name))
 	}
 	plan, containerID, err := w.preflightGroupRestore(ctx, pod, member)
 	if err != nil {
@@ -357,20 +376,19 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 	return w.runGroupRestore(ctx, log, pod, member, plan, containerID)
 }
 
-// reportGroupPending reports, on nvidia.com/Restored, that the target waits
-// for its group. A report already on the Pod is not written again.
-func (w *NodeController) reportGroupPending(ctx context.Context, log logr.Logger, pod *corev1.Pod, m *restoreMember, message string) {
-	if c := findRestoredCondition(pod); c != nil && c.Status == corev1.ConditionFalse && c.Reason == reasonGroupPending && c.Message == message {
-		return
+// reportGroupRestoreWait writes a condition only when its explanation changes.
+func (w *NodeController) reportGroupRestoreWait(ctx context.Context, log logr.Logger, pod *corev1.Pod, reason, message string) bool {
+	if c := findRestoredCondition(pod); c != nil && c.Status == corev1.ConditionFalse && c.Reason == reason && c.Message == message {
+		return false
 	}
-	_, err := targetstatus.Apply(ctx, w.clientset, pod, fence(m, pod), targetstatus.RestoreFieldManager, corev1.PodCondition{
-		Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: reasonGroupPending, Message: message,
+	_, err := targetstatus.Apply(ctx, w.clientset, pod, pod.UID, targetstatus.RestoreFieldManager, corev1.PodCondition{
+		Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: reason, Message: message,
 	})
-	if err != nil {
-		log.Error(err, "Failed to report that the restore waits for its pod group")
-		return
+	if err != nil && !errors.Is(err, targetstatus.ErrReplaced) && !apierrors.IsNotFound(err) {
+		log.Error(err, "Failed to report the group restore state")
+		return true
 	}
-	log.V(1).Info("Restore waits for its pod group", "message", message)
+	return false
 }
 
 // preflightGroupRestore checks a pinned target before it joins its attempt:
@@ -378,19 +396,18 @@ func (w *NodeController) reportGroupPending(ctx context.Context, log logr.Logger
 // pinned, and the member's artifact resolves and passes the compatibility
 // gates. It returns the plan and the destination container's ID.
 func (w *NodeController) preflightGroupRestore(ctx context.Context, pod *corev1.Pod, m *restoreMember) (*restorePlan, string, error) {
-	destination := m.claim.Mapping.Destination
 	containerID, err := w.checkGroupPin(ctx, pod, m)
 	if err != nil {
 		return nil, "", err
 	}
-	if err := podcontract.ValidateGroupTarget(pod, podcontract.GroupTargetRequest{DestinationContainer: destination}); err != nil {
+	if err := podcontract.ValidateGroupTarget(pod, m.mapping); err != nil {
 		return nil, "", err
 	}
-	content, target, err := w.groupRestoreContent(ctx, pod, m)
+	content, target, err := w.groupRestoreContent(ctx, m)
 	if err != nil {
 		return nil, "", err
 	}
-	mappings := []podcontract.ContainerMapping{m.claim.Mapping}
+	mappings := []podcontract.ContainerMapping{m.mapping}
 	artifact, err := w.resolveRestoreArtifact(client.ObjectKeyFromObject(pod).String(), target, content)
 	if err != nil {
 		return nil, "", err
@@ -426,7 +443,7 @@ func (w *NodeController) checkGroupPin(ctx context.Context, pod *corev1.Pod, m *
 	pinned := pinnedContainerID(m)
 	if pinned == "" {
 		return "", groupCheckFailed(snapshotv1alpha1.PodGroupReasonPodIPChanged,
-			"PodGroupRestore %s pins no container %q", m.restore.Name, m.claim.Mapping.Destination)
+			"PodGroupRestore %s pins no container %q", m.restore.Name, m.mapping.Destination)
 	}
 	containerID, err := w.matchPin(pod, m, pinned)
 	if !errors.As(err, new(*groupCheckError)) {
@@ -440,10 +457,14 @@ func (w *NodeController) checkGroupPin(ctx context.Context, pod *corev1.Pod, m *
 // restorePendingError for an IP or a container ID that pod does not have yet,
 // and PodIPChanged for a Pod, an IP or a container that differs.
 func (w *NodeController) matchPin(pod *corev1.Pod, m *restoreMember, pinned string) (string, error) {
-	pin, destination := m.pin, m.claim.Mapping.Destination
+	pin, destination := m.pin, m.mapping.Destination
 	if pin.Pod.UID != pod.UID {
 		return "", groupCheckFailed(snapshotv1alpha1.PodGroupReasonPodIPChanged,
 			"the restore Pod is %s, not the pinned %s", pod.UID, pin.Pod.UID)
+	}
+	if pod.Spec.NodeName != pin.NodeName {
+		return "", groupCheckFailed(snapshotv1alpha1.PodGroupReasonPodIPChanged,
+			"the restore Pod is on node %q, not the pinned %q", pod.Spec.NodeName, pin.NodeName)
 	}
 	switch ip := pod.Status.PodIP; {
 	case ip == "":
@@ -496,7 +517,7 @@ func pinnedContainerID(m *restoreMember) string {
 		return ""
 	}
 	i := slices.IndexFunc(m.pin.Containers, func(c snapshotv1alpha1.PodGroupRestoreContainerStatus) bool {
-		return c.Name == m.claim.Mapping.Destination
+		return c.Name == m.mapping.Destination
 	})
 	if i < 0 {
 		return ""
@@ -508,36 +529,17 @@ func pinnedContainerID(m *restoreMember) string {
 // that the PodGroupRestore names, the member's PodSnapshot in its status, and
 // that snapshot's content. The source container must be the one the target's
 // mapping names.
-func (w *NodeController) groupRestoreContent(ctx context.Context, pod *corev1.Pod, m *restoreMember) (*snapshotv1alpha1.PodSnapshotContent, *restoreTarget, error) {
-	podGroup, err := w.restoredPodGroup(ctx, m)
+func (w *NodeController) groupRestoreContent(ctx context.Context, m *restoreMember) (*snapshotv1alpha1.PodSnapshotContent, *restoreTarget, error) {
+	groupContent, err := w.groupContentForRestore(ctx, m.restore)
 	if err != nil {
 		return nil, nil, err
 	}
-	i := slices.IndexFunc(podGroup.Status.Members, func(s snapshotv1alpha1.PodGroupSnapshotMemberStatus) bool {
-		return s.ID == m.id && s.PodSnapshot != nil
-	})
-	if i < 0 {
-		return nil, nil, fmt.Errorf("PodGroupSnapshot %s has no PodSnapshot for member %q", podGroup.Name, m.id)
+	if !slices.ContainsFunc(groupContent.Spec.Members, func(member snapshotv1alpha1.PodGroupSnapshotContentMember) bool {
+		return member.ID == m.id
+	}) {
+		return nil, nil, fmt.Errorf("PodGroupSnapshotContent %s does not declare member %q", groupContent.Name, m.id)
 	}
-	ref := podGroup.Status.Members[i].PodSnapshot
-	snap := &snapshotv1alpha1.PodSnapshot{}
-	key := client.ObjectKey{Namespace: podGroup.Namespace, Name: ref.Name}
-	if err := w.client.Get(ctx, key, snap); err != nil {
-		// The PodGroupSnapshot owns its members' PodSnapshots, and its in-use
-		// finalizer keeps them while the restore is unfinished.
-		if apierrors.IsNotFound(err) {
-			return nil, nil, fmt.Errorf("PodSnapshot %s of member %q is gone: %w", key, m.id, err)
-		}
-		w.log.Error(err, "Failed to read the PodSnapshot of a group restore", "podSnapshot", key.String(), "member", m.id)
-		return nil, nil, newRestorePendingError(reasonGroupPending, fmt.Sprintf("Unable to read PodSnapshot %s of member %s; retrying", key, m.id))
-	}
-	if snap.UID != ref.UID {
-		return nil, nil, fmt.Errorf("PodSnapshot %s/%s has UID %s, not the pinned %s", snap.Namespace, snap.Name, snap.UID, ref.UID)
-	}
-	if err := validatePodSnapshotForRestore(snap); err != nil {
-		return nil, nil, err
-	}
-	content, err := w.getPodSnapshotContentFromSnapshot(ctx, pod, snap)
+	content, err := w.readGroupMemberContent(ctx, groupContent, m.id)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -548,10 +550,10 @@ func (w *NodeController) groupRestoreContent(ctx context.Context, pod *corev1.Po
 	if err != nil {
 		return nil, nil, err
 	}
-	if m.claim.Mapping.Source != source {
-		return nil, nil, fmt.Errorf("the target maps container %q, but member %q checkpointed %q", m.claim.Mapping.Source, m.id, source)
+	if m.mapping.Source != source {
+		return nil, nil, fmt.Errorf("the target maps container %q, but member %q checkpointed %q", m.mapping.Source, m.id, source)
 	}
-	return content, &restoreTarget{SnapshotName: snap.Name, ContentUID: string(content.UID), SourceContainerName: source}, nil
+	return content, &restoreTarget{SnapshotName: content.Spec.PodSnapshotRef.Name, ContentUID: string(content.UID), SourceContainerName: source}, nil
 }
 
 // handleGroupPreflightError reports a target that cannot restore yet, or at
@@ -562,7 +564,7 @@ func (w *NodeController) groupRestoreContent(ctx context.Context, pod *corev1.Po
 func (w *NodeController) handleGroupPreflightError(ctx context.Context, log logr.Logger, pod *corev1.Pod, m *restoreMember, cause error) bool {
 	var pending *restorePendingError
 	if errors.As(cause, &pending) {
-		w.reportGroupPending(ctx, log, pod, m, pending.message)
+		w.reportGroupRestoreWait(ctx, log, pod, reasonGroupPending, pending.message)
 		return true
 	}
 	var incompatible *compat.IncompatibleError
@@ -582,8 +584,9 @@ func (w *NodeController) handleGroupPreflightError(ctx context.Context, log logr
 
 // groupRestoreRun is a group target's part in its attempt, for the executor.
 type groupRestoreRun struct {
-	member  *group.Member
-	attempt ktypes.UID
+	member      *group.Member
+	attempt     ktypes.UID
+	targetPodIP string
 	// committed records that the member started, once the attempt commits;
 	// recorded is set once the record is written.
 	committed func(context.Context) error
@@ -607,7 +610,7 @@ type groupRestoreRun struct {
 func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, pod *corev1.Pod, m *restoreMember, plan *restorePlan, containerID string) bool {
 	restoreCtx, cancel := context.WithDeadline(ctx, m.deadline)
 	defer cancel()
-	destination := m.claim.Mapping.Destination
+	destination := m.mapping.Destination
 
 	g, err := w.joinAttempt(restoreCtx, m.attempt(), m.id, w.restoreSessionNode(m))
 	if err != nil {
@@ -623,7 +626,7 @@ func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, p
 
 	current := pod
 	op := w.newRestoreOperation(pod, plan, destination, containerID, time.Now())
-	run := &groupRestoreRun{member: g, attempt: m.attempt()}
+	run := &groupRestoreRun{member: g, attempt: m.attempt(), targetPodIP: m.pin.TargetPodIP}
 	run.committed = func(ctx context.Context) error {
 		started, err := targetstatus.Apply(ctx, w.clientset, current, fence(m, pod), targetstatus.StartedFieldManager, corev1.PodCondition{
 			Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, Reason: "RestoreStarted",
@@ -694,6 +697,16 @@ func (w *NodeController) restoreGroupMember(
 		logWithStep(op.log, err).Error(cleanupErr, "Restore completed with cleanup errors")
 		emitPodEvent(ctx, w.clientset, op.log, pod, snapshotEventComponent, corev1.EventTypeWarning, "RestoreCleanupFailed", cleanupErr.Error())
 	}
+	// The executor may finish cleanup after its release barrier crossed the
+	// deadline. The destination is still unreleased until this agent writes
+	// restore-complete.
+	if !w.nowFn().Before(m.deadline) {
+		// The coordinator owns the session's deadline decision. Keep the
+		// connection open without publishing a failure from this node's clock.
+		w.finishAttemptInBackground(ctx, log, run.member.Attempt(), run.member.WaitForEnd)
+		cause := fmt.Errorf("the deadline of PodGroupRestore %s passed before release: %w", m.restore.Name, context.DeadlineExceeded)
+		return failedOutcome(m, pod, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, op.failRestore(ctx, cause))
+	}
 	if err := op.completeRestore(ctx, restored); err != nil {
 		failAttempt(ctx, log, run.member)
 		return failedOutcome(m, pod, "", err)
@@ -707,7 +720,7 @@ func (w *NodeController) restoreGroupMember(
 		}
 	}
 	return succeededOutcome(m, pod, fmt.Sprintf("Restored member %s of PodGroupRestore %s into destination container %s",
-		m.id, m.restore.Name, m.claim.Mapping.Destination))
+		m.id, m.restore.Name, m.mapping.Destination))
 }
 
 // recoverStartedGroupRestore serves a target that had started when this agent
@@ -727,7 +740,7 @@ func (w *NodeController) restoreGroupMember(
 //     be planned fails the member as a failed post-restore action does. A
 //     member with no action succeeds.
 func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log logr.Logger, pod *corev1.Pod, m *restoreMember) bool {
-	destination := m.claim.Mapping.Destination
+	destination := m.mapping.Destination
 	containerID := restoreContainerIDFromStatus(pod, destination)
 	if pinned := pinnedContainerID(m); containerID != "" && pinned != "" && containerID != pinned {
 		cause := fmt.Errorf("the agent restarted after the member started, and container %q was replaced since (%s, not the pinned %s); "+
@@ -737,13 +750,13 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 		return w.finishGroupRestore(ctx, log, pod, failedOutcome(m, pod, "", cause)) != nil
 	}
 
-	plan := &restorePlan{artifact: &restoreArtifact{}, mappings: []podcontract.ContainerMapping{m.claim.Mapping}}
+	plan := &restorePlan{artifact: &restoreArtifact{}, mappings: []podcontract.ContainerMapping{m.mapping}}
 	op := w.newRestoreOperation(pod, plan, destination, containerID, time.Now())
 	released := false
 	if containerID != "" {
 		hostPID, _, err := w.runtime.ResolveContainer(ctx, containerID)
 		if err == nil {
-			released, err = w.controlSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
+			released, err = w.groupDestinationReleased(hostPID, m.attempt())
 		}
 		if err != nil {
 			log.Error(err, "Cannot tell whether the interrupted member was released; checking again")
@@ -783,7 +796,7 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 // cannot be planned, it returns the post-restore step's failure: without the
 // action's settings the agent can neither run it nor tell that there is none.
 func (w *NodeController) planRecoveredPostRestore(ctx context.Context, log logr.Logger, pod *corev1.Pod, m *restoreMember, op *restoreOperation) error {
-	content, target, err := w.groupRestoreContent(ctx, pod, m)
+	content, target, err := w.groupRestoreContent(ctx, m)
 	var pending *restorePendingError
 	if errors.As(err, &pending) {
 		if w.nowFn().Before(m.deadline) {
@@ -796,7 +809,7 @@ func (w *NodeController) planRecoveredPostRestore(ctx context.Context, log logr.
 	}
 	if err == nil {
 		op.artifact = &restoreArtifact{SnapshotName: target.SnapshotName, ContentUID: target.ContentUID, SourceContainerName: target.SourceContainerName}
-		op.postRestore, op.postRestorePeriod, err = planPostRestore(pod, []podcontract.ContainerMapping{m.claim.Mapping},
+		op.postRestore, op.postRestorePeriod, err = planPostRestore(pod, []podcontract.ContainerMapping{m.mapping},
 			postRestoreAction(content, target.SourceContainerName), w.hookExec, w.hookHTTP)
 	}
 	if err != nil {
@@ -880,12 +893,8 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 
 // failGroupRestoreAfterPanic reports a panic on a group target, fenced.
 func (w *NodeController) failGroupRestoreAfterPanic(ctx context.Context, pod *corev1.Pod, cause error) {
-	var m *restoreMember
-	if claim, _, err := podcontract.RestoreGroupClaimOf(pod.Annotations); err == nil {
-		m, _ = w.restoreMemberOf(pod, claim)
-	}
 	for range panicStatusRetries {
-		if err := w.finishGroupRestore(ctx, w.log, pod, failedOutcome(m, pod, "", cause)); err == nil {
+		if err := w.finishGroupRestore(ctx, w.log, pod, failedOutcome(nil, pod, "", cause)); err == nil {
 			return
 		}
 	}

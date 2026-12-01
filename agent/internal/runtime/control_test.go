@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -343,5 +344,36 @@ func TestWriteFileInDirRejectsPaths(t *testing.T) {
 		if err := writeString(dir, name, "x", 0o644); err == nil {
 			t.Errorf("WriteFileInDir(%q) succeeded, want error", name)
 		}
+	}
+}
+
+func TestReadControlSentinel(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainer(t)
+	const name = "restore-complete"
+	file := filepath.Join(controlDir, name)
+	if got, err := readControlSentinel(procRoot, pid, name); err != nil || got != nil {
+		t.Fatalf("missing sentinel = %q, %v", got, err)
+	}
+	const contents = "pid=42\nattempt=group\n"
+	if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readControlSentinel(procRoot, pid, name); err != nil || string(got) != contents {
+		t.Fatalf("sentinel = %q, %v, want %q", got, err, contents)
+	}
+	if err := os.WriteFile(file, []byte(strings.Repeat("x", 4097)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readControlSentinel(procRoot, pid, name); err == nil {
+		t.Fatal("read an oversized sentinel")
+	}
+	if err := os.Rename(file, file+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(file+".old", file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readControlSentinel(procRoot, pid, name); err == nil {
+		t.Fatal("followed a symbolic link")
 	}
 }

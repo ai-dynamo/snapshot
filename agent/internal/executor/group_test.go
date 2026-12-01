@@ -39,16 +39,17 @@ func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 		want     string
 	}{
 		{name: "the member's own artifact", captured: capturedAs("worker", "leader", "worker")},
+		{name: "same rank with a different member ID", captured: capturedAs("saved-worker", "leader", "saved-worker")},
 		{name: "an artifact captured on its own", want: "not captured as a member of a pod group"},
 		{
 			name:     "another member's artifact",
 			captured: capturedAs("leader", "leader", "worker"),
-			want:     "the artifact is member leader at rank 0 of its capture, not member worker at rank 1",
+			want:     "the artifact is member leader at rank 0 of its capture, expected rank 1",
 		},
 		{
 			name:     "the member's artifact at another rank",
 			captured: capturedAs("worker", "worker", "leader"),
-			want:     "the artifact is member worker at rank 0 of its capture, not member worker at rank 1",
+			want:     "the artifact is member worker at rank 0 of its capture, expected rank 1",
 		},
 		{
 			name:     "an artifact this agent cannot read",
@@ -62,7 +63,7 @@ func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := checkGroupArtifact(tc.captured, "worker", 1, 2)
+			err := checkGroupArtifact(tc.captured, 1, 2)
 			if tc.want == "" {
 				require.NoError(t, err)
 				return

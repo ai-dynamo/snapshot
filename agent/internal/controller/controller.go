@@ -72,6 +72,8 @@ type NodeController struct {
 	writeControlSentinelFn    func(int, string, []byte) error
 	writePodControlSentinelFn func(string, string, string, []byte) error
 	controlSentinelExistsFn   func(int, string) (bool, error)
+	readControlSentinelFn     func(int, string) ([]byte, error)
+	readPodControlSentinelFn  func(string, string, string) ([]byte, error)
 	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
@@ -307,6 +309,8 @@ func newDefaultController(
 		writeControlSentinelFn:    snapshotruntime.WriteControlSentinel,
 		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
 		controlSentinelExistsFn:   snapshotruntime.ControlSentinelExists,
+		readControlSentinelFn:     snapshotruntime.ReadControlSentinel,
+		readPodControlSentinelFn:  snapshotruntime.ReadPodControlSentinel,
 		sendSignalFn:              snapshotruntime.SendSignalToPID,
 		hostProcPath:              snapshotruntime.HostProcPath,
 		stagingCapacityFn:         snapshotruntime.StagingCapacity,
@@ -582,13 +586,9 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	}
 	pod = pod.DeepCopy()
 	panicked = pod
-	if w.podGroups != nil {
-		// A group target serves the one attempt its binding names, and every
-		// report on it is fenced.
-		if claim, bound, err := podcontract.RestoreGroupClaimOf(pod.Annotations); bound {
-			requeue = w.processGroupRestorePod(ctx, pod, claim, err)
-			return
-		}
+	if w.groupTargetRelevant(pod) {
+		requeue = w.processGroupRestorePod(ctx, pod)
+		return
 	}
 	if w.skipRequestedAfterRefusal(pod) {
 		// The skip request is the way back for a pod the gates turned down, so
@@ -1390,38 +1390,60 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 	}
 	if op.group != nil {
 		req.Group, req.Committed = op.group.member, op.group.committed
+		req.TargetPodIP = op.group.targetPodIP
 	}
 	return w.restoreFn(ctx, w.runtime, op.log, req, w.injector)
 }
 
 func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) error {
-	w := op.controller
 	logWithStep(op.log, restoreErr).Error(restoreErr, "External restore failed")
 	// Re-resolve because restore may fail before discovering the placeholder PID.
-	placeholderHostPID, _, err := w.runtime.ResolveContainer(ctx, op.containerID)
+	pid, err := op.resolveRestorePID(ctx)
 	if err != nil {
-		// Nothing can be killed, so the marker is the only way the container's
-		// proxy learns that no restore is coming. With no process in the
-		// container to write through, it goes through the node's path of the
-		// control volume. kubelet names that path after the Pod's UID on the
-		// node, which in a vCluster differs from this Pod's; the runtime knows
-		// it while the container exists.
-		podUID := string(op.pod.UID)
-		if nodeUID, uidErr := w.runtime.ResolveContainerPodUID(ctx, op.containerID); uidErr == nil {
-			podUID = nodeUID
-		} else {
-			op.log.V(1).Info("Cannot read the Pod's UID on the node; using its own", "error", uidErr.Error())
-		}
-		if markErr := w.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); markErr != nil {
-			op.log.Error(markErr, "Failed to write restore-failed sentinel through the host path")
-		}
-		return errors.Join(restoreErr, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err))
+		op.markRestoreFailedOnHost(op.hostPodUID(ctx))
+		return errors.Join(restoreErr, err)
 	}
-	op.markRestoreFailed(placeholderHostPID)
-	if err := op.killPlaceholder(placeholderHostPID, "restore failed"); err != nil {
-		return errors.Join(restoreErr, fmt.Errorf("placeholder could not be killed after restore failure: %w", err))
+	if err := op.endRestoreDestination(pid); err != nil {
+		return errors.Join(restoreErr, err)
 	}
 	return restoreErr
+}
+
+// resolveRestorePID finds the destination's process using its container ID.
+func (op *restoreOperation) resolveRestorePID(ctx context.Context) (int, error) {
+	pid, _, err := op.controller.runtime.ResolveContainer(ctx, op.containerID)
+	if err == nil && pid > 0 {
+		return pid, nil
+	}
+	if err == nil {
+		err = fmt.Errorf("runtime returned invalid PID %d", pid)
+	}
+	return 0, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err)
+}
+
+// hostPodUID gives kubelet's Pod directory name. It can differ from the API
+// Pod's UID for a vCluster tenant.
+func (op *restoreOperation) hostPodUID(ctx context.Context) string {
+	nodeUID, err := op.controller.runtime.ResolveContainerPodUID(ctx, op.containerID)
+	if err == nil {
+		return nodeUID
+	}
+	op.log.V(1).Info("Cannot read the Pod's UID on the node; using its own", "error", err.Error())
+	return string(op.pod.UID)
+}
+
+func (op *restoreOperation) markRestoreFailedOnHost(podUID string) {
+	if err := op.controller.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+		op.log.Error(err, "Failed to write restore-failed sentinel through the host path")
+	}
+}
+
+func (op *restoreOperation) endRestoreDestination(pid int) error {
+	op.markRestoreFailed(pid)
+	if err := op.killPlaceholder(pid, "restore failed"); err != nil {
+		return fmt.Errorf("placeholder could not be killed after restore failure: %w", err)
+	}
+	return nil
 }
 
 func (op *restoreOperation) completeRestore(ctx context.Context, restored executor.RestoreResult) error {

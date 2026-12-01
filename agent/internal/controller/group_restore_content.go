@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -52,7 +53,7 @@ func (w *NodeController) resolveDeclaredGroupMapping(ctx context.Context, pod *c
 func (w *NodeController) readGroupRestoreContent(ctx context.Context, ref snapshotv1alpha1.ObjectIdentity) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
 	content := &snapshotv1alpha1.PodGroupSnapshotContent{}
 	if err := w.client.Get(ctx, client.ObjectKey{Name: ref.Name}, content); err != nil {
-		return nil, fmt.Errorf("read PodGroupSnapshotContent %s: %w", ref.Name, err)
+		return nil, groupRestoreContentReadError("PodGroupSnapshotContent", ref.Name, err)
 	}
 	if content.UID != ref.UID {
 		return nil, fmt.Errorf("PodGroupSnapshotContent %s has UID %s, not %s", ref.Name, content.UID, ref.UID)
@@ -69,7 +70,7 @@ func (w *NodeController) readGroupMemberContent(ctx context.Context, groupConten
 		content := &snapshotv1alpha1.PodSnapshotContent{}
 		ref := member.Content
 		if err := w.client.Get(ctx, client.ObjectKey{Name: ref.Name}, content); err != nil {
-			return nil, fmt.Errorf("read PodSnapshotContent %s for member %q: %w", ref.Name, id, err)
+			return nil, groupRestoreContentReadError("PodSnapshotContent", ref.Name, err)
 		}
 		if content.UID != ref.UID {
 			return nil, fmt.Errorf("PodSnapshotContent %s has UID %s, not %s", ref.Name, content.UID, ref.UID)
@@ -77,4 +78,12 @@ func (w *NodeController) readGroupMemberContent(ctx context.Context, groupConten
 		return content, nil
 	}
 	return nil, fmt.Errorf("PodGroupSnapshotContent %s has no bound content for member %q", groupContent.Name, id)
+}
+
+// A missing bound artifact fails the member. A transient API error retries.
+func groupRestoreContentReadError(kind, name string, err error) error {
+	if apierrors.IsNotFound(err) {
+		return fmt.Errorf("%s %s is gone: %w", kind, name, err)
+	}
+	return newRestorePendingError(reasonGroupPending, fmt.Sprintf("Unable to read %s %s; retrying: %v", kind, name, err))
 }
