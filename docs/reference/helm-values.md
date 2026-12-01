@@ -149,33 +149,38 @@ payload checksums.
 Pod groups are alpha. See
 [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
-| Value               | Default | Description |
-|---------------------|---------|-------------|
-| `podGroups.enabled` | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+| Value                        | Default | Description |
+|------------------------------|---------|-------------|
+| `podGroups.enabled`          | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+| `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
+| `podGroups.formationTimeout` | `30m`   | Time a group restore has to form, from when the operator first sees one of its Pods on a node. A duration in whole seconds, from `1s` to `24h`. |
 
 ### Turn Pod Groups Off
 
-Each `PodGroupSnapshot` holds a finalizer that only the operator's group
-controller removes. Delete all group resources while the controller and its
-permissions are still deployed. Follow these steps before turning off
-`podGroups.enabled`.
+Each `PodGroupSnapshot` and `PodGroupRestore` holds a finalizer that only the
+operator's group controllers remove. Delete all group resources while the
+controllers and their permissions are still deployed. Follow these steps before
+turning off `podGroups.enabled`.
 
-1. Stop creating `PodGroupSnapshot` objects.
-2. Delete every `PodGroupSnapshot`. A deleted `PodGroupSnapshot` is
-   unavailable for restore. The following command waits for them to be gone.
-
-   ```bash
-   kubectl delete podgroupsnapshots --all --all-namespaces
-   ```
-
-3. Check that every `PodGroupSnapshot` is gone. The following command prints
-   `No resources found` when the list is empty.
+1. Stop creating `PodGroupSnapshot` objects and group restore Pods.
+2. To retire the group restore Pods, scale down or delete the workloads that
+   create them, and wait until their Pods are gone.
+3. Delete every `PodGroupRestore` and `PodGroupSnapshot`. A deleted
+   `PodGroupSnapshot` is unavailable for restore. The following command
+   waits for them to be gone.
 
    ```bash
-   kubectl get podgroupsnapshots --all-namespaces
+   kubectl delete podgrouprestores,podgroupsnapshots --all --all-namespaces
    ```
 
-4. Set `podGroups.enabled=false` with `helm upgrade`.
+4. Check that none is left. The following command prints
+   `No resources found` when both lists are empty.
+
+   ```bash
+   kubectl get podgrouprestores,podgroupsnapshots --all-namespaces
+   ```
+
+5. Set `podGroups.enabled=false` with `helm upgrade`.
 
 ## Agent Config (`config.*`)
 
