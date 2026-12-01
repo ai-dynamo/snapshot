@@ -147,7 +147,7 @@ func TestSnapshotStoreControllerAgainstAnAPIServer(t *testing.T) {
 		require.NoError(t, cl.Create(ctx, content))
 
 		require.NoError(t, cl.Delete(ctx, store))
-		require.Eventually(t, func() bool { return readyReason("z-copy") == ReasonTerminating }, storeEventually, storeTick)
+		require.Eventually(t, func() bool { return readyReason("z-copy") == ReasonStoreTerminating }, storeEventually, storeTick)
 		require.NoError(t, cl.Get(ctx, types.NamespacedName{Name: "z-copy"}, store))
 		assert.False(t, store.DeletionTimestamp.IsZero())
 

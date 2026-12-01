@@ -37,7 +37,9 @@ const (
 	ReasonClaimNotMounted        = "ClaimNotMounted"
 	ReasonStoreUnreachable       = "StoreUnreachable"
 	ReasonCredentialsUnavailable = "CredentialsUnavailable"
-	ReasonTerminating            = "Terminating"
+	// ReasonStoreTerminating is on a store that is being deleted while
+	// content uses it.
+	ReasonStoreTerminating = "StoreTerminating"
 
 	defaultStoreCheckInterval = 10 * time.Minute
 	defaultStoreCheckTimeout  = 2 * time.Minute
