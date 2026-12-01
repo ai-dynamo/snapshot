@@ -264,7 +264,7 @@ The agent will update the record before each attempt, with the new `Attempt` and
 
 Each update will also queue the Pod for a write of the `nvidia.com/restore-retry-status` annotation, so a user or a controller can read which attempt a restore is on and why the last one failed, without parsing messages, and a restarted agent can pick the restore up. One goroutine in the agent will make the queued writes, outside the restore, and each write will take every record of the Pod as it is when the write runs. The containers of a Pod restore in parallel, so no container's write will drop another's entry, and updates queued while a write waits will go out as one write. A write that fails will be retried a few times and then reported as a warning event, without failing the restore.
 
-The annotation holds one entry per container that started an attempt with a nonzero limit, so a restore that succeeds on its first attempt gets one too, and the outcome leaves it on the Pod. It is discarded with the Pod, so a new Pod starts a new restore with a fresh budget. `podcontract` gains the annotation's name, its type, and a parser.
+The annotation holds one entry per container that started an attempt with a nonzero limit, so a restore that succeeds on its first attempt gets one too, and the outcome leaves it on the Pod. It is discarded with the Pod, so a new Pod starts a new restore with a fresh budget. Only the agent writes the annotation, so its name, its type, and its parser will be in the agent's `types` package, not in `podcontract`.
 
 ```go
 const RestoreRetryStatusAnnotation = "nvidia.com/restore-retry-status"
@@ -316,7 +316,7 @@ restoreCtx, cancel := context.WithDeadline(ctx, record.Deadline)
 
 **Per-restore value.** An optional `nvidia.com/restore-retry-limit` annotation on the restore Pod, next to `nvidia.com/restore-from`, will override the default. Callers of `podcontract.Build` will set it through a new `podcontract.Options` field, and `podcontract.Validate` will reject a negative or non-numeric value.
 
-**Retry status on the Pod.** The `nvidia.com/restore-retry-status` annotation and its `podcontract` type, described under [Attempt record](#attempt-record).
+**Retry status on the Pod.** The `nvidia.com/restore-retry-status` annotation, described under [Attempt record](#attempt-record). Its Go type is internal to the agent.
 
 **The restore Pod contract** changes in one sentence. "A Pod gets one restore" becomes "a Pod gets one successful restore, after at most the retry limit plus one attempts".
 
