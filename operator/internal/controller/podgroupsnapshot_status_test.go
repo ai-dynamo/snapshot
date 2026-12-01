@@ -74,7 +74,6 @@ func pgCheckpointed(id string) podGroupMemberObservation {
 	return podGroupMemberObservation{
 		podSnapshot: pgSnap(id, pgReady),
 		content:     pgContent(id, pgStarted, pgReady),
-		nodeName:    "node-" + id,
 	}
 }
 
@@ -106,14 +105,14 @@ func pgDeriveAt(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSn
 	}
 	observed.groupContent = record
 	bound := previous
-	bound.BoundGroupContentName = record.Name
+	bound.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 	contentStatus := derivePodGroupSnapshotContentStatus(observed, bound, now)
 	return derivePodGroupSnapshotStatus(spec, observed, contentStatus, previous, now)
 }
 
 // pgPinned is a member status entry as an earlier reconcile wrote it.
 func pgPinned(id string, rank int32, phase snapshotv1alpha1.CheckpointPhase) snapshotv1alpha1.PodGroupSnapshotMemberStatus {
-	m := snapshotv1alpha1.PodGroupSnapshotMemberStatus{ID: id, Rank: rank, Phase: phase, NodeName: "node-" + id}
+	m := snapshotv1alpha1.PodGroupSnapshotMemberStatus{ID: id, Rank: rank, Phase: phase}
 	if phase != snapshotv1alpha1.CheckpointPhasePending {
 		m.PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: "group-" + id, UID: types.UID("snap-uid-" + id)}
 	}
@@ -129,6 +128,41 @@ func pgDeleted(m snapshotv1alpha1.PodGroupSnapshotMemberStatus) snapshotv1alpha1
 	m.Reason = snapshotv1alpha1.ReasonPodSnapshotDeleted
 	m.Message = `PodSnapshot "group-` + m.ID + `" was deleted before the member was checkpointed`
 	return m
+}
+
+func TestBindPodGroupSnapshotContent(t *testing.T) {
+	group := pgGroup("a", "b")
+	record := pgGroupContent(group)
+	observed := pgObserved(
+		podGroupMemberObservation{sourcePod: &snapshotv1alpha1.PodGroupMemberSourcePod{
+			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-a", UID: "uid-a"},
+			NodeName:       "node-a",
+		}},
+		podGroupMemberObservation{sourcePod: &snapshotv1alpha1.PodGroupMemberSourcePod{
+			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-b", UID: "uid-b"},
+			NodeName:       "node-b",
+		}},
+	)
+	observed.groupContent = record
+	pending := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, pgNow)
+
+	bound := bindPodGroupSnapshotContent(pending, observed)
+
+	assert.Nil(t, pending.BoundGroupContentRef)
+	for _, member := range pending.Members {
+		assert.Nil(t, member.SourcePod, member.ID)
+		assert.Equal(t, snapshotv1alpha1.CheckpointPhasePending, member.Phase)
+	}
+	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, bound.BoundGroupContentRef)
+	require.Len(t, bound.Members, 2)
+	for rank, member := range bound.Members {
+		assert.Equal(t, observed.members[rank].sourcePod, member.SourcePod, member.ID)
+		assert.Equal(t, snapshotv1alpha1.CheckpointPhasePending, member.Phase)
+	}
+	observed.members[0].sourcePod.UID = "changed"
+	assert.Equal(t, types.UID("uid-a"), bound.Members[0].SourcePod.UID)
+	again := derivePodGroupSnapshotStatus(&group.Spec, pgObserved(), nil, bound, pgNow)
+	assert.Equal(t, bound.Members, again.Members)
 }
 
 func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
@@ -150,12 +184,12 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 		},
 		{
 			name:   "a PodSnapshot is Admitted and pins it",
-			member: podGroupMemberObservation{podSnapshot: pgSnap("a"), nodeName: "node-a"},
+			member: podGroupMemberObservation{podSnapshot: pgSnap("a")},
 			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 		},
 		{
 			name:   "Started on the content is Checkpointing and copies startedAt",
-			member: podGroupMemberObservation{podSnapshot: pgSnap("a"), content: pgContent("a", pgStarted), nodeName: "node-a"},
+			member: podGroupMemberObservation{podSnapshot: pgSnap("a"), content: pgContent("a", pgStarted)},
 			want:   pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 		},
 		{
@@ -166,13 +200,13 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 		{
 			name: "a Ready PodSnapshot whose content is not seen yet stays where it was",
 			member: podGroupMemberObservation{
-				podSnapshot: pgSnap("a", pgReady), nodeName: "node-a",
+				podSnapshot: pgSnap("a", pgReady),
 			},
 			want: pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 		},
 		{
 			name:   "a Failed PodSnapshot fails the member with its reason and message",
-			member: podGroupMemberObservation{podSnapshot: pgSnap("a", pgFailed("SourcePodGone")), nodeName: "node-a"},
+			member: podGroupMemberObservation{podSnapshot: pgSnap("a", pgFailed("SourcePodGone"))},
 			want: func() snapshotv1alpha1.PodGroupSnapshotMemberStatus {
 				m := pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseFailed)
 				m.Reason, m.Message = "SourcePodGone", "SourcePodGone message"
@@ -184,7 +218,6 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			member: podGroupMemberObservation{
 				podSnapshot: pgSnap("a", pgFailed("CudaCheckpointFailed")),
 				content:     pgContent("a", pgStarted, pgFailed("CudaCheckpointFailed")),
-				nodeName:    "node-a",
 			},
 			previous: ptr.To(pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted)),
 			want: func() snapshotv1alpha1.PodGroupSnapshotMemberStatus {
@@ -196,7 +229,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 		},
 		{
 			name:         "the deadline fails an unfinished member",
-			member:       podGroupMemberObservation{podSnapshot: pgSnap("a"), nodeName: "node-a"},
+			member:       podGroupMemberObservation{podSnapshot: pgSnap("a")},
 			pastDeadline: true,
 			want: func() snapshotv1alpha1.PodGroupSnapshotMemberStatus {
 				m := pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseFailed)
@@ -213,7 +246,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 		},
 		{
 			name:         "a Failed PodSnapshot outranks the deadline",
-			member:       podGroupMemberObservation{podSnapshot: pgSnap("a", pgFailed("CoordinatorLost")), nodeName: "node-a"},
+			member:       podGroupMemberObservation{podSnapshot: pgSnap("a", pgFailed("CoordinatorLost"))},
 			pastDeadline: true,
 			want: func() snapshotv1alpha1.PodGroupSnapshotMemberStatus {
 				m := pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseFailed)
@@ -223,31 +256,31 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 		},
 		{
 			name:     "deletion before any member started cancels a member with no work",
-			member:   podGroupMemberObservation{nodeName: "node-a"},
+			member:   podGroupMemberObservation{},
 			deleting: true,
 			want: snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-				NodeName: "node-a", Phase: snapshotv1alpha1.CheckpointPhaseFailed,
+				Phase:  snapshotv1alpha1.CheckpointPhaseFailed,
 				Reason: snapshotv1alpha1.PodGroupReasonCancelled, Message: podGroupCancelledMemberMessage,
 			},
 		},
 		{
 			name:     "deletion before any member started leaves a member with work",
-			member:   podGroupMemberObservation{podSnapshot: pgSnap("a"), nodeName: "node-a"},
+			member:   podGroupMemberObservation{podSnapshot: pgSnap("a")},
 			deleting: true,
 			want:     pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 		},
 		{
 			name:     "deletion after the member started leaves it Checkpointing",
-			member:   podGroupMemberObservation{podSnapshot: pgSnap("a"), content: pgContent("a", pgStarted), nodeName: "node-a"},
+			member:   podGroupMemberObservation{podSnapshot: pgSnap("a"), content: pgContent("a", pgStarted)},
 			deleting: true,
 			want:     pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 		},
 		{
 			name:      "a refused group fails the member with the refusal's reason",
-			member:    podGroupMemberObservation{nodeName: "node-a"},
+			member:    podGroupMemberObservation{},
 			admission: refused,
 			want: snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-				NodeName: "node-a", Phase: snapshotv1alpha1.CheckpointPhaseFailed,
+				Phase:  snapshotv1alpha1.CheckpointPhaseFailed,
 				Reason: snapshotv1alpha1.PodGroupReasonRefused, Message: podGroupRefusedMemberMessage,
 			},
 		},
@@ -281,13 +314,12 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			want: pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 		},
 		{
-			name:     "startedAt and nodeName are written once",
+			name:     "startedAt is written once",
 			previous: ptr.To(pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing)),
 			member: podGroupMemberObservation{
 				podSnapshot: pgSnap("a"),
 				content: pgContent("a", metav1.Condition{Type: snapshotv1alpha1.PodSnapshotConditionStarted,
 					Status: metav1.ConditionTrue, Reason: "Started", LastTransitionTime: otherStart}),
-				nodeName: "node-elsewhere",
 			},
 			want: pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 		},
@@ -734,7 +766,7 @@ func TestDerivePodGroupSnapshotDeadline(t *testing.T) {
 
 	got := pgDerive(spec, observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
 
-	assert.Equal(t, pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed), withNode(got.Members[0], "node-a"))
+	assert.Equal(t, pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed), got.Members[0])
 	for _, m := range got.Members[1:] {
 		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, m.Phase, m.ID)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, m.Reason, m.ID)
@@ -748,12 +780,6 @@ func TestDerivePodGroupSnapshotDeadline(t *testing.T) {
 	observed.members[1].podSnapshot = pgSnap("b", pgFailed("CriuDumpFailed"))
 	again := pgDerive(spec, observed, got)
 	assert.Equal(t, got, again)
-}
-
-// withNode sets the node a test observation reports, for comparing with pgPinned.
-func withNode(m snapshotv1alpha1.PodGroupSnapshotMemberStatus, node string) snapshotv1alpha1.PodGroupSnapshotMemberStatus {
-	m.NodeName = node
-	return m
 }
 
 func TestDerivePodGroupSnapshotDeadlineAfterMemberFailure(t *testing.T) {

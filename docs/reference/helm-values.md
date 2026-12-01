@@ -144,6 +144,39 @@ payload checksums.
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
+## Pod Groups
+
+Pod groups are alpha. See
+[SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+
+| Value               | Default | Description |
+|---------------------|---------|-------------|
+| `podGroups.enabled` | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+
+### Turn Pod Groups Off
+
+Each `PodGroupSnapshot` holds a finalizer that only the operator's group
+controller removes. Delete all group resources while the controller and its
+permissions are still deployed. Follow these steps before turning off
+`podGroups.enabled`.
+
+1. Stop creating `PodGroupSnapshot` objects.
+2. Delete every `PodGroupSnapshot`. A deleted `PodGroupSnapshot` is
+   unavailable for restore. The following command waits for them to be gone.
+
+   ```bash
+   kubectl delete podgroupsnapshots --all --all-namespaces
+   ```
+
+3. Check that every `PodGroupSnapshot` is gone. The following command prints
+   `No resources found` when the list is empty.
+
+   ```bash
+   kubectl get podgroupsnapshots --all-namespaces
+   ```
+
+4. Set `podGroups.enabled=false` with `helm upgrade`.
+
 ## Agent Config (`config.*`)
 
 `config.*` renders into the agent ConfigMap. The agent reads it at startup, so

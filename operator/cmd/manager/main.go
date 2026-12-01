@@ -209,6 +209,8 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Delete group resources before disabling pod groups so the controllers can
+	// remove their finalizers.
 	if err := setupPodGroupControllers(mgr, podGroups, agentSelector); err != nil {
 		ctrl.Log.Error(err, "unable to set up pod group controllers")
 		os.Exit(1)

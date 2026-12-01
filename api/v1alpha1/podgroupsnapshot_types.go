@@ -57,8 +57,9 @@ type PodGroupSnapshotMember struct {
 	ID string `json:"id"`
 
 	// Source identifies the Pod to checkpoint, as for a standalone
-	// PodSnapshot. The Pod UID is optional. The controller pins the UID of
-	// the Pod it checked in the member PodSnapshot. A UID given here must match.
+	// PodSnapshot. The Pod UID is optional. The controller records the Pod
+	// it checked in status.members[].sourcePod and pins its UID in the member
+	// PodSnapshot. A UID given here must match.
 	// +kubebuilder:validation:Required
 	Source PodSnapshotSource `json:"source"`
 
@@ -70,13 +71,14 @@ type PodGroupSnapshotMember struct {
 	PodSnapshotTemplate *PodGroupMemberTemplate `json:"podSnapshotTemplate,omitempty"`
 }
 
-// PodGroupMemberSourceMatches is the shared source check for the operator
-// and agent. A member's PodSnapshot or PodSnapshotContent must match the
-// declared Pod name and containers. Its pinned UID must be set and must
-// match the declared UID when one is supplied.
-func PodGroupMemberSourceMatches(member, pinned PodReference) bool {
-	return member.Name == pinned.Name && slices.Equal(member.Containers, pinned.Containers) &&
-		pinned.UID != "" && (member.UID == "" || member.UID == pinned.UID)
+// PodGroupMemberSourceMatches is the shared rule the operator and agent use to
+// match a member's PodSnapshot or PodSnapshotContent. The name and containers
+// must match the declaration, and the name and pinned UID must match the
+// recorded source Pod. A member without a recorded source Pod cannot match.
+func PodGroupMemberSourceMatches(declared PodReference, recorded *PodGroupMemberSourcePod, pinned PodReference) bool {
+	return recorded != nil && recorded.UID != "" &&
+		pinned.Name == declared.Name && pinned.Name == recorded.Name &&
+		pinned.UID == recorded.UID && slices.Equal(pinned.Containers, declared.Containers)
 }
 
 // PodGroupMemberTemplate holds a member's container settings. Labels and
@@ -114,9 +116,9 @@ const (
 )
 
 // PodGroupSnapshotMemberStatus is the observed state of one member. Its
-// nodeName, bindings and startedAt are write-once, and its phase stops
+// sourcePod, podSnapshot and startedAt are write-once, and its phase stops
 // changing once final.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName == oldSelf.nodeName)",message="nodeName is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.sourcePod) || (has(self.sourcePod) && self.sourcePod == oldSelf.sourcePod)",message="sourcePod is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.podSnapshot) || (has(self.podSnapshot) && self.podSnapshot == oldSelf.podSnapshot)",message="podSnapshot is write-once"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.startedAt) || (has(self.startedAt) && self.startedAt == oldSelf.startedAt)",message="startedAt is write-once"
 // +kubebuilder:validation:XValidation:rule="!(oldSelf.phase in ['Checkpointed', 'Failed']) || self.phase == oldSelf.phase",message="Checkpointed and Failed are final phases"
@@ -133,10 +135,12 @@ type PodGroupSnapshotMemberStatus struct {
 	// +kubebuilder:validation:Maximum=255
 	Rank int32 `json:"rank"`
 
-	// NodeName is the node the source Pod runs on.
+	// SourcePod is the source Pod that admission checked, with its node.
+	// The operator records it when binding the group content. Every member
+	// PodSnapshot pins its UID. A member's PodSnapshot or content matches
+	// the member only with that UID.
 	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	NodeName string `json:"nodeName,omitempty"`
+	SourcePod *PodGroupMemberSourcePod `json:"sourcePod,omitempty"`
 
 	// PodSnapshot is the PodSnapshot that the PodGroupSnapshot owns for this
 	// member.
@@ -169,14 +173,26 @@ type PodGroupSnapshotMemberStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+// PodGroupMemberSourcePod is the source Pod that admission checked and its
+// node. The operator records them together in one write-once field.
+type PodGroupMemberSourcePod struct {
+	ObjectIdentity `json:",inline"`
+
+	// NodeName is the node the source Pod runs on.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	NodeName string `json:"nodeName"`
+}
+
 // PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
 // the operator writes it.
 type PodGroupSnapshotStatus struct {
-	// BoundGroupContentName names the PodGroupSnapshotContent that records this
-	// capture, set once when capture starts, before any member is created.
+	// BoundGroupContentRef names the PodGroupSnapshotContent that records this
+	// capture, by name and UID. It is set once when capture starts, before any
+	// member is created, in the same status write as each member's sourcePod.
 	// +optional
-	// +kubebuilder:validation:MaxLength=253
-	BoundGroupContentName string `json:"boundGroupContentName,omitempty"`
+	BoundGroupContentRef *ObjectIdentity `json:"boundGroupContentRef,omitempty"`
 
 	// CheckpointedMembers counts the members in phase Checkpointed, and
 	// TotalMembers the declared members. Both are derived in the same update
@@ -209,7 +225,7 @@ type PodGroupSnapshotStatus struct {
 // +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be no more than 63 characters because its PodGroupRestores carry it as a label value"
 // +kubebuilder:validation:XValidation:rule="!has(self.status) || !has(self.status.members) || self.status.members.all(m, m.rank < size(self.spec.members) && self.spec.members[m.rank].id == m.id)",message="status.members rank must be the member's position in spec.members"
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status) && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n, n.id == o.id)))",message="status.members entries cannot be removed"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName) || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName == oldSelf.status.boundGroupContentName)",message="status.boundGroupContentName is write-once"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentRef) || (has(self.status) && has(self.status.boundGroupContentRef) && self.status.boundGroupContentRef == oldSelf.status.boundGroupContentRef)",message="status.boundGroupContentRef is write-once"
 // +kubebuilder:printcolumn:name="Checkpointed",type=integer,JSONPath=".status.checkpointedMembers"
 // +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=".status.totalMembers"
 // +kubebuilder:printcolumn:name="Ready",type="string",JSONPath=".status.conditions[?(@.type=='Ready')].status",description="Ready condition"

@@ -35,10 +35,10 @@ import (
 //
 // A PodSnapshot this group controls at a member's name is member work that the
 // cache may not show yet. Step 2 runs before the source Pods are read, and when
-// it finds one, admit returns no result at all, as if the cache had shown it:
-// a group whose member work exists is never refused, and the next reconcile
-// adopts it and creates the rest. The spec checks may run first, since a group
-// whose immutable spec fails them was refused before any member work existed.
+// it finds one, admission stops without refusing the group. Once the binding
+// is visible, observation checks its source against the recorded Pod. A group
+// whose immutable spec fails the first checks was refused before creating
+// member work.
 func (r *PodGroupSnapshotReconciler) admit(
 	ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot,
 	observed *podGroupSnapshotObservation,
@@ -57,7 +57,7 @@ func (r *PodGroupSnapshotReconciler) admit(
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return podGroupAdmission{}, fmt.Errorf("get PodSnapshot %q of member %q: %w", name, member.ID, err)
-		case isMemberPodSnapshot(group, rank, observed.groupContent, snap):
+		case metav1.IsControlledBy(snap, group):
 			return podGroupAdmission{}, nil
 		case isPreviousIncarnationPodSnapshot(group, snap):
 			owner := metav1.GetControllerOf(snap)
@@ -96,7 +96,10 @@ func (r *PodGroupSnapshotReconciler) admit(
 		case err != nil:
 			return podGroupAdmission{}, fmt.Errorf("validate source Pod of member %q: %w", member.ID, err)
 		default:
-			observed.members[i].sourceUID = pod.UID
+			observed.members[i].sourcePod = &snapshotv1alpha1.PodGroupMemberSourcePod{
+				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: pod.Name, UID: pod.UID},
+				NodeName:       pod.Spec.NodeName,
+			}
 			nodes[pod.Spec.NodeName] = struct{}{}
 		}
 	}

@@ -327,8 +327,9 @@ spec:
                     source:
                       description: |-
                         Source identifies the Pod to checkpoint, as for a standalone
-                        PodSnapshot. The Pod UID is optional. The controller pins the UID of
-                        the Pod it checked in the member PodSnapshot. A UID given here must match.
+                        PodSnapshot. The Pod UID is optional. The controller records the Pod
+                        it checked in status.members[].sourcePod and pins its UID in the member
+                        PodSnapshot. A UID given here must match.
                       properties:
                         podRef:
                           description: |-
@@ -430,12 +431,27 @@ spec:
               PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
               the operator writes it.
             properties:
-              boundGroupContentName:
+              boundGroupContentRef:
                 description: |-
-                  BoundGroupContentName names the PodGroupSnapshotContent that records this
-                  capture, set once when capture starts, before any member is created.
-                maxLength: 253
-                type: string
+                  BoundGroupContentRef names the PodGroupSnapshotContent that records this
+                  capture, by name and UID. It is set once when capture starts, before any
+                  member is created, in the same status write as each member's sourcePod.
+                properties:
+                  name:
+                    description: Name of the object.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
               checkpointedMembers:
                 description: |-
                   CheckpointedMembers counts the members in phase Checkpointed, and
@@ -512,7 +528,7 @@ spec:
                 items:
                   description: |-
                     PodGroupSnapshotMemberStatus is the observed state of one member. Its
-                    nodeName, bindings and startedAt are write-once, and its phase stops
+                    sourcePod, podSnapshot and startedAt are write-once, and its phase stops
                     changing once final.
                   properties:
                     id:
@@ -525,10 +541,6 @@ spec:
                         Message explains the phase in at most 1024 characters.
                         Longer explanations belong in the group's conditions.
                       maxLength: 1024
-                      type: string
-                    nodeName:
-                      description: NodeName is the node the source Pod runs on.
-                      maxLength: 253
                       type: string
                     phase:
                       default: Pending
@@ -573,6 +585,34 @@ spec:
                       maxLength: 1024
                       pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                       type: string
+                    sourcePod:
+                      description: |-
+                        SourcePod is the source Pod that admission checked, with its node.
+                        The operator records it when binding the group content. Every member
+                        PodSnapshot pins its UID. A member's PodSnapshot or content matches
+                        the member only with that UID.
+                      properties:
+                        name:
+                          description: Name of the object.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                        nodeName:
+                          description: NodeName is the node the source Pod runs on.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        uid:
+                          description: UID of the object.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      - nodeName
+                      - uid
+                      type: object
                     startedAt:
                       description: |-
                         StartedAt is when Snapshot began changing the source Pod: the time of
@@ -586,9 +626,9 @@ spec:
                   - rank
                   type: object
                   x-kubernetes-validations:
-                  - message: nodeName is write-once
-                    rule: '!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName
-                      == oldSelf.nodeName)'
+                  - message: sourcePod is write-once
+                    rule: '!has(oldSelf.sourcePod) || (has(self.sourcePod) && self.sourcePod
+                      == oldSelf.sourcePod)'
                   - message: podSnapshot is write-once
                     rule: '!has(oldSelf.podSnapshot) || (has(self.podSnapshot) &&
                       self.podSnapshot == oldSelf.podSnapshot)'
@@ -622,10 +662,10 @@ spec:
           rule: '!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status)
             && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n,
             n.id == o.id)))'
-        - message: status.boundGroupContentName is write-once
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentName)
-            || (has(self.status) && has(self.status.boundGroupContentName) && self.status.boundGroupContentName
-            == oldSelf.status.boundGroupContentName)'
+        - message: status.boundGroupContentRef is write-once
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentRef)
+            || (has(self.status) && has(self.status.boundGroupContentRef) && self.status.boundGroupContentRef
+            == oldSelf.status.boundGroupContentRef)'
     served: true
     storage: true
     subresources:

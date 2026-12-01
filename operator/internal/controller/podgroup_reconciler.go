@@ -150,6 +150,9 @@ func waitForPodGroupAgents(
 	); err != nil {
 		return nil, fmt.Errorf("list node agent Pods: %w", err)
 	}
+	slices.SortFunc(agents.Items, func(a, b corev1.Pod) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	agentsByNode := make(map[string][]*corev1.Pod, len(agents.Items))
 	for i := range agents.Items {
 		agent := &agents.Items[i]
@@ -169,8 +172,8 @@ func waitForPodGroupAgents(
 		fmt.Sprintf("waiting for the node agent on %d node(s): %s", len(blocked), strings.Join(blocked, "; "))}, nil
 }
 
-// agentNotReadyForGroups says why the agent Pods of one node cannot serve a
-// group member, or returns "".
+// agentNotReadyForGroups says why the first unready agent Pod in name order
+// cannot serve a group member. It returns "" when every agent is ready.
 func agentNotReadyForGroups(agents []*corev1.Pod) string {
 	if len(agents) == 0 {
 		return "no node agent Pod runs on it"

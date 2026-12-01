@@ -95,6 +95,63 @@ func TestPodGroupAttemptCancelsOnlyMembersWithoutWork(t *testing.T) {
 	}
 }
 
+func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
+	cancelled := podGroupMemberView{
+		id: "a", failed: true, reason: snapshotv1alpha1.PodGroupReasonCancelled,
+		message: podGroupSnapshotKind.cancelledMemberMessage,
+	}
+	refused := podGroupRefusal("source Pod is gone")
+	for _, tc := range []struct {
+		name                   string
+		members                []podGroupMemberView
+		deleting, pastDeadline bool
+		admission              podGroupAdmission
+		want                   podGroupCause
+	}{
+		{
+			name: "a member reports after deletion cancelled its peer",
+			members: []podGroupMemberView{
+				cancelled, failedView("b", 1, false, snapshotv1alpha1.PodGroupReasonCoordinatorLost),
+			},
+			deleting: true,
+			want: podGroupCause{snapshotv1alpha1.PodGroupReasonCoordinatorLost,
+				`member "b" (rank 1) failed with CoordinatorLost: CoordinatorLost message`},
+		},
+		{
+			name:     "deleted with no member work",
+			members:  []podGroupMemberView{cancelled},
+			deleting: true,
+			want:     podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupSnapshotKind.cancelledMessage},
+		},
+		{
+			name:      "admission refuses the group",
+			members:   []podGroupMemberView{{id: "a"}},
+			admission: refused,
+			want:      podGroupCause{snapshotv1alpha1.PodGroupReasonRefused, "source Pod is gone"},
+		},
+		{
+			name:         "the deadline passes with a member still working",
+			members:      []podGroupMemberView{cancelled, {id: "b", rank: 1, hasWork: true}},
+			deleting:     true,
+			pastDeadline: true,
+			want: podGroupCause{snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
+				"the deadline of 600 seconds passed with 2 of 2 members not checkpointed"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var conditions []metav1.Condition
+			newPodGroupAttempt(&podGroupSnapshotKind, 600, tc.admission, tc.deleting, tc.pastDeadline, tc.members).
+				updateConditions(&conditions, pgNow)
+
+			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, metav1.ConditionTrue, failed.Status)
+			assert.Equal(t, tc.want.reason, failed.Reason)
+			assert.Equal(t, tc.want.message, failed.Message)
+		})
+	}
+}
+
 func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 	members := []podGroupMemberView{failedView("a", 0, false, "Own"), failedView("b", 1, false, "Own")}
 

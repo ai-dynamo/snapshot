@@ -170,8 +170,8 @@ type podGroupMemberOutcomes struct {
 	reported bool
 	// notDone counts the members that have not succeeded, of members.
 	notDone, members int
-	// named is the Failed member that a group failure names (see
-	// nameFailedMember), or nil when no member failed.
+	// named is the Failed member with work that a group failure names (see
+	// nameFailedMember). A member without work has no report to name.
 	named *podGroupMemberView
 	// ownFailure is the same among the members whose own work reported the
 	// failure, which leaves out the hiddenStartReason.
@@ -200,7 +200,7 @@ func newPodGroupAttempt(
 		if !m.done && !m.failed {
 			o.allFinal, o.reported = false, false
 		}
-		if !m.failed {
+		if !m.failed || !m.hasWork {
 			continue
 		}
 		o.named = nameFailedMember(o.named, m)
@@ -298,10 +298,10 @@ func (a *podGroupAttempt) updateConditions(conditions *[]metav1.Condition, now t
 // PodIPChanged (see podGroupMemberFailureReason). PodIPChanged is a restore
 // member's group check, which a checkpoint member never reports. Rows 2, 3
 // and 6 name the named member, with its reason and message. Row 4 adds the
-// member that had already failed on its own, if any. Refused is certain: it
-// needs every member to have reported, so none can still start, and none
-// whose record of its start may be gone. A finished attempt never waits for
-// its deadline: once every member is final, row 2, 3, 5 or 6 applies.
+// member that had already failed on its own, if any. Row 3 requires every
+// member to be final, with no missing record that could have held a start.
+// A finished attempt never waits for its deadline. Once every member is
+// final, row 2, 3, 5 or 6 applies.
 func (a *podGroupAttempt) failure(conditions []metav1.Condition) *podGroupCause {
 	outcomes := a.outcomes
 	named := outcomes.named
