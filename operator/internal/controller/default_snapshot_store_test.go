@@ -106,6 +106,28 @@ func TestDefaultStoreIsSeededWithTheCleanedPrefix(t *testing.T) {
 	}
 }
 
+func TestDefaultStoreIsSeededWithTheCleanedEndpoint(t *testing.T) {
+	for raw, cleaned := range map[string]string{
+		"HTTPS://s3.example.com":      "https://s3.example.com",
+		"https://S3.Example.com:443":  "https://s3.example.com",
+		"https://s3.example.com:9000": "https://s3.example.com:9000",
+	} {
+		cfg := storage.Config{S3: &storage.S3{Endpoint: raw, Region: "region-1", Bucket: "snapshots"}}
+		creator, c := newDefaultStoreCreator(t, cfg)
+
+		require.NoError(t, creator.Ensure(t.Context()))
+
+		store := &snapshotv1alpha1.SnapshotStore{}
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "default"}, store))
+		assert.Equal(t, cleaned, store.Spec.S3.Endpoint, raw)
+		legacyID, err := cfg.S3.StoreID()
+		require.NoError(t, err)
+		seededID, err := storeIDOf(store, "snapshot")
+		require.NoError(t, err)
+		assert.Equal(t, legacyID, seededID, raw)
+	}
+}
+
 func TestDefaultStoreWithoutASecretUsesTheWorkloadIdentity(t *testing.T) {
 	creator, c := newDefaultStoreCreator(t, storage.Config{
 		S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "snapshots"},
