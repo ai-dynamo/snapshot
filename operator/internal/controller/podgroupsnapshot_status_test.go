@@ -558,7 +558,7 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 				Reason: snapshotv1alpha1.PodGroupReasonAgentNotReady, Message: `node "node-a": agent Pod "agent-1" is not Ready`,
 			}}},
 			wantReason: snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
-			wantMessage: `the deadline of 600 seconds passed while admission was waiting: ` +
+			wantMessage: `the deadline of 600 seconds passed before admission completed; last admission check: ` +
 				`node "node-a": agent Pod "agent-1" is not Ready`,
 		},
 		{

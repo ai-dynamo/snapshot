@@ -72,7 +72,7 @@ var podGroupSnapshotKind = podGroupKind{
 	cancelledMemberMessage: podGroupCancelledMemberMessage,
 	cancelledMessage:       podGroupCancelledMessage,
 	committedMessage:       "the agents passed their admitted barrier, and the checkpoint has started",
-	admittingMessage:       "member PodSnapshots are created; waiting for the agents to pass their admitted barrier",
+	admittingMessage:       "creating member PodSnapshots and waiting for the agents to complete admission",
 }
 
 // derivePodGroupSnapshotStatus computes a PodGroupSnapshot's status from its

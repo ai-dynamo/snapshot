@@ -649,7 +649,7 @@ func TestPodGroupSnapshotReconciler_DeadlineWhileWaiting(t *testing.T) {
 	failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
 	require.NotNil(t, failed)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, failed.Reason)
-	assert.Equal(t, `the deadline of 120 seconds passed while admission was waiting: `+
+	assert.Equal(t, `the deadline of 120 seconds passed before admission completed; last admission check: `+
 		`waiting for the node agent on 1 node(s): node "node-1": no node agent Pod runs on it`, failed.Message)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[0].Phase)
 	assert.Empty(t, listMemberPodSnapshots(t, r))
@@ -1414,6 +1414,10 @@ func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testi
 			if snap, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
 				request := getGroup(t, r)
 				require.NotNil(t, request.Status.BoundGroupContentRef)
+				admitted := groupCondition(t, request, snapshotv1alpha1.PodGroupConditionAdmitted)
+				require.NotNil(t, admitted)
+				assert.Equal(t, snapshotv1alpha1.PodGroupReasonAdmitting, admitted.Reason)
+				assert.Equal(t, "creating member PodSnapshots and waiting for the agents to complete admission", admitted.Message)
 				assert.Equal(t, request.Status.BoundGroupContentRef.UID, snap.Spec.PodGroup.UID)
 				for _, status := range request.Status.Members {
 					if status.ID == snap.Spec.PodGroup.MemberID {
