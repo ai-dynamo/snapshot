@@ -56,14 +56,15 @@ restores. Workloads that do not use TUN devices do not need a `/dev/net/tun`
 mount. For a failed restore, look past this line to the final CRIU errors and
 the agent's `CRIU restore tail` diagnostics.
 
-## An Agent Pod Stays Unready with Pod Groups Enabled
+## A Coordinator Pod Stays Unready
 
-With `podGroups.enabled`, an agent pod is ready only once its `coordinator`
-container is. Until then, new pod groups with a member on that node wait at
-`AgentNotReady`, and a rollout of the agent DaemonSet pauses at that pod. For
-what that means for an upgrade, see
-[Pod Groups](../operate/upgrade.md#pod-groups). Check these in order.
-`<fullname>` is `snapshot` for a release named `snapshot`.
+If the coordinator Pod on the rank-0 member's node is missing or unready,
+new groups wait for it until their deadline. A checkpoint that fails during
+this wait leaves the source Pods untouched. A failed restore ends the claimed
+destinations it has yet to release.
+
+Check the following in order. `<fullname>` is `snapshot` for a release named
+`snapshot`. For upgrades, see [Pod Groups](../operate/upgrade.md#pod-groups).
 
 1. The serving Secret, `<serving-secret>`: `coordinator.tls.serving.secretName`,
    or `<fullname>-coordinator-tls` when that is empty. Until it exists, the
@@ -77,21 +78,21 @@ what that means for an upgrade, see
    kubectl logs deployment/<fullname>-operator -n <namespace> | grep coordinator-tls
    ```
 
-2. RBAC. The coordinator runs as the agents' ServiceAccount. It needs to get,
+2. Check the coordinator's permissions. Its ServiceAccount needs to get,
    list, and watch `PodGroupSnapshot`, `PodGroupRestore`, and
-   `PodGroupSnapshotContent` resources across the cluster, and to create
-   TokenReviews. Read its ServiceAccount from the agent DaemonSet and check
-   its rights:
+   `PodGroupSnapshotContent` resources across the cluster. It also needs to
+   create TokenReviews. Read the ServiceAccount from the coordinator DaemonSet
+   and check its rights:
 
    ```bash
-   AGENT_SA=$(kubectl get daemonset <fullname>-agent -n <namespace> -o jsonpath='{.spec.template.spec.serviceAccountName}')
-   kubectl auth can-i list podgroupsnapshots.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
-   kubectl auth can-i watch podgroupsnapshots.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
-   kubectl auth can-i list podgrouprestores.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
-   kubectl auth can-i watch podgrouprestores.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$AGENT_SA
-   kubectl auth can-i list podgroupsnapshotcontents.nvidia.com --as=system:serviceaccount:<namespace>:$AGENT_SA
-   kubectl auth can-i watch podgroupsnapshotcontents.nvidia.com --as=system:serviceaccount:<namespace>:$AGENT_SA
-   kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<namespace>:$AGENT_SA
+   COORDINATOR_SA=$(kubectl get daemonset <fullname>-coordinator --namespace <namespace> --output jsonpath='{.spec.template.spec.serviceAccountName}')
+   kubectl auth can-i list podgroupsnapshots.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
+   kubectl auth can-i watch podgroupsnapshots.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
+   kubectl auth can-i list podgrouprestores.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
+   kubectl auth can-i watch podgrouprestores.nvidia.com --all-namespaces --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
+   kubectl auth can-i list podgroupsnapshotcontents.nvidia.com --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
+   kubectl auth can-i watch podgroupsnapshotcontents.nvidia.com --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
+   kubectl auth can-i create tokenreviews.authentication.k8s.io --as=system:serviceaccount:<namespace>:$COORDINATOR_SA
    ```
 
    With the operator's issuer, the operator's ServiceAccount,
@@ -121,5 +122,5 @@ what that means for an upgrade, see
 3. The coordinator's log, which names what it failed to do:
 
    ```bash
-   kubectl logs <agent-pod> -n <namespace> -c coordinator
+   kubectl logs <coordinator-pod> --namespace <namespace>
    ```

@@ -82,8 +82,7 @@ Pod groups are alpha and off by default. See
   does the API server serve its ServiceAccount issuer discovery endpoints,
   which the coordinator reads to verify tokens. Otherwise the coordinator exits
   at startup, and its log says why.
-- Every node reaching every other node on TCP `coordinator.port`, `4224` by
-  default. An agent connects to the coordinator on its group's rank-0 node. The
-  health probes are node-local, so a blocked port does not show as an unready
-  pod. On OpenShift, `4224` is outside the documented node-to-node port
-  ranges: set `coordinator.port` to a free port from 9000 to 9999 there.
+- Every agent node reaching the coordinator Pods on TCP `coordinator.port`,
+  `4224` by default. An agent connects to the coordinator Pod on its group's
+  rank-0 node. If a NetworkPolicy selects coordinator Pods, allow ingress from
+  the host-network agents. The health probes check local Pod readiness.

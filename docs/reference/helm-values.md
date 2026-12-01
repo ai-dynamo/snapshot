@@ -133,14 +133,14 @@ payload checksums.
 | `daemonset.snapshotLogLevel`   | `info`                                  | Agent log level (`trace`/`debug`/`info`/`warn`/`error`).                                                                                  |
 | `daemonset.resources` | 2 CPU / 1Gi request, 4 CPU / 64Gi limit | Agent resource requests and limits. The memory limit also bounds the largest CRIU image, which CRIU writes into PageBroker staging. A GPU CustomStorage checkpoint writes directly to the PVC instead and is not bound by this. |
 | `pageBroker.staging.sizeLimit` | `56Gi` | Cap on the memory-backed staging volume shared by the agent and PageBroker, used for a checkpoint (except GPU CustomStorage) and a staged restore. |
-| `daemonset.nodeSelector`       | `nvidia.com/gpu.present: "true"`        | Targets GPU nodes.                                                                                                                        |
-| `daemonset.tolerations`        | GPU + `dedicated`                       | Node tolerations.                                                                                                                         |
-| `daemonset.affinity` | `{}` | Affinity for the agent pod. The chart adds `kubernetes.io/arch In (amd64, arm64)` to every non-empty required node selector term, so a term with `example.com/pool DoesNotExist` keeps the agent off those nodes on supported architectures. Empty and null terms still match no nodes. |
+| `daemonset.nodeSelector`       | `nvidia.com/gpu.present: "true"`        | Node selector for the agent and coordinator Pods. |
+| `daemonset.tolerations` | `nvidia.com/gpu` and `dedicated` | Node tolerations for the agent and coordinator. The chart also gives both a toleration for all taints. |
+| `daemonset.affinity` | `{}` | The agent and coordinator share node affinity, including the supported architectures (amd64 and arm64) in each non-empty required term. Pod affinity and anti-affinity rules apply to the agent. To select only agent Pods, match `app.kubernetes.io/component: snapshot-agent`. Empty and null node selector terms match no nodes. |
 | `daemonset.runtimeClassName`   | `nvidia`                                | RuntimeClass for the agent pod; `""` omits it, for nodes where the NVIDIA runtime is containerd's default.                                |
-| `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the agent image; empty for the public GHCR image.                                                                        |
+| `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the image the agent and coordinator share. |
 | `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; on RHCOS 9.6+, set `false` and `seccomp.applyToSourcePods=false`).          |
 | `seccomp.applyToSourcePods`    | `true`                                  | Set the block-iouring seccomp profile on SnapshotJob source Pods; `false` sets none and keeps any profile the `podTemplate` sets itself. On OpenShift, see [Install on OpenShift](../get-started/installation.md#install-on-openshift). |
-| `rbac.create`                  | `true`                                  | Create agent and operator RBAC.                                                                                                           |
+| `rbac.create`                  | `true`                                  | Create RBAC for the agent, operator, and any enabled coordinator. |
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
@@ -149,24 +149,20 @@ payload checksums.
 Pod groups are alpha. See
 [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
-With `podGroups.enabled`, each agent pod runs the pod
-group coordinator in a container of its own, `coordinator`, which listens on
-the node's IP. It runs as a non-root user with no capabilities, on the host's
-network, so it cannot bind a port below 1024. It shares the agent's
-ServiceAccount, and with it the agent's API rights. See
+With `podGroups.enabled`, the chart runs the coordinator in the
+`<fullname>-coordinator` DaemonSet on the Pod network. The agent and
+coordinator DaemonSets report readiness independently. See
 [Prerequisites](../get-started/prerequisites.md#pod-groups).
 
-After turning on `podGroups.enabled`, which restarts every agent Pod, wait for
-`kubectl rollout status daemonset/<fullname>-agent --namespace <namespace>`
-to finish before creating group resources, since a target on a node whose
-agent does not support pod groups yet runs its own command (see
-[Group Restore Targets](restore-pod-contract.md#group-restore-targets)).
+Before you create group resources, verify that both DaemonSets are ready and
+that the operator and agents support pod groups. See
+[Group Restore Targets](restore-pod-contract.md#group-restore-targets).
 
 | Value                                 | Default                                     | Description                                                                                                                        |
 |---------------------------------------|---------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
 | `podGroups.enabled`                   | `false`                                     | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
-| `coordinator.port`                    | `4224`                                      | Port agents connect to over TLS, on the node's IP. 1024 to 65535.                                                                  |
-| `coordinator.healthPort`              | `4225`                                      | Port of the coordinator's health endpoint, on the node's IP. 1024 to 65535. The agent pod is ready only once the coordinator is.   |
+| `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535. |
+| `coordinator.healthPort`              | `4225`                                      | Port for health probes on the coordinator Pod's IP. 1024 to 65535. |
 | `coordinator.maxMemoryBytes`          | `1073741824`                                | Shared data cap in bytes, at least `maxValueBytes` and about 8 MiB. Also bounds control storage and session count; size memory for both stores and reply buffers below.                  |
 | `coordinator.maxValueBytes`           | `32505856`                                  | Largest value an agent may write, in bytes. Each concurrently reading member also needs a reply buffer, about 62 MiB at this default; see sizing below.                                                                          |
 | `coordinator.maxLibraryValueBytes`    | `4096`                                      | Largest value, in bytes, a communication library may write to a session.                                                           |
@@ -178,10 +174,14 @@ agent does not support pod groups yet runs its own command (see
 | `coordinator.tls.trust.key`           | `ca.crt`                                    | Key holding the CA bundle in your ConfigMap or Secret.                                                                             |
 | `coordinator.tls.serverName`          | `""`                                        | DNS name your serving certificate carries, which agents verify. It is never resolved. Empty: `<fullname>-coordinator.<namespace>`. |
 
-With `podGroups.enabled`, the chart also deploys these:
+With `podGroups.enabled`, the coordinator uses its own ServiceAccount,
+`<fullname>-coordinator`. The `serviceAccount.*` values configure the agents'
+account. Choose an agent account name distinct from the coordinator's.
+
+The chart also deploys these resources:
 
 - With `rbac.create`, the coordinator's ClusterRole and ClusterRoleBinding,
-  `<fullname>-agent-coordinator`, for the agents' ServiceAccount.
+  both named `<fullname>-coordinator`.
 - The operator's issuer of the coordinator's TLS certificate, unless you bring
   your own. With `rbac.create`, its Role and RoleBinding,
   `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
