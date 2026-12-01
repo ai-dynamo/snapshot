@@ -36,7 +36,7 @@ func restoreRegistrationFixtures(t *testing.T, ids ...string) (*snapshotv1alpha1
 	t.Helper()
 	snapshot := pgGroup(ids...)
 	record := pgGroupContent(snapshot)
-	snapshot.Status.BoundGroupContentName = record.Name
+	snapshot.Status.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 	snapshot.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
 	objs := []client.Object{snapshot, record}
 	for _, id := range ids {

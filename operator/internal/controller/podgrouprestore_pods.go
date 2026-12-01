@@ -55,7 +55,7 @@ type restoreSource struct {
 	live     bool
 }
 
-// readRestoreSource finds the snapshot by UID and reads the record it bound.
+// readRestoreSource reads the snapshot and its bound record by their UIDs.
 func readRestoreSource(
 	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore,
 ) (restoreSource, error) {
@@ -68,12 +68,12 @@ func readRestoreSource(
 		return restoreSource{}, nil
 	}
 	source := restoreSource{snapshot: snapshot}
-	if snapshot.Status.BoundGroupContentName == "" {
+	if snapshot.Status.BoundGroupContentRef == nil {
 		return source, nil
 	}
-	content := &snapshotv1alpha1.PodGroupSnapshotContent{}
-	if err := reader.Get(ctx, client.ObjectKey{Name: snapshot.Status.BoundGroupContentName}, content); err != nil {
-		return source, client.IgnoreNotFound(err)
+	content, err := readGroupContent(ctx, reader, snapshot)
+	if err != nil || content == nil {
+		return source, err
 	}
 	source.content = content
 	source.bindings = podGroupContentBindings(content.Status.Members)

@@ -174,6 +174,33 @@ func TestRestoreFormationCountsBeforeContent(t *testing.T) {
 	assert.Zero(t, got.Status.ReleasedMembers)
 }
 
+func TestRestoreFormationIgnoresReplacementGroupContent(t *testing.T) {
+	restore, objects, pods, _ := formationFixtures(t, "a")
+	restore.Status.Pods = nil
+	pod := pods[0]
+	delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	replacement := objects[1].(*snapshotv1alpha1.PodGroupSnapshotContent)
+	replacement.UID = "replacement-record-uid"
+	content := objects[2].(*snapshotv1alpha1.PodSnapshotContent)
+	content.Spec.PodGroup = groupContentMembership(replacement, "a")
+	r, _ := registrationReconciler(objects...)
+
+	reconcileRegistration(t, r, restore)
+	got := reconcileRegistration(t, r, restore)
+
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonSnapshotNotReady,
+		"waiting for the PodGroupSnapshot and its bound content")
+	assert.Nil(t, got.Status.FormedTime)
+	assert.Nil(t, got.Status.GroupContentRef)
+	assert.Empty(t, got.Status.Members)
+	require.Len(t, got.Status.Pods, 1)
+	assert.Equal(t, pod.UID, got.Status.Pods[0].UID)
+	assert.Empty(t, got.Status.Pods[0].ContainerMappings)
+	assert.False(t, got.Status.Pods[0].Claimed)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+	assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+}
+
 // TestRestoreFormationBindsOnce checks the capture's rank order and the
 // stability of formation once later Pod events arrive.
 func TestRestoreFormationBindsOnce(t *testing.T) {
