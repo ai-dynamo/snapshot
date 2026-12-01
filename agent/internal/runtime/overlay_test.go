@@ -661,6 +661,59 @@ func TestApplyDeletedFiles(t *testing.T) {
 		}
 	})
 
+	t.Run("deletes listed files when the target root is /", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		dir := t.TempDir()
+
+		file := filepath.Join(dir, "stale.lock")
+		if err := os.WriteFile(file, []byte("data"), 0644); err != nil {
+			t.Fatalf("write target file: %v", err)
+		}
+
+		// Entries are relative to the target root, as nsrestore passes "/".
+		data, err := json.Marshal([]string{strings.TrimPrefix(file, "/")})
+		if err != nil {
+			t.Fatalf("marshal deleted files: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(checkpointDir, deletedFilesFilename), data, 0644); err != nil {
+			t.Fatalf("write deleted-files.json: %v", err)
+		}
+
+		if err := ApplyDeletedFiles(checkpointDir, "/", log); err != nil {
+			t.Fatalf("ApplyDeletedFiles: %v", err)
+		}
+
+		if _, err := os.Lstat(file); !os.IsNotExist(err) {
+			t.Error("stale.lock should have been deleted")
+		}
+	})
+
+	t.Run("deletes a listed symlink whose target is missing", func(t *testing.T) {
+		checkpointDir := t.TempDir()
+		targetRoot := t.TempDir()
+
+		link := filepath.Join(targetRoot, "current")
+		if err := os.Symlink(filepath.Join(targetRoot, "gone"), link); err != nil {
+			t.Fatalf("create symlink: %v", err)
+		}
+
+		data, err := json.Marshal([]string{"current"})
+		if err != nil {
+			t.Fatalf("marshal deleted files: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(checkpointDir, deletedFilesFilename), data, 0644); err != nil {
+			t.Fatalf("write deleted-files.json: %v", err)
+		}
+
+		if err := ApplyDeletedFiles(checkpointDir, targetRoot, log); err != nil {
+			t.Fatalf("ApplyDeletedFiles: %v", err)
+		}
+
+		if _, err := os.Lstat(link); !os.IsNotExist(err) {
+			t.Error("dangling symlink should have been deleted")
+		}
+	})
+
 	t.Run("missing deleted-files.json is a no-op", func(t *testing.T) {
 		if err := ApplyDeletedFiles(t.TempDir(), t.TempDir(), log); err != nil {
 			t.Fatalf("ApplyDeletedFiles: %v", err)

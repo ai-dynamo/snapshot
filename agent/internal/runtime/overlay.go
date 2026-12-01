@@ -471,7 +471,11 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 	if err != nil {
 		return fmt.Errorf("failed to resolve target root %s: %w", targetRoot, err)
 	}
-	targetRootPrefix := targetRootAbs + string(os.PathSeparator)
+	// "/" already ends in a separator, and "//" would match no entry at all.
+	targetRootPrefix := targetRootAbs
+	if !strings.HasSuffix(targetRootPrefix, string(os.PathSeparator)) {
+		targetRootPrefix += string(os.PathSeparator)
+	}
 	for _, f := range deletedFiles {
 		if f == "" {
 			continue
@@ -482,7 +486,8 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 			log.V(1).Info("Skipping out-of-root deleted file entry", "entry", f)
 			continue
 		}
-		if _, err := os.Stat(target); os.IsNotExist(err) {
+		// Lstat, so a listed symlink whose target is also gone is still removed.
+		if _, err := os.Lstat(target); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
 			log.V(1).Info("Could not stat deleted file target", "path", target, "error", err)
