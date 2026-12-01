@@ -150,7 +150,10 @@ For how a checkpoint works, see [Checkpoint a Pod](../checkpoint.md).
 
 ## Restore Replicas
 
-1. Restore the first replica:
+1. Open `vllm-modelexpress/restore/1-gpu.yaml` and replace `${SNAPSHOT_NAME}`
+   with `vllm-modelexpress-qwen3-0-6b-snapshot`, then save the file.
+
+2. Restore the first replica:
 
    ```bash
    kubectl apply \
@@ -158,7 +161,7 @@ For how a checkpoint works, see [Checkpoint a Pod](../checkpoint.md).
      --filename vllm-modelexpress/restore/1-gpu.yaml
    ```
 
-2. Wait until it is ready. No replica is running, so it reads the weights from
+3. Wait until it is ready. No replica is running, so it reads the weights from
    the model cache:
 
    ```bash
@@ -168,7 +171,7 @@ For how a checkpoint works, see [Checkpoint a Pod](../checkpoint.md).
      --timeout=30m
    ```
 
-3. Restore a second replica:
+4. Restore a second replica:
 
    ```bash
    kubectl scale deployment vllm-modelexpress-1gpu-restored \
@@ -176,7 +179,7 @@ For how a checkpoint works, see [Checkpoint a Pod](../checkpoint.md).
      --replicas=2
    ```
 
-4. Wait until it is ready. It copies the weights from the first replica:
+5. Wait until it is ready. It copies the weights from the first replica:
 
    ```bash
    kubectl rollout status \
@@ -185,7 +188,7 @@ For how a checkpoint works, see [Checkpoint a Pod](../checkpoint.md).
      --timeout=30m
    ```
 
-5. Confirm that the second replica received the weights over RDMA:
+6. Confirm that the second replica received the weights over RDMA:
 
    ```bash
    kubectl logs \
