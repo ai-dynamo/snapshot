@@ -198,6 +198,22 @@ func BuildDumpOptions(
 	return criuOpts, nil
 }
 
+// SkipNetworkLock makes a dump with criuOpts leave the network as it is. It
+// is for a capture whose agent drops the container's traffic itself, from
+// before the dump until the container's processes are gone, and only for
+// that: CRIU's lock is otherwise what keeps a peer's packet from a socket that
+// CRIU has frozen or taken away.
+//
+// CRIU locks in one of two ways. For a container with a network namespace of
+// its own it drops everything in that namespace, which goes away with the
+// Pod. For a container in CRIU's own namespace, a hostNetwork Pod, it adds a
+// pair of rules per established connection to the node's firewall
+// (lock_connection in criu/sk-tcp.c), and leaves them there after a dump that
+// succeeds.
+func SkipNetworkLock(criuOpts *criurpc.CriuOpts) {
+	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
+}
+
 // ExecuteDump opens the image directory FD, runs the CRIU dump, and cleans up.
 func ExecuteDump(
 	criuOpts *criurpc.CriuOpts,

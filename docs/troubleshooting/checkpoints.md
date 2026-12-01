@@ -199,6 +199,7 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
+- The agent cannot hold the source container's traffic on its cgroup (`can hold connections`): the node does not use cgroup v2, or the agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities
 
 ### recording that the member started
 
@@ -255,8 +256,11 @@ it.
 
 Once its GPU state is checkpointed, a member of a pod group waits at the
 `net-freeze` barrier until every other member arrives, so no member's network
-freezes while another member still needs it. The step fails when the attempt
-ends first. The source has stopped by then.
+freezes while another member still needs it. Each member then holds its source
+container's traffic and waits at the `net-held` barrier until every other
+member holds its own, so no member's dump takes its sockets away while another
+member can still send to them. The step fails when the attempt ends first. The
+source has stopped by then.
 
 **Likely causes:**
 
@@ -266,6 +270,29 @@ ends first. The source has stopped by then.
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
+### holding the source container's traffic
+
+Before the dump of a pod group member, and of a `hostNetwork` Pod whose
+capture keeps established TCP connections, the agent drops every packet of the
+source container, in both directions, with a pair of eBPF programs on the
+container's cgroup. CRIU then skips its own network lock, which for a
+`hostNetwork` Pod would leave rules in the node's firewall. TCP between two
+sockets of the container still gets through: the checkpoint records both ends
+of such a connection, and its restore would fail on data that one end could not
+send (`Can't restore not-sent send queue data`). The agent removes
+the programs once the container's processes are gone, or right after a failed
+dump of a Pod captured on its own, which CRIU has resumed.
+
+**Likely causes:**
+
+- The node does not use cgroup v2, or its kernel is older than 5.9
+- The agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities, which a privileged agent has
+- The source container ended before the hold was installed
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'hold'
 ```
 
 ### dumping with CRIU
