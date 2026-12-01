@@ -211,10 +211,8 @@ func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, t
 
 // checkPodNetwork refuses a member whose Pod, which pod names, uses hostNetwork
 // when the member keeps its TCP connections. Such a Pod's network namespace is
-// the node's. CRIU's dump locks the connections it keeps in the Pod's network
-// namespace, and leaves them locked once the dump succeeds, so the capture
-// would leave rules in the node's firewall. The node's IP is every hostNetwork
-// Pod's, so a connection to a peer's IP need not reach the peer.
+// the node's, and the node's IP is every hostNetwork Pod's, so a connection to
+// a peer's IP need not reach the peer.
 func checkPodNetwork(pod string, hostNetwork, keepsConnections bool) error {
 	if !hostNetwork || !keepsConnections {
 		return nil

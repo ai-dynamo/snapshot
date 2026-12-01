@@ -184,6 +184,8 @@ type fakeHold struct {
 	// liftErrs fails the lifts, in order.
 	liftErrs []error
 	lifts    int
+	// onLift is called by each lift, unless it is nil.
+	onLift func()
 }
 
 func (h *fakeHold) Files() []*os.File { return h.files }
@@ -192,6 +194,9 @@ func (h *fakeHold) Dropped() (ingress, egress uint64, err error) { return 3, 5, 
 
 func (h *fakeHold) Lift() error {
 	h.lifts++
+	if h.onLift != nil {
+		h.onLift()
+	}
 	if h.lifts <= len(h.liftErrs) {
 		return h.liftErrs[h.lifts-1]
 	}

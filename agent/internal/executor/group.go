@@ -28,17 +28,20 @@ const groupFailTimeout = 30 * time.Second
 var inspectWithRelayFunc = cuda.InspectCuInterpose
 
 // admitCapture runs a capture's admission: the member refuses a hostNetwork
-// Pod when the capture keeps its TCP connections, publishes its Pod IP, its
-// Pod's UID, its captured container and whether it runs a cuInterpose relay,
-// reads every other member's, inspects with the other relays, whose leader
-// validates the group's topology and records which relays share GPU memory
-// over NVLink, and passes the admitted barrier, after which the attempt
-// commits. It returns the members whose Pods share GPU memory over NVLink with
-// this member's.
+// Pod when the capture keeps its TCP connections, and a source container whose
+// cgroup cannot hold its traffic. It then publishes its Pod IP, its Pod's UID,
+// its captured container and whether it runs a cuInterpose relay, reads every
+// other member's, inspects with the other relays, whose leader validates the
+// group's topology and records which relays share GPU memory over NVLink, and
+// passes the admitted barrier, after which the attempt commits. It returns the
+// members whose Pods share GPU memory over NVLink with this member's.
 func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string,
 	hostNetwork, keepsConnections bool, state *types.CheckpointContainerSnapshot,
 ) (group.FabricPeers, error) {
 	if err := checkPodNetwork("the source Pod", hostNetwork, keepsConnections); err != nil {
+		return group.FabricPeers{}, err
+	}
+	if err := checkSourceHold(state.HostCgroupPath); err != nil {
 		return group.FabricPeers{}, err
 	}
 	ip, err := netip.ParseAddr(podIP)
