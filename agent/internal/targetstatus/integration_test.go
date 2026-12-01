@@ -82,6 +82,54 @@ func TestApplyAgainstAnAPIServer(t *testing.T) {
 		assert.Equal(t, "GroupPending", condition(read(t, client, pod), podcontract.RestoredCondition).Reason)
 	})
 
+	t.Run("refuses a claim changed during a conflict", func(t *testing.T) {
+		pod := createPod(t, client)
+		pods := client.CoreV1().Pods(pod.Namespace)
+		pod.Annotations = map[string]string{podcontract.RestoreGroupUIDAnnotation: "old-attempt"}
+		stale, err := pods.Update(t.Context(), pod, metav1.UpdateOptions{})
+		require.NoError(t, err)
+		newClaim := stale.DeepCopy()
+		newClaim.Annotations[podcontract.RestoreGroupUIDAnnotation] = "new-attempt"
+		_, err = pods.Update(t.Context(), newClaim, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		counting := &countingClient{Interface: client}
+		_, err = Apply(t.Context(), counting, stale, stale.UID, "old-attempt", StartedFieldManager, started())
+		require.ErrorIs(t, err, ErrClaimChanged)
+		assert.Equal(t, int32(1), counting.gets.Load())
+		assert.Nil(t, condition(read(t, client, pod), podcontract.RestoreStartedCondition))
+	})
+
+	t.Run("refuses an unclaimed report after the operator claims the Pod", func(t *testing.T) {
+		pod := createPod(t, client)
+		stale := read(t, client, pod)
+		claimed := stale.DeepCopy()
+		claimed.Annotations = map[string]string{podcontract.RestoreGroupUIDAnnotation: "attempt"}
+		_, err := client.CoreV1().Pods(pod.Namespace).Update(t.Context(), claimed, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		counting := &countingClient{Interface: client}
+		_, err = Apply(t.Context(), counting, stale, stale.UID, "", RestoreFieldManager,
+			restored(corev1.ConditionFalse, podcontract.RestoreReasonIncompatible))
+		require.ErrorIs(t, err, ErrClaimChanged)
+		assert.Equal(t, int32(1), counting.gets.Load())
+		assert.Nil(t, condition(read(t, client, pod), podcontract.RestoredCondition))
+	})
+
+	t.Run("refuses a stale report after an unclaimed Pod changes its declaration", func(t *testing.T) {
+		pod := createPod(t, client)
+		stale := read(t, client, pod)
+		updated := stale.DeepCopy()
+		updated.Labels = map[string]string{"workload.example.com/member": "leader"}
+		_, err := client.CoreV1().Pods(pod.Namespace).Update(t.Context(), updated, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		_, err = Apply(t.Context(), client, stale, stale.UID, "", RestoreFieldManager,
+			restored(corev1.ConditionFalse, podcontract.RestoreReasonIncompatible))
+		require.ErrorContains(t, err, "changed its restore declaration")
+		assert.Nil(t, condition(read(t, client, pod), podcontract.RestoredCondition))
+	})
+
 	t.Run("refuses a Pod replaced while a write is outstanding", func(t *testing.T) {
 		original := read(t, client, createPod(t, client))
 		replacement := replace(t, client, original)
@@ -96,9 +144,9 @@ func TestApplyAgainstAnAPIServer(t *testing.T) {
 		require.Error(t, err, "the old UID must not land on the replacement")
 		t.Logf("an apply with the old UID is refused: %v (conflict %t, invalid %t)", err, apierrors.IsConflict(err), apierrors.IsInvalid(err))
 
-		_, err = Apply(context.Background(), client, original, original.UID, StartedFieldManager, started())
+		_, err = Apply(context.Background(), client, original, original.UID, "", StartedFieldManager, started())
 		require.ErrorIs(t, err, ErrReplaced)
-		_, err = Apply(context.Background(), client, replacement, original.UID, RestoreFieldManager, pending())
+		_, err = Apply(context.Background(), client, replacement, original.UID, "", RestoreFieldManager, pending())
 		require.ErrorIs(t, err, ErrReplaced)
 		got := read(t, client, replacement)
 		assert.Nil(t, condition(got, podcontract.RestoreStartedCondition), "the replacement got the old Pod's record")
@@ -106,7 +154,7 @@ func TestApplyAgainstAnAPIServer(t *testing.T) {
 
 		require.NoError(t, client.CoreV1().Pods(got.Namespace).Delete(context.Background(), got.Name,
 			metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}))
-		_, err = Apply(context.Background(), client, original, original.UID, RestoreFieldManager, pending())
+		_, err = Apply(context.Background(), client, original, original.UID, "", RestoreFieldManager, pending())
 		require.True(t, apierrors.IsNotFound(err), "a deleted Pod reports NotFound, got %v", err)
 	})
 
@@ -127,10 +175,10 @@ func TestApplyAgainstAnAPIServer(t *testing.T) {
 		assert.True(t, recorded.LastTransitionTime.Equal(&got.LastTransitionTime), "the record keeps its time")
 		assert.Equal(t, []string{StartedFieldManager}, owners(t, read(t, client, pod), podcontract.RestoreStartedCondition))
 
-		_, err := Apply(context.Background(), client, pod, pod.UID, StartedFieldManager,
+		_, err := Apply(context.Background(), client, pod, pod.UID, "", StartedFieldManager,
 			corev1.PodCondition{Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionFalse})
 		require.ErrorContains(t, err, "never set to False")
-		_, err = Apply(context.Background(), client, pod, pod.UID, RestoreFieldManager, started())
+		_, err = Apply(context.Background(), client, pod, pod.UID, "", RestoreFieldManager, started())
 		require.ErrorContains(t, err, "written only by "+StartedFieldManager)
 	})
 
@@ -195,7 +243,7 @@ func kubelet(t *testing.T, client kubernetes.Interface, pod *corev1.Pod, ready c
 
 func mustApply(t *testing.T, client kubernetes.Interface, pod *corev1.Pod, uid types.UID, manager string, conditions ...corev1.PodCondition) *corev1.Pod {
 	t.Helper()
-	written, err := Apply(context.Background(), client, pod, uid, manager, conditions...)
+	written, err := Apply(context.Background(), client, pod, uid, "", manager, conditions...)
 	require.NoError(t, err)
 	return written
 }

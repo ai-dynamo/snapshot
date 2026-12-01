@@ -8,9 +8,8 @@
 // it, and the operator reads the reports from the Pod it pinned, by UID. So
 // every write is fenced. It lands only on the Pod with the member's pinned
 // UID, and only if the Pod's resourceVersion is still the one the agent read.
-// After a conflict, Apply reads the Pod again and checks it again before it
-// retries, so a Pod replaced under the same name invalidates every write still
-// outstanding for the old one.
+// After a conflict, Apply reads the Pod again and checks its UID and the
+// attempt's claim before retrying.
 //
 // A write is a server-side apply of the Pod's status subresource that sets
 // metadata.uid and metadata.resourceVersion, which the API server checks. It
@@ -22,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -54,10 +54,14 @@ const conflictLimit = 8
 // was deleted and created again under the same name.
 var ErrReplaced = errors.New("the restore Pod was replaced")
 
+// ErrClaimChanged reports that the Pod no longer carries the attempt's claim.
+var ErrClaimChanged = errors.New("the restore Pod's claim changed")
+
 // Apply writes conditions on the status of pod, as manager, fenced on uid: the
 // Pod's pinned UID, or, before the operator pins the member, the UID of the Pod
-// the agent read. pod is the agent's last read of the Pod. It returns the Pod
-// as written.
+// the agent read. An empty attempt expects an unclaimed Pod. Apply checks
+// the expected claim and Pod UID again after a conflict. A change to an
+// unclaimed Pod's annotations or labels requires a new report.
 //
 // A condition keeps its lastTransitionTime while its status does not change.
 // Apply refuses to write nvidia.com/RestoreStarted with any status but True,
@@ -68,7 +72,7 @@ var ErrReplaced = errors.New("the restore Pod was replaced")
 //
 // It reports ErrReplaced when the Pod's UID is not uid, and the API server's
 // NotFound once the Pod is gone.
-func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid types.UID, manager string, conditions ...corev1.PodCondition) (*corev1.Pod, error) {
+func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string, conditions ...corev1.PodCondition) (*corev1.Pod, error) {
 	if err := validate(manager, conditions); err != nil {
 		return nil, err
 	}
@@ -76,6 +80,12 @@ func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 	for range conflictLimit {
 		if current.UID != uid {
 			return nil, fmt.Errorf("pod %s/%s has UID %s, not %s: %w", current.Namespace, current.Name, current.UID, uid, ErrReplaced)
+		}
+		if current.Annotations[podcontract.RestoreGroupUIDAnnotation] != string(attempt) {
+			return nil, fmt.Errorf("pod %s/%s no longer claims attempt %s: %w", current.Namespace, current.Name, attempt, ErrClaimChanged)
+		}
+		if attempt == "" && (!maps.Equal(pod.Annotations, current.Annotations) || !maps.Equal(pod.Labels, current.Labels)) {
+			return nil, fmt.Errorf("pod %s/%s changed its restore declaration", current.Namespace, current.Name)
 		}
 		written, err := client.CoreV1().Pods(current.Namespace).ApplyStatus(ctx, configuration(current, manager, conditions),
 			metav1.ApplyOptions{FieldManager: manager, Force: true})

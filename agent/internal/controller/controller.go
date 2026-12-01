@@ -584,10 +584,17 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		requeue = true
 		return
 	}
+	if !w.restorePodRelevant(pod) {
+		return
+	}
 	pod = pod.DeepCopy()
 	panicked = pod
 	if w.groupTargetRelevant(pod) {
 		requeue = w.processGroupRestorePod(ctx, pod)
+		return
+	}
+	if !w.restorePodRequested(pod) {
+		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		return
 	}
 	if w.skipRequestedAfterRefusal(pod) {

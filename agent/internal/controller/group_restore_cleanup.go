@@ -15,6 +15,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
 
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -33,37 +34,26 @@ func groupDestinationEndReason(restore *snapshotv1alpha1.PodGroupRestore, member
 }
 
 // endGroupDestination serves failed attempts, formed attempts' extra Pods and
-// orphaned claims. It reports whether a released destination can continue
-// post-restore work and whether cleanup needs retrying.
+// orphaned claims. It reports whether the destination was released and
+// whether cleanup needs retrying.
 func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logger, pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRestore, claim ktypes.UID, reason, message string) (released, retry bool) {
-	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
-	if apierrors.IsNotFound(err) {
-		return false, false
-	}
+	live, err := w.readClaimedGroupPod(ctx, pod, claim)
 	if err != nil {
 		log.Error(err, "Cannot confirm the Pod's restore claim; checking again")
 		return false, true
 	}
-	// The claim and UID authorize cleanup. The declaration may have changed
-	// since claim time, so even a now-invalid declaration is irrelevant here.
-	if live.UID != pod.UID || live.Spec.NodeName != w.config.NodeName ||
-		live.Annotations[podcontract.RestoreGroupUIDAnnotation] != string(claim) {
+	if live == nil {
 		return false, false
 	}
 
 	outcome := failedOutcome(nil, live, reason, errors.New(message))
-	outcome.endedAttempt = claim
+	outcome.destinationEnded = true
 	destination := groupDestinationToEnd(live, restore)
 	if destination == "" {
 		outcome.message += "; cannot identify a single restore destination"
 		return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
-	containerID := restoreContainerIDFromStatus(live, destination)
-	if containerID == "" {
-		if started, ok := w.startedRestoreContainers.Load(restoreContainerKey(live.UID, destination)); ok {
-			containerID = started.(string)
-		}
-	}
+	containerID := w.groupDestinationContainerID(live, destination)
 	terminated := containerID == "" && groupDestinationTerminated(live, destination)
 	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: containerID, log: log}
 	var pid int
@@ -72,7 +62,7 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		// even after its process has exited.
 		for _, status := range live.Status.ContainerStatuses {
 			if status.Name == destination {
-				op.containerID = status.ContainerID
+				op.containerID = snapshotruntime.StripCRIScheme(status.ContainerID)
 				break
 			}
 		}
@@ -82,29 +72,13 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 			log.Error(err, "Cannot resolve the restore destination; checking again")
 		}
 	}
+	var podUID string
 	if pid == 0 {
-		podUID := op.hostPodUID(ctx)
-		data, readErr := w.readPodControlSentinelFn(podUID, destination, podcontract.RestoreCompleteFile)
-		released, readErr = releasedByAttempt(data, readErr, claim)
-		if readErr != nil {
-			log.Error(readErr, "Cannot check the destination's release through the host control volume")
-			return false, true
-		}
-		if released {
-			if terminated {
-				return false, w.removeRestoreFinalizerWithEvent(ctx, live)
-			}
-			return true, false
-		}
-		if terminated {
-			return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
-		}
-		// A proxy can see the failure marker, but without a PID the agent
-		// cannot confirm that the destination ended.
-		op.markRestoreFailedOnHost(podUID)
-		return false, true
+		podUID = op.hostPodUID(ctx)
+		released, err = w.groupDestinationReleasedOnHost(podUID, destination, claim)
+	} else {
+		released, err = w.groupDestinationReleased(pid, claim)
 	}
-	released, err = w.groupDestinationReleased(pid, claim)
 	if err != nil {
 		log.Error(err, "Cannot tell whether the restore destination was released; checking again")
 		return false, true
@@ -112,11 +86,50 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if released {
 		return true, false
 	}
-	if err := op.endRestoreDestination(pid); err != nil {
-		log.Error(err, "Cannot end the restore destination; checking again")
+
+	// Runtime and control-volume reads can take time. Confirm the claim
+	// again before changing the destination or its status.
+	live, err = w.readClaimedGroupPod(ctx, live, claim)
+	if err != nil {
+		log.Error(err, "Cannot confirm the Pod's restore claim; checking again")
 		return false, true
 	}
+	if live == nil {
+		return false, false
+	}
+	currentID := w.groupDestinationContainerID(live, destination)
+	if currentID != containerID || (currentID == "" && groupDestinationTerminated(live, destination)) != terminated {
+		return false, true
+	}
+	if !terminated {
+		if pid == 0 {
+			// A proxy can see the marker, but cleanup waits for exit.
+			op.markRestoreFailedOnHost(podUID)
+			return false, true
+		}
+		if err := op.endRestoreDestination(pid); err != nil {
+			log.Error(err, "Cannot end the restore destination; checking again")
+			return false, true
+		}
+	}
 	return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
+}
+
+// readClaimedGroupPod verifies that the same Pod on this node still
+// carries the claim that authorizes cleanup.
+func (w *NodeController) readClaimedGroupPod(ctx context.Context, pod *corev1.Pod, claim ktypes.UID) (*corev1.Pod, error) {
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if live.UID != pod.UID || live.Spec.NodeName != w.config.NodeName ||
+		live.Annotations[podcontract.RestoreGroupUIDAnnotation] != string(claim) {
+		return nil, nil
+	}
+	return live, nil
 }
 
 // groupDestinationToEnd uses the mapping saved before claim. An orphaned
@@ -141,6 +154,18 @@ func groupDestinationToEnd(pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRe
 		}
 	}
 	return destination
+}
+
+// groupDestinationContainerID uses the kubelet's running container ID, or
+// the NRI start notification while kubelet has yet to publish it.
+func (w *NodeController) groupDestinationContainerID(pod *corev1.Pod, destination string) string {
+	if id := restoreContainerIDFromStatus(pod, destination); id != "" {
+		return id
+	}
+	if started, ok := w.startedRestoreContainers.Load(restoreContainerKey(pod.UID, destination)); ok {
+		return started.(string)
+	}
+	return ""
 }
 
 // groupDestinationTerminated accepts a terminal Pod or a destination that
@@ -168,6 +193,11 @@ func groupDestinationTerminated(pod *corev1.Pod, destination string) bool {
 
 func (w *NodeController) groupDestinationReleased(pid int, claim ktypes.UID) (bool, error) {
 	data, err := w.readControlSentinelFn(pid, podcontract.RestoreCompleteFile)
+	return releasedByAttempt(data, err, claim)
+}
+
+func (w *NodeController) groupDestinationReleasedOnHost(podUID, destination string, claim ktypes.UID) (bool, error) {
+	data, err := w.readPodControlSentinelFn(podUID, destination, podcontract.RestoreCompleteFile)
 	return releasedByAttempt(data, err, claim)
 }
 
