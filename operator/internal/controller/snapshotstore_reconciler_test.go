@@ -396,6 +396,39 @@ func TestS3StorePassesCredentialsAndCAFromTheSnapshotNamespace(t *testing.T) {
 	assert.Equal(t, "team-a", s3.Prefix)
 }
 
+// deadlineReader records whether each Secret and ConfigMap read has a deadline.
+type deadlineReader struct {
+	client.Reader
+	bounded []bool
+}
+
+func (r *deadlineReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	switch obj.(type) {
+	case *corev1.Secret, *corev1.ConfigMap:
+		_, ok := ctx.Deadline()
+		r.bounded = append(r.bounded, ok)
+	}
+	return r.Reader.Get(ctx, key, obj, opts...)
+}
+
+func TestSecretAndConfigMapReadsRunUnderTheCheckDeadline(t *testing.T) {
+	f := newStoreFixture(t, s3WithSecretAndCA("default"),
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-credentials"},
+			Data:       map[string][]byte{"credentials": []byte("c")},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-ca"},
+			Data:       map[string]string{"ca.crt": "PEM"},
+		})
+	reader := &deadlineReader{Reader: f.c}
+	f.r.APIReader = reader
+
+	f.reconcile(t, "default")
+
+	assert.Equal(t, []bool{true, true}, reader.bounded)
+}
+
 func TestS3StoreWithoutASecretUsesTheWorkloadIdentity(t *testing.T) {
 	f := newStoreFixture(t, s3StoreObject("default", baseTime))
 
