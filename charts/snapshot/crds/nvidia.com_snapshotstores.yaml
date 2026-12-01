@@ -65,9 +65,10 @@ spec:
                   subPath:
                     description: |-
                       SubPath is the directory in the claim that holds the snapshots. It is
-                      relative; empty is the claim root.
+                      relative; empty is the claim root. Each part has only letters, digits,
+                      '_', '-' and '.', the characters the mount helper accepts.
                     maxLength: 4096
-                    pattern: ^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$
+                    pattern: ^([A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*)?$
                     type: string
                 required:
                 - claimName
@@ -80,8 +81,6 @@ spec:
                 - message: subPath must not contain a .claims, . or .. segment
                   rule: '!has(self.subPath) || !self.subPath.split(''/'').exists(p,
                     p == ''.claims'' || p == ''.'' || p == ''..'')'
-                - message: subPath must not start or end with whitespace
-                  rule: '!has(self.subPath) || self.subPath == self.subPath.trim()'
               reclaimPolicy:
                 default: Delete
                 description: |-
