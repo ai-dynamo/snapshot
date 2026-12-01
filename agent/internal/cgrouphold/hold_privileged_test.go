@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -229,14 +230,19 @@ func requirePrivileges(t *testing.T) {
 	}
 }
 
-// ownCgroup returns the cgroup of the test process.
+// ownCgroup returns the cgroup of the test process, on a node with cgroup v2
+// alone.
 func ownCgroup(t *testing.T) string {
 	t.Helper()
-	cgroup, err := ProcessCgroup(os.Getpid())
+	membership, err := os.ReadFile("/proc/self/cgroup")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return cgroup
+	path, unified := strings.CutPrefix(strings.TrimSpace(string(membership)), "0::")
+	if !unified {
+		t.Fatalf("the test process is in the cgroups %q, want one cgroup v2", membership)
+	}
+	return filepath.Join("/sys/fs/cgroup", path)
 }
 
 // testCgroup makes a cgroup below the test's own.

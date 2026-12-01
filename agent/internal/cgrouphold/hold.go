@@ -43,8 +43,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/cilium/ebpf"
@@ -52,7 +50,6 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
-	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 )
 
 // Hold is an installed hold. Its methods can be called from several
@@ -247,38 +244,4 @@ func (h *Hold) close() {
 	}
 	_ = h.counts.Close()
 	h.links = nil
-}
-
-// ProcessCgroup returns the directory of the cgroup of the process pid. For a
-// process of a container that is the container's cgroup, unless the container
-// has made cgroups of its own. The path is the one that this process's cgroup
-// namespace shows, which for the agent, as a privileged container, is the
-// node's.
-func ProcessCgroup(pid int) (string, error) {
-	membership, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid))
-	if err != nil {
-		return "", fmt.Errorf("read the cgroup of the process %d: %w", pid, err)
-	}
-	path, err := unifiedCgroup(string(membership))
-	if err != nil {
-		return "", fmt.Errorf("resolve the cgroup of the process %d: %w", pid, err)
-	}
-	return filepath.Join(snapshotruntime.HostCgroupPath, path), nil
-}
-
-// unifiedCgroup returns the path of a process's cgroup from its
-// /proc/<pid>/cgroup, which on a node with cgroup v2 alone is the one line
-// "0::<path>". A line of another form names a cgroup v1 hierarchy, where a
-// cgroup cannot hold connections.
-func unifiedCgroup(membership string) (string, error) {
-	path, unified := strings.CutPrefix(strings.TrimSuffix(membership, "\n"), "0::/")
-	if !unified || strings.Contains(path, "\n") {
-		return "", errors.New("the node uses cgroup v1, and connections can be held on cgroup v2 only")
-	}
-	// The kernel shows a cgroup outside the reader's cgroup namespace as a
-	// path that leaves the namespace's root.
-	if path == ".." || strings.HasPrefix(path, "../") {
-		return "", fmt.Errorf("the cgroup /%s is outside this process's cgroup namespace", path)
-	}
-	return "/" + path, nil
 }

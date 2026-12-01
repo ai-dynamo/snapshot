@@ -82,33 +82,6 @@ func TestExplainRefusalNamesTheCapabilities(t *testing.T) {
 	}
 }
 
-func TestUnifiedCgroup(t *testing.T) {
-	container := "/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod0f2c.slice/cri-containerd-5256.scope"
-	for name, tc := range map[string]struct {
-		membership string
-		want       string
-		wantErr    string
-	}{
-		"container":         {membership: "0::" + container + "\n", want: container},
-		"root":              {membership: "0::/\n", want: "/"},
-		"cgroup v1":         {membership: "12:devices:/kubepods/pod0f2c/5256\n1:name=systemd:/kubepods/pod0f2c/5256\n", wantErr: "cgroup v1"},
-		"hybrid":            {membership: "1:name=systemd:/kubepods/pod0f2c/5256\n0::/kubepods/pod0f2c/5256\n", wantErr: "cgroup v1"},
-		"hybrid, v2 first":  {membership: "0::/kubepods/pod0f2c/5256\n1:name=systemd:/kubepods/pod0f2c/5256\n", wantErr: "cgroup v1"},
-		"outside namespace": {membership: "0::/../../kubepods-burstable-pod0f2c.slice/cri-containerd-5256.scope\n", wantErr: "outside this process's cgroup namespace"},
-	} {
-		got, err := unifiedCgroup(tc.membership)
-		if tc.wantErr != "" {
-			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-				t.Errorf("%s: error = %v, want one about %q", name, err, tc.wantErr)
-			}
-			continue
-		}
-		if err != nil || got != tc.want {
-			t.Errorf("%s: unifiedCgroup = %q, %v, want %q", name, got, err, tc.want)
-		}
-	}
-}
-
 func connection(local, remote string) criu.TCPConnection {
 	return criu.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)}
 }
