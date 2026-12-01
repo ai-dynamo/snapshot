@@ -110,8 +110,8 @@ type PageBrokerSpec struct {
 // DefaultCheckpointTimeoutSeconds bounds a dump for a config written before the field existed.
 const DefaultCheckpointTimeoutSeconds = 3600
 
-// DefaultCheckpointRetryLimit keeps retry opt-in, so upgrading changes no existing capture.
-const DefaultCheckpointRetryLimit = 0
+// defaultCheckpointRetryLimit keeps retry opt-in, so upgrading changes no existing capture.
+const defaultCheckpointRetryLimit = 0
 
 // maxTimeoutSeconds is the largest value that survives conversion to a time.Duration, which counts
 // nanoseconds in an int64. Past it the multiplication wraps negative, and a negative timeout reads
@@ -129,7 +129,7 @@ type CheckpointSpec struct {
 	// DefaultRetryLimit is how many times a failed capture may be retried, beyond the first
 	// attempt, for a request that asks for no particular number. It is the default a request
 	// falls back to, not a ceiling on what one may ask for: a request may set its own up to
-	// MaxCheckpointRetryLimit, and so may this. Absent is read as DefaultCheckpointRetryLimit.
+	// MaxCheckpointRetryLimit, and so may this. Absent is read as defaultCheckpointRetryLimit.
 	DefaultRetryLimit *int `yaml:"defaultRetryLimit"`
 }
 
@@ -141,7 +141,7 @@ func (c *CheckpointSpec) ResolveRetryLimit(requested *int32) int {
 		return int(*requested)
 	}
 	if c.DefaultRetryLimit == nil {
-		return DefaultCheckpointRetryLimit
+		return defaultCheckpointRetryLimit
 	}
 	return *c.DefaultRetryLimit
 }
@@ -178,8 +178,8 @@ func (c *CheckpointSpec) Validate() error {
 	return nil
 }
 
-// DefaultRestoreRetryLimit keeps restore retry opt-in, so upgrading changes no existing restore.
-const DefaultRestoreRetryLimit = 0
+// defaultRestoreRetryLimit keeps restore retry opt-in, so upgrading changes no existing restore.
+const defaultRestoreRetryLimit = 0
 
 // RestoreSpec holds settings for the CRIU restore process.
 type RestoreSpec struct {
@@ -187,7 +187,7 @@ type RestoreSpec struct {
 	TimeoutSeconds int `yaml:"timeoutSeconds"`
 
 	// RetryLimit is how many more attempts a destination container gets after its first restore
-	// attempt fails. Absent is read as DefaultRestoreRetryLimit. A restore Pod can override it with
+	// attempt fails. Absent is read as defaultRestoreRetryLimit. A restore Pod can override it with
 	// podcontract.RestoreRetryLimitAnnotation.
 	RetryLimit *int `yaml:"retryLimit"`
 
@@ -200,7 +200,7 @@ type RestoreSpec struct {
 // ResolveRetryLimit reports the retries a restore may take, defaulting when the config omits it.
 func (c *RestoreSpec) ResolveRetryLimit() int {
 	if c.RetryLimit == nil {
-		return DefaultRestoreRetryLimit
+		return defaultRestoreRetryLimit
 	}
 	return *c.RetryLimit
 }
