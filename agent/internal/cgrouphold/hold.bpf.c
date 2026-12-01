@@ -6,7 +6,8 @@
 //go:build ignore
 
 // The two programs of a hold. Attached to a cgroup, they drop every TCP packet
-// of the connections in held and pass every other packet.
+// of the connections in held and pass every other packet. With drop_all set,
+// they drop every packet.
 //
 // The kernel runs a cgroup's egress program on each packet that a socket of
 // the cgroup sends, and its ingress program on each packet that it delivers to
@@ -20,8 +21,11 @@
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
-// The verdicts of a cgroup_skb program.
-enum { DROP = 0, PASS = 1 };
+// The verdicts of a cgroup_skb program. A sender whose packet an egress
+// program drops gets an error, as from a firewall: EPERM from a UDP send. With
+// DROP_CONGESTED, which only an egress program may return, the packet counts
+// as lost to congestion instead, and the sender gets no error.
+enum { DROP = 0, PASS = 1, DROP_CONGESTED = 2 };
 
 // connection is a TCP connection as the cgroup's socket has it. An address is
 // in network byte order, and an IPv4 address is stored as its IPv4-mapped IPv6
@@ -42,6 +46,10 @@ struct {
 	__type(key, struct connection);
 	__type(value, __u8);
 } held SEC(".maps");
+
+// drop_all makes the programs drop every packet, of any protocol and address
+// family, whatever held has. The loader sets it before it loads the programs.
+const volatile __u8 drop_all;
 
 // drops counts the packets that each program has dropped.
 struct drops {
@@ -64,7 +72,8 @@ static __always_inline void set_ipv4(__u8 addr[16], __be32 ipv4)
 	__builtin_memcpy(&addr[12], &ipv4, sizeof(ipv4));
 }
 
-static __always_inline int filter(struct __sk_buff *skb, int egress)
+// is_held reports whether skb is a TCP packet of a connection in held.
+static __always_inline int is_held(struct __sk_buff *skb, int egress)
 {
 	struct connection connection = {};
 	struct iphdr ip;
@@ -73,16 +82,14 @@ static __always_inline int filter(struct __sk_buff *skb, int egress)
 		__be16 source;
 		__be16 dest;
 	} tcp;
-	struct drops *drops;
-	__u32 zero = 0;
 
 	if (skb->protocol != bpf_htons(ETH_P_IP))
-		return PASS;
+		return 0;
 	// The packet of a cgroup_skb program starts at the network header.
 	if (bpf_skb_load_bytes(skb, 0, &ip, sizeof(ip)) < 0 || ip.protocol != IPPROTO_TCP)
-		return PASS;
+		return 0;
 	if (bpf_skb_load_bytes(skb, ip.ihl * 4, &tcp, sizeof(tcp)) < 0)
-		return PASS;
+		return 0;
 	// The cgroup's socket is the source of a packet it sends and the
 	// destination of a packet it receives.
 	if (egress) {
@@ -96,12 +103,20 @@ static __always_inline int filter(struct __sk_buff *skb, int egress)
 		connection.local_port = bpf_ntohs(tcp.dest);
 		connection.remote_port = bpf_ntohs(tcp.source);
 	}
-	if (!bpf_map_lookup_elem(&held, &connection))
+	return bpf_map_lookup_elem(&held, &connection) != NULL;
+}
+
+static __always_inline int filter(struct __sk_buff *skb, int egress)
+{
+	struct drops *drops;
+	__u32 zero = 0;
+
+	if (!drop_all && !is_held(skb, egress))
 		return PASS;
 	drops = bpf_map_lookup_elem(&dropped, &zero);
 	if (drops)
 		__sync_fetch_and_add(egress ? &drops->egress : &drops->ingress, 1);
-	return DROP;
+	return egress ? DROP_CONGESTED : DROP;
 }
 
 SEC("cgroup_skb/ingress")

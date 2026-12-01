@@ -103,6 +103,65 @@ func TestHoldStallsItsConnectionsOfItsCgroupOnly(t *testing.T) {
 	}
 }
 
+func TestHoldOfEverythingStallsTCPAndUDPOfItsCgroupOnly(t *testing.T) {
+	requirePrivileges(t)
+	cgroup, other := testCgroup(t), testCgroup(t)
+	held, outside := connect(t, cgroup), connect(t, other)
+	heldUDP, outsideUDP := connectUDP(t, cgroup), connectUDP(t, other)
+
+	hold, err := InstallAll(cgroup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Lift() //nolint:errcheck
+
+	for name, stalled := range map[string]*pair{"TCP connection": held, "UDP socket": heldUDP} {
+		send(t, stalled.client)
+		send(t, stalled.server)
+		if arrives(t, stalled.server, stallTime) {
+			t.Errorf("the cgroup's %s delivered what it sent", name)
+		}
+		if arrives(t, stalled.client, stallTime) {
+			t.Errorf("the cgroup's %s received what its peer sent", name)
+		}
+	}
+	for name, free := range map[string]*pair{"TCP connection": outside, "UDP socket": outsideUDP} {
+		send(t, free.client)
+		send(t, free.server)
+		if !arrives(t, free.server, resumeTime) || !arrives(t, free.client, resumeTime) {
+			t.Errorf("the hold stalled the %s of another cgroup", name)
+		}
+	}
+	// A connection the cgroup opens during the hold is held too.
+	if late, err := dial(t, cgroup, "tcp4", listen(t).Addr().String(), stallTime); err == nil {
+		late.Close()
+		t.Error("the cgroup opened a connection during the hold")
+	}
+	ingress, egress, err := hold.Dropped()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ingress == 0 || egress == 0 {
+		t.Errorf("dropped %d packets on their way in and %d on their way out, want some of each", ingress, egress)
+	}
+
+	if err := hold.Lift(); err != nil {
+		t.Fatal(err)
+	}
+	if n := attached(t, cgroup); n != 0 {
+		t.Errorf("the cgroup has %d programs after the lift, want none", n)
+	}
+	if !arrives(t, held.server, resumeTime) || !arrives(t, held.client, resumeTime) {
+		t.Error("the TCP connection did not resume after the lift")
+	}
+	// UDP does not send a dropped datagram again.
+	send(t, heldUDP.client)
+	send(t, heldUDP.server)
+	if !arrives(t, heldUDP.server, resumeTime) || !arrives(t, heldUDP.client, resumeTime) {
+		t.Error("the UDP socket did not work after the lift")
+	}
+}
+
 func TestHoldsDoNotAffectEachOther(t *testing.T) {
 	requirePrivileges(t)
 	t.Run("on two cgroups", func(t *testing.T) {
@@ -353,17 +412,32 @@ type pair struct {
 	connection     criu.TCPConnection
 }
 
-func connect(t *testing.T, cgroup string) *pair {
+// listen listens for TCP connections over loopback, with a socket of the
+// test's own cgroup, until the test ends.
+func listen(t *testing.T) net.Listener {
 	t.Helper()
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	t.Cleanup(func() { listener.Close() })
+	return listener
+}
+
+// dial connects to address with a socket of cgroup, and gives up after
+// timeout.
+func dial(t *testing.T, cgroup, network, address string, timeout time.Duration) (net.Conn, error) {
+	t.Helper()
 	own := ownCgroup(t)
 	enter(t, cgroup)
-	client, err := net.Dial("tcp4", listener.Addr().String())
-	enter(t, own)
+	defer enter(t, own)
+	return net.DialTimeout(network, address, timeout)
+}
+
+func connect(t *testing.T, cgroup string) *pair {
+	t.Helper()
+	listener := listen(t)
+	client, err := dial(t, cgroup, "tcp4", listener.Addr().String(), resumeTime)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -381,6 +455,29 @@ func connect(t *testing.T, cgroup string) *pair {
 			Remote: netip.MustParseAddrPort(client.RemoteAddr().String()),
 		},
 	}
+}
+
+// connectUDP is connect for a pair of connected UDP sockets.
+func connectUDP(t *testing.T, cgroup string) *pair {
+	t.Helper()
+	// The server's socket takes its peer once the client's address is known.
+	reserved, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverAddr := reserved.LocalAddr().(*net.UDPAddr)
+	reserved.Close()
+	client, err := dial(t, cgroup, "udp4", serverAddr.String(), resumeTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	server, err := net.DialUDP("udp4", serverAddr, client.LocalAddr().(*net.UDPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	return &pair{client: client, server: server}
 }
 
 // send writes one byte to the peer of conn.
