@@ -17,6 +17,12 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
+    - jsonPath: .status.checkpointedMembers
+      name: Checkpointed
+      type: integer
+    - jsonPath: .status.totalMembers
+      name: Members
+      type: integer
     - description: Ready condition
       jsonPath: .status.conditions[?(@.type=='Ready')].status
       name: Ready
@@ -66,7 +72,7 @@ spec:
               PodGroupSnapshotSpec defines the desired state of PodGroupSnapshot: the Pods
               that are checkpointed together, in rank order. The API server checks its
               shape. The operator checks the rest before admission: that the members name
-              distinct Pods, and that each source Pod exists with the named UID.
+              distinct Pods and that each source Pod exists. A supplied UID must match.
             properties:
               deadlineSeconds:
                 description: |-
@@ -83,9 +89,8 @@ spec:
                   Members are the Pods to checkpoint together, 1 to 256 of them. A
                   member's position in the list is its rank, which every restore of the
                   group reuses, so the list is ordered: like the rest of the spec, the
-                  order cannot change. With 256 members whose templates hold very long
-                  values, the object and its status can exceed the API server's object size
-                  limit of about 1.5 MiB.
+                  order cannot change. The 256-member API limit is separate from the
+                  size qualified for a release.
                 items:
                   description: PodGroupSnapshotMember is one Pod of a PodGroupSnapshot.
                   properties:
@@ -318,52 +323,13 @@ spec:
                           x-kubernetes-list-map-keys:
                           - name
                           x-kubernetes-list-type: map
-                        metadata:
-                          description: |-
-                            Metadata holds labels and annotations copied to the member's
-                            PodSnapshot. SnapshotJob ownership labels are reserved for its controller.
-                          properties:
-                            annotations:
-                              additionalProperties:
-                                type: string
-                              description: Annotations are copied to the generated
-                                PodSnapshot.
-                              maxProperties: 4096
-                              type: object
-                            labels:
-                              additionalProperties:
-                                type: string
-                              description: Labels are copied to the generated PodSnapshot.
-                              maxProperties: 4096
-                              type: object
-                          type: object
-                          x-kubernetes-validations:
-                          - message: metadata.labels keys must be valid Kubernetes
-                              qualified names
-                            rule: '!has(self.labels) || self.labels.all(k, !format.qualifiedName().validate(k).hasValue())'
-                          - message: metadata.labels values must be no more than 63
-                              characters
-                            rule: '!has(self.labels) || self.labels.all(k, size(self.labels[k])
-                              <= 63)'
-                          - message: metadata.annotations keys must be valid Kubernetes
-                              qualified names
-                            rule: '!has(self.annotations) || self.annotations.all(k,
-                              !format.qualifiedName().validate(k).hasValue())'
                       type: object
-                      x-kubernetes-validations:
-                      - message: metadata.labels must not set controller-owned label
-                          nvidia.com/snapshot-job
-                        rule: '!has(self.metadata) || !has(self.metadata.labels) ||
-                          !(''nvidia.com/snapshot-job'' in self.metadata.labels)'
-                      - message: metadata.labels must not set controller-owned label
-                          nvidia.com/snapshot-job-uid
-                        rule: '!has(self.metadata) || !has(self.metadata.labels) ||
-                          !(''nvidia.com/snapshot-job-uid'' in self.metadata.labels)'
                     source:
                       description: |-
                         Source identifies the Pod to checkpoint, as for a standalone
-                        PodSnapshot, except that the Pod's UID is required, so a recreated Pod
-                        with the same name is never checkpointed in its place.
+                        PodSnapshot. The Pod UID is optional. The controller records the Pod
+                        it checked in status.members[].sourcePod and pins its UID in the member
+                        PodSnapshot. A UID given here must match.
                       properties:
                         podRef:
                           description: |-
@@ -403,9 +369,6 @@ spec:
                       required:
                       - podRef
                       type: object
-                      x-kubernetes-validations:
-                      - message: member sources must name the Pod UID
-                        rule: has(self.podRef.uid) && size(self.podRef.uid) > 0
                   required:
                   - id
                   - source
@@ -419,6 +382,41 @@ spec:
                 minItems: 1
                 type: array
                 x-kubernetes-list-type: atomic
+              podSnapshotMetadata:
+                description: |-
+                  PodSnapshotMetadata holds labels and annotations copied to every
+                  member's PodSnapshot. The controller validates it once, before it
+                  creates any member, using the SnapshotJob template rules. Invalid
+                  metadata fails the group with ReasonInvalidSpec.
+                properties:
+                  annotations:
+                    additionalProperties:
+                      type: string
+                    description: Annotations are copied to the generated PodSnapshot.
+                    maxProperties: 4096
+                    type: object
+                  labels:
+                    additionalProperties:
+                      type: string
+                    description: Labels are copied to the generated PodSnapshot.
+                    maxProperties: 4096
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: labels must not set controller-owned label nvidia.com/snapshot-job
+                  rule: '!has(self.labels) || !(''nvidia.com/snapshot-job'' in self.labels)'
+                - message: labels must not set controller-owned label nvidia.com/snapshot-job-uid
+                  rule: '!has(self.labels) || !(''nvidia.com/snapshot-job-uid'' in
+                    self.labels)'
+                - message: metadata.labels keys must be valid Kubernetes qualified
+                    names
+                  rule: '!has(self.labels) || self.labels.all(k, !format.qualifiedName().validate(k).hasValue())'
+                - message: metadata.labels values must be no more than 63 characters
+                  rule: '!has(self.labels) || self.labels.all(k, size(self.labels[k])
+                    <= 63)'
+                - message: metadata.annotations keys must be valid Kubernetes qualified
+                    names
+                  rule: '!has(self.annotations) || self.annotations.all(k, !format.qualifiedName().validate(k).hasValue())'
             required:
             - deadlineSeconds
             - members
@@ -433,6 +431,34 @@ spec:
               PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
               the operator writes it.
             properties:
+              boundGroupContentRef:
+                description: |-
+                  BoundGroupContentRef names the PodGroupSnapshotContent that records this
+                  capture, by name and UID. It is set once when capture starts, before any
+                  member is created, in the same status write as each member's sourcePod.
+                properties:
+                  name:
+                    description: Name of the object.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              checkpointedMembers:
+                description: |-
+                  CheckpointedMembers counts the members in phase Checkpointed, and
+                  TotalMembers the declared members. Both are derived in the same update
+                  as the member entries, which remain the source of truth.
+                format: int32
+                type: integer
               conditions:
                 description: |-
                   Conditions reflect the latest observations of the PodGroupSnapshot's
@@ -502,28 +528,9 @@ spec:
                 items:
                   description: |-
                     PodGroupSnapshotMemberStatus is the observed state of one member. Its
-                    nodeName, bindings and startedAt are write-once, and its phase stops
+                    sourcePod, podSnapshot and startedAt are write-once, and its phase stops
                     changing once final.
                   properties:
-                    content:
-                      description: Content is the member's PodSnapshotContent, which
-                        records its snapshot.
-                      properties:
-                        name:
-                          description: Name of the object.
-                          maxLength: 253
-                          minLength: 1
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                          type: string
-                        uid:
-                          description: UID of the object.
-                          maxLength: 128
-                          minLength: 1
-                          type: string
-                      required:
-                      - name
-                      - uid
-                      type: object
                     id:
                       description: ID is the member's ID in spec.members.
                       maxLength: 63
@@ -531,14 +538,9 @@ spec:
                       type: string
                     message:
                       description: |-
-                        Message is a human-readable explanation of the phase, in at most 1024
-                        characters, so that the messages of 256 members fit in one object.
+                        Message explains the phase in at most 1024 characters.
                         Longer explanations belong in the group's conditions.
                       maxLength: 1024
-                      type: string
-                    nodeName:
-                      description: NodeName is the node the source Pod runs on.
-                      maxLength: 253
                       type: string
                     phase:
                       default: Pending
@@ -583,6 +585,34 @@ spec:
                       maxLength: 1024
                       pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                       type: string
+                    sourcePod:
+                      description: |-
+                        SourcePod is the source Pod that admission checked, with its node.
+                        The operator records it when binding the group content. Every member
+                        PodSnapshot pins its UID. A member's PodSnapshot or content matches
+                        the member only with that UID.
+                      properties:
+                        name:
+                          description: Name of the object.
+                          maxLength: 253
+                          minLength: 1
+                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                          type: string
+                        nodeName:
+                          description: NodeName is the node the source Pod runs on.
+                          maxLength: 253
+                          minLength: 1
+                          type: string
+                        uid:
+                          description: UID of the object.
+                          maxLength: 128
+                          minLength: 1
+                          type: string
+                      required:
+                      - name
+                      - nodeName
+                      - uid
+                      type: object
                     startedAt:
                       description: |-
                         StartedAt is when Snapshot began changing the source Pod: the time of
@@ -596,15 +626,12 @@ spec:
                   - rank
                   type: object
                   x-kubernetes-validations:
-                  - message: nodeName is write-once
-                    rule: '!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName
-                      == oldSelf.nodeName)'
+                  - message: sourcePod is write-once
+                    rule: '!has(oldSelf.sourcePod) || (has(self.sourcePod) && self.sourcePod
+                      == oldSelf.sourcePod)'
                   - message: podSnapshot is write-once
                     rule: '!has(oldSelf.podSnapshot) || (has(self.podSnapshot) &&
                       self.podSnapshot == oldSelf.podSnapshot)'
-                  - message: content is write-once
-                    rule: '!has(oldSelf.content) || (has(self.content) && self.content
-                      == oldSelf.content)'
                   - message: startedAt is write-once
                     rule: '!has(oldSelf.startedAt) || (has(self.startedAt) && self.startedAt
                       == oldSelf.startedAt)'
@@ -612,17 +639,21 @@ spec:
                     rule: '!(oldSelf.phase in [''Checkpointed'', ''Failed'']) || self.phase
                       == oldSelf.phase'
                 maxItems: 256
+                minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
                 - id
                 x-kubernetes-list-type: map
+              totalMembers:
+                format: int32
+                type: integer
             type: object
         required:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: metadata.name must be no more than 63 characters to bound member
-            PodSnapshot names
+        - message: metadata.name must be no more than 63 characters because its PodGroupRestores
+            carry it as a label value
           rule: size(self.metadata.name) <= 63
         - message: status.members rank must be the member's position in spec.members
           rule: '!has(self.status) || !has(self.status.members) || self.status.members.all(m,
@@ -631,6 +662,10 @@ spec:
           rule: '!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status)
             && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n,
             n.id == o.id)))'
+        - message: status.boundGroupContentRef is write-once
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.boundGroupContentRef)
+            || (has(self.status) && has(self.status.boundGroupContentRef) && self.status.boundGroupContentRef
+            == oldSelf.status.boundGroupContentRef)'
     served: true
     storage: true
     subresources:

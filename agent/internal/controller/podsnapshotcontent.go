@@ -153,6 +153,14 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		logger.V(1).Info("Another work order owns this source pod", "pod", pod.Name, "owner", chosen)
 		return nil
 	}
+	// The choice above can change while a dump runs, and two dumps of one container fail both.
+	claim := string(pod.UID) + "/" + containerName
+	if holder, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
+		logger.V(1).Info("Another work order is checkpointing this target container",
+			"pod", pod.Name, "container", containerName, "owner", holder)
+		return nil
+	}
+	defer w.capturingContainers.Delete(claim)
 
 	if handled, err := w.failCheckpointOnContainerExit(ctx, content, pod); handled {
 		return err
@@ -280,7 +288,7 @@ func (w *NodeController) runCheckpoint(
 	}
 
 	logger := logr.FromContextOrDiscard(ctx)
-	budget := w.config.Checkpoint.ResolveRetryLimit()
+	budget := w.config.Checkpoint.ResolveRetryLimit(content.Spec.CheckpointRetryLimit)
 	spent := 0
 	// A workload an earlier attempt put back. Recovery only hears about the
 	// attempt that suspended one, so nothing else would end a revived source.
@@ -323,14 +331,22 @@ func (w *NodeController) runCheckpoint(
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
 
-		spent++
-		w.reportAttemptFailed(ctx, logger, pod, attempt.failure.reason, spent, budget, err)
 		select {
 		case <-captureCtx.Done():
-			w.endSource(ctx, logger, pod, containerPID, sourceLive)
-			return w.failCheckpoint(ctx, logger, content, pod, attempt.failure.reason, err)
-		case <-time.After(attemptRetryDelay(spent)):
+		case <-time.After(attemptRetryDelay(spent + 1)):
 		}
+		// Count the retry only after the wait. If the deadline passes first, the
+		// attempt never runs. Checked after the select, not inside it: when both
+		// cases are ready, select picks at random. Time ran out, so that is the
+		// reason. The last attempt's would point at the wrong cause.
+		if captureCtx.Err() != nil {
+			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			return w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointTimeout,
+				fmt.Errorf("deadline passed before retry %d of %d could start; last attempt: %w",
+					spent+1, budget, err))
+		}
+		spent++
+		w.reportAttemptFailed(ctx, logger, pod, attempt.failure.reason, spent, budget, err)
 	}
 }
 

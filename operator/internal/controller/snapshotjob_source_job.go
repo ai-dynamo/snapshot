@@ -20,8 +20,11 @@ import (
 )
 
 // createSourceJob sets ownership and creates the desired source Job. An
-// AlreadyExists response can be a cache race, so it is re-read and classified;
-// other API failures remain retryable.
+// AlreadyExists response can be a cache race, so it is re-read and classified.
+// A validation error is terminal: the Job is built from the immutable spec, so
+// the API server would refuse every retry the same way, and with no Job there
+// is no activeDeadlineSeconds to end the wait. Other API failures remain
+// retryable.
 func (r *SnapshotJobReconciler) createSourceJob(ctx context.Context, sj *snapshotv1alpha1.SnapshotJob, desiredJob *batchv1.Job) (snapshotJobObservation, ctrl.Result, error) {
 	if err := controllerutil.SetControllerReference(sj, desiredJob, r.Scheme()); err != nil {
 		return snapshotJobObservation{}, ctrl.Result{}, fmt.Errorf("set owner reference on source Job %q: %w", sj.Name, err)
@@ -30,10 +33,36 @@ func (r *SnapshotJobReconciler) createSourceJob(ctx context.Context, sj *snapsho
 		if apierrors.IsAlreadyExists(err) {
 			return r.observeExistingSourceJob(ctx, sj)
 		}
+		if isSourceJobValidationError(err) {
+			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, fmt.Errorf(
+				"the API server rejected the source Job, whose spec.template is built from spec.podTemplate: %w", err)), ctrl.Result{}, nil
+		}
 		r.Recorder.Event(sj, corev1.EventTypeWarning, "SourceJobCreateFailed", err.Error())
 		return snapshotJobObservation{}, ctrl.Result{}, fmt.Errorf("create source Job %q: %w", sj.Name, err)
 	}
 	return snapshotJobObservation{job: desiredJob}, ctrl.Result{}, nil
+}
+
+// isSourceJobValidationError reports whether the API server refused the Job
+// for its own content: an Invalid response that names the rejected fields. A
+// ValidatingAdmissionPolicy denial also answers Invalid by default, but it
+// names no field and clears when the policy changes, so it stays retryable
+// like a quota or a missing permission.
+func isSourceJobValidationError(err error) bool {
+	var status apierrors.APIStatus
+	if !apierrors.IsInvalid(err) || !errors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	if details == nil {
+		return false
+	}
+	for _, cause := range details.Causes {
+		if cause.Field != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // observeExistingSourceJob classifies the object returned by a create/Get cache
@@ -49,7 +78,7 @@ func (r *SnapshotJobReconciler) observeExistingSourceJob(ctx context.Context, sj
 // reconcileExistingSourceJob applies the one-shot Job identity gate shared by
 // steady-state reconciliation and Create-AlreadyExists recovery.
 func (r *SnapshotJobReconciler) reconcileExistingSourceJob(ctx context.Context, sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) (snapshotJobObservation, ctrl.Result, error) {
-	if failure := classifyExistingSourceJob(sj, job); failure != nil {
+	if failure := r.classifyExistingSourceJob(sj, job); failure != nil {
 		return snapshotJobObservation{failure: failure}, ctrl.Result{}, nil
 	}
 	return r.reconcileAcceptedSourceJob(ctx, sj, job)
@@ -74,7 +103,7 @@ func (r *SnapshotJobReconciler) readAuthoritativeSourceJob(ctx context.Context, 
 		}
 		return nil, nil, err
 	}
-	if failure := classifyExistingSourceJob(sj, job); failure != nil {
+	if failure := r.classifyExistingSourceJob(sj, job); failure != nil {
 		return job, failure, nil
 	}
 	return job, nil, nil
@@ -88,7 +117,7 @@ func sourceJobDeletedFailure(sj *snapshotv1alpha1.SnapshotJob) *snapshotJobFailu
 }
 
 // classifyExistingSourceJob validates ownership and one-shot Job identity.
-func classifyExistingSourceJob(sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) *snapshotJobFailure {
+func (r *SnapshotJobReconciler) classifyExistingSourceJob(sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Job) *snapshotJobFailure {
 	if !metav1.IsControlledBy(job, sj) {
 		return &snapshotJobFailure{
 			reason: snapshotv1alpha1.ReasonJobNameConflict,
@@ -106,7 +135,7 @@ func classifyExistingSourceJob(sj *snapshotv1alpha1.SnapshotJob, job *batchv1.Jo
 		return nil
 	}
 
-	desired, err := buildSourceJob(sj)
+	desired, err := buildSourceJob(sj, r.SourcePodSeccompProfile)
 	if err != nil {
 		return &snapshotJobFailure{reason: snapshotv1alpha1.ReasonInvalidSpec, cause: err}
 	}

@@ -18,16 +18,18 @@ import (
 // captureAttempt and restoreAttempt, are what read the kinds' members and
 // statuses.
 type attempt struct {
-	// spec is the attempt's session: the resource's UID, its members with
-	// their ranks, and its deadline, the resource's creation plus
-	// spec.deadlineSeconds. It lists no members unless the attempt is
-	// ensurable.
+	// spec is the session's UID, ranked membership, and deadline. The
+	// deadline counts from creation for a capture and from status.formedTime
+	// for a restore. The membership is empty until the ranks are known.
 	spec server.Spec
 
-	// ensurable reports whether the attempt knows its members' ranks, which
-	// creating its session takes. A restore whose PodGroupSnapshot is gone
-	// does not.
+	// ensurable reports whether the attempt knows the ranked membership
+	// needed to create its session.
 	ensurable bool
+
+	// groupContentRef is a formed restore's record, used to resolve its ranks
+	// when creating a session. An existing session needs only the restore.
+	groupContentRef *v1alpha1.ObjectIdentity
 
 	// nodes maps the ID of each member to the node its Pod runs on, as the
 	// resource's status records it, or to "" while it records none.
@@ -63,12 +65,18 @@ func captureAttempt(group *v1alpha1.PodGroupSnapshot) attempt {
 	for _, m := range group.Status.Members {
 		statuses[m.ID] = m
 	}
-	a := newAttempt(&group.ObjectMeta, group.Spec.DeadlineSeconds, group.Status.Conditions, len(group.Spec.Members))
+	deadline := group.CreationTimestamp.Add(time.Duration(group.Spec.DeadlineSeconds) * time.Second)
+	a := newAttempt(&group.ObjectMeta, deadline, group.Status.Conditions, len(group.Spec.Members))
 	a.ensurable = true
+	a.spec.Members = make([]session.Member, 0, len(group.Spec.Members))
 	everyFinal := true
 	for rank, m := range group.Spec.Members {
 		status := statuses[m.ID]
-		a.add(m.ID, rank, status.NodeName)
+		node := ""
+		if status.SourcePod != nil {
+			node = status.SourcePod.NodeName
+		}
+		a.add(m.ID, rank, node)
 		a.memberWork = a.memberWork || status.PodSnapshot != nil
 		everyFinal = everyFinal &&
 			(status.Phase == v1alpha1.CheckpointPhaseCheckpointed || status.Phase == v1alpha1.CheckpointPhaseFailed)
@@ -80,41 +88,22 @@ func captureAttempt(group *v1alpha1.PodGroupSnapshot) attempt {
 	return a
 }
 
-// restoreAttempt returns the attempt of a PodGroupRestore, whose ranks are its
-// members' positions in the PodGroupSnapshot it restores, snapshot. It reports
-// false when snapshot's members are not the restore's targets.
-//
-// When snapshot is nil, or is not the object spec.snapshotRef names, the
-// attempt is read from the restore alone, in the order of its targets: it has
-// the members' nodes, but not their ranks, so it is not ensurable. The in-use
-// finalizer keeps a restore's PodGroupSnapshot until the restore is finished,
-// so only a restore that is finished, or was refused, has none. Its released
-// members may still rendezvous through its session, which is kept until it
-// ends or its deadline passes.
-func restoreAttempt(restore *v1alpha1.PodGroupRestore, snapshot *v1alpha1.PodGroupSnapshot) (attempt, bool) {
-	ensurable := snapshot != nil && snapshot.UID == restore.Spec.SnapshotRef.UID
-	var ids []string
-	if ensurable {
-		var ok bool
-		if ids, ok = rankedTargets(restore, snapshot); !ok {
-			return attempt{}, false
-		}
-	} else {
-		for _, t := range restore.Spec.Targets {
-			ids = append(ids, t.ID)
-		}
+// restoreAttempt reads the membership, placement and outcome from the restore.
+// The ranks are only needed when creating its session.
+func restoreAttempt(restore *v1alpha1.PodGroupRestore) attempt {
+	var deadline time.Time
+	if formed := restore.Status.FormedTime; formed != nil {
+		deadline = formed.Add(time.Duration(restore.Spec.DeadlineSeconds) * time.Second)
 	}
-	statuses := make(map[string]v1alpha1.PodGroupRestoreMemberStatus, len(restore.Status.Members))
-	for _, m := range restore.Status.Members {
-		statuses[m.ID] = m
+	a := newAttempt(&restore.ObjectMeta, deadline, restore.Status.Conditions, len(restore.Status.Members))
+	if restore.Status.FormedTime == nil {
+		return a
 	}
-	a := newAttempt(&restore.ObjectMeta, restore.Spec.DeadlineSeconds, restore.Status.Conditions, len(ids))
-	a.ensurable = ensurable
-	everyFinal := true
-	for rank, id := range ids {
-		status := statuses[id]
-		a.add(id, rank, status.NodeName)
-		a.memberWork = a.memberWork || status.Pod != nil
+	a.groupContentRef = restore.Status.GroupContentRef
+	everyFinal := len(restore.Status.Members) > 0
+	for _, status := range restore.Status.Members {
+		a.nodes[status.ID] = status.NodeName
+		a.memberWork = a.memberWork || status.NodeName != ""
 		everyFinal = everyFinal &&
 			(status.Phase == v1alpha1.RestorePhaseReleased || status.Phase == v1alpha1.RestorePhaseFailed)
 		if status.Phase == v1alpha1.RestorePhaseFailed {
@@ -122,7 +111,26 @@ func restoreAttempt(restore *v1alpha1.PodGroupRestore, snapshot *v1alpha1.PodGro
 		}
 	}
 	a.final = a.final || everyFinal
-	return a, true
+	return a
+}
+
+// rankRestore enables session creation once the recorded content and the
+// formed membership agree. A member's position in the content gives its rank.
+func (a *attempt) rankRestore(content *v1alpha1.PodGroupSnapshotContent) {
+	if a.groupContentRef == nil || content.UID != a.groupContentRef.UID ||
+		len(content.Spec.Members) == 0 || len(content.Spec.Members) != len(a.nodes) {
+		return
+	}
+	members := make([]session.Member, len(content.Spec.Members))
+	for rank, member := range content.Spec.Members {
+		if _, ok := a.nodes[member.ID]; !ok {
+			return
+		}
+		members[rank] = session.Member{ID: member.ID, Rank: rank}
+	}
+	a.spec.Members = members
+	a.sessionNode = a.nodes[members[0].ID]
+	a.ensurable = true
 }
 
 // recordFailure keeps the first attempt-wide reason, falling back to Refused
@@ -139,35 +147,13 @@ func (a *attempt) recordFailure(reason string) {
 	}
 }
 
-// rankedTargets returns the IDs of a restore's targets in rank order, their
-// members' order in snapshot, or false when snapshot's members are not the
-// targets.
-func rankedTargets(restore *v1alpha1.PodGroupRestore, snapshot *v1alpha1.PodGroupSnapshot) ([]string, bool) {
-	if len(snapshot.Spec.Members) != len(restore.Spec.Targets) {
-		return nil, false
-	}
-	targets := make(map[string]bool, len(restore.Spec.Targets))
-	for _, t := range restore.Spec.Targets {
-		targets[t.ID] = true
-	}
-	ids := make([]string, len(snapshot.Spec.Members))
-	for rank, m := range snapshot.Spec.Members {
-		if !targets[m.ID] {
-			return nil, false
-		}
-		ids[rank] = m.ID
-	}
-	return ids, true
-}
-
 // newAttempt returns the attempt of a group resource with no members yet: its
 // UID, deadline, and deletion, and whether its Failed condition makes it final.
-func newAttempt(obj *metav1.ObjectMeta, deadlineSeconds int64, conditions []metav1.Condition, members int) attempt {
+func newAttempt(obj *metav1.ObjectMeta, deadline time.Time, conditions []metav1.Condition, members int) attempt {
 	return attempt{
 		spec: server.Spec{
 			UID:      obj.UID,
-			Members:  make([]session.Member, 0, members),
-			Deadline: obj.CreationTimestamp.Add(time.Duration(deadlineSeconds) * time.Second),
+			Deadline: deadline,
 		},
 		nodes:    make(map[string]string, members),
 		final:    meta.IsStatusConditionTrue(conditions, v1alpha1.PodGroupConditionFailed),
@@ -175,13 +161,9 @@ func newAttempt(obj *metav1.ObjectMeta, deadlineSeconds int64, conditions []meta
 	}
 }
 
-// add adds the member id at rank, running on node. Of an attempt that is not
-// ensurable, whose ranks are not known, it records only the node.
+// add adds a capture member at its rank and records its node.
 func (a *attempt) add(id string, rank int, node string) {
 	a.nodes[id] = node
-	if !a.ensurable {
-		return
-	}
 	a.spec.Members = append(a.spec.Members, session.Member{ID: id, Rank: rank})
 	if rank == 0 {
 		a.sessionNode = node

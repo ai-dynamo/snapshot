@@ -17,12 +17,22 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - description: Ready condition
-      jsonPath: .status.conditions[?(@.type=='Ready')].status
+    - jsonPath: .status.joinedMembers
+      name: Joined
+      type: integer
+    - jsonPath: .status.releasedMembers
+      name: Released
+      type: integer
+    - jsonPath: .status.totalMembers
+      name: Members
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Formed")].reason
+      name: Formed
+      type: string
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
       name: Ready
       type: string
-    - description: Failure reason
-      jsonPath: .status.conditions[?(@.type=='Failed')].reason
+    - jsonPath: .status.conditions[?(@.type=="Failed")].reason
       name: Reason
       type: string
     - jsonPath: .metadata.creationTimestamp
@@ -32,12 +42,12 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          PodGroupRestore restores every member of a PodGroupSnapshot into its own
-          restore Pod, as one attempt. A PodGroupSnapshot can be restored many times;
-          each PodGroupRestore is a new attempt with new restore Pods.
-
-          No conversion: this type exists only in v1alpha1 (no other API version), so
-          it is not part of any conversion scheme.
+          PodGroupRestore is one restore attempt of one group. The operator creates
+          it at the group's first Pod, named after its snapshot and a hash, of at
+          least 80 bits, of the snapshot's UID and the group key, with no owner
+          reference, and deletes it, once it has finished or was abandoned before
+          its formation clock started, when none of the Pods it
+          recorded exists.
         properties:
           apiVersion:
             description: |-
@@ -58,30 +68,79 @@ spec:
             type: object
           spec:
             description: |-
-              PodGroupRestoreSpec defines the desired state of PodGroupRestore: the
-              PodGroupSnapshot to restore, and the Pod that receives each of its members.
-              The API server checks its shape. The operator checks the rest before it
-              admits the restore: that the targets match the snapshot's members one to
-              one and name distinct Pods, and that each target Pod exists, is a group
-              target that no PodGroupRestore has claimed, and has the destination that its
-              mapping names. Only then does it claim each target Pod for this
-              PodGroupRestore.
+              PodGroupRestoreSpec is written by the operator when it creates the attempt,
+              at its group's first Pod, and never changes.
             properties:
               deadlineSeconds:
                 description: |-
-                  DeadlineSeconds bounds the whole restore, counted from the
-                  PodGroupRestore's creation, and is at most a day. Members still restoring
-                  when it expires fail with DeadlineExceeded; members already released keep
-                  running.
+                  DeadlineSeconds bounds the restore, counted from status.formedTime, to
+                  at most a day, PodGroupMaxDeadlineSeconds; the operator sets it from its
+                  configuration.
                 format: int64
                 maximum: 86400
                 minimum: 1
                 type: integer
-              snapshotRef:
+              formationTimeoutSeconds:
                 description: |-
-                  SnapshotRef names the PodGroupSnapshot to restore, in this namespace.
-                  Its UID is required, so a recreated PodGroupSnapshot with the same name
-                  is never restored in its place.
+                  FormationTimeoutSeconds bounds formation, counted from
+                  status.formationStartTime, to at most a day; the operator sets it from
+                  its configuration.
+                format: int64
+                maximum: 86400
+                minimum: 1
+                type: integer
+              selector:
+                description: |-
+                  Selector holds the group key in matchLabels. It lists candidate Pods; a
+                  Pod belongs to the attempt only when its own group key equals
+                  matchLabels exactly.
+                properties:
+                  matchExpressions:
+                    description: matchExpressions is a list of label selector requirements.
+                      The requirements are ANDed.
+                    items:
+                      description: |-
+                        A label selector requirement is a selector that contains values, a key, and an operator that
+                        relates the key and values.
+                      properties:
+                        key:
+                          description: key is the label key that the selector applies
+                            to.
+                          type: string
+                        operator:
+                          description: |-
+                            operator represents a key's relationship to a set of values.
+                            Valid operators are In, NotIn, Exists and DoesNotExist.
+                          type: string
+                        values:
+                          description: |-
+                            values is an array of string values. If the operator is In or NotIn,
+                            the values array must be non-empty. If the operator is Exists or DoesNotExist,
+                            the values array must be empty. This array is replaced during a strategic
+                            merge patch.
+                          items:
+                            type: string
+                          type: array
+                          x-kubernetes-list-type: atomic
+                      required:
+                      - key
+                      - operator
+                      type: object
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  matchLabels:
+                    additionalProperties:
+                      type: string
+                    description: |-
+                      matchLabels is a map of {key,value} pairs. A single {key,value} in the matchLabels
+                      map is equivalent to an element of matchExpressions, whose key field is "key", the
+                      operator is "In", and the values array contains only "value". The requirements are ANDed.
+                    type: object
+                type: object
+                x-kubernetes-map-type: atomic
+              snapshotRef:
+                description: SnapshotRef names the PodGroupSnapshot by name and UID
+                  in this namespace.
                 properties:
                   name:
                     description: Name of the object.
@@ -98,108 +157,24 @@ spec:
                 - name
                 - uid
                 type: object
-              targets:
-                description: |-
-                  Targets are the restore Pods, one for each member of the
-                  PodGroupSnapshot. Their order carries no meaning.
-                items:
-                  description: |-
-                    PodGroupRestoreTarget is the restore Pod for one member of the
-                    PodGroupSnapshot, and where its processes go. A target's rank is the rank of
-                    the snapshot member with the same ID; the restore never restates it. The
-                    operator projects the mapping onto the Pod, as its
-                    nvidia.com/restore-container-map annotation, when it claims the Pod.
-                  properties:
-                    containerMappings:
-                      description: |-
-                        ContainerMappings maps the member's checkpointed container to the
-                        restore Pod's container that receives its processes. When it is
-                        omitted, the checkpointed container restores into the container of the
-                        same name. It holds one entry, as PodReference.Containers does. It is
-                        the only source of the mapping: the operator writes it onto the Pod as
-                        nvidia.com/restore-container-map, always as one pair, when it claims
-                        the Pod, and the owner never writes that annotation on a group target.
-                      items:
-                        description: |-
-                          ContainerMapping maps a member's checkpointed container to the restore Pod's
-                          container that receives its processes.
-                        properties:
-                          destination:
-                            description: Destination is the restore Pod's container
-                              that receives the processes.
-                            maxLength: 63
-                            minLength: 1
-                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                            type: string
-                          source:
-                            description: Source is the member's checkpointed container.
-                            maxLength: 63
-                            minLength: 1
-                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                            type: string
-                        required:
-                        - destination
-                        - source
-                        type: object
-                      maxItems: 1
-                      minItems: 1
-                      type: array
-                      x-kubernetes-list-map-keys:
-                      - source
-                      x-kubernetes-list-type: map
-                    id:
-                      description: ID is the ID of the PodGroupSnapshot member that
-                        this target restores.
-                      maxLength: 63
-                      minLength: 1
-                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                      type: string
-                    podRef:
-                      description: PodRef names the restore Pod, in this namespace.
-                      properties:
-                        name:
-                          description: Name of the restore Pod.
-                          maxLength: 253
-                          minLength: 1
-                          pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
-                          type: string
-                        uid:
-                          description: |-
-                            UID of the restore Pod. When it is omitted, the operator admits the Pod
-                            that has this name at admission time, and records its UID in status.
-                          maxLength: 128
-                          minLength: 1
-                          type: string
-                      required:
-                      - name
-                      type: object
-                  required:
-                  - id
-                  - podRef
-                  type: object
-                maxItems: 256
-                minItems: 1
-                type: array
-                x-kubernetes-list-map-keys:
-                - id
-                x-kubernetes-list-type: map
             required:
             - deadlineSeconds
+            - formationTimeoutSeconds
+            - selector
             - snapshotRef
-            - targets
             type: object
             x-kubernetes-validations:
             - message: spec is immutable
               rule: self == oldSelf
+            - message: selector must use matchLabels only
+              rule: '!has(self.selector.matchExpressions) || size(self.selector.matchExpressions)
+                == 0'
+            - message: selector must hold the group key
+              rule: has(self.selector.matchLabels) && size(self.selector.matchLabels)
+                > 0
           status:
-            description: |-
-              PodGroupRestoreStatus defines the observed state of PodGroupRestore. Only the
-              operator writes it.
             properties:
               conditions:
-                description: |-
-                  Conditions reflect the latest observations of the PodGroupRestore's
-                  state. Types: Admitted, Released, Ready, Failed.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -258,21 +233,91 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              formationStartTime:
+                description: |-
+                  FormationStartTime is written once, from the operator's clock, when it
+                  first sees a recorded Pod with a node; the formation timeout counts
+                  from it.
+                format: date-time
+                type: string
+              formedTime:
+                description: |-
+                  FormedTime is written once, at formation; the restore deadline counts
+                  from it.
+                format: date-time
+                type: string
+              groupContentRef:
+                description: |-
+                  GroupContentRef is the PodGroupSnapshotContent that the snapshot was
+                  bound to at formation; members and ranks come from it.
+                properties:
+                  name:
+                    description: Name of the object.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID of the object.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                - uid
+                type: object
+              joinedMembers:
+                description: |-
+                  JoinedMembers counts the declared member IDs that have a live claimed
+                  Pod while the group forms, and the fixed membership afterwards;
+                  ReleasedMembers the members in phase Released; TotalMembers the
+                  capture's members. They keep their final values once the attempt has
+                  finished, report progress, and never decide formation.
+                format: int32
+                type: integer
               members:
                 description: |-
-                  Members reports each target's progress, keyed by ID. An entry names a
-                  target of spec.targets and, once written, is never removed.
+                  Members are written once, at formation, one per declared member ID;
+                  their pins and progress keep updating.
                 items:
-                  description: |-
-                    PodGroupRestoreMemberStatus is the observed state of one target. Its
-                    bindings and startedAt are write-once, and its phase stops changing once
-                    final.
                   properties:
+                    containerMappings:
+                      description: |-
+                        ContainerMappings has one entry per checkpointed container, capped at
+                        one like PodReference.Containers. Each source has one destination
+                        because a member is one rank.
+                      items:
+                        description: |-
+                          ContainerMapping maps a member's checkpointed container to the restore Pod's
+                          container that receives its processes.
+                        properties:
+                          destination:
+                            description: Destination is the restore Pod's container
+                              that receives the processes.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          source:
+                            description: Source is the member's checkpointed container.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                        required:
+                        - destination
+                        - source
+                        type: object
+                      maxItems: 1
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - source
+                      x-kubernetes-list-type: map
                     containers:
                       description: |-
-                        Containers are the restore Pod's destination containers, each with the
-                        runtime ID it had at admission, when the operator pinned it. It holds
-                        one entry, as the container mappings do.
+                        Containers are the restore Pod's destination containers, with the ID
+                        each had at admission. Capped at one entry, like the mappings.
                       items:
                         description: |-
                           PodGroupRestoreContainerStatus pins one destination container of a restore
@@ -300,25 +345,30 @@ spec:
                       - name
                       x-kubernetes-list-type: map
                     id:
-                      description: ID is the target's ID in spec.targets.
+                      description: |-
+                        ID is a member ID that the group content declares, whose rank this
+                        member takes.
                       maxLength: 63
                       minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
                       type: string
                     message:
                       description: |-
-                        Message is a human-readable explanation of the phase, in at most 1024
-                        characters, so that the messages of 256 members fit in one object.
+                        Message explains the phase in at most 1024 characters.
                         Longer explanations belong in the group's conditions.
                       maxLength: 1024
                       type: string
                     nodeName:
-                      description: NodeName is the node the restore Pod runs on, pinned
-                        at admission.
+                      description: |-
+                        NodeName, Containers, and TargetPodIP are pinned by the operator from
+                        the Pod's status when it records the member Admitted.
                       maxLength: 253
                       type: string
                     phase:
                       default: Pending
-                      description: Phase is the member's progress through the restore.
+                      description: |-
+                        RestorePhase is a member's progress through a PodGroupRestore. Released and
+                        Failed are final.
                       enum:
                       - Pending
                       - Admitted
@@ -327,8 +377,9 @@ spec:
                       - Failed
                       type: string
                     pod:
-                      description: Pod is the restore Pod, pinned when the operator
-                        admits the target.
+                      description: |-
+                        Pod and ContainerMappings are the member's binding, copied at formation
+                        from its status.pods entry and never resolved again.
                       properties:
                         name:
                           description: Name of the object.
@@ -346,32 +397,29 @@ spec:
                       - uid
                       type: object
                     reason:
-                      description: |-
-                        Reason is a CamelCase word that explains the phase, such as
-                        PodIPChanged for a Failed member.
                       maxLength: 1024
                       pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
                       type: string
                     startedAt:
                       description: |-
-                        StartedAt is when Snapshot began restoring into the restore Pod: the
-                        time of the restore Pod's nvidia.com/RestoreStarted condition, which the
-                        node agent sets before its first irreversible step. Absent means
-                        Snapshot never changed the restore Pod.
+                        StartedAt is the lastTransitionTime of the restore Pod's
+                        nvidia.com/RestoreStarted condition, which the agent sets before the
+                        member's first irreversible step. Absent means no restore start was
+                        recorded; a failed attempt may still have ended the destination.
                       format: date-time
                       type: string
                     targetPodIP:
-                      description: TargetPodIP is the restore Pod's IPv4 address,
-                        pinned at admission.
                       format: ipv4
                       maxLength: 15
                       type: string
                   required:
+                  - containerMappings
                   - id
+                  - pod
                   type: object
                   x-kubernetes-validations:
-                  - message: pod is write-once
-                    rule: '!has(oldSelf.pod) || (has(self.pod) && self.pod == oldSelf.pod)'
+                  - message: a member's binding is immutable
+                    rule: self.pod == oldSelf.pod && self.containerMappings == oldSelf.containerMappings
                   - message: nodeName is write-once
                     rule: '!has(oldSelf.nodeName) || (has(self.nodeName) && self.nodeName
                       == oldSelf.nodeName)'
@@ -388,22 +436,134 @@ spec:
                     rule: '!(oldSelf.phase in [''Released'', ''Failed'']) || self.phase
                       == oldSelf.phase'
                 maxItems: 256
+                minItems: 1
                 type: array
                 x-kubernetes-list-map-keys:
                 - id
                 x-kubernetes-list-type: map
+              pods:
+                description: |-
+                  Pods lists every Pod that matched while the attempt was unfinished, with
+                  room for duplicates and replacements; an entry is pruned once a read
+                  from the API server confirms its Pod is gone, and the operator deletes a
+                  finished attempt, or one abandoned before formationStartTime, once none
+                  is left.
+                items:
+                  description: |-
+                    PodGroupRestorePod records a Pod that matched the attempt while it was
+                    unfinished, before the operator claims it. ContainerMappings is written
+                    once, when the Pod passes the Pod contract check, and is absent until then;
+                    Claimed reports what the operator last observed and authorizes nothing.
+                  properties:
+                    claimed:
+                      type: boolean
+                    containerMappings:
+                      description: |-
+                        ContainerMappings is keyed by source, so each captured container has
+                        exactly one destination, because a member is one rank. Its cap of one
+                        entry limits sources, like PodReference.Containers. It is omitted, never
+                        empty, while the mapping isn't validated.
+                      items:
+                        description: |-
+                          ContainerMapping maps a member's checkpointed container to the restore Pod's
+                          container that receives its processes.
+                        properties:
+                          destination:
+                            description: Destination is the restore Pod's container
+                              that receives the processes.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                          source:
+                            description: Source is the member's checkpointed container.
+                            maxLength: 63
+                            minLength: 1
+                            pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                            type: string
+                        required:
+                        - destination
+                        - source
+                        type: object
+                      maxItems: 1
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-map-keys:
+                      - source
+                      x-kubernetes-list-type: map
+                    memberID:
+                      description: MemberID is the value of the Pod's own member label.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    name:
+                      maxLength: 253
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                      type: string
+                    uid:
+                      description: |-
+                        UID is a type that holds unique ID values, including UUIDs.  Because we
+                        don't ONLY use UUIDs, this is an alias to string.  Being a type captures
+                        intent and helps make sure that UIDs and names do not get conflated.
+                      maxLength: 128
+                      minLength: 1
+                      type: string
+                  required:
+                  - memberID
+                  - name
+                  - uid
+                  type: object
+                  x-kubernetes-validations:
+                  - message: a recorded Pod's identity is immutable
+                    rule: self.name == oldSelf.name && self.memberID == oldSelf.memberID
+                  - message: a recorded mapping is immutable
+                    rule: '!has(oldSelf.containerMappings) || (has(self.containerMappings)
+                      && self.containerMappings == oldSelf.containerMappings)'
+                maxItems: 512
+                type: array
+                x-kubernetes-list-map-keys:
+                - uid
+                x-kubernetes-list-type: map
+              releasedMembers:
+                format: int32
+                type: integer
+              totalMembers:
+                format: int32
+                type: integer
             type: object
+            x-kubernetes-validations:
+            - message: formationStartTime is write-once
+              rule: '!has(oldSelf.formationStartTime) || (has(self.formationStartTime)
+                && self.formationStartTime == oldSelf.formationStartTime)'
+            - message: formedTime is write-once
+              rule: '!has(oldSelf.formedTime) || (has(self.formedTime) && self.formedTime
+                == oldSelf.formedTime)'
+            - message: groupContentRef is write-once
+              rule: '!has(oldSelf.groupContentRef) || (has(self.groupContentRef) &&
+                self.groupContentRef == oldSelf.groupContentRef)'
+            - message: members, formedTime and groupContentRef are written together,
+                at formation
+              rule: has(self.members) == has(self.formedTime) && has(self.members)
+                == has(self.groupContentRef)
+            - message: members are written once, at formation
+              rule: '!has(oldSelf.members) || (has(self.members) && size(self.members)
+                == size(oldSelf.members) && oldSelf.members.all(o, self.members.exists(n,
+                n.id == o.id)))'
         required:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: status.members must name targets of spec.targets
-          rule: '!has(self.status) || !has(self.status.members) || self.status.members.all(m,
-            self.spec.targets.exists(t, t.id == m.id))'
-        - message: status.members entries cannot be removed
+        - message: status.formationStartTime cannot be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.formationStartTime) ||
+            (has(self.status) && has(self.status.formationStartTime))'
+        - message: status.formedTime and status.groupContentRef cannot be removed
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.formedTime) || (has(self.status)
+            && has(self.status.formedTime) && has(self.status.groupContentRef))'
+        - message: status.members cannot be removed
           rule: '!has(oldSelf.status) || !has(oldSelf.status.members) || (has(self.status)
-            && has(self.status.members) && oldSelf.status.members.all(o, self.status.members.exists(n,
-            n.id == o.id)))'
+            && has(self.status.members))'
     served: true
     storage: true
     subresources:
