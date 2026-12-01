@@ -1,7 +1,4 @@
 {{- include "snapshot.validateRuntime" . -}}
-{{- if (.Values.podGroups).enabled -}}
-{{- include "snapshot.validateCoordinator" . -}}
-{{- end -}}
 {{- if hasKey .Values.image.pageBroker "tag" -}}
 {{- fail "image.pageBroker.tag is unsupported: set image.agent.tag to select matching agent and PageBroker images" -}}
 {{- end -}}
@@ -307,99 +304,6 @@ spec:
               mountPath: {{ include "snapshot.modelStreamerMountDir" . }}
               readOnly: true
             {{- end }}
-        {{- if (.Values.podGroups).enabled }}
-        # The coordinator of pod groups. It runs as non-root with no
-        # capabilities: it needs only the API server, its serving certificate,
-        # its two ports, which are on the node's IP, and /tmp. It still shares the
-        # Pod's ServiceAccount and the host's network, PID and IPC namespaces,
-        # so it holds the agent's API rights. Its readiness is the Pod's, so a
-        # node whose coordinator does not admit agents gets no new groups.
-        - name: coordinator
-          image: {{ include "snapshot.agentImage" . | quote }}
-          imagePullPolicy: {{ .Values.image.agent.pullPolicy }}
-          command:
-            - /usr/local/bin/snapshot-coordinator
-          args:
-            - --node-name=$(NODE_NAME)
-            - --agent-namespace=$(POD_NAMESPACE)
-            - --agent-service-account=$(SERVICE_ACCOUNT_NAME)
-            - --listen-address=$(POD_IP)
-            - {{ printf "--token-audience=%s" (include "snapshot.coordinatorTokenAudience" .) | quote }}
-            - {{ printf "--tls-cert-dir=%s" (include "snapshot.coordinatorTLSDir" .) | quote }}
-            - {{ printf "--port=%d" (int64 .Values.coordinator.port) | quote }}
-            - {{ printf "--health-port=%d" (int64 .Values.coordinator.healthPort) | quote }}
-            - {{ printf "--max-memory-bytes=%d" (int64 .Values.coordinator.maxMemoryBytes) | quote }}
-            - {{ printf "--max-value-bytes=%d" (int64 .Values.coordinator.maxValueBytes) | quote }}
-            - {{ printf "--max-library-value-bytes=%d" (int64 .Values.coordinator.maxLibraryValueBytes) | quote }}
-            - {{ printf "--max-library-keys=%d" (int64 .Values.coordinator.maxLibraryKeys) | quote }}
-          env:
-            - name: NODE_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.nodeName
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: SERVICE_ACCOUNT_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.serviceAccountName
-            # The Pod uses the host's network, so this is the node's IP.
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            {{- if ((.Values.coordinator.resources).limits).memory }}
-            # The coordinator sets Go's soft limit below the container limit.
-            - name: SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES
-              valueFrom:
-                resourceFieldRef:
-                  resource: limits.memory
-            {{- end }}
-          # Host ports, the Pod being on the host's network, so the scheduler
-          # keeps a second Pod that wants them off the node.
-          ports:
-            - name: coordinator
-              containerPort: {{ .Values.coordinator.port }}
-              hostPort: {{ .Values.coordinator.port }}
-              protocol: TCP
-            - name: health
-              containerPort: {{ .Values.coordinator.healthPort }}
-              hostPort: {{ .Values.coordinator.healthPort }}
-              protocol: TCP
-          securityContext:
-            runAsNonRoot: true
-            runAsUser: {{ .Values.coordinator.runAsUser }}
-            runAsGroup: {{ .Values.coordinator.runAsGroup }}
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop:
-                - ALL
-            seccompProfile:
-              type: RuntimeDefault
-          readinessProbe:
-            httpGet:
-              path: /readyz
-              port: health
-            periodSeconds: 10
-          livenessProbe:
-            httpGet:
-              path: /healthz
-              port: health
-            periodSeconds: 10
-          resources:
-            {{- toYaml .Values.coordinator.resources | nindent 12 }}
-          volumeMounts:
-            - name: coordinator-tls
-              mountPath: {{ include "snapshot.coordinatorTLSDir" . }}
-              readOnly: true
-            # /tmp holds the control buckets' file store, a few hundred KB per
-            # session for honest use.
-            - name: coordinator-tmp
-              mountPath: /tmp
-        {{- end }}
       volumes:
         # Configuration ConfigMap
         - name: config
@@ -528,27 +432,6 @@ spec:
         - name: docker-config
           secret:
             secretName: {{ .Values.storage.oci.credentialsSecretRef }}
-        {{- end }}
-        {{- if (.Values.podGroups).enabled }}
-        # The coordinator's serving certificate. Optional, so the agent and
-        # PageBroker start before the operator has issued it; the kubelet fills
-        # the volume once the Secret exists, and the coordinator waits for it,
-        # unready, until then.
-        - name: coordinator-tls
-          secret:
-            secretName: {{ include "snapshot.coordinatorServingSecretName" . | quote }}
-            optional: true
-            items:
-              - key: tls.crt
-                path: tls.crt
-              - key: tls.key
-                path: tls.key
-        # The coordinator's /tmp, in memory. The size covers realistic control
-        # traffic; kubelet eviction remains the backstop, not a strict bound.
-        - name: coordinator-tmp
-          emptyDir:
-            medium: Memory
-            sizeLimit: {{ include "snapshot.coordinatorTmpSizeLimit" . | quote }}
         {{- end }}
       {{- with .Values.daemonset.imagePullSecrets }}
       imagePullSecrets:

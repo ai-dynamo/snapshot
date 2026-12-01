@@ -235,19 +235,13 @@ pageBroker:
       cpu: 32
       memory: 256Gi
 
-# The coordinator of pod groups: a container in each agent Pod that holds the
-# coordination sessions of the groups whose rank-0 member runs on its node. It
-# runs as non-root with no capabilities, but shares the agent's ServiceAccount
-# and the host's namespaces. Deployed only with podGroups.enabled.
+# The coordinator is a DaemonSet on the Pod network with its own
+# ServiceAccount. It serves groups whose rank-0 member runs on its node.
+# Deployed only with podGroups.enabled.
 coordinator:
-  # Pick IDs that no workload on the nodes uses: hostPID shares process IDs.
-  runAsUser: 47293
-  runAsGroup: 47293
-  # The port agents connect to, over TLS. The agent Pod uses the host's
-  # network, so it is a port on the node's IP.
+  # The port on the Pod's IP that agents connect to over TLS.
   port: 4224
-  # The port of the health endpoint the probes read, /healthz and /readyz, also
-  # on the node's IP.
+  # The port on the Pod's IP for /healthz and /readyz.
   healthPort: 4225
   # The bytes every session's data shares, at least maxValueBytes and about
   # 8 MiB. A group's writes fail once it is full. This also bounds the control

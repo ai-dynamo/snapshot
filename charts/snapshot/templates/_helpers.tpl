@@ -72,21 +72,27 @@ Name of the operator service account.
 {{- end }}
 
 {{/*
-Use the same agent image for the DaemonSet and cuinterpose installer.
+Name of the coordinator and its ServiceAccount and RBAC.
+*/}}
+{{- define "snapshot.coordinatorName" -}}
+{{- printf "%s-coordinator" (include "snapshot.fullname" .) -}}
+{{- end }}
+
+{{/*
+Use the same agent image for the agent, coordinator, and cuinterpose installer.
 */}}
 {{- define "snapshot.agentImage" -}}
 {{- printf "%s:%s" .Values.image.agent.repository (.Values.image.agent.tag | default .Chart.AppVersion) -}}
 {{- end }}
 
 {{/*
-The agent's affinity: daemonset.affinity with the agent's supported
-architectures added to every required node selector term. Terms are ORed, so
-the architecture has to be in each one to hold for the whole requirement. An
-empty or null term matches no nodes and stays empty.
+Node affinity for the agent and coordinator. Each non-empty required node
+selector term includes the supported architectures, since terms are ORed.
+An empty or null term matches no nodes and stays empty.
 */}}
-{{- define "snapshot.agentAffinity" -}}
-{{- $affinity := deepCopy (.Values.daemonset.affinity | default dict) -}}
-{{- $nodeAffinity := $affinity.nodeAffinity | default dict -}}
+{{- define "snapshot.agentNodeAffinity" -}}
+{{- $affinity := .Values.daemonset.affinity | default dict -}}
+{{- $nodeAffinity := deepCopy ($affinity.nodeAffinity | default dict) -}}
 {{- $required := $nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution | default dict -}}
 {{- $architecture := dict "key" "kubernetes.io/arch" "operator" "In" "values" (list "amd64" "arm64") -}}
 {{- $terms := list -}}
@@ -99,7 +105,13 @@ empty or null term matches no nodes and stays empty.
 {{- end -}}
 {{- $_ := set $required "nodeSelectorTerms" ($terms | default (list (dict "matchExpressions" (list $architecture)))) -}}
 {{- $_ = set $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required -}}
-{{- $_ = set $affinity "nodeAffinity" $nodeAffinity -}}
+{{- toYaml $nodeAffinity -}}
+{{- end }}
+
+{{/* The agent also keeps its Pod affinity and anti-affinity. */}}
+{{- define "snapshot.agentAffinity" -}}
+{{- $affinity := deepCopy (.Values.daemonset.affinity | default dict) -}}
+{{- $_ := set $affinity "nodeAffinity" (include "snapshot.agentNodeAffinity" . | fromYaml) -}}
 {{- toYaml $affinity -}}
 {{- end }}
 
@@ -360,8 +372,8 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
   value: compute,utility
 {{- end -}}
 
-{{/* The coordinator of pod groups (podGroups.enabled), a container in each
-     agent Pod.
+{{/* The coordinator of pod groups (podGroups.enabled), a DaemonSet on the
+     Pod network.
 
      The TLS contract is the mounted files, the same in every mode, so neither
      the coordinator nor the agent knows who made them:
@@ -375,7 +387,7 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      issuer's flags nor its RBAC.
 
      How an agent reaches the coordinator of a group, for the agent's side:
-       - Address: tls://<the agent Pod IP of the group's rank-0 member>:<coordinator.port>.
+       - Address: tls://<coordinator Pod IP on the rank-0 member's node>:<coordinator.port>.
        - Server name: snapshot.coordinatorServerName, passed to the agent as a
          flag.
        - CA: the selected trust bundle's key, the built-in ConfigMap's ca.crt
@@ -438,8 +450,12 @@ true
 {{- end -}}
 
 {{/* Fails the render on a coordinator setting that is mixed or ambiguous.
-     Called once from daemonset.yaml, with podGroups.enabled. */}}
+     Called once from coordinator-daemonset.yaml, with podGroups.enabled. */}}
 {{- define "snapshot.validateCoordinator" -}}
+{{- $name := include "snapshot.coordinatorName" . -}}
+{{- if eq (include "snapshot.serviceAccountName" .) $name -}}
+{{- fail (printf "serviceAccount.name %q is reserved for the coordinator: name a different agent ServiceAccount" $name) -}}
+{{- end -}}
 {{- $c := .Values.coordinator -}}
 {{- $tls := $c.tls -}}
 {{- if eq (int64 $c.port) (int64 $c.healthPort) -}}

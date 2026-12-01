@@ -4,7 +4,10 @@
 suite: pod group coordinator
 templates:
   - templates/daemonset.yaml
+  - templates/coordinator-daemonset.yaml
+  - templates/coordinator-serviceaccount.yaml
   - templates/operator-deployment.yaml
+  - templates/serviceaccount.yaml
   - templates/coordinator-rbac.yaml
   - templates/coordinator-issuer-rbac.yaml
 release:
@@ -13,7 +16,7 @@ release:
 tests:
   # Off by default.
 
-  - it: runs no coordinator by default
+  - it: keeps the coordinator out of the agent by default
     template: templates/daemonset.yaml
     asserts:
       - lengthEqual:
@@ -34,6 +37,24 @@ tests:
       - lengthEqual:
           path: spec.template.spec.containers
           count: 2
+
+  - it: renders no coordinator DaemonSet or ServiceAccount by default
+    templates:
+      - templates/coordinator-daemonset.yaml
+      - templates/coordinator-serviceaccount.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: renders no coordinator DaemonSet or ServiceAccount without podGroups in old values
+    templates:
+      - templates/coordinator-daemonset.yaml
+      - templates/coordinator-serviceaccount.yaml
+    set:
+      podGroups: null
+    asserts:
+      - hasDocuments:
+          count: 0
 
   - it: renders the operator without podGroups in old values
     template: templates/operator-deployment.yaml
@@ -63,7 +84,7 @@ tests:
   # /tmp holds the control buckets' file store, which maxMemoryBytes bounds, so
   # the volume follows it, with a 64 MiB margin for JetStream's own files.
   - it: sizes /tmp from maxMemoryBytes
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.maxMemoryBytes: 8388608
@@ -72,7 +93,7 @@ tests:
           path: spec.template.spec.volumes[?(@.name == "coordinator-tmp")].emptyDir.sizeLimit
           value: "75497472"
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-memory-bytes=8388608
 
   - it: gives the operator no issuer flags by default
@@ -107,7 +128,7 @@ tests:
           count: 0
 
   - it: does not check the coordinator's values while pod groups are off
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.tls.serving.secretName: my-serving
     asserts:
@@ -116,33 +137,33 @@ tests:
   # On, with the built-in issuer.
 
   - it: runs the coordinator from the agent image, with its flags
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       image.agent.tag: v1.2.3
     asserts:
       - lengthEqual:
           path: spec.template.spec.containers
-          count: 3
+          count: 1
       - equal:
-          path: spec.template.spec.containers[2].name
+          path: spec.template.spec.containers[0].name
           value: coordinator
       - equal:
-          path: spec.template.spec.containers[2].image
+          path: spec.template.spec.containers[0].image
           value: ghcr.io/ai-dynamo/snapshot/agent:v1.2.3
       - equal:
-          path: spec.template.spec.containers[2].imagePullPolicy
+          path: spec.template.spec.containers[0].imagePullPolicy
           value: Always
       - equal:
-          path: spec.template.spec.containers[2].command
+          path: spec.template.spec.containers[0].command
           value:
             - /usr/local/bin/snapshot-coordinator
       - equal:
-          path: spec.template.spec.containers[2].args
+          path: spec.template.spec.containers[0].args
           value:
             - --node-name=$(NODE_NAME)
-            - --agent-namespace=$(POD_NAMESPACE)
-            - --agent-service-account=$(SERVICE_ACCOUNT_NAME)
+            - --agent-namespace=snapshot-system
+            - --agent-service-account=snapshot
             - --listen-address=$(POD_IP)
             - --token-audience=snapshot-coordinator.snapshot-system
             - --tls-cert-dir=/etc/snapshot-coordinator/tls
@@ -153,20 +174,12 @@ tests:
             - --max-library-value-bytes=4096
             - --max-library-keys=4096
       - equal:
-          path: spec.template.spec.containers[2].env
+          path: spec.template.spec.containers[0].env
           value:
             - name: NODE_NAME
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            - name: POD_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: SERVICE_ACCOUNT_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: spec.serviceAccountName
             - name: POD_IP
               valueFrom:
                 fieldRef:
@@ -175,85 +188,279 @@ tests:
               valueFrom:
                 resourceFieldRef:
                   resource: limits.memory
-      # The agent stays the default container, and the Pod on the host's network.
       - equal:
-          path: spec.template.metadata.annotations["kubectl.kubernetes.io/default-container"]
-          value: agent
+          path: spec.template.spec.serviceAccountName
+          value: snapshot-coordinator
       - equal:
-          path: spec.template.spec.hostNetwork
-          value: true
+          path: spec.selector.matchLabels
+          value:
+            app.kubernetes.io/name: snapshot
+            app.kubernetes.io/instance: snapshot
+            app.kubernetes.io/component: snapshot-coordinator
+      - equal:
+          path: spec.template.metadata.labels
+          value:
+            app.kubernetes.io/name: snapshot
+            app.kubernetes.io/instance: snapshot
+            app.kubernetes.io/component: snapshot-coordinator
 
-  - it: declares both ports as host ports
+  - it: keeps the coordinator out of the agent with pod groups enabled
     template: templates/daemonset.yaml
     set:
       podGroups.enabled: true
     asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 2
+      - notExists:
+          path: spec.template.spec.containers[?(@.name == "coordinator")]
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name == "coordinator-tls")]
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name == "coordinator-tmp")]
+
+  - it: creates a separate ServiceAccount when the agent uses an external account
+    templates:
+      - templates/coordinator-serviceaccount.yaml
+      - templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      serviceAccount.create: false
+      serviceAccount.name: gpu-agents
+      serviceAccount.annotations:
+        example.com/workload-identity: agent
+    asserts:
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].ports
+          path: metadata.name
+          value: snapshot-coordinator
+        template: templates/coordinator-serviceaccount.yaml
+      - notExists:
+          path: metadata.annotations
+        template: templates/coordinator-serviceaccount.yaml
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: snapshot-coordinator
+        template: templates/coordinator-daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --agent-service-account=gpu-agents
+        template: templates/coordinator-daemonset.yaml
+
+  - it: applies agent ServiceAccount annotations only to the agent
+    templates:
+      - templates/serviceaccount.yaml
+      - templates/coordinator-serviceaccount.yaml
+    set:
+      podGroups.enabled: true
+      serviceAccount.annotations:
+        example.com/workload-identity: agent
+    asserts:
+      - equal:
+          path: metadata.annotations["example.com/workload-identity"]
+          value: agent
+        template: templates/serviceaccount.yaml
+      - notExists:
+          path: metadata.annotations
+        template: templates/coordinator-serviceaccount.yaml
+
+  - it: refuses to share the coordinator ServiceAccount with the agent
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      serviceAccount.create: false
+      serviceAccount.name: snapshot-coordinator
+    asserts:
+      - failedTemplate:
+          errorMessage: 'serviceAccount.name "snapshot-coordinator" is reserved for the coordinator: name a different agent ServiceAccount'
+
+  - it: shares node placement and image pull secrets while keeping Pod rules on the agent
+    templates:
+      - templates/coordinator-daemonset.yaml
+      - templates/daemonset.yaml
+    set:
+      podGroups.enabled: true
+      daemonset.runtimeClassName: gpu-runtime
+      daemonset.imagePullSecrets:
+        - name: agent-image
+      daemonset.nodeSelector:
+        example.com/pool: gpu
+      daemonset.tolerations:
+        - key: dedicated
+          operator: Equal
+          value: gpu
+          effect: NoSchedule
+      daemonset.affinity:
+        podAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 10
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: gpu-operator
+                topologyKey: kubernetes.io/hostname
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: snapshot-agent
+              topologyKey: kubernetes.io/hostname
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: example.com/tier
+                    operator: In
+                    values: [fast]
+    asserts:
+      - equal:
+          path: spec.template.spec.nodeSelector
+          value:
+            example.com/pool: gpu
+            nvidia.com/gpu.present: "true"
+      - equal:
+          path: spec.template.spec.tolerations
+          value:
+            - operator: Exists
+            - key: dedicated
+              operator: Equal
+              value: gpu
+              effect: NoSchedule
+      - equal:
+          path: spec.template.spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution.nodeSelectorTerms
+          value:
+            - matchExpressions:
+                - key: kubernetes.io/arch
+                  operator: In
+                  values: [amd64, arm64]
+                - key: example.com/tier
+                  operator: In
+                  values: [fast]
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: agent-image
+      - exists:
+          path: spec.template.spec.affinity.podAffinity
+        template: templates/daemonset.yaml
+      - equal:
+          path: spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution
+          value:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/component: snapshot-agent
+              topologyKey: kubernetes.io/hostname
+        template: templates/daemonset.yaml
+      - notExists:
+          path: spec.template.spec.affinity.podAffinity
+        template: templates/coordinator-daemonset.yaml
+      - notExists:
+          path: spec.template.spec.affinity.podAntiAffinity
+        template: templates/coordinator-daemonset.yaml
+      - notExists:
+          path: spec.template.spec.runtimeClassName
+        template: templates/coordinator-daemonset.yaml
+
+  - it: lets OpenShift assign a non-root user under restricted-v2
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      openshift.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["openshift.io/required-scc"]
+          value: restricted-v2
+      - equal:
+          path: spec.template.spec.securityContext
+          value:
+            runAsNonRoot: true
+            seccompProfile:
+              type: RuntimeDefault
+
+  - it: applies coordinator.resources to the coordinator alone
+    templates:
+      - templates/coordinator-daemonset.yaml
+      - templates/daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.resources.requests.cpu: 375m
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+          value: 375m
+        template: templates/coordinator-daemonset.yaml
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "agent")].resources.requests.cpu
+          value: 2
+        template: templates/daemonset.yaml
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].resources.requests.cpu
+          value: 8
+        template: templates/daemonset.yaml
+
+  - it: opens both ports on the Pod network
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.hostNetwork
+      - notExists:
+          path: spec.template.spec.hostPID
+      - notExists:
+          path: spec.template.spec.hostIPC
+      - equal:
+          path: spec.template.spec.containers[0].ports
           value:
             - name: coordinator
               containerPort: 4224
-              hostPort: 4224
               protocol: TCP
             - name: health
               containerPort: 4225
-              hostPort: 4225
               protocol: TCP
 
   - it: runs the coordinator as non-root with no capabilities
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
     asserts:
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].securityContext
+          path: spec.template.spec.securityContext
           value:
             runAsNonRoot: true
-            runAsUser: 47293
-            runAsGroup: 47293
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
             capabilities:
               drop:
                 - ALL
-            seccompProfile:
-              type: RuntimeDefault
-
-  - it: takes the dedicated coordinator user and group from values
-    template: templates/daemonset.yaml
-    set:
-      podGroups.enabled: true
-      coordinator.runAsUser: 47294
-      coordinator.runAsGroup: 47295
-    asserts:
-      - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].securityContext.runAsUser
-          value: 47294
-      - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].securityContext.runAsGroup
-          value: 47295
 
   - it: probes readiness and liveness at the health port, and sets the resources
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
     asserts:
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].readinessProbe
+          path: spec.template.spec.containers[0].readinessProbe
           value:
             httpGet:
               path: /readyz
               port: health
             periodSeconds: 10
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].livenessProbe
+          path: spec.template.spec.containers[0].livenessProbe
           value:
             httpGet:
               path: /healthz
               port: health
             periodSeconds: 10
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].resources
+          path: spec.template.spec.containers[0].resources
           value:
             requests:
               cpu: 100m
@@ -264,52 +471,47 @@ tests:
 
   # The coordinator leaves headroom below the supplied container limit.
   - it: gives the coordinator the container's memory limit
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
     asserts:
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].env
+          path: spec.template.spec.containers[0].env
           content:
             name: SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES
             valueFrom:
               resourceFieldRef:
                 resource: limits.memory
-      # Only the coordinator's.
-      - notExists:
-          path: spec.template.spec.containers[?(@.name == "agent")].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
-      - notExists:
-          path: spec.template.spec.containers[?(@.name == "pagebroker")].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
 
   - it: leaves Go memory policy alone without a memory limit
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.resources.limits.memory: null
     asserts:
       - notExists:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
+          path: spec.template.spec.containers[0].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
       - notExists:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].env[?(@.name == "GOMEMLIMIT")]
+          path: spec.template.spec.containers[0].env[?(@.name == "GOMEMLIMIT")]
 
   - it: leaves Go memory policy alone without resource limits
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.resources.limits: null
     asserts:
       - notExists:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
+          path: spec.template.spec.containers[0].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
       - notExists:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].env[?(@.name == "GOMEMLIMIT")]
+          path: spec.template.spec.containers[0].env[?(@.name == "GOMEMLIMIT")]
 
   - it: mounts tls.crt and tls.key from the optional issued Secret, and /tmp
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
     asserts:
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].volumeMounts
+          path: spec.template.spec.containers[0].volumeMounts
           value:
             - name: coordinator-tls
               mountPath: /etc/snapshot-coordinator/tls
@@ -336,16 +538,9 @@ tests:
               medium: Memory
               # maxMemoryBytes, 1 GiB, plus 64 MiB.
               sizeLimit: "1140850688"
-      # Only the coordinator mounts them.
-      - notContains:
-          path: spec.template.spec.containers[?(@.name == "agent")].volumeMounts
-          content:
-            name: coordinator-tls
-            mountPath: /etc/snapshot-coordinator/tls
-            readOnly: true
 
   - it: takes the ports, the memory and the resources from the values
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.port: 5000
@@ -360,27 +555,25 @@ tests:
           memory: 8Gi
     asserts:
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --port=5000
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --health-port=5001
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-memory-bytes=4294967296
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].ports
+          path: spec.template.spec.containers[0].ports
           value:
             - name: coordinator
               containerPort: 5000
-              hostPort: 5000
               protocol: TCP
             - name: health
               containerPort: 5001
-              hostPort: 5001
               protocol: TCP
       - equal:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].resources
+          path: spec.template.spec.containers[0].resources
           value:
             requests:
               cpu: 200m
@@ -391,22 +584,22 @@ tests:
 
   # The coordinator validates the chart's session limits at startup.
   - it: passes the chart's default session limits
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
     asserts:
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-value-bytes=32505856
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-library-value-bytes=4096
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-library-keys=4096
 
   - it: takes the session limits from the values
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.maxValueBytes: 67108864
@@ -414,17 +607,17 @@ tests:
       coordinator.maxLibraryKeys: 8192
     asserts:
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-value-bytes=67108864
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-library-value-bytes=8192
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --max-library-keys=8192
 
   - it: names the token audience after the release
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     release:
       name: gpu
       namespace: checkpoints
@@ -432,7 +625,7 @@ tests:
       podGroups.enabled: true
     asserts:
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --token-audience=gpu-snapshot-coordinator.checkpoints
       - contains:
           path: spec.template.spec.volumes
@@ -468,7 +661,7 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --coordinator-server-name=snapshot-coordinator.snapshot-system
 
-  - it: lets the agents' ServiceAccount follow the groups and review tokens
+  - it: lets the coordinator ServiceAccount follow the groups and review tokens
     template: templates/coordinator-rbac.yaml
     set:
       podGroups.enabled: true
@@ -489,8 +682,20 @@ tests:
           path: kind
           value: ClusterRole
       - equal:
+          path: metadata.name
+          value: snapshot-coordinator
+        documentSelector:
+          path: kind
+          value: ClusterRole
+      - equal:
+          path: metadata.name
+          value: snapshot-coordinator
+        documentSelector:
+          path: kind
+          value: ClusterRoleBinding
+      - equal:
           path: roleRef.name
-          value: snapshot-agent-coordinator
+          value: snapshot-coordinator
         documentSelector:
           path: kind
           value: ClusterRoleBinding
@@ -498,7 +703,7 @@ tests:
           path: subjects
           value:
             - kind: ServiceAccount
-              name: gpu-agents
+              name: snapshot-coordinator
               namespace: snapshot-system
         documentSelector:
           path: kind
@@ -541,7 +746,7 @@ tests:
           path: kind
           value: RoleBinding
 
-  - it: creates no coordinator RBAC without rbac.create, and still runs the coordinator
+  - it: creates no coordinator RBAC without rbac.create
     templates:
       - templates/coordinator-rbac.yaml
       - templates/coordinator-issuer-rbac.yaml
@@ -552,19 +757,21 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: still runs the coordinator without rbac.create
-    template: templates/daemonset.yaml
+  - it: still runs the coordinator with its ServiceAccount without rbac.create
+    templates:
+      - templates/coordinator-daemonset.yaml
+      - templates/coordinator-serviceaccount.yaml
     set:
       podGroups.enabled: true
       rbac.create: false
     asserts:
-      - exists:
-          path: spec.template.spec.containers[?(@.name == "coordinator")]
+      - hasDocuments:
+          count: 1
 
   # Bring your own certificate.
 
   - it: mounts your serving Secret, with a ConfigMap trust source
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -583,7 +790,7 @@ tests:
                 - key: tls.key
                   path: tls.key
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --token-audience=snapshot-coordinator.snapshot-system
 
   - it: gives the operator no issuer flags, with a ConfigMap trust source
@@ -611,7 +818,7 @@ tests:
           count: 0
 
   - it: mounts your serving Secret, with a Secret trust source
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -632,7 +839,7 @@ tests:
                   path: tls.key
       # The audience does not follow the server name.
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --token-audience=snapshot-coordinator.snapshot-system
 
   - it: gives the operator no issuer flags, with a Secret trust source
@@ -673,7 +880,7 @@ tests:
   # Refused: mixed or ambiguous settings.
 
   - it: refuses a serving Secret without a trust source
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -682,7 +889,7 @@ tests:
           errorMessage: "coordinator.tls.serving.secretName needs the CA bundle agents trust: set coordinator.tls.trust.configMapName or coordinator.tls.trust.secretName"
 
   - it: refuses a ConfigMap trust source without a serving Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.trust.configMapName: coordinator-trust
@@ -691,7 +898,7 @@ tests:
           errorMessage: "coordinator.tls.trust needs the Secret the coordinator serves: set coordinator.tls.serving.secretName"
 
   - it: refuses a Secret trust source without a serving Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.trust.secretName: coordinator-ca
@@ -700,7 +907,7 @@ tests:
           errorMessage: "coordinator.tls.trust needs the Secret the coordinator serves: set coordinator.tls.serving.secretName"
 
   - it: refuses both trust sources
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -711,7 +918,7 @@ tests:
           errorPattern: "coordinator.tls.trust.secretName: String length must be less than or equal to 0"
 
   - it: refuses a server name without your own serving Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serverName: coordinator.example.com
@@ -720,7 +927,7 @@ tests:
           errorMessage: "coordinator.tls.serverName names your own serving certificate: set it with coordinator.tls.serving.secretName and coordinator.tls.trust"
 
   - it: refuses a trust key without your own trust source
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.trust.key: bundle.pem
@@ -729,7 +936,7 @@ tests:
           errorMessage: "coordinator.tls.trust.key names the key of your own trust bundle: set it with coordinator.tls.trust.configMapName or coordinator.tls.trust.secretName"
 
   - it: refuses the issued serving Secret as your serving Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: snapshot-coordinator-tls
@@ -739,7 +946,7 @@ tests:
           errorMessage: 'coordinator.tls.serving.secretName "snapshot-coordinator-tls" is a Secret the operator issues: name your own Secret'
 
   - it: refuses the issued CA Secret as your serving Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: snapshot-coordinator-ca
@@ -749,7 +956,7 @@ tests:
           errorMessage: 'coordinator.tls.serving.secretName "snapshot-coordinator-ca" is a Secret the operator issues: name your own Secret'
 
   - it: refuses the issued CA Secret as your trust Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -759,7 +966,7 @@ tests:
           errorMessage: 'coordinator.tls.trust.secretName "snapshot-coordinator-ca" is a Secret the operator issues: name your own Secret'
 
   - it: refuses the issued serving Secret as your trust Secret
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -769,7 +976,7 @@ tests:
           errorMessage: 'coordinator.tls.trust.secretName "snapshot-coordinator-tls" is a Secret the operator issues: name your own Secret'
 
   - it: refuses the issued trust bundle as your trust ConfigMap
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -779,7 +986,7 @@ tests:
           errorMessage: 'coordinator.tls.trust.configMapName "snapshot-coordinator-ca-bundle" is the ConfigMap the operator issues: name your own ConfigMap'
 
   - it: compares your names with the issued ones of this release
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       fullnameOverride: gpu-snapshot
@@ -790,7 +997,7 @@ tests:
           errorMessage: 'coordinator.tls.serving.secretName "gpu-snapshot-coordinator-tls" is a Secret the operator issues: name your own Secret'
 
   - it: refuses a server name that is an IP address
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -801,7 +1008,7 @@ tests:
           errorMessage: 'coordinator.tls.serverName "10.0.0.1" is an IP address: agents verify a DNS name'
 
   - it: refuses a server name that is not a DNS name
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
@@ -812,7 +1019,7 @@ tests:
           errorMessage: 'coordinator.tls.serverName "Coordinator_1" is not a DNS name'
 
   - it: refuses one port for both listeners
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.healthPort: 4224
@@ -823,17 +1030,15 @@ tests:
   # The schema.
 
   - it: refuses a port above 65535
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.port: 65536
     asserts:
       - failedTemplate:
           errorPattern: "coordinator.port: Must be less than or equal to 65535"
 
-  # The coordinator runs as non-root with no capabilities, on the host's
-  # network, so it cannot bind a port below 1024.
   - it: refuses port 1023
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.port: 1023
     asserts:
@@ -841,25 +1046,24 @@ tests:
           errorPattern: "coordinator.port: Must be greater than or equal to 1024"
 
   - it: accepts port 1024
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.port: 1024
     asserts:
       - notFailedTemplate: {}
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --port=1024
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].ports
+          path: spec.template.spec.containers[0].ports
           content:
             name: coordinator
             containerPort: 1024
-            hostPort: 1024
             protocol: TCP
 
   - it: refuses a health port above 65535
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.healthPort: 70000
     asserts:
@@ -867,7 +1071,7 @@ tests:
           errorPattern: "coordinator.healthPort: Must be less than or equal to 65535"
 
   - it: refuses health port 1023
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.healthPort: 1023
     asserts:
@@ -875,25 +1079,24 @@ tests:
           errorPattern: "coordinator.healthPort: Must be greater than or equal to 1024"
 
   - it: accepts health port 1024
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.healthPort: 1024
     asserts:
       - notFailedTemplate: {}
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].args
+          path: spec.template.spec.containers[0].args
           content: --health-port=1024
       - contains:
-          path: spec.template.spec.containers[?(@.name == "coordinator")].ports
+          path: spec.template.spec.containers[0].ports
           content:
             name: health
             containerPort: 1024
-            hostPort: 1024
             protocol: TCP
 
   - it: refuses no session memory
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.maxMemoryBytes: 0
     asserts:
@@ -901,7 +1104,7 @@ tests:
           errorPattern: "coordinator.maxMemoryBytes: Must be greater than or equal to 1"
 
   - it: refuses no largest value
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.maxValueBytes: 0
     asserts:
@@ -909,7 +1112,7 @@ tests:
           errorPattern: "coordinator.maxValueBytes: Must be greater than or equal to 1"
 
   - it: refuses no largest library value
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.maxLibraryValueBytes: 0
     asserts:
@@ -917,7 +1120,7 @@ tests:
           errorPattern: "coordinator.maxLibraryValueBytes: Must be greater than or equal to 1"
 
   - it: refuses no library keys
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.maxLibraryKeys: 0
     asserts:
@@ -925,7 +1128,7 @@ tests:
           errorPattern: "coordinator.maxLibraryKeys: Must be greater than or equal to 1"
 
   - it: refuses an empty trust key
-    template: templates/daemonset.yaml
+    template: templates/coordinator-daemonset.yaml
     set:
       coordinator.tls.trust.key: ""
     asserts:
