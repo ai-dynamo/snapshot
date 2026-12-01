@@ -32,14 +32,14 @@ func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 	value, _ := w.attemptSeeds.LoadOrStore(pod.UID, &attemptSeed{})
 	seed := value.(*attemptSeed)
 	seed.once.Do(func() {
-		status, found, err := podcontract.RestoreRetryStatusFromAnnotations(pod.Annotations)
+		status, found, err := types.RestoreRetryStatusFromAnnotations(pod.Annotations)
 		if err != nil {
 			seed.err = err
 			return
 		}
 		if found {
 			// Counted as written, so a write that leaves no records still removes it.
-			w.retryStatusWritten.Store(pod.UID, retryStatusDigest(pod.Annotations[podcontract.RestoreRetryStatusAnnotation]))
+			w.retryStatusWritten.Store(pod.UID, retryStatusDigest(pod.Annotations[types.RestoreRetryStatusAnnotation]))
 		}
 		for container, entry := range status {
 			if entry.PodUID != pod.UID {
@@ -47,7 +47,7 @@ func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 			}
 			if entry.ContainerID == "" {
 				seed.err = fmt.Errorf("%s entry for container %q has no container ID",
-					podcontract.RestoreRetryStatusAnnotation, container)
+					types.RestoreRetryStatusAnnotation, container)
 				return
 			}
 			w.restoreAttemptRecords.LoadOrStore(restoreContainerKey(pod.UID, container), entry)

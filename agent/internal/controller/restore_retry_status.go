@@ -17,7 +17,7 @@ import (
 	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/util/workqueue"
 
-	"github.com/ai-dynamo/snapshot/api/podcontract"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
 const (
@@ -89,18 +89,18 @@ func (w *NodeController) processRetryStatusQueueItem(ctx context.Context) bool {
 // as they are when the write runs, so one write carries every update queued
 // before it. A Pod with no records left loses the annotation.
 func (w *NodeController) writeRetryStatus(ctx context.Context, key retryStatusKey) error {
-	status := podcontract.RestoreRetryStatus{}
+	status := types.RestoreRetryStatus{}
 	prefix := string(key.uid) + "/"
 	w.restoreAttemptRecords.Range(func(k, v any) bool {
 		if container, ok := strings.CutPrefix(k.(string), prefix); ok {
-			status[container] = v.(podcontract.ContainerRetryStatus)
+			status[container] = v.(types.ContainerRetryStatus)
 		}
 		return true
 	})
 	value := ""
 	if len(status) > 0 {
 		var err error
-		if value, err = podcontract.FormatRestoreRetryStatus(status); err != nil {
+		if value, err = types.FormatRestoreRetryStatus(status); err != nil {
 			return err
 		}
 	}
@@ -111,7 +111,7 @@ func (w *NodeController) writeRetryStatus(ctx context.Context, key retryStatusKe
 	}
 	configuration := corev1apply.Pod(key.name, key.namespace).WithUID(key.uid)
 	if value != "" {
-		configuration.WithAnnotations(map[string]string{podcontract.RestoreRetryStatusAnnotation: value})
+		configuration.WithAnnotations(map[string]string{types.RestoreRetryStatusAnnotation: value})
 	}
 	_, err := w.clientset.CoreV1().Pods(key.namespace).Apply(ctx, configuration, metav1.ApplyOptions{
 		FieldManager: restoreStatusFieldManager,

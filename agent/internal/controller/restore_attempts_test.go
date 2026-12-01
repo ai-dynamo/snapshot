@@ -42,11 +42,11 @@ func savedAttempts(w *NodeController, uid ktypes.UID, container string) *types.C
 
 // leaveRetryStatus sets the retry status annotation an earlier agent left on
 // the Pod.
-func leaveRetryStatus(t *testing.T, pod *corev1.Pod, status podcontract.RestoreRetryStatus) {
+func leaveRetryStatus(t *testing.T, pod *corev1.Pod, status types.RestoreRetryStatus) {
 	t.Helper()
-	value, err := podcontract.FormatRestoreRetryStatus(status)
+	value, err := types.FormatRestoreRetryStatus(status)
 	require.NoError(t, err)
-	pod.Annotations[podcontract.RestoreRetryStatusAnnotation] = value
+	pod.Annotations[types.RestoreRetryStatusAnnotation] = value
 }
 
 // attemptHarness runs one restore attempt of the Pod's "main" container.
@@ -139,8 +139,8 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			annotations := map[string]string{
-				podcontract.RestoreFromAnnotation:        "snapshot-a",
-				podcontract.RestoreRetryStatusAnnotation: "not the retry status",
+				podcontract.RestoreFromAnnotation:  "snapshot-a",
+				types.RestoreRetryStatusAnnotation: "not the retry status",
 			}
 			if tc.annotation != "" {
 				annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
@@ -163,7 +163,7 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 func TestRunRestoreRepeatsAnInterruptedAttemptWithinItsDeadline(t *testing.T) {
 	h, run := newAttemptHarness(t, retryLimit("5"), nil)
 	first := h.now.Add(-50 * time.Second).Add(time.Minute)
-	leaveRetryStatus(t, h.pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{
 		"main": {Attempt: 1, RetryLimit: 2, Deadline: first, ContainerID: "ctr-abc", PodUID: h.pod.UID},
 	})
 
@@ -180,7 +180,7 @@ func TestRunRestoreRepeatsAnInterruptedAttemptWithinItsDeadline(t *testing.T) {
 // that Pod's attempts, not this one's.
 func TestRunRestoreIgnoresTheRetryStatusOfAnotherPod(t *testing.T) {
 	h, run := newAttemptHarness(t, retryLimit("2"), nil)
-	leaveRetryStatus(t, h.pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, h.pod, types.RestoreRetryStatus{
 		"main": {Attempt: 3, RetryLimit: 2, Deadline: h.now.Add(-time.Hour), ContainerID: "ctr-abc", PodUID: "another-pod-uid"},
 	})
 
@@ -239,7 +239,7 @@ func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
 		value string
 		want  string
 	}{
-		"not JSON":         {value: "attempt=1", want: "parse " + podcontract.RestoreRetryStatusAnnotation},
+		"not JSON":         {value: "attempt=1", want: "parse " + types.RestoreRetryStatusAnnotation},
 		"attempt 0":        {value: `{"main":{"attempt":0,"retryLimit":2}}`, want: "has attempt 0"},
 		"a negative limit": {value: `{"main":{"attempt":1,"retryLimit":-5}}`, want: "retry limit -5"},
 		"no container ID": {
@@ -249,7 +249,7 @@ func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, run := newAttemptHarness(t, retryLimit("2"), nil)
-			h.pod.Annotations[podcontract.RestoreRetryStatusAnnotation] = tc.value
+			h.pod.Annotations[types.RestoreRetryStatusAnnotation] = tc.value
 
 			err := run()
 
@@ -309,15 +309,15 @@ func TestLoadAttempts(t *testing.T) {
 	left := types.ContainerRetryStatus{Attempt: 1, RetryLimit: 3, ContainerID: "ctr-old", PodUID: "restore-pod-uid"}
 	for name, tc := range map[string]struct {
 		memory    *types.ContainerRetryStatus
-		status    podcontract.RestoreRetryStatus
+		status    types.RestoreRetryStatus
 		want      *types.ContainerRetryStatus
 		wantFound bool
 	}{
 		"no record":                  {},
 		"a record in memory":         {memory: &inMemory, want: &inMemory, wantFound: true},
-		"a record the Pod carries":   {status: podcontract.RestoreRetryStatus{"main": left}, want: &left, wantFound: true},
-		"memory over the Pod":        {memory: &inMemory, status: podcontract.RestoreRetryStatus{"main": left}, want: &inMemory, wantFound: true},
-		"another container's record": {status: podcontract.RestoreRetryStatus{"sidecar": left}},
+		"a record the Pod carries":   {status: types.RestoreRetryStatus{"main": left}, want: &left, wantFound: true},
+		"memory over the Pod":        {memory: &inMemory, status: types.RestoreRetryStatus{"main": left}, want: &inMemory, wantFound: true},
+		"another container's record": {status: types.RestoreRetryStatus{"sidecar": left}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			op := newAttemptOperation(t, nil)
@@ -342,7 +342,7 @@ func TestLoadAttempts(t *testing.T) {
 // entries of destinations it has not restored since.
 func TestLoadAttemptsReadsThePodOnce(t *testing.T) {
 	op := newAttemptOperation(t, nil)
-	leaveRetryStatus(t, op.pod, podcontract.RestoreRetryStatus{
+	leaveRetryStatus(t, op.pod, types.RestoreRetryStatus{
 		"main":    {Attempt: 2, RetryLimit: 3, ContainerID: "ctr-main", PodUID: op.pod.UID},
 		"sidecar": {Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID},
 	})
@@ -352,7 +352,7 @@ func TestLoadAttemptsReadsThePodOnce(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, &types.ContainerRetryStatus{Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID}, savedAttempts(op.controller, op.pod.UID, "sidecar"))
 
-	op.pod.Annotations[podcontract.RestoreRetryStatusAnnotation] = "not the retry status"
+	op.pod.Annotations[types.RestoreRetryStatusAnnotation] = "not the retry status"
 	got, found, err := op.loadAttempts()
 	require.NoError(t, err)
 	require.True(t, found)
