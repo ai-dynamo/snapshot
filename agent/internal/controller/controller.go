@@ -117,7 +117,7 @@ type NodeController struct {
 	startedRestoreContainers sync.Map
 
 	// restoreAttemptRecords holds, per restoreContainerKey, the
-	// podcontract.ContainerRetryStatus that records the attempts of a
+	// types.ContainerRetryStatus that records the attempts of a
 	// destination whose restore allows retries. It goes with the Pod, so a new
 	// Pod starts a new restore.
 	restoreAttemptRecords sync.Map
