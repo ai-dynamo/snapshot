@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -57,7 +58,7 @@ func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 
 // loadAttempts returns the destination's attempt record, and false when it
 // has none yet.
-func (op *restoreOperation) loadAttempts() (*podcontract.ContainerRetryStatus, bool, error) {
+func (op *restoreOperation) loadAttempts() (*types.ContainerRetryStatus, bool, error) {
 	if err := op.controller.seedAttempts(op.pod); err != nil {
 		return nil, false, err
 	}
@@ -65,13 +66,13 @@ func (op *restoreOperation) loadAttempts() (*podcontract.ContainerRetryStatus, b
 	if !found {
 		return nil, false, nil
 	}
-	record := value.(podcontract.ContainerRetryStatus)
+	record := value.(types.ContainerRetryStatus)
 	return &record, true, nil
 }
 
 // storeAttempts keeps the destination's record and queues the Pod's retry
 // status annotation for a write, which runs outside the restore.
-func (op *restoreOperation) storeAttempts(record *podcontract.ContainerRetryStatus) {
+func (op *restoreOperation) storeAttempts(record *types.ContainerRetryStatus) {
 	op.controller.restoreAttemptRecords.Store(restoreContainerKey(op.pod.UID, op.destination), *record)
 	op.controller.queueRetryStatus(op.pod)
 }
@@ -81,7 +82,7 @@ func (op *restoreOperation) storeAttempts(record *podcontract.ContainerRetryStat
 // as before retries. A restore that allows retries saves the first attempt as
 // a new record before it runs; an agent that restarted during an attempt
 // repeats it within the record's limit and deadline.
-func (op *restoreOperation) startAttempt() (*podcontract.ContainerRetryStatus, error) {
+func (op *restoreOperation) startAttempt() (*types.ContainerRetryStatus, error) {
 	now := op.controller.nowFn()
 	limit, err := op.retryLimit()
 	if err != nil {
@@ -110,8 +111,8 @@ func (op *restoreOperation) startAttempt() (*podcontract.ContainerRetryStatus, e
 
 // firstAttempt is attempt 1 of a restore, with the limit and the deadline
 // that ends every attempt.
-func (op *restoreOperation) firstAttempt(limit int, now time.Time) *podcontract.ContainerRetryStatus {
-	record := &podcontract.ContainerRetryStatus{
+func (op *restoreOperation) firstAttempt(limit int, now time.Time) *types.ContainerRetryStatus {
+	record := &types.ContainerRetryStatus{
 		Attempt:     1,
 		RetryLimit:  limit,
 		ContainerID: op.containerID,
@@ -124,7 +125,7 @@ func (op *restoreOperation) firstAttempt(limit int, now time.Time) *podcontract.
 }
 
 // logAttempt names the attempt in the operation's log and logs its start.
-func (op *restoreOperation) logAttempt(record *podcontract.ContainerRetryStatus, now time.Time) {
+func (op *restoreOperation) logAttempt(record *types.ContainerRetryStatus, now time.Time) {
 	op.log = op.log.WithValues("attempt", record.Attempt, "retry_limit", record.RetryLimit)
 	if record.Deadline.IsZero() {
 		op.log.Info("Starting restore attempt")
