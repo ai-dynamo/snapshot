@@ -734,6 +734,45 @@ func TestPodGroupSnapshotReconciler_NeverRefusesAGroupWhoseMemberWorkExists(t *t
 	assert.Len(t, listMemberPodSnapshots(t, r), 2)
 }
 
+func TestPodGroupSnapshotReconciler_AdmissionFindsOwnedMember(t *testing.T) {
+	group := pgGroup("a")
+	group.Status.TotalMembers = 1
+	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
+		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhasePending),
+	}
+	member := pgMemberSnapshot(group, 0)
+	member.UID = "group-a-uid"
+	source := pgSourcePod("a", "node-1")
+	source.Status.Phase = corev1.PodFailed
+	r, recorder := makeLaggingPodGroupReconciler(t,
+		[]client.Object{group, source},
+		append(pgBoundGroup(group.DeepCopy()), member, source.DeepCopy()),
+	)
+	memberReads, sourceReads := 0, 0
+	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			switch obj.(type) {
+			case *snapshotv1alpha1.PodSnapshot:
+				memberReads++
+				if memberReads == 1 {
+					// The child appears after observeMember's read and before admit's.
+					return apierrors.NewNotFound(snapshotv1alpha1.GroupVersion.WithResource("podsnapshots").GroupResource(), key.Name)
+				}
+			case *corev1.Pod:
+				sourceReads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	reconcileGroup(t, r)
+
+	assert.Equal(t, 2, memberReads, "observeMember and admit both looked up the child")
+	assert.Zero(t, sourceReads, "the owned child stops admission before checking the failed source")
+	assert.Nil(t, groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed))
+	assert.Empty(t, drainEvents(recorder))
+}
+
 func TestPodGroupSnapshotReconciler_KeepsTheReadErrorAfterANameRace(t *testing.T) {
 	group := pgGroup("a")
 	r, _ := makePodGroupReconciler(t, pgBoundGroup(group)...)
@@ -1450,11 +1489,23 @@ func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateMember(t *testi
 	live.ResourceVersion = "2"
 	live.Status.Members[0] = pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted)
 	r, _ := makeLaggingPodGroupReconciler(t, pgBoundGroup(cached), pgBoundGroup(live))
+	groupReads := 0
+	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+				groupReads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
 
 	reconcileGroup(t, r)
 
+	assert.Equal(t, 1, groupReads, "member creation checked the live request")
 	assert.Empty(t, listMemberPodSnapshots(t, r), "the live request has already pinned the deleted child")
-	assert.Equal(t, cached.Status, getGroup(t, r).Status)
+	got := getGroup(t, r)
+	assert.Equal(t, cached.Status, got.Status)
+	assert.Equal(t, cached.ResourceVersion, got.ResourceVersion, "the status patch was a no-op")
 }
 
 func TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent(t *testing.T) {
