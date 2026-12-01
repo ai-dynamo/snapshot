@@ -37,6 +37,20 @@
 // protects a connection only while its socket exists. Before and after that,
 // only the peer protects it, by sending nothing.
 //
+// A hold installed with InstallAll drops every packet of the cgroup's sockets
+// instead, of any protocol. A capture uses it in place of CRIU's network lock,
+// which also drops everything, and which for a hostNetwork Pod would be rules
+// in the node's firewall.
+//
+// A process whose packet a hold drops sees a lost packet and no error. The
+// egress program drops a TCP packet as a firewall does: TCP shows its sender
+// no error, and sends the segment again, less and less often, for minutes, so
+// a connection outlasts a hold with what it could not send. The program
+// reports any other packet that it drops as lost to congestion on this host,
+// without which a UDP send would fail with EPERM. It does not report a TCP
+// packet so, because TCP then sends the segment again every half second and
+// ends the connection after tcp_retries2 tries, 8 seconds by default.
+//
 // In a pod group every member holds its own end of a kept connection. Each
 // member then drops what it would send, so no packet arrives at a peer, with
 // or without a socket there, and dropping what arrives adds nothing while
@@ -94,7 +108,19 @@ func Install(cgroupPath string, connections []Connection) (*Hold, error) {
 		}
 		held = append(held, ebpf.MapKV{Key: key(c), Value: uint8(0)})
 	}
-	hold, err := install(cgroupPath, held)
+	hold, err := install(cgroupPath, held, false)
+	if err != nil {
+		return nil, fmt.Errorf("install the hold on %s: %w", cgroupPath, err)
+	}
+	return hold, nil
+}
+
+// InstallAll drops every packet, of any protocol, that the sockets of the
+// cgroup at cgroupPath and of its descendants send or would receive, until the
+// returned hold is lifted. An InstallAll that fails leaves nothing on the
+// cgroup.
+func InstallAll(cgroupPath string) (*Hold, error) {
+	hold, err := install(cgroupPath, nil, true)
 	if err != nil {
 		return nil, fmt.Errorf("install the hold on %s: %w", cgroupPath, err)
 	}
@@ -111,10 +137,10 @@ func key(c Connection) holdConnection {
 	}
 }
 
-// install loads the programs with held as their set of connections, and
-// attaches them to the cgroup at cgroupPath. The set is complete before the
-// first program is attached.
-func install(cgroupPath string, held []ebpf.MapKV) (_ *Hold, err error) {
+// install loads the programs with held as their set of connections, or to
+// drop every packet when all is set, and attaches them to the cgroup at
+// cgroupPath. The set is complete before the first program is attached.
+func install(cgroupPath string, held []ebpf.MapKV, all bool) (_ *Hold, err error) {
 	cgroup, err := os.Open(cgroupPath)
 	if err != nil {
 		return nil, err
@@ -135,6 +161,11 @@ func install(cgroupPath string, held []ebpf.MapKV) (_ *Hold, err error) {
 	// A map cannot have no entries.
 	spec.Maps[holdMapHeld].MaxEntries = uint32(max(len(held), 1))
 	spec.Maps[holdMapHeld].Contents = held
+	if all {
+		if err := spec.Variables[holdVarDropAll].Set(uint8(1)); err != nil {
+			return nil, err
+		}
+	}
 	var objects holdObjects
 	if err := spec.LoadAndAssign(&objects, nil); err != nil {
 		return nil, fmt.Errorf("load the programs: %w", explainRefusal(err))
