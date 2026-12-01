@@ -320,7 +320,11 @@ func TestSnapshotStoreNameOnRequestsAndContent(t *testing.T) {
 	}{
 		{"unset", "", true},
 		{"named", "gold", true},
+		{"dotted", "team-a.gold", true},
 		{"too-long", longName, false},
+		{"space", "Fast S3", false},
+		{"uppercase", "Gold", false},
+		{"leading-hyphen", "-gold", false},
 	} {
 		t.Run("podsnapshot-"+tc.name, func(t *testing.T) {
 			snap := newSettingsSnapshot("snap-"+tc.name, snapshotv1.ContainerSnapshotConfig{Name: "main"})
