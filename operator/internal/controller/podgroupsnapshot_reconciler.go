@@ -106,12 +106,12 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		desired = derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, group.Status, now)
 	}
 	if observed.admission.state == podGroupAdmissionPassed {
-		record, err := r.ensureGroupContent(ctx, group)
+		record, nameConflict, err := r.ensureGroupContent(ctx, group)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
 		if record == nil {
-			return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &desired, now)}, nil
+			return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &desired, nameConflict, now)}, nil
 		}
 		observed.groupContent = record
 		desired = bindPodGroupSnapshotContent(desired, observed)
@@ -126,6 +126,7 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
+	var nameConflict bool
 	if deleting {
 		if podGroupSnapshotReleasable(&group.Status) {
 			if err := r.deleteGroupContent(ctx, group); err != nil {
@@ -134,10 +135,13 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			// Garbage collection then deletes the members' PodSnapshots.
 			return ctrl.Result{}, removePodGroupFinalizer(ctx, r.Client, group)
 		}
-	} else if err := r.createMemberPodSnapshots(ctx, group, observed, now); err != nil {
-		return ctrl.Result{}, err
+	} else {
+		nameConflict, err = r.createMemberPodSnapshots(ctx, group, observed, now)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 	}
-	return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &group.Status, now)}, nil
+	return ctrl.Result{RequeueAfter: podGroupSnapshotRequeue(observed, &group.Status, nameConflict, now)}, nil
 }
 
 // observe reads the record and each member's PodSnapshot and content.
@@ -263,18 +267,19 @@ func boundContentName(snap *snapshotv1alpha1.PodSnapshot) string {
 
 // createMemberPodSnapshots creates missing member PodSnapshots from the pins
 // recorded at admission, after confirming the group and record are still live.
-// A member whose pinned PodSnapshot is gone is never recreated.
+// A member whose pinned PodSnapshot is gone is never recreated. The result
+// reports whether any member's name is held by a foreign PodSnapshot.
 func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	ctx context.Context,
 	group *snapshotv1alpha1.PodGroupSnapshot,
 	observed podGroupSnapshotObservation,
 	now time.Time,
-) error {
+) (bool, error) {
 	if meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) || !now.Before(observed.deadline) {
-		return nil
+		return false, nil
 	}
 	if group.Status.BoundGroupContentRef == nil || observed.groupContent == nil {
-		return nil
+		return false, nil
 	}
 	var ranks []int
 	for rank, m := range group.Status.Members {
@@ -283,24 +288,27 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 		}
 	}
 	if len(ranks) == 0 {
-		return nil
+		return false, nil
 	}
 	live, err := r.readLiveGroup(ctx, group)
 	if err != nil || live == nil {
-		return err
+		return false, err
 	}
 	record, err := readGroupContent(ctx, r.NonCacheReadClient, live)
 	if err != nil || record == nil {
-		return err
+		return false, err
 	}
 
 	// One member's failure does not hold back the others. Errors requeue.
+	var nameConflict bool
 	var errs []error
 	for _, rank := range ranks {
 		sourcePod := live.Status.Members[rank].SourcePod
-		errs = append(errs, r.createMemberPodSnapshot(ctx, live, rank, record, sourcePod))
+		conflict, err := r.createMemberPodSnapshot(ctx, live, rank, record, sourcePod)
+		nameConflict = nameConflict || conflict
+		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	return nameConflict, errors.Join(errs...)
 }
 
 // readLiveGroup confirms that the request is still the same version and is
@@ -323,32 +331,32 @@ func (r *PodGroupSnapshotReconciler) readLiveGroup(
 
 // createMemberPodSnapshot creates one member's PodSnapshot with its recorded
 // source UID. On AlreadyExists, the next reconcile adopts an existing
-// PodSnapshot if it belongs to this member. If another object holds the name,
-// the member waits for the deadline. The operator never refuses a group whose
-// member work exists.
+// PodSnapshot if it belongs to this member. A foreign PodSnapshot triggers a
+// retry because its deletion does not necessarily enqueue this group.
 func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int,
 	record *snapshotv1alpha1.PodGroupSnapshotContent, sourcePod *snapshotv1alpha1.PodGroupMemberSourcePod,
-) error {
+) (bool, error) {
 	desired := buildMemberPodSnapshot(group, rank, record, sourcePod.UID)
 	err := r.Create(ctx, desired)
 	if err == nil {
-		return nil
+		return false, nil
 	}
 	if !apierrors.IsAlreadyExists(err) {
 		r.Recorder.Event(group, corev1.EventTypeWarning, "PodSnapshotCreateFailed", err.Error())
-		return fmt.Errorf("create PodSnapshot %q: %w", desired.Name, err)
+		return false, fmt.Errorf("create PodSnapshot %q: %w", desired.Name, err)
 	}
 	existing := &snapshotv1alpha1.PodSnapshot{}
 	if getErr := r.Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
-		return fmt.Errorf("PodSnapshot %q already exists but cannot be read yet, requeueing: %w", desired.Name, getErr)
+		return false, fmt.Errorf("PodSnapshot %q already exists but cannot be read yet, requeueing: %w", desired.Name, getErr)
 	}
 	if !isMemberPodSnapshot(group, rank, record, sourcePod, existing) {
 		r.Recorder.Eventf(group, corev1.EventTypeWarning, snapshotv1alpha1.ReasonPodSnapshotNameConflict,
 			"member %q cannot be checkpointed: PodSnapshot %q belongs to something else",
 			group.Spec.Members[rank].ID, desired.Name)
+		return true, nil
 	}
-	return nil
+	return false, nil
 }
 
 // podGroupMemberPodSnapshotName is the name of a member's PodSnapshot:
@@ -466,16 +474,17 @@ func readGroupContent(
 }
 
 // ensureGroupContent creates the record or adopts it after a crash between
-// creation and the request's status write.
+// creation and the request's status write. It reports a name conflict if a
+// different record holds the name.
 func (r *PodGroupSnapshotReconciler) ensureGroupContent(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
-) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
+) (*snapshotv1alpha1.PodGroupSnapshotContent, bool, error) {
 	live, err := r.readLiveGroup(ctx, group)
 	if err != nil || live == nil {
-		return nil, err
+		return nil, false, err
 	}
 	if live.Status.BoundGroupContentRef != nil {
-		return nil, nil
+		return nil, false, nil
 	}
 	record := &snapshotv1alpha1.PodGroupSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: groupContentName(group)},
@@ -488,20 +497,20 @@ func (r *PodGroupSnapshotReconciler) ensureGroupContent(
 	}
 	if err := r.Create(ctx, record); !apierrors.IsAlreadyExists(err) {
 		if err != nil {
-			return nil, fmt.Errorf("create PodGroupSnapshotContent %q: %w", record.Name, err)
+			return nil, false, fmt.Errorf("create PodGroupSnapshotContent %q: %w", record.Name, err)
 		}
-		return record, nil
+		return record, false, nil
 	}
 	existing := &snapshotv1alpha1.PodGroupSnapshotContent{}
 	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(record), existing); err != nil {
-		return nil, fmt.Errorf("check existing PodGroupSnapshotContent %q: %w", record.Name, err)
+		return nil, false, fmt.Errorf("check existing PodGroupSnapshotContent %q: %w", record.Name, err)
 	}
 	if !groupContentMatches(group, existing) {
 		r.Recorder.Eventf(group, corev1.EventTypeWarning, "PodGroupSnapshotContentConflict",
 			"PodGroupSnapshotContent %q already exists with different members", record.Name)
-		return nil, nil
+		return nil, true, nil
 	}
-	return existing, nil
+	return existing, false, nil
 }
 
 // deleteGroupContent deletes only the bound UID or a matching record found
@@ -556,10 +565,16 @@ func (r *PodGroupSnapshotReconciler) recordStatus(ctx context.Context, group *sn
 	return patchPodGroupStatus(ctx, r.Client, r.Recorder, original, group, original.Status.Conditions, desired.Conditions)
 }
 
-// podGroupSnapshotRequeue is when to look at a group again without an event,
-// by the rule both kinds share (see podGroupRequeue).
-func podGroupSnapshotRequeue(observed podGroupSnapshotObservation, status *snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time) time.Duration {
-	return podGroupRequeue(observed.admission, observed.deadline, now, podGroupSnapshotMemberViews(status.Members))
+// podGroupSnapshotRequeue applies the shared requeue rule and polls for
+// foreign objects holding the capture record's or a member's name.
+func podGroupSnapshotRequeue(
+	observed podGroupSnapshotObservation, status *snapshotv1alpha1.PodGroupSnapshotStatus, nameConflict bool, now time.Time,
+) time.Duration {
+	after := podGroupRequeue(observed.admission, observed.deadline, now, podGroupSnapshotMemberViews(status.Members))
+	if nameConflict {
+		return min(after, podGroupAdmissionRequeue)
+	}
+	return after
 }
 
 const podGroupBoundContentField = "status.boundGroupContentRef.name"

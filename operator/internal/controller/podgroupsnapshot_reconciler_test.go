@@ -750,7 +750,7 @@ func TestPodGroupSnapshotReconciler_KeepsTheReadErrorAfterANameRace(t *testing.T
 		},
 	})
 
-	err := r.createMemberPodSnapshot(t.Context(), group, 0, pgGroupContent(group), group.Status.Members[0].SourcePod)
+	_, err := r.createMemberPodSnapshot(t.Context(), group, 0, pgGroupContent(group), group.Status.Members[0].SourcePod)
 
 	require.Error(t, err)
 	assert.True(t, apierrors.IsForbidden(err), "the read's error is kept: %v", err)
@@ -1048,21 +1048,24 @@ func TestPodGroupSnapshotRequeue(t *testing.T) {
 	failed := metav1.Condition{Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue, Reason: "MemberFailed"}
 	now := pgNow
 	for _, tc := range []struct {
-		name       string
-		admission  podGroupAdmissionState
-		untilEnd   time.Duration
-		conditions []metav1.Condition
-		phases     []snapshotv1alpha1.CheckpointPhase
-		want       time.Duration
+		name         string
+		admission    podGroupAdmissionState
+		untilEnd     time.Duration
+		conditions   []metav1.Condition
+		phases       []snapshotv1alpha1.CheckpointPhase
+		want         time.Duration
+		nameConflict bool
 	}{
-		{"admission waits", podGroupAdmissionWaiting, time.Hour, nil, []snapshotv1alpha1.CheckpointPhase{"Pending"}, podGroupAdmissionRequeue},
+		{"admission waits", podGroupAdmissionWaiting, time.Hour, nil, []snapshotv1alpha1.CheckpointPhase{"Pending"}, podGroupAdmissionRequeue, false},
 		{"admission waits near the deadline", podGroupAdmissionWaiting, 3 * time.Second, nil,
-			[]snapshotv1alpha1.CheckpointPhase{"Pending"}, 3 * time.Second},
-		{"a member runs", 0, time.Hour, nil, []snapshotv1alpha1.CheckpointPhase{"Checkpointing"}, time.Hour},
+			[]snapshotv1alpha1.CheckpointPhase{"Pending"}, 3 * time.Second, false},
+		{"a member runs", 0, time.Hour, nil, []snapshotv1alpha1.CheckpointPhase{"Checkpointing"}, time.Hour, false},
 		{"failed while a member runs", 0, time.Hour, []metav1.Condition{failed},
-			[]snapshotv1alpha1.CheckpointPhase{"Failed", "Checkpointing"}, time.Hour},
-		{"ended", 0, time.Hour, []metav1.Condition{failed}, []snapshotv1alpha1.CheckpointPhase{"Failed", "Failed"}, 0},
-		{"past the deadline", 0, -time.Second, nil, []snapshotv1alpha1.CheckpointPhase{"Checkpointing"}, 0},
+			[]snapshotv1alpha1.CheckpointPhase{"Failed", "Checkpointing"}, time.Hour, false},
+		{"ended", 0, time.Hour, []metav1.Condition{failed}, []snapshotv1alpha1.CheckpointPhase{"Failed", "Failed"}, 0, false},
+		{"past the deadline", 0, -time.Second, nil, []snapshotv1alpha1.CheckpointPhase{"Checkpointing"}, 0, false},
+		{"foreign name near the deadline", 0, 3 * time.Second, nil, []snapshotv1alpha1.CheckpointPhase{"Pending"}, 3 * time.Second, true},
+		{"foreign name past the deadline", 0, -time.Second, nil, []snapshotv1alpha1.CheckpointPhase{"Pending"}, 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := &snapshotv1alpha1.PodGroupSnapshotStatus{Conditions: tc.conditions}
@@ -1070,7 +1073,7 @@ func TestPodGroupSnapshotRequeue(t *testing.T) {
 				status.Members = append(status.Members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{Phase: phase})
 			}
 			observed := podGroupSnapshotObservation{admission: podGroupAdmission{state: tc.admission}, deadline: now.Add(tc.untilEnd)}
-			assert.Equal(t, tc.want, podGroupSnapshotRequeue(observed, status, now))
+			assert.Equal(t, tc.want, podGroupSnapshotRequeue(observed, status, tc.nameConflict, now))
 		})
 	}
 }
@@ -1485,6 +1488,60 @@ func TestPodGroupSnapshotReconciler_LeavesForeignRecord(t *testing.T) {
 	reconcileGroup(t, r)
 	assert.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(group), group)))
 	assert.Equal(t, record.UID, getGroupContent(t, r).UID)
+}
+
+func TestPodGroupSnapshotReconciler_RetriesWhenANameIsTaken(t *testing.T) {
+	t.Run("group content", func(t *testing.T) {
+		group := pgGroup("a")
+		foreign := pgGroupContent(group)
+		foreign.UID = "foreign-record"
+		foreign.Spec.Members[0].ID = "another"
+		r, recorder := makePodGroupReconciler(t, append(pgReadyCluster("a"), group, foreign)...)
+
+		res := reconcileGroup(t, r)
+
+		assert.Equal(t, podGroupAdmissionRequeue, res.RequeueAfter)
+		assert.Nil(t, getGroup(t, r).Status.BoundGroupContentRef)
+		assert.Empty(t, listMemberPodSnapshots(t, r))
+		assert.Equal(t, []string{fmt.Sprintf("Warning PodGroupSnapshotContentConflict PodGroupSnapshotContent %q already exists with different members",
+			foreign.Name)}, drainEvents(recorder))
+
+		require.NoError(t, r.Delete(t.Context(), foreign))
+		reconcileGroup(t, r)
+
+		record := getGroupContent(t, r)
+		assert.NotEqual(t, foreign.UID, record.UID)
+		assert.Equal(t, []snapshotv1alpha1.PodGroupSnapshotContentMember{{ID: "a"}}, record.Spec.Members)
+		assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, getGroup(t, r).Status.BoundGroupContentRef)
+		snaps := listMemberPodSnapshots(t, r)
+		require.Len(t, snaps, 1)
+		assert.Equal(t, groupContentMembership(record, "a"), snaps[0].Spec.PodGroup)
+	})
+
+	t.Run("member PodSnapshot", func(t *testing.T) {
+		group := pgGroup("a")
+		foreign := pgMemberSnapshot(group, 0)
+		foreign.UID = "foreign-snapshot"
+		foreign.OwnerReferences, foreign.Spec.PodGroup = nil, nil
+		r, recorder := makePodGroupReconciler(t, append(pgBoundGroup(group), foreign)...)
+
+		res := reconcileGroup(t, r)
+
+		assert.Equal(t, podGroupAdmissionRequeue, res.RequeueAfter)
+		assert.Nil(t, getGroup(t, r).Status.Members[0].PodSnapshot)
+		assert.Equal(t, []string{fmt.Sprintf("Warning %s member %q cannot be checkpointed: PodSnapshot %q belongs to something else",
+			snapshotv1alpha1.ReasonPodSnapshotNameConflict, "a", foreign.Name)}, drainEvents(recorder))
+
+		require.NoError(t, r.Delete(t.Context(), foreign))
+		reconcileGroup(t, r)
+
+		snaps := listMemberPodSnapshots(t, r)
+		require.Len(t, snaps, 1)
+		assert.Equal(t, foreign.Name, snaps[0].Name)
+		assert.NotEqual(t, foreign.UID, snaps[0].UID)
+		assert.True(t, metav1.IsControlledBy(&snaps[0], group))
+		assert.Equal(t, group.Status.Members[0].SourcePod.UID, snaps[0].Spec.Source.PodRef.UID)
+	})
 }
 
 func TestPodGroupSnapshotReconciler_BindingsRequireRecordedChild(t *testing.T) {
