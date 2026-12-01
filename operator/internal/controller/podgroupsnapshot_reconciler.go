@@ -347,7 +347,7 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
 		return false, fmt.Errorf("create PodSnapshot %q: %w", desired.Name, err)
 	}
 	existing := &snapshotv1alpha1.PodSnapshot{}
-	if getErr := r.Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
+	if getErr := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(desired), existing); getErr != nil {
 		return false, fmt.Errorf("PodSnapshot %q already exists but cannot be read yet, requeueing: %w", desired.Name, getErr)
 	}
 	if !isMemberPodSnapshot(group, rank, record, sourcePod, existing) {
@@ -529,7 +529,10 @@ func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, gro
 	}
 	err := r.Delete(ctx, record, client.Preconditions{UID: &record.UID})
 	if ref != nil && apierrors.IsConflict(err) {
-		return nil
+		// Check whether the conflict was a failed UID precondition.
+		if current, readErr := readGroupContent(ctx, r.NonCacheReadClient, group); readErr != nil || current == nil {
+			return readErr
+		}
 	}
 	if err := client.IgnoreNotFound(err); err != nil {
 		return fmt.Errorf("delete PodGroupSnapshotContent %q: %w", record.Name, err)

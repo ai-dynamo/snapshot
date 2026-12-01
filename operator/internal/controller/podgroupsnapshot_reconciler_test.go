@@ -789,6 +789,8 @@ func TestPodGroupSnapshotReconciler_KeepsTheReadErrorAfterANameRace(t *testing.T
 		},
 	})
 
+	r.NonCacheReadClient = r.Client
+
 	_, err := r.createMemberPodSnapshot(t.Context(), group, 0, pgGroupContent(group), group.Status.Members[0].SourcePod)
 
 	require.Error(t, err)
@@ -1574,7 +1576,16 @@ func TestPodGroupSnapshotReconciler_RetriesWhenANameIsTaken(t *testing.T) {
 		foreign := pgMemberSnapshot(group, 0)
 		foreign.UID = "foreign-snapshot"
 		foreign.OwnerReferences, foreign.Spec.PodGroup = nil, nil
-		r, recorder := makePodGroupReconciler(t, append(pgBoundGroup(group), foreign)...)
+		r, recorder := makeLaggingPodGroupReconciler(t, pgBoundGroup(group), append(pgBoundGroup(group.DeepCopy()), foreign))
+		api := r.NonCacheReadClient.(client.WithWatch)
+		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
+					return api.Create(ctx, obj, opts...)
+				}
+				return c.Create(ctx, obj, opts...)
+			},
+		})
 
 		res := reconcileGroup(t, r)
 
@@ -1583,15 +1594,14 @@ func TestPodGroupSnapshotReconciler_RetriesWhenANameIsTaken(t *testing.T) {
 		assert.Equal(t, []string{fmt.Sprintf("Warning %s member %q cannot be checkpointed: PodSnapshot %q belongs to something else",
 			snapshotv1alpha1.ReasonPodSnapshotNameConflict, "a", foreign.Name)}, drainEvents(recorder))
 
-		require.NoError(t, r.Delete(t.Context(), foreign))
+		require.NoError(t, api.Delete(t.Context(), foreign))
 		reconcileGroup(t, r)
 
-		snaps := listMemberPodSnapshots(t, r)
-		require.Len(t, snaps, 1)
-		assert.Equal(t, foreign.Name, snaps[0].Name)
-		assert.NotEqual(t, foreign.UID, snaps[0].UID)
-		assert.True(t, metav1.IsControlledBy(&snaps[0], group))
-		assert.Equal(t, group.Status.Members[0].SourcePod.UID, snaps[0].Spec.Source.PodRef.UID)
+		snap := &snapshotv1alpha1.PodSnapshot{}
+		require.NoError(t, api.Get(t.Context(), client.ObjectKeyFromObject(foreign), snap))
+		assert.NotEqual(t, foreign.UID, snap.UID)
+		assert.True(t, metav1.IsControlledBy(snap, group))
+		assert.Equal(t, group.Status.Members[0].SourcePod.UID, snap.Spec.Source.PodRef.UID)
 	})
 }
 
@@ -1710,6 +1720,28 @@ func TestPodGroupSnapshotReconciler_RemovesRecordBeforeFinalizer(t *testing.T) {
 			assert.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(group), group)))
 		})
 	}
+}
+
+func TestPodGroupSnapshotReconciler_KeepsFinalizerOnRecordDeleteConflict(t *testing.T) {
+	group := pgGroup("a")
+	r, _ := makePodGroupReconciler(t, pgBoundGroup(group)...)
+	require.NoError(t, r.Delete(t.Context(), group))
+	resource := snapshotv1alpha1.GroupVersion.WithResource("podgroupsnapshotcontents").GroupResource()
+	conflict := apierrors.NewConflict(resource, group.Status.BoundGroupContentRef.Name, errors.New("delete conflict"))
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
+				return conflict
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)})
+
+	require.ErrorIs(t, err, conflict)
+	assert.Contains(t, getGroup(t, r).Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
+	assert.Equal(t, group.Status.BoundGroupContentRef.UID, getGroupContent(t, r).UID)
 }
 
 func TestPodGroupSnapshotReconciler_MapsContentToGroup(t *testing.T) {
