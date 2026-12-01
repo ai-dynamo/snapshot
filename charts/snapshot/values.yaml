@@ -373,7 +373,7 @@ config:
     # fails. 0 keeps retry opt-in, so upgrading changes no existing restore. A
     # restore pod can override it with the nvidia.com/restore-retry-limit
     # annotation.
-    retryLimit: 0
+    defaultRetryLimit: 0
     # Skip the restore compatibility check on every restore this agent handles.
     # The gate refuses a restore whose snapshot was taken somewhere the
     # target node cannot reproduce; turning it off means those restores are

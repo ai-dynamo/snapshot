@@ -186,10 +186,10 @@ type RestoreSpec struct {
 	// TimeoutSeconds bounds a destination container's restore, across all of its attempts.
 	TimeoutSeconds int `yaml:"timeoutSeconds"`
 
-	// RetryLimit is how many more attempts a destination container gets after its first restore
-	// attempt fails. Absent is read as defaultRestoreRetryLimit. A restore Pod can override it with
-	// podcontract.RestoreRetryLimitAnnotation.
-	RetryLimit *int `yaml:"retryLimit"`
+	// DefaultRetryLimit is how many more attempts a destination container gets after its first
+	// restore attempt fails. Absent is read as defaultRestoreRetryLimit. A restore Pod can override
+	// it with podcontract.RestoreRetryLimitAnnotation.
+	DefaultRetryLimit *int `yaml:"defaultRetryLimit"`
 
 	// SkipCompatCheck turns the restore compatibility gate off for every
 	// restore this agent handles. It is the per-node escape hatch, for a
@@ -199,10 +199,10 @@ type RestoreSpec struct {
 
 // ResolveRetryLimit reports the retries a restore may take, defaulting when the config omits it.
 func (c *RestoreSpec) ResolveRetryLimit() int {
-	if c.RetryLimit == nil {
+	if c.DefaultRetryLimit == nil {
 		return defaultRestoreRetryLimit
 	}
-	return *c.RetryLimit
+	return *c.DefaultRetryLimit
 }
 
 func (c *RestoreSpec) RestoreTimeout() time.Duration {
@@ -213,8 +213,8 @@ func (c *RestoreSpec) RestoreTimeout() time.Duration {
 }
 
 func (c *RestoreSpec) Validate() error {
-	if c.RetryLimit != nil && *c.RetryLimit < 0 {
-		return &ConfigError{Field: "restore.retryLimit", Message: "restore.retryLimit must not be negative"}
+	if c.DefaultRetryLimit != nil && *c.DefaultRetryLimit < 0 {
+		return &ConfigError{Field: "restore.defaultRetryLimit", Message: "restore.defaultRetryLimit must not be negative"}
 	}
 	if c.TimeoutSeconds <= 0 {
 		return &ConfigError{Field: "restore.timeoutSeconds", Message: "restore.timeoutSeconds must be greater than zero"}
