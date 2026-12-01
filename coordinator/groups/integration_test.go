@@ -127,6 +127,7 @@ func newManager(t *testing.T, modify ...func(*manager.Options)) manager.Manager 
 	opts := manager.Options{
 		Scheme:  scheme,
 		Logger:  logr.Discard(),
+		Cache:   cache.Options{ReaderFailOnMissingInformer: true},
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		// Every host runs the same controller in one process.
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
@@ -149,6 +150,32 @@ func run(t *testing.T, mgr manager.Manager) {
 		stop()
 		require.NoError(t, <-done)
 	})
+}
+
+// TestNewAttemptsRegistersGroupInformers checks that strict cache reads
+// work with NewAttempts alone, before Setup registers the controller's watches.
+func TestNewAttemptsRegistersGroupInformers(t *testing.T) {
+	ctx := within(t)
+	mgr := newManager(t)
+	_, err := NewAttempts(ctx, mgr)
+	require.NoError(t, err)
+
+	run(t, mgr)
+	groupCache := mgr.GetCache()
+	require.True(t, groupCache.WaitForCacheSync(ctx))
+
+	for _, tt := range []struct {
+		object    client.Object
+		namespace string
+	}{
+		{&v1alpha1.PodGroupSnapshot{}, "default"},
+		{&v1alpha1.PodGroupRestore{}, "default"},
+		{&v1alpha1.PodGroupSnapshotContent{}, ""},
+	} {
+		key := client.ObjectKey{Namespace: tt.namespace, Name: "absent"}
+		err := groupCache.Get(ctx, key, tt.object)
+		require.True(t, err == nil || apierrors.IsNotFound(err), "read %T: %v", tt.object, err)
+	}
 }
 
 // nodes returns n node names of the test's own.

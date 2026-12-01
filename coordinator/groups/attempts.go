@@ -71,9 +71,10 @@ type Attempts struct {
 	reader client.Reader
 }
 
-// NewAttempts registers the cache indexes the attempts are read by and returns
-// the attempts in mgr's cache. The host calls it before it starts mgr, and
-// before it builds anything that reads the attempts, such as its Authorizer.
+// NewAttempts registers the group informers and attempt indexes and returns
+// the attempts in mgr's cache. The host calls it before starting the manager
+// or building readers such as the Authorizer. Registering all three group
+// kinds lets startup wait for them to sync before reading from a strict cache.
 func NewAttempts(ctx context.Context, mgr manager.Manager) (*Attempts, error) {
 	indexer := mgr.GetFieldIndexer()
 	for _, obj := range []client.Object{&v1alpha1.PodGroupSnapshot{}, &v1alpha1.PodGroupRestore{}} {
@@ -86,7 +87,11 @@ func NewAttempts(ctx context.Context, mgr manager.Manager) (*Attempts, error) {
 	); err != nil {
 		return nil, fmt.Errorf("index the PodGroupRestores by their recorded group content: %w", err)
 	}
-	return &Attempts{reader: mgr.GetCache()}, nil
+	groupCache := mgr.GetCache()
+	if _, err := groupCache.GetInformer(ctx, &v1alpha1.PodGroupSnapshotContent{}); err != nil {
+		return nil, fmt.Errorf("register the PodGroupSnapshotContent informer: %w", err)
+	}
+	return &Attempts{reader: groupCache}, nil
 }
 
 // MemberNodes returns the node of each member of the attempt uid, by member
