@@ -94,15 +94,19 @@ func defaultStoreFromConfig(name string, cfg storage.Config) *snapshotv1alpha1.S
 	case cfg.PVC != nil:
 		store.Spec.PVC = &snapshotv1alpha1.PVCStoreSpec{ClaimName: cfg.PVC.ClaimName}
 	case cfg.S3 != nil:
-		// The store ID hashes the cleaned prefix. A prefix that cannot be
-		// cleaned is left for the API to refuse.
+		// The store ID hashes the cleaned endpoint and prefix. A value that
+		// cannot be cleaned is left for the API to refuse.
+		endpoint, err := cfg.S3.NormalizedEndpoint()
+		if err != nil {
+			endpoint = cfg.S3.Endpoint
+		}
 		prefix, err := cfg.S3.NormalizedPrefix()
 		if err != nil {
 			prefix = cfg.S3.Prefix
 		}
 		// An empty key is left to the CRD defaults.
 		s3 := &snapshotv1alpha1.S3StoreSpec{
-			Endpoint: cfg.S3.Endpoint, Region: cfg.S3.Region, Bucket: cfg.S3.Bucket, Prefix: prefix,
+			Endpoint: endpoint, Region: cfg.S3.Region, Bucket: cfg.S3.Bucket, Prefix: prefix,
 			Addressing: cfg.S3.Addressing, AllowHTTP: cfg.S3.AllowHTTP,
 		}
 		if ref := cfg.S3.CredentialsSecretRef; ref != nil && ref.Name != "" {
