@@ -18,6 +18,7 @@ use cuinterpose_protocol::{FABRIC_HANDLE_BYTES, FabricKind, Record};
 
 const FABRIC: CUmemAllocationHandleType = CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_FABRIC;
 const CONTENTS: &[u8] = b"shared through a fabric handle";
+const WRITTEN: &[u8] = b"written after the restore";
 const MEMBER_VALUES: [u32; 2] = [0x1234_5678, 0x1111_1111];
 
 /// Requires FABRIC handles and multicast on both GPUs. Scenario processes skip the check.
@@ -225,6 +226,78 @@ fn importer() {
     cuda::unmap(multicast_address, group_size);
     cu!(cuMemRelease(member));
     cu!(cuMemRelease(group));
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(memory));
+}
+
+/// Passes the memory of `creator` to `importer`, runs `checkpoint` on both once the
+/// importer has mapped it, and has each check the memory after the restore.
+fn share_memory_through(checkpoint: impl FnOnce(&process::Child, &process::Child)) {
+    let creator = spawn("creator");
+    let importer = spawn("importer");
+    importer.send(&creator.recv::<(Vec<u8>, usize)>());
+    assert_eq!(importer.recv::<String>(), "mapped");
+    checkpoint(&creator, &importer);
+    // The importer writes, and the creator reads what it wrote.
+    for child in [&importer, &creator] {
+        child.command(&"restored");
+    }
+    for child in [importer, creator] {
+        child.send(&"stop");
+        child.wait();
+    }
+}
+
+/// Creates FABRIC memory on `device`, and after the restore reads what the importer
+/// wrote to it.
+fn memory_creator(device: i32) {
+    cu!(cuInit(0));
+    cuda::make_primary_current(device);
+    let properties = memory_properties(device);
+    let (memory, address, size) = cuda::create_mapped(&properties, None);
+    cuda::write_bytes(address, CONTENTS);
+    channel().send(&(export(memory), size));
+    expect("restored");
+    cuda::assert_bytes(address, WRITTEN, "creator after the importer's write");
+    channel().send(&"ok");
+    expect("stop");
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(memory));
+}
+
+#[test]
+fn memory_imported_before_any_context_is_current_maps_and_restores() {
+    match process::role().as_deref() {
+        Some("creator") => return memory_creator(0),
+        Some("importer") => return contextless_importer(),
+        _ => {}
+    }
+    require_fabric();
+    share_memory_through(|creator, importer| {
+        shim::checkpoint(&[creator.pid(), importer.pid()], true);
+    });
+}
+
+/// Imports the creator's memory before this process has a current context, then maps it
+/// on GPU 1.
+fn contextless_importer() {
+    cu!(cuInit(0));
+    let mut current = std::ptr::null_mut();
+    cu!(cuCtxGetCurrent(&mut current));
+    assert!(current.is_null());
+    let (bytes, size) = channel().recv::<(Vec<u8>, usize)>();
+    // The driver permits a FABRIC import without a context, so the shim must as well.
+    let memory = import(&bytes);
+    cuda::make_primary_current(1);
+    let address = cuda::map(memory, size, cuda::device(1));
+    cuda::assert_bytes(address, CONTENTS, "importer before checkpoint");
+    channel().send(&"mapped");
+    expect("restored");
+    assert_eq!(import_kinds(), [Some(FabricKind::Memory)]);
+    cuda::assert_bytes(address, CONTENTS, "importer after restore");
+    cuda::write_bytes(address, WRITTEN);
+    channel().send(&"ok");
+    expect("stop");
     cuda::unmap(address, size);
     cu!(cuMemRelease(memory));
 }
