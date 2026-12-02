@@ -67,6 +67,26 @@ The named claim must support `ReadWriteMany`. Access modes are immutable, so a
 `ReadWriteOnce` claim cannot be converted in place. Create a new RWX claim and, if
 the existing checkpoints are needed, copy them over once.
 
+### Add Claims for PVC Stores
+
+A PVC `SnapshotStore` can name the snapshot volume or a claim listed in
+`storage.pvc.claimNames`. The operator, the agent and PageBroker mount each
+listed claim at `/checkpoints/.claims/<claimName>`.
+
+To add a claim:
+
+1. Create the claim in the release namespace. It must support `ReadWriteMany`
+2. Make sure the claim is `Bound`. A claim of a storage class with
+   `volumeBindingMode: WaitForFirstConsumer` stays `Pending` until a pod uses
+   it, so bind it first, for example with a temporary pod
+3. Add the claim to `storage.pvc.claimNames` and run `helm upgrade`. The
+   operator and every agent pod restart
+
+The list is the whole set, so an upgrade repeats the claims it keeps. The chart
+fails the render when a listed claim does not exist or is not bound. When
+`storage.type` is `pvc`, it also refuses `storage.pvc.name` in the list,
+because that claim is already mounted.
+
 ### Retention
 
 When the chart creates the PVC, `helm uninstall` does not delete it, so the
