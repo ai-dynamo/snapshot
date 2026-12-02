@@ -412,13 +412,16 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 			}, group.Release)
 			captured := capturedAs("member-0", "member-0", "member-1")
 			captured.FabricPeers = tc.fabricPeers
-			base := writeGroupArtifact(t, captured)
+			base := writeGroupGPUArtifact(t, captured,
+				types.CUDAManifest{PIDs: []int{1}, SourceGPUUUIDs: []string{"GPU-source"}})
+			runtime := restoreContainerWithGPU(t, "GPU-a")
 			original := readGPUFabricFunc
 			t.Cleanup(func() { readGPUFabricFunc = original })
-			readGPUFabricFunc = func(context.Context, []string) ([]types.GPUFabric, error) {
+			readGPUFabricFunc = func(_ context.Context, gpus []string) ([]types.GPUFabric, error) {
 				if tc.fabricPeers == nil {
 					t.Error("a member that shared no GPU memory read its GPUs' NVLink fabric")
 				}
+				assert.Equal(t, []string{"GPU-a"}, gpus, "the GPUs whose NVLink fabric the member read")
 				return []types.GPUFabric{inClique("GPU-a", "cluster-a", "1")}, nil
 			}
 
@@ -431,7 +434,7 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
 			}
-			_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
+			_, err := Restore(groupTestContext(t), runtime, testr.New(t), req, mounter)
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			if tc.wantErr != "" {
@@ -1299,6 +1302,13 @@ func stubCapture(t *testing.T, capture func(*types.CheckpointManifest) (*checkpo
 // capture captured.
 func writeGroupArtifact(t *testing.T, captured *types.PodGroupManifest) string {
 	t.Helper()
+	return writeGroupGPUArtifact(t, captured, types.CUDAManifest{})
+}
+
+// writeGroupGPUArtifact is writeGroupArtifact for a member whose container
+// was captured with gpus.
+func writeGroupGPUArtifact(t *testing.T, captured *types.PodGroupManifest, gpus types.CUDAManifest) string {
+	t.Helper()
 	base := t.TempDir()
 	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
 	require.NoError(t, err)
@@ -1306,8 +1316,29 @@ func writeGroupArtifact(t *testing.T, captured *types.PodGroupManifest) string {
 	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 	manifest.PodGroup = captured
+	manifest.CUDA = gpus
 	require.NoError(t, types.WriteManifest(directory, manifest))
 	return base
+}
+
+// restoreContainerWithGPU returns a runtime whose restore container has one
+// GPU, gpu: the container's own nvidia-smi listing names it, and the host's
+// driver procfs gives its place in bus order.
+func restoreContainerWithGPU(t *testing.T, gpu string) *restoreFakeRuntime {
+	t.Helper()
+	tools := t.TempDir()
+	listing := "#!/bin/sh\necho 'GPU 0: Test GPU (UUID: " + gpu + ")'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(tools, "nsenter"), []byte(listing), 0o700))
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hostProc := t.TempDir()
+	card := filepath.Join(hostProc, "driver", "nvidia", "gpus", "0000:10:00.0")
+	require.NoError(t, os.MkdirAll(card, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(card, "information"), []byte("GPU UUID: \t "+gpu+"\n"), 0o600))
+	original := hostProcPath
+	t.Cleanup(func() { hostProcPath = original })
+	hostProcPath = hostProc
+	// Container visibility alone, so discovery needs no Kubernetes or kubelet.
+	return &restoreFakeRuntime{env: []string{"NVIDIA_VISIBLE_DEVICES=none"}}
 }
 
 // stoppingMounter stops a restore at its first mount, the first step after
