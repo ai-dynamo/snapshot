@@ -723,7 +723,7 @@ func TestRestoreInNamespaceJobFileRequirement(t *testing.T) {
 	}
 }
 
-func TestRestoreInNamespaceMapsPeerIPs(t *testing.T) {
+func TestRestoreInNamespaceRefusesAPeerOnThisPodsIPAndPeersWithoutThePeerSyncSocket(t *testing.T) {
 	checkpointDir := t.TempDir()
 	manifest := types.NewCheckpointManifest(
 		"content-uid-123", "main", types.CRIUDumpManifest{},
@@ -735,11 +735,12 @@ func TestRestoreInNamespaceMapsPeerIPs(t *testing.T) {
 	if err := types.WriteManifest(checkpointDir, manifest); err != nil {
 		t.Fatal(err)
 	}
-	sync, _, err := os.Pipe()
+	sync, writer, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer sync.Close()
+	defer writer.Close()
 	// Either stops the restore before anything runs in the namespace.
 	for _, tc := range []struct {
 		name     string
