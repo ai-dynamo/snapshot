@@ -41,6 +41,8 @@ func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 	otherVersion.Version = types.PodGroupManifestVersion + 1
 	sharedWithItself := capturedAs("worker", "leader", "worker")
 	sharedWithItself.FabricPeers = []int{1}
+	multicastWithoutMemory := capturedAs("worker", "leader", "worker")
+	multicastWithoutMemory.MulticastPeers = []int{0}
 	for _, tc := range []struct {
 		name     string
 		captured *types.PodGroupManifest
@@ -72,6 +74,12 @@ func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 			name:     "an artifact that shared GPU memory with its own member",
 			captured: sharedWithItself,
 			want:     "the artifact lists rank 1 as a member it shared GPU memory with, which is not another member's rank",
+		},
+		{
+			name:     "an artifact that shared a multicast object with a member it shared no GPU memory with",
+			captured: multicastWithoutMemory,
+			want: "the artifact lists rank 0 as a member it shared a multicast object with, " +
+				"which is not among the members it shared GPU memory with",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,19 +236,28 @@ func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
 		name string
 		// record is what the relays' leader records at inspect, or nothing
 		// if it is nil.
-		record     []byte
-		wantStep   Step
-		wantErr    string
-		wantPeers  []int
-		wantReason string
+		record        []byte
+		wantStep      Step
+		wantErr       string
+		wantPeers     []int
+		wantMulticast []int
+		wantReason    string
 	}{
 		{
-			name: "the leader records them",
-			// rmp_serde's encoding of the leader's map {0: [1], 1: [0]}.
-			record:     []byte{0x82, 0x00, 0x91, 0x01, 0x01, 0x91, 0x00},
-			wantStep:   StepDumpCRIU,
-			wantPeers:  []int{1},
-			wantReason: session.ReasonMemberFailed,
+			name:          "the leader records memory and a multicast object",
+			record:        fabricPeersOfTwo(true),
+			wantStep:      StepDumpCRIU,
+			wantPeers:     []int{1},
+			wantMulticast: []int{1},
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:          "the leader records memory alone",
+			record:        fabricPeersOfTwo(false),
+			wantStep:      StepDumpCRIU,
+			wantPeers:     []int{1},
+			wantMulticast: []int{},
+			wantReason:    session.ReasonMemberFailed,
 		},
 		{
 			name:       "the leader records nothing",
@@ -280,6 +297,7 @@ func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
 			} else {
 				require.NotNil(t, recorded, "the capture started")
 				assert.Equal(t, tc.wantPeers, recorded.FabricPeers)
+				assert.Equal(t, tc.wantMulticast, recorded.MulticastPeers)
 			}
 			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: tc.wantReason})
 		})
@@ -326,8 +344,7 @@ func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(
 			}
 			socket := serveCheckpointStaging(t, t.TempDir())
 			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
-				// rmp_serde's encoding of the leader's map {0: [1], 1: [0]}.
-				return insertThroughRelay(target.Relay, "inspect.fabric-peers", []byte{0x82, 0x00, 0x91, 0x01, 0x01, 0x91, 0x00})
+				return insertThroughRelay(target.Relay, "inspect.fabric-peers", fabricPeersOfTwo(false))
 			})
 			var prepared cuda.CuInterposeTarget
 			checkpointed := make(chan struct{})
@@ -1362,6 +1379,19 @@ func stubGPUCheckpoint(t *testing.T, prepare func(cuda.CuInterposeTarget) error,
 		checkpointed()
 		return cuda.CheckpointPhaseTimings{}, nil
 	}
+}
+
+// fabricPeersOfTwo is rmp_serde's encoding of what the relays' leader records
+// for two ranks that share memory: {0: {peers: [1], multicast: []},
+// 1: {peers: [0], multicast: []}}, or, with multicast set,
+// {0: {peers: [1], multicast: [1]}, 1: {peers: [0], multicast: [0]}}.
+func fabricPeersOfTwo(multicast bool) []byte {
+	if multicast {
+		return []byte("\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x91\x01" +
+			"\x01\x82\xa5peers\x91\x00\xa9multicast\x91\x00")
+	}
+	return []byte("\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x90" +
+		"\x01\x82\xa5peers\x91\x00\xa9multicast\x90")
 }
 
 // insertThroughRelay inserts value under key in the session's cuinterpose

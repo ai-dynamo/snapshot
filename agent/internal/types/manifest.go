@@ -46,7 +46,8 @@ const PodGroupManifestVersion = 1
 
 // PodGroupManifest is a member's part in a pod group capture: what a group
 // restore checks every member against, and builds its IP map from. It is the
-// same for every member of one capture except for MemberID and FabricPeers.
+// same for every member of one capture except for MemberID, FabricPeers and
+// MulticastPeers.
 type PodGroupManifest struct {
 	Version int `yaml:"version"`
 	// CaptureUID is the PodGroupSnapshot's UID. Every member must restore the
@@ -60,6 +61,11 @@ type PodGroupManifest struct {
 	// over NVLink with this member's, in either direction. A restore checks
 	// that their GPUs and this member's are all in one NVLink clique.
 	FabricPeers []int `yaml:"fabricPeers,omitempty"`
+	// MulticastPeers are those of FabricPeers whose Pods shared a multicast
+	// object with this member's. A restore checks that their GPUs and this
+	// member's also have a multicast clique in common. An artifact without
+	// them shared no multicast object.
+	MulticastPeers []int `yaml:"multicastPeers,omitempty"`
 }
 
 // Rank returns the rank of the artifact's own member, its index in Members, or

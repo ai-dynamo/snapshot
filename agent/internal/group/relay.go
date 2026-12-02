@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -72,34 +73,51 @@ func (r *Relay) Close() error {
 // fabricPeersKey is where the relays' leader records, in the cuinterpose
 // namespace, which relays share GPU memory over NVLink, once a capture's
 // inspect has validated the group: a MessagePack map from each relay's rank to
-// the sorted ranks of the relays it shares memory with, in either direction.
+// its FabricPeers.
 const fabricPeersKey = "inspect.fabric-peers"
 
-// FabricPeers returns the ranks of the members whose Pods share GPU memory
-// over NVLink with this member's, as the relays' leader recorded them. Call it
-// once this member's relay has inspected.
-func (m *Member) FabricPeers(ctx context.Context) ([]int, error) {
+// FabricPeers are the members whose Pods share GPU memory over NVLink with one
+// member's, in either direction, by rank and in rank order.
+type FabricPeers struct {
+	// Peers share FABRIC memory or a multicast object with the member.
+	Peers []int `msgpack:"peers"`
+	// Multicast are those of Peers that share a multicast object with the
+	// member. Their GPUs need a multicast clique in common, which the others'
+	// do not.
+	Multicast []int `msgpack:"multicast"`
+}
+
+// FabricPeers returns the members whose Pods share GPU memory over NVLink with
+// this member's, as the relays' leader recorded them. Call it once this
+// member's relay has inspected.
+func (m *Member) FabricPeers(ctx context.Context) (FabricPeers, error) {
 	value, err := m.session.CuInterpose().Get(ctx, fabricPeersKey, 0)
 	if errors.Is(err, session.ErrNotFound) {
-		return nil, fmt.Errorf("the leader of the cuInterpose relays recorded no %s, "+
+		return FabricPeers{}, fmt.Errorf("the leader of the cuInterpose relays recorded no %s, "+
 			"which a cuInterpose older than this agent leaves out", fabricPeersKey)
 	}
 	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", fabricPeersKey, err)
+		return FabricPeers{}, fmt.Errorf("read %s: %w", fabricPeersKey, err)
 	}
-	var shared map[int][]int
+	var shared map[int]FabricPeers
 	if err := msgpack.Unmarshal(value, &shared); err != nil {
-		return nil, fmt.Errorf("decode %s: %w", fabricPeersKey, err)
+		return FabricPeers{}, fmt.Errorf("decode %s: %w", fabricPeersKey, err)
 	}
 	own, ok := shared[m.Rank()]
 	if !ok {
-		return nil, fmt.Errorf("%s has no entry for rank %d", fabricPeersKey, m.Rank())
+		return FabricPeers{}, fmt.Errorf("%s has no entry for rank %d", fabricPeersKey, m.Rank())
 	}
-	for _, peer := range own {
+	for _, peer := range own.Peers {
 		// A restore reads the peers' admissions by these ranks.
 		if peer < 0 || peer >= len(m.admissions) || peer == m.Rank() || !m.admissions[peer].RunsRelay {
-			return nil, fmt.Errorf("%s lists rank %d for rank %d, which is not another relay's rank",
+			return FabricPeers{}, fmt.Errorf("%s lists rank %d for rank %d, which is not another relay's rank",
 				fabricPeersKey, peer, m.Rank())
+		}
+	}
+	for _, peer := range own.Multicast {
+		if !slices.Contains(own.Peers, peer) {
+			return FabricPeers{}, fmt.Errorf("%s lists rank %d as sharing a multicast object with rank %d, "+
+				"but not among its peers", fabricPeersKey, peer, m.Rank())
 		}
 	}
 	return own, nil
