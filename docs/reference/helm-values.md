@@ -163,7 +163,8 @@ that the operator and agents support pod groups. See
 | `podGroups.enabled`                   | `false`                                     | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
 | `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535. |
 | `coordinator.healthPort`              | `4225`                                      | Port for health probes on the coordinator Pod's IP. 1024 to 65535. |
-| `coordinator.maxMemoryBytes`          | `1073741824`                                | Shared data cap in bytes, at least `maxValueBytes` and about 8 MiB. Also bounds control storage and session count; size memory for both stores and reply buffers below.                  |
+| `coordinator.maxMemoryBytes`          | `1073741824`                                | Caps total data and control reservations separately. To start, the coordinator needs room for one member's data and a 256-member session's control bucket. Use at least 58 MiB with the other defaults. |
+| `coordinator.memberBytes`             | `2097152`                                   | Bytes each member reserves in its session's Snapshot bucket. |
 | `coordinator.maxValueBytes`           | `32505856`                                  | Largest value an agent may write, in bytes. Each concurrently reading member also needs a reply buffer, about 62 MiB at this default; see sizing below.                                                                          |
 | `coordinator.maxLibraryValueBytes`    | `4096`                                      | Largest value, in bytes, a communication library may write to a session.                                                           |
 | `coordinator.maxLibraryKeys`          | `4096`                                      | How many keys communication libraries may write to a session, deleted ones included.                                               |
@@ -203,11 +204,37 @@ Size `coordinator.resources.limits.memory` for all of these:
 The default 2 GiB limit is not a worst-case guarantee. Go's 90% soft limit helps
 with garbage collection but cannot prevent an out-of-memory kill.
 
-Each session reserves its worst-case control storage. The sum of those
-reservations cannot exceed `coordinator.maxMemoryBytes`. At the defaults, a
-256-member session reserves 8,036,589 bytes, so one coordinator can hold 133 such
-sessions at once. Smaller groups reserve less. A coordinator that cannot fit
-all unfinished attempts remains unready.
+Each session reserves data and control space when it opens. Its Snapshot bucket
+reserves the larger of `memberBytes` times the member count and the size of
+its largest stored record. A stored record includes its subject, headers, and
+framing. The library bucket reserves enough space for its key and value limits.
+The control bucket reserves file storage based on the member count.
+
+The coordinator checks that `coordinator.maxMemoryBytes` can hold the data
+reservation of a one-member session and the control bucket of a 256-member
+session in their separate stores. It refuses to start if either reservation
+cannot fit. With the other chart defaults, the minimum is 60,225,821 bytes.
+
+The smaller of the two capacities limits how many sessions a coordinator can
+open. This table shows the number of sessions at the chart defaults when all
+sessions have the same member count.
+
+| Members per session | Data capacity | Control capacity | Sessions per coordinator |
+|--------------------:|--------------:|-----------------:|-------------------------:|
+| 2                   | 17            | 16,506           | 17                       |
+| 16                  | 17            | 2,128            | 17                       |
+| 64                  | 6             | 533              | 6                        |
+| 256                 | 1             | 133              | 1                        |
+
+While capacity is full, members wait to join. The coordinator becomes ready
+while sessions wait and rechecks each attempt every five seconds. If there is
+room for a control bucket at a check, the coordinator reports `DeadlineExceeded`
+for an expired attempt. For an attempt still within its deadline, the
+coordinator reports `Refused` if its data reservation can never fit.
+
+To fit more sessions, raise `coordinator.maxMemoryBytes`. If data capacity
+limits the number of sessions, you can also reduce `coordinator.memberBytes`,
+`coordinator.maxValueBytes`, or the library limits.
 
 By default, the operator issues the coordinator's certificate under a private
 CA, and writes three resources in the release namespace:
