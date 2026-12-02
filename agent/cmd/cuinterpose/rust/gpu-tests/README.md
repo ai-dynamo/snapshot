@@ -61,6 +61,9 @@ run `build/cuinterpose-fabric-tests --test-threads=1`, or only the group tests w
 | --- | --- |
 | `memory_mapped_before_any_multicast_call_takes_its_kind_from_the_creator` | One Pod alone: FABRIC memory and a multicast object that two processes share, through a native checkpoint |
 | `multicast_object_that_a_process_only_maps_takes_its_kind_from_the_creator` | One Pod alone: a multicast object that the importer only maps |
+| `memory_imported_before_any_context_is_current_maps_and_restores` | One Pod alone: memory that the importer imports before it has a current context |
+| `memory_restored_into_a_process_with_its_gpus_renumbered_stays_on_its_creators_gpu` | One Pod alone: an importer whose native restore swaps its two GPUs |
+| `memory_imported_from_another_process_backs_a_multicast_object` | One Pod alone: whether CUDA binds imported memory to a multicast object, which the test prints, and its restore if so |
 | `memory_and_a_multicast_object_shared_by_two_pods_restore_as_a_group` | Two Pods as a group: rank 0 creates and rank 1 imports. Also a rank that is refused without its creator's rank |
 | `handle_exported_before_a_group_checkpoint_imports_the_restored_memory` | Two Pods as a group: after the restore, rank 1 imports anew the handles that rank 0 exported before the checkpoint |
 
