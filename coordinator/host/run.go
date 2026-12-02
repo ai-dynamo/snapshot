@@ -115,6 +115,7 @@ func Run(ctx context.Context, cfg Config) (err error) {
 		TLS:             &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS13},
 		Authorizer:      auth,
 		MaxBytes:        cfg.MaxBytes,
+		MemberBytes:     cfg.MemberBytes,
 		MaxValue:        cfg.MaxValue,
 		MaxLibraryValue: cfg.MaxLibraryValue,
 		MaxLibraryKeys:  cfg.MaxLibraryKeys,

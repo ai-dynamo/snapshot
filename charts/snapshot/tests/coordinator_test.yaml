@@ -87,14 +87,14 @@ tests:
     template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
-      coordinator.maxMemoryBytes: 8388608
+      coordinator.maxMemoryBytes: 67108864
     asserts:
       - equal:
           path: spec.template.spec.volumes[?(@.name == "coordinator-tmp")].emptyDir.sizeLimit
-          value: "75497472"
+          value: "134217728"
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --max-memory-bytes=8388608
+          content: --max-memory-bytes=67108864
 
   - it: gives the operator no issuer flags by default
     template: templates/operator-deployment.yaml
@@ -170,6 +170,7 @@ tests:
             - --port=4224
             - --health-port=4225
             - --max-memory-bytes=1073741824
+            - --member-bytes=2097152
             - --max-value-bytes=32505856
             - --max-library-value-bytes=4096
             - --max-library-keys=4096
@@ -590,6 +591,9 @@ tests:
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
+          content: --member-bytes=2097152
+      - contains:
+          path: spec.template.spec.containers[0].args
           content: --max-value-bytes=32505856
       - contains:
           path: spec.template.spec.containers[0].args
@@ -602,10 +606,14 @@ tests:
     template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
+      coordinator.memberBytes: 4194304
       coordinator.maxValueBytes: 67108864
       coordinator.maxLibraryValueBytes: 8192
       coordinator.maxLibraryKeys: 8192
     asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --member-bytes=4194304
       - contains:
           path: spec.template.spec.containers[0].args
           content: --max-value-bytes=67108864
@@ -1102,6 +1110,22 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "coordinator.maxMemoryBytes: Must be greater than or equal to 1"
+
+  - it: refuses a zero member reservation
+    template: templates/coordinator-daemonset.yaml
+    set:
+      coordinator.memberBytes: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "coordinator.memberBytes: Must be greater than or equal to 1"
+
+  - it: refuses a member reservation above the safe integer range
+    template: templates/coordinator-daemonset.yaml
+    set:
+      coordinator.memberBytes: 9007199254740992
+    asserts:
+      - failedTemplate:
+          errorPattern: "coordinator.memberBytes: Must be less than or equal to"
 
   - it: refuses no largest value
     template: templates/coordinator-daemonset.yaml

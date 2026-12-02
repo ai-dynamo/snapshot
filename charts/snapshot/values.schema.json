@@ -36,6 +36,11 @@
           "minimum": 1,
           "maximum": 9007199254740991
         },
+        "memberBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
         "maxValueBytes": {
           "type": "integer",
           "minimum": 1,

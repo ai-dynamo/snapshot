@@ -243,12 +243,16 @@ coordinator:
   port: 4224
   # The port on the Pod's IP for /healthz and /readyz.
   healthPort: 4225
-  # The bytes every session's data shares, at least maxValueBytes and about
-  # 8 MiB. A group's writes fail once it is full. This also bounds the control
-  # store in /tmp, a memory-backed emptyDir sized to this plus 64 MiB.
-  # Size limits.memory for both stores, reply buffers per concurrently reading
-  # member, and runtime overhead. See the sizing notes in helm-values.md.
+  # Caps total data reservations in memory and total control reservations
+  # in the file store separately. Sessions reserve both when they open.
+  # The file store uses a memory-backed /tmp sized to this cap plus 64 MiB.
+  # Size limits.memory for both stores, reply buffers, and runtime overhead.
+  # See the sizing notes in helm-values.md.
   maxMemoryBytes: 1073741824
+  # Bytes reserved in a session's Snapshot bucket for each member. The bucket
+  # reserves at least its largest stored record, including subject, headers,
+  # and framing. The library bucket reserves space for its key and value limits.
+  memberBytes: 2097152
   # The largest value, in bytes, an agent may write to a session. Each reading
   # member can buffer MaxPending(maxValueBytes), about 62 MiB at this default,
   # in addition to the data and control stores and runtime overhead.

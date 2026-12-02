@@ -58,7 +58,12 @@ func (r *reconciler) Reconcile(ctx context.Context, req request) (reconcile.Resu
 	now := r.clock.Now()
 	act, again := decide(a, r.node, h, now)
 	if act == ensure {
-		if err = r.server.Ensure(ctx, a.spec); err != nil {
+		err = r.server.Ensure(ctx, a.spec)
+		if errors.Is(err, session.ErrTooMany) {
+			logr.FromContextOrDiscard(ctx).Info("Waiting for room to open the session", "members", len(a.spec.Members))
+			return reconcile.Result{RequeueAfter: recheck}, nil
+		}
+		if err != nil {
 			return reconcile.Result{}, fmt.Errorf("%s the session: %w", act, err)
 		}
 		act, again = decide(a, r.node, held{session: true}, now)
