@@ -5,11 +5,13 @@ package executor
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,14 +19,20 @@ import (
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
 	"github.com/checkpoint-restore/go-criu/v8/crit/images/fdinfo"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/fown"
+	sk_inet "github.com/checkpoint-restore/go-criu/v8/crit/images/sk-inet"
+	sk_opts "github.com/checkpoint-restore/go-criu/v8/crit/images/sk-opts"
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
@@ -1719,4 +1727,118 @@ func TestGroupRestoreRefusesAHostNetworkPodBeforeItHoldsConnections(t *testing.T
 			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
 		})
 	}
+}
+
+// A capture with tcpClose, and so without tcpEstablished, has CRIU restore
+// every TCP socket closed. Its restore keeps no connection: it installs no
+// hold, and gives nsrestore no peers, so nsrestore's rewrite of the image
+// disconnects the sockets as it does for a Pod restored on its own. The member
+// still passes sockets-restored with the group.
+func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
+	member, peer := joinMembers(t)
+	ctx := groupTestContext(t)
+	peerEnded := make(chan error, 1)
+	go func() {
+		err := peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"})
+		for _, barrier := range []string{group.Admitted, group.SocketsRestored, group.Release} {
+			if err == nil {
+				err = peer.Barrier(ctx, barrier)
+			}
+		}
+		if err == nil {
+			err = peer.Leave(ctx)
+		}
+		peerEnded <- err
+	}()
+	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+	require.NoError(t, err)
+	manifest, err := types.ReadManifest(directory)
+	require.NoError(t, err)
+	manifest.CRIUDump.CRIU.TcpClose = true
+	require.NoError(t, types.WriteManifest(directory, manifest))
+	// The dump found an established connection to the peer, which the restore
+	// of a capture with tcpEstablished keeps.
+	staging := t.TempDir()
+	writePeerConnectionImage(t, staging, netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001"))
+	peers := criu.IPMap{netip.MustParseAddr("10.0.0.2"): netip.MustParseAddr("10.0.0.2")}
+	inImage, err := criu.PreservedConnections(staging, peers, nil)
+	require.NoError(t, err)
+	require.Len(t, inImage, 1)
+	socket := serveCheckpointStaging(t, staging)
+	// nsrestore is replaced by its post-restore hook, as in
+	// TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease. It records
+	// the connections the agent holds and what the agent passes nsrestore.
+	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+	var held []criu.TCPConnection
+	var passed []string
+	execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+		_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
+	) (*RestoreInNamespaceResult, error) {
+		held = kept.connections
+		cmd := &exec.Cmd{}
+		kept.inherit(cmd)
+		passed = cmd.Args
+		if err := awaitPeers(kept.nsrestore)(); err != nil {
+			return nil, err
+		}
+		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
+	}
+	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+	req := RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+	}
+	_, err = Restore(ctx, &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: make(chan string, 8)})
+
+	// A hold could not be installed here, so a restore that tried fails.
+	require.NoError(t, err)
+	assert.Empty(t, held, "the connections the agent holds")
+	assert.Equal(t, []string{"--peer-ips", "", "--peer-sync-fd", "3"}, passed, "what the agent passes nsrestore")
+	require.NoError(t, member.Leave(ctx))
+	require.NoError(t, <-peerEnded)
+}
+
+// writePeerConnectionImage writes in dir the image of the files a CRIU dump
+// found open: one established IPv4 TCP connection from local to remote.
+func writePeerConnectionImage(t *testing.T, dir string, local, remote netip.AddrPort) {
+	t.Helper()
+	words := func(addr netip.Addr) []uint32 {
+		address := addr.As4()
+		return []uint32{binary.LittleEndian.Uint32(address[:])}
+	}
+	socket := &fdinfo.FileEntry{
+		Type: fdinfo.FdTypes_INETSK.Enum(),
+		Id:   proto.Uint32(1),
+		Isk: &sk_inet.InetSkEntry{
+			Id:      proto.Uint32(1),
+			Ino:     proto.Uint32(101),
+			Family:  proto.Uint32(unix.AF_INET),
+			Type:    proto.Uint32(unix.SOCK_STREAM),
+			Proto:   proto.Uint32(unix.IPPROTO_TCP),
+			State:   proto.Uint32(1), // TCP_ESTABLISHED
+			SrcPort: proto.Uint32(uint32(local.Port())),
+			DstPort: proto.Uint32(uint32(remote.Port())),
+			SrcAddr: words(local.Addr()),
+			DstAddr: words(remote.Addr()),
+			Flags:   proto.Uint32(0),
+			Backlog: proto.Uint32(0),
+			Fown: &fown.FownEntry{
+				Uid: proto.Uint32(0), Euid: proto.Uint32(0), Signum: proto.Uint32(0), PidType: proto.Uint32(0), Pid: proto.Uint32(0),
+			},
+			Opts: &sk_opts.SkOptsEntry{
+				SoSndbuf: proto.Uint32(0), SoRcvbuf: proto.Uint32(0),
+				SoSndTmoSec: proto.Uint64(0), SoSndTmoUsec: proto.Uint64(0),
+				SoRcvTmoSec: proto.Uint64(0), SoRcvTmoUsec: proto.Uint64(0),
+			},
+			NsId: proto.Uint32(9),
+		},
+	}
+	file, err := os.Create(filepath.Join(dir, "files.img"))
+	require.NoError(t, err)
+	defer file.Close()
+	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}, Entries: []*crit.CriuEntry{{Message: socket}}}
+	require.NoError(t, crit.New(nil, file, "", false, false).Encode(image))
 }
