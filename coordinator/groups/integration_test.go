@@ -1035,7 +1035,8 @@ func TestRestartWithoutRoom(t *testing.T) {
 		cfg.MaxBytes, cfg.MaxValue = session.ControlBytes(session.MaxMembers), session.MaxLibraryValue
 		cfg.MemberBytes, cfg.MaxLibraryKeys = 4<<10, 8
 	})
-	h := startHost(t, here, coord)
+	logs := &logLines{}
+	h := startHost(t, here, coord, func(opts *manager.Options) { opts.Logger = logs.logger() })
 	require.Eventually(t, coord.Ready, timeout, 10*time.Millisecond)
 	held := slices.IndexFunc(groups, func(g *v1alpha1.PodGroupSnapshot) bool {
 		_, holds := coord.Ended(g.UID)
@@ -1047,6 +1048,16 @@ func TestRestartWithoutRoom(t *testing.T) {
 	// The file store has room for one control bucket only.
 	_, holds := coord.Ended(waiting.UID)
 	require.False(t, holds, "the coordinator must not hold the other session")
+
+	// Wait for a controller reconcile, which carries reconcileID. Startup
+	// can also log a capacity wait but the controller schedules the retry.
+	attemptLog := fmt.Sprintf(`"attempt"=%q`, waiting.UID)
+	require.Eventually(t, func() bool {
+		return slices.ContainsFunc(logs.all(), func(line string) bool {
+			return strings.Contains(line, "Waiting for room to open the session") &&
+				strings.Contains(line, attemptLog) && strings.Contains(line, `"reconcileID"=`)
+		})
+	}, timeout, 10*time.Millisecond, "the controller must schedule a retry before room frees")
 
 	require.NoError(t, k8s.Delete(within(t), groups[held]))
 	h.awaitHeld(t, waiting.UID, true)
