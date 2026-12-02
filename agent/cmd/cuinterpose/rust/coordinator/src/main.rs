@@ -348,8 +348,8 @@ fn run() -> Result<()> {
         let participants = collect_records(&peers, RecordRequest::Inspect)
             .context("inspect restored participants")?;
         group::verify_restored(
-            &saved,
-            &group::alone(participants),
+            saved,
+            group::alone(participants),
             &handles,
             Membership::Alone,
         )?;

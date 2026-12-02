@@ -482,29 +482,26 @@ impl HandleTable {
 }
 
 /// Check that every restored process holds the records it was checkpointed with, after
-/// replacing each recorded FABRIC handle with the one that restore exported.
+/// replacing each recorded FABRIC handle with the one that restore exported. The check
+/// ends the restore, so it takes both sets of records, and translates and sorts them in
+/// place.
 pub fn verify_restored(
-    saved: &Pods,
-    restored: &Pods,
+    mut saved: Pods,
+    restored: Pods,
     handles: &HandleTable,
     membership: Membership,
 ) -> Result<()> {
     for (rank, pod) in restored {
-        for (id, actual) in pod {
-            let process = GroupPid {
-                rank: *rank,
-                pid: *id,
-            };
+        for (pid, mut actual) in pod {
+            let process = GroupPid { rank, pid };
             let participant = format!("participant {}", name(membership, process));
-            let mut expected = saved
-                .get(rank)
-                .and_then(|saved| saved.get(id))
-                .with_context(|| format!("restored {participant} is not in the manifest"))?
-                .clone();
+            let expected = saved
+                .get_mut(&rank)
+                .and_then(|saved| saved.get_mut(&pid))
+                .with_context(|| format!("restored {participant} is not in the manifest"))?;
             expected
                 .iter_mut()
                 .for_each(|record| handles.translate(record));
-            let mut actual = actual.clone();
             actual.sort();
             expected.sort();
             ensure!(
@@ -1200,7 +1197,8 @@ mod tests {
         let mut table = HandleTable::default();
         let error = format!(
             "{:#}",
-            verify_restored(&saved, &restored, &table, Membership::Group).unwrap_err()
+            verify_restored(saved.clone(), restored.clone(), &table, Membership::Group)
+                .unwrap_err()
         );
         assert!(
             error.starts_with(
@@ -1214,12 +1212,12 @@ mod tests {
                 new: handle(2),
             }])
             .unwrap();
-        verify_restored(&saved, &restored, &table, Membership::Group).unwrap();
-        let mut extra = restored.clone();
+        verify_restored(saved.clone(), restored.clone(), &table, Membership::Group).unwrap();
+        let mut extra = restored;
         extra.get_mut(&1).unwrap().insert(2, Vec::new());
         let error = format!(
             "{:#}",
-            verify_restored(&saved, &extra, &table, Membership::Group).unwrap_err()
+            verify_restored(saved, extra, &table, Membership::Group).unwrap_err()
         );
         assert_eq!(
             error,
