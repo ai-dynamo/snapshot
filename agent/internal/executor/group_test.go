@@ -25,6 +25,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -496,6 +497,45 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonDeadlineExceeded})
 }
 
+// A session reports a barrier's release that it has recorded even to a capture
+// whose context has ended since. CRIU takes no context, so a member whose
+// capture ended as net-freeze released stops there, before its dump.
+func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
+	ctx, endCapture := context.WithCancel(groupTestContext(t))
+	defer endCapture()
+	member, peer := joinMembersOver(t, time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
+		return endsAtBarrier{Session: s, barrier: group.NetFreeze, end: endCapture}
+	})
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	requests := make(chan string, 8)
+	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	originalDump := dumpCheckpointFunc
+	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+	dumped := false
+	dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+		*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+	) error {
+		dumped = true
+		return nil
+	}
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(ctx, nil, testr.New(t), req, cfg, inspectNothing(t))
+
+	assert.False(t, dumped, "whether the member started its dump")
+	assert.Equal(t, StepGroupBarrier, StepOf(err), "%v", err)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+	// The peer passed net-freeze, which had released, and learns of the
+	// member's failure as it leaves.
+	outcome := <-peerEnded
+	assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed})
+}
+
 // The other members learn of a member's failure before its PageBroker abort,
 // which can take pageBrokerAbortTimeout.
 func TestGroupCheckpointFailsTheAttemptBeforeItReleasesTheDump(t *testing.T) {
@@ -694,19 +734,50 @@ func joinMembers(t *testing.T) (*group.Member, *group.Member) {
 // joinMembersUntil is joinMembers for an attempt with deadline.
 func joinMembersUntil(t *testing.T, deadline time.Time) (*group.Member, *group.Member) {
 	t.Helper()
+	return joinMembersOver(t, deadline, func(s coordinator.Session) coordinator.Session { return s })
+}
+
+// joinMembersOver is joinMembersUntil, with member-0 over what wrap returns
+// for its session.
+func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Session) coordinator.Session,
+) (*group.Member, *group.Member) {
+	t.Helper()
 	srv := coordinatortest.Start(t)
 	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline,
 		Members: []session.Member{{ID: "member-0", Rank: 0}, {ID: "member-1", Rank: 1}}}
 	require.NoError(t, srv.Ensure(groupTestContext(t), spec))
 	members := make([]*group.Member, 2)
 	for rank := range members {
-		m, err := group.Join(groupTestContext(t), srv.Config(spec.UID, fmt.Sprintf("member-%d", rank)))
+		id := fmt.Sprintf("member-%d", rank)
+		s, err := coordinator.Connect(groupTestContext(t), srv.Config(spec.UID, id))
 		require.NoError(t, err)
+		if rank == 0 {
+			s = wrap(s)
+		}
+		m := group.NewMember(s, string(spec.UID), id)
 		// Closes the connection, if the test has not.
 		t.Cleanup(func() { _ = m.Fail(context.Background()) })
 		members[rank] = m
 	}
 	return members[0], members[1]
+}
+
+// endsAtBarrier is a member's session that ends the member's capture, as its
+// deadline would, once barrier has released and before the wait at it
+// returns. A session returns nil from such a wait, since the release was
+// recorded.
+type endsAtBarrier struct {
+	coordinator.Session
+	barrier string
+	end     func()
+}
+
+func (s endsAtBarrier) Barrier(ctx context.Context, name string) error {
+	err := s.Session.Barrier(ctx, name)
+	if err == nil && name == s.barrier {
+		s.end()
+	}
+	return err
 }
 
 // peerOutcome is how a peer's part ended: whether it passed the admitted

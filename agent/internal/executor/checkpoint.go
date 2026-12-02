@@ -639,6 +639,14 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		}
 	}
 
+	// A barrier reports a release that was recorded even to a member whose
+	// context has ended since, and CRIU takes no context. So a member whose
+	// capture has ended stops here, before its first dump. A dump that has
+	// started runs to its end: see dumpCheckpoint.
+	if g != nil && ctx.Err() != nil {
+		return nil, failStep(StepGroupBarrier, fmt.Errorf("the capture ended before its dump started: %w", ctx.Err()))
+	}
+
 	for attempt := 0; ; attempt++ {
 		err := withDumpDirectory(dumpCheckpointFunc(ctx, criuOpts, criuSettings, data, state, checkpointDir, timings, log), checkpointDir)
 		if err == nil {
