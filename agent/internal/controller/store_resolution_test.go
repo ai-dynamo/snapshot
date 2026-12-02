@@ -11,10 +11,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -96,4 +98,20 @@ func TestClassifyCaptureFailureNamesAnUnavailableStore(t *testing.T) {
 
 	assert.Equal(t, snapshotstore.ReasonStoreUnavailable, got.reason)
 	assert.False(t, got.retryable)
+}
+
+func TestStoreUnavailableDoesNotEndRestoreInProgress(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+		Type: corev1.PodConditionType(podcontract.RestoredCondition), Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonInProgress,
+	})
+	w := makeTestController(t, pod)
+
+	requeue := w.handleRestorePreflightError(context.Background(), pod,
+		&snapshotstore.UnavailableError{Message: "the SnapshotStore objects are not read from the cluster"})
+
+	assert.True(t, requeue)
+	assert.False(t, hasPodStatusApply(w))
+	assert.Equal(t, podcontract.RestoreReasonInProgress, restoredPodCondition(pod).Reason)
+	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), snapshotstore.ReasonStoreUnavailable))
 }
