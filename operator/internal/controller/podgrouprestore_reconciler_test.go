@@ -140,7 +140,7 @@ func TestRestoreRecordsBeforeClaim(t *testing.T) {
 			require.Len(t, saved.Status.Pods, 1)
 			assert.Equal(t, snapshotv1alpha1.PodGroupRestorePod{
 				Name: pod.Name, UID: pod.UID, MemberID: "a",
-				ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+				ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 			}, saved.Status.Pods[0])
 			return c.Patch(ctx, obj, patch, opts...)
 		},
@@ -168,7 +168,7 @@ func TestRestoreRegistrationRecoversClaim(t *testing.T) {
 	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{
 		Name: pod.Name, UID: pod.UID, MemberID: "a",
-		ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+		ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 	}}
 	r, recorder := registrationReconciler(append(objs, attempt, pod)...)
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -306,7 +306,7 @@ func TestRestoreRegistrationValidatesMapping(t *testing.T) {
 				got = reconcileRegistration(t, r, attempt)
 				require.Len(t, got.Status.Pods, 1)
 				assert.True(t, got.Status.Pods[0].Claimed)
-				assert.Equal(t, []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+				assert.Equal(t, []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 					got.Status.Pods[0].ContainerMappings)
 			}
 		})
@@ -339,7 +339,7 @@ func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 	assert.Empty(t, drainEvents(recorder), "a claim conflict only requeues")
 	got := reconcileRegistration(t, r, attempt)
 	require.Len(t, got.Status.Pods, 1)
-	assert.Equal(t, []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}}, got.Status.Pods[0].ContainerMappings)
+	assert.Equal(t, []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}}, got.Status.Pods[0].ContainerMappings)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
 	assert.Equal(t, string(attempt.UID), pod.Annotations[podcontract.RestoreGroupUIDAnnotation])
 	assert.Equal(t, "main=other", pod.Annotations[podcontract.RestoreContainerMapAnnotation])
@@ -403,7 +403,7 @@ func TestRestoreRegistrationPrunesOnlyLiveLoss(t *testing.T) {
 	pod := restoreRegistrationPod(t, "a")
 	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{
-		{Name: pod.Name, UID: pod.UID, MemberID: "a", ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}}},
+		{Name: pod.Name, UID: pod.UID, MemberID: "a", ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}}},
 	}
 	r, _ := registrationReconciler(append(objs, attempt)...)
 	live, _ := registrationReconciler(append(objs, attempt, pod)...)
@@ -532,7 +532,7 @@ func TestRestoreRegistrationCap(t *testing.T) {
 		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
 		attempt.Status.Pods = append(attempt.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
 			Name: pod.Name, UID: pod.UID, MemberID: "a", Claimed: true,
-			ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		})
 		objs = append(objs, pod)
 	}

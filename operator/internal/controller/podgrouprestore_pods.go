@@ -372,7 +372,7 @@ func (r *PodGroupRestoreReconciler) observeRestorePod(
 	}
 	r.prepareClaim(restore, &out, mapping)
 	if out.blocker == nil {
-		out.entry.ContainerMappings = []snapshotv1alpha1.ContainerMapping{snapshotv1alpha1.ContainerMapping(mapping)}
+		out.entry.ContainerMappings = []snapshotv1alpha1.PodGroupRestoreContainerMapping{snapshotv1alpha1.PodGroupRestoreContainerMapping(mapping)}
 	}
 	return out, nil
 }

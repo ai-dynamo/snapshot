@@ -47,7 +47,7 @@ func formationFixtures(
 		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
 		attempt.Status.Pods = append(attempt.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
 			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true,
-			ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		})
 		agent := pgAgent(pod.Spec.NodeName, true, ptr.To("v1"))
 		objects = append(objects, pod, agent)
@@ -222,7 +222,7 @@ func TestRestoreFormationBindsOnce(t *testing.T) {
 		assert.Equal(t, snapshotv1alpha1.PodGroupRestoreMemberStatus{
 			ID: pod.Labels["member"], Phase: snapshotv1alpha1.RestorePhasePending,
 			Pod:               snapshotv1alpha1.ObjectIdentity{Name: pod.Name, UID: pod.UID},
-			ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		}, formed.Status.Members[i])
 	}
 	cond := meta.FindStatusCondition(formed.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed)
@@ -322,7 +322,7 @@ func TestRestoreFormationKeepsRecordWhenPodLookupFails(t *testing.T) {
 			attempt, objects := restoreRegistrationFixtures(t, "a")
 			entry := snapshotv1alpha1.PodGroupRestorePod{
 				Name: "restore-a", UID: "uid-a", MemberID: "a", Claimed: true,
-				ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+				ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 			}
 			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{entry}
 			if clockStarted {
@@ -740,7 +740,7 @@ func TestRestoreFormationReadySnapshotWithLaggingContent(t *testing.T) {
 			observed, err := cache.observeFormation(t.Context(), restore, false, nil)
 			require.NoError(t, err)
 			require.Len(t, observed.pods, 1)
-			assert.Equal(t, []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+			assert.Equal(t, []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 				observed.pods[0].entry.ContainerMappings)
 			require.NotNil(t, observed.pods[0].claim)
 			assert.Equal(t, string(restore.UID), observed.pods[0].claim.Annotations[podcontract.RestoreGroupUIDAnnotation])

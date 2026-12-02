@@ -40,7 +40,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 
 	entry := snapshotv1alpha1.PodGroupRestorePod{
 		Name: pod.Name, UID: pod.UID, MemberID: "a",
-		ContainerMappings: []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+		ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 	}
 	recorder := record.NewFakeRecorder(10)
 	r := &PodGroupRestoreReconciler{Client: cl, NonCacheReadClient: cl, Recorder: recorder}
