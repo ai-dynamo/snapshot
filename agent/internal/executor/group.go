@@ -103,8 +103,8 @@ func groupManifest(g *group.Member, fabricPeers group.FabricPeers) *types.PodGro
 // restores, whether it runs a cuInterpose relay and, if its Pod shared GPU
 // memory over NVLink at capture, where gpus, its restore container's GPUs, are
 // in their NVLink fabric. It reads every other member's, checks that the
-// members that shared GPU memory can share it again, and passes the admitted
-// barrier, after which the attempt commits.
+// members that shared GPU memory can share it again, as checkFabric does, and
+// passes the admitted barrier, after which the attempt commits.
 func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, manifest *types.CheckpointManifest, gpus []string) error {
 	captured := manifest.PodGroup
 	if err := checkGroupArtifact(captured, g.ID(), g.Rank(), len(g.MemberIDs())); err != nil {
@@ -128,8 +128,13 @@ func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, mani
 	if err := g.Admit(ctx, admission); err != nil {
 		return err
 	}
-	if err := checkFabric(g.Rank(), g.Admissions()); err != nil {
+	unchecked, err := checkFabric(g.Rank(), g.Admissions())
+	if err != nil {
 		return err
+	}
+	if unchecked != "" {
+		logr.FromContextOrDiscard(ctx).Info("Checked the members that shared a multicast object by their legacy "+
+			"NVLink clique alone", "reason", unchecked)
 	}
 	return g.Barrier(ctx, group.Admitted)
 }

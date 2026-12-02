@@ -4,6 +4,7 @@
 package executor
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -15,12 +16,16 @@ import (
 func TestCheckFabric(t *testing.T) {
 	const refusal = "the members that shared GPU memory over NVLink at checkpoint must be restored onto GPUs " +
 		"in one NVLink clique: "
+	logicalEndpoints := []types.FabricClique{{Type: "Unicast LE", ID: 9}, {Type: "Multicast LE", ID: 9}}
 	notReady := types.GPUFabric{UUID: "GPU-a2", ClusterUUID: "N/A", CliqueID: "N/A", State: "In Progress", Status: "N/A"}
 	for _, tc := range []struct {
 		name       string
 		admissions []group.Admission
 		// want is each rank's verdict, by rank: an error, or "" for none.
 		want []string
+		// wantUnchecked is, by rank, what each rank could not check, if any
+		// could not.
+		wantUnchecked []string
 	}{
 		{
 			name: "the GPUs are in one clique",
@@ -119,15 +124,192 @@ func TestCheckFabric(t *testing.T) {
 			admissions: []group.Admission{{}, {}},
 			want:       []string{"", ""},
 		},
+		{
+			name: "a multicast object, and a multicast clique in common",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4), inCliques("GPU-a2", 1, 4)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-b", 1, 4)),
+			},
+			want: []string{"", ""},
+		},
+		{
+			// The legacy clique ID is the same, which is all that members
+			// that shared only memory need.
+			name: "a multicast object, and no multicast clique in common",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-b", 1, 5)),
+			},
+			want: []string{
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 1's GPU GPU-b is in multicast cliques [5]",
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 1's GPU GPU-b is in multicast cliques [5]",
+			},
+		},
+		{
+			name: "memory alone, and no multicast clique in common",
+			admissions: []group.Admission{
+				sharedWith([]int{1}, inCliques("GPU-a", 1, 4)),
+				sharedWith([]int{0}, inCliques("GPU-b", 1, 5)),
+			},
+			want: []string{"", ""},
+		},
+		{
+			// nvidia-smi listed each GPU's cliques, and none is a multicast
+			// pointer clique.
+			name: "a multicast object, in a partition with no multicast teams",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-b", 1)),
+			},
+			want: []string{
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in none, rank 1's GPU GPU-b is in none",
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in none, rank 1's GPU GPU-b is in none",
+			},
+		},
+		{
+			name: "memory alone, in a partition with no multicast teams",
+			admissions: []group.Admission{
+				sharedWith([]int{1}, inCliques("GPU-a", 1)),
+				sharedWith([]int{0}, inCliques("GPU-b", 1)),
+			},
+			want: []string{"", ""},
+		},
+		{
+			// Rank 1's nvidia-smi is older than v615, so nothing says which
+			// multicast cliques its GPU is in.
+			name: "a multicast object, and a node that does not report cliques by type",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4)),
+				sharedMulticastWith([]int{0}, inClique("GPU-b", "cluster-a", "1")),
+			},
+			want: []string{"", ""},
+			wantUnchecked: []string{
+				"nvidia-smi reported no cliques by type for rank 1's GPU GPU-b",
+				"nvidia-smi reported no cliques by type for rank 1's GPU GPU-b",
+			},
+		},
+		{
+			name: "a multicast object, a node that does not report cliques by type, and another legacy clique",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4)),
+				sharedMulticastWith([]int{0}, inClique("GPU-b", "cluster-a", "2")),
+			},
+			want: []string{
+				refusal + "rank 1's GPU GPU-b is in NVLink clique 2, but rank 0's GPU GPU-a is in clique 1",
+				refusal + "rank 1's GPU GPU-b is in NVLink clique 2, but rank 0's GPU GPU-a is in clique 1",
+			},
+		},
+		{
+			// GPU-a is in two multicast cliques, and each other GPU is in
+			// one of them and in another.
+			name: "a GPU in several multicast cliques, one of them in common",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4, 6), inCliques("GPU-a2", 1, 6, 8)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-b", 1, 5, 6)),
+			},
+			want: []string{"", ""},
+		},
+		{
+			// Every GPU shares a multicast clique with every other, and no
+			// clique holds all three.
+			name: "three GPUs with a multicast clique in common only by pairs",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4, 5), inCliques("GPU-a2", 1, 5, 6)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-b", 1, 4, 6)),
+			},
+			want: []string{
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4 5], rank 0's GPU GPU-a2 is in multicast cliques [5 6], " +
+					"rank 1's GPU GPU-b is in multicast cliques [4 6]",
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4 5], rank 0's GPU GPU-a2 is in multicast cliques [5 6], " +
+					"rank 1's GPU GPU-b is in multicast cliques [4 6]",
+			},
+		},
+		{
+			// The GPUs share logical endpoint cliques, which are not what a
+			// multicast object needs.
+			name: "a multicast object, and only a logical endpoint clique in common",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, withCliques(inCliques("GPU-a", 1, 4), logicalEndpoints...)),
+				sharedMulticastWith([]int{0}, withCliques(inCliques("GPU-b", 1, 5), logicalEndpoints...)),
+			},
+			want: []string{
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 1's GPU GPU-b is in multicast cliques [5]",
+				refusal + "ranks [0 1] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 1's GPU GPU-b is in multicast cliques [5]",
+			},
+		},
+		{
+			// Rank 0 shared memory with rank 1 and a multicast object with
+			// rank 2. Rank 1's GPU, in no multicast clique, is not held to
+			// the multicast rule.
+			name: "a multicast object with one peer and memory with another",
+			admissions: []group.Admission{
+				{Fabric: &group.FabricAdmission{
+					Peers: []int{1, 2}, Multicast: []int{2}, GPUs: []types.GPUFabric{inCliques("GPU-a", 1, 4)},
+				}},
+				sharedWith([]int{0}, inCliques("GPU-b", 1)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-c", 1, 4)),
+			},
+			want: []string{"", "", ""},
+		},
+		{
+			// Rank 1 shared no multicast object, and still reaches the
+			// verdict of the two that did.
+			name: "a multicast object with one peer, in no common multicast clique, and memory with another",
+			admissions: []group.Admission{
+				{Fabric: &group.FabricAdmission{
+					Peers: []int{1, 2}, Multicast: []int{2}, GPUs: []types.GPUFabric{inCliques("GPU-a", 1, 4)},
+				}},
+				sharedWith([]int{0}, inCliques("GPU-b", 1, 4)),
+				sharedMulticastWith([]int{0}, inCliques("GPU-c", 1, 5)),
+			},
+			want: []string{
+				refusal + "ranks [0 2] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 2's GPU GPU-c is in multicast cliques [5]",
+				refusal + "ranks [0 2] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 2's GPU GPU-c is in multicast cliques [5]",
+				refusal + "ranks [0 2] shared a multicast object, and their GPUs have no multicast clique in common: " +
+					"rank 0's GPU GPU-a is in multicast cliques [4], rank 2's GPU GPU-c is in multicast cliques [5]",
+			},
+		},
+		{
+			// Ranks 0 and 1 shared one multicast object, ranks 2 and 3
+			// another, and ranks 1 and 2 memory. Each pair needs a multicast
+			// clique of its own.
+			name: "two sets that each shared a multicast object, linked by memory",
+			admissions: []group.Admission{
+				sharedMulticastWith([]int{1}, inCliques("GPU-a", 1, 4)),
+				{Fabric: &group.FabricAdmission{
+					Peers: []int{0, 2}, Multicast: []int{0}, GPUs: []types.GPUFabric{inCliques("GPU-b", 1, 4)},
+				}},
+				{Fabric: &group.FabricAdmission{
+					Peers: []int{1, 3}, Multicast: []int{3}, GPUs: []types.GPUFabric{inCliques("GPU-c", 1, 5)},
+				}},
+				sharedMulticastWith([]int{2}, inCliques("GPU-d", 1, 5)),
+			},
+			want: []string{"", "", "", ""},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for rank, want := range tc.want {
-				err := checkFabric(rank, tc.admissions)
+				unchecked, err := checkFabric(rank, tc.admissions)
 				if want == "" {
 					assert.NoError(t, err, "rank %d", rank)
 				} else {
 					assert.EqualError(t, err, want, "rank %d", rank)
 				}
+				wantUnchecked := ""
+				if tc.wantUnchecked != nil {
+					wantUnchecked = tc.wantUnchecked[rank]
+				}
+				assert.Equal(t, wantUnchecked, unchecked, "what rank %d could not check", rank)
 			}
 		})
 	}
@@ -139,7 +321,32 @@ func sharedWith(peers []int, gpus ...types.GPUFabric) group.Admission {
 	return group.Admission{Fabric: &group.FabricAdmission{Peers: peers, GPUs: gpus}}
 }
 
-// inClique is a GPU registered with its NVLink fabric, in clique of cluster.
+// sharedMulticastWith is sharedWith for a member whose Pod shared a multicast
+// object with each of peers'.
+func sharedMulticastWith(peers []int, gpus ...types.GPUFabric) group.Admission {
+	return group.Admission{Fabric: &group.FabricAdmission{Peers: peers, Multicast: peers, GPUs: gpus}}
+}
+
+// inClique is a GPU registered with its NVLink fabric, in clique of cluster,
+// as an nvidia-smi older than v615 reports it: without its cliques by type.
 func inClique(uuid, cluster, clique string) types.GPUFabric {
 	return types.GPUFabric{UUID: uuid, ClusterUUID: cluster, CliqueID: clique, State: "Completed", Status: "Success"}
+}
+
+// inCliques is a GPU of cluster-a with its cliques by type: the unicast
+// pointer clique unicast, which is also its legacy clique, and the multicast
+// pointer cliques multicast.
+func inCliques(uuid string, unicast uint32, multicast ...uint32) types.GPUFabric {
+	gpu := inClique(uuid, "cluster-a", strconv.FormatUint(uint64(unicast), 10))
+	gpu.Cliques = []types.FabricClique{{Type: "Unicast Pointer", ID: unicast}}
+	for _, clique := range multicast {
+		gpu.Cliques = append(gpu.Cliques, types.FabricClique{Type: types.FabricCliqueMulticastPointer, ID: clique})
+	}
+	return gpu
+}
+
+// withCliques is gpu with more cliques.
+func withCliques(gpu types.GPUFabric, more ...types.FabricClique) types.GPUFabric {
+	gpu.Cliques = append(gpu.Cliques, more...)
+	return gpu
 }
