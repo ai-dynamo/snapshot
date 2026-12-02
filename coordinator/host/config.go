@@ -40,14 +40,14 @@ type Config struct {
 	// certificate, tls.crt, and its key, tls.key.
 	TLSDir string
 
-	// MaxBytes, MaxValue, MaxLibraryValue and MaxLibraryKeys are the session
-	// limits of server.Config.
-	MaxBytes                  int64
+	// MaxBytes, MemberBytes, MaxValue, MaxLibraryValue and MaxLibraryKeys are
+	// the session limits of server.Config.
+	MaxBytes, MemberBytes     int64
 	MaxValue, MaxLibraryValue int
 	MaxLibraryKeys            int
 
-	// Log receives what the coordinator logs, its manager included. It is
-	// never given a key, a value, a barrier name, or a token.
+	// Log receives what the coordinator logs, its manager included. Only
+	// waiting-barrier logs name barriers. No log includes a key, value, or token.
 	Log logr.Logger
 }
 

@@ -70,7 +70,10 @@ func bindFlags(fs *flag.FlagSet) (*host.Config, *zap.Options) {
 		"The directory that holds the serving certificate, tls.crt, and its key, tls.key, "+
 			"which are served to new connections when they change. Required.")
 	fs.Int64Var(&cfg.MaxBytes, "max-memory-bytes", server.DefaultMaxBytes,
-		"The memory every session's data shares; about half the container's memory limit.")
+		"The byte limit for all session data reservations and, separately, for all control reservations. "+
+			"It must fit the data of a one-member session and the control bucket of a 256-member session.")
+	fs.Int64Var(&cfg.MemberBytes, "member-bytes", session.DefaultMemberBytes,
+		"The memory, in bytes, each member reserves in its session's Snapshot bucket.")
 	fs.IntVar(&cfg.MaxValue, "max-value-bytes", session.MaxValue,
 		"The largest value an agent may write to a session.")
 	fs.IntVar(&cfg.MaxLibraryValue, "max-library-value-bytes", session.MaxLibraryValue,

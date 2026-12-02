@@ -67,8 +67,7 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-// logLines records every line the coordinator logs, at every verbosity,
-// which never holds a key, a value, a barrier name, or a token. The test never
+// logLines records the coordinator's logs at every verbosity. The test never
 // prints them.
 type logLines struct {
 	mu    sync.Mutex
