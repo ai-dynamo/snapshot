@@ -227,6 +227,13 @@ commit-level history for each release is on its
   operator ClusterRole. Before, the SnapshotJob kept an empty status and
   repeated a `SourceJobCreateFailed` event.
 
+- A `SnapshotJob` that ran out of time could fail with reason `CaptureFailed`,
+  not `DeadlineExceeded`. When `activeDeadlineSeconds` ends, Kubernetes deletes
+  the source Pod before the Job reports the deadline, and the deletion fails
+  the checkpoint. The operator now waits for the Job's report before it sets
+  `Failed=True`. The wait ends 30 seconds after the deadline, or 30 seconds
+  after the checkpoint failed if that is later. No action on upgrade.
+
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
