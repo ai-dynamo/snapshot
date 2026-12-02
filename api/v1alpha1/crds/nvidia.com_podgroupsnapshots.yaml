@@ -439,13 +439,16 @@ spec:
                   each member's sourcePod.
                 properties:
                   name:
-                    description: Name of the object.
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
                     maxLength: 253
                     minLength: 1
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   uid:
-                    description: UID of the object.
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
                     maxLength: 128
                     minLength: 1
                     type: string
@@ -455,9 +458,9 @@ spec:
                 type: object
               checkpointedMembers:
                 description: |-
-                  CheckpointedMembers counts the members in phase Checkpointed, and
-                  TotalMembers the declared members. Both are derived in the same update
-                  as the member entries, which remain the source of truth.
+                  CheckpointedMembers counts members in phase Checkpointed. The operator
+                  writes both counts in the same update as the member entries, which
+                  remain the source of truth.
                 format: int32
                 type: integer
               conditions:
@@ -559,13 +562,16 @@ spec:
                         member.
                       properties:
                         name:
-                          description: Name of the object.
+                          description: |-
+                            Name is looked up in the referring object's namespace for namespaced
+                            objects.
                           maxLength: 253
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           type: string
                         uid:
-                          description: UID of the object.
+                          description: UID distinguishes this object from a replacement
+                            that reuses its name.
                           maxLength: 128
                           minLength: 1
                           type: string
@@ -594,7 +600,9 @@ spec:
                         the member only with that UID.
                       properties:
                         name:
-                          description: Name of the object.
+                          description: |-
+                            Name is looked up in the referring object's namespace for namespaced
+                            objects.
                           maxLength: 253
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
@@ -605,7 +613,8 @@ spec:
                           minLength: 1
                           type: string
                         uid:
-                          description: UID of the object.
+                          description: UID distinguishes this object from a replacement
+                            that reuses its name.
                           maxLength: 128
                           minLength: 1
                           type: string
@@ -646,6 +655,7 @@ spec:
                 - id
                 x-kubernetes-list-type: map
               totalMembers:
+                description: TotalMembers counts the members declared in spec.members.
                 format: int32
                 type: integer
             type: object

@@ -161,13 +161,16 @@ spec:
                         checks each back-reference before writing it.
                       properties:
                         name:
-                          description: Name of the object.
+                          description: |-
+                            Name is looked up in the referring object's namespace for namespaced
+                            objects.
                           maxLength: 253
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           type: string
                         uid:
-                          description: UID of the object.
+                          description: UID distinguishes this object from a replacement
+                            that reuses its name.
                           maxLength: 128
                           minLength: 1
                           type: string
