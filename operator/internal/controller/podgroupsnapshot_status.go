@@ -139,7 +139,7 @@ func derivePodGroupSnapshotStatus(
 	attempt := newPodGroupAttempt(&podGroupSnapshotKind, spec.DeadlineSeconds, observed.admission,
 		observed.deleting, !now.Before(observed.deadline), podGroupSnapshotMemberViews(next.Members))
 	next.TotalMembers = int32(attempt.outcomes.members)
-	next.CheckpointedMembers = int32(attempt.outcomes.members - attempt.outcomes.notDone)
+	next.CheckpointedMembers = ptr.To(int32(attempt.outcomes.members - attempt.outcomes.notDone))
 	for i := range next.Members {
 		if m := &next.Members[i]; !isCheckpointPhaseFinal(m.Phase) {
 			if cause := attempt.memberCause(m.PodSnapshot != nil); cause != nil {

@@ -884,7 +884,7 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
 	admitting := getGroup(t, r).Status
-	assert.Zero(t, admitting.CheckpointedMembers)
+	assert.Equal(t, ptr.To(int32(0)), admitting.CheckpointedMembers)
 	assert.Equal(t, int32(2), admitting.TotalMembers)
 	restartChecks("admitting")
 
@@ -900,7 +900,7 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	pgReport(t, r, "a", []metav1.Condition{pgStarted, ready}, nil)
 	reconcileGroup(t, r)
 	partial := getGroup(t, r).Status
-	assert.Equal(t, int32(1), partial.CheckpointedMembers)
+	assert.Equal(t, ptr.To(int32(1)), partial.CheckpointedMembers)
 	assert.Equal(t, int32(2), partial.TotalMembers)
 
 	pgReport(t, r, "b", []metav1.Condition{pgStarted, ready}, nil)
@@ -910,7 +910,7 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	readyCond := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionReady)
 	require.NotNil(t, readyCond)
 	assert.Equal(t, metav1.ConditionTrue, readyCond.Status)
-	assert.Equal(t, int32(2), got.Status.CheckpointedMembers)
+	assert.Equal(t, ptr.To(int32(2)), got.Status.CheckpointedMembers)
 	assert.Equal(t, int32(2), got.Status.TotalMembers)
 	record := getGroupContent(t, r)
 	contentReady := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
@@ -1061,7 +1061,7 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 		reconcileGroup(t, r)
 		got := getGroup(t, r)
 		require.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[1].Phase)
-		assert.Zero(t, got.Status.CheckpointedMembers)
+		assert.Equal(t, ptr.To(int32(0)), got.Status.CheckpointedMembers)
 		assert.Equal(t, int32(2), got.Status.TotalMembers)
 		require.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
 		require.Empty(t, drainEvents(recorder))
@@ -1102,7 +1102,7 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 		reconcileGroup(t, r)
 
 		got := getGroup(t, r)
-		assert.Equal(t, int32(1), got.Status.CheckpointedMembers)
+		assert.Equal(t, ptr.To(int32(1)), got.Status.CheckpointedMembers)
 		assert.Equal(t, int32(2), got.Status.TotalMembers)
 		failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
 		require.NotNil(t, failed)
@@ -1566,6 +1566,7 @@ func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateMember(t *testi
 	cached := pgGroup("a")
 	cached.ResourceVersion = "1"
 	cached.Status.TotalMembers = 1
+	cached.Status.CheckpointedMembers = ptr.To(int32(0))
 	cached.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
 		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhasePending),
 	}

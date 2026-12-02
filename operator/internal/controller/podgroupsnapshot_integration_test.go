@@ -71,6 +71,9 @@ func TestPodGroupSnapshotRefusalFitsInStatus(t *testing.T) {
 
 	stored := &snapshotv1alpha1.PodGroupSnapshot{}
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(group), stored))
+	assert.Equal(t, int32(len(group.Spec.Members)), stored.Status.TotalMembers)
+	require.NotNil(t, stored.Status.CheckpointedMembers)
+	assert.Zero(t, *stored.Status.CheckpointedMembers)
 	failed := meta.FindStatusCondition(stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	require.NotNil(t, failed)
 	assert.Equal(t, refusal, failed.Message, "the group's Failed condition keeps the refusal")
