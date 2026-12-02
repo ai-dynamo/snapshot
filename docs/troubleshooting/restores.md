@@ -213,6 +213,17 @@ of its processes runs, until every member has restored its sockets
 (`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
 on for the connections that had it, and lets CRIU continue.
 
+A connection is kept when it runs from the member's Pod IP at checkpoint to
+another member's. For a `hostNetwork` member that IP is its node's. A
+connection from any other address comes back closed on both ends. One that a
+`hostNetwork` member opens to a member on the Pod network is often such a
+connection, because many networks give a node another address to reach Pods
+from. The agent tells a member by its IP alone, so it also keeps a connection
+to anything else at a member's IP: another container of the member's Pod or,
+for a `hostNetwork` member, a service of its node. Such a connection comes
+back connected to the member's new IP, where nothing has its other end, and
+ends with a reset once the hold is lifted.
+
 **Likely causes:**
 
 - Another member failed, or the attempt's deadline passed before every member restored its sockets
@@ -322,7 +333,8 @@ them.
 **Likely causes:**
 
 - A file, socket or mount the process had open at checkpoint is not present in the placeholder
-- A listening port already taken
+- A listening port already taken (`Can't bind inet socket`, `Address already in use`). A `hostNetwork` Pod listens on its node's ports, so every port the workload listened on must be free on the restore Pod's node
+- A socket bound to an address that the restore Pod does not have (`Cannot assign requested address`). A restore moves the Pod's IP and no other address, so a socket that a `hostNetwork` Pod bound to another address of its node restores only on that node
 - A kernel or CRIU version that cannot recreate a resource the dump recorded
 - An AppArmor profile CRIU cannot apply
 

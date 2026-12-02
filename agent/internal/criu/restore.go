@@ -177,16 +177,27 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile string
 	criuOpts.EvasiveDevices = proto.Bool(settings.EvasiveDevices)
 	criuOpts.ForceIrmap = proto.Bool(settings.ForceIrmap)
 
-	// Skip network locking on restore. CRIU only locks the network on this
-	// path via unlock_connection_info (criu/sk-tcp.c) and, under --empty-ns
-	// net, network_lock_internal (criu/cr-restore.c:2176) — neither applies
-	// here: the net namespace is external (see dump.go) and the restore target
-	// is a fresh placeholder netns with no dump-time DROP rules in it. SKIP is
-	// therefore inert, and it keeps criu from forking iptables-restore, which
-	// the injected bundle does not carry.
+	// The agent asks CRIU to skip its network lock, but the method is not a
+	// restore's to choose: CRIU takes it from the checkpoint, where the dump
+	// recorded it (check_img_inventory in criu/image.c). So a restore unlocks
+	// with the method of its dump.
 	//
-	// A dump skips the lock only when the agent holds the container's traffic
-	// itself: see SkipNetworkLock.
+	// A dump under the agent's own hold skipped CRIU's lock (see
+	// SkipNetworkLock), and its restore unlocks nothing. Every pod group
+	// member is dumped so, and so is a hostNetwork Pod that keeps its TCP
+	// connections. For a hostNetwork Pod this is what keeps CRIU out of the
+	// node's firewall. Its checkpoint has no network namespace, since a dump
+	// takes one only when it is not CRIU's own, and the agent's is the node's.
+	// CRIU then restores no interface, route or firewall rule, leaves the
+	// restored processes in the namespace nsrestore is in, and, with any
+	// other method, runs iptables there for every restored TCP connection
+	// (unlock_connection_info in criu/sk-tcp.c).
+	//
+	// Any other dump used CRIU's own lock. It is of a Pod with a network
+	// namespace of its own, which the dump marks external (see dump.go), and
+	// its restore unlocks with that method in the restore Pod's namespace,
+	// which has no dump-time DROP rules in it. Or it is of a hostNetwork Pod
+	// that keeps no TCP connection, whose restore has none to unlock.
 	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
 
 	if cgroupRoot != "" && shouldSetCgroupRoot(criuOpts.GetManageCgroupsMode()) {
