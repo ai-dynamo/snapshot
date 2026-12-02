@@ -21,6 +21,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -130,6 +131,19 @@ type RestoreRequest struct {
 	PageBrokerControlSocketPath string
 	PageBrokerRestoreMode       string
 
+	// Group, for a member of a pod group, runs the restore as the member's part
+	// in the group's restore. Nil for a Pod restored on its own. The caller joins
+	// the group and leaves it once the restore has succeeded. A failed restore
+	// fails the attempt for every member.
+	Group *group.Member
+
+	// RecordMemberStarted, for a member of a pod group, is called once the
+	// attempt has committed, right after the admitted barrier and before the
+	// member's first irreversible step, so the caller can record that the
+	// member started. An error fails the attempt: the barrier has passed, so
+	// with session.ReasonMemberFailed. Nil records nothing.
+	RecordMemberStarted func(context.Context) error
+
 	// PublishedArtifact, when set, switches restore to the artifact-addressed
 	// RPCs; read from the content's recorded status, never reconstructed here.
 	PublishedArtifact *pagebroker.PublishedArtifact
@@ -237,6 +251,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 		retErr = errors.Join(retErr, cleanupErr)
 	}()
+	// Deferred after the cleanup, so it runs first: the other members learn of
+	// the failure without waiting for this member's cleanup, whose PageBroker
+	// abort alone can take pageBrokerAbortTimeout. A restore that only fails
+	// its cleanup has released its member, and its cleanup's errors join
+	// retErr only after this has run.
+	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
 
 	restoreStart := time.Now()
 	log.Info("=== Starting external restore ===",
@@ -292,6 +312,21 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		gpuContext, err = pagebroker.NewGPUContext(manifest.CUDA.PIDs, snap.TargetGPUUUIDs, snap.CUDADeviceMap)
 		if err != nil {
 			return RestoreResult{}, failStep(StepBuildGPUContext, err)
+		}
+	}
+	// groupDuration is the time spent in the pod group's admission and
+	// barriers, mostly waiting for the other members.
+	var groupDuration time.Duration
+	if req.Group != nil {
+		// Every check above only read the artifact and the placeholder, so a
+		// refusal leaves the placeholder as Snapshot found it.
+		admitStart := time.Now()
+		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest.PodGroup); err != nil {
+			return RestoreResult{}, failStep(StepAdmitGroup, err)
+		}
+		groupDuration = time.Since(admitStart)
+		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
+			return RestoreResult{}, failStep(StepRecordGroupStart, err)
 		}
 	}
 
@@ -387,6 +422,14 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if err := validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log); err != nil {
 		return RestoreResult{}, failStep(StepValidateRestored, err)
 	}
+	if req.Group != nil {
+		// No member is released before every member is reconstructed.
+		releaseStart := time.Now()
+		if err := req.Group.Barrier(ctx, group.Release); err != nil {
+			return RestoreResult{}, failStep(StepGroupBarrier, err)
+		}
+		groupDuration += time.Since(releaseStart)
+	}
 
 	// Restored processes still need these paths for lazy core loading and
 	// LD_PRELOAD in later child processes. Only temporary restore mounts go away.
@@ -407,20 +450,25 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		result.CRIUPrepareDuration,
 		result.CRIURestoreDuration,
 		result.CUDARestoreDuration,
+		groupDuration,
 	)
+	phases := map[string]string{
+		"pagebroker_stage":  pageBrokerStageDuration.String(),
+		"pagebroker_mount":  pageBrokerMountDuration.String(),
+		"pagebroker_commit": pageBrokerCommitDuration.String(),
+		"gpu_device_map":    gpuDeviceMapDuration.String(),
+		"overlay_capture":   result.OverlayCaptureDuration.String(),
+		"criu_prepare":      result.CRIUPrepareDuration.String(),
+		"criu_restore":      result.CRIURestoreDuration.String(),
+		"cuda_restore":      result.CUDARestoreDuration.String(),
+		"unaccounted":       unaccounted.String(),
+	}
+	if req.Group != nil {
+		phases["group"] = groupDuration.String()
+	}
 	summary := map[string]any{
 		"duration": wall.String(),
-		"phases": map[string]string{
-			"pagebroker_stage":  pageBrokerStageDuration.String(),
-			"pagebroker_mount":  pageBrokerMountDuration.String(),
-			"pagebroker_commit": pageBrokerCommitDuration.String(),
-			"gpu_device_map":    gpuDeviceMapDuration.String(),
-			"overlay_capture":   result.OverlayCaptureDuration.String(),
-			"criu_prepare":      result.CRIUPrepareDuration.String(),
-			"criu_restore":      result.CRIURestoreDuration.String(),
-			"cuda_restore":      result.CUDARestoreDuration.String(),
-			"unaccounted":       unaccounted.String(),
-		},
+		"phases":   phases,
 	}
 	if !req.StartedAt.IsZero() {
 		summary["started_to_complete"] = time.Since(req.StartedAt).String()
@@ -510,6 +558,12 @@ func validateRestoreManifest(req RestoreRequest, manifest *types.CheckpointManif
 			req.ContentUID,
 			req.ArtifactContainerName,
 		)
+	}
+	// The member's connections to the other members, and the memory it shares
+	// with them, restore only with the group.
+	if manifest.PodGroup != nil && req.Group == nil {
+		return fmt.Errorf("the checkpoint is member %s of pod group capture %s, and restores only with its group",
+			manifest.PodGroup.MemberID, manifest.PodGroup.CaptureUID)
 	}
 	return nil
 }
