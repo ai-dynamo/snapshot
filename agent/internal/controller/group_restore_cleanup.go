@@ -16,6 +16,7 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -36,7 +37,9 @@ func groupDestinationEndReason(restore *snapshotv1alpha1.PodGroupRestore, member
 // endGroupDestination serves failed attempts, formed attempts' extra Pods and
 // orphaned claims. It reports whether the destination was released and
 // whether cleanup needs retrying.
-func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logger, pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRestore, claim ktypes.UID, reason, message string) (released, retry bool) {
+func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logger, pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRestore,
+	member *restoreMember, claim ktypes.UID, reason, message string,
+) (released, retry bool) {
 	live, err := w.readClaimedGroupPod(ctx, pod, claim)
 	if err != nil {
 		log.Error(err, "Cannot confirm the Pod's restore claim; checking again")
@@ -45,15 +48,24 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if live == nil {
 		return false, false
 	}
+	if isRestoreSucceeded(live) {
+		return true, false
+	}
 
 	outcome := failedOutcome(nil, live, reason, errors.New(message))
-	outcome.destinationEnded = true
+	outcome.skipDestinationCleanup = true
 	destination := groupDestinationToEnd(live, restore)
 	if destination == "" {
 		outcome.message += "; cannot identify a single restore destination"
 		return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
 	containerID := w.groupDestinationContainerID(live, destination)
+	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
+		if isRestoreTerminal(live) {
+			return false, w.handleTerminalRestorePod(ctx, live)
+		}
+		return false, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
+	}
 	terminated := containerID == "" && groupDestinationTerminated(live, destination)
 	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: containerID, log: log}
 	var pid int
@@ -97,8 +109,12 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if live == nil {
 		return false, false
 	}
+	if isRestoreSucceeded(live) {
+		return true, false
+	}
 	currentID := w.groupDestinationContainerID(live, destination)
-	if currentID != containerID || (currentID == "" && groupDestinationTerminated(live, destination)) != terminated {
+	if currentID != containerID || (currentID == "" && groupDestinationTerminated(live, destination)) != terminated ||
+		checkGroupCleanupContainer(live, member, currentID) != nil {
 		return false, true
 	}
 	if !terminated {
@@ -113,6 +129,19 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		}
 	}
 	return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
+}
+
+// checkGroupCleanupContainer checks both the Pod status and the container
+// chosen for cleanup, which can also come from NRI.
+func checkGroupCleanupContainer(pod *corev1.Pod, member *restoreMember, containerID string) error {
+	pin := pinnedContainer(member)
+	if err := targetstatus.CheckContainer(pod, pin); err != nil {
+		return err
+	}
+	if pin != nil && containerID != "" && containerID != snapshotruntime.StripCRIScheme(pin.ContainerID) {
+		return fmt.Errorf("destination %q has ID %s, expected %s: %w", pin.Name, containerID, pin.ContainerID, targetstatus.ErrContainerChanged)
+	}
+	return nil
 }
 
 // readClaimedGroupPod verifies that the same Pod on this node still

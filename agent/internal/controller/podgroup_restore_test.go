@@ -1105,6 +1105,115 @@ func TestGroupRestoreStopsDiscoveringTheCoordinatorWhenItsAttemptFails(t *testin
 		podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition).Reason)
 }
 
+func TestGroupRestoreStopsWhenTheContainerChangesBetweenStartReports(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := rg.pods[0]
+	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+	restoring := false
+	w, k, s := groupRestoreController(t, srv, rg,
+		func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+			if err := req.Committed(ctx); err != nil {
+				return executor.RestoreResult{}, err
+			}
+			restoring = true
+			return executor.RestoreResult{PlaceholderHostPID: 7, RestoredPID: 42}, nil
+		})
+	clientset := w.clientset.(*fake.Clientset)
+	resource := corev1.SchemeGroupVersion.WithResource("pods")
+	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		patch := action.(clientgotesting.PatchAction)
+		if !strings.Contains(string(patch.GetPatch()), podcontract.RestoreReasonInProgress) {
+			return false, nil, nil
+		}
+		obj, err := clientset.Tracker().Get(resource, pod.Namespace, pod.Name)
+		require.NoError(t, err)
+		current := obj.(*corev1.Pod)
+		require.True(t, restoreStarted(current))
+		current.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+		require.NoError(t, clientset.Tracker().Update(resource, current, pod.Namespace))
+		return true, nil, apierrors.NewConflict(resource.GroupResource(), pod.Name, errors.New("container changed"))
+	})
+
+	assert.False(t, serveTarget(t, w, pod))
+	assert.False(t, restoring)
+	restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+	require.NotNil(t, restored)
+	assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+	assert.Contains(t, restored.Message, "pinned restore container was replaced")
+
+	failRestoreAttempt(rg)
+	require.NoError(t, w.podGroups.restores.Update(mustUnstructured(t, rg.restore)))
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Empty(t, k.list())
+	assert.Empty(t, s.written)
+
+	// An agent restart discards the saved outcome. The pin still prevents
+	// the failed attempt from touching the replacement.
+	rg.pods[0] = readTarget(t, w, pod)
+	restarted, kills, markers := groupRestoreController(t, nil, rg, nil)
+	assert.False(t, serveTarget(t, restarted, rg.pods[0]))
+	assert.Equal(t, restored.Message, podCondition(t, restarted, pod.Name, podcontract.RestoredCondition).Message)
+	assert.Empty(t, kills.list())
+	assert.Empty(t, markers.written)
+}
+
+func TestGroupRestoreRetriesSuccessAfterTheContainerChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		published bool
+		want      corev1.ConditionStatus
+	}{
+		{name: "the first write did not land", want: corev1.ConditionFalse},
+		{name: "the first write landed and the response was lost", published: true, want: corev1.ConditionTrue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			w, k, s := groupRestoreController(t, nil, rg, nil)
+			ctx := within(t)
+			clientset := w.clientset.(*fake.Clientset)
+			successWrites := 0
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				patch := action.(clientgotesting.PatchAction)
+				if !strings.Contains(string(patch.GetPatch()), podcontract.RestoreReasonSucceeded) {
+					return false, nil, nil
+				}
+				successWrites++
+				if tc.published {
+					current := pod.DeepCopy()
+					current.Status.Conditions[1] = corev1.PodCondition{
+						Type: podcontract.RestoredCondition, Status: corev1.ConditionTrue, Reason: podcontract.RestoreReasonSucceeded,
+					}
+					require.NoError(t, clientset.Tracker().Update(corev1.SchemeGroupVersion.WithResource("pods"), current, pod.Namespace))
+				}
+				return true, nil, errors.New("the status response was lost")
+			})
+			member := restoreMemberOf(rg.restore, pod.UID)
+			require.ErrorContains(t, w.finishGroupRestore(ctx, w.log, pod, succeededOutcome(member, pod, "Restored member")),
+				"the status response was lost")
+			pods := clientset.CoreV1().Pods(pod.Namespace)
+			current, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			current.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+			_, err = pods.UpdateStatus(ctx, current, metav1.UpdateOptions{})
+			require.NoError(t, err)
+
+			assert.False(t, serveTarget(t, w, pod))
+			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			assert.Equal(t, tc.want, restored.Status)
+			if !tc.published {
+				assert.Contains(t, restored.Message, "pinned restore container was replaced")
+			}
+			assert.Equal(t, 1, successWrites, "the agent must not send success to a replacement")
+			assert.True(t, w.restoreHandled(pod))
+			assert.Empty(t, k.list())
+			assert.Empty(t, s.written)
+		})
+	}
+}
+
 func TestGroupRestoreDoesNotReleaseAfterItsDeadline(t *testing.T) {
 	rg := newRestoreGroup(t)
 	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
@@ -1610,6 +1719,22 @@ type roundTrip func(*http.Request) (*http.Response, error)
 
 func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+func TestGroupRestoreRecoveryRetriesIfThePinnedContainerIsStillRunning(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := rg.pods[0]
+	markStarted(pod)
+	w, k, _ := groupRestoreController(t, nil, rg, nil)
+	w.runtime.(*fakeRuntime).resolveContainerPID = 0
+	w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) {
+		t.Error("must wait for the runtime while the pinned container is running")
+		return nil, nil
+	}
+
+	assert.True(t, serveTarget(t, w, pod))
+	assert.Equal(t, podcontract.RestoreReasonInProgress, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+	assert.Empty(t, k.list())
+}
+
 func TestGroupRestoreRecoveryReadsReleaseProofAfterTheContainerExits(t *testing.T) {
 	rg := newRestoreGroup(t)
 	pod := rg.pods[0]
@@ -1634,6 +1759,7 @@ func TestGroupRestoreRecoveryReadsReleaseProofAfterTheContainerExits(t *testing.
 func TestGroupRestoreRecoveryTrustsOnlyThePinnedContainer(t *testing.T) {
 	rg := newRestoreGroup(t)
 	markStarted(rg.pods[0])
+	cached := rg.pods[0].DeepCopy()
 	// The kubelet restarted the container after the release. The control
 	// volume is an emptyDir, so the old restore-complete is still there.
 	rg.pods[0].Status.ContainerStatuses[0].ContainerID = "containerd://replacement-container"
@@ -1641,7 +1767,7 @@ func TestGroupRestoreRecoveryTrustsOnlyThePinnedContainer(t *testing.T) {
 	w, k, s := groupRestoreController(t, nil, rg, restoreFn.fn)
 	s.complete = true
 
-	assert.False(t, serveTarget(t, w, rg.pods[0]))
+	assert.False(t, w.processGroupRestorePod(within(t), cached))
 
 	restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
 	require.NotNil(t, restored)

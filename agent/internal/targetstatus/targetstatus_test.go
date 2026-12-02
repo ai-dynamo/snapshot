@@ -80,10 +80,10 @@ func TestConfigurationCarriesTheGroupsReasonForward(t *testing.T) {
 func TestApplyRefusesToWithdrawTheRecord(t *testing.T) {
 	client := fake.NewClientset()
 	pod := targetPod()
-	_, err := Apply(context.Background(), client, pod, pod.UID, "", StartedFieldManager,
+	_, err := Apply(context.Background(), client, pod, pod.UID, "", StartedFieldManager, nil,
 		corev1.PodCondition{Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionUnknown})
 	require.ErrorContains(t, err, "never set to Unknown")
-	_, err = Apply(context.Background(), client, pod, pod.UID, "", RestoreFieldManager,
+	_, err = Apply(context.Background(), client, pod, pod.UID, "", RestoreFieldManager, nil,
 		corev1.PodCondition{Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue})
 	require.ErrorContains(t, err, "written only by "+StartedFieldManager)
 	assert.Empty(t, client.Actions(), "a refused write reaches no API server")
@@ -92,7 +92,7 @@ func TestApplyRefusesToWithdrawTheRecord(t *testing.T) {
 func TestApplyRefusesAnotherPod(t *testing.T) {
 	client := fake.NewClientset()
 	pod := targetPod()
-	_, err := Apply(context.Background(), client, pod, "pinned-uid", "", RestoreFieldManager,
+	_, err := Apply(context.Background(), client, pod, "pinned-uid", "", RestoreFieldManager, nil,
 		corev1.PodCondition{Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse})
 	require.ErrorIs(t, err, ErrReplaced)
 	assert.Empty(t, client.Actions())

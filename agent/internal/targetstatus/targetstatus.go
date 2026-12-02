@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // The field managers of the agent's conditions on a restore Pod.
@@ -57,11 +58,17 @@ var ErrReplaced = errors.New("the restore Pod was replaced")
 // ErrClaimChanged reports that the Pod no longer carries the attempt's claim.
 var ErrClaimChanged = errors.New("the restore Pod's claim changed")
 
+// ErrContainerChanged reports that the Pod shows a different destination
+// container from the one the restore pinned.
+var ErrContainerChanged = errors.New("the pinned restore container was replaced")
+
 // Apply writes conditions on the status of pod, as manager, fenced on uid: the
 // Pod's pinned UID, or, before the operator pins the member, the UID of the Pod
 // the agent read. An empty attempt expects an unclaimed Pod. Apply checks
 // the expected claim and Pod UID again after a conflict. A change to an
 // unclaimed Pod's annotations or labels requires a new report.
+// When expected is set, each read used for the apply must not show a different
+// ID for the destination container.
 //
 // A condition keeps its lastTransitionTime while its status does not change.
 // Apply refuses to write nvidia.com/RestoreStarted with any status but True,
@@ -72,7 +79,9 @@ var ErrClaimChanged = errors.New("the restore Pod's claim changed")
 //
 // It reports ErrReplaced when the Pod's UID is not uid, and the API server's
 // NotFound once the Pod is gone.
-func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string, conditions ...corev1.PodCondition) (*corev1.Pod, error) {
+func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
+	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, conditions ...corev1.PodCondition,
+) (*corev1.Pod, error) {
 	if err := validate(manager, conditions); err != nil {
 		return nil, err
 	}
@@ -87,6 +96,9 @@ func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 		if attempt == "" && (!maps.Equal(pod.Annotations, current.Annotations) || !maps.Equal(pod.Labels, current.Labels)) {
 			return nil, fmt.Errorf("pod %s/%s changed its restore declaration", current.Namespace, current.Name)
 		}
+		if err := CheckContainer(current, expected); err != nil {
+			return nil, err
+		}
 		written, err := client.CoreV1().Pods(current.Namespace).ApplyStatus(ctx, configuration(current, manager, conditions),
 			metav1.ApplyOptions{FieldManager: manager, Force: true})
 		if err == nil {
@@ -100,6 +112,21 @@ func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 		}
 	}
 	return nil, fmt.Errorf("pod %s/%s: the status write conflicted %d times", pod.Namespace, pod.Name, conflictLimit)
+}
+
+// CheckContainer fails if the Pod shows a replacement for the expected
+// destination. A nil pin leaves the destination unchecked.
+func CheckContainer(pod *corev1.Pod, expected *snapshotv1alpha1.PodGroupRestoreContainerStatus) error {
+	if expected == nil {
+		return nil
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == expected.Name && status.ContainerID != "" && status.ContainerID != expected.ContainerID {
+			return fmt.Errorf("pod %s/%s shows container %q with ID %s, expected %s: %w",
+				pod.Namespace, pod.Name, status.Name, status.ContainerID, expected.ContainerID, ErrContainerChanged)
+		}
+	}
+	return nil
 }
 
 // validate refuses a write that could withdraw the start record.
