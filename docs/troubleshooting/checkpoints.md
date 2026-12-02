@@ -283,7 +283,9 @@ sockets of the container still gets through: the checkpoint records both ends
 of such a connection, and its restore would fail on data that one end could not
 send (`Can't restore not-sent send queue data`). The agent removes
 the programs once the container's processes are gone, or right after a failed
-dump of a Pod captured on its own, which CRIU has resumed.
+dump of a Pod captured on its own, which CRIU has resumed. A pod group member
+stays held after a failed dump, also while the agent repeats the dump within
+the checkpoint's retry limit.
 
 **Likely causes:**
 
