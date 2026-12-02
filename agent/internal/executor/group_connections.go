@@ -119,14 +119,13 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 	if err != nil {
 		return nil, err
 	}
+	var connections []criu.TCPConnection
 	if !manifest.CRIUDump.CRIU.TcpEstablished {
 		// CRIU restores every TCP socket of such a capture closed, so the
-		// member keeps no connection. Without peers, the agent holds none and
+		// member keeps no connection. The agent holds none, and without peers
 		// nsrestore disconnects them in the image, as for a Pod on its own.
 		peers = nil
-	}
-	connections, err := criu.PreservedConnections(checkpointPath, peers, ipMap)
-	if err != nil {
+	} else if connections, err = criu.PreservedConnections(checkpointPath, ipMap); err != nil {
 		return nil, fmt.Errorf("list the preserved connections: %w", err)
 	}
 	agent, nsrestore, err := peerSyncSocket()

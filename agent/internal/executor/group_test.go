@@ -1052,7 +1052,6 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
 			// The staged copy opens no file, so the member keeps no connection.
 			staging := t.TempDir()
-			writeEmptyFilesImage(t, staging)
 			socket := serveCheckpointStaging(t, staging)
 			// nsrestore, which runs CRIU in the placeholder, is replaced by its
 			// post-restore hook alone, on the peer sync socket. The check of the
@@ -1121,7 +1120,6 @@ func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *
 	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
 	// The staged copy opens no file, so the member keeps no connection.
 	staging := t.TempDir()
-	writeEmptyFilesImage(t, staging)
 	socket := serveCheckpointStaging(t, staging)
 	// What nsrestore writes to its stdout when the in-namespace restore fails.
 	reported := failStep(StepRestoreCUDA, errors.New("restore cuinterpose: cuinterpose coordinator: "+
@@ -1608,17 +1606,6 @@ func restoreContainerWithGPU(t *testing.T, gpu string) *restoreFakeRuntime {
 	return &restoreFakeRuntime{env: []string{"NVIDIA_VISIBLE_DEVICES=none"}}
 }
 
-// writeEmptyFilesImage writes in dir the image of the files a CRIU dump found
-// open, with none in it.
-func writeEmptyFilesImage(t *testing.T, dir string) {
-	t.Helper()
-	file, err := os.Create(filepath.Join(dir, "files.img"))
-	require.NoError(t, err)
-	defer file.Close()
-	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}}
-	require.NoError(t, crit.New(nil, file, "", false, false).Encode(image))
-}
-
 // stoppingMounter stops a restore at its first mount, the first step after
 // admission on a node without PageBroker's GPU path, with what stop returns.
 type stoppingMounter struct{ stop func() error }
@@ -1762,8 +1749,11 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	// of a capture with tcpEstablished keeps.
 	staging := t.TempDir()
 	writePeerConnectionImage(t, staging, netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001"))
-	peers := criu.IPMap{netip.MustParseAddr("10.0.0.2"): netip.MustParseAddr("10.0.0.2")}
-	inImage, err := criu.PreservedConnections(staging, peers, nil)
+	unmoved := criu.IPMap{
+		netip.MustParseAddr("10.0.0.1"): netip.MustParseAddr("10.0.0.1"),
+		netip.MustParseAddr("10.0.0.2"): netip.MustParseAddr("10.0.0.2"),
+	}
+	inImage, err := criu.PreservedConnections(staging, unmoved)
 	require.NoError(t, err)
 	require.Len(t, inImage, 1)
 	socket := serveCheckpointStaging(t, staging)

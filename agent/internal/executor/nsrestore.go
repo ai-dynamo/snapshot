@@ -133,7 +133,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
 
-	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, cudaJobFile, log)
+	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, ipMap, cudaJobFile, log)
 	if err != nil {
 		return nil, err
 	}
@@ -166,6 +166,7 @@ func executeRestore(
 	criuOpts *criurpc.CriuOpts,
 	m *types.CheckpointManifest,
 	opts RestoreOptions,
+	ipMap criu.IPMap,
 	cudaJobFile string,
 	log logr.Logger,
 ) (timings *nsrestorePhaseTimings, restoredPID int, cleanupErr error, retErr error) {
@@ -258,7 +259,7 @@ func executeRestore(
 	if err := criu.RemoveKdatCache("/"); err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove CRIU's kernel cache from the restore target: %w", err))
 	}
-	criuPID, cleanup, prepare, restore, err := runCRIURestore(criuOpts, m, opts, log)
+	criuPID, cleanup, prepare, restore, err := runCRIURestore(criuOpts, m, opts, ipMap, log)
 	if err != nil {
 		return nil, 0, nil, err
 	}
@@ -325,12 +326,14 @@ var (
 )
 
 // runCRIURestore runs the CRIU restore with the restore target's LSM visible to
-// CRIU. The LSM undo is CRIU's pre-restore hook, and runs again on return in
-// case CRIU stopped before the hook.
+// CRIU, and keeps the TCP connections between the IPs that ipMap moves. The
+// LSM undo is CRIU's pre-restore hook, and runs again on return in case CRIU
+// stopped before the hook.
 func runCRIURestore(
 	criuOpts *criurpc.CriuOpts,
 	m *types.CheckpointManifest,
 	opts RestoreOptions,
+	ipMap criu.IPMap,
 	log logr.Logger,
 ) (int32, func() error, time.Duration, time.Duration, error) {
 	hideLSM, err := exposeLSMForRestoreFunc(opts.LSMProfile, log)
@@ -342,7 +345,7 @@ func runCRIURestore(
 			log.Error(err, "failed to remove the LSM mounts for CRIU")
 		}
 	}()
-	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, opts.PeerIPs, hideLSM, opts.postRestore(), log)
+	pid, cleanup, prepare, restore, err := executeCRIURestoreFunc(criuOpts, m, opts.CheckpointPath, opts.BundleDir, ipMap, hideLSM, opts.postRestore(), log)
 	if err != nil {
 		return 0, nil, 0, 0, failStep(StepRestoreCRIU, err)
 	}

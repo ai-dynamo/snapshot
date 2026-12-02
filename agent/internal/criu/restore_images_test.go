@@ -552,27 +552,40 @@ func decodeFilesImageEntries(t *testing.T, data []byte) []*fdinfo.FileEntry {
 }
 
 func TestPrepareRestoreImageDirKeepsPeerConnections(t *testing.T) {
-	peers := IPMap{netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20")}
+	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
+	movedPod, movedPeer := netip.MustParseAddr("100.66.1.10"), netip.MustParseAddr("100.66.2.20")
 	for _, tc := range []struct {
 		name  string
-		peers IPMap
+		ipMap IPMap
 		// kept says which of the connections the restore keeps.
 		kept []bool
 	}{
-		{"group member", peers, []bool{true, true, true, false}},
-		{"Pod on its own", nil, []bool{false, false, false, false}},
+		{"group member", IPMap{pod: movedPod, peer: movedPeer}, []bool{true, true, true, false, false, false}},
+		{"Pod on its own", IPMap{pod: movedPod}, []bool{false, false, false, false, false, false}},
+		{"Pod whose IPs are not known", nil, []bool{false, false, false, false, false, false}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkpointPath := t.TempDir()
 			toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
+			// A connection to the peer from an address of the Pod that is not
+			// the Pod's IP, which the restore does not move, and one to the
+			// Pod's own IP whose other end is not in the image, as that of
+			// another container of the Pod.
+			fromOtherAddress := newTCPSocketEntry(5, 105, 40002, 6001, linuxTCPStateEstablished,
+				ipv4Words(netip.MustParseAddr("100.64.0.1")), ipv4Words(peer))
+			toOwnIP := newTCPSocketEntry(6, 106, 40003, 6001, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(pod))
+			for _, entry := range []*fdinfo.FileEntry{fromOtherAddress, toOwnIP} {
+				entry.Isk.Family = proto.Uint32(unix.AF_INET)
+				entry.Isk.V6Only = nil
+			}
 			for _, entry := range []*fdinfo.FileEntry{toPeer, toOther} {
 				entry.Isk.Opts.SoKeepalive = proto.Bool(true)
 			}
-			entries := []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther}
+			entries := []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther, fromOtherAddress, toOwnIP}
 			writeFilesImage(t, checkpointPath, entries)
 
 			mounter := &capturingFilesImageMounter{}
-			_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, tc.peers)
+			_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, tc.ipMap)
 			if err != nil {
 				t.Fatalf("prepare restore image directory: %v", err)
 			}
@@ -616,12 +629,11 @@ func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
 	toPeer.Isk.Opts.SoKeepalive = proto.Bool(true)
 	writeFilesImage(t, checkpointPath, []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther})
 
-	peers := IPMap{netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20")}
 	ipMap := IPMap{
 		netip.MustParseAddr("100.65.1.10"): netip.MustParseAddr("100.66.1.10"),
 		netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20"),
 	}
-	got, err := PreservedConnections(checkpointPath, peers, ipMap)
+	got, err := PreservedConnections(checkpointPath, ipMap)
 	if err != nil {
 		t.Fatalf("PreservedConnections: %v", err)
 	}
