@@ -470,23 +470,10 @@ func relayPastDeadline(conn net.Conn, args []string, ahead time.Duration, key, m
 	deadline := time.Unix(seconds, 0)
 	until := func(at time.Time) int64 { return max(time.Until(at)-ahead, 0).Milliseconds() }
 	ask := func(request map[string]any) (answer, error) {
-		body, err := msgpack.Marshal(request)
-		if err != nil {
+		if err := writeFrame(conn, request); err != nil {
 			return nil, err
 		}
-		if _, err := conn.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...)); err != nil {
-			return nil, err
-		}
-		var header [4]byte
-		if _, err := io.ReadFull(conn, header[:]); err != nil {
-			return nil, err
-		}
-		body = make([]byte, binary.LittleEndian.Uint32(header[:]))
-		if _, err := io.ReadFull(conn, body); err != nil {
-			return nil, err
-		}
-		var a answer
-		return a, msgpack.Unmarshal(body, &a)
+		return readFrame(conn)
 	}
 
 	got, err := ask(map[string]any{"op": "get", "id": 1, "key": key, "wait_ms": until(deadline)})
@@ -534,29 +521,47 @@ type answer map[string]any
 
 func write(t *testing.T, conn net.Conn, request map[string]any) {
 	t.Helper()
-	_, err := conn.Write(frame(t, request))
-	require.NoError(t, err)
+	require.NoError(t, writeFrame(conn, request))
 }
 
 // frame encodes request as one frame.
 func frame(t *testing.T, request map[string]any) []byte {
 	t.Helper()
-	body, err := msgpack.Marshal(request)
-	require.NoError(t, err)
-	return append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...)
+	var encoded bytes.Buffer
+	require.NoError(t, writeFrame(&encoded, request))
+	return encoded.Bytes()
 }
 
 func read(t *testing.T, conn net.Conn) answer {
 	t.Helper()
-	var header [4]byte
-	_, err := io.ReadFull(conn, header[:])
+	a, err := readFrame(conn)
 	require.NoError(t, err)
-	body := make([]byte, binary.LittleEndian.Uint32(header[:]))
-	_, err = io.ReadFull(conn, body)
-	require.NoError(t, err)
-	var a answer
-	require.NoError(t, msgpack.Unmarshal(body, &a))
 	return a
+}
+
+// writeFrame writes request as one frame, its body's length and then the
+// body, in a single write.
+func writeFrame(w io.Writer, request map[string]any) error {
+	body, err := msgpack.Marshal(request)
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...))
+	return err
+}
+
+// readFrame reads one frame, and decodes the answer it carries.
+func readFrame(r io.Reader) (answer, error) {
+	var header [4]byte
+	if _, err := io.ReadFull(r, header[:]); err != nil {
+		return nil, err
+	}
+	body := make([]byte, binary.LittleEndian.Uint32(header[:]))
+	if _, err := io.ReadFull(r, body); err != nil {
+		return nil, err
+	}
+	var a answer
+	return a, msgpack.Unmarshal(body, &a)
 }
 
 // call writes request and reads the next answer, for a request answered
