@@ -36,9 +36,8 @@ var (
 	// coordinator's largest, or a key over the client's longest.
 	ErrTooLarge = errors.New("too large")
 
-	// ErrTooMany reports that a new key would take the library bucket past its
-	// most keys, that the coordinator's memory cap, which every session shares,
-	// is reached, or that the session's control bucket is full.
+	// ErrTooMany reports that a write would exceed its bucket's byte or key
+	// limit, or that the coordinator has no room for a session's reservations.
 	ErrTooMany = errors.New("bucket full")
 
 	// ErrInvalid reports a malformed argument: a key, a name, a reason, a

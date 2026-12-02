@@ -192,6 +192,7 @@ func TestBarrierReleasedBeforeSessionEnd(t *testing.T) {
 			awaitDone(t, member)
 			require.NoError(t, member.Close())
 		}
+		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
 	}
 }
 
@@ -318,7 +319,8 @@ func TestLeave(t *testing.T) {
 func TestLeaveThatClosesTheSession(t *testing.T) {
 	h := newHarness(t)
 	for i := range 50 {
-		sessions := h.session(t, 2).connectAll(t)
+		ses := h.session(t, 2)
+		sessions := ses.connectAll(t)
 		for member, s := range sessions {
 			require.NoError(t, s.Leave(within(t)), "session %d, member %d", i, member)
 		}
@@ -327,6 +329,7 @@ func TestLeaveThatClosesTheSession(t *testing.T) {
 			require.ErrorIs(t, s.Err(), session.ErrClosed)
 			require.NoError(t, s.Close())
 		}
+		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
 	}
 }
 
@@ -531,7 +534,8 @@ func TestCloseWhileWatching(t *testing.T) {
 	h := newHarness(t)
 	for i := range 50 {
 		ctx := within(t)
-		s, err := coordinator.Connect(ctx, h.session(t, 2).config(0))
+		ses := h.session(t, 2)
+		s, err := coordinator.Connect(ctx, ses.config(0))
 		require.NoError(t, err)
 		wait := barrier(ctx, s, "never")
 		closed := make(chan error, 1)
@@ -548,20 +552,21 @@ func TestCloseWhileWatching(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("session %d: the Barrier did not return", i)
 		}
+		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
 	}
 }
 
-// TestSessionsEndAtTheMemoryCap covers a session filling the memory cap that
-// every session shares, which then cannot delete its keys either: no other
-// session's Barrier, Leave or Fail fails, every pending wait returns with the
-// reason, the coordinator records the ends it writes itself, and Shutdown
-// reports no error. The control keys are in file storage, which the memory cap
-// does not limit.
+// TestSessionsEndAtTheMemoryCap covers a session filling its data reservation.
+// Other sessions can still write, reach barriers, and end, and every pending
+// wait returns with the outcome. The control keys are in file storage.
 func TestSessionsEndAtTheMemoryCap(t *testing.T) {
-	h := newHarness(t, func(cfg *server.Config) { cfg.MaxBytes, cfg.MaxValue = 8<<20, 1<<20 })
+	h := newHarness(t, func(cfg *server.Config) {
+		cfg.MaxBytes, cfg.MaxValue, cfg.MaxLibraryKeys = 11<<20, 1<<20, 8
+		cfg.MemberBytes = 1 << 20
+	})
 	ctx := within(t)
 	// Two members of a session wait, one at a barrier and one for a key, while
-	// another session fills the cap.
+	// another session fills its own data bucket.
 	waiters := h.session(t, 3)
 	members := waiters.connectAll(t)
 	arrived := barrier(ctx, members[0], "admitted")
@@ -579,10 +584,10 @@ func TestSessionsEndAtTheMemoryCap(t *testing.T) {
 		err = store.Insert(ctx, fmt.Sprintf("fill-%d", i), make([]byte, 512<<10))
 	}
 	require.ErrorIs(t, err, session.ErrTooMany)
-	require.ErrorIs(t, store.Insert(ctx, "empty", nil), session.ErrTooMany, "not even an empty value may fit")
-	require.ErrorIs(t, store.Delete(ctx, "fill-0"), session.ErrTooMany, "a delete marker takes memory too")
+	require.ErrorContains(t, err, "maximum bytes exceeded")
+	require.NoError(t, members[2].Snapshot().Insert(ctx, "other", make([]byte, 512<<10)))
 
-	// Sessions that begin at the full cap still close once every member has
+	// Sessions with their own reservations still close once every member has
 	// left, and release a barrier.
 	closing := h.session(t, 2).connectAll(t)
 	for _, s := range closing {
@@ -619,7 +624,7 @@ func TestSessionsEndAtTheMemoryCap(t *testing.T) {
 		awaitDone(t, s)
 	}
 
-	// A session fails when the coordinator shuts down, with the cap still full.
+	// A session also fails when the coordinator shuts down.
 	last := h.session(t, 1)
 	lastMember := last.connect(t, 0)
 	require.NoError(t, h.srv.Shutdown(ctx))

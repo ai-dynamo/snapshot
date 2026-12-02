@@ -107,7 +107,9 @@ const testMaxValue = 1 << 20
 
 // withTestMaxValue configures a coordinator whose largest value is
 // testMaxValue.
-func withTestMaxValue(cfg *server.Config) { cfg.MaxValue = testMaxValue }
+func withTestMaxValue(cfg *server.Config) {
+	cfg.MaxValue, cfg.MemberBytes = testMaxValue, 3*testMaxValue
+}
 
 // start starts a coordinator, not ready yet, with a log of its own, and
 // shuts it down when the test ends.

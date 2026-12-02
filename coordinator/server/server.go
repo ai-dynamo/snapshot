@@ -118,16 +118,13 @@ type Config struct {
 	// default, so a server never runs unauthenticated by omission.
 	Authorizer Authorizer
 
-	// MaxBytes caps the memory of every session's Snapshot and library buckets
-	// together. Sessions share this memory and none reserves any, so a session
-	// that fills it makes other sessions' data writes fail with
-	// session.ErrTooMany until it is removed. It never stops a session from
-	// ending: the control keys are in file storage, which MaxBytes also bounds,
-	// for the control buckets of every session together. It defaults to
-	// DefaultMaxBytes, and must hold the control bucket of a session of
-	// session.MaxMembers. Concurrent sessions reserve their control buckets, so
-	// MaxBytes divided by session.ControlBytes(members) bounds how many sessions
-	// of that size can open.
+	// MaxBytes caps all sessions' data buckets in memory and separately caps
+	// their control buckets in file storage. Each session reserves its space
+	// when it opens, so one session reaching its own limit leaves the others
+	// unaffected. For sessions of the same size, capacity is the smaller of
+	// MaxBytes divided by their data reservation or by their control reservation.
+	// MaxBytes defaults to DefaultMaxBytes. It must hold the data reservation
+	// of a one-member session and the control bucket of session.MaxMembers.
 	//
 	// MaxBytes is not the coordinator's whole memory. The process also holds,
 	// for each connection, up to session.MaxPending(MaxValue) bytes of what
@@ -146,6 +143,11 @@ type Config struct {
 	// MaxLibraryKeys is how many keys each session's library bucket holds.
 	// It defaults to session.MaxLibraryKeys.
 	MaxLibraryKeys int
+
+	// MemberBytes is the memory each member reserves in its session's Snapshot
+	// bucket. The bucket always holds at least its largest record.
+	// MemberBytes defaults to session.DefaultMemberBytes.
+	MemberBytes int64
 
 	// Grace is how long a member whose connection closed has to connect
 	// again. It defaults to DefaultGrace.
@@ -181,26 +183,35 @@ func (cfg Config) withDefaults() (Config, error) {
 	setDefault(&cfg.MaxValue, session.MaxValue)
 	setDefault(&cfg.MaxLibraryValue, session.MaxLibraryValue)
 	setDefault(&cfg.MaxLibraryKeys, session.MaxLibraryKeys)
+	setDefault(&cfg.MemberBytes, session.DefaultMemberBytes)
 	setDefault(&cfg.Grace, DefaultGrace)
 	switch {
 	case cfg.MaxBytes < 0, cfg.MaxValue < 0, cfg.MaxLibraryValue < 0, cfg.MaxLibraryKeys < 0,
-		cfg.Grace < 0:
+		cfg.MemberBytes < 0, cfg.Grace < 0:
 		return cfg, fmt.Errorf("a coordinator's limits cannot be negative: %w", session.ErrInvalid)
 	case cfg.MaxValue > session.MaxValue:
 		return cfg, fmt.Errorf("MaxValue must not exceed %d bytes, so concurrent reads fit the client's buffer: %w",
 			session.MaxValue, session.ErrInvalid)
 	case cfg.MaxLibraryValue > cfg.MaxValue:
 		return cfg, fmt.Errorf("the library's largest value must not exceed the Snapshot's: %w", session.ErrInvalid)
-	case cfg.MaxBytes < int64(cfg.MaxValue):
-		return cfg, fmt.Errorf("MaxBytes must hold MaxValue, at least %d bytes: %w", cfg.MaxValue, session.ErrInvalid)
 	case cfg.MaxBytes < session.ControlBytes(session.MaxMembers):
 		return cfg, fmt.Errorf("MaxBytes must be at least %d bytes, the control bucket of a session of %d members: %w",
 			session.ControlBytes(session.MaxMembers), session.MaxMembers, session.ErrInvalid)
+	}
+	if _, _, fits := cfg.dataBytes(1); !fits {
+		return cfg, fmt.Errorf("MaxBytes must hold a one-member session's data reservation: %w", session.ErrInvalid)
 	}
 	if cfg.Clock == nil {
 		cfg.Clock = clock.RealClock{}
 	}
 	return cfg, nil
+}
+
+// dataBytes gives the two data reservations and whether they fit on an idle coordinator.
+func (cfg Config) dataBytes(members int) (snapshot, library int64, fits bool) {
+	snapshot, library, ok := session.DataBytes(members, cfg.MemberBytes,
+		cfg.MaxValue+valueHeadroom, cfg.MaxLibraryValue+valueHeadroom, cfg.MaxLibraryKeys)
+	return snapshot, library, ok && snapshot+library <= cfg.MaxBytes
 }
 
 // setDefault sets *v to def when it is zero.

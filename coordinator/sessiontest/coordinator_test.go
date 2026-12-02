@@ -95,6 +95,30 @@ func TestDeadline(t *testing.T) {
 	})
 }
 
+// TestConnectToARefusedSession checks that a control-only session still
+// returns usable handles that report its outcome.
+func TestConnectToARefusedSession(t *testing.T) {
+	h := newHarness(t, func(cfg *server.Config) {
+		cfg.MaxBytes, cfg.MaxValue, cfg.MaxLibraryKeys = 9<<20, 64<<10, 8
+		cfg.MemberBytes = 2 << 20
+	})
+	s := h.session(t, 5).connect(t, 0)
+	select {
+	case <-s.Done():
+	default:
+		t.Fatal("the session must be ended when Connect returns")
+	}
+	refused := &session.AbortError{Reason: session.ReasonRefused}
+	require.ErrorIs(t, s.Err(), refused)
+	for _, store := range []coordinator.Store{s.Snapshot(), s.CuInterpose(), s.Library()} {
+		require.ErrorIs(t, store.Insert(within(t), "key", nil), refused)
+		_, err := store.Get(within(t), "key", 0)
+		require.ErrorIs(t, err, refused)
+		require.ErrorIs(t, store.Delete(within(t), "key"), refused)
+	}
+	require.NoError(t, s.Close())
+}
+
 // TestGrace covers the grace period: a member that reconnects within it keeps
 // the session, one that does not fails it, even after Leave, and a session
 // that ended, or a member with another connection open, starts none.
