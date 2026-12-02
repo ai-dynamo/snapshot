@@ -801,19 +801,29 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --token-audience=snapshot-coordinator.snapshot-system
 
-  - it: gives the operator no issuer flags, with a ConfigMap trust source
+  - it: gives the operator no issuer flags with external TLS and a mixed-case server name
     template: templates/operator-deployment.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
       coordinator.tls.trust.configMapName: coordinator-trust
+      coordinator.tls.serverName: Coordinator.Example.COM
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --coordinator-tls-namespace=snapshot-system
       - notContains:
           path: spec.template.spec.containers[0].args
+          content: --coordinator-ca-secret=snapshot-coordinator-ca
+      - notContains:
+          path: spec.template.spec.containers[0].args
           content: --coordinator-tls-secret=snapshot-coordinator-tls
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --coordinator-ca-bundle=snapshot-coordinator-ca-bundle
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --coordinator-server-name=coordinator.example.com
 
   - it: grants the operator no issuer RBAC, with a ConfigMap trust source
     template: templates/coordinator-issuer-rbac.yaml

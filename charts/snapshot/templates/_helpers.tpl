@@ -401,7 +401,7 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{/* The name the coordinators' serving certificate carries, which agents
      verify. It is never resolved. */}}
 {{- define "snapshot.coordinatorServerName" -}}
-{{- .Values.coordinator.tls.serverName | default (printf "%s-coordinator.%s" (include "snapshot.fullname" .) .Release.Namespace) -}}
+{{- .Values.coordinator.tls.serverName | default (printf "%s-coordinator.%s" (include "snapshot.fullname" .) .Release.Namespace) | lower -}}
 {{- end -}}
 
 {{/* The audience of the agents' tokens, which the coordinator admits. Its own
@@ -490,10 +490,11 @@ true
 {{- fail (printf "coordinator.tls.trust.configMapName %q is the ConfigMap the operator issues: name your own ConfigMap" $tls.trust.configMapName) -}}
 {{- end -}}
 {{- if $tls.serverName -}}
-{{- if regexMatch "^[0-9]+(\\.[0-9]+){3}$" $tls.serverName -}}
+{{- $serverName := include "snapshot.coordinatorServerName" . -}}
+{{- if regexMatch "^[0-9]+(\\.[0-9]+){3}$" $serverName -}}
 {{- fail (printf "coordinator.tls.serverName %q is an IP address: agents verify a DNS name" $tls.serverName) -}}
 {{- end -}}
-{{- if or (gt (len $tls.serverName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $tls.serverName)) -}}
+{{- if or (gt (len $serverName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $serverName)) -}}
 {{- fail (printf "coordinator.tls.serverName %q is not a DNS name" $tls.serverName) -}}
 {{- end -}}
 {{- end -}}
