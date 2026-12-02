@@ -107,14 +107,21 @@ type keptConnections struct {
 // keepConnections holds the connections a restore from checkpointPath keeps for
 // g's other members, on the cgroup of the placeholder that snap describes, and
 // serves nsrestore's end of the peer sync socket until nsrestore reports its
-// restored sockets. Every member passes the sockets-restored barrier, whether
-// or not it keeps a connection.
+// restored sockets. Only a capture that kept its established connections has
+// any to keep. Every member passes the sockets-restored barrier, whether or not
+// it keeps a connection.
 func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, manifest *types.CheckpointManifest,
 	targetPodIP string, snap *types.RestoreContainerSnapshot, checkpointPath string,
 ) (*keptConnections, error) {
 	peers, ipMap, err := groupIPMaps(g, manifest, targetPodIP)
 	if err != nil {
 		return nil, err
+	}
+	if !manifest.CRIUDump.CRIU.TcpEstablished {
+		// CRIU restores every TCP socket of such a capture closed, so the
+		// member keeps no connection. Without peers, the agent holds none and
+		// nsrestore disconnects them in the image, as for a Pod on its own.
+		peers = nil
 	}
 	connections, err := criu.PreservedConnections(checkpointPath, peers, ipMap)
 	if err != nil {
