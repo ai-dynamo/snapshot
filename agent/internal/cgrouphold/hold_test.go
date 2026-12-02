@@ -6,6 +6,7 @@ package cgrouphold
 import (
 	"errors"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"unsafe"
@@ -79,6 +80,23 @@ func TestExplainRefusalNamesTheCapabilities(t *testing.T) {
 	}
 	if other := explainRefusal(unix.EINVAL); other != unix.EINVAL {
 		t.Errorf("explained EINVAL = %v, want it unchanged", other)
+	}
+}
+
+// Check installs a hold, so a process without the agent's capabilities fails
+// it on a cgroup that the process can open and list.
+func TestCheckFailsWithoutTheAgentsCapabilities(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root has the capabilities")
+	}
+	const cgroup = "/sys/fs/cgroup"
+	var filesystem unix.Statfs_t
+	if err := unix.Statfs(cgroup, &filesystem); err != nil || filesystem.Type != unix.CGROUP2_SUPER_MAGIC {
+		t.Skipf("%s is not a cgroup v2 directory", cgroup)
+	}
+	err := Check(cgroup)
+	if !errors.Is(err, unix.EPERM) || !strings.Contains(err.Error(), "CAP_BPF and CAP_NET_ADMIN") {
+		t.Fatalf("Check = %v, want a refusal that names the capabilities", err)
 	}
 }
 

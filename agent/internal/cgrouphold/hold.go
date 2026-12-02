@@ -183,10 +183,13 @@ func explainRefusal(err error) error {
 	return err
 }
 
-// Check returns an error when no hold can be installed on the cgroup at
-// cgroupPath: when it is not a cgroup v2 directory, or the kernel or the
-// agent's capabilities do not allow the programs there. It installs a hold of
-// no connection, which drops nothing, and lifts it.
+// Check installs a hold of no connection on the cgroup at cgroupPath, which
+// drops nothing, and lifts it. It returns an error when cgroupPath is not a
+// cgroup v2 directory, or when the kernel or the agent's capabilities do not
+// allow loading the programs, attaching them there with links, or detaching
+// them. A Check that succeeds shows that much, at that time. A later Install
+// can still fail: it loads the set of its connections, which Check does not,
+// and the cgroup may have changed by then.
 func Check(cgroupPath string) error {
 	hold, err := Install(cgroupPath, nil)
 	if err == nil {

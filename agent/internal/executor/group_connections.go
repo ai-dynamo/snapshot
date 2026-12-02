@@ -187,8 +187,9 @@ func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, 
 // checkKeptConnections refuses, before g's attempt commits, a restore that
 // could not keep its connections to g's other members: one whose IP map moves
 // two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one into a hostNetwork Pod or one where
-// the placeholder's cgroup, at cgroupRoot, cannot hold them.
+// kept its established connections, one into a hostNetwork Pod or one where a
+// hold of no connection cannot be installed on the placeholder's cgroup, at
+// cgroupRoot, and lifted.
 func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string, hostNetwork bool,
 	cgroupRoot string,
 ) error {
