@@ -18,13 +18,19 @@
 #include <linux/if_ether.h>
 #include <linux/in.h>
 #include <linux/ip.h>
+#include <linux/ipv6.h>
+#include <stddef.h>
 #include <bpf/bpf_endian.h>
 #include <bpf/bpf_helpers.h>
 
 // The verdicts of a cgroup_skb program. A sender whose packet an egress
-// program drops gets an error, as from a firewall: EPERM from a UDP send. With
+// program drops gets an error, as from a firewall: EPERM from a UDP send. TCP
+// keeps that error from the process, and sends the segment again as it does
+// one that was lost on the way, less and less often, for minutes. With
 // DROP_CONGESTED, which only an egress program may return, the packet counts
-// as lost to congestion instead, and the sender gets no error.
+// as lost to congestion on this host instead, and the sender gets no error.
+// TCP sends such a segment again every half second and ends the connection
+// after tcp_retries2 tries, which by default is 8 seconds.
 enum { DROP = 0, PASS = 1, DROP_CONGESTED = 2 };
 
 // connection is a TCP connection as the cgroup's socket has it. An address is
@@ -106,6 +112,22 @@ static __always_inline int is_held(struct __sk_buff *skb, int egress)
 	return bpf_map_lookup_elem(&held, &connection) != NULL;
 }
 
+// is_tcp reports whether skb is a TCP packet. An IPv6 packet with an extension
+// header before its TCP header does not count as one.
+static __always_inline int is_tcp(struct __sk_buff *skb)
+{
+	__u32 offset;
+	__u8 protocol;
+
+	if (skb->protocol == bpf_htons(ETH_P_IP))
+		offset = offsetof(struct iphdr, protocol);
+	else if (skb->protocol == bpf_htons(ETH_P_IPV6))
+		offset = offsetof(struct ipv6hdr, nexthdr);
+	else
+		return 0;
+	return bpf_skb_load_bytes(skb, offset, &protocol, sizeof(protocol)) == 0 && protocol == IPPROTO_TCP;
+}
+
 static __always_inline int filter(struct __sk_buff *skb, int egress)
 {
 	struct drops *drops;
@@ -116,7 +138,10 @@ static __always_inline int filter(struct __sk_buff *skb, int egress)
 	drops = bpf_map_lookup_elem(&dropped, &zero);
 	if (drops)
 		__sync_fetch_and_add(egress ? &drops->egress : &drops->ingress, 1);
-	return egress ? DROP_CONGESTED : DROP;
+	// A TCP connection has to outlast the hold with what it could not
+	// send, so its packets are dropped as a firewall drops them. A sender of
+	// anything else, which would get the firewall's error, gets none.
+	return egress && !is_tcp(skb) ? DROP_CONGESTED : DROP;
 }
 
 SEC("cgroup_skb/ingress")

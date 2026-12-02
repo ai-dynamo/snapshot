@@ -35,6 +35,10 @@ const (
 	// any more. The byte arrives with its sender's next retransmission, and
 	// the retransmissions have slowed down during the hold.
 	resumeTime = 30 * time.Second
+	// unsentTime is how long a test leaves a connection with data that its
+	// hold drops. TCP gives up on data that it takes for lost to congestion
+	// on its own host after 8 seconds, with the default tcp_retries2 of 15.
+	unsentTime = 9 * time.Second
 	// keeperEnv tells the test binary to be a process that inherits a hold's
 	// files and keeps them until its standard input ends.
 	keeperEnv = "SNAPSHOT_CGROUPHOLD_TEST_KEEPER"
@@ -159,6 +163,44 @@ func TestHoldOfEverythingStallsTCPAndUDPOfItsCgroupOnly(t *testing.T) {
 	send(t, heldUDP.server)
 	if !arrives(t, heldUDP.server, resumeTime) || !arrives(t, heldUDP.client, resumeTime) {
 		t.Error("the UDP socket did not work after the lift")
+	}
+}
+
+// A source runs under its hold until CRIU freezes it, and again after a dump
+// that failed, and a restored member waits under its hold for its peers. What
+// it sends meanwhile must wait, as behind a firewall, and not end the
+// connection.
+func TestHoldKeepsAConnectionWhoseDataItDrops(t *testing.T) {
+	requirePrivileges(t)
+	for name, install := range map[string]func(string, *pair) (*Hold, error){
+		"a hold of the connection": func(cgroup string, held *pair) (*Hold, error) {
+			return Install(cgroup, []criu.TCPConnection{held.connection})
+		},
+		"a hold of everything": func(cgroup string, _ *pair) (*Hold, error) { return InstallAll(cgroup) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cgroup := testCgroup(t)
+			held := connect(t, cgroup)
+			hold, err := install(cgroup, held)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Lift() //nolint:errcheck
+			// The waits run side by side. Only one test at a time can move the
+			// test process into a cgroup, as connect does.
+			t.Parallel()
+
+			send(t, held.client)
+			if arrives(t, held.server, unsentTime) {
+				t.Fatal("the connection delivered what it sent during the hold")
+			}
+			if err := hold.Lift(); err != nil {
+				t.Fatal(err)
+			}
+			if !arrives(t, held.server, resumeTime) {
+				t.Error("the connection did not deliver, after the lift, what it sent during the hold")
+			}
+		})
 	}
 }
 

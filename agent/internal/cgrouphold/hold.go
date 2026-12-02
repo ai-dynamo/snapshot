@@ -43,8 +43,13 @@
 // in the node's firewall.
 //
 // A process whose packet a hold drops sees a lost packet and no error. The
-// egress program reports a dropped packet as lost to congestion, without which
-// a UDP send would fail with EPERM.
+// egress program drops a TCP packet as a firewall does: TCP shows its sender
+// no error, and sends the segment again, less and less often, for minutes, so
+// a connection outlasts a hold with what it could not send. The program
+// reports any other packet that it drops as lost to congestion on this host,
+// without which a UDP send would fail with EPERM. It does not report a TCP
+// packet so, because TCP then sends the segment again every half second and
+// ends the connection after tcp_retries2 tries, 8 seconds by default.
 //
 // In a pod group every member holds its own end of a kept connection. Each
 // member then drops what it would send, so no packet arrives at a peer, with
