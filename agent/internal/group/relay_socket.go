@@ -84,36 +84,17 @@ type relayRequest struct {
 }
 
 // relayAnswer is one message to the relay, answering the request with its id.
+// A field the answer does not carry is absent.
 type relayAnswer struct {
-	ID     uint64
-	OK     bool
-	Value  []byte
-	Code   string
-	Reason string
-	// hasValue marks a successful get, whose value is present even when it is
-	// empty, unlike every other answer's.
-	hasValue bool
-}
-
-// EncodeMsgpack writes only the fields the answer carries, so the relay can
-// tell a successful get of an empty value from any other answer.
-func (a *relayAnswer) EncodeMsgpack(enc *msgpack.Encoder) error {
-	fields := map[string]any{"id": a.ID, "ok": a.OK}
-	if a.hasValue {
-		value := a.Value
-		if value == nil {
-			// A nil value would encode as nil, not as an empty bin.
-			value = []byte{}
-		}
-		fields["value"] = value
-	}
-	if a.Code != "" {
-		fields["code"] = a.Code
-	}
-	if a.Reason != "" {
-		fields["reason"] = a.Reason
-	}
-	return enc.Encode(fields)
+	ID uint64 `msgpack:"id"`
+	OK bool   `msgpack:"ok"`
+	// Value is set on a successful get, and only then, so the relay can tell
+	// a get of an empty value from any other answer. It points to a slice
+	// that is not nil, since a nil one would encode as nil, not as an empty
+	// bin.
+	Value  *[]byte `msgpack:"value,omitempty"`
+	Code   string  `msgpack:"code,omitempty"`
+	Reason string  `msgpack:"reason,omitempty"`
 }
 
 // The codes a relay reads for a failed request.
@@ -300,7 +281,14 @@ func (p *relayProxy) forward(ctx context.Context, req relayRequest) relayAnswer 
 	if err != nil {
 		return failure(req.ID, err)
 	}
-	return relayAnswer{ID: req.ID, OK: true, Value: value, hasValue: req.Op == opGet}
+	answer := relayAnswer{ID: req.ID, OK: true}
+	if req.Op == opGet {
+		if value == nil {
+			value = []byte{}
+		}
+		answer.Value = &value
+	}
+	return answer
 }
 
 // answer writes one answer. The relay may be gone, which serveRelay learns
