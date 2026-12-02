@@ -303,6 +303,59 @@ fn contextless_importer() {
 }
 
 #[test]
+fn memory_restored_into_a_process_with_its_gpus_renumbered_stays_on_its_creators_gpu() {
+    match process::role().as_deref() {
+        Some("creator") => return memory_creator(1),
+        Some("importer") => return renumbered_importer(),
+        _ => {}
+    }
+    require_fabric();
+    // The creator's GPU, which is device 1 to every process before the checkpoint.
+    let creator_gpu = cuda::device_uuid(1);
+    share_memory_through(|creator, importer| {
+        importer.send(&creator_gpu);
+        shim::checkpoint_swapping_gpus(&[creator.pid(), importer.pid()], &[importer.pid()]);
+    });
+}
+
+/// The GPU on which CUDA reports `memory`.
+fn reported_gpu(memory: CUmemGenericAllocationHandle) -> [u8; 16] {
+    cuda::device_uuid(cuda::properties_of(memory).location.id)
+}
+
+/// Maps the creator's memory from GPU 0. The restore gives this process its two GPUs
+/// under each other's device number, so its context moves to the creator's GPU, and
+/// the creator's GPU becomes device 0.
+fn renumbered_importer() {
+    cu!(cuInit(0));
+    cuda::make_primary_current(0);
+    let (bytes, size) = channel().recv::<(Vec<u8>, usize)>();
+    let memory = import(&bytes);
+    let address = cuda::map(memory, size, cuda::device(0));
+    cuda::assert_bytes(address, CONTENTS, "importer before checkpoint");
+    let reported = reported_gpu(memory);
+    channel().send(&"mapped");
+    let creator_gpu = channel().recv::<[u8; 16]>();
+    expect("restored");
+    assert_eq!(cuda::device_uuid(0), creator_gpu, "device 0 after restore");
+    cuda::assert_bytes(address, CONTENTS, "importer after restore");
+    // A kernel dereferences the address from this process's GPU, which changed.
+    cuda::write_bytes(address, &0u32.to_le_bytes());
+    cuda::increment(address);
+    assert_eq!(cuda::read_u32(address), 1);
+    cuda::write_bytes(address, WRITTEN);
+    // CUDA reports an import on its creator's GPU, by the number that this process gives
+    // that GPU at the time. The shim records that number when it imports the memory, for
+    // a V1 multicast binding of the import.
+    assert_eq!(reported, creator_gpu, "location before checkpoint");
+    assert_eq!(reported_gpu(memory), creator_gpu, "location after restore");
+    channel().send(&"ok");
+    expect("stop");
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(memory));
+}
+
+#[test]
 fn multicast_object_that_a_process_only_maps_takes_its_kind_from_the_creator() {
     match process::role().as_deref() {
         Some("creator") => return team_creator(),
