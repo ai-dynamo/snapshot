@@ -134,10 +134,9 @@ func validatePodGroupAgents(namespace string, selector labels.Selector) error {
 // waitForPodGroupAgents returns admission's AgentNotReady wait, naming in node
 // order each node whose node agent is not ready for groups and why, or nil
 // once every agent is. The agent Pods are those in namespace that selector
-// matches. An agent is ready when its Pod is Ready and its
-// PodGroupProtocolsAnnotation lists podGroupProtocolVersion. Every agent Pod on
-// a node must be ready, so an agent being replaced by an older one never
-// passes.
+// matches. An agent's Pod must be Ready, must not be terminating, and must
+// advertise podGroupProtocolVersion. Every agent Pod on a node must pass, so an
+// agent being replaced by an older one never passes.
 func waitForPodGroupAgents(
 	ctx context.Context,
 	reader client.Reader,
@@ -183,6 +182,8 @@ func agentNotReadyForGroups(agents []*corev1.Pod) string {
 	for _, agent := range agents {
 		protocols, advertised := agent.Annotations[snapshotv1alpha1.PodGroupProtocolsAnnotation]
 		switch {
+		case !agent.DeletionTimestamp.IsZero():
+			return fmt.Sprintf("agent Pod %q is terminating", agent.Name)
 		case !isPodReady(agent):
 			return fmt.Sprintf("agent Pod %q is not Ready", agent.Name)
 		case !advertised:

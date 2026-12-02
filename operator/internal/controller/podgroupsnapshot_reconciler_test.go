@@ -514,6 +514,9 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 	otherRelease := pgAgent("node-1", true, ptr.To("v1"))
 	otherRelease.Name = "agent-of-another-release"
 	otherRelease.Labels = labels.Set{"app.kubernetes.io/component": "snapshot-agent", "app.kubernetes.io/instance": "other"}
+	terminating := pgAgent("node-1", true, ptr.To("v1"))
+	terminating.DeletionTimestamp = ptr.To(metav1.Now())
+	terminating.Finalizers = []string{"test.example.com/hold"}
 
 	for _, tc := range []struct {
 		name      string
@@ -529,6 +532,11 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 			name:      "an agent that is not Ready",
 			agents:    []client.Object{pgAgent("node-1", false, ptr.To("v1"))},
 			wantInMsg: `node "node-1": agent Pod "agent-node-1" is not Ready`,
+		},
+		{
+			name:      "a terminating agent that is still Ready",
+			agents:    []client.Object{terminating},
+			wantInMsg: `node "node-1": agent Pod "agent-node-1" is terminating`,
 		},
 		{
 			name:      "an agent without the annotation",

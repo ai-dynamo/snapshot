@@ -37,7 +37,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "patch"]
       - notContains:
           path: rules
           content:
@@ -67,7 +67,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "patch"]
 
   - it: grants no patch on Pods by default
     template: templates/operator-rbac.yaml
@@ -144,7 +144,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "patch"]
       - contains:
           path: rules
           content:

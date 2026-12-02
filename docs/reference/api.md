@@ -306,7 +306,7 @@ Read the condition's `reason` and `message` for detail.
 |------------|-----------|
 | `Formed`   | The restore group has fixed its membership. The reason is `GroupFormed`. |
 | `Admitted` | The attempt has committed, with reason `Committed`. |
-| `Ready`    | Every group snapshot member is `Checkpointed`, or every group restore member is `Released`. For group content, every member is bound and Ready. |
+| `Ready`    | For a group snapshot, every member is `Checkpointed` and the bound group content is Ready. For a group restore, every member is `Released`. For group content, every member is bound and Ready. |
 | `Failed`   | The attempt failed. |
 
 Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
