@@ -163,7 +163,7 @@ pub struct FabricReplacement {
     pub new: FabricHandle,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Request {
     /// Enter checkpoint mode and return stable records. The application must already be
