@@ -281,17 +281,22 @@ container's cgroup. CRIU then skips its own network lock, which for a
 `hostNetwork` Pod would leave rules in the node's firewall. TCP between two
 sockets of the container still gets through: the checkpoint records both ends
 of such a connection, and its restore would fail on data that one end could not
-send (`Can't restore not-sent send queue data`). The agent removes
+send (`Can't restore not-sent send queue data`). While the programs are in
+place, the container's connected TCP sockets have `SO_KEEPALIVE` off, so that
+no connection ends for a keepalive probe that got no answer. The checkpoint
+records the sockets with the keepalive they had. The agent removes
 the programs once the container's processes are gone, or right after a failed
-dump of a Pod captured on its own, which CRIU has resumed. A pod group member
-stays held after a failed dump, also while the agent repeats the dump within
-the checkpoint's retry limit.
+dump of a Pod captured on its own, which CRIU has resumed, and whose sockets
+get their keepalive back first. A pod group member stays held after a failed
+dump, also while the agent repeats the dump within the checkpoint's retry
+limit.
 
 **Likely causes:**
 
 - The node does not use cgroup v2, or its kernel is older than 5.9
 - The agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities, which a privileged agent has
 - The source container ended before the hold was installed
+- The agent cannot reach a socket of one of the container's processes to turn its keepalive off (`turn keepalive off`), for example because the node restricts ptrace
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'hold'
