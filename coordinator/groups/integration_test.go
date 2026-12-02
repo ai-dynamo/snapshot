@@ -92,6 +92,9 @@ func TestMain(m *testing.M) {
 	code := m.Run()
 	if err := env.Stop(); err != nil {
 		fmt.Fprintf(os.Stderr, "stop envtest: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
 	}
 	os.Exit(code)
 }
@@ -686,10 +689,10 @@ func TestDeletion(t *testing.T) {
 		require.NoError(t, <-arrived)
 		require.NoError(t, k8s.Delete(ctx, g))
 		h.awaitSeen(t, g.UID, deleting)
-		require.Never(t, func() bool {
-			ended, _ := h.coord.Ended(g.UID)
-			return ended
-		}, 500*time.Millisecond, 10*time.Millisecond, "a committed session must stay open")
+		r := &reconciler{attempts: h.attempts, server: h.coord.Server, node: h.node, clock: h.clock}
+		_, err := r.Reconcile(ctx, requestFor(snapshotKind, g))
+		require.NoError(t, err)
+		h.requireNotEnded(t, g.UID)
 
 		release(t, g)
 		h.awaitHeld(t, g.UID, false)
