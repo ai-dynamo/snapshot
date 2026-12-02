@@ -200,7 +200,7 @@ type PodGroupSnapshotStatus struct {
 	// TotalMembers the declared members. Both are derived in the same update
 	// as the member entries, which remain the source of truth.
 	// +optional
-	CheckpointedMembers int32 `json:"checkpointedMembers,omitempty"`
+	CheckpointedMembers *int32 `json:"checkpointedMembers,omitempty"`
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
 

@@ -219,9 +219,9 @@ type PodGroupRestoreStatus struct {
 	// group snapshot's members. They keep their final values once the attempt has
 	// finished, report progress, and never decide formation.
 	// +optional
-	JoinedMembers int32 `json:"joinedMembers,omitempty"`
+	JoinedMembers *int32 `json:"joinedMembers,omitempty"`
 	// +optional
-	ReleasedMembers int32 `json:"releasedMembers,omitempty"`
+	ReleasedMembers *int32 `json:"releasedMembers,omitempty"`
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
 	// Pods records at most 512 matching Pods while the attempt is unfinished,

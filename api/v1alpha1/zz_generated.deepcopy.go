@@ -527,6 +527,16 @@ func (in *PodGroupRestoreStatus) DeepCopyInto(out *PodGroupRestoreStatus) {
 		*out = new(ObjectIdentity)
 		**out = **in
 	}
+	if in.JoinedMembers != nil {
+		in, out := &in.JoinedMembers, &out.JoinedMembers
+		*out = new(int32)
+		**out = **in
+	}
+	if in.ReleasedMembers != nil {
+		in, out := &in.ReleasedMembers, &out.ReleasedMembers
+		*out = new(int32)
+		**out = **in
+	}
 	if in.Pods != nil {
 		in, out := &in.Pods, &out.Pods
 		*out = make([]PodGroupRestorePod, len(*in))
@@ -855,6 +865,11 @@ func (in *PodGroupSnapshotStatus) DeepCopyInto(out *PodGroupSnapshotStatus) {
 	if in.BoundGroupContentRef != nil {
 		in, out := &in.BoundGroupContentRef, &out.BoundGroupContentRef
 		*out = new(ObjectIdentity)
+		**out = **in
+	}
+	if in.CheckpointedMembers != nil {
+		in, out := &in.CheckpointedMembers, &out.CheckpointedMembers
+		*out = new(int32)
 		**out = **in
 	}
 	if in.Members != nil {
