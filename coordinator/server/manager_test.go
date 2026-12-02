@@ -407,23 +407,33 @@ func TestFailUncommitted(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
 
-	t.Run("a session not every member has arrived in fails", func(t *testing.T) {
-		h := h.sub(t)
-		spec := h.ensure(3)
-		members := h.connectAll(spec)
-		require.NoError(t, members[0].arrive(ctx, session.BarrierAdmitted))
-		require.NoError(t, members[1].arrive(ctx, "other"), "another barrier does not count")
-		require.NoError(t, members[2].arrive(ctx, session.BarrierAdmitted))
-		require.NoError(t, members[2].control.Delete(ctx, session.BarrierKey(session.BarrierAdmitted, members[2].id)),
-			"an arrival deleted does not count")
-		require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, "PodIPChanged"))
-		for _, m := range members {
-			require.ErrorIs(t, awaitEnd(t, m), &session.AbortError{Reason: "PodIPChanged"})
-		}
-		value, ok := h.ended(spec)
-		require.True(t, ok)
-		assert.Equal(t, "PodIPChanged", value)
-	})
+	for _, tc := range []struct {
+		name          string
+		barrier       string
+		deleteArrival bool
+	}{
+		{name: "an arrival at another barrier does not count", barrier: "other"},
+		{name: "a deleted arrival does not count", barrier: session.BarrierAdmitted, deleteArrival: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := h.sub(t)
+			spec := h.ensure(3)
+			members := h.connectAll(spec)
+			require.NoError(t, members[0].arrive(ctx, session.BarrierAdmitted))
+			require.NoError(t, members[1].arrive(ctx, session.BarrierAdmitted))
+			require.NoError(t, members[2].arrive(ctx, tc.barrier))
+			if tc.deleteArrival {
+				require.NoError(t, members[2].control.Delete(ctx, session.BarrierKey(session.BarrierAdmitted, members[2].id)))
+			}
+			require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, "PodIPChanged"))
+			for _, m := range members {
+				require.ErrorIs(t, awaitEnd(t, m), &session.AbortError{Reason: "PodIPChanged"})
+			}
+			value, ok := h.ended(spec)
+			require.True(t, ok)
+			assert.Equal(t, "PodIPChanged", value)
+		})
+	}
 
 	t.Run("a session every member has arrived in stays open", func(t *testing.T) {
 		h := h.sub(t)
@@ -505,10 +515,8 @@ func TestEnded(t *testing.T) {
 
 	t.Run("a member's end, once the coordinator has seen it", func(t *testing.T) {
 		spec := h.ensure(2)
-		members := h.connectAll(spec)
-		for _, m := range members {
-			require.NoError(t, m.leave(ctx))
-		}
+		m := h.connect(spec, 0)
+		require.NoError(t, m.fail(ctx, "Refused"))
 		require.Eventually(t, func() bool {
 			ended, _ := h.srv.Ended(spec.UID)
 			return ended
