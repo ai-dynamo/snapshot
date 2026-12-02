@@ -100,7 +100,7 @@ type PodGroupRestorePod struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:Required
 	MemberID string `json:"memberID"`
-	// ContainerMappings is keyed by source, so each captured container has
+	// ContainerMappings is keyed by source, so each container in the snapshot has
 	// exactly one destination, because a member is one rank. Its cap of one
 	// entry limits sources, like PodReference.Containers. It is omitted, never
 	// empty, while the mapping isn't validated.
@@ -216,7 +216,7 @@ type PodGroupRestoreStatus struct {
 	// JoinedMembers counts the declared member IDs that have a live claimed
 	// Pod while the group forms, and the fixed membership afterwards;
 	// ReleasedMembers the members in phase Released; TotalMembers the
-	// capture's members. They keep their final values once the attempt has
+	// group snapshot's members. They keep their final values once the attempt has
 	// finished, report progress, and never decide formation.
 	// +optional
 	JoinedMembers int32 `json:"joinedMembers,omitempty"`
