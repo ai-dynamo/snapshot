@@ -317,7 +317,9 @@ mod tests {
     use super::*;
     use crate::handlers;
     use crate::memory::vmm::Mapping;
-    use cudarc::driver::sys::CUresult::{CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED};
+    use cudarc::driver::sys::CUresult::{
+        CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED, CUDA_ERROR_UNKNOWN,
+    };
     use cudarc::driver::sys::{CUmemAccess_flags, CUmemAccessDesc, CUmemLocationType};
     use cuinterpose_protocol::{
         BindingSource, BindingVersion, ImportKind, MAX_MESSAGE_BYTES, MemberRange, MemoryAccess,
@@ -740,7 +742,7 @@ mod tests {
     mod fake {
         use cudarc::driver::sys::CUresult::{
             CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED,
-            CUDA_SUCCESS,
+            CUDA_ERROR_UNKNOWN, CUDA_SUCCESS,
         };
         use cudarc::driver::sys::*;
         use std::collections::BTreeSet;
@@ -752,6 +754,8 @@ mod tests {
         /// The handles that imports returned and no release took back.
         static LIVE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
         static IMPORTS: AtomicU64 = AtomicU64::new(0);
+        /// Set to make the next property query fail.
+        pub(super) static REFUSE_QUERY: AtomicBool = AtomicBool::new(false);
 
         /// Set to make the next call that checks it hold in the driver until the test
         /// releases it through `CALL`.
@@ -855,6 +859,9 @@ mod tests {
             properties: *mut CUmemAllocationProp,
             handle: u64,
         ) -> CUresult {
+            if REFUSE_QUERY.swap(false, Ordering::SeqCst) {
+                return CUDA_ERROR_UNKNOWN;
+            }
             let result = accepted(&[handle], true);
             if result == CUDA_SUCCESS {
                 unsafe {
@@ -1123,6 +1130,35 @@ mod tests {
                 };
                 let records = records();
                 assert!(records.contains(&binding), "{records:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn an_import_whose_property_query_fails_leaves_nothing_behind() {
+        with_driver(
+            "an_import_whose_property_query_fails_leaves_nothing_behind",
+            || {
+                // CUDA has imported the handle when the query fails.
+                fake::REFUSE_QUERY.store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut imported = 0x5a5a;
+                let mut bytes = handle(2).0;
+                let refused = handlers::cuMemImportFromShareableHandle(
+                    &mut imported,
+                    bytes.as_mut_ptr().cast(),
+                    FABRIC,
+                );
+                assert!(
+                    matches!(refused, Err(Error::Cuda(CUDA_ERROR_UNKNOWN))),
+                    "{refused:?}"
+                );
+                // The caller's output keeps its value, the driver handle is released, and
+                // the registry records neither a memblock nor a virtual handle.
+                assert_eq!(imported, 0x5a5a);
+                assert!(!fake::live(2));
+                let state = runtime::get().unwrap();
+                assert!(state.memblocks.is_empty());
+                assert!(state.virtual_allocation_handles.is_empty());
             },
         );
     }
