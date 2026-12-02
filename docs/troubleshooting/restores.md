@@ -136,11 +136,11 @@ For a member of a pod group, the agent checks that the checkpoint is the
 member's own part of a group capture. It publishes the restore Pod's IP and the
 capture it restores, then waits for every other member's. It checks that it can
 keep its connections to the other members, and waits for every member to
-accept. Nothing has been restored yet, so the attempt ends as `Refused`. A
-member that fails at any step fails the attempt for every other member. Each of
-them then fails at the step it was waiting in, with the reason the first member
-gave, such as `Refused` or `MemberFailed`. From the attempt's deadline on, the
-attempt ends as `DeadlineExceeded` instead, whichever member failed.
+accept. Nothing has been restored yet. If a member refuses during admission,
+the attempt ends as `Refused`. If the attempt is still open when its deadline
+expires, it ends as `DeadlineExceeded`. Either way it ends for every member,
+and each other member fails at the step it was waiting in, with the attempt's
+reason.
 
 **Likely causes:**
 

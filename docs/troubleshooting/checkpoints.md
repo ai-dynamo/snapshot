@@ -139,12 +139,11 @@ For a member of a pod group, the agent publishes the Pod's IP, then waits for
 every other member's and for every member to accept. The cuInterpose coordinator
 of every Pod that runs one inspects as its Pod's relay in the group, and the
 lowest-ranked relay checks the group's topology. Nothing has changed in any
-workload yet, so the attempt ends as `Refused` and every member is left as
-Snapshot found it. A member that fails at any step fails the attempt for every
-other member. Each of them then fails at the step it was waiting in, with the
-reason the first member gave, such as `Refused` or `MemberFailed`. From the
-attempt's deadline on, the attempt ends as `DeadlineExceeded` instead, whichever
-member failed.
+workload yet, so however the attempt ends in this step, every member is left as
+Snapshot found it. If a member refuses during admission, the attempt ends as
+`Refused`. If the attempt is still open when its deadline expires, it ends as
+`DeadlineExceeded`. Either way it ends for every member, and each other member
+fails at the step it was waiting in, with the attempt's reason.
 
 **Likely causes:**
 
