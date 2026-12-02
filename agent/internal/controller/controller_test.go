@@ -53,6 +53,7 @@ type fakeRuntime struct {
 	containerIDByPod     string
 	resolvedContainerIDs []string
 	resolveContainerPID  int
+	resolveContainerPIDs map[string]int
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID string
 }
@@ -64,7 +65,11 @@ func (r *fakeRuntime) ResolveContainer(_ context.Context, id string) (int, *spec
 	defer r.mu.Unlock()
 	r.resolvedContainerIDs = append(r.resolvedContainerIDs, id)
 	if r.resolveContainerPID > 0 {
-		return r.resolveContainerPID, &specs.Spec{}, nil
+		pid := r.resolveContainerPID
+		if mapped, ok := r.resolveContainerPIDs[id]; ok {
+			pid = mapped
+		}
+		return pid, &specs.Spec{}, nil
 	}
 	return 0, nil, errors.New("not implemented")
 }

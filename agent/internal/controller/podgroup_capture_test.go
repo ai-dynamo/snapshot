@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -143,7 +142,7 @@ func groupCaptureController(t *testing.T, srv *coordinatortest.Coordinator, g *c
 		w.client = interceptor.NewClient(w.client.(client.WithWatch), *funcs)
 	}
 	w.checkpointFn = checkpointFn
-	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	w.runtime = &fakeRuntime{resolveContainerPID: 7, resolveContainerPIDs: map[string]int{"worker-0": 7, "worker-1": 8}}
 	w.log = testr.New(t)
 	k := &kills{}
 	w.sendSignalFn = k.signal
@@ -199,7 +198,6 @@ func within(t *testing.T) context.Context {
 // member refuse at admission, panicsBeforeStart makes it panic before it
 // starts, and panics makes it panic once it started.
 type memberCheckpoint struct {
-	t                 *testing.T
 	w                 func() *NodeController
 	refuse            map[string]bool
 	panicsBeforeStart map[string]bool
@@ -243,11 +241,19 @@ func (m *memberCheckpoint) fn(ctx context.Context, params CheckpointParams) (_ *
 	if err := g.Barrier(ctx, group.Admitted); err != nil {
 		return nil, err
 	}
-	m.record(fmt.Sprintf("%s admitted, started recorded: %t", id, m.started(params.ContentUID)))
+	started, err := m.started(ctx, params.ContentUID)
+	if err != nil {
+		return nil, err
+	}
+	m.record(fmt.Sprintf("%s admitted, started recorded: %t", id, started))
 	if err := params.Committed(ctx); err != nil {
 		return nil, err
 	}
-	m.record(fmt.Sprintf("%s committed, started recorded: %t", id, m.started(params.ContentUID)))
+	started, err = m.started(ctx, params.ContentUID)
+	if err != nil {
+		return nil, err
+	}
+	m.record(fmt.Sprintf("%s committed, started recorded: %t", id, started))
 	if m.panics[id] {
 		panic("the capture panicked after the member started")
 	}
@@ -260,15 +266,17 @@ func (m *memberCheckpoint) fn(ctx context.Context, params CheckpointParams) (_ *
 
 // started reports whether the content with uid records that its member
 // started, as the API server has it.
-func (m *memberCheckpoint) started(uid string) bool {
+func (m *memberCheckpoint) started(ctx context.Context, uid string) (bool, error) {
 	list := &snapshotv1alpha1.PodSnapshotContentList{}
-	require.NoError(m.t, m.w().client.List(context.Background(), list))
+	if err := m.w().client.List(ctx, list); err != nil {
+		return false, err
+	}
 	for i := range list.Items {
 		if string(list.Items[i].UID) == uid {
-			return contentStarted(&list.Items[i])
+			return contentStarted(&list.Items[i]), nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // captureBoth reconciles both members' contents at once, as the queue's
@@ -306,7 +314,7 @@ func TestGroupCheckpointOfTwoMembersThroughTheirSession(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
-	executor := &memberCheckpoint{t: t, w: func() *NodeController { return w }}
+	executor := &memberCheckpoint{w: func() *NodeController { return w }}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
 
 	captureBoth(t, w, g)
@@ -350,7 +358,7 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
-	executor := &memberCheckpoint{t: t, w: func() *NodeController { return w }}
+	executor := &memberCheckpoint{w: func() *NodeController { return w }}
 	funcs := &interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 		if content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && content.Name == "content-worker" && contentStarted(content) {
 			return errors.New("the API server is unavailable")
@@ -388,7 +396,7 @@ func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
-	executor := &memberCheckpoint{t: t, w: func() *NodeController { return w }, panics: map[string]bool{"leader": true}}
+	executor := &memberCheckpoint{w: func() *NodeController { return w }, panics: map[string]bool{"leader": true}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
 
 	captureBoth(t, w, g)
@@ -403,21 +411,20 @@ func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 	worker := getContent(t, w, "content-worker")
 	assert.Equal(t, session.ReasonMemberFailed, condition(worker, snapshotv1alpha1.PodSnapshotConditionFailed).Reason,
 		"the attempt fails for the peer")
-	// The fake runtime gives both sources PID 7. The worker may learn that
-	// the attempt failed before its admitted barrier returns, and then never
-	// start; each member that started has its source terminated.
-	terminated := 1
+	// The worker may learn that the attempt failed before its admitted
+	// barrier returns. Each member that started has its source terminated.
+	terminated := []int{7}
 	if condition(worker, snapshotv1alpha1.PodSnapshotConditionStarted) != nil {
-		terminated = 2
+		terminated = append(terminated, 8)
 	}
-	assert.Equal(t, slices.Repeat([]int{7}, terminated), k.list())
+	assert.ElementsMatch(t, terminated, k.list())
 }
 
 func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
-	executor := &memberCheckpoint{t: t, w: func() *NodeController { return w }, panicsBeforeStart: map[string]bool{"leader": true}}
+	executor := &memberCheckpoint{w: func() *NodeController { return w }, panicsBeforeStart: map[string]bool{"leader": true}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
 
 	captureBoth(t, w, g)
@@ -438,7 +445,7 @@ func TestGroupCheckpointThatPanicsAfterItConcludedKeepsItsOutcome(t *testing.T) 
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
-	executor := &memberCheckpoint{t: t, w: func() *NodeController { return w }}
+	executor := &memberCheckpoint{w: func() *NodeController { return w }}
 	var panicking atomic.Bool
 	panicking.Store(true)
 	funcs := &interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
@@ -482,7 +489,7 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
-	executor := &memberCheckpoint{t: t, w: func() *NodeController { return w }, refuse: map[string]bool{"worker": true}}
+	executor := &memberCheckpoint{w: func() *NodeController { return w }, refuse: map[string]bool{"worker": true}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
 
 	captureBoth(t, w, g)
@@ -503,7 +510,7 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 func TestGroupCheckpointWhenCoordinatorRefusedSession(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs, refuseTwoMemberSession)
-	executor := &memberCheckpoint{t: t}
+	executor := &memberCheckpoint{}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
 	executor.w = func() *NodeController { return w }
 
@@ -645,9 +652,9 @@ func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
 				tc.fail(w)
 			}
 			joined := false
-			w.podGroups.joinFn = func(context.Context, coordinator.Config) (*group.Member, error) {
+			w.podGroups.configFn = func(context.Context, string, string, group.SessionNode) (coordinator.Config, error) {
 				joined = true
-				return nil, errors.New("the member joined")
+				return coordinator.Config{}, errors.New("the member started coordinator discovery")
 			}
 
 			w.processCaptureQueueItem(within(t), "content-leader")
@@ -677,9 +684,9 @@ func TestGroupCheckpointWhoseContainerFailedLeavesTheOtherContainersRunning(t *t
 	rt := &fakeRuntime{resolveContainerPID: 7}
 	w.runtime = rt
 	joined := false
-	w.podGroups.joinFn = func(context.Context, coordinator.Config) (*group.Member, error) {
+	w.podGroups.configFn = func(context.Context, string, string, group.SessionNode) (coordinator.Config, error) {
 		joined = true
-		return nil, errors.New("the member joined")
+		return coordinator.Config{}, errors.New("the member started coordinator discovery")
 	}
 
 	w.processCaptureQueueItem(within(t), "content-leader")
