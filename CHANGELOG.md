@@ -80,8 +80,9 @@ commit-level history for each release is on its
 
 - The node agent resolves the `SnapshotStore` of bound content before a
   checkpoint or a restore. When it cannot use the store, the operation fails
-  with reason `StoreUnavailable` before any I/O. Content without a store
-  binding is not affected. See
+  with reason `StoreUnavailable` before any I/O. A restore that is already in
+  progress is retried and not failed. Content without a store binding is not
+  affected. See
   [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
 
 - S3 restore tuning accepts
