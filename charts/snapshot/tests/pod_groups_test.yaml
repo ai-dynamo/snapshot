@@ -31,7 +31,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "patch"]
 
   - it: leaves pod groups off with values without a podGroups key
     template: templates/operator-deployment.yaml
@@ -55,7 +55,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "patch"]
 
   - it: runs the controller and points it at this release's node agents
     template: templates/operator-deployment.yaml
@@ -85,7 +85,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "update", "patch"]
+            verbs: ["get", "list", "watch", "patch"]
       - contains:
           path: rules
           content:

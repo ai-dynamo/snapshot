@@ -60,7 +60,7 @@ rules:
   {{- if (.Values.podGroups).enabled }}
   - apiGroups: ["nvidia.com"]
     resources: ["podgroupsnapshots"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgroupsnapshots/status"]
     verbs: ["patch"]
