@@ -51,8 +51,9 @@ struct Arguments {
     #[arg(long = "process", required = true, action = clap::ArgAction::Append,
           value_parser = clap::value_parser!(u32).range(1..))]
     processes: Vec<NamespacePid>,
-    /// The agent's end of the attempt's session, inherited from the agent. Without it, the
-    /// Pod runs alone.
+    /// The coordinator's end of the Unix socket to the attempt's session, which it
+    /// inherits from the agent as this descriptor. The agent keeps the other end. Without
+    /// it, the Pod runs alone.
     #[arg(long, requires_all = ["rank", "relay_ranks", "deadline"],
           value_parser = clap::value_parser!(i32).range(0..))]
     session_fd: Option<i32>,
