@@ -377,21 +377,27 @@ Restoring a FABRIC import needs a newer CUDA user-mode driver, listed in [FABRIC
 Several processes may retain the same allocation, but saving its contents in every process would duplicate the checkpoint data.
 The coordinator therefore selects one *holder*, a process with a handle or mapping, to save and recreate the backing.
 The *creator* is the process that originally allocated it.
-Existing imports can remain valid after the creator releases its own handles and mappings, so another holder may need to preserve the allocation.
+The two handle types differ in which process can be the holder, and in how a new import reaches the backing.
 
+For POSIX sharing, any process that retains the allocation can be the holder.
+Existing imports can remain valid after the creator releases its own handles and mappings, so another holder may need to preserve the allocation.
 The coordinator prefers the creator if it still has a handle or mapping.
 Otherwise it selects the holder with the **lowest namespace PID** among processes that still retain the allocation.
 Each recorded holder must have a local handle or mapping, and the creator process must still belong to the group.
-
-New imports contact the creator, which serves them from its cached export while it retains a handle or mapping, or while a virtual shareable FD for the allocation is still open.
+A new POSIX import contacts the creator's control socket for the real file descriptor.
+The creator serves it from its cached export while it retains a handle or mapping, or while a virtual shareable FD for the allocation is still open.
 Checkpoint drops cached exports, so a virtual shareable FD cannot be imported after restore unless the creator still holds the allocation.
+
+For FABRIC sharing, the holder is always the creator.
+Its importers do not know the allocation's size, so no other process can save it, and the coordinator refuses a FABRIC import whose creator no longer holds the allocation.
+A new FABRIC import does not contact the creator.
+The importer passes the handle to CUDA, after it translates a handle from before a restore to [its replacement](#fabric-handles).
 
 The coordinator validates the records of a group of Pods as one topology, and a single Pod is a group of one.
 Each Pod names its processes by PID in its own namespace, so the coordinator names a process of the group by its Pod's rank together with that PID.
 It resolves each [FABRIC import](#fabric-handles) to the process that exported the same handle, in any Pod, and takes the allocation size, location, and multicast properties from that creator.
 A multicast team can therefore have devices in several Pods.
 POSIX sharing cannot cross Pods, because a POSIX import names its creator by PID in the importer's own namespace.
-The creator always saves a FABRIC allocation, because its importers do not know its size.
 The coordinator refuses a FABRIC import whose creator is not in the group, no longer holds the allocation, or exported another kind.
 An import of unknown kind takes its creator's kind, so preparation inspects before `BEGIN_CHECKPOINT`, which carries those kinds to each process.
 A coordinator started without a session runs its Pod alone, as a group of one, so FABRIC sharing between the processes of its one container checkpoints and restores, and a Pod that imports FABRIC memory from another Pod is refused at inspection, before anything changes.
