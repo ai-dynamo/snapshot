@@ -220,6 +220,9 @@ impl Relay<'_> {
                     let owners = topology.owners(holder);
                     owners.iter().map(|owner| owner.named_to(holder)).collect()
                 });
+                // Each Pod keeps the records that it publishes, so the leader's copy
+                // ends with the owner plan.
+                drop(pods);
                 self.execute(&topology, Command::SaveAllocations { owners })?;
                 self.execute(&topology, Command::PrepareUnicast)?;
             }
