@@ -970,7 +970,8 @@ A restore gives every recreated allocation and multicast object a new handle.
 | Several restores in a row | Works. A handle replaced in several restores maps to the newest one. Every restore adds one entry for each replaced handle to the table of every process, and no entry is removed. | CuInterpose |
 | One checkpoint restored several times | Each restore creates its own memory and its own handles. | |
 | Restore on other nodes | Every importer must be able to import the new handle on its GPUs. If an import fails, the shim aborts that process. [Groups of Pods](#groups-of-pods) describes the placement check before the restore. | CUDA and the NVLink fabric |
-| What an importer learns | Not the size, and not whether the handle names memory or a multicast object. `cuMemGetAllocationPropertiesFromHandle` answers alike for both. | CUDA |
+| What an importer learns | Not the size, and not whether the handle names memory or a multicast object. `cuMemGetAllocationPropertiesFromHandle` answers alike for both. It names the creator's GPU by the number that the importer gives that GPU at the time of the call, so the number changes when a restore renumbers the importer's GPUs, and it is -2 when the importer cannot see that GPU. | CUDA |
+| An import used as the memory of a multicast object | `cuMulticastBindMem`, `cuMulticastBindAddr`, and their `_v2` forms return `CUDA_ERROR_INVALID_VALUE` when the member is a FABRIC import. They succeed with the process's own memory. | CUDA |
 
 #### Legacy memory IPC sharing
 
