@@ -66,6 +66,9 @@ type FabricAdmission struct {
 	// Peers are the ranks of the members whose Pods shared GPU memory with
 	// this member's, from its artifact.
 	Peers []int `json:"peers"`
+	// Multicast are those of Peers whose Pods shared a multicast object with
+	// this member's, from its artifact.
+	Multicast []int `json:"multicast,omitempty"`
 	// GPUs are where the restore container's GPUs are in their NVLink fabric.
 	GPUs []types.GPUFabric `json:"gpus"`
 }

@@ -391,9 +391,8 @@ func TestRelayFrameWithBytesAfterItsRequestEndsTheService(t *testing.T) {
 
 func TestFabricPeersAreTheLeadersRecordForTheMember(t *testing.T) {
 	members := joinAll(t, 3)
-	// Rank 1 has no CUDA processes, so it runs no relay.
 	each(t, members, func(ctx context.Context, m *Member) error {
-		return m.Admit(ctx, Admission{PodIP: netip.MustParseAddr("10.1.0.1"), RunsRelay: m.Rank() != 1})
+		return m.Admit(ctx, Admission{PodIP: netip.MustParseAddr("10.1.0.1"), RunsRelay: true})
 	})
 
 	// The read does not wait for a record that is not there, as a leader
@@ -402,57 +401,117 @@ func TestFabricPeersAreTheLeadersRecordForTheMember(t *testing.T) {
 	require.EqualError(t, err, "the leader of the cuInterpose relays recorded no inspect.fabric-peers, "+
 		"which a cuInterpose older than this agent leaves out")
 
-	// rmp_serde's encoding of the leader's map {0: [2], 2: [0]}.
-	record := []byte{0x82, 0x00, 0x91, 0x02, 0x02, 0x91, 0x00}
+	// rmp_serde's encoding, as #825's leader writes it, of rank 0 sharing
+	// memory with rank 1 and a multicast object with rank 2:
+	// {0: {peers: [1, 2], multicast: [2]}, 1: {peers: [0], multicast: []},
+	// 2: {peers: [0], multicast: [0]}}.
+	record := []byte("\x83\x00\x82\xa5peers\x92\x01\x02\xa9multicast\x91\x02" +
+		"\x01\x82\xa5peers\x91\x00\xa9multicast\x90" +
+		"\x02\x82\xa5peers\x91\x00\xa9multicast\x91\x00")
 	require.NoError(t, members[0].session.CuInterpose().Insert(within(t), "inspect.fabric-peers", record))
-	for _, rank := range []int{0, 2} {
+	for rank, want := range []FabricPeers{
+		{Peers: []int{1, 2}, Multicast: []int{2}},
+		{Peers: []int{0}, Multicast: []int{}},
+		{Peers: []int{0}, Multicast: []int{0}},
+	} {
 		peers, err := members[rank].FabricPeers(within(t))
 		require.NoError(t, err)
-		assert.Equal(t, []int{2 - rank}, peers)
+		assert.Equal(t, want, peers, "rank %d", rank)
+	}
+}
+
+func TestFabricPeersDecodesARecordByItsFieldNames(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record string
+		want   FabricPeers
+	}{
+		{
+			// rmp_serde's encoding of {0: {peers: [], multicast: []}}.
+			name:   "a relay alone in its group",
+			record: "\x81\x00\x82\xa5peers\x90\xa9multicast\x90",
+			want:   FabricPeers{Peers: []int{}, Multicast: []int{}},
+		},
+		{
+			// rmp_serde's encoding of {0: {peers: [1], multicast: [1]},
+			// 1: {peers: [0], multicast: [0]}}.
+			name: "two ranks that share memory and a multicast object",
+			record: "\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x91\x01" +
+				"\x01\x82\xa5peers\x91\x00\xa9multicast\x91\x00",
+			want: FabricPeers{Peers: []int{1}, Multicast: []int{1}},
+		},
+		{
+			name:   "multicast before peers",
+			record: "\x81\x00\x82\xa9multicast\x91\x01\xa5peers\x91\x01",
+			want:   FabricPeers{Peers: []int{1}, Multicast: []int{1}},
+		},
+		{
+			// Rank 0 as a uint 8, and rank 1 as a uint 16 and as a uint 32.
+			name:   "ranks in wider unsigned integers",
+			record: "\x81\xcc\x00\x82\xa5peers\x91\xcd\x00\x01\xa9multicast\x91\xce\x00\x00\x00\x01",
+			want:   FabricPeers{Peers: []int{1}, Multicast: []int{1}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Member{
+				session:    recordedSession{record: []byte(tc.record)},
+				admissions: []Admission{{RunsRelay: true}, {RunsRelay: true}},
+			}
+			peers, err := m.FabricPeers(within(t))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, peers)
+		})
 	}
 }
 
 func TestFabricPeersRefusesARecordItCannotUse(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
-		record  []byte
+		record  string
 		wantErr string
 	}{
-		{name: "a relay that shares memory with none", record: []byte{0x83, 0x00, 0x90, 0x01, 0x90, 0x02, 0x90}},
 		{
 			name:    "no entry for the member",
-			record:  []byte{0x81, 0x01, 0x90},
+			record:  "\x81\x01\x82\xa5peers\x90\xa9multicast\x90",
 			wantErr: "inspect.fabric-peers has no entry for rank 0",
 		},
 		{
 			name:    "the member's own rank",
-			record:  []byte{0x81, 0x00, 0x91, 0x00},
+			record:  "\x81\x00\x82\xa5peers\x91\x00\xa9multicast\x90",
 			wantErr: "inspect.fabric-peers lists rank 0 for rank 0, which is not another relay's rank",
 		},
 		{
 			name:    "a member that runs no relay",
-			record:  []byte{0x81, 0x00, 0x91, 0x02},
+			record:  "\x81\x00\x82\xa5peers\x91\x02\xa9multicast\x90",
 			wantErr: "inspect.fabric-peers lists rank 2 for rank 0, which is not another relay's rank",
 		},
 		{
 			name:    "a rank past the group",
-			record:  []byte{0x81, 0x00, 0x91, 0x03},
+			record:  "\x81\x00\x82\xa5peers\x91\x03\xa9multicast\x90",
 			wantErr: "inspect.fabric-peers lists rank 3 for rank 0, which is not another relay's rank",
 		},
-		{name: "not a map", record: []byte{0x91, 0x00}, wantErr: "decode inspect.fabric-peers"},
+		{
+			name:   "a multicast peer that is not a peer",
+			record: "\x81\x00\x82\xa5peers\x90\xa9multicast\x91\x01",
+			wantErr: "inspect.fabric-peers lists rank 1 as sharing a multicast object with rank 0, " +
+				"but not among its peers",
+		},
+		{
+			// {0: [1], 1: [0]}, which a leader before #825's multicast
+			// record wrote.
+			name:    "an array of peers for each rank",
+			record:  "\x82\x00\x91\x01\x01\x91\x00",
+			wantErr: "decode inspect.fabric-peers",
+		},
+		{name: "not a map", record: "\x91\x00", wantErr: "decode inspect.fabric-peers"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &Member{
-				session:    recordedSession{record: tc.record},
+				session:    recordedSession{record: []byte(tc.record)},
 				admissions: []Admission{{RunsRelay: true}, {RunsRelay: true}, {}},
 			}
-			peers, err := m.FabricPeers(within(t))
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				return
-			}
-			require.NoError(t, err)
-			assert.Empty(t, peers)
+			_, err := m.FabricPeers(within(t))
+			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
 }
