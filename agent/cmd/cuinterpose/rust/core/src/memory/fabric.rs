@@ -734,16 +734,24 @@ mod tests {
 
     /// A driver that knows what each fabric handle names: an import of a handle whose
     /// bytes are odd is a multicast object. Like CUDA, it refuses a multicast call on
-    /// memory and a multicast object as a member.
+    /// memory and a multicast object as a member. It also refuses any handle that no
+    /// import returned or that a release took back, so a test fails if the shim releases
+    /// a handle that a call still uses or releases one twice.
     mod fake {
         use cudarc::driver::sys::CUresult::{
-            CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED, CUDA_SUCCESS,
+            CUDA_ERROR_INVALID_HANDLE, CUDA_ERROR_INVALID_VALUE, CUDA_ERROR_NOT_SUPPORTED,
+            CUDA_SUCCESS,
         };
         use cudarc::driver::sys::*;
+        use std::collections::BTreeSet;
         use std::ffi::{CStr, c_void};
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
         use std::sync::{Condvar, Mutex};
         use std::time::Duration;
+
+        /// The handles that imports returned and no release took back.
+        static LIVE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+        static IMPORTS: AtomicU64 = AtomicU64::new(0);
 
         /// Set to make the next call that checks it hold in the driver until the test
         /// releases it through `CALL`.
@@ -798,8 +806,20 @@ mod tests {
             handle & 1 == 1
         }
 
-        fn accepted(accepted: bool) -> CUresult {
-            if accepted {
+        /// Whether the driver holds a handle that an import of the fabric handle with
+        /// these bytes returned.
+        pub(super) fn live(byte: u8) -> bool {
+            let live = LIVE.lock().unwrap();
+            live.iter().any(|handle| *handle as u8 == byte)
+        }
+
+        /// The result of a call that names `handles` and that the driver accepts if
+        /// `accepted` and every handle is live.
+        fn accepted(handles: &[u64], accepted: bool) -> CUresult {
+            let live = LIVE.lock().unwrap();
+            if !handles.iter().all(|handle| live.contains(handle)) {
+                CUDA_ERROR_INVALID_HANDLE
+            } else if accepted {
                 CUDA_SUCCESS
             } else {
                 CUDA_ERROR_NOT_SUPPORTED
@@ -821,22 +841,30 @@ mod tests {
             shareable: *mut c_void,
             _: CUmemAllocationHandleType,
         ) -> CUresult {
-            unsafe { handle.write(0x1000 | u64::from(shareable.cast::<u8>().read())) };
+            // Each import returns a handle of its own, which ends in the handle's bytes.
+            let import = IMPORTS.fetch_add(1, Ordering::SeqCst) + 1;
+            let imported =
+                import << 16 | 0x1000 | u64::from(unsafe { shareable.cast::<u8>().read() });
+            LIVE.lock().unwrap().insert(imported);
+            unsafe { handle.write(imported) };
             CUDA_SUCCESS
         }
 
         /// CUDA reports the same properties for both kinds.
         unsafe extern "C" fn cuMemGetAllocationPropertiesFromHandle(
             properties: *mut CUmemAllocationProp,
-            _: u64,
+            handle: u64,
         ) -> CUresult {
-            unsafe {
-                (*properties).location = CUmemLocation {
-                    type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-                    id: 1,
-                }
-            };
-            CUDA_SUCCESS
+            let result = accepted(&[handle], true);
+            if result == CUDA_SUCCESS {
+                unsafe {
+                    (*properties).location = CUmemLocation {
+                        type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+                        id: 1,
+                    }
+                };
+            }
+            result
         }
 
         /// Like CUDA, it refuses any flags, which are reserved.
@@ -844,12 +872,12 @@ mod tests {
             _: CUdeviceptr,
             _: usize,
             _: usize,
-            _: u64,
+            handle: u64,
             flags: u64,
         ) -> CUresult {
             wait();
             if flags == 0 {
-                CUDA_SUCCESS
+                accepted(&[handle], true)
             } else {
                 CUDA_ERROR_INVALID_VALUE
             }
@@ -859,8 +887,12 @@ mod tests {
             CUDA_SUCCESS
         }
 
-        unsafe extern "C" fn cuMemRelease(_: u64) -> CUresult {
-            CUDA_SUCCESS
+        unsafe extern "C" fn cuMemRelease(handle: u64) -> CUresult {
+            if LIVE.lock().unwrap().remove(&handle) {
+                CUDA_SUCCESS
+            } else {
+                CUDA_ERROR_INVALID_HANDLE
+            }
         }
 
         unsafe extern "C" fn cuMemSetAccess(
@@ -874,7 +906,7 @@ mod tests {
 
         unsafe extern "C" fn cuMulticastAddDevice(group: u64, _: CUdevice) -> CUresult {
             wait();
-            accepted(multicast(group))
+            accepted(&[group], multicast(group))
         }
 
         unsafe extern "C" fn cuMulticastBindMem(
@@ -886,7 +918,7 @@ mod tests {
             _: u64,
         ) -> CUresult {
             wait();
-            accepted(multicast(group) && !multicast(member))
+            accepted(&[group, member], multicast(group) && !multicast(member))
         }
 
         unsafe extern "C" fn cuMulticastBindMem_v2(
@@ -898,7 +930,7 @@ mod tests {
             _: usize,
             _: u64,
         ) -> CUresult {
-            accepted(multicast(group) && !multicast(member))
+            accepted(&[group, member], multicast(group) && !multicast(member))
         }
 
         unsafe extern "C" fn cuMulticastBindAddr(
@@ -909,7 +941,7 @@ mod tests {
             _: u64,
         ) -> CUresult {
             wait();
-            accepted(multicast(group))
+            accepted(&[group], multicast(group))
         }
 
         unsafe extern "C" fn cuMulticastBindAddr_v2(
@@ -920,7 +952,7 @@ mod tests {
             _: usize,
             _: u64,
         ) -> CUresult {
-            accepted(multicast(group))
+            accepted(&[group], multicast(group))
         }
 
         unsafe extern "C" fn cuMulticastUnbind(
@@ -930,7 +962,7 @@ mod tests {
             _: usize,
         ) -> CUresult {
             wait();
-            accepted(multicast(group))
+            accepted(&[group], multicast(group))
         }
 
         pub(super) fn lookup(name: &CStr) -> *mut c_void {
@@ -1136,9 +1168,11 @@ mod tests {
                 let memory = import_handle(2);
                 handlers::cuMemMap(0x30_0000, SIZE, 0, memory, 0).unwrap();
                 handlers::cuMemSetAccess(0x30_0000, SIZE, access.as_ptr(), 1).unwrap();
-                // The mapping keeps the import after the application releases its handle.
+                // The mapping keeps the import, and its driver handle, after the application
+                // releases its handle.
                 handlers::cuMemRelease(memory).unwrap();
                 assert_eq!(records().len(), 2);
+                assert!(fake::live(2));
                 handlers::cuMulticastAddDevice(object, 0).unwrap();
                 let group = import_handle(3);
                 handlers::cuMulticastBindAddr(group, 0, 0x30_0000, SIZE, 0).unwrap();
@@ -1181,15 +1215,17 @@ mod tests {
                     )),
                     "{classified:?}"
                 );
-                // An unmapped import of unknown kind without handles is gone.
+                // An unmapped import of unknown kind without handles is gone, and so is its
+                // driver handle.
                 let dropped = import_handle(5);
                 handlers::cuMemMap(0x40_0000, SIZE, 0, dropped, 0).unwrap();
                 handlers::cuMemRelease(dropped).unwrap();
+                assert!(fake::live(5));
                 handlers::cuMemUnmap(0x40_0000, SIZE).unwrap();
                 let gone = records()
                     .iter()
                     .all(|record| !matches!(record, Record::FabricImport { handle: h, .. } if *h == handle(5)));
-                assert!(gone);
+                assert!(gone && !fake::live(5));
             },
         );
     }
@@ -1210,9 +1246,9 @@ mod tests {
                         || release(imported),
                     )
                     .unwrap();
-                    assert!(held(byte), "{byte}");
+                    assert!(held(byte) && fake::live(byte), "{byte}");
                     handlers::cuMemUnmap(address, SIZE).unwrap();
-                    assert!(!held(byte), "{byte}");
+                    assert!(!held(byte) && !fake::live(byte), "{byte}");
                 }
                 // A map that the driver refuses holds nothing once it returns.
                 let refused = import_handle(4);
@@ -1224,7 +1260,7 @@ mod tests {
                     matches!(mapped, Err(Error::Cuda(CUDA_ERROR_INVALID_VALUE))),
                     "{mapped:?}"
                 );
-                assert!(!held(4));
+                assert!(!held(4) && !fake::live(4));
             },
         );
     }
@@ -1281,7 +1317,8 @@ mod tests {
                     .unwrap();
                     // Nothing else held them, so each call released them once recorded.
                     for byte in [1, 2, 3, 4, 5, 7] {
-                        assert!(!held(base + byte), "{}", base + byte);
+                        let byte = base + byte;
+                        assert!(!held(byte) && !fake::live(byte), "{byte}");
                     }
                 }
                 // Calls that the driver refuses on memory release them once they return.
@@ -1309,7 +1346,7 @@ mod tests {
                     );
                 }
                 for byte in [40, 42, 44, 46] {
-                    assert!(!held(byte), "{byte}");
+                    assert!(!held(byte) && !fake::live(byte), "{byte}");
                 }
             },
         );
