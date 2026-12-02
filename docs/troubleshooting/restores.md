@@ -38,11 +38,15 @@ backing store can differ; only the path inside the container has to match.
 Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
 group and member labels that its declaration names. Once the operator creates
 a `PodGroupRestore`, its `Formed` condition says what the group is waiting for.
-A formed group can still wait for the operator to pin its destinations.
 
 ```bash
 kubectl get podgrouprestore <name> -n <ns> -o jsonpath='{.status.conditions}'
 ```
+
+A formed group can still wait for the operator to pin its destinations.
+Check the attempt's `status.members[].nodeName`, which is empty until the
+operator pins the member. The Pod's `nvidia.com/Restored` condition reports
+this wait as “Waiting for PodGroupRestore … to pin this Pod”.
 
 ## A Group Restore Pod Fails Before It Restores
 

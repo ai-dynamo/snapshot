@@ -287,7 +287,8 @@ the pinned Pod and destination container, on the pinned node and primary IP.
 Before it changes the workload, the agent sets `nvidia.com/RestoreStarted`.
 After release it writes the attempt UID in `restore-complete` under `attempt`.
 
-The agent reports a group failure reason in `nvidia.com/GroupRestoreFailed`.
+The agent reports the member's failure in `nvidia.com/Restored`. If the failure
+has a group reason, the agent also sets `nvidia.com/GroupRestoreFailed`.
 If the attempt failed or the API server confirms it is gone, the agent ends
 each destination on its node that still carries the attempt's claim.
 A destination with a matching release marker keeps running. The same cleanup

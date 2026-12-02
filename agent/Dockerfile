@@ -13,8 +13,8 @@
 #     -t snapshot-agent:latest .
 #
 # Optional targets for CI:
-#   docker build --target linter --build-context api=../api .   # Run linting
-#   docker build --target tester --build-context api=../api .   # Run tests
+#   docker build --target linter --build-context api=../api --build-context coordinator=../coordinator .
+#   docker build --target tester --build-context api=../api --build-context coordinator=../coordinator .
 
 # =============================================================================
 # Build Arguments
