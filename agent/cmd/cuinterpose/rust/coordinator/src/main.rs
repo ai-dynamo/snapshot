@@ -2,6 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Validate participants, coordinate CUDA lifecycle phases, and publish state.
+//!
+//! The exit status tells the agent what a failed run may have done to the Pod's
+//! processes. A usage error exits with 2, and any other failure with 1, except a
+//! `--prepare` that started no BeginCheckpoint exchange with any process, which exits
+//! with `SOURCE_UNCHANGED`. The processes then run on as the coordinator found them. A
+//! coordinator that a signal ends has no status, so the agent must take that for a
+//! failure that may have changed them.
 
 mod group;
 mod state;
@@ -36,6 +43,36 @@ struct Arguments {
     #[arg(long = "process", required = true, action = clap::ArgAction::Append,
           value_parser = clap::value_parser!(u32).range(1..))]
     processes: Vec<NamespacePid>,
+}
+
+/// The exit status of a `--prepare` that failed before it started a BeginCheckpoint
+/// exchange with any process of its Pod.
+const SOURCE_UNCHANGED: u8 = 3;
+
+/// What a run may have done to the Pod's processes so far. Only preparation tells the
+/// two apart, so that inspection and restore keep the status of any other failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    /// Preparation has only read from the processes. It stays here until it starts its
+    /// first BeginCheckpoint exchange, whether or not that request arrives.
+    Unchanged,
+    /// A process may have left its active phase.
+    MayHaveChanged,
+}
+
+/// A failed run, and what it may have done to the Pod's processes.
+struct Failure {
+    error: anyhow::Error,
+    source: Source,
+}
+
+impl Failure {
+    fn status(&self) -> u8 {
+        match self.source {
+            Source::Unchanged => SOURCE_UNCHANGED,
+            Source::MayHaveChanged => 1,
+        }
+    }
 }
 
 struct Peer {
@@ -229,8 +266,19 @@ fn collect_records(peers: &[Peer], request: RecordRequest) -> Result<Manifest> {
         .collect()
 }
 
-fn run() -> Result<()> {
+fn run() -> Result<(), Failure> {
     let args = Arguments::parse();
+    let mut source = if args.prepare {
+        Source::Unchanged
+    } else {
+        Source::MayHaveChanged
+    };
+    coordinate(args, &mut source).map_err(|error| Failure { error, source })
+}
+
+/// Run the action that `args` names. Preparation sets `source` before it starts its first
+/// BeginCheckpoint exchange.
+fn coordinate(args: Arguments, source: &mut Source) -> Result<()> {
     ensure!(
         args.inspect || args.prepare || args.restore,
         "an action is required"
@@ -306,6 +354,7 @@ fn run() -> Result<()> {
             .collect();
         // BeginCheckpoint freezes registries, not GPU work. From this point preparation
         // is fail-stop: callers must abandon the checkpoint and all source processes.
+        *source = Source::MayHaveChanged;
         let mut participants = group::alone(collect_records(
             &peers,
             RecordRequest::BeginCheckpoint(&imports),
@@ -361,9 +410,9 @@ fn run() -> Result<()> {
 fn main() -> std::process::ExitCode {
     match run() {
         Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("cuinterpose-coordinator: {error:#}");
-            std::process::ExitCode::FAILURE
+        Err(failure) => {
+            eprintln!("cuinterpose-coordinator: {:#}", failure.error);
+            failure.status().into()
         }
     }
 }

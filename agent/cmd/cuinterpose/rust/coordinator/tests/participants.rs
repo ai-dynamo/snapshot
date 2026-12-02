@@ -256,7 +256,8 @@ impl Harness {
     }
 
     /// Run one action, which must succeed or fail with every diagnostic in `errors`.
-    fn coordinator(&self, mode: &str, errors: &[&str], script: impl FnOnce(&mut Child)) {
+    /// Returns its exit status.
+    fn coordinator(&self, mode: &str, errors: &[&str], script: impl FnOnce(&mut Child)) -> i32 {
         let mut command = Command::new(BINARY);
         command
             .args([mode, "--socket-dir"])
@@ -282,9 +283,10 @@ impl Harness {
         // The coordinator has exited, so a retry or a later phase would already be queued.
         let unexpected = format!("request after the coordinator exited: {stderr}");
         self.assert_no_request(&unexpected, Duration::ZERO);
+        let code = status.code().expect("a signal ended the coordinator");
         if errors.is_empty() {
             assert!(status.success(), "{stderr}");
-            return;
+            return code;
         }
         assert!(!status.success(), "{stderr}");
         for error in errors {
@@ -297,6 +299,7 @@ impl Harness {
                 "failed preparation changed state"
             );
         }
+        code
     }
 
     /// Accept participant `pid`'s next connection and check its request.
@@ -405,10 +408,13 @@ impl Harness {
 fn invalid_arguments_fail_without_contacting_participants() {
     let harness = Harness::new();
     let dir = harness.directory.path().to_str().unwrap();
-    let cases: [(&[&str], &[&str]); 6] = [
+    // A usage error exits with 2, and an argument that the coordinator itself refuses
+    // with 1.
+    let cases: [(&[&str], &[&str], i32); 6] = [
         (
             &["--prepare", "--socket-dir", dir, "--process", "1"],
             &["required arguments", "--checkpoint-dir"],
+            2,
         ),
         (
             &[
@@ -420,6 +426,7 @@ fn invalid_arguments_fail_without_contacting_participants() {
                 "1",
             ],
             &["cannot be used with", "--inspect", "--prepare"],
+            2,
         ),
         (
             &[
@@ -431,14 +438,17 @@ fn invalid_arguments_fail_without_contacting_participants() {
                 "1",
             ],
             &["an action is required"],
+            1,
         ),
         (
             &["--inspect", "--socket-dir", "relative", "--process", "1"],
             &["--socket-dir must be an absolute path"],
+            1,
         ),
         (
             &["--inspect", "--socket-dir", dir, "--process", "0"],
             &["invalid value '0'", "--process"],
+            2,
         ),
         (
             &[
@@ -451,12 +461,13 @@ fn invalid_arguments_fail_without_contacting_participants() {
                 "1",
             ],
             &["duplicate namespace PID"],
+            1,
         ),
     ];
-    for (args, errors) in cases {
+    for (args, errors, code) in cases {
         let (status, stderr) =
             Coordinator::spawn(Command::new(BINARY).args(args), HANG_TIMEOUT).finish();
-        assert!(!status.success(), "{args:?}: {stderr}");
+        assert_eq!(status.code(), Some(code), "{args:?}: {stderr}");
         for error in errors {
             assert!(
                 stderr.contains(error),
@@ -571,6 +582,95 @@ fn missing_participant_socket_fails_with_connect_error() {
             reply(connection, 1, inspection(vec![]));
         });
     }
+}
+
+// Exit status.
+
+/// The status of a preparation that failed before it started any BeginCheckpoint exchange.
+const SOURCE_UNCHANGED: i32 = 3;
+
+#[test]
+fn prepare_that_fails_before_any_begin_checkpoint_exits_with_its_own_status() {
+    let harness = Harness::new();
+    let none = [vec![], vec![]];
+    let invalid = [
+        vec![allocation(), with!(mapping(), Mapping.size = 8192)],
+        vec![],
+    ];
+    let refused = |harness: &Harness, kind: RecordRequest| {
+        reply(
+            harness.request(1, kind.request(1)),
+            1,
+            Err("refused".into()),
+        );
+    };
+    // A participant refuses the inspection that starts preparation.
+    let status = harness.coordinator("--prepare", &["Inspect: ", "refused"], |_| {
+        refused(&harness, RecordRequest::Inspect);
+    });
+    assert_eq!(status, SOURCE_UNCHANGED);
+    // The coordinator refuses the inspected topology.
+    let status = harness.coordinator("--prepare", &["invalid mapping"], |_| {
+        harness.answer(RecordRequest::Inspect, &invalid);
+    });
+    assert_eq!(status, SOURCE_UNCHANGED);
+    // The same failures of an inspection alone, or of a restore, keep the usual status.
+    harness.write_state(&none);
+    for mode in ["--inspect", "--restore"] {
+        let status = harness.coordinator(mode, &["Inspect: ", "refused"], |_| {
+            refused(&harness, RecordRequest::Inspect);
+        });
+        assert_eq!(status, 1, "{mode}");
+    }
+    // The state file exists, so preparation contacts no participant.
+    let status = harness.coordinator("--prepare", &["already exists"], |_| {});
+    assert_eq!(status, SOURCE_UNCHANGED);
+}
+
+#[test]
+fn prepare_that_fails_from_its_first_begin_checkpoint_on_exits_with_the_usual_status() {
+    let harness = Harness::new();
+    let none = [vec![], vec![]];
+    let invalid = [
+        vec![allocation(), with!(mapping(), Mapping.size = 8192)],
+        vec![],
+    ];
+    // The first participant refuses BeginCheckpoint.
+    let status = harness.coordinator("--prepare", &["BeginCheckpoint: ", "refused"], |_| {
+        harness.answer(RecordRequest::Inspect, &none);
+        let connection = harness.request(1, RecordRequest::BeginCheckpoint.request(1));
+        reply(connection, 1, Err("refused".into()));
+    });
+    assert_eq!(status, 1);
+    // The coordinator refuses the topology that BeginCheckpoint froze.
+    let status = harness.coordinator("--prepare", &["invalid mapping"], |_| {
+        harness.answer(RecordRequest::Inspect, &none);
+        harness.answer(RecordRequest::BeginCheckpoint, &invalid);
+    });
+    assert_eq!(status, 1);
+    // A later step fails.
+    let status = harness.coordinator("--prepare", &["PrepareMulticast: ", "refused"], |_| {
+        harness.begin(&none);
+        let [first, second] =
+            [1, 2].map(|pid| harness.execute(pid, &Operation::PrepareMulticast, vec![]));
+        reply(first, 1, Err("refused".into()));
+        reply(second, 2, completed(&Operation::PrepareMulticast, 0));
+    });
+    assert_eq!(status, 1);
+    // The first exchange counts once it starts, even if no request arrives: the socket
+    // of participant 1 is gone by then.
+    let error = format!(
+        "BeginCheckpoint: {}: connect failed",
+        harness.participant(1)
+    );
+    let status = harness.coordinator("--prepare", &[&error], |_| {
+        let connection = harness.request(1, RecordRequest::Inspect.request(1));
+        std::fs::remove_file(harness.endpoint(1)).unwrap();
+        reply(connection, 1, inspection(vec![]));
+        let connection = harness.request(2, RecordRequest::Inspect.request(2));
+        reply(connection, 2, inspection(vec![]));
+    });
+    assert_eq!(status, 1);
 }
 
 // Phase dispatch.
