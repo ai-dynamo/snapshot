@@ -223,6 +223,12 @@ cuinterpose when the shim is in use. A failure here, or in the CRIU dump that
 follows, leaves the source process unsafe to resume, so the agent terminates
 it.
 
+One failure here leaves the source running: a cuinterpose preparation that
+fails before it asks any process to begin a checkpoint, for example when a
+process refuses the inspection that preparation starts with. Nothing has
+changed in the source by then, so the checkpoint fails without a
+`SourcePodTerminated` event.
+
 **Likely causes:**
 
 - A kernel still running or a stream still busy when the lock was taken

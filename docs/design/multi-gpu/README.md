@@ -951,6 +951,10 @@ cuinterpose-coordinator (--inspect | --prepare | --restore)
 Select exactly one operation.
 The [capture](#capture) and [restore](#restore) sequences define when the agent invokes each operation relative to the CUDA Driver and CRIU.
 
+The coordinator exits with 0 on success, with 2 for a usage error, and with 1 for any other failure.
+The one exception is a `--prepare` that fails before it starts a `BEGIN_CHECKPOINT` exchange with any process, which exits with 3.
+[Failure behavior](#failure-behavior) describes what the agent does with each status.
+
 #### Capture requirements
 
 Snapshot captures every CUDA process, while the coordinator operates only on processes that have initialized CuInterpose's core.
@@ -986,7 +990,9 @@ If a reply is lost, the coordinator cannot determine which driver mutations comp
 It therefore abandons the attempt rather than retrying.
 
 Read-only inspection is different because it leaves the source workload unchanged.
-Once preparation begins, the agent terminates the source workload if preparation fails or a reply is lost.
+Preparation starts with such an inspection, so a preparation that fails before it starts a `BEGIN_CHECKPOINT` exchange with any process has changed nothing either.
+The coordinator then exits with status 3, and the agent fails the capture and leaves the source workload running.
+From the first `BEGIN_CHECKPOINT` exchange on, the agent terminates the source workload if preparation fails, a reply is lost, or a signal ends the coordinator.
 Callers that run the coordinator directly must enforce the same rule.
 
 An application operation can return an ordinary driver error when it has not irreversibly changed tracked state.
