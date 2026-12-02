@@ -73,6 +73,15 @@ imports the memory again, with `CUDA_ERROR_INVALID_VALUE` on an r620 driver
 older than 620.58. To select a newer user-mode driver, see
 [Select a Newer User-Mode Driver](../operate/cuda-driver.md#select-a-newer-user-mode-driver).
 
+CUDA shares FABRIC memory only between processes that have access to a common
+IMEX channel, a device file under `/dev/nvidia-caps-imex-channels/`. This holds
+for the restore Pods as it does for the source Pods: a restored process
+exports its memory again and its importers import it again. Give every restore
+Pod of the group access to a common channel, the way the source Pods got
+theirs, for example a ComputeDomain channel claim with the NVIDIA DRA driver.
+Snapshot does not check channels at admission. Without a common channel, CUDA
+refuses the import with `CUDA_ERROR_NOT_PERMITTED`, and the restore fails.
+
 At restore, the members of a pod group that share FABRIC memory, directly or
 through other members, must have their GPUs in one NVLink clique of one cluster.
 This covers every GPU of their destination containers, including GPUs that do
