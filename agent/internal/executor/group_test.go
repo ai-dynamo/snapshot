@@ -774,7 +774,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 	}{
 		{
 			name:      "the peer arrives late",
-			wantSteps: []string{"record", "the peer arrives at net-freeze", "hold", "dump"},
+			wantSteps: []string{"record", "the peer arrives at net-freeze", "hold", "keepalive off", "dump", "fix images"},
 		},
 		{
 			name:      "the peer fails instead of arriving",
@@ -785,7 +785,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			member, peer := joinMembers(t)
-			steps := make(chan string, 4)
+			steps := make(chan string, 8)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
 				tc.peerFails, letGo, steps, group.NetFreeze, group.NetFreeze, group.NetHeld)
@@ -841,9 +841,10 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 
 // A member of a pod group repeats a failed dump while it has a retry budget
 // and its workload is still dumpable, as a Pod captured on its own does. It
-// stays under the hold that it installed before its first dump, skips CRIU's
-// network lock in every dump, and passes no barrier again. Without a budget
-// its first failed dump fails the attempt.
+// stays under the hold that it installed before its first dump, with the
+// keepalive of its sockets off, skips CRIU's network lock in every dump, and
+// passes no barrier again. The dump that succeeds gets the keepalive back in
+// its images. Without a budget its first failed dump fails the attempt.
 func TestGroupCheckpointRepeatsAFailedDumpUnderItsHold(t *testing.T) {
 	originalDelay := dumpRetryInitialDelay
 	t.Cleanup(func() { dumpRetryInitialDelay = originalDelay })
@@ -856,24 +857,29 @@ func TestGroupCheckpointRepeatsAFailedDumpUnderItsHold(t *testing.T) {
 		wantErr   string
 	}{
 		{
-			name:      "with a retry budget, the member dumps again",
-			budget:    1,
-			wantSteps: []string{"record", "the peer arrives at net-freeze", "hold", "record the tree", "dump", "dump"},
+			name:   "with a retry budget, the member dumps again",
+			budget: 1,
+			wantSteps: []string{
+				"record", "the peer arrives at net-freeze", "hold", "keepalive off", "record the tree", "dump", "dump",
+				"fix images",
+			},
 		},
 		{
 			name:      "without a retry budget, the failed dump fails the attempt",
-			wantSteps: []string{"record", "the peer arrives at net-freeze", "hold", "dump"},
+			wantSteps: []string{"record", "the peer arrives at net-freeze", "hold", "keepalive off", "dump"},
 			wantErr:   "the dump failed",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			member, peer := joinMembers(t)
-			steps := make(chan string, 8)
+			steps := make(chan string, 16)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
 				false, letGo, steps, group.NetFreeze, group.NetFreeze, group.NetHeld)
 			socket := serveCheckpointStaging(t, t.TempDir())
 			stub := stubSourceHold(t, nil)
+			// Not the lift, which comes after the steps are read.
+			stub.keepalive.steps = steps
 			install := holdSourceFunc
 			holdSourceFunc = func(cgroupPath string) (connectionHold, error) {
 				steps <- "hold"

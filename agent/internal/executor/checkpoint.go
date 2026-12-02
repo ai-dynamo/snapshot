@@ -659,7 +659,6 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		if err != nil {
 			return nil, failStep(StepHoldSourceTraffic, err)
 		}
-		timings.HoldInstallDuration = time.Since(holdStart)
 		// The dump ends the source, and the agent terminates a member whose
 		// capture failed after it started. Until then the hold stays, so a
 		// member that a failed dump resumed does not send to a peer that has
@@ -668,8 +667,21 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		// is gone, across every dump and the waits between them, and passes
 		// each barrier once. The kernel's timers run on under the hold, as
 		// under CRIU's lock, so a connection that is held for longer than its
-		// keepalive or its retransmissions allow still ends on this side.
+		// retransmissions allow still ends on this side.
 		defer hold.release(true)
+		// The member's sockets are without keepalive from here on, in every
+		// dump. The dump that succeeds gets it back in its images.
+		if err := hold.suspendKeepalive(); err != nil {
+			return nil, failStep(StepHoldSourceTraffic, err)
+		}
+		timings.HoldInstallDuration = time.Since(holdStart)
+		unfixed := dump
+		dump = func() error {
+			if err := unfixed(); err != nil {
+				return err
+			}
+			return hold.restoreKeepaliveInImages(checkpointDir)
+		}
 		// A hold acts only while its cgroup has a socket, so no member's dump
 		// takes its sockets away while another member can still send to them.
 		barrierStart := time.Now()
@@ -682,7 +694,7 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		// A Pod captured on its own holds its traffic for each dump, as
 		// CRIU's lock would.
 		unheld := dump
-		dump = func() error { return dumpHeld(log, state.HostCgroupPath, timings, unheld) }
+		dump = func() error { return dumpHeld(log, state.HostCgroupPath, checkpointDir, timings, unheld) }
 	}
 
 	// Recorded once the workload is suspended, so a later probe compares against
