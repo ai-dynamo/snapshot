@@ -8,24 +8,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 )
 
-// ContainerMapping maps a member's checkpointed container to the restore Pod's
-// container that receives its processes.
-type ContainerMapping struct {
-	// Source is the member's checkpointed container.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Source string `json:"source"`
-
-	// Destination is the restore Pod's container that receives the processes.
-	// +kubebuilder:validation:Required
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Destination string `json:"destination"`
-}
-
 // PodGroupRestoreSpec is written by the operator when it creates the attempt,
 // at its group's first Pod, and never changes.
 // +kubebuilder:validation:XValidation:rule="!has(self.selector.matchExpressions) || size(self.selector.matchExpressions) == 0",message="selector must use matchLabels only"
@@ -109,7 +91,7 @@ type PodGroupRestorePod struct {
 	// +kubebuilder:validation:MaxItems=1
 	// +listType=map
 	// +listMapKey=source
-	ContainerMappings []ContainerMapping `json:"containerMappings,omitempty"`
+	ContainerMappings []PodGroupRestoreContainerMapping `json:"containerMappings,omitempty"`
 	// +optional
 	Claimed bool `json:"claimed,omitempty"`
 }
@@ -140,7 +122,7 @@ type PodGroupRestoreMemberStatus struct {
 	// +listType=map
 	// +listMapKey=source
 	// +kubebuilder:validation:Required
-	ContainerMappings []ContainerMapping `json:"containerMappings"`
+	ContainerMappings []PodGroupRestoreContainerMapping `json:"containerMappings"`
 	// NodeName, Containers, and TargetPodIP are pinned by the operator from
 	// the Pod's status when it records the member Admitted.
 	// +optional
@@ -175,6 +157,24 @@ type PodGroupRestoreMemberStatus struct {
 	// +optional
 	// +kubebuilder:validation:MaxLength=1024
 	Message string `json:"message,omitempty"`
+}
+
+// PodGroupRestoreContainerMapping maps a member's checkpointed container to
+// the restore Pod's container that receives its processes.
+type PodGroupRestoreContainerMapping struct {
+	// Source is the member's checkpointed container.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Source string `json:"source"`
+
+	// Destination is the restore Pod's container that receives the processes.
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Destination string `json:"destination"`
 }
 
 // PodGroupRestoreContainerStatus pins one destination container of a restore

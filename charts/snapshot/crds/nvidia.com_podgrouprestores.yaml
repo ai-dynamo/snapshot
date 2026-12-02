@@ -292,8 +292,8 @@ spec:
                         because a member is one rank.
                       items:
                         description: |-
-                          ContainerMapping maps a member's checkpointed container to the restore Pod's
-                          container that receives its processes.
+                          PodGroupRestoreContainerMapping maps a member's checkpointed container to
+                          the restore Pod's container that receives its processes.
                         properties:
                           destination:
                             description: Destination is the restore Pod's container
@@ -473,8 +473,8 @@ spec:
                         empty, while the mapping isn't validated.
                       items:
                         description: |-
-                          ContainerMapping maps a member's checkpointed container to the restore Pod's
-                          container that receives its processes.
+                          PodGroupRestoreContainerMapping maps a member's checkpointed container to
+                          the restore Pod's container that receives its processes.
                         properties:
                           destination:
                             description: Destination is the restore Pod's container
