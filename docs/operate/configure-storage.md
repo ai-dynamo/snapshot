@@ -264,7 +264,7 @@ DaemonSet once the operator pod is Ready, so PageBroker reads the operator's
 current configuration. PageBroker does not re-read it while running.
 
 Such a change does not move the default store, and new snapshots wait with
-`StoreNotReady` until a store exists at the new location. See
+`StoreNotReady` until a `Ready` store at the new location is the default. See
 [Default Store](#default-store).
 
 ## Node Cache
@@ -766,10 +766,12 @@ and one location has one `Ready` store.
       endpoint: https://s3.example.com
       region: us-east-1
       bucket: new-bucket
+      prefix: snapshots
   ```
 
-  Give the store the credentials Secret, CA bundle and addressing of
-  `storage.s3`.
+  The endpoint, region, bucket and prefix must equal the `storage.s3` values;
+  leave `prefix` out when `storage.s3.prefix` is empty. Give the store the
+  credentials Secret, CA bundle and addressing of `storage.s3` too.
 
 - **Another name at the same location:** delete the old store, create the new
   store at the same location, change `storage.defaultStoreName`, and run
