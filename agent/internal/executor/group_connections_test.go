@@ -322,15 +322,27 @@ func TestKeptConnectionsLiftTheHoldUntilALiftSucceeds(t *testing.T) {
 		// lifts, in order.
 		barrierErr error
 		liftErrs   []error
-		wantLifts  int
+		// wantErr is the failure that the restore reports, if it fails.
+		wantErr string
+		// wantServeLifts is how often the hold was lifted by the time nsrestore
+		// has its answer or its refusal, and wantLifts once the restore has
+		// cleaned up as well.
+		wantServeLifts, wantLifts int
 	}{
-		{name: "every member restored its sockets", wantLifts: 1},
+		{name: "every member restored its sockets", wantServeLifts: 1, wantLifts: 1},
 		{
 			name:       "the restore failed before every member restored its sockets",
 			barrierErr: errors.New("session failed"),
+			wantErr:    "session failed",
 			wantLifts:  1,
 		},
-		{name: "the first lift failed", liftErrs: []error{errors.New("detach failed")}, wantLifts: 2},
+		{
+			name:           "the first lift failed",
+			liftErrs:       []error{errors.New("detach failed")},
+			wantErr:        "detach failed",
+			wantServeLifts: 1,
+			wantLifts:      2,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			hold := &fakeHold{liftErrs: tc.liftErrs}
@@ -343,13 +355,30 @@ func TestKeptConnectionsLiftTheHoldUntilALiftSucceeds(t *testing.T) {
 			k.connections = []criu.TCPConnection{keptConnection("100.66.1.10:40000", "100.66.2.20:6001")}
 			k.hold = hold
 			k.start(context.Background())
-			_ = await(t, nsrestoreSide(k))
-			_ = k.wait(nil)
+			continued := await(t, nsrestoreSide(k))
+			err := k.wait(nil)
 			if got := <-lifted; got != 0 {
 				t.Fatalf("the hold was lifted %d times before the barrier, want it in place", got)
 			}
+			if tc.wantErr == "" {
+				if continued != nil || err != nil {
+					t.Fatalf("nsrestore's post-restore hook = %v and wait = %v, want the restore to continue", continued, err)
+				}
+			} else {
+				// nsrestore gets no answer, so CRIU aborts before any task runs.
+				if continued == nil {
+					t.Error("nsrestore's post-restore hook succeeded, want it to abort the restore")
+				}
+				if StepOf(err) != StepKeepPeerConnections || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("wait = %v, want %q while keeping the connections", err, tc.wantErr)
+				}
+			}
+			if hold.lifts != tc.wantServeLifts {
+				t.Errorf("the hold was lifted %d times before the restore's cleanup, want %d", hold.lifts, tc.wantServeLifts)
+			}
 
-			// As the restore does once nsrestore has exited.
+			// As the restore does once nsrestore has exited. This lifts a hold
+			// that is still in place.
 			k.close()
 			if hold.lifts != tc.wantLifts {
 				t.Fatalf("the hold was lifted %d times, want %d", hold.lifts, tc.wantLifts)
