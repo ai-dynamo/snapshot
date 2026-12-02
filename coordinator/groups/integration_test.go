@@ -1030,9 +1030,10 @@ func TestRestartWithoutRoom(t *testing.T) {
 		groups[i] = g
 	}
 
-	// Room for the control bucket of one session of the largest membership.
+	// Both data reservations fit in memory. The file store fits one control bucket.
 	coord := coordinatortest.StartUnready(t, func(cfg *server.Config) {
 		cfg.MaxBytes, cfg.MaxValue = session.ControlBytes(session.MaxMembers), session.MaxLibraryValue
+		cfg.MemberBytes, cfg.MaxLibraryKeys = 4<<10, 8
 	})
 	h := startHost(t, here, coord)
 	require.Eventually(t, coord.Ready, timeout, 10*time.Millisecond)
@@ -1041,6 +1042,7 @@ func TestRestartWithoutRoom(t *testing.T) {
 		return holds
 	})
 	require.GreaterOrEqual(t, held, 0, "the coordinator must hold one of the sessions")
+	h.requireNotEnded(t, groups[held].UID)
 	waiting := groups[1-held]
 	// The file store has room for one control bucket only.
 	_, holds := coord.Ended(waiting.UID)
@@ -1048,6 +1050,7 @@ func TestRestartWithoutRoom(t *testing.T) {
 
 	require.NoError(t, k8s.Delete(within(t), groups[held]))
 	h.awaitHeld(t, waiting.UID, true)
+	h.requireNotEnded(t, waiting.UID)
 }
 
 // logLines records every log line.
