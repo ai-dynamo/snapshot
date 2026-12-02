@@ -1603,6 +1603,13 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 
 	var unavailable *snapshotstore.UnavailableError
 	if errors.As(cause, &unavailable) {
+		// A restore in progress resolved its store once. It is retried, so a
+		// completed restore still gets its post-restore action.
+		if restoreInProgress(pod) {
+			w.log.Info("Restore remains in progress while its store cannot be used", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "message", unavailable.Message)
+			emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, snapshotstore.ReasonStoreUnavailable, unavailable.Message)
+			return true
+		}
 		w.log.Error(cause, "Restore request failed", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
 		err := w.finishRestore(ctx, pod, corev1.ConditionFalse, snapshotstore.ReasonStoreUnavailable, unavailable.Message)
 		return err != nil
