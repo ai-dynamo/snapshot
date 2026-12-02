@@ -4,6 +4,7 @@
 package cgrouphold
 
 import (
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -221,6 +222,82 @@ func TestCheckLeavesNoHold(t *testing.T) {
 	if n := attached(t, cgroup); n != 0 {
 		t.Errorf("the cgroup has %d programs after the check, want none", n)
 	}
+}
+
+// The set has one key for a connection, as the cgroup's socket has it, and each
+// program builds that key from a packet: the egress program from a packet that
+// the socket sends, the ingress program from one that it receives. This runs
+// both programs on packets with fixed addresses and ports.
+func TestProgramsDropAHeldConnectionsPacketsInBothDirections(t *testing.T) {
+	requirePrivileges(t)
+	spec, err := loadHold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec.Maps[holdMapHeld].Contents = []ebpf.MapKV{
+		{Key: key(connection("10.1.4.21:40000", "10.1.4.22:6001")), Value: uint8(0)},
+	}
+	var objects holdObjects
+	if err := spec.LoadAndAssign(&objects, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer objects.Close()
+
+	const tcp, udp = 6, 17
+	local, remote := [4]byte{10, 1, 4, 21}, [4]byte{10, 1, 4, 22}
+	// The verdicts of a cgroup_skb program.
+	const drop, pass = 0, 1
+	for _, tc := range []struct {
+		name                 string
+		program              *ebpf.Program
+		protocol             byte
+		source, dest         [4]byte
+		sourcePort, destPort uint16
+		want                 uint32
+	}{
+		{"what the socket sends", objects.HoldEgress, tcp, local, remote, 40000, 6001, drop},
+		{"what the socket receives", objects.HoldIngress, tcp, remote, local, 6001, 40000, drop},
+		// The other end's packets, if its socket were in this cgroup. The hold
+		// lists a connection from one end only.
+		{"what the peer's end sends", objects.HoldEgress, tcp, remote, local, 6001, 40000, pass},
+		{"what the peer's end receives", objects.HoldIngress, tcp, local, remote, 40000, 6001, pass},
+		{"another local port", objects.HoldEgress, tcp, local, remote, 40001, 6001, pass},
+		{"another remote port", objects.HoldIngress, tcp, remote, local, 6002, 40000, pass},
+		{"another remote address", objects.HoldEgress, tcp, local, [4]byte{10, 1, 4, 23}, 40000, 6001, pass},
+		{"a UDP packet with the same addresses and ports", objects.HoldEgress, udp, local, remote, 40000, 6001, pass},
+	} {
+		got, _, err := tc.program.Test(ipv4Packet(tc.protocol, tc.source, tc.dest, tc.sourcePort, tc.destPort))
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: the program returned %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+// ipv4Packet returns an Ethernet frame with an IPv4 packet of protocol, from
+// source to dest. The transport header has the two ports, where TCP and UDP
+// have them, and a TCP header's length.
+func ipv4Packet(protocol byte, source, dest [4]byte, sourcePort, destPort uint16) []byte {
+	frame := make([]byte, 14+20+20)
+	// EtherType: IPv4.
+	frame[12], frame[13] = 0x08, 0x00
+	ip := frame[14:34]
+	// Version 4, and a header of five 32-bit words.
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:], uint16(len(frame)-14))
+	// Time to live.
+	ip[8] = 64
+	ip[9] = protocol
+	copy(ip[12:16], source[:])
+	copy(ip[16:20], dest[:])
+	transport := frame[34:]
+	binary.BigEndian.PutUint16(transport[0:], sourcePort)
+	binary.BigEndian.PutUint16(transport[2:], destPort)
+	// A TCP header of five 32-bit words.
+	transport[12] = 5 << 4
+	return frame
 }
 
 func requirePrivileges(t *testing.T) {
