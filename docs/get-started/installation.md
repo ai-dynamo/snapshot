@@ -17,6 +17,19 @@ Review the [Prerequisites](prerequisites.md) before installing.
 - Cluster-scoped RBAC for the agent and the operator.
 - The seccomp profile that CRIU needs.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5f7d2c5eeae7fcc4ea6bf37fa329e2783ec29734360a7df944a19152a88e3b42 -->
+
+The [operator ClusterRole](../../charts/snapshot/templates/operator-rbac.yaml)
+grants `update` on `snapshotjobs/finalizers` in the `nvidia.com` API group.
+If you set `rbac.create=false`, add this rule to your operator ClusterRole
+before you install or upgrade. OpenShift and other clusters that enable
+`OwnerReferencesPermissionEnforcement` require this permission to create a
+SnapshotJob's source Job.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Allow the Privileged Node Agent
 
 The node agent needs elevated privileges to checkpoint and restore processes:
