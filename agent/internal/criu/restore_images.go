@@ -464,6 +464,18 @@ func isEstablishedTCP(socket *sk_inet.InetSkEntry) bool {
 // with many network plugins is that of a bridge or a tunnel and not the
 // node's own. The other member does not see this Pod's IP on such a
 // connection either, so both ends restore it closed.
+//
+// The match is by address, and an address is not a member. Whatever else has
+// a member's IP is taken for that member: another container of its Pod, or,
+// for a member on the host network, whose IP is its node's, anything on the
+// node, such as the kubelet or another hostNetwork Pod. A connection to one of
+// those is kept as one to the member is: the agent holds it, and CRIU restores
+// it in repair mode toward the member's new IP, where nothing has its other
+// end. Once the hold is lifted and CRIU takes the socket out of repair mode,
+// the kernel sends a window probe, the host at that IP answers it with a
+// reset, and the connection ends. Had the restore not kept it, it would have
+// come back closed. It lives on only when neither address moved and its other
+// end is still there.
 func isPeerConnection(socket *sk_inet.InetSkEntry, ipMap IPMap) bool {
 	local, okLocal := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
 	remote, okRemote := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)

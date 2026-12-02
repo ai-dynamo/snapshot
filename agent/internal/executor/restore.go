@@ -125,7 +125,6 @@ type RestoreRequest struct {
 	PodName                     string
 	PodNamespace                string
 	TargetPodIP                 string
-	HostNetwork                 bool
 	ArtifactContainerName       string
 	DestinationContainerName    string
 	Clientset                   kubernetes.Interface
@@ -324,7 +323,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
 		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, func() error {
-			return checkKeptConnections(req.Group, manifest, req.TargetPodIP, req.HostNetwork, snap.CgroupRoot)
+			return checkKeptConnections(req.Group, manifest, req.TargetPodIP, snap.CgroupRoot)
 		}); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
