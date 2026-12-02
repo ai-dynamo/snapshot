@@ -234,9 +234,15 @@ fn memory_and_a_multicast_object_shared_by_two_pods_restore_as_a_group() {
     }
     assert_eq!(alone.fails(), [1]);
     let capture = checkpoint_group(&pods, &[creator.pid(), importer.pid()]);
-    // Inspection told each agent its rank's FABRIC peers: {0: [1], 1: [0]}.
+    // Inspection told each agent its rank's FABRIC peers. Rank 1 imports memory and a
+    // multicast object from rank 0, so each rank is the other's multicast peer too:
+    // {0: {peers: [1], multicast: [1]}, 1: {peers: [0], multicast: [0]}}.
     let peers = capture.value("inspect.fabric-peers").unwrap();
-    assert_eq!(peers, b"\x82\x00\x91\x01\x01\x91\x00");
+    assert_eq!(
+        peers,
+        b"\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x91\x01\
+          \x01\x82\xa5peers\x91\x00\xa9multicast\x91\x00"
+    );
     // Each Pod saved its own records, with the handles that the application passed on.
     let saved = [pods[0].saved(), pods[1].saved()];
     for (state, child) in saved.iter().zip([&creator, &importer]) {

@@ -1237,9 +1237,9 @@ fn relay_alone_in_its_group_runs_every_mode_through_the_session() {
             "restore.9.cmd"
         ]
     );
-    // A relay alone in its group has no FABRIC peers: {0: []}.
+    // A relay alone in its group has no FABRIC peers: {0: {peers: [], multicast: []}}.
     let peers = agent.value("inspect.fabric-peers").unwrap();
-    assert_eq!(peers, b"\x81\x00\x90");
+    assert_eq!(peers, b"\x81\x00\x82\xa5peers\x90\xa9multicast\x90");
 }
 
 #[test]

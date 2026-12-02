@@ -8,7 +8,7 @@
 //! relays only run the steps that they are sent. A Pod alone leads a group of one, without
 //! a session.
 
-use crate::group::{GroupPid, HandleTable, Membership, Pods, Rank, Topology};
+use crate::group::{FabricPeers, GroupPid, HandleTable, Membership, Pods, Rank, Topology};
 use crate::session::{self, Session};
 use anyhow::{Context, Result, bail, ensure};
 use cuinterpose_protocol::{
@@ -16,13 +16,15 @@ use cuinterpose_protocol::{
     Operation,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, SystemTime};
 
 /// The key under which the leader of an inspection publishes, for each relay rank, the
 /// other ranks that share FABRIC memory or multicast objects with it. The agent keeps
-/// those ranks in one NVLink fabric at restore. The value is a MessagePack map from each
-/// relay rank to a sorted array of ranks, empty for a rank without peers.
+/// those ranks in one NVLink fabric at restore, and the ranks that share a multicast
+/// object where multicast can reach them all. The value is a MessagePack map from each
+/// relay rank to its `FabricPeers`: a map of `peers` and `multicast`, each a sorted array
+/// of ranks, empty for a rank without any.
 const FABRIC_PEERS: &str = "inspect.fabric-peers";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,7 +257,7 @@ fn per_process<T>(
 }
 
 /// The FABRIC peers of every relay rank, as `FABRIC_PEERS` holds them.
-fn fabric_peers(group: &Group, topology: &Topology) -> BTreeMap<Rank, Vec<Rank>> {
+fn fabric_peers(group: &Group, topology: &Topology) -> BTreeMap<Rank, FabricPeers> {
     group
         .relays
         .iter()
@@ -263,27 +265,38 @@ fn fabric_peers(group: &Group, topology: &Topology) -> BTreeMap<Rank, Vec<Rank>>
         .collect()
 }
 
-/// Refuse any peer of a rank in `current` that inspection did not publish.
+/// Refuse any peer of a rank in `current` that inspection did not publish, and any
+/// published peer with which the rank now also shares a multicast object.
 fn check_fabric_peers(
-    published: &BTreeMap<Rank, Vec<Rank>>,
-    current: &BTreeMap<Rank, Vec<Rank>>,
+    published: &BTreeMap<Rank, FabricPeers>,
+    current: &BTreeMap<Rank, FabricPeers>,
 ) -> Result<()> {
-    let gained: Vec<String> = current
+    let none = FabricPeers::default();
+    let gained: Vec<(Rank, FabricPeers)> = current
         .iter()
-        .filter_map(|(rank, peers)| {
-            let known = published.get(rank).map_or(&[][..], Vec::as_slice);
-            let gained: Vec<Rank> = peers
-                .iter()
-                .filter(|peer| !known.contains(peer))
-                .copied()
-                .collect();
-            (!gained.is_empty()).then(|| format!("rank {rank} with ranks {gained:?}"))
-        })
+        .map(|(rank, peers)| (*rank, peers.gained(published.get(rank).unwrap_or(&none))))
         .collect();
+    // The ranks that gained what `shared` selects, each with the ranks it gained.
+    let listed = |shared: fn(&FabricPeers) -> &BTreeSet<Rank>| {
+        let ranks: Vec<String> = gained
+            .iter()
+            .filter(|(_, gained)| !shared(gained).is_empty())
+            .map(|(rank, gained)| {
+                let peers: Vec<_> = shared(gained).iter().collect();
+                format!("rank {rank} with ranks {peers:?}")
+            })
+            .collect();
+        ranks.join(", ")
+    };
+    let peers = listed(|gained| &gained.peers);
     ensure!(
-        gained.is_empty(),
-        "ranks share FABRIC memory that inspection did not publish: {}",
-        gained.join(", ")
+        peers.is_empty(),
+        "ranks share FABRIC memory that inspection did not publish: {peers}"
+    );
+    let multicast = listed(|gained| &gained.multicast);
+    ensure!(
+        multicast.is_empty(),
+        "ranks share a FABRIC multicast object that inspection did not publish: {multicast}"
     );
     Ok(())
 }
@@ -749,6 +762,41 @@ mod tests {
             .collect()
     }
 
+    /// `records` without the multicast object and what a process records of it.
+    fn without_multicast(records: Manifest) -> Manifest {
+        let multicast = |record: &Record| {
+            matches!(
+                record,
+                Record::Multicast { .. }
+                    | Record::MulticastDevice { .. }
+                    | Record::MulticastBinding { .. }
+                    | Record::FabricExport {
+                        kind: FabricKind::Multicast,
+                        ..
+                    }
+                    | Record::FabricImport {
+                        kind: Some(FabricKind::Multicast),
+                        ..
+                    }
+            )
+        };
+        records
+            .into_iter()
+            .map(|(pid, mut records)| {
+                records.retain(|record| !multicast(record));
+                (pid, records)
+            })
+            .collect()
+    }
+
+    /// A rank's FABRIC peers, and those of them that share a multicast object with it.
+    fn shares(peers: &[Rank], multicast: &[Rank]) -> FabricPeers {
+        FabricPeers {
+            peers: peers.iter().copied().collect(),
+            multicast: multicast.iter().copied().collect(),
+        }
+    }
+
     type Calls = Arc<Mutex<Vec<Command>>>;
 
     /// One Pod whose shims answer as scripted.
@@ -1037,11 +1085,22 @@ mod tests {
     fn inspect_publishes_the_ranks_that_share_fabric_memory_before_done() {
         let agent = FakeAgent::default();
         inspect(&agent);
-        // Ranks 1 and 2 import from rank 0, so the map is {0: [1, 2], 1: [0], 2: [0]}.
+        // Ranks 1 and 2 import memory and a multicast object from rank 0, so every peer
+        // is a multicast peer: {0: {peers: [1, 2], multicast: [1, 2]}, 1: {peers: [0],
+        // multicast: [0]}, 2: {peers: [0], multicast: [0]}}.
         let value = agent.value(FABRIC_PEERS).unwrap();
-        assert_eq!(value, b"\x83\x00\x92\x01\x02\x01\x91\x00\x02\x91\x00");
-        let peers: BTreeMap<Rank, Vec<Rank>> = rmp_serde::from_slice(&value).unwrap();
-        let expected = BTreeMap::from([(0, vec![1, 2]), (1, vec![0]), (2, vec![0])]);
+        assert_eq!(
+            value,
+            b"\x83\x00\x82\xa5peers\x92\x01\x02\xa9multicast\x92\x01\x02\
+              \x01\x82\xa5peers\x91\x00\xa9multicast\x91\x00\
+              \x02\x82\xa5peers\x91\x00\xa9multicast\x91\x00"
+        );
+        let peers: BTreeMap<Rank, FabricPeers> = rmp_serde::from_slice(&value).unwrap();
+        let expected = BTreeMap::from([
+            (0, shares(&[1, 2], &[1, 2])),
+            (1, shares(&[0], &[0])),
+            (2, shares(&[0], &[0])),
+        ]);
         assert_eq!(peers, expected);
         let inserted = agent.inserted();
         let position = |key: &str| {
@@ -1060,8 +1119,55 @@ mod tests {
     fn inspect_publishes_no_peers_for_ranks_that_share_no_fabric_memory() {
         let agent = FakeAgent::default();
         inspect_pods(&agent, separate());
+        // Every rank has an entry: {0: {peers: [], multicast: []}, 1: ..., 2: ...}.
         let value = agent.value(FABRIC_PEERS).unwrap();
-        assert_eq!(value, b"\x83\x00\x90\x01\x90\x02\x90");
+        assert_eq!(
+            value,
+            b"\x83\x00\x82\xa5peers\x90\xa9multicast\x90\
+              \x01\x82\xa5peers\x90\xa9multicast\x90\
+              \x02\x82\xa5peers\x90\xa9multicast\x90"
+        );
+    }
+
+    #[test]
+    fn prepare_refuses_a_multicast_object_that_inspection_did_not_publish() {
+        let agent = FakeAgent::default();
+        // At inspection ranks 1 and 2 import only memory from rank 0.
+        let mut inspected = pods();
+        for pod in &mut inspected {
+            pod.records = without_multicast(pod.records.clone());
+        }
+        inspect_pods(&agent, inspected);
+        let value = agent.value(FABRIC_PEERS).unwrap();
+        let peers: BTreeMap<Rank, FabricPeers> = rmp_serde::from_slice(&value).unwrap();
+        let expected = BTreeMap::from([
+            (0, shares(&[1, 2], &[])),
+            (1, shares(&[0], &[])),
+            (2, shares(&[0], &[])),
+        ]);
+        assert_eq!(peers, expected);
+        // They imported its multicast object after inspection.
+        let results = group(&agent, Mode::Prepare, pods(), LONG);
+        assert!(results.iter().all(|(result, _)| result.is_err()));
+        let leader = format!("{:#}", results[0].0.as_ref().unwrap_err());
+        assert!(
+            leader.ends_with(
+                "ranks share a FABRIC multicast object that inspection did not publish: \
+                 rank 0 with ranks [1, 2], rank 1 with ranks [0], rank 2 with ranks [0]"
+            ),
+            "{leader}"
+        );
+        assert_eq!(agent.fails(), [0]);
+        // Ranks that no longer share the multicast object are no reason to refuse.
+        let agent = FakeAgent::default();
+        inspect(&agent);
+        let mut prepared = pods();
+        for pod in &mut prepared {
+            pod.records = without_multicast(pod.records.clone());
+        }
+        for (result, _) in group(&agent, Mode::Prepare, prepared, LONG) {
+            result.unwrap();
+        }
     }
 
     #[test]
@@ -1339,6 +1445,22 @@ mod tests {
 
     #[test]
     fn commands_and_replies_have_the_documented_shape() {
+        // The FABRIC peers that inspection publishes. Rank 0 shares memory with rank 1
+        // and a multicast object with rank 2.
+        let peers = BTreeMap::from([
+            (0, shares(&[1, 2], &[2])),
+            (1, shares(&[0], &[])),
+            (2, shares(&[0], &[0])),
+        ]);
+        let bytes = rmp_serde::to_vec_named(&peers).unwrap();
+        assert_eq!(
+            bytes,
+            b"\x83\x00\x82\xa5peers\x92\x01\x02\xa9multicast\x91\x02\
+              \x01\x82\xa5peers\x91\x00\xa9multicast\x90\
+              \x02\x82\xa5peers\x91\x00\xa9multicast\x91\x00"
+        );
+        let decoded: BTreeMap<Rank, FabricPeers> = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, peers);
         let encode = |command: &Command| rmp_serde::to_vec_named(command).unwrap();
         assert_eq!(encode(&Command::Inspect), b"\x81\xa4step\xa7INSPECT");
         assert_eq!(encode(&Command::Done), b"\x81\xa4step\xa4DONE");
