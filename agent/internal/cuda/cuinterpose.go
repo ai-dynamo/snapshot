@@ -5,6 +5,7 @@ package cuda
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,7 +24,26 @@ const (
 	// its namespace PID.
 	cuInterposeSocketDir     = "/tmp"
 	CuInterposeSocketPattern = cuInterposeSocketDir + "/cuinterpose-*.sock"
+
+	// coordinatorSourceUnchangedStatus is the coordinator's exit status for a prepare
+	// that failed before it asked any process to begin a checkpoint. nsenter passes the
+	// status on, and exits with 1, 126 or 127 when it fails itself.
+	coordinatorSourceUnchangedStatus = 3
 )
+
+// ErrSourceUnchanged reports a failed preparation that asked no process to begin a
+// checkpoint, so the source runs on as the agent found it.
+var ErrSourceUnchanged = errors.New("cuinterpose preparation left the source unchanged")
+
+// sourceUnchangedError marks a coordinator failure as ErrSourceUnchanged and keeps
+// its message.
+type sourceUnchangedError struct{ cause error }
+
+func (e *sourceUnchangedError) Error() string { return e.cause.Error() }
+
+func (e *sourceUnchangedError) Unwrap() error { return e.cause }
+
+func (e *sourceUnchangedError) Is(target error) bool { return target == ErrSourceUnchanged }
 
 // CuInterposeTarget selects the source container a coordinator command runs in.
 type CuInterposeTarget struct {
@@ -52,9 +72,15 @@ func InspectCuInterpose(ctx context.Context, target CuInterposeTarget) error {
 }
 
 // PrepareCuInterpose removes shared mappings, so the caller must terminate the source on
-// failure.
+// failure, unless the failure is ErrSourceUnchanged. Any other failure may have changed
+// the source, including a coordinator that a signal ended, which has no exit status.
 func PrepareCuInterpose(ctx context.Context, target CuInterposeTarget, checkpointDir string) error {
-	return runCuInterposeInContainer(ctx, cuInterposePrepare, target, checkpointDir)
+	err := runCuInterposeInContainer(ctx, cuInterposePrepare, target, checkpointDir)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() == coordinatorSourceUnchangedStatus {
+		return &sourceUnchangedError{cause: err}
+	}
+	return err
 }
 
 func runCuInterposeInContainer(ctx context.Context, operation cuInterposeOperation, target CuInterposeTarget, checkpointDir string) error {
