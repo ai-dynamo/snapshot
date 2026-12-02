@@ -35,21 +35,21 @@ func groupDestinationEndReason(restore *snapshotv1alpha1.PodGroupRestore, member
 }
 
 // endGroupDestination serves failed attempts, formed attempts' extra Pods and
-// orphaned claims. It reports whether the destination was released and
-// whether cleanup needs retrying.
+// orphaned claims. It returns the live Pod for a released destination and
+// reports whether cleanup needs retrying.
 func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logger, pod *corev1.Pod, restore *snapshotv1alpha1.PodGroupRestore,
 	member *restoreMember, claim ktypes.UID, reason, message string,
-) (released, retry bool) {
+) (*corev1.Pod, bool) {
 	live, err := w.readClaimedGroupPod(ctx, pod, claim)
 	if err != nil {
 		log.Error(err, "Cannot confirm the Pod's restore claim; checking again")
-		return false, true
+		return nil, true
 	}
 	if live == nil {
-		return false, false
+		return nil, false
 	}
 	if isRestoreSucceeded(live) {
-		return true, false
+		return live, false
 	}
 
 	outcome := failedOutcome(nil, live, reason, errors.New(message))
@@ -62,17 +62,17 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	destination := groupDestinationToEnd(live, restore)
 	if destination == "" {
 		outcome.message += "; cannot identify a single restore destination"
-		return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
+		return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
 	containerID := w.groupDestinationContainerID(live, destination)
 	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
 		if isRestoreTerminal(live) {
-			return false, w.handleTerminalRestorePod(ctx, live)
+			return nil, w.handleTerminalRestorePod(ctx, live)
 		}
 		if outcome.panicPod != nil {
-			return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
+			return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 		}
-		return false, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
+		return nil, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
 	}
 	terminated := containerID == "" && groupDestinationTerminated(live, destination)
 	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: containerID, log: log}
@@ -93,6 +93,7 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		}
 	}
 	var podUID string
+	var released bool
 	if pid == 0 {
 		podUID = op.hostPodUID(ctx)
 		released, err = w.groupDestinationReleasedOnHost(podUID, destination, claim)
@@ -101,10 +102,10 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	}
 	if err != nil {
 		log.Error(err, "Cannot tell whether the restore destination was released; checking again")
-		return false, true
+		return nil, true
 	}
 	if released {
-		return true, false
+		return live, false
 	}
 
 	// Runtime and control-volume reads can take time. Confirm the claim
@@ -112,31 +113,31 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	live, err = w.readClaimedGroupPod(ctx, live, claim)
 	if err != nil {
 		log.Error(err, "Cannot confirm the Pod's restore claim; checking again")
-		return false, true
+		return nil, true
 	}
 	if live == nil {
-		return false, false
+		return nil, false
 	}
 	if isRestoreSucceeded(live) {
-		return true, false
+		return live, false
 	}
 	currentID := w.groupDestinationContainerID(live, destination)
 	if currentID != containerID || (currentID == "" && groupDestinationTerminated(live, destination)) != terminated ||
 		checkGroupCleanupContainer(live, member, currentID) != nil {
-		return false, true
+		return nil, true
 	}
 	if !terminated {
 		if pid == 0 {
 			// A proxy can see the marker, but cleanup waits for exit.
 			op.markRestoreFailedOnHost(podUID)
-			return false, true
+			return nil, true
 		}
 		if err := op.endRestoreDestination(pid); err != nil {
 			log.Error(err, "Cannot end the restore destination; checking again")
-			return false, true
+			return nil, true
 		}
 	}
-	return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
+	return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 }
 
 // checkGroupCleanupContainer checks both the Pod status and the container

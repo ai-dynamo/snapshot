@@ -627,6 +627,75 @@ func TestGroupRestoreCacheMissConfirmsAttemptLive(t *testing.T) {
 	}
 }
 
+func TestReleasedGroupDestinationWithNoMember(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		attemptGone, newerStart, newerSuccess bool
+		successOnConflict                     bool
+		wantReason                            string
+	}{
+		{name: "an extra Pod of a formed attempt", wantReason: podcontract.RestoreReasonInProgress},
+		{name: "a deleted attempt", attemptGone: true, wantReason: podcontract.RestoreReasonFailed},
+		{name: "the cache has not seen the start", attemptGone: true, newerStart: true, wantReason: podcontract.RestoreReasonFailed},
+		{name: "the cache has not seen the success", attemptGone: true, newerSuccess: true, wantReason: podcontract.RestoreReasonSucceeded},
+		{name: "success lands during the failure apply", attemptGone: true, successOnConflict: true, wantReason: podcontract.RestoreReasonSucceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			cached := pod.DeepCopy()
+			if tc.newerStart {
+				cached.Status.Conditions = nil
+			}
+			if tc.newerSuccess {
+				restored := findRestoredCondition(pod)
+				restored.Status = corev1.ConditionTrue
+				restored.Reason = podcontract.RestoreReasonSucceeded
+			}
+			rg.restore.Status.Members = rg.restore.Status.Members[1:]
+			w, k, s := groupRestoreController(t, nil, rg, nil)
+			s.complete = true
+			if tc.attemptGone {
+				require.NoError(t, w.podGroups.restores.Delete(mustUnstructured(t, rg.restore)))
+			}
+			writes := 0
+			if tc.successOnConflict {
+				clientset := w.clientset.(*fake.Clientset)
+				resource := corev1.SchemeGroupVersion.WithResource("pods")
+				clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+					if action.GetSubresource() != "status" {
+						return false, nil, nil
+					}
+					writes++
+					if writes != 1 {
+						return false, nil, nil
+					}
+					current := pod.DeepCopy()
+					restored := findRestoredCondition(current)
+					restored.Status = corev1.ConditionTrue
+					restored.Reason = podcontract.RestoreReasonSucceeded
+					require.NoError(t, clientset.Tracker().Update(resource, current, pod.Namespace))
+					return true, nil, apierrors.NewConflict(resource.GroupResource(), pod.Name, errors.New("success landed"))
+				})
+			}
+
+			assert.False(t, w.processGroupRestorePod(within(t), cached))
+			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			assert.Equal(t, tc.wantReason, restored.Reason)
+			if tc.wantReason == podcontract.RestoreReasonFailed {
+				assert.Contains(t, restored.Message, "was deleted; the post-restore action may already have run")
+			}
+			if tc.successOnConflict {
+				assert.Equal(t, 1, writes, "the retry preserves the recorded success")
+			}
+			assert.Empty(t, k.list())
+			assert.Empty(t, s.written)
+		})
+	}
+}
+
 func TestReleasedGroupDestinationSurvivesRuntimeLookupFailure(t *testing.T) {
 	rg := newRestoreGroup(t)
 	rg.unform()

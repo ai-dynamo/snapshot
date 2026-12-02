@@ -363,9 +363,10 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 			return w.finishGroupRestore(ctx, log, pod, outcome) != nil
 		}
 		released, retry := w.endGroupDestination(ctx, log, pod, restore, member, claim, reason, message)
-		if !released {
+		if released == nil {
 			return retry
 		}
+		pod = released
 	}
 	if retryPanicReport {
 		// A failed attempt can still end its destination while reporting
@@ -374,6 +375,9 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 	}
 	if w.restoreHandled(pod) {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
+	}
+	if isRestoreSucceeded(pod) {
+		return w.handleTerminalRestorePod(ctx, pod)
 	}
 	if outcome := w.pendingRestoreOutcome(pod); outcome != nil {
 		return w.finishGroupRestore(ctx, log, pod, outcome) != nil
@@ -386,6 +390,10 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 	}
 	if member == nil {
 		if reason != "" {
+			if restore == nil && restoreStarted(pod) {
+				cause := fmt.Errorf("cannot determine the outcome of the released member because PodGroupRestore %s was deleted; the post-restore action may already have run", claim)
+				return w.finishGroupRestore(ctx, log, pod, failedOutcome(nil, pod, "", cause)) != nil
+			}
 			// The destination was already released and there is no remaining
 			// member work to recover.
 			return w.removeRestoreFinalizerWithEvent(ctx, pod)
@@ -940,7 +948,7 @@ func (w *NodeController) pendingRestoreOutcome(pod *corev1.Pod) *restoreOutcome 
 }
 
 // recordGroupRestoreOutcome keeps the report so a retry resends it.
-func (w *NodeController) recordGroupRestoreOutcome(ctx context.Context, pod *corev1.Pod, outcome *restoreOutcome) error {
+func (w *NodeController) recordGroupRestoreOutcome(ctx context.Context, pod *corev1.Pod, outcome *restoreOutcome) (*corev1.Pod, error) {
 	w.podGroups.restoreOutcomes.Store(pod.UID, outcome)
 	conditions := []corev1.PodCondition{{
 		Type: podcontract.RestoredCondition, Status: outcome.status, Reason: outcome.reason, Message: outcome.message,
@@ -950,16 +958,15 @@ func (w *NodeController) recordGroupRestoreOutcome(ctx context.Context, pod *cor
 			Type: podcontract.GroupRestoreFailedCondition, Status: corev1.ConditionTrue, Reason: outcome.groupReason, Message: outcome.message,
 		})
 	}
-	_, err := targetstatus.Apply(ctx, w.clientset, pod, outcome.fence, outcome.attempt,
+	return targetstatus.Apply(ctx, w.clientset, pod, outcome.fence, outcome.attempt,
 		targetstatus.RestoreFieldManager, outcome.container, conditions...)
-	return err
 }
 
 // finishGroupRestore writes a group target's final report, fenced, and then
 // marks the Pod handled, tells its owner, and lifts the restore finalizer.
 // A Pod that is gone or was replaced has nothing to report on.
 func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger, pod *corev1.Pod, outcome *restoreOutcome) error {
-	err := w.recordGroupRestoreOutcome(ctx, pod, outcome)
+	written, err := w.recordGroupRestoreOutcome(ctx, pod, outcome)
 	if errors.Is(err, targetstatus.ErrContainerChanged) {
 		live, readErr := w.readClaimedGroupPod(ctx, pod, outcome.attempt)
 		if readErr != nil {
@@ -971,10 +978,10 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 		}
 		if condition := findRestoredCondition(live); condition != nil && condition.Status == corev1.ConditionTrue {
 			// The previous success landed before the container changed.
-			err = nil
+			written, err = live, nil
 		} else {
 			outcome = replacedContainerOutcome(nil, live, err)
-			err = w.recordGroupRestoreOutcome(ctx, live, outcome)
+			written, err = w.recordGroupRestoreOutcome(ctx, live, outcome)
 		}
 	}
 	switch {
@@ -999,7 +1006,9 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 	if outcome.groupReason != "" {
 		reason = outcome.groupReason
 	}
-	emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, eventType, reason, outcome.message)
+	if outcome.status == corev1.ConditionTrue || written == nil || !isRestoreSucceeded(written) {
+		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, eventType, reason, outcome.message)
+	}
 	if err := w.removeRestoreFinalizer(ctx, pod); err != nil {
 		log.Error(err, "Failed to remove restore protection finalizer")
 		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())

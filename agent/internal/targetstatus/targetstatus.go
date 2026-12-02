@@ -69,6 +69,8 @@ var ErrContainerChanged = errors.New("the pinned restore container was replaced"
 // unclaimed Pod's annotations or labels requires a new report.
 // When expected is set, each read used for the apply must not show a different
 // ID for the destination container.
+// A completed restore keeps its result, even if a conflict reveals it only
+// after a later report was prepared.
 //
 // A condition keeps its lastTransitionTime while its status does not change.
 // Apply refuses to write nvidia.com/RestoreStarted with any status but True,
@@ -98,6 +100,11 @@ func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 		}
 		if err := CheckContainer(current, expected); err != nil {
 			return nil, err
+		}
+		if manager == RestoreFieldManager {
+			if completed := find(current, podcontract.RestoredCondition); completed != nil && completed.Status == corev1.ConditionTrue {
+				return current, nil
+			}
 		}
 		written, err := client.CoreV1().Pods(current.Namespace).ApplyStatus(ctx, configuration(current, manager, conditions),
 			metav1.ApplyOptions{FieldManager: manager, Force: true})
