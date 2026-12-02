@@ -39,12 +39,15 @@ func bindCoordinatorTLSFlags(flags *flag.FlagSet) *coordinatortls.Config {
 // none set it adds nothing, so the operator writes none of the resources, and
 // with only some set it returns an error.
 func addCoordinatorTLSIssuer(mgr manager.Manager, cfg *coordinatortls.Config) error {
-	flags := []struct{ name, value string }{
-		{"--coordinator-tls-namespace", cfg.Namespace},
-		{"--coordinator-ca-secret", cfg.CASecret},
-		{"--coordinator-tls-secret", cfg.TLSSecret},
-		{"--coordinator-ca-bundle", cfg.CABundle},
-		{"--coordinator-server-name", cfg.ServerName},
+	flags := []struct {
+		name, value string
+		validate    func(string) []string
+	}{
+		{"--coordinator-tls-namespace", cfg.Namespace, validation.IsDNS1123Label},
+		{"--coordinator-ca-secret", cfg.CASecret, validation.IsDNS1123Subdomain},
+		{"--coordinator-tls-secret", cfg.TLSSecret, validation.IsDNS1123Subdomain},
+		{"--coordinator-ca-bundle", cfg.CABundle, validation.IsDNS1123Subdomain},
+		{"--coordinator-server-name", cfg.ServerName, validation.IsDNS1123Subdomain},
 	}
 	var missing []string
 	for _, f := range flags {
@@ -70,10 +73,21 @@ func addCoordinatorTLSIssuer(mgr manager.Manager, cfg *coordinatortls.Config) er
 	if net.ParseIP(cfg.ServerName) != nil {
 		return fmt.Errorf("--coordinator-server-name %q is an IP address, not a DNS name", cfg.ServerName)
 	}
-	if errs := validation.IsDNS1123Subdomain(cfg.ServerName); len(errs) > 0 {
-		return fmt.Errorf("--coordinator-server-name %q: %s", cfg.ServerName, strings.Join(errs, "; "))
+	for _, f := range flags {
+		if errs := f.validate(f.value); len(errs) > 0 {
+			return fmt.Errorf("%s %q: %s", f.name, f.value, strings.Join(errs, "; "))
+		}
 	}
 	cfg.Clock = clock.RealClock{}
 	cfg.Log = ctrl.Log.WithName("coordinator-tls")
 	return mgr.Add(coordinatortls.NewIssuer(*cfg, mgr.GetAPIReader(), mgr.GetClient()))
+}
+
+// validateCoordinatorCABundle prevents two writers from replacing the same
+// ConfigMap when PageBroker uses S3.
+func validateCoordinatorCABundle(cfg *coordinatortls.Config, s3Namespace, s3ConfigName string) error {
+	if cfg.CABundle != "" && cfg.Namespace == s3Namespace && cfg.CABundle == s3ConfigName {
+		return fmt.Errorf("--coordinator-ca-bundle and --pagebroker-s3-config-name both name ConfigMap %s/%s", s3Namespace, s3ConfigName)
+	}
+	return nil
 }
