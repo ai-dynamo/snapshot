@@ -281,7 +281,7 @@ The operator reports these fields in `status`.
 | `joinedMembers`       | int32                         | Number of distinct declared members with a live claimed Pod while forming. Counts the fixed membership after formation. |
 | `releasedMembers`     | int32                         | Number of members in phase `Released`. |
 | `totalMembers`        | int32                         | Number of declared members. |
-| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. |
+| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. At the limit, the operator leaves additional matching Pods unrecorded and unclaimed. Before formation, the `Formed` condition reports the limit if more matching Pods are waiting. |
 | `members`             | []PodGroupRestoreMemberStatus | Membership keyed by `id`, written once at formation. Pins and progress update as the attempt runs. |
 | `conditions`          | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
