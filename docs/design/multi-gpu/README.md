@@ -943,7 +943,7 @@ cuinterpose-coordinator (--inspect | --prepare | --restore)
 | `--socket-dir DIR` | Required directory containing participant control sockets. |
 | `--process PID` | Required namespace PID of a participant. Repeat for every participant. The coordinator does not discover additional processes. |
 | `--checkpoint-dir DIR` | Required for `--prepare` and `--restore`, and rejected with `--inspect`. |
-| `--session-fd FD` | The agent's socket for the [group's session](#groups-of-pods). Without it, the Pod runs alone. With it, every argument below is required. |
+| `--session-fd FD` | The coordinator's end of the Unix socket to the [group's session](#groups-of-pods), which it inherits from the agent. Without it, the Pod runs alone. With it, every argument below is required. |
 | `--rank RANK` | This Pod's rank in the group. |
 | `--relay-ranks RANK,...` | Every rank that runs a coordinator. It must contain `--rank`. The lowest leads the group. |
 | `--deadline UNIX_SECONDS` | The attempt's deadline. Every wait for a round's command or replies ends at it. A coordinator whose wait reaches it then waits up to 60 seconds more for the session's own end, and exits with the session's reason, as [Groups of Pods](#groups-of-pods) describes. If the session has not ended by then, the coordinator requests its failure and exits with an error that names the command or replies it waited for. Past the deadline, the agent answers that request by waiting for the session to end with `DeadlineExceeded`, as it does at the deadline by its own clock. |
