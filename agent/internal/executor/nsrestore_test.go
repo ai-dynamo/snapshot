@@ -64,7 +64,7 @@ func stubCRIURestore(t *testing.T, selinux *fakeSELinux, runCRIU func(preRestore
 func runSELinuxRestore(t *testing.T) (int32, error) {
 	t.Helper()
 	pid, _, _, _, err := runCRIURestore(&criurpc.CriuOpts{}, &types.CheckpointManifest{},
-		RestoreOptions{LSMProfile: selinuxLSMProfile}, testr.New(t))
+		RestoreOptions{LSMProfile: selinuxLSMProfile}, nil, testr.New(t))
 	return pid, err
 }
 
