@@ -15,8 +15,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -69,6 +71,9 @@ func TestPodGroupSnapshotRefusalFitsInStatus(t *testing.T) {
 
 	stored := &snapshotv1alpha1.PodGroupSnapshot{}
 	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(group), stored))
+	assert.Equal(t, int32(len(group.Spec.Members)), stored.Status.TotalMembers)
+	require.NotNil(t, stored.Status.CheckpointedMembers)
+	assert.Zero(t, *stored.Status.CheckpointedMembers)
 	failed := meta.FindStatusCondition(stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	require.NotNil(t, failed)
 	assert.Equal(t, refusal, failed.Message, "the group's Failed condition keeps the refusal")
@@ -114,4 +119,70 @@ func longestPodGroupMembers(n int) []snapshotv1alpha1.PodGroupSnapshotMember {
 		}
 	}
 	return members
+}
+
+// TestPodGroupFinalizersPreserveEmptySpecFields checks that a metadata patch
+// preserves valid spec fields omitted when a typed client encodes the group.
+func TestPodGroupFinalizersPreserveEmptySpecFields(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	const snapshotSpec = `{"deadlineSeconds":600,"members":[{"id":"a","source":{"podRef":{"name":"pod-a","containers":["main"]%s}}%s}]%s}`
+
+	for _, tc := range []struct {
+		name string
+		kind string
+		spec string
+		obj  client.Object
+	}{
+		{
+			name: "empty-labels",
+			kind: snapshotv1alpha1.KindPodGroupSnapshot,
+			spec: fmt.Sprintf(snapshotSpec, "", "", `,"podSnapshotMetadata":{"labels":{}}`),
+			obj:  &snapshotv1alpha1.PodGroupSnapshot{},
+		},
+		{
+			name: "empty-container-settings",
+			kind: snapshotv1alpha1.KindPodGroupSnapshot,
+			spec: fmt.Sprintf(snapshotSpec, "", `,"podSnapshotTemplate":{"containers":[]}`, ""),
+			obj:  &snapshotv1alpha1.PodGroupSnapshot{},
+		},
+		{
+			name: "empty-source-uid",
+			kind: snapshotv1alpha1.KindPodGroupSnapshot,
+			spec: fmt.Sprintf(snapshotSpec, `,"uid":""`, "", ""),
+			obj:  &snapshotv1alpha1.PodGroupSnapshot{},
+		},
+		{
+			name: "empty-selector-expressions",
+			kind: snapshotv1alpha1.KindPodGroupRestore,
+			spec: `{"snapshotRef":{"name":"group","uid":"group-uid"},"selector":{"matchLabels":{"replica":"1"},"matchExpressions":[]},"formationTimeoutSeconds":60,"deadlineSeconds":60}`,
+			obj:  &snapshotv1alpha1.PodGroupRestore{},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			var spec map[string]any
+			require.NoError(t, yaml.Unmarshal([]byte(tc.spec), &spec))
+			raw := &unstructured.Unstructured{Object: map[string]any{"spec": spec}}
+			raw.SetGroupVersionKind(snapshotv1alpha1.GroupVersion.WithKind(tc.kind))
+			raw.SetNamespace("default")
+			raw.SetName(tc.name)
+			require.NoError(t, cl.Create(ctx, raw))
+			wantSpec := raw.Object["spec"]
+			key := client.ObjectKeyFromObject(raw)
+			require.NoError(t, cl.Get(ctx, key, tc.obj))
+
+			added, err := addPodGroupFinalizer(ctx, cl, tc.obj)
+			require.NoError(t, err)
+			require.True(t, added)
+			require.NoError(t, cl.Get(ctx, key, raw))
+			assert.Equal(t, []string{snapshotv1alpha1.PodGroupInUseFinalizer}, raw.GetFinalizers())
+			assert.Equal(t, wantSpec, raw.Object["spec"])
+
+			require.NoError(t, cl.Delete(ctx, raw))
+			require.NoError(t, cl.Get(ctx, key, tc.obj))
+			require.False(t, tc.obj.GetDeletionTimestamp().IsZero())
+			require.NoError(t, removePodGroupFinalizer(ctx, cl, tc.obj))
+			require.True(t, apierrors.IsNotFound(cl.Get(ctx, key, raw)))
+		})
+	}
 }

@@ -189,9 +189,10 @@ type PodGroupMemberSourcePod struct {
 // PodGroupSnapshotStatus defines the observed state of PodGroupSnapshot. Only
 // the operator writes it.
 type PodGroupSnapshotStatus struct {
-	// BoundGroupContentRef names the PodGroupSnapshotContent that records this
-	// capture, by name and UID. It is set once when capture starts, before any
-	// member is created, in the same status write as each member's sourcePod.
+	// BoundGroupContentRef identifies the group snapshot's
+	// PodGroupSnapshotContent by name and UID. The operator sets it once
+	// before creating any member PodSnapshots, in the same status write as
+	// each member's sourcePod.
 	// +optional
 	BoundGroupContentRef *ObjectIdentity `json:"boundGroupContentRef,omitempty"`
 
@@ -199,7 +200,7 @@ type PodGroupSnapshotStatus struct {
 	// TotalMembers the declared members. Both are derived in the same update
 	// as the member entries, which remain the source of truth.
 	// +optional
-	CheckpointedMembers int32 `json:"checkpointedMembers,omitempty"`
+	CheckpointedMembers *int32 `json:"checkpointedMembers,omitempty"`
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
 
@@ -240,7 +241,7 @@ type PodGroupSnapshotStatus struct {
 //
 // Delete a PodGroupSnapshot in the background, which is the default. Foreground
 // deletion removes the member PodSnapshots before the group, while agents may
-// still be capturing them.
+// still be checkpointing their source Pods.
 //
 // No conversion: this type exists only in v1alpha1 (no other API version), so
 // it is not part of any conversion scheme.

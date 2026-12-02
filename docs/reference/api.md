@@ -228,8 +228,9 @@ The operator reports these fields in `status`.
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
 The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
-A member reaches `Checkpointed` when its bound `PodSnapshotContent` matches
-the recorded UID and is Ready.
+An unfinished member reaches `Checkpointed` when its bound
+`PodSnapshotContent` matches the recorded UID and is Ready. A failed
+`PodSnapshot` or a deleted pinned `PodSnapshot` takes precedence.
 `Checkpointed` and `Failed` are final.
 
 ### PodGroupSnapshotContent
@@ -247,7 +248,7 @@ record binds each member's content by name and UID.
 
 If the record is ready, the reason is `Checkpointed`. If it is unavailable,
 the reason is `ArtifactUnavailable`. The condition's message names the members
-that prevent readiness and why.
+that prevent readiness and why, up to the condition message limit.
 
 ### PodGroupRestore
 
@@ -280,7 +281,7 @@ The operator reports these fields in `status`.
 | `joinedMembers`       | int32                         | Number of distinct declared members with a live claimed Pod while forming. Counts the fixed membership after formation. |
 | `releasedMembers`     | int32                         | Number of members in phase `Released`. |
 | `totalMembers`        | int32                         | Number of declared members. |
-| `pods`                | []PodGroupRestorePod           | Recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. |
+| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. |
 | `members`             | []PodGroupRestoreMemberStatus | Membership keyed by `id`, written once at formation. Pins and progress update as the attempt runs. |
 | `conditions`          | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 

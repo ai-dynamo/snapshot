@@ -100,7 +100,7 @@ type PodGroupRestorePod struct {
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	// +kubebuilder:validation:Required
 	MemberID string `json:"memberID"`
-	// ContainerMappings is keyed by source, so each captured container has
+	// ContainerMappings is keyed by source, so each container in the snapshot has
 	// exactly one destination, because a member is one rank. Its cap of one
 	// entry limits sources, like PodReference.Containers. It is omitted, never
 	// empty, while the mapping isn't validated.
@@ -216,16 +216,16 @@ type PodGroupRestoreStatus struct {
 	// JoinedMembers counts the declared member IDs that have a live claimed
 	// Pod while the group forms, and the fixed membership afterwards;
 	// ReleasedMembers the members in phase Released; TotalMembers the
-	// capture's members. They keep their final values once the attempt has
+	// group snapshot's members. They keep their final values once the attempt has
 	// finished, report progress, and never decide formation.
 	// +optional
-	JoinedMembers int32 `json:"joinedMembers,omitempty"`
+	JoinedMembers *int32 `json:"joinedMembers,omitempty"`
 	// +optional
-	ReleasedMembers int32 `json:"releasedMembers,omitempty"`
+	ReleasedMembers *int32 `json:"releasedMembers,omitempty"`
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
-	// Pods lists every Pod that matched while the attempt was unfinished, with
-	// room for duplicates and replacements; an entry is pruned once a read
+	// Pods records at most 512 matching Pods while the attempt is unfinished,
+	// with room for duplicates and replacements; an entry is pruned once a read
 	// from the API server confirms its Pod is gone, and the operator deletes a
 	// finished attempt, or one abandoned before formationStartTime, once none
 	// is left.

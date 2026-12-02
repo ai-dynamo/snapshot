@@ -54,7 +54,7 @@ func pgFailed(reason string) metav1.Condition {
 // pgSnap is the PodSnapshot of member id, bound to content-<id>.
 func pgSnap(id string, conditions ...metav1.Condition) *snapshotv1alpha1.PodSnapshot {
 	return &snapshotv1alpha1.PodSnapshot{
-		ObjectMeta: metav1.ObjectMeta{Name: "group-" + id, Namespace: "ns", UID: types.UID("snap-uid-" + id)},
+		ObjectMeta: metav1.ObjectMeta{Name: "group." + id, Namespace: "ns", UID: types.UID("snap-uid-" + id)},
 		Status: snapshotv1alpha1.PodSnapshotStatus{
 			BoundPodSnapshotContentName: ptr.To("content-" + id),
 			Conditions:                  conditions,
@@ -114,7 +114,7 @@ func pgDeriveAt(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSn
 func pgPinned(id string, rank int32, phase snapshotv1alpha1.CheckpointPhase) snapshotv1alpha1.PodGroupSnapshotMemberStatus {
 	m := snapshotv1alpha1.PodGroupSnapshotMemberStatus{ID: id, Rank: rank, Phase: phase}
 	if phase != snapshotv1alpha1.CheckpointPhasePending {
-		m.PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: "group-" + id, UID: types.UID("snap-uid-" + id)}
+		m.PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: "group." + id, UID: types.UID("snap-uid-" + id)}
 	}
 	if phase == snapshotv1alpha1.CheckpointPhaseCheckpointing || phase == snapshotv1alpha1.CheckpointPhaseCheckpointed {
 		m.StartedAt = pgStartedAt.DeepCopy()
@@ -126,7 +126,7 @@ func pgPinned(id string, rank int32, phase snapshotv1alpha1.CheckpointPhase) sna
 func pgDeleted(m snapshotv1alpha1.PodGroupSnapshotMemberStatus) snapshotv1alpha1.PodGroupSnapshotMemberStatus {
 	m.Phase = snapshotv1alpha1.CheckpointPhaseFailed
 	m.Reason = snapshotv1alpha1.ReasonPodSnapshotDeleted
-	m.Message = `PodSnapshot "group-` + m.ID + `" was deleted before the member was checkpointed`
+	m.Message = `PodSnapshot "` + m.PodSnapshot.Name + `" was deleted before the member was checkpointed`
 	return m
 }
 
@@ -641,7 +641,7 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 			}},
 			wantReason: snapshotv1alpha1.PodGroupReasonMemberFailed,
 			wantMessage: `member "a" (rank 0) failed with PodSnapshotDeleted: ` +
-				`PodSnapshot "group-a" was deleted before the member was checkpointed`,
+				`PodSnapshot "group.a" was deleted before the member was checkpointed`,
 		},
 		{
 			name:    "a deleted PodSnapshot and own failures, none started, at once",
@@ -651,7 +651,7 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 			}},
 			wantReason: snapshotv1alpha1.PodGroupReasonMemberFailed,
 			wantMessage: `member "a" (rank 0) failed with PodSnapshotDeleted: ` +
-				`PodSnapshot "group-a" was deleted before the member was checkpointed`,
+				`PodSnapshot "group.a" was deleted before the member was checkpointed`,
 		},
 		{
 			name:         "the first cause is never rewritten",
