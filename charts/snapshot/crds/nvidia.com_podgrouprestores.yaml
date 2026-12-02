@@ -42,12 +42,12 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          PodGroupRestore is one restore attempt of one group. The operator creates
-          it at the group's first Pod, named after its snapshot and a hash, of at
-          least 80 bits, of the snapshot's UID and the group key, with no owner
-          reference, and deletes it, once it has finished or was abandoned before
-          its formation clock started, when none of the Pods it
-          recorded exists.
+          PodGroupRestore represents one restore attempt for a group.
+          The operator creates it without an owner reference when the first Pod with
+          a valid declaration names an existing snapshot. Its name combines the
+          snapshot's name with at least 80 bits of a hash of the snapshot UID and
+          group key. Once all recorded Pods are gone, the operator deletes a finished
+          attempt or one abandoned before its formation clock started.
         properties:
           apiVersion:
             description: |-
@@ -143,13 +143,16 @@ spec:
                   in this namespace.
                 properties:
                   name:
-                    description: Name of the object.
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
                     maxLength: 253
                     minLength: 1
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   uid:
-                    description: UID of the object.
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
                     maxLength: 128
                     minLength: 1
                     type: string
@@ -252,13 +255,16 @@ spec:
                   bound to at formation; members and ranks come from it.
                 properties:
                   name:
-                    description: Name of the object.
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
                     maxLength: 253
                     minLength: 1
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   uid:
-                    description: UID of the object.
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
                     maxLength: 128
                     minLength: 1
                     type: string
@@ -268,11 +274,9 @@ spec:
                 type: object
               joinedMembers:
                 description: |-
-                  JoinedMembers counts the declared member IDs that have a live claimed
-                  Pod while the group forms, and the fixed membership afterwards;
-                  ReleasedMembers the members in phase Released; TotalMembers the
-                  group snapshot's members. They keep their final values once the attempt has
-                  finished, report progress, and never decide formation.
+                  JoinedMembers counts declared members with a live claimed Pod during
+                  formation. After formation it counts the fixed membership. The three
+                  counters only report progress and keep their values after the attempt ends.
                 format: int32
                 type: integer
               members:
@@ -330,7 +334,8 @@ spec:
                             minLength: 1
                             type: string
                           name:
-                            description: Name of the destination container.
+                            description: Name is the destination selected by the member's
+                              container mapping.
                             maxLength: 63
                             minLength: 1
                             pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
@@ -382,13 +387,16 @@ spec:
                         from its status.pods entry and never resolved again.
                       properties:
                         name:
-                          description: Name of the object.
+                          description: |-
+                            Name is looked up in the referring object's namespace for namespaced
+                            objects.
                           maxLength: 253
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           type: string
                         uid:
-                          description: UID of the object.
+                          description: UID distinguishes this object from a replacement
+                            that reuses its name.
                           maxLength: 128
                           minLength: 1
                           type: string
@@ -443,11 +451,11 @@ spec:
                 x-kubernetes-list-type: map
               pods:
                 description: |-
-                  Pods records at most 512 matching Pods while the attempt is unfinished,
-                  with room for duplicates and replacements; an entry is pruned once a read
-                  from the API server confirms its Pod is gone, and the operator deletes a
-                  finished attempt, or one abandoned before formationStartTime, once none
-                  is left.
+                  Pods records at most 512 matching Pods while the attempt is unfinished.
+                  The list has room for duplicates and replacements. The operator prunes
+                  an entry when the API server confirms its Pod is gone. Once all recorded
+                  Pods are gone, the operator deletes a finished attempt or one abandoned
+                  before its formation clock started.
                 items:
                   description: |-
                     PodGroupRestorePod records a Pod that matched the attempt while it was
@@ -527,9 +535,12 @@ spec:
                 - uid
                 x-kubernetes-list-type: map
               releasedMembers:
+                description: ReleasedMembers counts members in phase Released.
                 format: int32
                 type: integer
               totalMembers:
+                description: TotalMembers counts the members declared by the group
+                  snapshot.
                 format: int32
                 type: integer
             type: object

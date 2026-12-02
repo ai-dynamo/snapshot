@@ -180,7 +180,7 @@ type PodGroupRestoreMemberStatus struct {
 // PodGroupRestoreContainerStatus pins one destination container of a restore
 // Pod.
 type PodGroupRestoreContainerStatus struct {
-	// Name of the destination container.
+	// Name is the destination selected by the member's container mapping.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
@@ -213,22 +213,22 @@ type PodGroupRestoreStatus struct {
 	// bound to at formation; members and ranks come from it.
 	// +optional
 	GroupContentRef *ObjectIdentity `json:"groupContentRef,omitempty"`
-	// JoinedMembers counts the declared member IDs that have a live claimed
-	// Pod while the group forms, and the fixed membership afterwards;
-	// ReleasedMembers the members in phase Released; TotalMembers the
-	// group snapshot's members. They keep their final values once the attempt has
-	// finished, report progress, and never decide formation.
+	// JoinedMembers counts declared members with a live claimed Pod during
+	// formation. After formation it counts the fixed membership. The three
+	// counters only report progress and keep their values after the attempt ends.
 	// +optional
 	JoinedMembers *int32 `json:"joinedMembers,omitempty"`
+	// ReleasedMembers counts members in phase Released.
 	// +optional
 	ReleasedMembers *int32 `json:"releasedMembers,omitempty"`
+	// TotalMembers counts the members declared by the group snapshot.
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
-	// Pods records at most 512 matching Pods while the attempt is unfinished,
-	// with room for duplicates and replacements; an entry is pruned once a read
-	// from the API server confirms its Pod is gone, and the operator deletes a
-	// finished attempt, or one abandoned before formationStartTime, once none
-	// is left.
+	// Pods records at most 512 matching Pods while the attempt is unfinished.
+	// The list has room for duplicates and replacements. The operator prunes
+	// an entry when the API server confirms its Pod is gone. Once all recorded
+	// Pods are gone, the operator deletes a finished attempt or one abandoned
+	// before its formation clock started.
 	// +optional
 	// +kubebuilder:validation:MaxItems=512
 	// +listType=map
@@ -248,12 +248,12 @@ type PodGroupRestoreStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// PodGroupRestore is one restore attempt of one group. The operator creates
-// it at the group's first Pod, named after its snapshot and a hash, of at
-// least 80 bits, of the snapshot's UID and the group key, with no owner
-// reference, and deletes it, once it has finished or was abandoned before
-// its formation clock started, when none of the Pods it
-// recorded exists.
+// PodGroupRestore represents one restore attempt for a group.
+// The operator creates it without an owner reference when the first Pod with
+// a valid declaration names an existing snapshot. Its name combines the
+// snapshot's name with at least 80 bits of a hash of the snapshot UID and
+// group key. Once all recorded Pods are gone, the operator deletes a finished
+// attempt or one abandoned before its formation clock started.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status

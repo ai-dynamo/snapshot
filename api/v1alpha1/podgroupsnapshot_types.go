@@ -196,11 +196,12 @@ type PodGroupSnapshotStatus struct {
 	// +optional
 	BoundGroupContentRef *ObjectIdentity `json:"boundGroupContentRef,omitempty"`
 
-	// CheckpointedMembers counts the members in phase Checkpointed, and
-	// TotalMembers the declared members. Both are derived in the same update
-	// as the member entries, which remain the source of truth.
+	// CheckpointedMembers counts members in phase Checkpointed. The operator
+	// writes both counts in the same update as the member entries, which
+	// remain the source of truth.
 	// +optional
 	CheckpointedMembers *int32 `json:"checkpointedMembers,omitempty"`
+	// TotalMembers counts the members declared in spec.members.
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
 
