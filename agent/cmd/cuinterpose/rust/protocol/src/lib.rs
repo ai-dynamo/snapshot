@@ -195,7 +195,7 @@ pub struct Response {
     pub result: std::result::Result<Reply, String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reply {
     Inspection {

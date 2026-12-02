@@ -123,7 +123,7 @@ impl std::fmt::Display for Command {
 }
 
 /// What a Pod's processes returned from one step.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Inspect and BeginCheckpoint: the Pod's current records and, at the first Inspect
@@ -137,7 +137,7 @@ pub enum Outcome {
 }
 
 /// `{status: "ok", result: outcome}`, or `{status: "error", result: message}`.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", content = "result", rename_all = "snake_case")]
 enum Reply {
     Ok(Outcome),
@@ -1373,9 +1373,7 @@ mod tests {
         ] {
             let bytes = rmp_serde::to_vec_named(&reply).unwrap();
             assert!(bytes.starts_with(b"\x82\xa6status"));
-            let decoded = rmp_serde::from_slice::<Reply>(&bytes).unwrap();
-            // Reply has no PartialEq, and its derived Debug output shows every field.
-            assert_eq!(format!("{decoded:?}"), format!("{reply:?}"));
+            assert_eq!(rmp_serde::from_slice::<Reply>(&bytes).unwrap(), reply);
         }
     }
 }
