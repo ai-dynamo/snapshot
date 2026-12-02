@@ -22,6 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
@@ -554,10 +555,10 @@ func relayPastDeadline(conn net.Conn, args []string, ahead time.Duration, key, m
 	deadline := time.Unix(seconds, 0)
 	until := func(at time.Time) int64 { return max(time.Until(at)-ahead, 0).Milliseconds() }
 	ask := func(request map[string]any) (answer, error) {
-		if err := writeFrame(conn, request); err != nil {
+		if err := relaytest.WriteFrame(conn, request); err != nil {
 			return nil, err
 		}
-		return readFrame(conn)
+		return relaytest.ReadFrame(conn)
 	}
 
 	got, err := ask(map[string]any{"op": "get", "id": 1, "key": key, "wait_ms": until(deadline)})
@@ -601,51 +602,26 @@ func openRelay(t *testing.T, m *Member) testRelay {
 }
 
 // answer is an answer as the relay decodes it: only the fields the agent sent.
-type answer map[string]any
+type answer = map[string]any
 
 func write(t *testing.T, conn net.Conn, request map[string]any) {
 	t.Helper()
-	require.NoError(t, writeFrame(conn, request))
+	require.NoError(t, relaytest.WriteFrame(conn, request))
 }
 
 // frame encodes request as one frame.
 func frame(t *testing.T, request map[string]any) []byte {
 	t.Helper()
 	var encoded bytes.Buffer
-	require.NoError(t, writeFrame(&encoded, request))
+	require.NoError(t, relaytest.WriteFrame(&encoded, request))
 	return encoded.Bytes()
 }
 
 func read(t *testing.T, conn net.Conn) answer {
 	t.Helper()
-	a, err := readFrame(conn)
+	a, err := relaytest.ReadFrame(conn)
 	require.NoError(t, err)
 	return a
-}
-
-// writeFrame writes request as one frame, its body's length and then the
-// body, in a single write.
-func writeFrame(w io.Writer, request map[string]any) error {
-	body, err := msgpack.Marshal(request)
-	if err != nil {
-		return err
-	}
-	_, err = w.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...))
-	return err
-}
-
-// readFrame reads one frame, and decodes the answer it carries.
-func readFrame(r io.Reader) (answer, error) {
-	var header [4]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
-		return nil, err
-	}
-	body := make([]byte, binary.LittleEndian.Uint32(header[:]))
-	if _, err := io.ReadFull(r, body); err != nil {
-		return nil, err
-	}
-	var a answer
-	return a, msgpack.Unmarshal(body, &a)
 }
 
 // call writes request and reads the next answer, for a request answered
