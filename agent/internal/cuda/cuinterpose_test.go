@@ -5,6 +5,7 @@ package cuda
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -12,10 +13,12 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 )
 
 // fakeCoordinator records its argv and, for prepare, the directory its inherited
-// checkpoint descriptor refers to. It reports an error only when it fails.
+// checkpoint descriptor refers to. A relay sends sessionByte through the
+// descriptor that --session-fd names. It reports an error only when it fails.
 func fakeCoordinator(t *testing.T, exitCode int) (binary, argvFile string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -24,12 +27,47 @@ func fakeCoordinator(t *testing.T, exitCode int) (binary, argvFile string) {
 	script := "#!/bin/sh\n" +
 		"printf '%s\\n' \"$@\" > " + argvFile + "\n" +
 		"if [ \"$1\" = --prepare ]; then readlink -f \"$3\" > " + argvFile + ".checkpoint; fi\n" +
+		"previous=\n" +
+		"for argument in \"$@\"; do\n" +
+		"  if [ \"$previous\" = --session-fd ]; then printf " + sessionByte + " >&\"$argument\"; fi\n" +
+		"  previous=$argument\n" +
+		"done\n" +
 		"if [ " + strconv.Itoa(exitCode) + " -ne 0 ]; then echo 'coordinator failed: participant refused' >&2; fi\n" +
 		"exit " + strconv.Itoa(exitCode) + "\n"
 	if err := os.WriteFile(binary, []byte(script), 0700); err != nil {
 		t.Fatal(err)
 	}
 	return binary, argvFile
+}
+
+// sessionByte is what the fake coordinator sends through its session socket.
+const sessionByte = "s"
+
+// sessionSocket returns a relay with one end of a socket pair as its session
+// socket, and the agent's end.
+func sessionSocket(t *testing.T) (*CuInterposeRelay, *os.File) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	agent := os.NewFile(uintptr(fds[0]), "agent session socket")
+	coordinator := os.NewFile(uintptr(fds[1]), "coordinator session socket")
+	t.Cleanup(func() {
+		agent.Close()
+		coordinator.Close()
+	})
+	return &CuInterposeRelay{Session: coordinator, Args: []string{"--rank", "1", "--relay-ranks", "0,1"}}, agent
+}
+
+// requireSessionByte checks that the coordinator that just ran sent sessionByte
+// through relay's session socket, and nothing else. It closes the agent's copy
+// of the coordinator's end, so a coordinator that sent nothing reads as the end
+// of the stream.
+func requireSessionByte(t *testing.T, relay *CuInterposeRelay, agent *os.File) {
+	t.Helper()
+	require.NoError(t, relay.Session.Close())
+	sent, err := io.ReadAll(agent)
+	require.NoError(t, err)
+	require.Equal(t, sessionByte, string(sent), "what the coordinator sent through its --session-fd")
 }
 
 func fakeNSenter(t *testing.T) {
@@ -85,10 +123,7 @@ func TestCoordinatorArgvContract(t *testing.T) {
 	// Restore already runs inside the restored namespaces.
 	binary, argvFile = fakeCoordinator(t, 0)
 	// A pod group member's coordinator inherits its session socket as a relay.
-	session, err := os.Open(os.DevNull)
-	require.NoError(t, err)
-	defer session.Close()
-	relay := &CuInterposeRelay{Session: session, Args: []string{"--rank", "1", "--relay-ranks", "0,1"}}
+	relay, agent := sessionSocket(t)
 	if err := RestoreCuInterpose(context.Background(), "/tmp/checkpoint", []int{623}, binary, relay); err != nil {
 		t.Fatalf("RestoreCuInterpose() error = %v", err)
 	}
@@ -100,6 +135,34 @@ func TestCoordinatorArgvContract(t *testing.T) {
 	}, "\n")
 	if string(argv) != want {
 		t.Fatalf("restore argv:\n%s", argv)
+	}
+	requireSessionByte(t, relay, agent)
+}
+
+// A relay that runs in the source container inherits its session socket after
+// the descriptors the namespace command already passes, at the number that
+// --session-fd names.
+func TestCoordinatorInTheSourceContainerInheritsItsSessionSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, CuInterposeTarget) error
+	}{
+		{name: "inspect", run: InspectCuInterpose},
+		{name: "prepare", run: func(ctx context.Context, target CuInterposeTarget) error {
+			return PrepareCuInterpose(ctx, target, t.TempDir())
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary, argvFile := fakeCoordinator(t, 0)
+			fakeNSenter(t)
+			relay, agent := sessionSocket(t)
+			target := CuInterposeTarget{ProcRoot: "/proc", HostPID: os.Getpid(), NamespacePIDs: []int{7}, Binary: binary, Relay: relay}
+			require.NoError(t, tc.run(context.Background(), target))
+			argv, err := os.ReadFile(argvFile)
+			require.NoError(t, err)
+			require.Regexp(t, `\n--session-fd\n[0-9]+\n--rank\n1\n--relay-ranks\n0,1\n$`, string(argv))
+			requireSessionByte(t, relay, agent)
+		})
 	}
 }
 
