@@ -913,7 +913,7 @@ The tables use these terms:
   A process that starts later is not one.
 - A peer export that fails returns `CUDA_ERROR_UNKNOWN` to the application.
   The shim writes the cause to the application's stderr after `cuinterpose: peer export:`.
-- A refusal at inspection changes nothing in the workload, as [Failure behavior](#failure-behavior) describes.
+- A refusal at inspection changes nothing in the workload and leaves the source running, as [Failure behavior](#failure-behavior) describes. This holds for the agent's preflight `--inspect` and for the inspection that `--prepare` starts with.
 
 #### POSIX file descriptor sharing
 
@@ -1181,9 +1181,9 @@ These paths end an attempt or a workload:
 
 | Trigger | Effect |
 | --- | --- |
-| `--inspect` refuses, before the agent starts `--prepare` | Nothing changed. The checkpoint fails, and the source keeps running. |
-| `cuinterpose.state` exists in the checkpoint directory | `--prepare` refuses before any process enters checkpoint mode, and asks for a new checkpoint directory. |
-| Any failure after the agent starts `--prepare`, including a refusal by the inspection that `--prepare` begins with | The agent terminates the source, with the reason `its shared GPU mappings were removed and cannot be restored`. |
+| `--inspect` refuses, or the inspection that `--prepare` starts with refuses | Nothing changed. The checkpoint fails, and the source keeps running. `--prepare` exits with status 3 for this. |
+| `cuinterpose.state` exists in the checkpoint directory | `--prepare` refuses before any process enters checkpoint mode, exits with status 3, and asks for a new checkpoint directory. The source keeps running. |
+| Any failure of `--prepare` from its first `BEGIN_CHECKPOINT` exchange on, or a signal that ends the coordinator | The agent terminates the source, with the reason `its shared GPU mappings were removed and cannot be restored`. |
 | A process entered checkpoint mode | Every intercepted CUDA call in it returns `CUDA_ERROR_NOT_READY` until `RESTORE_MULTICAST_BINDINGS` completes. |
 | An intercepted call is blocked in the driver, for example a bind that waits for a device or a FABRIC import that waits for the fabric manager | `INSPECT` and `BEGIN_CHECKPOINT` refuse with `CUDA_ERROR_NOT_READY`. |
 | A preparation or restore step fails inside a process | The shim writes `cuinterpose: unrecoverable state change:` and the error, and aborts the process. |
