@@ -211,7 +211,9 @@ source container, in both directions, with a pair of eBPF programs on the
 container's cgroup. CRIU then skips its own network lock, which for a
 `hostNetwork` Pod would leave rules in the node's firewall. The agent removes
 the programs once the container's processes are gone, or right after a failed
-dump of a Pod captured on its own, which CRIU has resumed.
+dump of a Pod captured on its own, which CRIU has resumed. A pod group member
+stays held after a failed dump, also while the agent repeats the dump within
+the checkpoint's retry limit.
 
 **Likely causes:**
 

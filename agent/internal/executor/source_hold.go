@@ -45,7 +45,8 @@ var (
 // For any other Pod captured on its own, CRIU locks the Pod's network
 // namespace, and that lock goes away with the Pod.
 //
-// A member's hold stays whatever its dump does. The hold of a Pod captured on
+// A member's hold stays whatever its dump does, so a member repeats a failed
+// dump without a packet leaving it in between. The hold of a Pod captured on
 // its own is in place for each dump: see dumpHeld.
 func holdsSourceTraffic(req CheckpointRequest, tcpEstablished bool) bool {
 	return req.Group != nil || (req.HostNetwork && tcpEstablished)
