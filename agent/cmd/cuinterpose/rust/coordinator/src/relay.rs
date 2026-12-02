@@ -1083,8 +1083,13 @@ mod tests {
         );
         assert_eq!(agent.fails(), [0]);
         // The leader refuses after BeginCheckpoint, before any step that changes processes.
-        let prepared = |calls: &Calls| calls.lock().unwrap().contains(&Command::PrepareMulticast);
-        assert!(!calls.iter().any(prepared));
+        // Every Pod has begun by then, so no coordinator reports its source unchanged.
+        let ran = |calls: &Calls, name: &str| {
+            let calls = calls.lock().unwrap();
+            calls.iter().any(|command| command.to_string() == name)
+        };
+        assert!(calls.iter().all(|calls| ran(calls, "BeginCheckpoint")));
+        assert!(!calls.iter().any(|calls| ran(calls, "PrepareMulticast")));
     }
 
     #[test]
