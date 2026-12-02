@@ -224,8 +224,8 @@ type PodGroupRestoreStatus struct {
 	ReleasedMembers int32 `json:"releasedMembers,omitempty"`
 	// +optional
 	TotalMembers int32 `json:"totalMembers,omitempty"`
-	// Pods lists every Pod that matched while the attempt was unfinished, with
-	// room for duplicates and replacements; an entry is pruned once a read
+	// Pods records at most 512 matching Pods while the attempt is unfinished,
+	// with room for duplicates and replacements; an entry is pruned once a read
 	// from the API server confirms its Pod is gone, and the operator deletes a
 	// finished attempt, or one abandoned before formationStartTime, once none
 	// is left.
