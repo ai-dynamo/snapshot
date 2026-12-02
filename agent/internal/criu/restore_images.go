@@ -116,7 +116,8 @@ func PreservedConnections(checkpointPath string, peers, ipMap IPMap) ([]TCPConne
 	if err != nil {
 		return nil, err
 	}
-	kept := keptTCPConnections(inetSockets(image), peers)
+	sockets := inetSockets(image)
+	kept := keptTCPConnections(sockets, indexTCPEnds(sockets), peers)
 	connections := make([]TCPConnection, 0, len(kept))
 	for _, socket := range kept {
 		local, _ := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
@@ -325,14 +326,15 @@ func planTCPPortRewrites(image *crit.CriuImage, peers IPMap) (
 		}
 	}
 
-	kept = keptTCPConnections(sockets, peers)
+	ends := indexTCPEnds(sockets)
+	kept = keptTCPConnections(sockets, ends, peers)
 	// Keep listener ports stable. Only rewrite connections whose reciprocal
 	// endpoint is also in the image, so both halves retain a valid TCP tuple.
 	for _, socket := range sockets {
 		if !isEstablishedTCP(socket) || !hasSupportedTCPAddresses(socket) || slices.Contains(kept, socket) {
 			continue
 		}
-		rewrite := tcpPortRewrite{socket: socket, peers: reciprocalTCPSockets(socket, sockets)}
+		rewrite := tcpPortRewrite{socket: socket, peers: ends.reciprocal(socket)}
 		if len(rewrite.peers) == 0 {
 			disconnects = append(disconnects, socket)
 		} else if len(rewrite.peers) == 1 && !hasTCPListener(socket, sockets) {
@@ -344,15 +346,16 @@ func planTCPPortRewrites(image *crit.CriuImage, peers IPMap) (
 
 // keptTCPConnections returns the connections of sockets that a restore keeps
 // with their tuples for peers: the established connections to another member
-// of the group whose other end is not in the image. That member restores the
-// other end from its own image, and the INET remap plugin moves both addresses
-// to the members' new IPs. The agent holds exactly these before CRIU runs, and
-// nsrestore keeps exactly these when it rewrites the image.
-func keptTCPConnections(sockets []*sk_inet.InetSkEntry, peers IPMap) []*sk_inet.InetSkEntry {
+// of the group whose other end is not in the image, as ends, the index of
+// sockets, tells. That member restores the other end from its own image, and
+// the INET remap plugin moves both addresses to the members' new IPs. The
+// agent holds exactly these before CRIU runs, and nsrestore keeps exactly
+// these when it rewrites the image.
+func keptTCPConnections(sockets []*sk_inet.InetSkEntry, ends tcpEnds, peers IPMap) []*sk_inet.InetSkEntry {
 	var kept []*sk_inet.InetSkEntry
 	for _, socket := range sockets {
 		if isEstablishedTCP(socket) && hasSupportedTCPAddresses(socket) &&
-			isPeerConnection(socket, peers) && len(reciprocalTCPSockets(socket, sockets)) == 0 {
+			isPeerConnection(socket, peers) && len(ends.reciprocal(socket)) == 0 {
 			kept = append(kept, socket)
 		}
 	}
@@ -371,11 +374,58 @@ func inetSockets(image *crit.CriuImage) []*sk_inet.InetSkEntry {
 	return sockets
 }
 
-// reciprocalTCPSockets returns the sockets that are socket's other end.
-func reciprocalTCPSockets(socket *sk_inet.InetSkEntry, sockets []*sk_inet.InetSkEntry) []*sk_inet.InetSkEntry {
+// tcpTuple is an established TCP connection as one of its ends holds it, in
+// one network namespace.
+type tcpTuple struct {
+	nsID             uint32
+	src, dst         netip.Addr
+	srcPort, dstPort uint32
+}
+
+// tcpTupleOf returns the tuple of socket, if it is an established TCP
+// connection with addresses the restore supports.
+func tcpTupleOf(socket *sk_inet.InetSkEntry) (tcpTuple, bool) {
+	src, srcOK := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
+	dst, dstOK := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)
+	if !isEstablishedTCP(socket) || !srcOK || !dstOK {
+		return tcpTuple{}, false
+	}
+	return tcpTuple{
+		nsID: socket.GetNsId(),
+		src:  src, srcPort: socket.GetSrcPort(),
+		dst: dst, dstPort: socket.GetDstPort(),
+	}, true
+}
+
+// tcpEnds holds the established TCP sockets of an image by tuple, in the
+// image's order, so finding a connection's other end is one lookup and not a
+// scan of the image, which a restore would repeat for every socket.
+type tcpEnds map[tcpTuple][]*sk_inet.InetSkEntry
+
+func indexTCPEnds(sockets []*sk_inet.InetSkEntry) tcpEnds {
+	ends := make(tcpEnds, len(sockets))
+	for _, socket := range sockets {
+		if tuple, ok := tcpTupleOf(socket); ok {
+			ends[tuple] = append(ends[tuple], socket)
+		}
+	}
+	return ends
+}
+
+// reciprocal returns the sockets that are socket's other end: those in its
+// network namespace that hold its tuple with source and destination swapped.
+func (e tcpEnds) reciprocal(socket *sk_inet.InetSkEntry) []*sk_inet.InetSkEntry {
+	tuple, ok := tcpTupleOf(socket)
+	if !ok {
+		return nil
+	}
 	var reciprocal []*sk_inet.InetSkEntry
-	for _, peer := range sockets {
-		if reciprocalTCPPair(socket, peer) {
+	for _, peer := range e[tcpTuple{
+		nsID: tuple.nsID,
+		src:  tuple.dst, srcPort: tuple.dstPort,
+		dst: tuple.src, dstPort: tuple.srcPort,
+	}] {
+		if peer != socket {
 			reciprocal = append(reciprocal, peer)
 		}
 	}
@@ -398,22 +448,6 @@ func isEstablishedTCP(socket *sk_inet.InetSkEntry) bool {
 		socket.GetState() == linuxTCPStateEstablished &&
 		socket.GetSrcPort() > 0 &&
 		socket.GetDstPort() > 0
-}
-
-func reciprocalTCPPair(a, b *sk_inet.InetSkEntry) bool {
-	aSrc, aSrcOK := normalizedIPAddress(a.GetFamily(), a.SrcAddr)
-	aDst, aDstOK := normalizedIPAddress(a.GetFamily(), a.DstAddr)
-	bSrc, bSrcOK := normalizedIPAddress(b.GetFamily(), b.SrcAddr)
-	bDst, bDstOK := normalizedIPAddress(b.GetFamily(), b.DstAddr)
-	return a != b &&
-		isEstablishedTCP(a) &&
-		isEstablishedTCP(b) &&
-		aSrcOK && aDstOK && bSrcOK && bDstOK &&
-		a.GetNsId() == b.GetNsId() &&
-		a.GetSrcPort() == b.GetDstPort() &&
-		a.GetDstPort() == b.GetSrcPort() &&
-		aSrc == bDst &&
-		aDst == bSrc
 }
 
 // isPeerConnection reports whether socket connects to the capture-time IP of
