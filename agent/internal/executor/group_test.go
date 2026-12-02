@@ -167,14 +167,6 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			wantReason: session.ReasonRefused,
 		},
 		{
-			name:           "the Pod uses hostNetwork, and the capture keeps its TCP connections",
-			podIP:          "10.0.0.1",
-			hostNetwork:    true,
-			tcpEstablished: true,
-			wantStep:       StepAdmitGroup,
-			wantReason:     session.ReasonRefused,
-		},
-		{
 			name:           "the capture keeps its TCP connections, and the dump fails",
 			podIP:          "10.0.0.1",
 			tcpEstablished: true,
@@ -191,6 +183,18 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			wantDumped:    true,
 			wantCommitted: true,
 			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			// A member on the host network is admitted with its node's IP, as
+			// any other member.
+			name:           "the Pod uses hostNetwork, the capture keeps its TCP connections, and the dump fails",
+			podIP:          "10.0.0.1",
+			hostNetwork:    true,
+			tcpEstablished: true,
+			wantStep:       StepDumpCRIU,
+			wantDumped:     true,
+			wantCommitted:  true,
+			wantReason:     session.ReasonMemberFailed,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1928,69 +1932,48 @@ func capturedAs(member string, ids ...string) *types.PodGroupManifest {
 	return captured
 }
 
-func TestGroupRestoreRefusesAHostNetworkPodBeforeItHoldsConnections(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		// keptConnections marks the artifact as that of a capture that kept its
-		// established TCP connections.
-		keptConnections bool
-		wantStep        Step
-		wantErr         string
-		wantMounted     bool
-		wantCommitted   bool
-		wantReason      string
-	}{
-		{
-			name:            "the capture kept its TCP connections",
-			keptConnections: true,
-			wantStep:        StepAdmitGroup,
-			wantErr: "the restore Pod sets hostNetwork, and a pod group does not keep the TCP connections " +
-				"of a hostNetwork Pod: run it on the Pod network, without hostNetwork",
-			wantReason: session.ReasonRefused,
-		},
-		{
-			name:          "the capture kept no TCP connection",
-			wantStep:      StepMountBundle,
-			wantMounted:   true,
-			wantCommitted: true,
-			wantReason:    session.ReasonMemberFailed,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			member, peer := joinMembers(t)
-			peerEnded := runPeer(t, peer,
-				group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
-			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
-			directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
-			require.NoError(t, err)
-			manifest, err := types.ReadManifest(directory)
-			require.NoError(t, err)
-			manifest.CRIUDump.CRIU.TcpEstablished = tc.keptConnections
-			require.NoError(t, types.WriteManifest(directory, manifest))
+// Two members whose Pods come back on each other's nodes, as the Pods of
+// hostNetwork members do when they swap nodes, each have the IP that the other
+// had. The member holds its connection to the peer with both addresses moved,
+// and tells nsrestore the same move. It does not hold a connection to the peer
+// from another address of its node, which the restore does not move, such as
+// the address a node takes to reach a Pod.
+func TestGroupRestoreHoldsTheConnectionsOfMembersOnSwappedNodes(t *testing.T) {
+	member, peer := joinMembers(t)
+	ctx := groupTestContext(t)
+	admitted := make(chan error, 1)
+	go func() {
+		admitted <- peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.1"), CaptureID: "capture-1"})
+	}()
+	require.NoError(t, member.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}))
+	require.NoError(t, <-admitted)
+	// The member was captured at 10.0.0.1, and the peer at 10.0.0.2.
+	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.1", nil),
+		types.OverlayManifest{}, types.HostManifest{})
+	manifest.PodGroup = capturedAs("member-0", "member-0", "member-1")
+	manifest.CRIUDump.CRIU.TcpEstablished = true
+	staging := t.TempDir()
+	writeConnectionsImage(t, staging,
+		[2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001")},
+		[2]netip.AddrPort{netip.MustParseAddrPort("10.244.1.1:40001"), netip.MustParseAddrPort("10.0.0.2:6001")})
+	cgroupPath, held := stubInstallHold(t, &fakeHold{})
+	snap := &types.RestoreContainerSnapshot{CgroupRoot: "/kubepods.slice/cri-containerd-5256.scope"}
 
-			// The hold is installed only after the restore source is mounted,
-			// which comes after the bundle.
-			mounted := false
-			mounter := stoppingMounter{stop: func() error {
-				mounted = true
-				return errors.New("the bundle mount failed")
-			}}
-			req := RestoreRequest{
-				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
-				TargetPodIP: "10.0.0.1", HostNetwork: true, WithoutProxy: true, SkipCompatCheck: true, Group: member,
-			}
-			_, err = Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
+	k, err := keepConnections(ctx, testr.New(t), member, manifest, "10.0.0.2", snap, staging)
+	require.NoError(t, err)
+	defer k.close()
+	// As the restore does once nsrestore has exited, which this test has not
+	// started.
+	defer func() { _ = k.wait(errors.New("nsrestore did not run")) }()
 
-			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
-			if tc.wantErr != "" {
-				assert.ErrorContains(t, err, tc.wantErr)
-			}
-			assert.Equal(t, tc.wantMounted, mounted)
-			outcome := <-peerEnded
-			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
-			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
-		})
-	}
+	assert.Equal(t, "/sys/fs/cgroup"+snap.CgroupRoot, *cgroupPath, "the cgroup of the hold")
+	assert.Equal(t, []criu.TCPConnection{keptConnection("10.0.0.2:40000", "10.0.0.1:6001")}, *held,
+		"the connections the agent holds")
+	cmd := &exec.Cmd{}
+	k.inherit(cmd)
+	assert.Equal(t, []string{"--peer-ips", "10.0.0.2=10.0.0.1", "--peer-sync-fd", "3"}, cmd.Args,
+		"what the agent passes nsrestore")
 }
 
 // A capture with tcpClose, and so without tcpEstablished, has CRIU restore
@@ -2024,7 +2007,8 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	// The dump found an established connection to the peer, which the restore
 	// of a capture with tcpEstablished keeps.
 	staging := t.TempDir()
-	writePeerConnectionImage(t, staging, netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001"))
+	writeConnectionsImage(t, staging,
+		[2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001")})
 	unmoved := criu.IPMap{
 		netip.MustParseAddr("10.0.0.1"): netip.MustParseAddr("10.0.0.1"),
 		netip.MustParseAddr("10.0.0.2"): netip.MustParseAddr("10.0.0.2"),
@@ -2068,44 +2052,50 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	require.NoError(t, <-peerEnded)
 }
 
-// writePeerConnectionImage writes in dir the image of the files a CRIU dump
-// found open: one established IPv4 TCP connection from local to remote.
-func writePeerConnectionImage(t *testing.T, dir string, local, remote netip.AddrPort) {
+// writeConnectionsImage writes in dir the image of the files a CRIU dump found
+// open: one established IPv4 TCP connection for each of connections, from its
+// first address to its second.
+func writeConnectionsImage(t *testing.T, dir string, connections ...[2]netip.AddrPort) {
 	t.Helper()
 	words := func(addr netip.Addr) []uint32 {
 		address := addr.As4()
 		return []uint32{binary.LittleEndian.Uint32(address[:])}
 	}
-	socket := &fdinfo.FileEntry{
-		Type: fdinfo.FdTypes_INETSK.Enum(),
-		Id:   proto.Uint32(1),
-		Isk: &sk_inet.InetSkEntry{
-			Id:      proto.Uint32(1),
-			Ino:     proto.Uint32(101),
-			Family:  proto.Uint32(unix.AF_INET),
-			Type:    proto.Uint32(unix.SOCK_STREAM),
-			Proto:   proto.Uint32(unix.IPPROTO_TCP),
-			State:   proto.Uint32(1), // TCP_ESTABLISHED
-			SrcPort: proto.Uint32(uint32(local.Port())),
-			DstPort: proto.Uint32(uint32(remote.Port())),
-			SrcAddr: words(local.Addr()),
-			DstAddr: words(remote.Addr()),
-			Flags:   proto.Uint32(0),
-			Backlog: proto.Uint32(0),
-			Fown: &fown.FownEntry{
-				Uid: proto.Uint32(0), Euid: proto.Uint32(0), Signum: proto.Uint32(0), PidType: proto.Uint32(0), Pid: proto.Uint32(0),
+	var entries []*crit.CriuEntry
+	for i, connection := range connections {
+		local, remote := connection[0], connection[1]
+		id := uint32(i + 1)
+		entries = append(entries, &crit.CriuEntry{Message: &fdinfo.FileEntry{
+			Type: fdinfo.FdTypes_INETSK.Enum(),
+			Id:   proto.Uint32(id),
+			Isk: &sk_inet.InetSkEntry{
+				Id:      proto.Uint32(id),
+				Ino:     proto.Uint32(100 + id),
+				Family:  proto.Uint32(unix.AF_INET),
+				Type:    proto.Uint32(unix.SOCK_STREAM),
+				Proto:   proto.Uint32(unix.IPPROTO_TCP),
+				State:   proto.Uint32(1), // TCP_ESTABLISHED
+				SrcPort: proto.Uint32(uint32(local.Port())),
+				DstPort: proto.Uint32(uint32(remote.Port())),
+				SrcAddr: words(local.Addr()),
+				DstAddr: words(remote.Addr()),
+				Flags:   proto.Uint32(0),
+				Backlog: proto.Uint32(0),
+				Fown: &fown.FownEntry{
+					Uid: proto.Uint32(0), Euid: proto.Uint32(0), Signum: proto.Uint32(0), PidType: proto.Uint32(0), Pid: proto.Uint32(0),
+				},
+				Opts: &sk_opts.SkOptsEntry{
+					SoSndbuf: proto.Uint32(0), SoRcvbuf: proto.Uint32(0),
+					SoSndTmoSec: proto.Uint64(0), SoSndTmoUsec: proto.Uint64(0),
+					SoRcvTmoSec: proto.Uint64(0), SoRcvTmoUsec: proto.Uint64(0),
+				},
+				NsId: proto.Uint32(9),
 			},
-			Opts: &sk_opts.SkOptsEntry{
-				SoSndbuf: proto.Uint32(0), SoRcvbuf: proto.Uint32(0),
-				SoSndTmoSec: proto.Uint64(0), SoSndTmoUsec: proto.Uint64(0),
-				SoRcvTmoSec: proto.Uint64(0), SoRcvTmoUsec: proto.Uint64(0),
-			},
-			NsId: proto.Uint32(9),
-		},
+		}})
 	}
 	file, err := os.Create(filepath.Join(dir, "files.img"))
 	require.NoError(t, err)
 	defer file.Close()
-	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}, Entries: []*crit.CriuEntry{{Message: socket}}}
+	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}, Entries: entries}
 	require.NoError(t, crit.New(nil, file, "", false, false).Encode(image))
 }
