@@ -43,7 +43,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores"]
-            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            verbs: ["get", "list", "watch", "create", "patch", "delete"]
 
   - it: leaves pod groups off with values without a podGroups key
     template: templates/operator-deployment.yaml
@@ -183,7 +183,7 @@ tests:
           content:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores"]
-            verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+            verbs: ["get", "list", "watch", "create", "patch", "delete"]
       - contains:
           path: rules
           content:

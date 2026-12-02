@@ -77,7 +77,7 @@ rules:
     verbs: ["update"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgrouprestores"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "watch", "create", "patch", "delete"]
   - apiGroups: ["nvidia.com"]
     resources: ["podgrouprestores/status"]
     verbs: ["patch"]

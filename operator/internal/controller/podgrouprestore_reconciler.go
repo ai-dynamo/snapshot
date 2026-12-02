@@ -28,7 +28,7 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch;update;patch;delete
+// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/status,verbs=patch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents;podsnapshotcontents,verbs=get;list;watch
