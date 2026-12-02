@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -33,35 +34,35 @@ var inspectWithRelayFunc = cuda.InspectCuInterpose
 // reads every other member's, inspects with the other relays, whose leader
 // validates the group's topology and records which relays share GPU memory
 // over NVLink, and passes the admitted barrier, after which the attempt
-// commits. It returns the ranks of the members whose Pods share GPU memory
-// over NVLink with this member's.
-func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string, state *types.CheckpointContainerSnapshot, check func() error) ([]int, error) {
+// commits. It returns the members whose Pods share GPU memory over NVLink with
+// this member's.
+func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string, state *types.CheckpointContainerSnapshot, check func() error) (group.FabricPeers, error) {
 	ip, err := netip.ParseAddr(podIP)
 	if err != nil {
-		return nil, fmt.Errorf("the Pod's IP: %w", err)
+		return group.FabricPeers{}, fmt.Errorf("the Pod's IP: %w", err)
 	}
 	runsRelay := state.CuInterpose.UsesCoordinator()
 	admission := group.Admission{PodIP: ip, PodUID: podUID, Containers: []string{container}, RunsRelay: runsRelay}
 	if err := g.Admit(ctx, admission); err != nil {
-		return nil, err
+		return group.FabricPeers{}, err
 	}
-	var fabricPeers []int
+	var fabricPeers group.FabricPeers
 	if runsRelay {
 		if err := check(); err != nil {
-			return nil, err
+			return group.FabricPeers{}, err
 		}
 		err := withRelay(ctx, g, func(relay *cuda.CuInterposeRelay) error {
 			return inspectWithRelayFunc(ctx, coordinatorTarget(state.PID, state.CuInterpose.PIDs, relay))
 		})
 		if err != nil {
-			return nil, fmt.Errorf("inspect cuinterpose: %w", err)
+			return group.FabricPeers{}, fmt.Errorf("inspect cuinterpose: %w", err)
 		}
 		if fabricPeers, err = g.FabricPeers(ctx); err != nil {
-			return nil, err
+			return group.FabricPeers{}, err
 		}
 	}
 	if err := enterAdmitted(ctx, g, check); err != nil {
-		return nil, err
+		return group.FabricPeers{}, err
 	}
 	return fabricPeers, nil
 }
@@ -84,20 +85,21 @@ func withRelay(ctx context.Context, g *group.Member, run func(*cuda.CuInterposeR
 }
 
 // groupManifest records g's part in the capture, once it has been admitted,
-// with fabricPeers, the ranks of the members whose Pods share GPU memory over
-// NVLink with this member's.
-func groupManifest(g *group.Member, fabricPeers []int) *types.PodGroupManifest {
+// with fabricPeers, the members whose Pods share GPU memory over NVLink with
+// this member's.
+func groupManifest(g *group.Member, fabricPeers group.FabricPeers) *types.PodGroupManifest {
 	ids := g.MemberIDs()
 	members := make([]types.PodGroupManifestMember, len(ids))
 	for rank, a := range g.Admissions() {
 		members[rank] = types.PodGroupManifestMember{ID: ids[rank], PodUID: a.PodUID, Containers: a.Containers, PodIP: a.PodIP}
 	}
 	return &types.PodGroupManifest{
-		Version:     types.PodGroupManifestVersion,
-		CaptureUID:  g.Attempt(),
-		MemberID:    g.ID(),
-		Members:     members,
-		FabricPeers: fabricPeers,
+		Version:        types.PodGroupManifestVersion,
+		CaptureUID:     g.Attempt(),
+		MemberID:       g.ID(),
+		Members:        members,
+		FabricPeers:    fabricPeers.Peers,
+		MulticastPeers: fabricPeers.Multicast,
 	}
 }
 
@@ -124,7 +126,9 @@ func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, mani
 		if err != nil {
 			return fmt.Errorf("read the NVLink fabric of the restore Pod's GPUs: %w", err)
 		}
-		admission.Fabric = &group.FabricAdmission{Peers: captured.FabricPeers, GPUs: fabric}
+		admission.Fabric = &group.FabricAdmission{
+			Peers: captured.FabricPeers, Multicast: captured.MulticastPeers, GPUs: fabric,
+		}
 	}
 	if err := g.Admit(ctx, admission); err != nil {
 		return err
@@ -179,7 +183,7 @@ func checkPinnedContainer(ctx context.Context, rt snapshotruntime.Runtime, id st
 // checkGroupArtifact refuses an artifact that is not member's part, at rank,
 // of a group capture whose number of members is members, in the version of
 // its manifest this agent restores, or whose fabric peers are not other
-// members' ranks.
+// members' ranks, or whose multicast peers are not among its fabric peers.
 func checkGroupArtifact(captured *types.PodGroupManifest, member string, rank, members int) error {
 	switch {
 	case captured == nil:
@@ -197,6 +201,12 @@ func checkGroupArtifact(captured *types.PodGroupManifest, member string, rank, m
 		if peer < 0 || peer >= members || peer == rank {
 			return fmt.Errorf("the artifact lists rank %d as a member it shared GPU memory with, "+
 				"which is not another member's rank", peer)
+		}
+	}
+	for _, peer := range captured.MulticastPeers {
+		if !slices.Contains(captured.FabricPeers, peer) {
+			return fmt.Errorf("the artifact lists rank %d as a member it shared a multicast object with, "+
+				"which is not among the members it shared GPU memory with", peer)
 		}
 	}
 	return nil

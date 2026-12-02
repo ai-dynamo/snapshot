@@ -315,7 +315,8 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			return nil, failStep(StepAdmitGroup, err)
 		}
 		admitDuration = time.Since(admitStart)
-		log.Info("Admitted to the pod group", "rank", req.Group.Rank(), "fabricPeers", fabricPeers)
+		log.Info("Admitted to the pod group", "rank", req.Group.Rank(),
+			"fabricPeers", fabricPeers.Peers, "multicastPeers", fabricPeers.Multicast)
 		if err := checkProcesses(); err != nil {
 			return nil, failStep(StepInspectSource, err)
 		}
