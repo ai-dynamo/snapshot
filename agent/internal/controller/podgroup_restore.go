@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -269,6 +270,9 @@ type restoreOutcome struct {
 	skipDestinationCleanup bool
 	// container is checked again when reporting success.
 	container *snapshotv1alpha1.PodGroupRestoreContainerStatus
+	// panicPod is the Pod as it was observed at a recovered queue panic.
+	// Its declaration also fences a retry of a report on an unclaimed Pod.
+	panicPod *corev1.Pod
 }
 
 func succeededOutcome(m *restoreMember, pod *corev1.Pod, message string) *restoreOutcome {
@@ -317,6 +321,20 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 	if pod.DeletionTimestamp != nil {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
 	}
+	retryPanicReport := false
+	if outcome := w.pendingRestoreOutcome(pod); outcome != nil && outcome.panicPod != nil {
+		if claim == "" && (!maps.Equal(pod.Annotations, outcome.panicPod.Annotations) ||
+			!maps.Equal(pod.Labels, outcome.panicPod.Labels)) {
+			w.podGroups.restoreOutcomes.Delete(pod.UID)
+		} else if !w.restoreHandled(pod) {
+			retryPanicReport = w.finishGroupRestore(ctx, log, outcome.panicPod, outcome) != nil
+			if claim == "" {
+				return retryPanicReport
+			}
+		} else if claim == "" {
+			return w.removeRestoreFinalizerWithEvent(ctx, pod)
+		}
+	}
 	if claim == "" {
 		if claimErr == nil {
 			_, claimErr = podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
@@ -348,6 +366,11 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 		if !released {
 			return retry
 		}
+	}
+	if retryPanicReport {
+		// A failed attempt can still end its destination while reporting
+		// fails. An active attempt must wait for the saved report.
+		return true
 	}
 	if w.restoreHandled(pod) {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
@@ -985,13 +1008,17 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 	return nil
 }
 
-// failGroupRestoreAfterPanic reports a panic on a group target, fenced.
-func (w *NodeController) failGroupRestoreAfterPanic(ctx context.Context, pod *corev1.Pod, cause error) {
+// failGroupRestoreAfterPanic reports a panic on a group target, fenced. If
+// the report still fails, the queue retries the saved outcome.
+func (w *NodeController) failGroupRestoreAfterPanic(ctx context.Context, pod *corev1.Pod, cause error) bool {
+	outcome := failedOutcome(nil, pod, "", cause)
+	outcome.panicPod = pod.DeepCopy()
 	for range panicStatusRetries {
-		if err := w.finishGroupRestore(ctx, w.log, pod, failedOutcome(nil, pod, "", cause)); err == nil {
-			return
+		if err := w.finishGroupRestore(ctx, w.log, pod, outcome); err == nil {
+			return false
 		}
 	}
+	return true
 }
 
 // restoreStarted reports whether a group target records that its member

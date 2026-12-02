@@ -32,6 +32,8 @@ import (
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1033,6 +1035,100 @@ func TestGroupRestoreThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	} else {
 		assert.Empty(t, k.list(), "no member started, so no placeholder is touched")
 		assert.Empty(t, s.get("7/"+podcontract.RestoreFailedFile), "a leader that never started is left as found")
+	}
+}
+
+func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		unclaimed, ends, outage bool
+	}{
+		{name: "claimed, with an open attempt"},
+		{name: "claimed, after the attempt expires", ends: true},
+		{name: "claimed, after the attempt expires while status writes fail", ends: true, outage: true},
+		{name: "unclaimed", unclaimed: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			if tc.unclaimed {
+				delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			}
+			w, k, _ := groupRestoreController(t, nil, rg, nil)
+			w.restoreQueue.ShutDown()
+			testClock := clocktesting.NewFakeClock(time.Now())
+			w.restoreQueue = workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[client.ObjectKey]{Clock: testClock})
+			t.Cleanup(w.restoreQueue.ShutDown)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(pod))
+			w.restorePodLister = corev1listers.NewPodLister(indexer)
+			const cause = "restore work panicked"
+			starts := 0
+			w.podGroups.configFn = func(context.Context, string, string, group.SessionNode) (coordinator.Config, error) {
+				starts++
+				panic(cause)
+			}
+			failedWrites := 0
+			outage := tc.outage
+			w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "status" {
+					return false, nil, nil
+				}
+				if tc.unclaimed && strings.Contains(string(action.(clientgotesting.PatchAction).GetPatch()), reasonGroupPending) {
+					starts++
+					panic(cause)
+				}
+				if failedWrites < panicStatusRetries {
+					failedWrites++
+					return true, nil, errors.New("the API server is unavailable")
+				}
+				if outage {
+					return true, nil, errors.New("the API server is unavailable")
+				}
+				return false, nil, nil
+			})
+			key := client.ObjectKeyFromObject(pod)
+			w.restoreQueue.Add(key)
+			item, shutdown := w.restoreQueue.Get()
+			require.False(t, shutdown)
+			w.processRestoreQueueItem(t.Context(), item)
+
+			assert.Equal(t, panicStatusRetries, failedWrites)
+			assert.False(t, w.restoreHandled(pod))
+			assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+			if tc.ends {
+				failRestoreAttempt(rg)
+				rg.restore.Status.Conditions[len(rg.restore.Status.Conditions)-1].Reason = session.ReasonDeadlineExceeded
+				require.NoError(t, w.podGroups.restores.Update(mustUnstructured(t, rg.restore)))
+			}
+			testClock.Step(restoreSafetyRequeueInterval)
+			require.Eventually(t, func() bool { return w.restoreQueue.Len() == 1 }, time.Second, time.Millisecond)
+			item, shutdown = w.restoreQueue.Get()
+			require.False(t, shutdown)
+			w.processRestoreQueueItem(t.Context(), item)
+			if tc.outage {
+				assert.Equal(t, []int{7}, k.list(), "cleanup does not wait for a status write")
+				assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+				outage = false
+				testClock.Step(restoreSafetyRequeueInterval)
+				require.Eventually(t, func() bool { return w.restoreQueue.Len() == 1 }, time.Second, time.Millisecond)
+				item, shutdown = w.restoreQueue.Get()
+				require.False(t, shutdown)
+				w.processRestoreQueueItem(t.Context(), item)
+			}
+
+			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+			assert.Contains(t, restored.Message, cause)
+			assert.Equal(t, 1, starts, "the retry does not replay the work")
+			if tc.ends {
+				assert.Equal(t, []int{7}, k.list(), "the failed attempt still ends the unreleased destination")
+				group := podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition)
+				require.NotNil(t, group)
+				assert.Equal(t, session.ReasonDeadlineExceeded, group.Reason)
+			}
+		})
 	}
 }
 

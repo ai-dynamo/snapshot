@@ -18,8 +18,7 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// panicStatusRetries bounds the attempts to record a recovered panic. The
-// queue does not redeliver a panicking key, so this is the only chance.
+// panicStatusRetries bounds the immediate attempts to record a recovered panic.
 const panicStatusRetries = 3
 
 // reasonAgentPanic fails a work order whose capture panicked.
@@ -100,28 +99,28 @@ func (w *NodeController) recoverCommittedCaptureAfterPanic(ctx context.Context, 
 }
 
 // failRestoreAfterPanic records a recovered panic on the restore pod. Without
-// it the pod carries no condition and the key is redelivered on every update,
-// repeating the panic.
-func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.ObjectKey, pod *corev1.Pod, cause error) {
+// it the pod carries no condition and the key could repeat the panic. It
+// returns true when a retained group report needs to be sent again.
+func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.ObjectKey, pod *corev1.Pod, cause error) bool {
 	defer recoverPanic(w.log, "restore panic cleanup", nil, "pod", key.String())
 
 	if pod == nil {
-		return
+		return false
+	}
+	if w.groupTargetRelevant(pod) {
+		return w.failGroupRestoreAfterPanic(ctx, pod, cause)
 	}
 	// Marked handled first: a failed status write must not leave the key
 	// eligible for redelivery into the same panic.
 	w.markRestoreHandled(pod)
-	if w.groupTargetRelevant(pod) {
-		w.failGroupRestoreAfterPanic(ctx, pod, cause)
-		return
-	}
 	for attempt := range panicStatusRetries {
 		err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
 		if err == nil {
-			return
+			return false
 		}
 		if attempt == panicStatusRetries-1 {
 			w.log.Error(err, "Failed to record recovered panic on restore pod", "pod", key.String())
 		}
 	}
+	return false
 }

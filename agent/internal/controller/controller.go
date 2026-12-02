@@ -569,10 +569,10 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 			w.restoreQueue.AddAfter(key, restoreSafetyRequeueInterval)
 		}
 	}()
-	// Registered after the Done defer so it runs first, leaving requeue false.
+	// Run panic recovery before the queue decides whether to requeue.
 	var panicked *corev1.Pod
 	defer recoverPanic(w.log, "restore work order", func(err error) {
-		w.failRestoreAfterPanic(ctx, key, panicked, err)
+		requeue = w.failRestoreAfterPanic(ctx, key, panicked, err)
 	}, "pod", key.String())
 
 	pod, err := w.restorePodLister.Pods(key.Namespace).Get(key.Name)

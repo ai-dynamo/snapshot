@@ -53,6 +53,11 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	}
 
 	outcome := failedOutcome(nil, live, reason, errors.New(message))
+	if held := w.pendingRestoreOutcome(live); held != nil && held.panicPod != nil {
+		saved := *held
+		saved.groupReason = reason
+		outcome = &saved
+	}
 	outcome.skipDestinationCleanup = true
 	destination := groupDestinationToEnd(live, restore)
 	if destination == "" {
@@ -63,6 +68,9 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
 		if isRestoreTerminal(live) {
 			return false, w.handleTerminalRestorePod(ctx, live)
+		}
+		if outcome.panicPod != nil {
+			return false, w.finishGroupRestore(ctx, log, live, outcome) != nil
 		}
 		return false, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
 	}
