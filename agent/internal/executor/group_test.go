@@ -285,6 +285,108 @@ func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
 	}
 }
 
+// A cuInterpose preparation that fails once BeginCheckpoint has run has removed
+// shared GPU mappings, in the Pod where it failed and in every Pod whose
+// preparation succeeded. No member dumps after that, and every member reports
+// a source that can only be ended, so the agent does not resume it.
+func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// ownFails is whether the preparation that fails is the member's own.
+		// Otherwise the member's succeeds, and its peer's fails.
+		ownFails bool
+		wantStep Step
+		wantErr  string
+	}{
+		{
+			name:     "the member's own preparation fails",
+			ownFails: true,
+			wantStep: StepCheckpointGPU,
+			wantErr:  "prepare cuinterpose: cuinterpose coordinator: exit status 1: BeginCheckpoint succeeded, then rank 1 failed",
+		},
+		{
+			name:     "a peer's preparation fails after the member's own succeeded",
+			wantStep: StepGroupBarrier,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The member is the follower of the two relays, at rank 1.
+			peer, member := joinMembers(t)
+			own := group.Admission{PodIP: netip.MustParseAddr("10.0.0.1"), RunsRelay: true}
+			steps := make(chan string, 4)
+			letGo := make(chan struct{})
+			var peerEnded <-chan peerOutcome
+			if tc.ownFails {
+				// The peer's preparation succeeded, and it waits at net-freeze.
+				peerEnded = runPeer(t, peer, own, group.NetFreeze)
+			} else {
+				// The peer fails the attempt, as its failed preparation would.
+				peerEnded = runLatePeer(t, peer, own, group.NetFreeze, true, letGo, steps)
+			}
+			socket := serveCheckpointStaging(t, t.TempDir())
+			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
+				// rmp_serde's encoding of the leader's map {0: [1], 1: [0]}.
+				return insertThroughRelay(target.Relay, "inspect.fabric-peers", []byte{0x82, 0x00, 0x91, 0x01, 0x01, 0x91, 0x00})
+			})
+			var prepared cuda.CuInterposeTarget
+			checkpointed := make(chan struct{})
+			stubGPUCheckpoint(t, func(target cuda.CuInterposeTarget) error {
+				prepared = target
+				if tc.ownFails {
+					return errors.New("cuinterpose coordinator: exit status 1: BeginCheckpoint succeeded, then rank 1 failed")
+				}
+				return nil
+			}, func() { close(checkpointed) })
+			originalDump := dumpCheckpointFunc
+			t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+			dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+				*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+			) error {
+				steps <- "dump"
+				return nil
+			}
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.2", Group: member}
+			var err error
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+			}()
+			if !tc.ownFails {
+				// The peer fails only once the member's GPU checkpoint is done,
+				// so the member is at net-freeze, or on its way there.
+				holdPeer(t, checkpointed, returned, letGo)
+			}
+			<-returned
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.ownFails {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			}
+			require.NotNil(t, prepared.Relay, "the coordinator prepares as the member's relay")
+			assert.Equal(t, []string{"--rank", "1", "--relay-ranks", "0,1"}, prepared.Relay.Args[:4])
+			suspended, needsRecovery := SuspendedSourceOf(err)
+			require.True(t, needsRecovery, "the failure reports what it left of the source")
+			assert.True(t, suspended.CuInterposePrepared, "whether the member's source can only be ended")
+			outcome := <-peerEnded
+			assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+			if tc.ownFails {
+				require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed},
+					"the peer passed net-freeze, the last barrier before its dump")
+				assert.Empty(t, received(steps), "a member started its CRIU dump")
+			} else {
+				assert.Equal(t, []string{"the peer fails"}, received(steps), "a member started its CRIU dump")
+			}
+		})
+	}
+}
+
 func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -1200,6 +1302,21 @@ func stubCuInterpose(t *testing.T, inspect func(cuda.CuInterposeTarget) error) {
 		return manifest, nil
 	}
 	inspectWithRelayFunc = func(_ context.Context, target cuda.CuInterposeTarget) error { return inspect(target) }
+}
+
+// stubGPUCheckpoint replaces the two steps of a capture's GPU checkpoint that
+// run against the source: the cuInterpose coordinator's preparation, with
+// prepare, and the CUDA checkpoint of the source's processes, which succeeds
+// and then calls checkpointed.
+func stubGPUCheckpoint(t *testing.T, prepare func(cuda.CuInterposeTarget) error, checkpointed func()) {
+	t.Helper()
+	originalPrepare, originalCheckpoint := prepareCuInterposeFunc, checkpointProcessTreeFunc
+	t.Cleanup(func() { prepareCuInterposeFunc, checkpointProcessTreeFunc = originalPrepare, originalCheckpoint })
+	prepareCuInterposeFunc = func(_ context.Context, target cuda.CuInterposeTarget, _ string) error { return prepare(target) }
+	checkpointProcessTreeFunc = func(context.Context, []int, string, string, logr.Logger) (cuda.CheckpointPhaseTimings, error) {
+		checkpointed()
+		return cuda.CheckpointPhaseTimings{}, nil
+	}
 }
 
 // insertThroughRelay inserts value under key in the session's cuinterpose

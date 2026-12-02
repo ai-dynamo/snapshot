@@ -805,6 +805,15 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 	return nil
 }
 
+// prepareCuInterposeFunc and checkpointProcessTreeFunc are overridden in tests:
+// cuda.PrepareCuInterpose runs the cuInterpose coordinator in the source's
+// namespaces, and cuda.CheckpointProcessTree runs the CUDA checkpoint helper
+// on the source's processes, which a unit test cannot satisfy.
+var (
+	prepareCuInterposeFunc    = cuda.PrepareCuInterpose
+	checkpointProcessTreeFunc = cuda.CheckpointProcessTree
+)
+
 func captureGPU(ctx context.Context, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot,
 	checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, g *group.Member,
 ) (time.Duration, error) {
@@ -814,7 +823,7 @@ func captureGPU(ctx context.Context, data *types.CheckpointManifest, state *type
 	if data.CuInterpose.UsesCoordinator() {
 		// Remove shared mappings before either CUDA checkpoint path locks the processes.
 		err := withRelay(ctx, g, func(relay *cuda.CuInterposeRelay) error {
-			return cuda.PrepareCuInterpose(ctx, coordinatorTarget(state.PID, data.CuInterpose.PIDs, relay), checkpointDir)
+			return prepareCuInterposeFunc(ctx, coordinatorTarget(state.PID, data.CuInterpose.PIDs, relay), checkpointDir)
 		})
 		if err != nil {
 			return 0, fmt.Errorf("prepare cuinterpose: %w", err)
@@ -841,7 +850,7 @@ func captureGPU(ctx context.Context, data *types.CheckpointManifest, state *type
 		logGPUResult(log, result)
 		return time.Since(start), nil
 	}
-	timings, err := cuda.CheckpointProcessTree(ctx, state.CUDAHostPIDs, cudaJobFile, checkpointDir, log)
+	timings, err := checkpointProcessTreeFunc(ctx, state.CUDAHostPIDs, cudaJobFile, checkpointDir, log)
 	if err != nil {
 		return 0, fmt.Errorf("CUDA checkpoint failed: %w", err)
 	}
