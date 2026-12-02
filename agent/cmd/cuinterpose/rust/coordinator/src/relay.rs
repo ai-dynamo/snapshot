@@ -611,6 +611,14 @@ mod tests {
         byte + 100
     }
 
+    /// What the creator replies when restore replaces the checkpointed handle `byte`.
+    fn replaced(byte: u8) -> FabricReplacement {
+        FabricReplacement {
+            old: handle(byte),
+            new: handle(restored(byte)),
+        }
+    }
+
     /// Rank 0 creates `X` (handle 1) and a three-device team `T` (handle 2). Ranks 1
     /// and 2 import both, and every rank binds a member allocation of its own to `T`.
     fn records(rank: Rank, unicast_handle: u8, multicast_handle: u8) -> Manifest {
@@ -811,10 +819,6 @@ mod tests {
                     saved: self.saved.clone(),
                 });
             };
-            let replaced = |byte| FabricReplacement {
-                old: handle(byte),
-                new: handle(restored(byte)),
-            };
             // Rank 0 owns its member and `X`, and every other rank only its member.
             let bytes = self
                 .carrier
@@ -966,27 +970,24 @@ mod tests {
                 "Inspect",
             ]
         );
-        // The leader accepted every rank's carrier bytes, and importers get the handles
-        // that the creator exported in earlier rounds.
+        // The leader accepted every rank's carrier bytes, and importers get each handle
+        // that the creator replaced in earlier rounds, with its replacement.
         for calls in &calls {
-            let replaced = |name: &str| {
+            let sent = |name: &str| {
                 let calls = calls.lock().unwrap();
                 let command = calls.iter().find(|command| command.to_string() == name);
                 match command {
                     Some(
                         Command::RestoreUnicast { replacements }
                         | Command::RestoreMulticastImporters { replacements },
-                    ) => replacements
-                        .iter()
-                        .map(|entry| entry.old)
-                        .collect::<Vec<_>>(),
+                    ) => replacements.clone(),
                     other => panic!("{name}: {other:?}"),
                 }
             };
-            assert_eq!(replaced("RestoreUnicast"), [handle(1)]);
+            assert_eq!(sent("RestoreUnicast"), [replaced(1)]);
             assert_eq!(
-                replaced("RestoreMulticastImporters"),
-                [handle(1), handle(2)]
+                sent("RestoreMulticastImporters"),
+                [replaced(1), replaced(2)]
             );
         }
     }
