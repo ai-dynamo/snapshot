@@ -139,6 +139,10 @@ func main() {
 	}
 
 	if storageCfg.S3 != nil {
+		if err := validateCoordinatorCABundle(coordinatorTLS, *pageBrokerS3ConfigNamespace, *pageBrokerS3ConfigName); err != nil {
+			ctrl.Log.Error(err, "invalid coordinator CA bundle configuration")
+			os.Exit(1)
+		}
 		// A direct (non-cached) client: this runs once at startup, before the
 		// manager's cache is started, and writes rather than watches.
 		directClient, err := client.New(mgr.GetConfig(), client.Options{Scheme: scheme})

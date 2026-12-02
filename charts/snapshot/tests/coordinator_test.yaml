@@ -607,7 +607,7 @@ tests:
     set:
       podGroups.enabled: true
       coordinator.memberBytes: 4194304
-      coordinator.maxValueBytes: 67108864
+      coordinator.maxValueBytes: 33488896
       coordinator.maxLibraryValueBytes: 8192
       coordinator.maxLibraryKeys: 8192
     asserts:
@@ -616,7 +616,7 @@ tests:
           content: --member-bytes=4194304
       - contains:
           path: spec.template.spec.containers[0].args
-          content: --max-value-bytes=67108864
+          content: --max-value-bytes=33488896
       - contains:
           path: spec.template.spec.containers[0].args
           content: --max-library-value-bytes=8192
@@ -801,19 +801,29 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --token-audience=snapshot-coordinator.snapshot-system
 
-  - it: gives the operator no issuer flags, with a ConfigMap trust source
+  - it: gives the operator no issuer flags with external TLS and a mixed-case server name
     template: templates/operator-deployment.yaml
     set:
       podGroups.enabled: true
       coordinator.tls.serving.secretName: coordinator-serving
       coordinator.tls.trust.configMapName: coordinator-trust
+      coordinator.tls.serverName: Coordinator.Example.COM
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --coordinator-tls-namespace=snapshot-system
       - notContains:
           path: spec.template.spec.containers[0].args
+          content: --coordinator-ca-secret=snapshot-coordinator-ca
+      - notContains:
+          path: spec.template.spec.containers[0].args
           content: --coordinator-tls-secret=snapshot-coordinator-tls
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --coordinator-ca-bundle=snapshot-coordinator-ca-bundle
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --coordinator-server-name=coordinator.example.com
 
   - it: grants the operator no issuer RBAC, with a ConfigMap trust source
     template: templates/coordinator-issuer-rbac.yaml
@@ -1134,6 +1144,14 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "coordinator.maxValueBytes: Must be greater than or equal to 1"
+
+  - it: refuses a largest value above the coordinator limit
+    template: templates/coordinator-daemonset.yaml
+    set:
+      coordinator.maxValueBytes: 33488897
+    asserts:
+      - failedTemplate:
+          errorPattern: "coordinator.maxValueBytes: Must be less than or equal to"
 
   - it: refuses no largest library value
     template: templates/coordinator-daemonset.yaml
