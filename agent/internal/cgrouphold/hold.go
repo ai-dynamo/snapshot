@@ -16,11 +16,18 @@
 //
 // The programs are attached with BPF links, which stack with the programs that
 // Cilium, systemd or anything else has on the cgroup: a packet passes when
-// every program passes it. A link lasts for as long as a process has it open,
-// and a hold is never pinned to a file. So a hold cannot leak: when the agent
-// exits or is killed, the kernel detaches the programs. A hold that has to
-// outlast the agent, for as long as another process lives, goes to that
-// process with Files. Links on a cgroup need Linux 5.7, and Lift needs 5.9.
+// every program passes it. Links on a cgroup need Linux 5.7, and Lift needs
+// 5.9.
+//
+// A hold ends in one of two ways. Lift detaches the programs. Otherwise the
+// kernel detaches them, and frees them and their maps, once no process has the
+// hold's links open any more: a link lasts for as long as a process has it
+// open, and a hold is never pinned to a file. The agent has the links, and so
+// does a process that it gave them to with Files, which keeps the hold in
+// place while it lives, also when the agent is gone. So an agent that exits or
+// is killed leaves a hold behind only for as long as such a process lives. An
+// agent that starts has no hold of an earlier agent to find, and looks for
+// none.
 //
 // What a hold cannot do follows from where the programs run, which is after
 // the kernel has found the socket of a packet. A socket belongs to the cgroup
