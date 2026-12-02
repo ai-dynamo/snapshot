@@ -44,7 +44,7 @@
         "maxValueBytes": {
           "type": "integer",
           "minimum": 1,
-          "maximum": 9007199254740991
+          "maximum": 33488896
         },
         "maxLibraryValueBytes": {
           "type": "integer",
