@@ -5,11 +5,9 @@ package executor
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -23,11 +21,11 @@ import (
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/vmihailenco/msgpack/v5"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -1456,30 +1454,16 @@ func fabricPeersOfTwo(multicast bool) []byte {
 // insertThroughRelay inserts value under key in the session's cuinterpose
 // namespace, through relay's session socket, as the relay's coordinator would.
 func insertThroughRelay(relay *cuda.CuInterposeRelay, key string, value []byte) error {
-	body, err := msgpack.Marshal(map[string]any{"op": "insert", "id": 1, "key": key, "value": value})
+	request := map[string]any{"op": "insert", "id": 1, "key": key, "value": value}
+	if err := relaytest.WriteFrame(relay.Session, request); err != nil {
+		return err
+	}
+	answer, err := relaytest.ReadFrame(relay.Session)
 	if err != nil {
 		return err
 	}
-	if _, err := relay.Session.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...)); err != nil {
-		return err
-	}
-	var header [4]byte
-	if _, err := io.ReadFull(relay.Session, header[:]); err != nil {
-		return err
-	}
-	body = make([]byte, binary.LittleEndian.Uint32(header[:]))
-	if _, err := io.ReadFull(relay.Session, body); err != nil {
-		return err
-	}
-	var answer struct {
-		OK   bool   `msgpack:"ok"`
-		Code string `msgpack:"code"`
-	}
-	if err := msgpack.Unmarshal(body, &answer); err != nil {
-		return err
-	}
-	if !answer.OK {
-		return fmt.Errorf("insert %s: %s", key, answer.Code)
+	if answer["ok"] != true {
+		return fmt.Errorf("insert %s: %v", key, answer["code"])
 	}
 	return nil
 }
