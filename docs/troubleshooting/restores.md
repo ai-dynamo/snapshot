@@ -44,6 +44,7 @@ anything; nothing was restored. The message names the cause:
 | `the SnapshotStore objects are not read from the cluster` | The agent has not listed the stores, for example right after it started or because the `SnapshotStore` CRD is not installed | Check the agent log for the store watch, and install the CRDs of this release |
 | `SnapshotStore "<name>" does not exist`, `no SnapshotStore has store ID <id>` | The store of the snapshot was deleted, or the snapshot comes from another cluster | Create a store at the location of the snapshot. When the content names a store in `spec.storage.snapshotStoreName`, the new store must have that name |
 | `SnapshotStore "<name>" has store ID <a>, and the content is bound to <b>` | The store the content names is at another location | That store cannot serve the snapshot, and no second store can have its name. Take the snapshot again |
+| `claim "<claim>" is not mounted by the agent on this node`, `claim "<claim>" is not mounted at <path> on this node` | The store is on a claim the agent does not mount | Add the claim to `storage.pvc.claimNames` and wait for the agent rollout |
 | `SnapshotStore "<name>" has no store ID` | The operator has not checked the store | Wait until the store has a `status.storeID` |
 
 ```bash
