@@ -90,8 +90,12 @@ At restore, the members of a pod group that share FABRIC memory, directly or
 through other members, must have their GPUs in one NVLink clique of one cluster.
 This covers every GPU of their destination containers, including GPUs that do
 not use the shared memory, and each must be ready on its NVLink fabric.
+Members that share a multicast object must also have their GPUs in one
+multicast clique, so their NVLink partition needs multicast teams.
 Otherwise the restore is refused at
 [admitting the pod group](../troubleshooting/restores.md#admitting-the-pod-group).
+The agent can check the multicast clique only where the node's `nvidia-smi` is
+v615 or newer. With an older one it checks the first rule alone.
 For how FABRIC sharing is checkpointed and restored, see
 [Multi-GPU support](../design/multi-gpu/README.md#fabric-handles).
 

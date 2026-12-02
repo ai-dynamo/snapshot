@@ -809,25 +809,37 @@ After the last step, the leader inserts `DONE` as the next command, and every co
 At prepare, each coordinator writes its own Pod's `cuinterpose.state` when the mode ends.
 
 In `inspect`, the leader inserts `inspect.fabric-peers` after validation and before `DONE`.
-Its value is a MessagePack map from each relay rank to a sorted array of the other ranks that share FABRIC memory or multicast objects with it.
-Two ranks share when a process in one imports what a process in the other created.
-A rank without peers maps to an empty array.
+Its value is a MessagePack map from each relay rank to `{peers, multicast}`.
+`peers` is a sorted array of the other ranks that share FABRIC memory or multicast objects with it.
+`multicast` is the sorted subset of `peers` with which it shares a multicast object.
+Two ranks share when a process in one imports what a process in the other created, and the creator's kind says whether that is memory or a multicast object.
+A rank without peers maps to two empty arrays.
 Processes keep running between `inspect` and `prepare`.
-After `BEGIN_CHECKPOINT`, the leader therefore computes the relation again, and fails with `MemberFailed` if a rank gained a peer that `inspect` did not publish.
+After `BEGIN_CHECKPOINT`, the leader therefore computes the relation again.
+It fails with `MemberFailed` if a rank gained a peer that `inspect` did not publish, or if two published peers share a multicast object that `inspect` did not publish.
 
-At capture, each agent whose Pod runs a coordinator reads its own rank's entry after the inspection and records it in its artifact's manifest as `podGroup.fabricPeers`.
-A missing key refuses the capture, which happens only with a coordinator older than the agent.
+At capture, each agent whose Pod runs a coordinator reads its own rank's entry after the inspection and records it in its artifact's manifest as `podGroup.fabricPeers` and `podGroup.multicastPeers`.
+A manifest without `multicastPeers` shared no multicast object.
+A missing key, or a value in another form, refuses the capture, which happens only when the coordinator and the agent come from different builds.
 At restore admission, a member whose manifest lists peers reads where its restore container's GPUs are in their NVLink fabric.
-The agent runs `nvidia-smi --query-gpu` for `fabric.state`, `fabric.status`, `fabric.clusterUuid`, and `fabric.cliqueId` of every GPU of the node.
+The agent runs `nvidia-smi --query-gpu` for `fabric.state`, `fabric.status`, `fabric.clusterUuid`, `fabric.cliqueId`, and `fabric.cliques.entries` of every GPU of the node.
+`fabric.cliqueId` is the legacy clique ID, which is the ID of the GPU's first unicast pointer clique.
+`fabric.cliques.entries` lists the GPU's cliques by type, such as `Unicast Pointer:1 | Multicast Pointer:1`.
+An `nvidia-smi` older than v615 does not know that field and refuses the query, and the agent then asks without it, for that query and every later one.
 One query serves every restore that asks while it runs, and the agent reuses its result for 30 seconds, but only for GPUs that were ready.
 It reads a GPU again when the last query did not list it or found it not ready, since a GPU may still be registering when the agent starts.
 A GPU's fabric state can also change later, for example when its fabric degrades.
 A restore that reuses a result from before the change passes admission, and fails later if its members cannot share their GPU memory.
-The member publishes the result with its peers in its admission, as `fabric: {peers, gpus: [{uuid, clusterUUID, cliqueID, state, status}]}`.
+The member publishes the result with its peers in its admission, as `fabric: {peers, multicast, gpus: [{uuid, clusterUUID, cliqueID, state, status, cliques: [{type, id}]}]}`.
+A GPU whose cliques by type were not reported has no `cliques`.
 Before the `admitted` barrier, it checks the set of members that shared FABRIC memory with it, directly or through others, in rank order, so all of them reach the same verdict.
-Every GPU of that set must be registered with its fabric, with state `Completed` and status `Success`, and all of those GPUs must report one cluster UUID and one clique ID.
+Every GPU of that set must be registered with its fabric, with state `Completed` and status `Success`, and all of those GPUs must report one cluster UUID and one legacy clique ID.
 If a GPU of the set is not ready, or two of its GPUs differ in cluster or clique, the attempt ends with `Refused`, before CRIU runs.
 Each set is checked on its own, so sets of members that share no memory with each other, directly or through others, may be in different cliques.
+The legacy clique ID says nothing of multicast.
+So within that set, the GPUs of each subset of members that shared a multicast object, directly or through others, must also have a `Multicast Pointer` clique in common, or the attempt ends with `Refused`.
+A GPU that lists no `Multicast Pointer` clique, as in an NVLink partition with no multicast teams, has none in common.
+If the cliques by type of one of those GPUs were not reported, the subset passes on the legacy clique ID alone, and the agent logs that it could not check the multicast cliques.
 A member that shared no FABRIC memory publishes no fabric and is not checked.
 The check catches placement mistakes, but it does not promise that every later import succeeds.
 
