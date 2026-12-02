@@ -329,7 +329,8 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// A member with fabric peers got here only once their GPUs passed the
 		// NVLink check.
 		log.Info("Admitted to the pod group", "rank", req.Group.Rank(),
-			"fabricPeers", manifest.PodGroup.FabricPeers, "gpus", snap.TargetGPUUUIDs)
+			"fabricPeers", manifest.PodGroup.FabricPeers, "multicastPeers", manifest.PodGroup.MulticastPeers,
+			"gpus", snap.TargetGPUUUIDs)
 		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart, err)
 		}
