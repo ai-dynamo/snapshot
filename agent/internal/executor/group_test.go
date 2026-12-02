@@ -1012,7 +1012,8 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 
 // A session reports a barrier's release that it has recorded even to a capture
 // whose context has ended since. CRIU takes no context, so a member whose
-// capture ended as net-freeze released stops there, before its dump.
+// capture ended as net-freeze released never dumps. It holds its traffic and
+// stops at net-held, where a context that has ended records no arrival.
 func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
 	ctx, endCapture := context.WithCancel(groupTestContext(t))
 	defer endCapture()
