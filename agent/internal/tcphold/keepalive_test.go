@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -86,6 +87,93 @@ func TestRestoreKeepaliveSetsTheOptionOnTheMatchingSocket(t *testing.T) {
 	if got := keepalive(t, server); got != 0 {
 		t.Fatalf("server SO_KEEPALIVE = %d, want 0: it did not have keepalive at capture", got)
 	}
+}
+
+// A process that the scan visits after the last connection has its keepalive
+// back could only fail the restore. A thread that is not the process's main
+// thread stands in for a process that fails the scan: /proc lists the
+// process's sockets under the thread's ID, and no pidfd opens for it.
+func TestRestoreKeepaliveStopsOnceEveryConnectionHasItsKeepalive(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	client, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	had := criu.TCPConnection{
+		Local:     netip.MustParseAddrPort(client.LocalAddr().String()),
+		Remote:    netip.MustParseAddrPort(client.RemoteAddr().String()),
+		KeepAlive: true,
+	}
+	elsewhere := criu.TCPConnection{
+		Local:     netip.MustParseAddrPort("10.1.4.21:40000"),
+		Remote:    netip.MustParseAddrPort("10.1.4.22:6001"),
+		KeepAlive: true,
+	}
+	namespace, err := os.Readlink("/proc/self/ns/net")
+	if err != nil {
+		t.Fatal(err)
+	}
+	thread := otherThread(t)
+	pids := []int{os.Getpid(), thread}
+	failsAtThread := fmt.Sprintf("open a pidfd for %d", thread)
+
+	if err := client.(*net.TCPConn).SetKeepAlive(false); err != nil {
+		t.Fatal(err)
+	}
+	copyErr, err := restoreProcessKeepalive(os.Getpid(), keepaliveConnections([]criu.TCPConnection{had}), map[string]bool{})
+	if errors.Is(copyErr, unix.EPERM) {
+		t.Skipf("pidfd_getfd is not permitted here: %v", copyErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// While a connection is missing, the scan goes on to the thread and fails.
+	err = restoreKeepalive(pids, namespace, keepaliveConnections([]criu.TCPConnection{had, elsewhere}))
+	if err == nil || !strings.Contains(err.Error(), failsAtThread) {
+		t.Fatalf("restoreKeepalive with a connection missing = %v, want %q", err, failsAtThread)
+	}
+
+	// Once this process's connection is the last one, the scan never gets there.
+	if err := client.(*net.TCPConn).SetKeepAlive(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreKeepalive(pids, namespace, keepaliveConnections([]criu.TCPConnection{had})); err != nil {
+		t.Fatalf("restoreKeepalive = %v, want it to stop before the thread", err)
+	}
+	if got := keepalive(t, client); got != 1 {
+		t.Fatalf("client SO_KEEPALIVE = %d, want 1", got)
+	}
+	// Nor does a process's own scan open it with nothing left to find.
+	if copyErr, err := restoreProcessKeepalive(thread, keepaliveSet{}, map[string]bool{}); copyErr != nil || err != nil {
+		t.Fatalf("restoreProcessKeepalive with no connection missing = %v, %v, want it to open nothing", copyErr, err)
+	}
+}
+
+// otherThread returns the ID of a thread of this process that is not its main
+// thread, and that lives until the test ends.
+func otherThread(t *testing.T) int {
+	t.Helper()
+	ids, stop := make(chan int), make(chan struct{})
+	t.Cleanup(func() { close(stop) })
+	// Of two threads, at most one is the main thread.
+	for range 2 {
+		go func() {
+			runtime.LockOSThread()
+			ids <- unix.Gettid()
+			<-stop
+		}()
+	}
+	first, second := <-ids, <-ids
+	if first != os.Getpid() {
+		return first
+	}
+	return second
 }
 
 func TestRestoreKeepaliveLeavesAUDPSocketWithTheSameAddresses(t *testing.T) {
