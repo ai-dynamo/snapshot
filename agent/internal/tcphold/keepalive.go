@@ -15,8 +15,10 @@ package tcphold
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -28,38 +30,66 @@ import (
 
 // RestoreKeepalive turns SO_KEEPALIVE back on for the connections that had it
 // at capture, which a group restore restores without it. It visits the
-// processes in the network namespace of hostPID, copies each of their sockets
-// with pidfd_getfd, and matches the copy, if it is a TCP socket, by its
-// addresses against connections. A copy refers to the same open socket, so
-// setting the option on it changes the restored socket. It stops at the socket
-// of the last of those connections.
-func RestoreKeepalive(hostPID int, connections []criu.TCPConnection) error {
+// processes in the cgroup at cgroupPath, and in the cgroups below it, copies
+// each of their sockets with pidfd_getfd, and matches the copy, if it is a TCP
+// socket, by its addresses against connections. A copy refers to the same open
+// socket, so setting the option on it changes the restored socket. It stops at
+// the socket of the last of those connections.
+//
+// The cgroup is the restore container's, where CRIU puts the restored
+// processes and where the hold on those connections is. A container's network
+// namespace has more in it than the container: the Pod's other containers,
+// and for a hostNetwork Pod every process of the node.
+func RestoreKeepalive(cgroupPath string, connections []criu.TCPConnection) error {
 	missing := keepaliveConnections(connections)
 	if len(missing) == 0 {
 		return nil
 	}
-	namespace, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", hostPID))
-	if err != nil {
-		return fmt.Errorf("read the network namespace of %d: %w", hostPID, err)
-	}
-	entries, err := os.ReadDir("/proc")
+	pids, err := cgroupProcesses(cgroupPath)
 	if err != nil {
 		return err
 	}
+	return restoreKeepalive(pids, missing)
+}
+
+// cgroupProcesses returns the processes in the cgroup at cgroupPath and in
+// the cgroups below it.
+func cgroupProcesses(cgroupPath string) ([]int, error) {
 	var pids []int
-	for _, entry := range entries {
-		if pid, err := strconv.Atoi(entry.Name()); err == nil {
-			pids = append(pids, pid)
+	err := filepath.WalkDir(cgroupPath, func(path string, entry fs.DirEntry, err error) error {
+		var procs []byte
+		if err == nil {
+			if !entry.IsDir() {
+				return nil
+			}
+			procs, err = os.ReadFile(filepath.Join(path, "cgroup.procs"))
 		}
+		// A cgroup below the one asked for may be removed meanwhile.
+		if path != cgroupPath && errors.Is(err, fs.ErrNotExist) {
+			return fs.SkipDir
+		}
+		if err != nil {
+			return err
+		}
+		for _, field := range strings.Fields(string(procs)) {
+			// A process outside this PID namespace reads as 0.
+			if pid, err := strconv.Atoi(field); err == nil && pid > 0 {
+				pids = append(pids, pid)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("list the processes of the cgroup %s: %w", cgroupPath, err)
 	}
-	return restoreKeepalive(pids, namespace, missing)
+	return pids, nil
 }
 
 // restoreKeepalive sets SO_KEEPALIVE on the sockets that missing names, which
-// the processes of pids in the network namespace namespace hold, and empties
-// missing as it finds them. It visits no further process once missing is
-// empty, since a process it does not need could only fail the restore.
-func restoreKeepalive(pids []int, namespace string, missing keepaliveSet) error {
+// the processes of pids hold, and empties missing as it finds them. It visits
+// no further process once missing is empty, since a process it does not need
+// could only fail the restore.
+func restoreKeepalive(pids []int, missing keepaliveSet) error {
 	expected := len(missing)
 	// The processes of one Pod share sockets, so each socket is set once.
 	done := make(map[string]bool)
@@ -67,9 +97,6 @@ func restoreKeepalive(pids []int, namespace string, missing keepaliveSet) error 
 	for _, pid := range pids {
 		if len(missing) == 0 {
 			return nil
-		}
-		if ns, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", pid)); err != nil || ns != namespace {
-			continue
 		}
 		copyErr, err := restoreProcessKeepalive(pid, missing, done)
 		if err != nil {

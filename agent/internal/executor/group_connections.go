@@ -82,10 +82,12 @@ type keptConnections struct {
 	peers criu.IPMap
 	// socketsRestored returns once every member has restored its sockets.
 	socketsRestored func(context.Context) error
-	pid             int
 	connections     []criu.TCPConnection
 	// hold drops the packets of connections. It is nil when there are none.
 	hold connectionHold
+	// cgroup is the directory of the cgroup that the hold is on, whose
+	// processes have the sockets of connections once CRIU has restored them.
+	cgroup string
 	// lifted is set once a lift has removed the hold, after which there is
 	// nothing left to lift.
 	lifted atomic.Bool
@@ -136,7 +138,6 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 		attempt:         g.Attempt(),
 		peers:           peers,
 		socketsRestored: func(ctx context.Context) error { return g.Barrier(ctx, group.SocketsRestored) },
-		pid:             snap.PlaceholderPID,
 		connections:     connections,
 		agent:           agent,
 		nsrestore:       nsrestore,
@@ -156,15 +157,15 @@ func (k *keptConnections) install(manifest *types.CheckpointManifest, cgroupRoot
 	if len(k.connections) == 0 {
 		return nil
 	}
-	cgroupPath, err := heldCgroup(manifest, cgroupRoot)
-	if err != nil {
+	var err error
+	if k.cgroup, err = heldCgroup(manifest, cgroupRoot); err != nil {
 		return err
 	}
-	if k.hold, err = installHoldFunc(cgroupPath, k.connections); err != nil {
+	if k.hold, err = installHoldFunc(k.cgroup, k.connections); err != nil {
 		return err
 	}
 	k.log.Info("Holding the connections kept for the group's other members",
-		"attempt", k.attempt, "cgroup", cgroupPath, "connections", len(k.connections))
+		"attempt", k.attempt, "cgroup", k.cgroup, "connections", len(k.connections))
 	for _, c := range k.connections {
 		k.log.V(1).Info("Holding a connection", "attempt", k.attempt,
 			"local", c.Local.String(), "remote", c.Remote.String(), "keepalive", c.KeepAlive)
@@ -312,7 +313,7 @@ func (k *keptConnections) serve(ctx context.Context) (err error) {
 	if err := k.lift(); err != nil {
 		return err
 	}
-	if err := tcphold.RestoreKeepalive(k.pid, k.connections); err != nil {
+	if err := tcphold.RestoreKeepalive(k.cgroup, k.connections); err != nil {
 		return fmt.Errorf("turn keepalive back on: %w", err)
 	}
 	if _, err := k.agent.Write([]byte{0}); err != nil {
