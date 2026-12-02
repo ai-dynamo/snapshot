@@ -13,12 +13,14 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -489,12 +491,18 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// fabricPeers is what the member's artifact records, and peerFabric
+		// fabricPeers and multicastPeers are what the member's artifact
+		// records, ownGPU what its node's nvidia-smi reports, and peerFabric
 		// what the peer publishes.
-		fabricPeers   []int
-		peerFabric    *group.FabricAdmission
-		wantStep      Step
-		wantErr       string
+		fabricPeers    []int
+		multicastPeers []int
+		ownGPU         types.GPUFabric
+		peerFabric     *group.FabricAdmission
+		wantStep       Step
+		wantErr        string
+		// wantUnchecked is whether the member logs that it could not check
+		// the multicast cliques.
+		wantUnchecked bool
 		wantCommitted bool
 		wantReason    string
 	}{
@@ -507,6 +515,7 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 		{
 			name:        "the peer's GPU is in the member's clique",
 			fabricPeers: []int{1},
+			ownGPU:      inClique("GPU-a", "cluster-a", "1"),
 			peerFabric: &group.FabricAdmission{
 				Peers: []int{0}, GPUs: []types.GPUFabric{inClique("GPU-b", "cluster-a", "1")},
 			},
@@ -517,12 +526,49 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 		{
 			name:        "the peer's GPU is in another clique",
 			fabricPeers: []int{1},
+			ownGPU:      inClique("GPU-a", "cluster-a", "1"),
 			peerFabric: &group.FabricAdmission{
 				Peers: []int{0}, GPUs: []types.GPUFabric{inClique("GPU-b", "cluster-a", "2")},
 			},
 			wantStep:   StepAdmitGroup,
 			wantErr:    "rank 1's GPU GPU-b is in NVLink clique 2, but rank 0's GPU GPU-a is in clique 1",
 			wantReason: session.ReasonRefused,
+		},
+		{
+			name:        "the members shared a multicast object, and their GPUs have a multicast clique in common",
+			fabricPeers: []int{1}, multicastPeers: []int{1},
+			ownGPU: inCliques("GPU-a", 1, 4),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, Multicast: []int{0}, GPUs: []types.GPUFabric{inCliques("GPU-b", 1, 4)},
+			},
+			wantStep:      StepMountBundle,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:        "the members shared a multicast object, and their GPUs have no multicast clique in common",
+			fabricPeers: []int{1}, multicastPeers: []int{1},
+			ownGPU: inCliques("GPU-a", 1, 4),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, Multicast: []int{0}, GPUs: []types.GPUFabric{inCliques("GPU-b", 1)},
+			},
+			wantStep: StepAdmitGroup,
+			wantErr: "must be restored onto GPUs in one NVLink clique: ranks [0 1] shared a multicast object, and their " +
+				"GPUs have no multicast clique in common: rank 0's GPU GPU-a is in multicast cliques [4], " +
+				"rank 1's GPU GPU-b is in none",
+			wantReason: session.ReasonRefused,
+		},
+		{
+			name:        "the members shared a multicast object, and the peer's node does not report cliques by type",
+			fabricPeers: []int{1}, multicastPeers: []int{1},
+			ownGPU: inCliques("GPU-a", 1, 4),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, Multicast: []int{0}, GPUs: []types.GPUFabric{inClique("GPU-b", "cluster-a", "1")},
+			},
+			wantStep:      StepMountBundle,
+			wantUnchecked: true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -531,7 +577,7 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 				PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1", Fabric: tc.peerFabric,
 			}, group.Release)
 			captured := capturedAs("member-0", "member-0", "member-1")
-			captured.FabricPeers = tc.fabricPeers
+			captured.FabricPeers, captured.MulticastPeers = tc.fabricPeers, tc.multicastPeers
 			base := writeGroupGPUArtifact(t, captured,
 				types.CUDAManifest{PIDs: []int{1}, SourceGPUUUIDs: []string{"GPU-source"}})
 			runtime := restoreContainerWithGPU(t, "GPU-a")
@@ -542,8 +588,16 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 					t.Error("a member that shared no GPU memory read its GPUs' NVLink fabric")
 				}
 				assert.Equal(t, []string{"GPU-a"}, gpus, "the GPUs whose NVLink fabric the member read")
-				return []types.GPUFabric{inClique("GPU-a", "cluster-a", "1")}, nil
+				return []types.GPUFabric{tc.ownGPU}, nil
 			}
+			unchecked := 0
+			log := funcr.New(func(_, line string) {
+				t.Log(line)
+				if strings.Contains(line, "by their legacy NVLink clique alone") {
+					unchecked++
+					assert.Contains(t, line, "nvidia-smi reported no cliques by type for rank 1's GPU GPU-b")
+				}
+			}, funcr.Options{})
 
 			mounted := false
 			mounter := stoppingMounter{stop: func() error {
@@ -554,11 +608,16 @@ func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
 			}
-			_, err := Restore(groupTestContext(t), runtime, testr.New(t), req, mounter)
+			_, err := Restore(groupTestContext(t), runtime, log, req, mounter)
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			if tc.wantErr != "" {
 				assert.ErrorContains(t, err, tc.wantErr)
+			}
+			if tc.wantUnchecked {
+				assert.Equal(t, 1, unchecked, "how often the member logged what it could not check")
+			} else {
+				assert.Zero(t, unchecked, "how often the member logged what it could not check")
 			}
 			assert.Equal(t, tc.wantCommitted, mounted, "whether the restore went past its admission")
 			outcome := <-peerEnded
