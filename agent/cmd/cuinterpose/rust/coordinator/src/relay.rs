@@ -149,7 +149,8 @@ pub trait Pod {
     /// Run `command` on every process of this Pod, which has rank `rank`. The relay names
     /// the step in an error, so the Pod names only its processes.
     fn run(&mut self, command: &Command, rank: Rank) -> Result<Outcome>;
-    /// The mode has ended for every Pod.
+    /// Finish the mode's work for this Pod, after every step has succeeded in every Pod.
+    /// The leader finishes its own Pod before it sends Done to the followers.
     fn finish(&mut self) -> Result<()>;
 }
 
