@@ -207,29 +207,22 @@ impl ProcessState {
             }
             Operation::SaveAllocations { .. } => {
                 let mut bytes = 0u64;
-                let ids: Vec<_> = self
+                let mut allocations = Vec::new();
+                for allocation in self
                     .memblocks
-                    .values()
-                    .filter_map(Memblock::unicast)
+                    .values_mut()
+                    .filter_map(Memblock::unicast_mut)
                     .filter(|a| {
                         a.uses_host_carrier()
                             && self.checkpoint_owners.get(&a.reference.id)
                                 == Some(&self.namespace_pid)
                     })
-                    .map(|a| a.reference.id)
-                    .collect();
-                let mut allocations = Vec::new();
-                for id in ids {
-                    let allocation = self
-                        .memblocks
-                        .get_mut(&id)
-                        .and_then(Memblock::unicast_mut)
-                        .ok_or(CUDA_ERROR_INVALID_HANDLE)?;
+                {
                     if allocation.driver.is_none() {
                         let mapping = self
                             .mappings
                             .values()
-                            .find(|m| m.id == id)
+                            .find(|m| m.id == allocation.reference.id)
                             .ok_or(CUDA_ERROR_INVALID_HANDLE)?;
                         let mut driver = 0;
                         unsafe {
