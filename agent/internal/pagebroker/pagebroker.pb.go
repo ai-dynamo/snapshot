@@ -740,7 +740,8 @@ type ArtifactTarget struct {
 	StoreId  string                 `protobuf:"bytes,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"` // Must match the configured store before I/O.
 	Artifact *ArtifactIdentity      `protobuf:"bytes,2,opt,name=artifact,proto3" json:"artifact,omitempty"`              // Logical destination within that store.
 	// Store that holds the artifact, resolved by the caller. A filesystem store
-	// is served without the store check. Absent selects the configured store.
+	// is always named here and is served without the store check. Absent selects
+	// the configured S3 store.
 	Storage       *StorageBackend `protobuf:"bytes,3,opt,name=storage,proto3" json:"storage,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -804,8 +805,8 @@ type PublishedArtifact struct {
 	StoreId        string                 `protobuf:"bytes,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`                      // Bind subsequent reads to the original store.
 	ArtifactHandle string                 `protobuf:"bytes,2,opt,name=artifact_handle,json=artifactHandle,proto3" json:"artifact_handle,omitempty"` // Backend locator; callers persist it unchanged.
 	// Store that holds the artifact, resolved by the caller; not persisted. A
-	// filesystem store is served without the store check. Absent selects the
-	// configured store.
+	// filesystem store is always named here and is served without the store
+	// check. Absent selects the configured S3 store.
 	Storage       *StorageBackend `protobuf:"bytes,3,opt,name=storage,proto3" json:"storage,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
