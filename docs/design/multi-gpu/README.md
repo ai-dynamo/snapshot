@@ -824,11 +824,10 @@ It reads a GPU again when the last query did not list it or found it not ready, 
 A GPU's fabric state can also change later, for example when its fabric degrades.
 A restore that reuses a result from before the change passes admission, and fails later if its members cannot share their GPU memory.
 The member publishes the result with its peers in its admission, as `fabric: {peers, gpus: [{uuid, clusterUUID, cliqueID, state, status}]}`.
-Before the `admitted` barrier, it checks every member that shared FABRIC memory with it, directly or through others, in rank order, so all of them reach the same verdict.
-Every GPU of those members must be registered with its fabric, with state `Completed` and status `Success`.
-All of those GPUs must report one cluster UUID and one clique ID.
-Members that share no memory with each other, directly or through others, may be in different cliques.
-Otherwise the attempt ends with `Refused`, before CRIU runs.
+Before the `admitted` barrier, it checks the set of members that shared FABRIC memory with it, directly or through others, in rank order, so all of them reach the same verdict.
+Every GPU of that set must be registered with its fabric, with state `Completed` and status `Success`, and all of those GPUs must report one cluster UUID and one clique ID.
+If a GPU of the set is not ready, or two of its GPUs differ in cluster or clique, the attempt ends with `Refused`, before CRIU runs.
+Each set is checked on its own, so sets of members that share no memory with each other, directly or through others, may be in different cliques.
 A member that shared no FABRIC memory publishes no fabric and is not checked.
 The check catches placement mistakes, but it does not promise that every later import succeeds.
 
