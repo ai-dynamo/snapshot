@@ -39,12 +39,9 @@ type held struct {
 	session, ended bool
 }
 
-// recheck is how long a final attempt whose session is still open waits before
-// it is looked at again. Nothing on the group resource changes when the
-// session ends, so the reconciler looks for it: a capture's session closes
-// once every member has left, soon after the attempt is final, while a
-// restore's stays open past release for as long as the members' libraries
-// rendezvous through it.
+// recheck is how long to wait when a session needs room to open or when a
+// final attempt still has an open session. Room can free and a session can
+// end without an event on this attempt's group resource.
 const recheck = 5 * time.Second
 
 // decide returns what to do to the session of attempt a, on the coordinator of

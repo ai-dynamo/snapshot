@@ -114,7 +114,7 @@ func TestPermissionsRefuse(t *testing.T) {
 // nothing the session client returns, since each of its watches takes at most
 // one large value, so the test watches over a raw connection.
 func TestFlowControlReplies(t *testing.T) {
-	h := newHarness(t, func(cfg *Config) { cfg.MaxLibraryValue = 4 << 20 })
+	h := newHarness(t, func(cfg *Config) { cfg.MaxLibraryValue, cfg.MaxLibraryKeys = 4<<20, 2 })
 	m := h.connect(h.ensure(1), 0)
 	for _, ns := range []session.Namespace{session.NamespaceSnapshot, session.NamespaceLibrary} {
 		t.Run(string(ns), func(t *testing.T) {

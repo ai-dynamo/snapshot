@@ -8,9 +8,12 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
+	"github.com/ai-dynamo/snapshot/coordinator/server"
+	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
@@ -43,6 +46,56 @@ func TestReconcileFailsWhatItEnsures(t *testing.T) {
 	ended, held := coord.Ended(g.UID)
 	assert.True(t, held, "the session must be ensured")
 	assert.True(t, ended, "the session must fail in the same reconcile")
+}
+
+// TestReconcileEnsureErrors checks that only a reservation failure uses the
+// fixed recheck and that the log identifies the attempt that is waiting.
+func TestReconcileEnsureErrors(t *testing.T) {
+	coord := coordinatortest.Start(t, func(cfg *server.Config) {
+		// Each attempt fits alone, but the three members cannot reserve data together.
+		cfg.MaxBytes, cfg.MaxValue = 8<<20, session.MaxLibraryValue
+		cfg.MemberBytes, cfg.MaxLibraryKeys = 3<<20, 8
+	})
+	now := metav1.Now()
+	require.NoError(t, coord.Ensure(t.Context(), server.Spec{
+		UID: "held", Deadline: now.Add(time.Hour), Members: []session.Member{{ID: "member"}},
+	}))
+
+	for _, tt := range []struct {
+		name    string
+		uid     types.UID
+		wantErr error
+		after   time.Duration
+	}{
+		{name: "no room", uid: "waiting", after: recheck},
+		{name: "invalid attempt", uid: "invalid uid", wantErr: session.ErrInvalid},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const node = "node-0"
+			g := newSnapshot(tt.uid, "a", "b")
+			g.CreationTimestamp = now
+			g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{
+				{ID: "a", SourcePod: newSourcePod("a", node),
+					PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-a", UID: "podsnapshot-a"}},
+			}
+			r := &reconciler{attempts: fakeAttempts(t, g), server: coord.Server, node: node, clock: clock.RealClock{}}
+			req := requestFor(snapshotKind, g)
+			var logs []string
+			log := req.logger(funcr.New(func(_, args string) { logs = append(logs, args) }, funcr.Options{}))
+
+			result, err := r.Reconcile(logr.NewContext(t.Context(), log), req)
+			require.ErrorIs(t, err, tt.wantErr)
+			assert.Equal(t, tt.after, result.RequeueAfter)
+			_, held := coord.Ended(g.UID)
+			assert.False(t, held, "an Ensure error must leave no session")
+			if tt.after == recheck {
+				require.Len(t, logs, 1)
+				assert.Contains(t, logs[0], "Waiting for room to open the session")
+				assert.Contains(t, logs[0], `"attempt"="waiting"`)
+				assert.Contains(t, logs[0], `"members"=2`)
+			}
+		})
+	}
 }
 
 // TestReconcileWaitsForRestorePrerequisites checks that session creation

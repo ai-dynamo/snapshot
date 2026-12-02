@@ -24,8 +24,8 @@ type Store interface {
 	// Insert stores value under key if key is absent. If key already holds
 	// the same value it succeeds, and if it holds a different value it reports
 	// session.ErrExists. A value over its bucket's largest reports
-	// session.ErrTooLarge, and a new key past the library bucket's most keys,
-	// or a write past the coordinator's memory cap, session.ErrTooMany.
+	// session.ErrTooLarge. A write past the bucket's byte or key limit
+	// reports session.ErrTooMany.
 	Insert(ctx context.Context, key string, value []byte) error
 
 	// Get returns the value of key. If key is absent, with no wait it reports
@@ -44,10 +44,8 @@ type Store interface {
 	// starts afresh. Deleting an absent key writes nothing, so it succeeds
 	// even in a full library bucket, which limits its number of keys, deleted
 	// ones included. Deleting a value writes a delete marker, which takes
-	// memory, so at the coordinator's memory cap it reports
-	// session.ErrTooMany, like any write: a session cannot free memory by
-	// deleting its keys once the cap is reached, and frees it only when the
-	// host removes it.
+	// memory and can fail with session.ErrTooMany if the session's bucket
+	// is full. The host releases the reservation when it removes the session.
 	Delete(ctx context.Context, key string) error
 }
 
@@ -174,6 +172,9 @@ func (st *store) read(ctx context.Context, k string) ([]byte, error) {
 // lookup reads the latest record of k, or reports session.ErrNotFound if k is
 // absent, within the connection's budget.
 func (st *store) lookup(ctx context.Context, k string) (record, error) {
+	if err := st.s.alive(); err != nil {
+		return record{}, err
+	}
 	var r record
 	if err := st.s.read(ctx, st.cost, latest(st.b, k, &r)); err != nil {
 		return record{}, err

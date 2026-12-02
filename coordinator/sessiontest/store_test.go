@@ -397,7 +397,7 @@ func TestConcurrentLargeGets(t *testing.T) {
 
 func TestFullSizeGetsFitTheClientBuffer(t *testing.T) {
 	const bound = nats.DefaultSubPendingBytesLimit/session.MaxConcurrentGets - session.PayloadHeadroom
-	h := newHarness(t, func(cfg *server.Config) { cfg.MaxValue = bound })
+	h := newHarness(t, func(cfg *server.Config) { cfg.MaxValue, cfg.MemberBytes = bound, 6*int64(bound) })
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	reader := sessions[0].Snapshot()
