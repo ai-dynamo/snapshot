@@ -257,6 +257,96 @@ func testTwoHolds(t *testing.T, cgroups ...string) {
 	}
 }
 
+// One agent holds the containers of several captures and restores of its node
+// at once, each on its own cgroup. For hostNetwork Pods their sockets are all
+// in the node's network namespace, as the sockets of this test are in one.
+// When one hold ends, by its lift or because the process that had its links is
+// gone, every other hold stays, and a socket outside the held cgroups is never
+// delayed.
+func TestHoldStaysWhenTheHoldOfAnotherCgroupEnds(t *testing.T) {
+	requirePrivileges(t)
+	installs := map[string]func(string, *pair) (*Hold, error){
+		"a hold of a connection": func(cgroup string, held *pair) (*Hold, error) {
+			return Install(cgroup, []criu.TCPConnection{held.connection})
+		},
+		"a hold of everything": func(cgroup string, _ *pair) (*Hold, error) { return InstallAll(cgroup) },
+	}
+	ends := map[string]func(*testing.T, *Hold){
+		"is lifted": func(t *testing.T, hold *Hold) {
+			if err := hold.Lift(); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"goes with the process that had its links": func(t *testing.T, hold *Hold) {
+			keeper := startKeeper(t, hold)
+			// What the kernel does with the descriptors of an agent that dies.
+			hold.close()
+			if err := keeper.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			_ = keeper.Wait()
+		},
+	}
+	for kind, install := range installs {
+		for how, end := range ends {
+			t.Run(kind+" that "+how, func(t *testing.T) {
+				ending, staying, other := testCgroup(t), testCgroup(t), testCgroup(t)
+				ended, stayed, free := connect(t, ending), connect(t, staying), connect(t, other)
+				endingHold, err := install(ending, ended)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer endingHold.Lift() //nolint:errcheck
+				stayingHold, err := install(staying, stayed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer stayingHold.Lift() //nolint:errcheck
+				passes := func(when string) {
+					t.Helper()
+					send(t, free.client)
+					send(t, free.server)
+					if !arrives(t, free.server, resumeTime) || !arrives(t, free.client, resumeTime) {
+						t.Errorf("a connection outside the held cgroups stalled %s", when)
+					}
+				}
+
+				send(t, ended.client)
+				send(t, stayed.client)
+				if arrives(t, ended.server, stallTime) || arrives(t, stayed.server, stallTime) {
+					t.Fatal("a held connection delivered what the cgroup's socket sent")
+				}
+				passes("while both holds were in place")
+
+				end(t, endingHold)
+				if n := attached(t, ending); n != 0 {
+					t.Errorf("the cgroup of the hold that ended has %d programs, want none", n)
+				}
+				if n := attached(t, staying); n != 2 {
+					t.Errorf("the cgroup of the other hold has %d programs, want the hold's 2", n)
+				}
+				if !arrives(t, ended.server, resumeTime) {
+					t.Error("the connection of the hold that ended did not resume")
+				}
+				// The other direction has sent nothing yet, so nothing but the
+				// hold delays it.
+				send(t, stayed.server)
+				if arrives(t, stayed.client, stallTime) {
+					t.Error("the end of one hold released the connection of the other")
+				}
+				passes("after one hold ended")
+
+				if err := stayingHold.Lift(); err != nil {
+					t.Fatal(err)
+				}
+				if !arrives(t, stayed.server, resumeTime) || !arrives(t, stayed.client, resumeTime) {
+					t.Error("the connection of the other hold did not resume after its lift")
+				}
+			})
+		}
+	}
+}
+
 func TestHoldLastsWhileAProcessHasItsFiles(t *testing.T) {
 	requirePrivileges(t)
 	cgroup := testCgroup(t)
