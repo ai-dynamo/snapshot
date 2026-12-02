@@ -135,10 +135,11 @@ impl Peer {
     }
 }
 
-/// Every rank must reply before a phase can advance, so a bounded worker pool could
-/// deadlock a rank waiting for an exchange that has not started. Every started exchange
-/// is joined even if a participant fails. Each participant runs its own entry of
-/// `operations`, which all name the same step.
+/// Start the step in every process of this Pod before waiting for any reply, because a
+/// CUDA multicast call in one process can wait for another process to start the same
+/// phase. A bounded worker pool could leave such a call waiting for an exchange that has
+/// not started. Every started exchange is joined even if a participant fails. Each
+/// participant runs its own entry of `operations`, which all name the same step.
 fn command_all(
     peers: &[Peer],
     operations: &BTreeMap<NamespacePid, Operation>,
