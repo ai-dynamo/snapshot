@@ -949,9 +949,8 @@ fn failed_inspection_after_restore_names_the_restored_participants() {
     let participants = [vec![], vec![]];
     harness.write_state(&participants);
     let participant = harness.participant(1);
-    let error = format!(
-        "cuinterpose-coordinator: inspect restored participants: Inspect: {participant}: lost"
-    );
+    // The step has one name, and what precedes it tells this inspection from the first.
+    let error = format!("cuinterpose-coordinator: after restore: Inspect: {participant}: lost");
     harness.coordinator("--restore", &[&error], |_| {
         harness.answer(RecordRequest::Inspect, &participants);
         for operation in &RESTORE {
