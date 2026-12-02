@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -731,4 +732,71 @@ func mappedIPv4Words(addr netip.Addr) []uint32 {
 		words[i] = binary.LittleEndian.Uint32(address[i*4:])
 	}
 	return words
+}
+
+func TestReciprocalTCPSocketsAreTheOtherEndInTheSameNamespace(t *testing.T) {
+	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
+	ipv4 := func(id, srcPort, dstPort, state uint32, src, dst netip.Addr) *sk_inet.InetSkEntry {
+		entry := newTCPSocketEntry(id, 100+id, srcPort, dstPort, state, ipv4Words(src), ipv4Words(dst))
+		entry.Isk.Family = proto.Uint32(unix.AF_INET)
+		return entry.Isk
+	}
+	client := ipv4(1, 40000, 6001, linuxTCPStateEstablished, pod, pod)
+	server := ipv4(2, 6001, 40000, linuxTCPStateEstablished, pod, pod)
+	mappedServer := newTCPSocketEntry(3, 103, 6001, 40000, linuxTCPStateEstablished, mappedIPv4Words(pod), mappedIPv4Words(pod)).Isk
+	otherNamespace := ipv4(4, 6001, 40000, linuxTCPStateEstablished, pod, pod)
+	otherNamespace.NsId = proto.Uint32(10)
+	closed := ipv4(5, 6001, 40000, linuxTCPStateClose, pod, pod)
+	otherPort := ipv4(6, 6002, 40000, linuxTCPStateEstablished, pod, pod)
+	otherAddress := ipv4(7, 6001, 40000, linuxTCPStateEstablished, peer, pod)
+	toItself := ipv4(8, 7000, 7000, linuxTCPStateEstablished, pod, pod)
+	toPeer := ipv4(9, 41000, 6001, linuxTCPStateEstablished, pod, peer)
+	sockets := []*sk_inet.InetSkEntry{client, server, mappedServer, otherNamespace, closed, otherPort, otherAddress, toItself, toPeer}
+	ends := indexTCPEnds(sockets)
+	ids := func(sockets []*sk_inet.InetSkEntry) []uint32 {
+		ids := make([]uint32, len(sockets))
+		for i, socket := range sockets {
+			ids[i] = socket.GetId()
+		}
+		return ids
+	}
+
+	for _, tc := range []struct {
+		name   string
+		socket *sk_inet.InetSkEntry
+		want   []*sk_inet.InetSkEntry
+	}{
+		{"both ends in the image", client, []*sk_inet.InetSkEntry{server, mappedServer}},
+		{"the other end of one", server, []*sk_inet.InetSkEntry{client}},
+		{"another network namespace", otherNamespace, nil},
+		{"a socket that is not established", closed, nil},
+		{"a connection to itself", toItself, nil},
+		{"the other end in another Pod", toPeer, nil},
+	} {
+		if got := ends.reciprocal(tc.socket); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: reciprocal = sockets %v, want sockets %v", tc.name, ids(got), ids(tc.want))
+		}
+	}
+}
+
+// BenchmarkKeptTCPConnections selects the kept connections of an image whose
+// sockets all connect to a peer, with no other end in the image.
+func BenchmarkKeptTCPConnections(b *testing.B) {
+	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
+	peers := IPMap{peer: netip.MustParseAddr("100.66.2.20")}
+	for _, n := range []int{34, 1000, 4096} {
+		sockets := make([]*sk_inet.InetSkEntry, n)
+		for i := range sockets {
+			entry := newTCPSocketEntry(uint32(i+1), uint32(i+101), uint32(20000+i), 6001, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(peer))
+			entry.Isk.Family = proto.Uint32(unix.AF_INET)
+			sockets[i] = entry.Isk
+		}
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			for b.Loop() {
+				if kept := keptTCPConnections(sockets, indexTCPEnds(sockets), peers); len(kept) != n {
+					b.Fatalf("kept %d connections, want %d", len(kept), n)
+				}
+			}
+		})
+	}
 }
