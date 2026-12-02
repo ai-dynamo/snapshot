@@ -101,22 +101,31 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 		"the first get with id 1 is still the one answered, with its empty value")
 }
 
-func TestRelayAnswerOfAGetCarriesItsValueEvenWhenNil(t *testing.T) {
+// A successful get carries its value even when the value is empty, as an
+// empty bin, and no other answer has the field.
+func TestRelayAnswerCarriesAValueOnlyForAGet(t *testing.T) {
+	// The fields every case starts with: a map of that many fields, then
+	// id as a uint 64 and ok as true.
+	idAndOK := func(fields byte) []byte {
+		return append([]byte{0x80 | fields}, "\xa2id\xcf\x00\x00\x00\x00\x00\x00\x00\x01\xa2ok\xc3"...)
+	}
 	for _, tc := range []struct {
 		name  string
+		op    string
 		value []byte
 		want  []byte
 	}{
-		{"a nil value", nil, []byte{}},
-		{"an empty value", []byte{}, []byte{}},
-		{"a value", []byte("records"), []byte("records")},
+		{"a get of a nil value", opGet, nil, append(idAndOK(3), "\xa5value\xc4\x00"...)},
+		{"a get of an empty value", opGet, []byte{}, append(idAndOK(3), "\xa5value\xc4\x00"...)},
+		{"a get of a value", opGet, []byte("records"), append(idAndOK(3), "\xa5value\xc4\x07records"...)},
+		{"an insert", opInsert, []byte("records"), idAndOK(2)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body, err := msgpack.Marshal(&relayAnswer{ID: 1, OK: true, Value: tc.value, hasValue: true})
+			p := &relayProxy{store: recordedStore{record: tc.value}}
+			got := p.forward(within(t), relayRequest{Op: tc.op, ID: 1, Key: "records", Value: tc.value})
+			body, err := msgpack.Marshal(&got)
 			require.NoError(t, err)
-			var got answer
-			require.NoError(t, msgpack.Unmarshal(body, &got))
-			assert.Equal(t, answer{"id": uint64(1), "ok": true, "value": tc.want}, got)
+			assert.Equal(t, tc.want, body)
 		})
 	}
 }
@@ -575,6 +584,8 @@ type recordedStore struct {
 func (s recordedStore) Get(context.Context, string, time.Duration) ([]byte, error) {
 	return s.record, nil
 }
+
+func (recordedStore) Insert(context.Context, string, []byte) error { return nil }
 
 // holdingSession is a member's session of rank 0, which never ends, whose
 // relay store is store.
