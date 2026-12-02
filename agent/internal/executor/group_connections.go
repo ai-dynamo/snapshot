@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -191,19 +192,26 @@ func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, 
 // checkKeptConnections refuses, before g's attempt commits, a restore that
 // could not keep its connections to g's other members: one whose IP map moves
 // two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one into a hostNetwork Pod or one where a
-// hold of no connection cannot be installed on the placeholder's cgroup, at
-// cgroupRoot, and lifted.
+// kept its established connections, one into a hostNetwork Pod, one of
+// members that share an IP, as checkMemberIPs tells, or one where a hold of no
+// connection cannot be installed on the placeholder's cgroup, at cgroupRoot,
+// and lifted.
 func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string, hostNetwork bool,
 	cgroupRoot string,
 ) error {
-	if err := checkPodNetwork("the restore Pod", hostNetwork, manifest.CRIUDump.CRIU.TcpEstablished); err != nil {
+	keepsConnections := manifest.CRIUDump.CRIU.TcpEstablished
+	if err := checkPodNetwork("the restore Pod", hostNetwork, keepsConnections); err != nil {
 		return err
+	}
+	if keepsConnections {
+		if err := checkMemberIPs(g, manifest.PodGroup.Members); err != nil {
+			return err
+		}
 	}
 	if _, _, err := groupIPMaps(g, manifest, targetPodIP); err != nil {
 		return err
 	}
-	if !manifest.CRIUDump.CRIU.TcpEstablished {
+	if !keepsConnections {
 		return nil
 	}
 	cgroupPath, err := heldCgroup(manifest, cgroupRoot)
@@ -223,6 +231,44 @@ func checkPodNetwork(pod string, hostNetwork, keepsConnections bool) error {
 	}
 	return fmt.Errorf("%s sets hostNetwork, and a pod group does not keep the TCP connections of a hostNetwork Pod: "+
 		"run it on the Pod network, without hostNetwork", pod)
+}
+
+// checkMemberIPs refuses a pod group that keeps its TCP connections when two
+// of g's members have one IP now, as their admissions tell, or had one in
+// captured, the member table that a restore reads from its artifact, which a
+// capture does not have. A restore maps each member's IP at capture to its IP
+// now and keeps the connections between those IPs, so it tells the members
+// apart by their IPs alone. The Pods of members that use hostNetwork on one
+// node all have the node's IP.
+func checkMemberIPs(g *group.Member, captured []types.PodGroupManifestMember) error {
+	ids, ips := make([]string, len(captured)), make([]netip.Addr, len(captured))
+	for rank, member := range captured {
+		ids[rank], ips[rank] = member.ID, member.PodIP
+	}
+	if err := distinctIPs(ids, ips, "in the checkpoint"); err != nil {
+		return err
+	}
+	admissions := g.Admissions()
+	ips = make([]netip.Addr, len(admissions))
+	for rank, admission := range admissions {
+		ips[rank] = admission.PodIP
+	}
+	return distinctIPs(g.MemberIDs(), ips, "now")
+}
+
+// distinctIPs refuses members, whose IDs and IPs are ids and ips, by rank,
+// when two of them have one IP. when says of which time the IPs are.
+func distinctIPs(ids []string, ips []netip.Addr, when string) error {
+	ranks := make(map[netip.Addr]int, len(ips))
+	for rank, ip := range ips {
+		if other, shared := ranks[ip]; shared {
+			return fmt.Errorf("members %s and %s both have the IP %s %s, and the restore of a pod group that keeps "+
+				"its TCP connections tells the members apart by their IPs: hostNetwork Pods on one node share the "+
+				"node's IP, so such a group can have only one hostNetwork member on a node", ids[other], ids[rank], ip, when)
+		}
+		ranks[ip] = rank
+	}
+	return nil
 }
 
 // groupIPMaps returns peers, which maps the IPs g's other members had at
