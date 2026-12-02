@@ -47,8 +47,9 @@ func addPodGroupFinalizer(ctx context.Context, c client.Client, group client.Obj
 	if controllerutil.ContainsFinalizer(group, snapshotv1alpha1.PodGroupInUseFinalizer) {
 		return false, nil
 	}
+	original := group.DeepCopyObject().(client.Object)
 	controllerutil.AddFinalizer(group, snapshotv1alpha1.PodGroupInUseFinalizer)
-	if err := c.Update(ctx, group); err != nil {
+	if err := c.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("add finalizer %s: %w", snapshotv1alpha1.PodGroupInUseFinalizer, err)
 	}
 	return true, nil
@@ -57,8 +58,9 @@ func addPodGroupFinalizer(ctx context.Context, c client.Client, group client.Obj
 // removePodGroupFinalizer removes the in-use finalizer from a group being
 // deleted, once its kind's rules release it.
 func removePodGroupFinalizer(ctx context.Context, c client.Client, group client.Object) error {
+	original := group.DeepCopyObject().(client.Object)
 	controllerutil.RemoveFinalizer(group, snapshotv1alpha1.PodGroupInUseFinalizer)
-	if err := c.Update(ctx, group); err != nil {
+	if err := c.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("remove finalizer %s: %w", snapshotv1alpha1.PodGroupInUseFinalizer, err)
 	}
 	return nil
