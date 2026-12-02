@@ -86,6 +86,23 @@ func checkGroupArtifact(captured *types.PodGroupManifest, member string, rank, m
 	return nil
 }
 
+// failGroupOnFailure is what a capture and a restore defer, with their named
+// error result, to fail g's attempt once they fail. A panic fails the attempt
+// too, and then goes on, or the other members would wait for this one until
+// the deadline. It does nothing for a Pod on its own, whose g is nil.
+func failGroupOnFailure(ctx context.Context, log logr.Logger, g *group.Member, retErr *error) {
+	if g == nil {
+		return
+	}
+	if r := recover(); r != nil {
+		failGroup(ctx, log, g)
+		panic(r)
+	}
+	if *retErr != nil {
+		failGroup(ctx, log, g)
+	}
+}
+
 // failGroup ends g's attempt for every member, after this member's capture or
 // restore failed.
 func failGroup(ctx context.Context, log logr.Logger, g *group.Member) {

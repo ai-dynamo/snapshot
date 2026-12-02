@@ -252,24 +252,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 		retErr = errors.Join(retErr, cleanupErr)
 	}()
-	if req.Group != nil {
-		// Deferred after the cleanup, so it runs first: the other members learn
-		// of the failure without waiting for this member's cleanup, whose
-		// PageBroker abort alone can take pageBrokerAbortTimeout. A restore
-		// that only fails its cleanup has released its member, and its
-		// cleanup's errors join retErr only after this has run.
-		defer func() {
-			// A panic fails the attempt too, or the other members would wait
-			// for this one until the deadline.
-			if r := recover(); r != nil {
-				failGroup(ctx, log, req.Group)
-				panic(r)
-			}
-			if retErr != nil {
-				failGroup(ctx, log, req.Group)
-			}
-		}()
-	}
+	// Deferred after the cleanup, so it runs first: the other members learn of
+	// the failure without waiting for this member's cleanup, whose PageBroker
+	// abort alone can take pageBrokerAbortTimeout. A restore that only fails
+	// its cleanup has released its member, and its cleanup's errors join
+	// retErr only after this has run.
+	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
 
 	restoreStart := time.Now()
 	log.Info("=== Starting external restore ===",
