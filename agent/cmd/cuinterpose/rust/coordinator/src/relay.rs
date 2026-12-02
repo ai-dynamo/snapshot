@@ -1140,6 +1140,26 @@ mod tests {
     }
 
     #[test]
+    fn replies_answered_out_of_order_stay_with_their_ranks() {
+        let agent = FakeAgent::default();
+        // The leader reads rank 1's reply before rank 2's, and the agent answers the
+        // read of rank 2's first.
+        agent.answer_after(".reply.1", ".reply.2");
+        inspect(&agent);
+        let mut pods = pods();
+        // The two ranks reply differently: only rank 1 reports no carrier bytes.
+        pods[1].carrier = Some(0);
+        let results = group(&agent, Mode::Prepare, pods, LONG);
+        let leader = format!("{:#}", results[0].0.as_ref().unwrap_err());
+        assert!(
+            leader.contains(
+                "participant rank 1 pid 7: SaveAllocations copied 0 carrier bytes, expected 4096"
+            ),
+            "{leader}"
+        );
+    }
+
+    #[test]
     fn leader_refusal_fails_the_session_before_and_after_the_commit() {
         // Inspect runs during admission, and Prepare validates again after the commit.
         for mode in [Mode::Inspect, Mode::Prepare] {

@@ -54,6 +54,11 @@ struct Session {
     failed: Option<String>,
     /// The rank that sent each `fail` request.
     fails: Vec<Rank>,
+    /// The endings of two keys, if the fake holds the answer to a read of the first
+    /// until it has answered the read of the second.
+    answer_after: Option<(String, String)>,
+    /// The key of every read that the fake has answered.
+    answered: Vec<String>,
 }
 
 /// Clones serve the same session.
@@ -73,12 +78,35 @@ impl FakeAgent {
                 let session = Arc::clone(&session);
                 let writer = Arc::clone(&writer);
                 std::thread::spawn(move || {
+                    let read = (request.op == "get").then(|| request.key.clone());
                     let response = serve(&session, rank, request);
+                    let (lock, changed) = &*session;
+                    if let Some(key) = &read {
+                        let state = lock.lock().unwrap();
+                        let first = state.answer_after.as_ref().and_then(|(held, first)| {
+                            Some(format!("{}{first}", key.strip_suffix(held.as_str())?))
+                        });
+                        if let Some(first) = first {
+                            let answered = |state: &mut Session| state.answered.contains(&first);
+                            drop(changed.wait_while(state, |state| !answered(state)).unwrap());
+                        }
+                    }
                     let _ = protocol::send_session(&writer.lock().unwrap(), &response);
+                    if let Some(key) = read {
+                        lock.lock().unwrap().answered.push(key);
+                        changed.notify_all();
+                    }
                 });
             }
         });
         relay
+    }
+
+    /// Hold the answer to each read of a key that ends with `held` until the read of the
+    /// same key with `first` in place of `held` is answered. The agent answers a relay's
+    /// reads in any order, and this fixes one that differs from the order of the requests.
+    pub fn answer_after(&self, held: &str, first: &str) {
+        self.session.0.lock().unwrap().answer_after = Some((held.to_owned(), first.to_owned()));
     }
 
     /// Fail the session with DeadlineExceeded at `when`, as the coordinator does at the
