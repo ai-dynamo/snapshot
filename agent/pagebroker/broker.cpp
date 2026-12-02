@@ -76,8 +76,7 @@ ResolveFilesystemTarget(const ArtifactTarget& target)
   return artifact;
 }
 
-// Returns the directory of a publication in a filesystem store. The engine
-// checks that the directory is within its storage root.
+// Returns the directory of a publication in a filesystem store.
 StorageBackend
 FilesystemArtifactDirectory(const PublishedArtifact& artifact)
 {
@@ -99,9 +98,11 @@ FilesystemArtifactDirectory(const PublishedArtifact& artifact)
 }
 
 // Reports whether a publication exists: its directory holds a manifest.
+// Refuses a directory outside the storage root of the engine.
 bool
-FilesystemArtifactPublished(const StorageBackend& directory)
+FilesystemArtifactPublished(const TransferEngine& engine, const StorageBackend& directory)
 {
+  engine.ValidateCheckpointDestination(directory);
   std::error_code error;
   return fs::is_regular_file(Path(directory.filesystem().directory()) / kManifestName, error);
 }
@@ -611,7 +612,7 @@ Broker::Metadata(const Request& request)
     const auto& engine = FilesystemArtifactEngine();
     const auto artifact = operation.has_target() ? ResolveFilesystemTarget(operation.target()) : operation.artifact();
     const auto source = FilesystemArtifactDirectory(artifact);
-    if (!FilesystemArtifactPublished(source))
+    if (!FilesystemArtifactPublished(engine, source))
       return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
     return StageRestore(request, source, engine, &artifact);
   }
@@ -636,7 +637,7 @@ Broker::Restore(const Request& request)
   if (operation.has_artifact() && operation.artifact().storage().has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto source = FilesystemArtifactDirectory(operation.artifact());
-    if (!FilesystemArtifactPublished(source))
+    if (!FilesystemArtifactPublished(engine, source))
       return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
     return StageRestore(request, source, engine, &operation.artifact());
   }
