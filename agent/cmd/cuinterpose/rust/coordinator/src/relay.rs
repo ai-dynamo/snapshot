@@ -255,9 +255,7 @@ impl Relay<'_> {
                 )?;
                 self.execute(&topology, Command::RestoreMulticastDevices)?;
                 self.execute(&topology, Command::RestoreMulticastBindings)?;
-                let (restored, _) = self
-                    .records(Command::Inspect)
-                    .context("inspect restored participants")?;
+                let (restored, _) = self.records(Command::Inspect).context("after restore")?;
                 crate::group::verify_restored(saved, restored, &handles, Membership::Alone)?;
             }
         }
