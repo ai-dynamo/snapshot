@@ -150,13 +150,13 @@ tests:
           path: spec.template.spec.containers[0].args
           content: --coordinator-selector=app.kubernetes.io/name=snapshot,app.kubernetes.io/instance=1e3,app.kubernetes.io/component=snapshot-coordinator
 
-  - it: passes coordinator.port and your own server name
+  - it: passes coordinator.port and your own server name in lowercase
     set:
       podGroups.enabled: true
       coordinator.port: 5300
-      coordinator.tls.serving.secretName: my-serving
-      coordinator.tls.trust.configMapName: my-bundle
-      coordinator.tls.serverName: coordinator.example.com
+      coordinator.tls.serving.secretName: coordinator-serving
+      coordinator.tls.trust.configMapName: coordinator-trust
+      coordinator.tls.serverName: Coordinator.Example.COM
     asserts:
       - contains:
           path: spec.template.spec.containers[0].args
