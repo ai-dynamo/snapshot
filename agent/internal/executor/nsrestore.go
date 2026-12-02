@@ -134,7 +134,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
 
-	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, cudaJobFile, log)
+	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, ipMap, cudaJobFile, log)
 	if err != nil {
 		return nil, err
 	}
@@ -167,6 +167,7 @@ func executeRestore(
 	criuOpts *criurpc.CriuOpts,
 	m *types.CheckpointManifest,
 	opts RestoreOptions,
+	ipMap criu.IPMap,
 	cudaJobFile string,
 	log logr.Logger,
 ) (timings *nsrestorePhaseTimings, restoredPID int, cleanupErr error, retErr error) {
@@ -268,7 +269,7 @@ func executeRestore(
 			log.Error(err, "failed to unmount securityfs")
 		}
 	}()
-	criuPID, cleanup, prepare, restore, err := criu.ExecuteRestore(criuOpts, m, opts.CheckpointPath, opts.BundleDir, opts.PeerIPs, unmountSecurityFS, opts.postRestore(), log)
+	criuPID, cleanup, prepare, restore, err := criu.ExecuteRestore(criuOpts, m, opts.CheckpointPath, opts.BundleDir, ipMap, unmountSecurityFS, opts.postRestore(), log)
 	if err != nil {
 		return nil, 0, nil, failStep(StepRestoreCRIU, err)
 	}
