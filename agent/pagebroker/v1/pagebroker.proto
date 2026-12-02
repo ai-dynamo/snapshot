@@ -66,7 +66,8 @@ message ArtifactTarget
   string store_id = 1;            // Must match the configured store before I/O.
   ArtifactIdentity artifact = 2;  // Logical destination within that store.
   // Store that holds the artifact, resolved by the caller. A filesystem store
-  // is served without the store check. Absent selects the configured store.
+  // is always named here and is served without the store check. Absent selects
+  // the configured S3 store.
   StorageBackend storage = 3;
 }
 // Immutable publication descriptor, persisted by Snapshot after checkpoint Commit.
@@ -76,8 +77,8 @@ message PublishedArtifact
   string store_id = 1;                 // Bind subsequent reads to the original store.
   string artifact_handle = 2;          // Backend locator; callers persist it unchanged.
   // Store that holds the artifact, resolved by the caller; not persisted. A
-  // filesystem store is served without the store check. Absent selects the
-  // configured store.
+  // filesystem store is always named here and is served without the store
+  // check. Absent selects the configured S3 store.
   StorageBackend storage = 3;
 }
 
