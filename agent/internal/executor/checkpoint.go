@@ -232,22 +232,10 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			retErr = abortCheckpointTransaction(broker, transactionID, retErr)
 		}
 	}()
-	if req.Group != nil {
-		// Deferred after the release of the dump, so it runs first: the other
-		// members learn of the failure without waiting for the PageBroker
-		// abort, which alone can take pageBrokerAbortTimeout.
-		defer func() {
-			// A panic fails the attempt too, or the other members would wait
-			// for this one until the deadline.
-			if r := recover(); r != nil {
-				failGroup(ctx, log, req.Group)
-				panic(r)
-			}
-			if retErr != nil {
-				failGroup(ctx, log, req.Group)
-			}
-		}()
-	}
+	// Deferred after the release of the dump, so it runs first: the other
+	// members learn of the failure without waiting for the PageBroker abort,
+	// which alone can take pageBrokerAbortTimeout.
+	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
 
 	bound := req.StoreID != ""
 	var target *pagebroker.ArtifactTarget
