@@ -24,14 +24,13 @@ import (
 )
 
 // The JetStream API error codes the embedded server refuses a write or a
-// consumer with. The client reports the first three as session.ErrTooLarge and
-// session.ErrTooMany, waits out the fourth, and never rolls a bucket up.
+// consumer with. The client reports the first two as session.ErrTooLarge and
+// session.ErrTooMany, waits out the third, and never rolls a bucket up.
 const (
-	codeMessageTooLarge       = 10054
-	codeStoreFailed           = 10077
-	codeInsufficientResources = 10023
-	codeMaximumConsumers      = 10026
-	codeRollupFailed          = 10111
+	codeMessageTooLarge  = 10054
+	codeStoreFailed      = 10077
+	codeMaximumConsumers = 10026
+	codeRollupFailed     = 10111
 )
 
 // requireCode checks that err is a JetStream API error with code.
@@ -42,28 +41,23 @@ func requireCode(t *testing.T, err error, code int, msgAndArgs ...any) {
 	assert.Equal(t, code, int(apiErr.ErrorCode), msgAndArgs...)
 }
 
-// fill inserts values into a member's namespace until the server refuses one,
-// and returns the refusal.
-func fill(ctx context.Context, m *member, ns session.Namespace, size int) error {
-	var err error
-	for i := 0; err == nil; i++ {
-		err = m.insert(ctx, ns, fmt.Sprintf("k%d", i), make([]byte, size))
-	}
-	return err
-}
-
 // TestLimits covers the limits the embedded server enforces on any client:
 // each bucket's largest value and number of consumers, and the library
-// bucket's number of keys, none of which reserves memory, and the one memory
-// cap every session shares.
+// bucket's number of keys, and the separate file storage cap.
 func TestLimits(t *testing.T) {
 	t.Run("more than ten sessions fit within the default memory cap", func(t *testing.T) {
 		h := newHarness(t)
 		require.Equal(t, int64(DefaultMaxBytes), h.srv.cfg.MaxBytes)
+		assert.Equal(t, int64(session.DefaultMemberBytes), h.srv.cfg.MemberBytes)
+		snapshot, library, ok := h.srv.cfg.dataBytes(1)
+		require.True(t, ok)
+		capacity := DefaultMaxBytes / (snapshot + library)
+		require.Greater(t, capacity, int64(10))
 		var spec Spec
-		for range 20 {
+		for range capacity {
 			spec = h.ensure(1)
 		}
+		require.ErrorIs(t, h.srv.Ensure(within(t), h.spec(1)), session.ErrTooMany)
 		m := h.connect(spec, 0)
 		require.NoError(t, m.insert(within(t), session.NamespaceSnapshot, "k", []byte("v")))
 	})
@@ -152,30 +146,18 @@ func TestLimits(t *testing.T) {
 		}
 	})
 
-	t.Run("the memory cap every session shares", func(t *testing.T) {
-		h := newHarness(t, func(cfg *Config) { cfg.MaxBytes, cfg.MaxValue = 8<<20, 64<<10 })
-		ctx := within(t)
-		first, second := h.ensure(1), h.ensure(1)
-		a, b := h.connect(first, 0), h.connect(second, 0)
-		requireCode(t, fill(ctx, a, session.NamespaceSnapshot, 60<<10), codeInsufficientResources)
-		requireCode(t, b.insert(ctx, session.NamespaceSnapshot, "k", make([]byte, 60<<10)),
-			codeInsufficientResources, "the cap is shared")
-		require.NoError(t, h.srv.Remove(ctx, first.UID))
-		require.NoError(t, b.insert(ctx, session.NamespaceSnapshot, "k", make([]byte, 60<<10)),
-			"removing a session frees its memory")
-	})
-
 	t.Run("the control buckets of every session share the file storage bound", func(t *testing.T) {
 		// Room for one session of the largest membership, which reserves its
 		// control bucket.
 		h := newHarness(t, func(cfg *Config) {
 			cfg.MaxBytes, cfg.MaxValue = session.ControlBytes(session.MaxMembers), session.MaxLibraryValue
+			cfg.MaxLibraryKeys, cfg.MemberBytes = 8, 1
 		})
 		ctx := within(t)
 		first := h.ensure(session.MaxMembers)
 
 		spec := h.spec(1)
-		require.Error(t, h.srv.Ensure(ctx, spec), "the bound must refuse a second control bucket")
+		require.ErrorIs(t, h.srv.Ensure(ctx, spec), session.ErrTooMany, "the bound must refuse a second control bucket")
 		require.Nil(t, h.srv.lookup(spec.UID))
 		for _, bucket := range session.Buckets(string(spec.UID)) {
 			_, err := h.srv.js.KeyValue(ctx, bucket)
@@ -196,18 +178,19 @@ func TestNoMonitoringPort(t *testing.T) {
 	assert.Zero(t, varz.HTTPSPort)
 }
 
-// TestLogsHoldNoSecrets drives a session, and a refused publish the server
-// logs, then checks that no log line holds a key, a value, a barrier name, or
-// a token.
+// TestLogsHoldNoSecrets checks that logs omit keys, values and tokens,
+// and that only the waiting-barrier log names a barrier.
 func TestLogsHoldNoSecrets(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
 	spec := h.ensure(2)
 	members := h.connectAll(spec)
 	require.NoError(t, members[0].insert(ctx, session.NamespaceSnapshot, "secret-key", []byte("secret-value")))
-	for _, m := range members {
-		require.NoError(t, m.arrive(ctx, "secret-barrier"))
-	}
+	require.NoError(t, members[0].arrive(ctx, "secret-barrier"))
+	h.clock.Await(t, barrierLogInterval)
+	h.clock.Step(barrierLogInterval)
+	h.awaitLog(spec, "Waiting for members at a barrier", time.Second)
+	require.NoError(t, members[1].arrive(ctx, "secret-barrier"))
 	watchUntil(t, members[1].control, session.BarrierKey("secret-barrier", "*"),
 		func(present map[string]bool) bool { return len(present) == len(members) })
 	nc, violations := h.raw(spec, 0)
@@ -221,8 +204,11 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	lines := h.logs.all()
 	require.True(t, slicesContain(lines, "Publish Violation"), "the refused publish must be logged")
 	for _, line := range lines {
-		for _, secret := range []string{"secret", agentToken, h.srv.token} {
+		for _, secret := range []string{"secret-key", "secret-value", agentToken, h.srv.token} {
 			assert.NotContains(t, line, secret)
+		}
+		if !strings.Contains(line, "Waiting for members at a barrier") {
+			assert.NotContains(t, line, "secret-barrier")
 		}
 	}
 }
@@ -252,7 +238,8 @@ func TestConfig(t *testing.T) {
 		{"no Authorizer", func(c *Config) { c.Authorizer = nil }},
 		{"a negative limit", func(c *Config) { c.MaxLibraryKeys = -1 }},
 		{"a library value over the Snapshot's", func(c *Config) { c.MaxValue, c.MaxLibraryValue = 1<<10, 2<<10 }},
-		{"no room for the largest value", func(c *Config) { c.MaxBytes = session.MaxValue - 1 }},
+		{"negative MemberBytes", func(c *Config) { c.MemberBytes = -1 }},
+		{"no room for a one-member data reservation", func(c *Config) { c.MemberBytes = DefaultMaxBytes }},
 		{"no room for the largest session's control bucket", func(c *Config) {
 			c.MaxBytes = session.ControlBytes(session.MaxMembers) - 1
 		}},

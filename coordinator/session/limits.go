@@ -4,6 +4,7 @@
 package session
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -15,10 +16,10 @@ import (
 
 // The limits a session's buckets have unless the coordinator is configured
 // otherwise. The Snapshot and library buckets live in memory: each limits the
-// size of its values, the library bucket also its number of keys, none reserves
-// memory, and every session shares the coordinator's memory cap. The control
-// bucket lives in file storage, outside that cap, and has a size of its own:
-// see ControlBytes. MaxValue also bounds configured values so concurrent reads
+// size of its values and reserves space from the coordinator's memory cap.
+// The library bucket also limits its number of keys. The control bucket
+// reserves space from the coordinator's file store. See DataBytes and
+// ControlBytes. MaxValue also bounds configured values so concurrent reads
 // fit the client's shared reply subscription. Meta carries the value limits a
 // session actually has, and the client refuses a larger value itself.
 const (
@@ -32,10 +33,45 @@ const (
 	MaxLibraryValue = 4 << 10
 
 	// MaxLibraryKeys is how many keys the library bucket holds, deleted ones
-	// included, which keeps one session's library values under 16 MiB. With
-	// keys and headers, a library bucket reaches about 22 MiB.
+	// included, which keeps one session's library values at 16 MiB or less.
+	// The default reservation, including keys and headers, is about 26 MiB.
 	MaxLibraryKeys = 4096
+
+	// MaxKeyLength bounds the bytes a Store key has before it is encoded
+	// or prefixed with its namespace.
+	MaxKeyLength = 1024
+
+	// DefaultMemberBytes is the memory each member reserves in the Snapshot bucket.
+	DefaultMemberBytes = 2 << 20
 )
+
+// DataBytes returns the memory reserved by the Snapshot and library buckets.
+// The message limits include headers. The reservation always holds the largest
+// Snapshot record, and the largest library record for each allowed key. ok is
+// false when the reservations cannot be represented.
+func DataBytes(members int, memberBytes int64, snapshotMessageBytes, libraryMessageBytes, libraryKeys int) (
+	snapshot, library int64, ok bool,
+) {
+	attempt := longestAttempt()
+	snapshotSubject := Subject(SnapshotBucket(attempt), string(NamespaceCuInterpose)+".")
+	librarySubject := Subject(LibraryBucket(attempt), string(NamespaceLibrary)+".")
+	// The memory store adds the sequence and timestamp to the subject and message.
+	const memoryRecordFraming = 8 + 8
+	snapshotOverhead := int64(len(snapshotSubject) + MaxKeyLength + memoryRecordFraming)
+	libraryOverhead := int64(len(librarySubject) + base64.RawURLEncoding.EncodedLen(MaxKeyLength) + memoryRecordFraming)
+	if members <= 0 || memberBytes < 0 || snapshotMessageBytes < 0 || libraryMessageBytes < 0 || libraryKeys < 0 ||
+		int64(snapshotMessageBytes) > math.MaxInt64-snapshotOverhead ||
+		int64(libraryMessageBytes) > math.MaxInt64-libraryOverhead ||
+		memberBytes > math.MaxInt64/int64(members) {
+		return 0, 0, false
+	}
+	snapshot = max(snapshotOverhead+int64(snapshotMessageBytes), int64(members)*memberBytes)
+	libraryRecord := libraryOverhead + int64(libraryMessageBytes)
+	if int64(libraryKeys) > (math.MaxInt64-snapshot)/libraryRecord {
+		return 0, 0, false
+	}
+	return snapshot, int64(libraryKeys) * libraryRecord, true
+}
 
 // The control bucket holds only keys the session needs to end, so its size
 // follows the membership: see ControlBytes. It is bounded so that a member

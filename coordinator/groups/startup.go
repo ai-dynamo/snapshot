@@ -20,11 +20,10 @@ import (
 // once, through the controller's reconciler. The reconciler's lock orders the
 // two, so both decide the same way and neither undoes the other.
 //
-// A reconcile can fail, for example when a session's control bucket finds no
-// room in the coordinator's file store. Startup logs the failure and marks the
-// coordinator ready all the same. The controller's watches deliver every group
-// resource when it starts, and the controller retries each reconcile that
-// fails. That is safe. A member that had joined a session before the restart
+// A session that finds no room waits. Startup logs reconcile errors and marks
+// the coordinator ready all the same. The watches deliver each group resource
+// when the controller starts. The controller then rechecks waiting sessions
+// and retries reconcile errors. A member that had joined a session before the restart
 // reconnects in one of two ways. If the controller has recreated the session,
 // the coordinator fails it with session.ReasonCoordinatorLost as the member
 // reconnects. If not, the member learns session.ErrCoordinatorLost itself and
@@ -68,8 +67,9 @@ func (s *startup) reconcileAll(ctx context.Context, reqs []request) {
 		if ctx.Err() != nil {
 			return
 		}
-		if _, err := s.reconciler.Reconcile(ctx, req); err != nil {
-			req.logger(s.log).Error(err, "Reconciling a group resource failed; the controller retries it")
+		log := req.logger(s.log)
+		if _, err := s.reconciler.Reconcile(logr.NewContext(ctx, log), req); err != nil {
+			log.Error(err, "Reconciling a group resource failed; the controller retries it")
 		}
 	}
 }

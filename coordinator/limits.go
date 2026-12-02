@@ -3,11 +3,15 @@
 
 package coordinator
 
-import "time"
+import (
+	"time"
+
+	"github.com/ai-dynamo/snapshot/coordinator/session"
+)
 
 // MaxKeyLength bounds a key as a Store's caller passes it, before its namespace
 // is added and, for a library key, before it is encoded.
-const MaxKeyLength = 1024
+const MaxKeyLength = session.MaxKeyLength
 
 // The client's connection to the coordinator. A client whose coordinator stops
 // answering gives up on the connection after ClientPingInterval ×

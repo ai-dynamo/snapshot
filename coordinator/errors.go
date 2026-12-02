@@ -21,7 +21,7 @@ const (
 	// which is a bucket's maximum value size.
 	jsMessageTooLarge = 10054
 	// jsStoreFailed: the store refused a message, because the library bucket
-	// holds its most keys or the control bucket its most bytes: a full bucket.
+	// holds its most keys or a bucket holds its most bytes.
 	jsStoreFailed = 10077
 	// jsInsufficientResources: the coordinator's memory cap is reached.
 	jsInsufficientResources = 10023
