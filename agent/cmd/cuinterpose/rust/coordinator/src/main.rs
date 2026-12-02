@@ -169,16 +169,16 @@ impl Peer {
 /// CUDA multicast call in one process can wait for another process to start the same
 /// phase. A bounded worker pool could leave such a call waiting for an exchange that has
 /// not started. Every started exchange is joined even if a participant fails. Each
-/// participant runs its own entry of `operations`, which all name the same step.
+/// participant's exchange takes its own entry of `operations`, which are in the order
+/// of `peers` and all name the same step.
 fn command_all(
     peers: &[Peer],
-    operations: &BTreeMap<NamespacePid, Operation>,
+    operations: Vec<Operation>,
 ) -> Result<BTreeMap<NamespacePid, Reply>> {
     std::thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(peers.len());
         let mut failures = Vec::new();
-        for peer in peers {
-            let operation = operations[&peer.namespace_pid].clone();
+        for (peer, operation) in peers.iter().zip(operations) {
             match std::thread::Builder::new().spawn_scoped(scope, move || peer.execute(operation)) {
                 Ok(job) => jobs.push((peer, job)),
                 Err(error) => failures.push(format!(
@@ -294,13 +294,12 @@ impl relay::Pod for LocalPod<'_> {
                     rank,
                     pid: peer.namespace_pid,
                 };
-                let operation = command
+                command
                     .operation(process)
-                    .with_context(|| format!("{command} runs no operation"))?;
-                Ok((peer.namespace_pid, operation))
+                    .with_context(|| format!("{command} runs no operation"))
             })
             .collect::<Result<_>>()?;
-        Ok(Outcome::Replies(command_all(self.peers, &operations)?))
+        Ok(Outcome::Replies(command_all(self.peers, operations)?))
     }
 
     fn finish(&mut self) -> Result<()> {
