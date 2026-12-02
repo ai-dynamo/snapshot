@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -244,6 +246,9 @@ func TestKeptConnectionsHoldEveryConnectionOnThePlaceholdersCgroup(t *testing.T)
 		}
 		if !slices.Equal(*held, connections) {
 			t.Errorf("the hold has %v, want every kept connection %v", *held, connections)
+		}
+		if k.cgroup != *cgroupPath {
+			t.Errorf("keepalive is turned back on in the cgroup %q, want the hold's %q", k.cgroup, *cgroupPath)
 		}
 	})
 	t.Run("a member that keeps none", func(t *testing.T) {
@@ -481,6 +486,87 @@ func TestKeptConnectionsLiftTheHoldUntilALiftSucceeds(t *testing.T) {
 			k.close()
 			if hold.lifts != tc.wantLifts {
 				t.Fatalf("the hold was lifted %d times, want %d", hold.lifts, tc.wantLifts)
+			}
+		})
+	}
+}
+
+// Once every member has restored its sockets, the agent turns keepalive back
+// on for the connections that had it, in the processes of the cgroup that the
+// hold is on. A process outside that cgroup is not looked at, though it is in
+// the same network namespace and has the connection's socket.
+func TestKeptConnectionsTurnKeepaliveBackOnInTheHoldsCgroup(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// pids are the processes of the hold's cgroup.
+		pids          []int
+		wantErr       string
+		wantKeepalive int
+	}{
+		{name: "the process with the connection is in the cgroup", pids: []int{os.Getpid()}, wantKeepalive: 1},
+		{
+			name:    "the process with the connection is outside the cgroup",
+			wantErr: "turn keepalive back on: found 0 of the 1 connections that had SO_KEEPALIVE",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			client, err := net.Dial("tcp4", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			// As CRIU restores a kept connection: without keepalive.
+			if err := client.(*net.TCPConn).SetKeepAlive(false); err != nil {
+				t.Fatal(err)
+			}
+			had := keptConnection(client.LocalAddr().String(), client.RemoteAddr().String())
+			had.KeepAlive = true
+			cgroup := t.TempDir()
+			var procs strings.Builder
+			for _, pid := range tc.pids {
+				procs.WriteString(strconv.Itoa(pid) + "\n")
+			}
+			if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), []byte(procs.String()), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			k := newTestKept(t, func(context.Context) error { return nil })
+			k.connections, k.hold, k.cgroup = []criu.TCPConnection{had}, &fakeHold{}, cgroup
+			k.start(context.Background())
+			continued := await(t, nsrestoreSide(k))
+			err = k.wait(nil)
+			if errors.Is(err, unix.EPERM) {
+				t.Skipf("pidfd_getfd is not permitted here: %v", err)
+			}
+			if tc.wantErr == "" {
+				if continued != nil || err != nil {
+					t.Fatalf("nsrestore's post-restore hook = %v and wait = %v, want the restore to continue", continued, err)
+				}
+			} else {
+				if continued == nil {
+					t.Error("nsrestore's post-restore hook succeeded, want it to abort the restore")
+				}
+				if StepOf(err) != StepKeepPeerConnections || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Errorf("wait = %v, want %q while keeping the connections", err, tc.wantErr)
+				}
+			}
+			raw, err := client.(*net.TCPConn).SyscallConn()
+			if err != nil {
+				t.Fatal(err)
+			}
+			keepalive := -1
+			if err := raw.Control(func(fd uintptr) {
+				keepalive, _ = unix.GetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_KEEPALIVE)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if keepalive != tc.wantKeepalive {
+				t.Errorf("SO_KEEPALIVE of the connection is %d, want %d", keepalive, tc.wantKeepalive)
 			}
 		})
 	}
