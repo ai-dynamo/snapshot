@@ -829,10 +829,7 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 			return nil, err
 		}
 		if relay != nil {
-			// The relay runs inside nsrestore, which hands it the socket.
-			cmd.Args = append(cmd.Args, "--relay-session-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)),
-				"--relay-args", strings.Join(relay.Args, " "))
-			cmd.ExtraFiles = append(cmd.ExtraFiles, relay.File)
+			inheritRelay(cmd, relay)
 			defer func() {
 				if err := relay.Close(); err != nil {
 					log.Error(err, "The cuInterpose relay's session socket failed")
@@ -866,7 +863,20 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	return output.result()
 }
 
+// firstExtraFileDescriptor is the number that a child process has for the
+// first of its command's extra files. Every descriptor that nsrestore inherits
+// is appended to the extra files and named to nsrestore by the number that
+// follows from its place there, so no two can have the same number.
 const firstExtraFileDescriptor = 3
+
+// inheritRelay gives nsrestore, which cmd runs, the session socket of the
+// member's cuInterpose relay, and the arguments that place the relay in its
+// pod group. The relay runs inside nsrestore, which hands it the socket.
+func inheritRelay(cmd *exec.Cmd, relay *group.Relay) {
+	cmd.Args = append(cmd.Args, "--relay-session-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)),
+		"--relay-args", strings.Join(relay.Args, " "))
+	cmd.ExtraFiles = append(cmd.ExtraFiles, relay.File)
+}
 
 func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebroker.CustomStorageExecution, hostProc *os.File) (func(), error) {
 	gpuContext, err := json.Marshal(execution.GPUContext)
