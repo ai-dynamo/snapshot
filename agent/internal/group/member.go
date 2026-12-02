@@ -76,7 +76,13 @@ func Join(ctx context.Context, cfg coordinator.Config) (*Member, error) {
 	if err != nil {
 		return nil, fmt.Errorf("join the session of attempt %s: %w", cfg.Attempt, err)
 	}
-	return &Member{session: s, agent: s.Snapshot(), attempt: cfg.Attempt, id: cfg.Member}, nil
+	return NewMember(s, cfg.Attempt, cfg.Member), nil
+}
+
+// NewMember returns the part of member id in attempt, over a session that the
+// caller connected, as Join does over the one it connects.
+func NewMember(s coordinator.Session, attempt, id string) *Member {
+	return &Member{session: s, agent: s.Snapshot(), attempt: attempt, id: id}
 }
 
 // Attempt returns the UID of the attempt's group resource.
