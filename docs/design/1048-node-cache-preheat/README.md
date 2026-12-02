@@ -51,8 +51,7 @@ disk. In one measurement, a 157 GB snapshot restored in 52.6 s from S3 and in
 ([Performance and Scalability](#performance-and-scalability)).
 
 Today an administrator places and removes every copy with their own tools.
-When many replicas scale up together, that work is slow. Many nodes that read
-the snapshot store at the same time can also overload it.
+This SNEP aims to address this and offer an in-house solution.
 
 ### Goals
 
