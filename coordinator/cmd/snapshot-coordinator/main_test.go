@@ -55,6 +55,7 @@ func TestFlags(t *testing.T) {
 		want := want
 		want.Port, want.HealthPort = 4224, 4225
 		want.MaxBytes = server.DefaultMaxBytes
+		want.MemberBytes = session.DefaultMemberBytes
 		want.MaxValue, want.MaxLibraryValue = session.MaxValue, session.MaxLibraryValue
 		want.MaxLibraryKeys = session.MaxLibraryKeys
 		assert.Equal(t, want, cfg)
@@ -65,6 +66,7 @@ func TestFlags(t *testing.T) {
 			"--port=5001",
 			"--health-port=5002",
 			"--max-memory-bytes=2147483648",
+			"--member-bytes=4194304",
 			"--max-value-bytes=1048576",
 			"--max-library-value-bytes=1024",
 			"--max-library-keys=128",
@@ -73,6 +75,7 @@ func TestFlags(t *testing.T) {
 		want := want
 		want.Port, want.HealthPort = 5001, 5002
 		want.MaxBytes = 2 << 30
+		want.MemberBytes = 4 << 20
 		want.MaxValue, want.MaxLibraryValue = 1<<20, 1<<10
 		want.MaxLibraryKeys = 128
 		assert.Equal(t, want, cfg)

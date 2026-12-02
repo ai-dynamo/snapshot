@@ -121,14 +121,16 @@ func (a *attempt) has(member string) bool {
 }
 
 // Ensure creates the session of the attempt spec describes, unless it exists:
-// its three buckets, with their largest values, the library's key limit and the
-// control bucket's size, and meta, with a new random epoch. It arms the
-// deadline, and starts following the members' departures and the session's
-// end. Ensuring an attempt again with the same spec, whatever order it lists
+// its buckets, each with its own reservation, and meta, with a new random
+// epoch. It returns session.ErrTooMany when a reservation would exceed
+// available capacity. It arms the deadline and watches the control keys.
+// Ensuring an attempt again with the same spec, whatever order it lists
 // the members in, does nothing; a spec that differs reports session.ErrInvalid,
 // since an attempt's membership and deadline never change. A session whose
 // deadline has already passed is created already failed with
 // session.ReasonDeadlineExceeded, so a member that connects learns why at once.
+// A session whose reservations can never fit opens already failed with
+// session.ReasonRefused. Both use only the control bucket.
 //
 // The host ensures an attempt only while its group resource is unfinished.
 // It never ensures one whose resource is final, which would open a session for
@@ -150,14 +152,33 @@ func (s *Server) Ensure(ctx context.Context, spec Spec) error {
 		}
 		return nil
 	}
-	a, err := s.create(ctx, spec)
+	buckets, fits := s.bucketSpecs(spec)
+	var reason string
+	switch {
+	case !spec.Deadline.After(s.cfg.Clock.Now()):
+		reason = session.ReasonDeadlineExceeded
+	case !fits:
+		reason = session.ReasonRefused
+	}
+	a, err := s.create(ctx, spec, buckets, reason)
 	if err != nil {
+		if apiErr, ok := errors.AsType[*jetstream.APIError](err); ok {
+			switch natsserver.ErrorIdentifier(apiErr.ErrorCode) {
+			case natsserver.JSMemoryResourcesExceededErr, natsserver.JSStorageResourcesExceededErr:
+				err = fmt.Errorf("%w: %w", session.ErrTooMany, err)
+			}
+		}
 		return fmt.Errorf("create the session of attempt %s: %w", spec.UID, err)
 	}
 	s.mu.Lock()
 	s.attempts[spec.UID] = a
 	s.mu.Unlock()
 	s.log.Info("Session opened", "attempt", spec.UID, "members", len(a.members))
+	if reason != "" {
+		s.end(a, []byte(reason))
+		a.cancel()
+		return nil
+	}
 
 	remaining := spec.Deadline.Sub(s.cfg.Clock.Now())
 	if remaining <= 0 {
@@ -181,10 +202,10 @@ func (s *Server) Ensure(ctx context.Context, spec Spec) error {
 	return nil
 }
 
-// create creates an attempt's buckets and meta, and starts following them. On
-// any failure it deletes whatever buckets it created, even once ctx is done, so
-// it leaves nothing behind and a retried Ensure starts afresh.
-func (s *Server) create(ctx context.Context, spec Spec) (a *attempt, err error) {
+// create opens the control bucket first. It records a terminal session's end
+// there, or opens the data buckets and starts the watch for a live session.
+// On failure it deletes the buckets even if ctx has ended.
+func (s *Server) create(ctx context.Context, spec Spec, buckets []bucketSpec, reason string) (a *attempt, err error) {
 	epoch, err := newEpoch()
 	if err != nil {
 		return nil, err
@@ -217,15 +238,23 @@ func (s *Server) create(ctx context.Context, spec Spec) (a *attempt, err error) 
 			s.log.Error(err, "Deleting the buckets of a session that failed to open failed", "attempt", spec.UID)
 		}
 	}()
-	created := make(map[string]jetstream.KeyValue)
-	for _, b := range s.bucketSpecs(spec) {
-		if created[b.name], err = s.createBucket(ctx, b); err != nil {
-			return nil, err
-		}
+	a.control, err = s.createBucket(ctx, buckets[0])
+	if err != nil {
+		return nil, err
 	}
-	a.control = created[session.ControlBucket(string(spec.UID))]
 	if _, err = a.control.Put(ctx, session.KeyMeta, meta); err != nil {
 		return nil, fmt.Errorf("write meta: %w", err)
+	}
+	if reason != "" {
+		if _, err = a.control.Create(ctx, session.KeyEnded, []byte(reason)); err != nil {
+			return nil, fmt.Errorf("write ended: %w", err)
+		}
+		return a, nil
+	}
+	for _, b := range buckets[1:] {
+		if _, err = s.createBucket(ctx, b); err != nil {
+			return nil, err
+		}
 	}
 	if err = s.follow(ctx, a); err != nil {
 		return nil, err
@@ -251,8 +280,7 @@ const consumerInactiveThreshold = natsserver.JsDeleteWaitTimeDefault
 type bucketSpec struct {
 	name    string
 	storage jetstream.StorageType
-	// maxBytes bounds the bucket's size, and reserves it in its storage. A
-	// memory bucket has none: every session shares the memory cap instead.
+	// maxBytes bounds the bucket's size and reserves it in its storage.
 	maxBytes int64
 	// maxKeys bounds the number of keys, deleted ones included, unless zero.
 	maxKeys      int
@@ -260,15 +288,12 @@ type bucketSpec struct {
 	maxConsumers int
 }
 
-// bucketSpecs returns the specs of the buckets of spec's attempt, the ones
-// session.Buckets names: the control bucket, in file storage and sized for the
-// membership, whose largest value fits the largest Meta; and the Snapshot and
-// library buckets, in memory, with the largest values the Config sets, and
-// the library's most keys. create creates them, and deleteBuckets deletes
-// them.
-func (s *Server) bucketSpecs(spec Spec) []bucketSpec {
+// bucketSpecs describes the control, Snapshot and library buckets, in that
+// order. fits reports whether the data reservations fit on an idle coordinator.
+func (s *Server) bucketSpecs(spec Spec) (buckets []bucketSpec, fits bool) {
 	uid, members := string(spec.UID), len(spec.Members)
 	consumers := members * session.MaxConsumersPerMember
+	snapshot, library, fits := s.cfg.dataBytes(members)
 	return []bucketSpec{{
 		name:         session.ControlBucket(uid),
 		storage:      jetstream.FileStorage,
@@ -278,15 +303,17 @@ func (s *Server) bucketSpecs(spec Spec) []bucketSpec {
 	}, {
 		name:         session.SnapshotBucket(uid),
 		storage:      jetstream.MemoryStorage,
+		maxBytes:     snapshot,
 		maxValue:     s.cfg.MaxValue,
 		maxConsumers: consumers,
 	}, {
 		name:         session.LibraryBucket(uid),
 		storage:      jetstream.MemoryStorage,
+		maxBytes:     library,
 		maxKeys:      s.cfg.MaxLibraryKeys,
 		maxValue:     s.cfg.MaxLibraryValue,
 		maxConsumers: consumers,
-	}}
+	}}, fits
 }
 
 // createBucket creates one bucket, bounded by its largest value, by how many
@@ -328,16 +355,16 @@ func (s *Server) createBucket(ctx context.Context, b bucketSpec) (jetstream.KeyV
 // they exist.
 func (s *Server) deleteBuckets(ctx context.Context, spec Spec) error {
 	var errs []error
-	for _, b := range s.bucketSpecs(spec) {
-		if err := s.js.DeleteKeyValue(ctx, b.name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) &&
+	for _, name := range session.Buckets(string(spec.UID)) {
+		if err := s.js.DeleteKeyValue(ctx, name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) &&
 			!errors.Is(err, jetstream.ErrStreamNotFound) {
-			errs = append(errs, fmt.Errorf("delete bucket %s: %w", b.name, err))
+			errs = append(errs, fmt.Errorf("delete bucket %s: %w", name, err))
 		}
 	}
 	return errors.Join(errs...)
 }
 
-// follow watches an attempt's departures and its end for as long as the
+// follow watches an attempt's departures, barriers and end for as long as the
 // session's life lasts, while ctx bounds only starting the first watch. Once
 // every member has left, it closes the session; once the session has ended,
 // however it ended, it records the outcome and ends the session's life. A
@@ -355,7 +382,7 @@ func (s *Server) follow(ctx context.Context, a *attempt) error {
 		defer s.wg.Done()
 		left := make(map[string]bool, len(a.members))
 		for w != nil {
-			if s.track(a, w, left) {
+			if s.track(a, w.Updates(), left) {
 				a.cancel()
 			}
 			stop()
@@ -365,39 +392,99 @@ func (s *Server) follow(ctx context.Context, a *attempt) error {
 	return nil
 }
 
-// track passes the departures and the end a watch delivers to the session,
-// until the session has ended, which it reports, or the watch stops. left
-// holds the members that have left, across watches, so a watch that delivers
-// the departures again closes the session once only.
-func (s *Server) track(a *attempt, w jetstream.KeyWatcher, left map[string]bool) bool {
-	leftPrefix := session.LeftKey("")
-	for e := range w.Updates() {
-		if e == nil || e.Operation() != jetstream.KeyValuePut {
+// track follows departures, barrier arrivals, and the end until the watch
+// stops or the session ends. Departures stay recorded across watches. Barrier
+// arrivals are rebuilt on each watch before any waiting barriers are logged.
+func (s *Server) track(a *attempt, updates <-chan jetstream.KeyValueEntry, left map[string]bool) bool {
+	arrivals := make(barrierArrivals)
+	var caughtUp bool
+	var timer clock.Timer
+	var tick <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-a.life.Done():
+			return false
+		case <-tick:
+			timer, tick = nil, nil
+			// Account for arrivals and the end that are already queued.
+			for range len(updates) {
+				if e := <-updates; e != nil && s.trackControlKey(a, e, left, arrivals) {
+					return true
+				}
+			}
+			s.mu.Lock()
+			ended := a.ended
+			s.mu.Unlock()
+			if ended {
+				return true
+			}
+			if a.life.Err() != nil {
+				return false
+			}
+			s.logWaitingBarriers(a, arrivals)
+		case e, ok := <-updates:
+			switch {
+			case !ok:
+				return false
+			case e == nil:
+				caughtUp = true
+			default:
+				if s.trackControlKey(a, e, left, arrivals) {
+					return true
+				}
+			}
+		}
+		if !caughtUp {
 			continue
 		}
-		if e.Key() == session.KeyEnded {
-			s.end(a, e.Value())
-			return true
+		waiting := arrivals.waiting(len(a.members))
+		switch {
+		case waiting && timer == nil:
+			timer = s.cfg.Clock.NewTimer(barrierLogInterval)
+			tick = timer.C()
+		case !waiting && timer != nil:
+			timer.Stop()
+			timer, tick = nil, nil
 		}
-		member := strings.TrimPrefix(e.Key(), leftPrefix)
-		if !a.has(member) || left[member] {
-			continue
-		}
+	}
+}
+
+// trackControlKey records one watch entry and reports whether the session ended.
+func (s *Server) trackControlKey(
+	a *attempt, entry jetstream.KeyValueEntry, left map[string]bool, arrivals barrierArrivals,
+) bool {
+	key := entry.Key()
+	present := entry.Operation() == jetstream.KeyValuePut
+	member, departure := strings.CutPrefix(key, session.LeftKey(""))
+	switch {
+	case key == session.KeyEnded && present:
+		s.end(a, entry.Value())
+		return true
+	case departure && present && a.has(member) && !left[member]:
 		left[member] = true
 		if len(left) == len(a.members) {
 			s.recordEnd(a, nil, always)
 		}
+	case !departure && key != session.KeyEnded:
+		arrivals.record(a, key, present)
 	}
 	return false
 }
 
-// watch starts watching a session's departures and its end. The watch lasts
+// watch starts watching a session's departures, barriers and end. The watch lasts
 // until stop, or until the session's life ends, while ctx bounds only its
 // creation. stop ends the watch and drains it.
 func (s *Server) watch(ctx context.Context, a *attempt) (jetstream.KeyWatcher, func(), error) {
 	life, cancel := context.WithCancel(a.life)
 	bounded := context.AfterFunc(ctx, cancel)
-	w, err := a.control.WatchFiltered(life, []string{session.LeftKey("*"), session.KeyEnded})
+	w, err := a.control.WatchFiltered(life, []string{
+		session.LeftKey("*"), session.BarrierKey("*", "*"), session.KeyEnded,
+	})
 	if !bounded() {
 		err = ctx.Err()
 	}

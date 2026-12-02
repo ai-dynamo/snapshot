@@ -107,7 +107,8 @@ const (
 // session.ErrForbidden, together with ctx's error, if ctx is done before it is
 // admitted. Since the coordinator admits a joining member only once the
 // session exists, it reports session.ErrNotFound only if the session is
-// removed while the member joins.
+// removed while the member joins. If the session has ended, Connect returns
+// it with Done already closed and Err giving its outcome.
 //
 // Connect reads cfg.RootCAs once before it first connects, and returns at once
 // if that fails: a CA that cannot be read when the agent starts is not waited
@@ -253,13 +254,10 @@ func (s *client) join(ctx context.Context) error {
 	if err != nil {
 		return mapError(err)
 	}
-	buckets := make(map[string]bucket)
-	for _, name := range session.Buckets(s.attempt) {
-		if buckets[name], err = s.bind(ctx, js, name); err != nil {
-			return err
-		}
+	s.control, err = s.bind(ctx, js, session.ControlBucket(s.attempt))
+	if err != nil {
+		return err
 	}
-	s.control = buckets[session.ControlBucket(s.attempt)]
 	// What the coordinator buffers for the connection, session.MaxPending, is
 	// MaxConcurrentGets of the largest messages it takes, session.MaxPayload,
 	// which it announced as the connection began. The client's shared reply
@@ -272,7 +270,24 @@ func (s *client) join(ctx context.Context) error {
 	s.mu.Unlock()
 	// The membership, which bounds Meta, is Meta's to tell.
 	var meta session.Meta
-	if err := s.read(ctx, controlRead(session.MaxMembers), s.readMeta(&meta)); err != nil {
+	var ended record
+	readMeta := s.readMeta(&meta)
+	readEnded := latest(s.control, session.KeyEnded, &ended)
+	if err := s.read(ctx, controlRead(session.MaxMembers), func(ctx context.Context) error {
+		connection := s.connection()
+		if err := readMeta(ctx); err != nil {
+			return err
+		}
+		ended = record{}
+		if err := readEnded(ctx); err != nil && !errors.Is(err, session.ErrNotFound) {
+			return err
+		}
+		// Read both again if a reconnect could have crossed session epochs.
+		if s.connection() != connection {
+			return errRetry
+		}
+		return nil
+	}); err != nil {
 		return err
 	}
 	s.meta = meta
@@ -283,13 +298,24 @@ func (s *client) join(ctx context.Context) error {
 	if _, ok := s.ranks[s.member]; !ok {
 		return fmt.Errorf("the session has no member %q: %w", s.member, session.ErrForbidden)
 	}
+	terminal := ended.revision != 0 && !ended.deleted
+	buckets := make(map[string]bucket)
 	s.stores = make(map[session.Namespace]*store)
 	for _, ns := range session.Namespaces() {
 		name, err := ns.Bucket(s.attempt)
 		if err != nil {
 			return err
 		}
+		if _, bound := buckets[name]; !terminal && !bound {
+			if buckets[name], err = s.bind(ctx, js, name); err != nil {
+				return err
+			}
+		}
 		s.stores[ns] = s.newStore(ns, name, buckets[name])
+	}
+	if terminal {
+		s.finish(session.EndedError(ended.value))
+		return nil
 	}
 	s.epoch.Store(s.meta.Epoch)
 	// Reading Meta verified every reconnect before it.
