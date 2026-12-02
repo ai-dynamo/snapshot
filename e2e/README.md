@@ -317,12 +317,17 @@ uv run --project e2e python -m snapshot_e2e.infra.setup --phase snapshot-install
 The chart version is the image tag without the leading `v`. Main builds use
 `v0.0.0-g<sha8>` images and chart version `0.0.0-g<sha8>`.
 
-`hack/resolve-snapshot-image-tag.py` resolves which versions to upgrade from
-and checks that their operator and agent images and chart are published. It
-prints a JSON list of `{tag, chart_version}` and drops the version under test:
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:99cdf9adaab34c195ccfef5ad156a63a44087cb83eea7cf55dd50ddc82ecb8b4 -->
+
+The [version resolver](../hack/resolve-snapshot-image-tag.py) selects versions
+to upgrade from. A version is published when GHCR has its operator image,
+agent image, and Helm chart. The script drops the version under test and
+prints a JSON list of `{tag, chart_version}`:
 
 ```bash
-# Latest published release
+# Newest published patch in the latest minor version
 python3 hack/resolve-snapshot-image-tag.py --from ""
 # Newest published patch release of each of the last 3 minor versions
 python3 hack/resolve-snapshot-image-tag.py --from-minor-versions 3
@@ -333,11 +338,14 @@ python3 hack/resolve-snapshot-image-tag.py --from v0.1.0,1a2b3c4d
 Only main and release-branch commits are published, so a feature-branch commit
 cannot be used. Set `GH_TOKEN` to avoid GitHub API rate limits.
 
-A version you name with `--from` must be published, or the script fails. When
-the script picks the releases itself, it passes over a release that has no
-images or chart in GHCR and prints a warning. It then takes the next patch
-release down in the same minor version, and leaves out a minor version that has
-no published release.
+A version you name with `--from` must be published, or the script fails. For
+automatic selection, the script checks patches in each selected minor version
+from newest to oldest. It warns about each unpublished patch it skips. If no
+patch is published in a selected minor version, the script omits that minor
+version. If none of the selected minor versions has a published patch, the
+script fails.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Upgrade Tests
 
@@ -405,11 +413,18 @@ this test once per pair of version to upgrade from, upgrade config, and scenario
 profile. Each pair gets its own vCluster, installs the old version from GHCR,
 and upgrades to the version under test.
 
-The versions to upgrade from are the newest patch release of each of the last
-`UPGRADE_FROM_MINOR_VERSIONS` (3) minor versions, prereleases excluded. With
-fewer minor versions, the newest patch release of each existing minor version
-is tested. The run passes over a release that has no images or chart in GHCR.
-See [Installing a Published Version](#installing-a-published-version).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9815ffca3e2b4dc65034eb19002247392e01c7d9c944a4b1afdfa748f58e7726 -->
+
+By default, the workflow looks for the newest published patch in each of the
+last `UPGRADE_FROM_MINOR_VERSIONS` (3) minor versions. It excludes prereleases.
+For each unpublished patch it skips, it adds a warning annotation and a line
+to the job summary. See
+[Installing a Published Version](#installing-a-published-version) for the
+selection rules.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Trigger | Profile | Configs | Skipping |
 | --- | --- | --- | --- |
