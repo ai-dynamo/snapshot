@@ -2051,10 +2051,24 @@ func TestRestoreDestinationsForGroup(t *testing.T) {
 		podcontract.RestoreMemberLabelAnnotation: "member",
 	})
 	pod.Labels = map[string]string{"replica": "1", "member": "worker"}
+	t.Run("pod groups are disabled", func(t *testing.T) {
+		target := pod.DeepCopy()
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		w := makeTestController(t, target)
+		got, err := w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "pod groups are disabled on this agent")
+		assert.Empty(t, got)
+
+		got, err = w.RestoreDestinations(t.Context(), multiRestorePod())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"engine-0", "engine-1"}, got)
+	})
+
 	t.Run("explicit map before any claim or snapshot", func(t *testing.T) {
 		target := pod.DeepCopy()
 		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
 		w := makeTestController(t, target)
+		w.podGroups = &podGroups{}
 		got, err := w.RestoreDestinations(t.Context(), target)
 		require.NoError(t, err)
 		assert.Equal(t, []string{"engine"}, got)
@@ -2086,6 +2100,7 @@ func TestRestoreDestinationsForGroup(t *testing.T) {
 			},
 		}
 		w := makeTestController(t, pod, snapshot, groupContent, content)
+		w.podGroups = &podGroups{}
 		got, err := w.RestoreDestinations(t.Context(), pod)
 		require.NoError(t, err)
 		assert.Equal(t, content.Spec.Source.PodRef.Containers, got)

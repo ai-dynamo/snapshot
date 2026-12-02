@@ -802,6 +802,9 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 // can resolve its destination as soon as it declares a restore.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
 	if _, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; declared {
+		if w.podGroups == nil {
+			return nil, errors.New("cannot restore a pod group member: pod groups are disabled on this agent")
+		}
 		mapping, err := w.resolveDeclaredGroupMapping(ctx, pod)
 		if err != nil {
 			return nil, err
