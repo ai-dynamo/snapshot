@@ -146,7 +146,7 @@ type CheckpointRequest struct {
 
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
 	// the dump while the workload is still suspended and still dumpable. A member of a pod
-	// group never repeats its dump, whatever the budget: see captureCheckpoint.
+	// group repeats its dump under the hold on its traffic: see captureCheckpoint.
 	DumpRetriesRemaining int
 
 	// DumpWorthRepeating reports whether repeating could reach a different outcome,
@@ -642,15 +642,6 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	if g != nil {
 		// No member's network freezes while another member still has a step
 		// that needs it.
-		//
-		// A member does not repeat a failed dump. A dump that fails resumes
-		// the member's processes while a peer may have dumped already. The
-		// hold keeps the resumed processes from sending to such a peer, whose
-		// node would answer with a reset, but keepalive or an application
-		// timeout can still close a connection on this side only, which the
-		// restore would keep on the other. Until the two-Pod test of issue
-		// #1298 shows repeats are safe, a failed dump fails the attempt.
-		retriesRemaining = 0
 		barrierStart := time.Now()
 		if err := g.Barrier(ctx, group.NetFreeze); err != nil {
 			return nil, failStep(StepGroupBarrier, err)
@@ -672,7 +663,12 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		// The dump ends the source, and the agent terminates a member whose
 		// capture failed after it started. Until then the hold stays, so a
 		// member that a failed dump resumed does not send to a peer that has
-		// dumped.
+		// dumped, whose node would answer with a reset. That makes a failed
+		// dump safe to repeat: the member is held from here until its source
+		// is gone, across every dump and the waits between them, and passes
+		// each barrier once. The kernel's timers run on under the hold, as
+		// under CRIU's lock, so a connection that is held for longer than its
+		// keepalive or its retransmissions allow still ends on this side.
 		defer hold.release(true)
 		// A hold acts only while its cgroup has a socket, so no member's dump
 		// takes its sockets away while another member can still send to them.
