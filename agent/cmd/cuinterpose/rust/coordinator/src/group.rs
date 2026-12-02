@@ -128,7 +128,6 @@ impl Topology {
         let mut group = BTreeMap::new();
         let mut references = BTreeMap::new();
         let mut imports = BTreeMap::new();
-        let mut fabric_peers: BTreeMap<Rank, BTreeSet<Rank>> = BTreeMap::new();
         for (&rank, pod) in pods {
             for (&pid, records) in pod {
                 ensure!(
@@ -140,16 +139,20 @@ impl Topology {
                 group.insert(process, resolved);
                 references.insert(process, held);
                 imports.insert(process, unknown);
-                for record in records {
-                    // Resolution found the creator of every import.
-                    if let Record::FabricImport { handle, .. } = record
-                        && let Some(((_, creator), _)) = creators.exporters.get(handle)
-                        && creator.rank != rank
-                    {
-                        fabric_peers.entry(rank).or_default().insert(creator.rank);
-                        fabric_peers.entry(creator.rank).or_default().insert(rank);
-                    }
-                }
+            }
+        }
+        // Resolution found the holder and the creator of every FABRIC import.
+        let mut fabric_peers: BTreeMap<Rank, BTreeSet<Rank>> = BTreeMap::new();
+        for ((holder, _), (_, creator)) in &creators.imported {
+            if holder.rank != creator.rank {
+                fabric_peers
+                    .entry(holder.rank)
+                    .or_default()
+                    .insert(creator.rank);
+                fabric_peers
+                    .entry(creator.rank)
+                    .or_default()
+                    .insert(holder.rank);
             }
         }
         let allocations = topology::validate(
@@ -928,6 +931,8 @@ mod tests {
         .unwrap();
         assert_eq!(topology.imports(process(1, 1)), kinds);
         assert!(topology.imports(process(0, 1)).is_empty());
+        // An import of unknown kind shares its creator's memory like any other.
+        assert_eq!(topology.fabric_peers(1), [0]);
         // Until BeginCheckpoint classifies the imports, the creator holds `X` alone.
         assert!(topology.owners(process(1, 1)).is_empty());
         let topology = Topology::validate(
