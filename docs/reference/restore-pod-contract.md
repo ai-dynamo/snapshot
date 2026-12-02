@@ -270,7 +270,11 @@ it does not expire in practice. Once an attempt exists and one of its Pods
 is scheduled, the formation timeout bounds the wait for the group to form.
 The restore deadline bounds the restore from formation. The workload owner
 bounds the wait until the snapshot exists and the first group Pod is
-scheduled. If that wait expires, the owner deletes the Pods.
+scheduled. If that wait expires, the owner deletes the Pods. While the named
+`PodGroupSnapshot` is missing or being deleted, the Pod waits and the operator
+reports a Normal `SnapshotPending` Event that names the snapshot. The
+operator rechecks after 10 minutes and tries to refresh the Event if the
+snapshot is still unavailable.
 
 The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's

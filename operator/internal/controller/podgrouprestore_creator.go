@@ -44,26 +44,40 @@ type PodGroupRestoreCreator struct {
 	FormationTimeout   time.Duration
 }
 
-// Reconcile checks for an existing attempt in the cache. Only a cache miss
-// needs live reads before creation. Concurrent creates use the same name.
+// Reconcile checks for an existing attempt in the cache. Live reads confirm
+// that a Pod still needs an attempt before creation or a pending Event.
+// Concurrent creates use the same name.
 func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	pod, snapshot, declaration, err := readRestoreInputs(ctx, r.Client, req.NamespacedName)
-	if err != nil || snapshot == nil {
+	if err != nil || pod == nil {
 		return ctrl.Result{}, err
 	}
 
-	key := client.ObjectKey{Namespace: snapshot.Namespace, Name: podGroupRestoreName(snapshot.Name, snapshot.UID, declaration.GroupKey)}
 	existing := &snapshotv1alpha1.PodGroupRestore{}
-	if err := r.Get(ctx, key, existing); !apierrors.IsNotFound(err) {
-		if err == nil {
-			r.warnOnRestoreConflict(pod, existing, snapshot.UID, declaration.MatchLabels)
+	if snapshot != nil && snapshot.DeletionTimestamp.IsZero() {
+		key := client.ObjectKey{Namespace: snapshot.Namespace, Name: podGroupRestoreName(snapshot.Name, snapshot.UID, declaration.GroupKey)}
+		if err := r.Get(ctx, key, existing); !apierrors.IsNotFound(err) {
+			if err == nil {
+				r.warnOnRestoreConflict(pod, existing, snapshot.UID, declaration.MatchLabels)
+			}
+			return ctrl.Result{}, err
 		}
-		return ctrl.Result{}, err
 	}
 
 	pod, snapshot, declaration, err = readRestoreInputs(ctx, r.NonCacheReadClient, req.NamespacedName)
-	if err != nil || snapshot == nil {
+	if err != nil || pod == nil {
 		return ctrl.Result{}, err
+	}
+	if snapshot == nil || !snapshot.DeletionTimestamp.IsZero() {
+		key := client.ObjectKey{Namespace: pod.Namespace, Name: declaration.SnapshotName}
+		suffix := ""
+		if snapshot != nil {
+			suffix = ", which is being deleted"
+		}
+		r.Recorder.Eventf(pod, corev1.EventTypeNormal, podcontract.RestoreReasonSnapshotPending,
+			"Waiting for PodGroupSnapshot %s%s", key, suffix)
+		// Recheck and try to refresh the Event while the Pod waits.
+		return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
 	}
 	restore := r.newRestore(snapshot, declaration)
 	if err := r.Create(ctx, restore); !apierrors.IsAlreadyExists(err) {
@@ -76,8 +90,8 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 	return ctrl.Result{}, nil
 }
 
-// readRestoreInputs reads an unclaimed Pod's declaration and its snapshot.
-// An absent snapshot in the result means there is nothing to create.
+// readRestoreInputs returns a Pod only if it is unclaimed, not terminating,
+// and declares a valid group restore. Its snapshot may be missing or deleting.
 func readRestoreInputs(
 	ctx context.Context, reader client.Reader, key client.ObjectKey,
 ) (*corev1.Pod, *snapshotv1alpha1.PodGroupSnapshot, podcontract.GroupRestoreDeclaration, error) {
@@ -97,10 +111,7 @@ func readRestoreInputs(
 	snapshot := &snapshotv1alpha1.PodGroupSnapshot{}
 	key = client.ObjectKey{Namespace: pod.Namespace, Name: declaration.SnapshotName}
 	if err := reader.Get(ctx, key, snapshot); err != nil {
-		return nil, nil, declaration, client.IgnoreNotFound(err)
-	}
-	if !snapshot.DeletionTimestamp.IsZero() {
-		return nil, nil, declaration, nil
+		return pod, nil, declaration, client.IgnoreNotFound(err)
 	}
 	return pod, snapshot, declaration, nil
 }

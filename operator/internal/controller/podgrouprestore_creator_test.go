@@ -202,8 +202,8 @@ func TestPodGroupRestoreCreatorConcurrent(t *testing.T) {
 	assert.Empty(t, drainEvents(recorder))
 }
 
-// TestPodGroupRestoreCreatorSkips checks that only a live Pod with a valid
-// declaration and a live snapshot can cause creation.
+// TestPodGroupRestoreCreatorSkips checks that invalid or terminating Pods
+// are ignored.
 func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -211,14 +211,6 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 	}{
 		{"malformed", func(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
 			delete(pod.Labels, "member")
-			return []client.Object{pod, snapshot}
-		}},
-		{"missing snapshot", func(pod *corev1.Pod, _ *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
-			return []client.Object{pod}
-		}},
-		{"terminating snapshot", func(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
-			now := metav1.Now()
-			snapshot.DeletionTimestamp = &now
 			return []client.Object{pod, snapshot}
 		}},
 		{"terminating Pod", func(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
@@ -232,10 +224,68 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 			pod, snapshot := declaredRestorePod("a"), pgGroup("a")
 			r, recorder := makeRestoreCreator(tc.change(pod, snapshot)...)
 
-			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
 			require.NoError(t, err)
+			assert.Equal(t, ctrl.Result{}, result)
 			assert.Empty(t, restoreAttempts(t, r))
 			assert.Empty(t, drainEvents(recorder))
+		})
+	}
+}
+
+// TestPodGroupRestoreCreatorReportsUnavailableSnapshot checks the pending
+// diagnostic and confirms that it depends on the live Pod and snapshot.
+func TestPodGroupRestoreCreatorReportsUnavailableSnapshot(t *testing.T) {
+	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
+	deleting := snapshot.DeepCopy()
+	now := metav1.Now()
+	deleting.DeletionTimestamp = &now
+	claimed := pod.DeepCopy()
+	claimed.Annotations[podcontract.RestoreGroupUIDAnnotation] = "existing-attempt"
+	pendingEvent := fmt.Sprintf("Normal SnapshotPending Waiting for PodGroupSnapshot %s/%s", snapshot.Namespace, snapshot.Name)
+
+	for _, tc := range []struct {
+		name         string
+		cached, live []client.Object
+		wantEvent    string
+		wantAttempts int
+	}{
+		{
+			name: "missing snapshot", cached: []client.Object{pod}, live: []client.Object{pod},
+			wantEvent: pendingEvent,
+		},
+		{
+			name: "deleting snapshot", cached: []client.Object{pod, deleting}, live: []client.Object{pod, deleting},
+			wantEvent: pendingEvent + ", which is being deleted",
+		},
+		{
+			name: "snapshot gone after cache read", cached: []client.Object{pod, snapshot}, live: []client.Object{pod},
+			wantEvent: pendingEvent,
+		},
+		{
+			name: "snapshot missing only in cache", cached: []client.Object{pod}, live: []client.Object{pod, snapshot},
+			wantAttempts: 1,
+		},
+		{
+			name: "Pod claimed after cache read", cached: []client.Object{pod}, live: []client.Object{claimed},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, recorder := makeRestoreCreator(tc.cached...)
+			live, _ := makeRestoreCreator(tc.live...)
+			r.NonCacheReadClient = live.Client
+
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
+			require.NoError(t, err)
+			assert.Len(t, restoreAttempts(t, r), tc.wantAttempts)
+			events := drainEvents(recorder)
+			if tc.wantEvent == "" {
+				assert.Equal(t, ctrl.Result{}, result)
+				assert.Empty(t, events)
+			} else {
+				assert.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Minute}, result)
+				assert.Equal(t, []string{tc.wantEvent}, events)
+			}
 		})
 	}
 }
@@ -322,6 +372,7 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 	_, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Empty(t, restoreAttempts(t, r))
+	assert.Len(t, drainEvents(recorder), 1)
 
 	snapshot := pgGroup("a")
 	require.NoError(t, r.Create(ctx, snapshot))
