@@ -127,6 +127,7 @@ gave, such as `Refused` or `MemberFailed`.
 
 - The checkpoint was captured on its own, or by another member of the group
 - The members restore different captures
+- Two members have one IP now, or had one at checkpoint, and the checkpoint kept TCP connections (`both have the IP`). `hostNetwork` Pods on one node share the node's IP, and the restore tells the members apart by their IPs. Schedule the restore Pods so that no two `hostNetwork` members are on one node
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 
