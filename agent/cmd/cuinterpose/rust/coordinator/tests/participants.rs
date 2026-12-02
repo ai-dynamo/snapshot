@@ -309,9 +309,10 @@ impl Harness {
         let (connection, _) = listener.accept().unwrap();
         connection.set_read_timeout(Some(timeout)).unwrap();
         connection.set_write_timeout(Some(timeout)).unwrap();
-        let (request, _): (Request, _) = protocol::receive(&connection).unwrap();
-        // Request has no PartialEq, and its derived Debug output shows every field.
-        assert_eq!(format!("{request:?}"), format!("{expected:?}"));
+        let (request, descriptor): (Request, _) = protocol::receive(&connection).unwrap();
+        assert_eq!(request, expected);
+        // The coordinator passes no descriptor with any request.
+        assert!(descriptor.is_none(), "{expected:?} came with a descriptor");
         connection
     }
 
