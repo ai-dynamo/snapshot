@@ -781,6 +781,28 @@ func TestEndingGroupDestinationWaitsForARestartingContainer(t *testing.T) {
 	assert.Contains(t, nodeRuntime.resolvedContainerIDs, "replacement")
 }
 
+// TestGroupRestoreWhenCoordinatorRefusedSession covers admission to a
+// session the coordinator ended before the agent connected.
+func TestGroupRestoreWhenCoordinatorRefusedSession(t *testing.T) {
+	rg := newRestoreGroup(t)
+	srv := ensureSession(t, restoreGroupUID, captureMemberIDs, refuseTwoMemberSession)
+	executor := &memberRestore{}
+	w, k, _ := groupRestoreController(t, srv, rg, executor.fn)
+	executor.w = func() *NodeController { return w }
+
+	assert.False(t, serveTarget(t, w, rg.pods[0]))
+	waitForLeaving(t, w)
+
+	name := rg.pods[0].Name
+	failed := podCondition(t, w, name, podcontract.GroupRestoreFailedCondition)
+	require.NotNil(t, failed)
+	assert.Equal(t, corev1.ConditionTrue, failed.Status)
+	assert.Equal(t, session.ReasonRefused, failed.Reason)
+	assert.Contains(t, failed.Message, "publish the admission")
+	assert.Nil(t, podCondition(t, w, name, podcontract.RestoreStartedCondition))
+	assert.Empty(t, k.list())
+}
+
 func TestGroupRestoreReasons(t *testing.T) {
 	t.Run("a member that fails because the attempt ended reports the attempt's reason", func(t *testing.T) {
 		rg := newRestoreGroup(t)

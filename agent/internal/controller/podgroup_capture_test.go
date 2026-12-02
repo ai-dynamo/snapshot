@@ -168,15 +168,22 @@ func groupCaptureController(t *testing.T, srv *coordinatortest.Coordinator, g *c
 
 // ensureSession starts a coordinator holding the session of an attempt of the
 // members, in rank order.
-func ensureSession(t *testing.T, uid types.UID, members []string) *coordinatortest.Coordinator {
+func ensureSession(t *testing.T, uid types.UID, members []string, modify ...func(*server.Config)) *coordinatortest.Coordinator {
 	t.Helper()
-	srv := coordinatortest.Start(t)
+	srv := coordinatortest.Start(t, modify...)
 	spec := server.Spec{UID: uid, Deadline: time.Now().Add(time.Hour)}
 	for rank, id := range members {
 		spec.Members = append(spec.Members, session.Member{ID: id, Rank: rank})
 	}
 	require.NoError(t, srv.Ensure(within(t), spec))
 	return srv
+}
+
+// refuseTwoMemberSession leaves room for one member and the shared library
+// bucket. A two-member session exceeds the total budget.
+func refuseTwoMemberSession(cfg *server.Config) {
+	cfg.MemberBytes = 32 << 20
+	cfg.MaxBytes = 64 << 20
 }
 
 func within(t *testing.T) context.Context {
@@ -489,6 +496,28 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 		assert.NotContains(t, getPod(t, w, "inference", g.pods[i].Name).Labels, snapshotv1alpha1.CaptureEligibleLabel)
 	}
 	assert.Empty(t, k.list(), "no source is touched")
+}
+
+// TestGroupCheckpointWhenCoordinatorRefusedSession covers admission to a
+// session the coordinator ended before the agent connected.
+func TestGroupCheckpointWhenCoordinatorRefusedSession(t *testing.T) {
+	g := newCaptureGroup()
+	srv := ensureSession(t, captureGroupUID, captureMemberIDs, refuseTwoMemberSession)
+	executor := &memberCheckpoint{t: t}
+	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+	executor.w = func() *NodeController { return w }
+
+	require.NoError(t, w.reconcileCapture(within(t), g.contents[0].Name))
+	waitForLeaving(t, w)
+
+	got := getContent(t, w, g.contents[0].Name)
+	failed := condition(got, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, metav1.ConditionTrue, failed.Status)
+	assert.Equal(t, session.ReasonRefused, failed.Reason)
+	assert.Contains(t, failed.Message, "publish the admission")
+	assert.Nil(t, condition(got, snapshotv1alpha1.PodSnapshotConditionStarted))
+	assert.Empty(t, k.list())
 }
 
 func TestGroupCheckpointAfterARestart(t *testing.T) {
