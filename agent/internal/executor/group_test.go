@@ -6,6 +6,7 @@ package executor
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -1002,6 +1003,50 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			require.NoError(t, (<-peerEnded).err)
 		})
 	}
+}
+
+// nsrestore reports a cuInterpose coordinator that failed after the native CUDA
+// restore, while the application still waits for restore-complete. The restore
+// fails with the coordinator's error and returns no restored process, so its
+// caller has nothing to signal restore-complete for, and the attempt fails
+// before any member arrives at release.
+func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer,
+		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+	socket := serveCheckpointStaging(t, t.TempDir())
+	// What nsrestore writes to its stdout when the in-namespace restore fails.
+	reported := failStep(StepRestoreCUDA, errors.New("restore cuinterpose: cuinterpose coordinator: "+
+		"exit status 3: rank 0 could not import the memory of rank 1"))
+	stdout, err := json.Marshal(RestoreInNamespaceResult{Error: reported.Error(), Step: string(StepOf(reported))})
+	require.NoError(t, err)
+	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
+		nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+	) (*RestoreInNamespaceResult, error) {
+		return nil, nsrestoreOutputOf(t, string(stdout), "").failure(exitStatusError(t, "exit 1"), nil)
+	}
+	validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+		t.Error("the restore went on past nsrestore")
+		return nil
+	}
+	steps := make(chan string, 8)
+	req := RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+	}
+	restored, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: steps})
+
+	assert.Equal(t, StepRestoreCUDA, StepOf(err), "%v", err)
+	require.EqualError(t, err, reported.Error())
+	assert.Equal(t, RestoreResult{}, restored, "the restore returned a process to signal restore-complete for")
+	outcome := <-peerEnded
+	assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed}, "the peer passed release")
+	assert.Equal(t, []string{"unmount staging", "unmount bundle"}, received(steps))
 }
 
 func TestRestoreRefusesAPodGroupMembersArtifactOnItsOwn(t *testing.T) {
