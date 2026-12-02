@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -18,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -695,6 +697,7 @@ func podLabelPatchBase(pod *corev1.Pod) *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: pod.Namespace,
 		Name:      pod.Name,
+		UID:       pod.UID,
 		Labels:    maps.Clone(pod.Labels),
 	}}
 }
@@ -720,10 +723,15 @@ func (w *NodeController) removeCaptureEligibleLabel(ctx context.Context, pod *co
 	if _, ok := pod.Labels[snapshotv1alpha1.CaptureEligibleLabel]; !ok {
 		return
 	}
-	base := podLabelPatchBase(pod)
-	updated := base.DeepCopy()
-	delete(updated.Labels, snapshotv1alpha1.CaptureEligibleLabel)
-	if err := w.client.Patch(ctx, updated, client.MergeFrom(base)); err != nil {
+	// Carry the UID in the patch itself so a replacement cannot lose its label.
+	body, err := json.Marshal(map[string]map[string]any{"metadata": {
+		"uid":    pod.UID,
+		"labels": map[string]any{snapshotv1alpha1.CaptureEligibleLabel: nil},
+	}})
+	if err == nil {
+		err = w.client.Patch(ctx, podLabelPatchBase(pod), client.RawPatch(ktypes.MergePatchType, body))
+	}
+	if err != nil {
 		logr.FromContextOrDiscard(ctx).Error(err, "Failed to remove capture-eligible label", "pod", pod.Name)
 	}
 }
