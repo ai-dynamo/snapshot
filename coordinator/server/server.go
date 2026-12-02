@@ -161,13 +161,13 @@ type Config struct {
 	// names a fixed one.
 	StoreDir string
 
-	// Clock times deadlines and grace periods. It defaults to the real clock.
+	// Clock times deadlines, grace periods and logs for waiting barriers. It defaults to the real clock.
 	Clock clock.WithDelayedExecution
 
 	// Log receives the server's life, sessions opening and ending, members
-	// refused, disconnected, and failed, and the embedded server's own log. It
-	// is never given a key, a value, a barrier name, or a token. The zero
-	// Logger discards everything.
+	// refused, disconnected, and failed, and the embedded server's own log.
+	// A waiting-barrier log names the barrier. No log includes a key, value,
+	// or token. The zero Logger discards everything.
 	Log logr.Logger
 }
 

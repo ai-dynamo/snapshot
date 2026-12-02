@@ -178,18 +178,19 @@ func TestNoMonitoringPort(t *testing.T) {
 	assert.Zero(t, varz.HTTPSPort)
 }
 
-// TestLogsHoldNoSecrets drives a session, and a refused publish the server
-// logs, then checks that no log line holds a key, a value, a barrier name, or
-// a token.
+// TestLogsHoldNoSecrets checks that logs omit keys, values and tokens,
+// and that only the waiting-barrier log names a barrier.
 func TestLogsHoldNoSecrets(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
 	spec := h.ensure(2)
 	members := h.connectAll(spec)
 	require.NoError(t, members[0].insert(ctx, session.NamespaceSnapshot, "secret-key", []byte("secret-value")))
-	for _, m := range members {
-		require.NoError(t, m.arrive(ctx, "secret-barrier"))
-	}
+	require.NoError(t, members[0].arrive(ctx, "secret-barrier"))
+	h.clock.Await(t, barrierLogInterval)
+	h.clock.Step(barrierLogInterval)
+	h.awaitLog(spec, "Waiting for members at a barrier", time.Second)
+	require.NoError(t, members[1].arrive(ctx, "secret-barrier"))
 	watchUntil(t, members[1].control, session.BarrierKey("secret-barrier", "*"),
 		func(present map[string]bool) bool { return len(present) == len(members) })
 	nc, violations := h.raw(spec, 0)
@@ -203,8 +204,11 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	lines := h.logs.all()
 	require.True(t, slicesContain(lines, "Publish Violation"), "the refused publish must be logged")
 	for _, line := range lines {
-		for _, secret := range []string{"secret", agentToken, h.srv.token} {
+		for _, secret := range []string{"secret-key", "secret-value", agentToken, h.srv.token} {
 			assert.NotContains(t, line, secret)
+		}
+		if !strings.Contains(line, "Waiting for members at a barrier") {
+			assert.NotContains(t, line, "secret-barrier")
 		}
 	}
 }

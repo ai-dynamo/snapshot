@@ -361,7 +361,7 @@ func (s *Server) deleteBuckets(ctx context.Context, spec Spec) error {
 	return errors.Join(errs...)
 }
 
-// follow watches an attempt's departures and its end for as long as the
+// follow watches an attempt's departures, barriers and end for as long as the
 // session's life lasts, while ctx bounds only starting the first watch. Once
 // every member has left, it closes the session; once the session has ended,
 // however it ended, it records the outcome and ends the session's life. A
@@ -379,7 +379,7 @@ func (s *Server) follow(ctx context.Context, a *attempt) error {
 		defer s.wg.Done()
 		left := make(map[string]bool, len(a.members))
 		for w != nil {
-			if s.track(a, w, left) {
+			if s.track(a, w.Updates(), left) {
 				a.cancel()
 			}
 			stop()
@@ -389,39 +389,99 @@ func (s *Server) follow(ctx context.Context, a *attempt) error {
 	return nil
 }
 
-// track passes the departures and the end a watch delivers to the session,
-// until the session has ended, which it reports, or the watch stops. left
-// holds the members that have left, across watches, so a watch that delivers
-// the departures again closes the session once only.
-func (s *Server) track(a *attempt, w jetstream.KeyWatcher, left map[string]bool) bool {
-	leftPrefix := session.LeftKey("")
-	for e := range w.Updates() {
-		if e == nil || e.Operation() != jetstream.KeyValuePut {
+// track follows departures, barrier arrivals, and the end until the watch
+// stops or the session ends. Departures stay recorded across watches. Barrier
+// arrivals are rebuilt on each watch before any waiting barriers are logged.
+func (s *Server) track(a *attempt, updates <-chan jetstream.KeyValueEntry, left map[string]bool) bool {
+	arrivals := make(barrierArrivals)
+	var caughtUp bool
+	var timer clock.Timer
+	var tick <-chan time.Time
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		select {
+		case <-a.life.Done():
+			return false
+		case <-tick:
+			timer, tick = nil, nil
+			// Account for arrivals and the end that are already queued.
+			for range len(updates) {
+				if e := <-updates; e != nil && s.trackControlKey(a, e, left, arrivals) {
+					return true
+				}
+			}
+			s.mu.Lock()
+			ended := a.ended
+			s.mu.Unlock()
+			if ended {
+				return true
+			}
+			if a.life.Err() != nil {
+				return false
+			}
+			s.logWaitingBarriers(a, arrivals)
+		case e, ok := <-updates:
+			switch {
+			case !ok:
+				return false
+			case e == nil:
+				caughtUp = true
+			default:
+				if s.trackControlKey(a, e, left, arrivals) {
+					return true
+				}
+			}
+		}
+		if !caughtUp {
 			continue
 		}
-		if e.Key() == session.KeyEnded {
-			s.end(a, e.Value())
-			return true
+		waiting := arrivals.waiting(len(a.members))
+		switch {
+		case waiting && timer == nil:
+			timer = s.cfg.Clock.NewTimer(barrierLogInterval)
+			tick = timer.C()
+		case !waiting && timer != nil:
+			timer.Stop()
+			timer, tick = nil, nil
 		}
-		member := strings.TrimPrefix(e.Key(), leftPrefix)
-		if !a.has(member) || left[member] {
-			continue
-		}
+	}
+}
+
+// trackControlKey records one watch entry and reports whether the session ended.
+func (s *Server) trackControlKey(
+	a *attempt, entry jetstream.KeyValueEntry, left map[string]bool, arrivals barrierArrivals,
+) bool {
+	key := entry.Key()
+	present := entry.Operation() == jetstream.KeyValuePut
+	member, departure := strings.CutPrefix(key, session.LeftKey(""))
+	switch {
+	case key == session.KeyEnded && present:
+		s.end(a, entry.Value())
+		return true
+	case departure && present && a.has(member) && !left[member]:
 		left[member] = true
 		if len(left) == len(a.members) {
 			s.recordEnd(a, nil, always)
 		}
+	case !departure && key != session.KeyEnded:
+		arrivals.record(a, key, present)
 	}
 	return false
 }
 
-// watch starts watching a session's departures and its end. The watch lasts
+// watch starts watching a session's departures, barriers and end. The watch lasts
 // until stop, or until the session's life ends, while ctx bounds only its
 // creation. stop ends the watch and drains it.
 func (s *Server) watch(ctx context.Context, a *attempt) (jetstream.KeyWatcher, func(), error) {
 	life, cancel := context.WithCancel(a.life)
 	bounded := context.AfterFunc(ctx, cancel)
-	w, err := a.control.WatchFiltered(life, []string{session.LeftKey("*"), session.KeyEnded})
+	w, err := a.control.WatchFiltered(life, []string{
+		session.LeftKey("*"), session.BarrierKey("*", "*"), session.KeyEnded,
+	})
 	if !bounded() {
 		err = ctx.Err()
 	}
