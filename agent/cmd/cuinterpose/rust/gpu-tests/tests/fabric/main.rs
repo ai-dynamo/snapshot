@@ -11,7 +11,7 @@
 use cuinterpose_gpu_tests::process::{self, channel, pid, spawn};
 use cuinterpose_gpu_tests::sys::{
     self, CUdevice_attribute, CUmemAllocationHandleType, CUmemAllocationProp,
-    CUmemGenericAllocationHandle, CUmulticastObjectProp,
+    CUmemGenericAllocationHandle, CUmulticastObjectProp, CUresult,
 };
 use cuinterpose_gpu_tests::{cu, cuda, shim};
 use cuinterpose_protocol::{FABRIC_HANDLE_BYTES, FabricKind, Record};
@@ -353,6 +353,97 @@ fn renumbered_importer() {
     expect("stop");
     cuda::unmap(address, size);
     cu!(cuMemRelease(memory));
+}
+
+#[test]
+fn memory_imported_from_another_process_backs_a_multicast_object() {
+    match process::role().as_deref() {
+        Some("creator") => return backing_creator(),
+        Some("importer") => return backing_importer(),
+        _ => {}
+    }
+    require_fabric();
+    let creator = spawn("creator");
+    let importer = spawn("importer");
+    importer.send(&creator.recv::<[(Vec<u8>, usize); 2]>());
+    // CUDA decides whether an import can back a multicast object. The shim passes the
+    // call on and takes the driver's answer, so the test holds for either one.
+    let accepted = importer.recv::<bool>();
+    println!("cuMulticastBindMem accepted a FABRIC import as backing: {accepted}");
+    if accepted {
+        shim::checkpoint(&[creator.pid(), importer.pid()], true);
+        importer.command(&"restored");
+    }
+    for child in [importer, creator] {
+        child.send(&"stop");
+        child.wait();
+    }
+}
+
+/// Creates a FABRIC multicast object and the FABRIC memory that backs it on GPU 0, and
+/// leaves every multicast call to the importer.
+fn backing_creator() {
+    cu!(cuInit(0));
+    cuda::make_primary_current(0);
+    let (group, size) = multicast_group();
+    let (memory, address, _) = cuda::create_mapped(&memory_properties(0), Some(size));
+    cu!(cuMemsetD32_v2(address, MEMBER_VALUES[0], size / 4));
+    cu!(cuCtxSynchronize());
+    channel().send(&[(export(group), size), (export(memory), size)]);
+    expect("stop");
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(memory));
+    cu!(cuMemRelease(group));
+}
+
+/// Imports the multicast object and the creator's memory, adds both GPUs, and binds
+/// the import on GPU 0 and a member of its own on GPU 1.
+fn backing_importer() {
+    cu!(cuInit(0));
+    cuda::make_primary_current(1);
+    let [(bytes, size), (member_bytes, _)] = channel().recv::<[(Vec<u8>, usize); 2]>();
+    let group = import(&bytes);
+    let imported = import(&member_bytes);
+    for device in [0, 1] {
+        cu!(cuMulticastAddDevice(group, device));
+    }
+    let member = member(1, size, MEMBER_VALUES[1]);
+    cu!(cuMulticastBindMem_v2(group, 1, 0, member, 0, size, 0));
+    // A V1 binding takes its device from the member, which CUDA reports on GPU 0.
+    let status = unsafe { sys::cuMulticastBindMem(group, 0, imported, 0, size, 0) };
+    let accepted = status == CUresult::CUDA_SUCCESS;
+    let mut kinds = import_kinds();
+    kinds.sort();
+    if !accepted {
+        // The driver refused the call, so the shim learned nothing about the import.
+        assert_eq!(kinds, [None, Some(FabricKind::Multicast)], "{status:?}");
+        channel().send(&accepted);
+        expect("stop");
+        cu!(cuMulticastUnbind(group, 1, 0, size));
+        cu!(cuMemRelease(member));
+        cu!(cuMemRelease(imported));
+        cu!(cuMemRelease(group));
+        return;
+    }
+    assert_eq!(
+        kinds,
+        [Some(FabricKind::Memory), Some(FabricKind::Multicast)]
+    );
+    let address = cuda::map(group, size, cuda::device(1));
+    let sum = MEMBER_VALUES.iter().sum();
+    assert_eq!(cuda::multimem_sum(address), sum);
+    channel().send(&accepted);
+    expect("restored");
+    assert_eq!(cuda::multimem_sum(address), sum);
+    channel().send(&"ok");
+    expect("stop");
+    for device in [0, 1] {
+        cu!(cuMulticastUnbind(group, device, 0, size));
+    }
+    cuda::unmap(address, size);
+    cu!(cuMemRelease(member));
+    cu!(cuMemRelease(imported));
+    cu!(cuMemRelease(group));
 }
 
 #[test]
