@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -91,6 +92,24 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 		pod.Status.ContainerStatuses[0].ContainerID = "containerd://live-" + pod.Name
 	}
 	require.Equal(t, formed.UID, liveRestore.UID)
+	require.Len(t, formed.Status.Members, len(livePods))
+
+	checkPins := func(members []snapshotv1alpha1.PodGroupRestoreMemberStatus) {
+		t.Helper()
+		require.Len(t, members, len(livePods))
+		for i, member := range members {
+			pod := livePods[i]
+			assert.Equal(t, formed.Status.Members[i].ID, member.ID)
+			assert.Equal(t, snapshotv1alpha1.ObjectIdentity{Name: pod.Name, UID: pod.UID}, member.Pod)
+			assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, member.Phase)
+			assert.Equal(t, pod.Spec.NodeName, member.NodeName)
+			assert.Equal(t, pod.Status.PodIP, member.TargetPodIP)
+			assert.Equal(t, []snapshotv1alpha1.PodGroupRestoreContainerStatus{{
+				Name: "main", ContainerID: pod.Status.ContainerStatuses[0].ContainerID,
+			}}, member.Containers)
+		}
+	}
+
 	live, _ := registrationReconciler(liveObjects...)
 	r.NonCacheReadClient = live.Client
 	patches := 0
@@ -100,19 +119,17 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 		) error {
 			patches++
 			assert.Equal(t, "status", subresource)
-			for i, member := range obj.(*snapshotv1alpha1.PodGroupRestore).Status.Members {
-				assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, member.Phase)
-				assert.Equal(t, livePods[i].Spec.NodeName, member.NodeName)
-				assert.Equal(t, livePods[i].Status.PodIP, member.TargetPodIP)
-				assert.Equal(t, []snapshotv1alpha1.PodGroupRestoreContainerStatus{{
-					Name: "main", ContainerID: livePods[i].Status.ContainerStatuses[0].ContainerID,
-				}}, member.Containers)
-			}
+			data, err := patch.Data(obj)
+			require.NoError(t, err)
+			var write snapshotv1alpha1.PodGroupRestore
+			require.NoError(t, json.Unmarshal(data, &write))
+			checkPins(write.Status.Members)
 			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
 		},
 	})
 	pinned := reconcileRegistration(t, r, formed)
 	require.Equal(t, 1, patches)
+	checkPins(pinned.Status.Members)
 	assert.Equal(t, formed.Status.FormedTime, pinned.Status.FormedTime)
 	cond := meta.FindStatusCondition(pinned.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	require.NotNil(t, cond)
