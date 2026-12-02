@@ -151,13 +151,20 @@ reason.
 - The restore Pod's IP, or a Pod IP the checkpoint recorded, is not IPv4 (`is not an IPv4 address` or `maps IPv4 addresses only`), which a pod group needs
 - Two members had one Pod IP at capture, or have one now, or the checkpoint records a Pod IP that does not parse. The message names the IPs
 - The agent keeps TCP connections (`tcpEstablished`), and the node's kernel lacks nf_tables or the agent cannot use it in the restore Pod's network namespace (`can hold connections`). The agent checks this for every pod group restore while `tcpEstablished` is on, even when the checkpoint kept no connection to another member
-- Members linked by GPU memory they shared over NVLink at checkpoint, directly or through other members, are not on GPUs in one NVLink clique, or one of their GPUs is not ready on its NVLink fabric (`must be restored onto GPUs in one NVLink clique`). Separate sets of members, which share no memory with each other directly or through other members, may be in different cliques. The message names the rank, the GPU, and the clique, cluster, or state that differs. Compare `nvidia-smi --query-gpu=uuid,fabric.state,fabric.status,fabric.clusterUuid,fabric.cliqueId --format=csv` on the restore Pods' nodes
+- The message contains `must be restored onto GPUs in one NVLink clique:` and then names a rank, one of its GPUs, and what differs: the GPU's clique or cluster and the GPU of another rank that it differs from, or the state and status of a GPU that is not ready on its NVLink fabric. Members linked by GPU memory they shared over NVLink at checkpoint, directly or through other members, must be restored onto ready GPUs in one NVLink clique of one cluster. Separate sets of members, which share no memory with each other directly or through other members, may be in different cliques. Compare the GPUs of the restore Pods' nodes with the `nvidia-smi` command below, and move the named member to a node in the other members' clique
 - Another member refused first (`Refused`). Its own restore Pod carries the original error, as shown below
 - A member never arrived, so the attempt's deadline passed (`DeadlineExceeded`)
 - The restore Pod sets `hostNetwork`, and its checkpoint kept TCP connections (`a pod group does not keep the TCP connections of a hostNetwork Pod`). Run the restore Pod on the Pod network, without `hostNetwork`
 
 ```bash
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.podIP}'
+```
+
+To see where a node's GPUs are in their NVLink fabric, run on that node, or in
+its agent's container:
+
+```bash
+nvidia-smi --query-gpu=uuid,fabric.state,fabric.status,fabric.clusterUuid,fabric.cliqueId --format=csv
 ```
 
 To find the member that refused first, read the `nvidia.com/Restored` message
