@@ -368,10 +368,10 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
 }
 
 // podGroupMemberPodSnapshotName is the name of a member's PodSnapshot:
-// <group>-<member id>. The group's name and the member's ID are each at most
-// 63 characters, so the name is always valid.
+// <group>.<member ID>. The last dot separates the group from the member
+// because member IDs are DNS labels.
 func podGroupMemberPodSnapshotName(group *snapshotv1alpha1.PodGroupSnapshot, member *snapshotv1alpha1.PodGroupSnapshotMember) string {
-	return group.Name + "-" + member.ID
+	return group.Name + "." + member.ID
 }
 
 // buildMemberPodSnapshot builds the PodSnapshot of the member at rank. It

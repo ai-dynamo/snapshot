@@ -196,7 +196,7 @@ func pgReport(t *testing.T, r *PodGroupSnapshotReconciler, id string, contentCon
 	t.Helper()
 	ctx := context.Background()
 	snap := &snapshotv1alpha1.PodSnapshot{}
-	require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: pgNamespace, Name: "group-" + id}, snap))
+	require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: pgNamespace, Name: "group." + id}, snap))
 
 	content := &snapshotv1alpha1.PodSnapshotContent{}
 	err := r.Get(ctx, types.NamespacedName{Name: "content-" + id}, content)
@@ -234,6 +234,30 @@ func TestPodGroupSnapshotReconciler_AddsFinalizerFirst(t *testing.T) {
 	assert.Empty(t, listMemberPodSnapshots(t, r), "the finalizer pass creates nothing")
 }
 
+// TestPodGroupSnapshotReconciler_CreatesMembersWithDistinctNames checks
+// that two independent groups can use IDs that share a name suffix.
+func TestPodGroupSnapshotReconciler_CreatesMembersWithDistinctNames(t *testing.T) {
+	first := pgGroup("c")
+	first.Name, first.UID = "a-b", "first-group"
+	second := pgGroup("b-c")
+	second.Name, second.UID = "a", "second-group"
+	r, _ := makePodGroupReconciler(t, append(pgReadyCluster("c", "b-c"), first, second)...)
+
+	for _, tc := range []struct {
+		group *snapshotv1alpha1.PodGroupSnapshot
+		child string
+	}{
+		{first, "a-b.c"},
+		{second, "a.b-c"},
+	} {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(tc.group)})
+		require.NoError(t, err)
+		child := &snapshotv1alpha1.PodSnapshot{}
+		require.NoError(t, r.Get(t.Context(), client.ObjectKey{Namespace: pgNamespace, Name: tc.child}, child))
+		assert.True(t, metav1.IsControlledBy(child, tc.group))
+	}
+}
+
 func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testing.T) {
 	group := pgGroup("head", "worker")
 	group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
@@ -251,7 +275,7 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 	snaps := listMemberPodSnapshots(t, r)
 	require.Len(t, snaps, 2)
 	byName := map[string]snapshotv1alpha1.PodSnapshot{snaps[0].Name: snaps[0], snaps[1].Name: snaps[1]}
-	head, worker := byName["group-head"], byName["group-worker"]
+	head, worker := byName["group.head"], byName["group.worker"]
 	for _, snap := range []snapshotv1alpha1.PodSnapshot{head, worker} {
 		require.NotEmpty(t, snap.Name)
 		assert.True(t, metav1.IsControlledBy(&snap, group), snap.Name)
@@ -295,8 +319,8 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, m.Phase, m.ID)
 		assert.Equal(t, int32(i), m.Rank, m.ID)
 		require.NotNil(t, m.PodSnapshot, m.ID)
-		assert.Equal(t, "group-"+m.ID, m.PodSnapshot.Name)
-		assert.Equal(t, types.UID("group-"+m.ID+"-uid"), m.PodSnapshot.UID)
+		assert.Equal(t, "group."+m.ID, m.PodSnapshot.Name)
+		assert.Equal(t, types.UID("group."+m.ID+"-uid"), m.PodSnapshot.UID)
 	}
 	assert.Equal(t, "node-1", got.Status.Members[0].SourcePod.NodeName)
 	assert.Equal(t, "node-2", got.Status.Members[1].SourcePod.NodeName)
@@ -341,7 +365,7 @@ func TestPodGroupSnapshotReconciler_RefusesAnEndedSourcePod(t *testing.T) {
 
 func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) {
 	otherSnap := func() *snapshotv1alpha1.PodSnapshot {
-		return &snapshotv1alpha1.PodSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "group-b", Namespace: pgNamespace, UID: "other"}}
+		return &snapshotv1alpha1.PodSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "group.b", Namespace: pgNamespace, UID: "other"}}
 	}
 	for _, tc := range []struct {
 		name       string
@@ -382,7 +406,7 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 				return []client.Object{otherSnap()}
 			},
 			wantReason: snapshotv1alpha1.PodGroupReasonRefused,
-			wantInMsg:  `member "b": PodSnapshot "group-b" already exists and does not belong to this PodGroupSnapshot`,
+			wantInMsg:  `member "b": PodSnapshot "group.b" already exists and does not belong to this PodGroupSnapshot`,
 		},
 		{
 			name: "a name collision with a PodSnapshot another PodGroupSnapshot controls",
@@ -390,11 +414,11 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 				other := group.DeepCopy()
 				other.Name, other.UID = "other", "other-uid"
 				snap := pgMemberSnapshot(other, 1)
-				snap.Name = "group-b"
+				snap.Name = "group.b"
 				return []client.Object{snap}
 			},
 			wantReason: snapshotv1alpha1.PodGroupReasonRefused,
-			wantInMsg:  `PodSnapshot "group-b" already exists`,
+			wantInMsg:  `PodSnapshot "group.b" already exists`,
 		},
 		{
 			name: "group metadata sets the SnapshotJob label",
@@ -604,7 +628,7 @@ func TestPodGroupSnapshotReconciler_WaitsForAPreviousIncarnation(t *testing.T) {
 	admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
 	require.NotNil(t, admitted)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup, admitted.Reason)
-	assert.Equal(t, `member "b": PodSnapshot "group-b" of an earlier PodGroupSnapshot "group" (uid "previous-group-uid") is being deleted`,
+	assert.Equal(t, `member "b": PodSnapshot "group.b" of an earlier PodGroupSnapshot "group" (uid "previous-group-uid") is being deleted`,
 		admitted.Message)
 	assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
 	assert.Empty(t, drainEvents(recorder))
@@ -681,7 +705,7 @@ func TestPodGroupSnapshotReconciler_RestartMidwayCreatesTheRest(t *testing.T) {
 	for _, snap := range listMemberPodSnapshots(t, r) {
 		pins[snap.Name] = snap.Spec.Source.PodRef.UID
 	}
-	assert.Equal(t, map[string]types.UID{"group-a": "pod-uid-a", "group-b": "pod-uid-b", "group-c": "pod-uid-c"}, pins)
+	assert.Equal(t, map[string]types.UID{"group.a": "pod-uid-a", "group.b": "pod-uid-b", "group.c": "pod-uid-c"}, pins)
 	got := getGroup(t, r)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhasePending, got.Status.Members[1].Phase)
 	assert.Nil(t, got.Status.Members[1].PodSnapshot)
@@ -719,10 +743,10 @@ func TestPodGroupSnapshotReconciler_NeverRefusesAGroupWhoseMemberWorkExists(t *t
 		assert.NotEqual(t, snapshotv1alpha1.CheckpointPhaseFailed, m.Phase, m.ID)
 	}
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, got.Status.Members[0].Phase)
-	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: "group-a", UID: "group-a-uid"}, got.Status.Members[0].PodSnapshot)
+	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: "group.a", UID: "group-a-uid"}, got.Status.Members[0].PodSnapshot)
 	snaps := listMemberPodSnapshots(t, r)
 	require.Len(t, snaps, 1, "member a's PodSnapshot is the API server's; only member b's is created")
-	assert.Equal(t, "group-b", snaps[0].Name)
+	assert.Equal(t, "group.b", snaps[0].Name)
 	assert.Empty(t, drainEvents(recorder))
 
 	// The cache catches up: nothing changes.
@@ -731,7 +755,7 @@ func TestPodGroupSnapshotReconciler_NeverRefusesAGroupWhoseMemberWorkExists(t *t
 	got = getGroup(t, r)
 	assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, got.Status.Members[0].Phase)
-	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: "group-a", UID: "group-a-uid"}, got.Status.Members[0].PodSnapshot)
+	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: "group.a", UID: "group-a-uid"}, got.Status.Members[0].PodSnapshot)
 	assert.Len(t, listMemberPodSnapshots(t, r), 2)
 }
 
@@ -806,13 +830,13 @@ func TestPodGroupSnapshotReconciler_DeletedPodSnapshotFailsItsMember(t *testing.
 	require.Len(t, listMemberPodSnapshots(t, r), 2)
 	ctx := context.Background()
 	memberB := &snapshotv1alpha1.PodSnapshot{}
-	require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: pgNamespace, Name: "group-b"}, memberB))
+	require.NoError(t, r.Get(ctx, types.NamespacedName{Namespace: pgNamespace, Name: "group.b"}, memberB))
 
 	t.Run("a cache miss alone changes nothing", func(t *testing.T) {
 		live := r.Client
 		r.Client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok && key.Name == "group-b" {
+				if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok && key.Name == "group.b" {
 					return apierrors.NewNotFound(snapshotv1alpha1.GroupVersion.WithResource("podsnapshots").GroupResource(), key.Name)
 				}
 				return c.Get(ctx, key, obj, opts...)
@@ -829,11 +853,11 @@ func TestPodGroupSnapshotReconciler_DeletedPodSnapshotFailsItsMember(t *testing.
 
 	snaps := listMemberPodSnapshots(t, r)
 	require.Len(t, snaps, 1, "a member is never recreated")
-	assert.Equal(t, "group-a", snaps[0].Name)
+	assert.Equal(t, "group.a", snaps[0].Name)
 	got := getGroup(t, r)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[1].Phase)
 	assert.Equal(t, snapshotv1alpha1.ReasonPodSnapshotDeleted, got.Status.Members[1].Reason)
-	assert.Equal(t, `PodSnapshot "group-b" was deleted before the member was checkpointed`, got.Status.Members[1].Message)
+	assert.Equal(t, `PodSnapshot "group.b" was deleted before the member was checkpointed`, got.Status.Members[1].Message)
 	assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed),
 		"the operator does not fail the group: member a's agent reports, or the deadline ends it")
 	assert.Positive(t, res.RequeueAfter, "the deadline still applies")
@@ -1282,7 +1306,7 @@ func TestPodGroupSnapshotReconciler_Deletion(t *testing.T) {
 		ctx := context.Background()
 		deleteMember := func(id string) {
 			require.NoError(t, r.Delete(ctx, &snapshotv1alpha1.PodSnapshot{
-				ObjectMeta: metav1.ObjectMeta{Name: "group-" + id, Namespace: pgNamespace},
+				ObjectMeta: metav1.ObjectMeta{Name: "group." + id, Namespace: pgNamespace},
 			}))
 		}
 		deleteMember("a")
@@ -1294,7 +1318,7 @@ func TestPodGroupSnapshotReconciler_Deletion(t *testing.T) {
 		require.NotNil(t, cond)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, cond.Reason)
 		assert.Equal(t, `member "a" (rank 0) failed with PodSnapshotDeleted: `+
-			`PodSnapshot "group-a" was deleted before the member was checkpointed`, cond.Message)
+			`PodSnapshot "group.a" was deleted before the member was checkpointed`, cond.Message)
 		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointing, got.Status.Members[1].Phase)
 		assert.Equal(t, []string{"Warning MemberFailed " + cond.Message}, drainEvents(recorder))
 
@@ -1342,7 +1366,7 @@ func TestPodGroupSnapshotReconciler_PinsSourcesFromLiveAdmission(t *testing.T) {
 	for _, snap := range listMemberPodSnapshots(t, r) {
 		pins[snap.Name] = snap.Spec.Source.PodRef.UID
 	}
-	assert.Equal(t, map[string]types.UID{"group-a": replacement.UID, "group-b": "pod-uid-b"}, pins)
+	assert.Equal(t, map[string]types.UID{"group.a": replacement.UID, "group.b": "pod-uid-b"}, pins)
 	assert.Empty(t, getGroup(t, r).Spec.Members[0].Source.PodRef.UID, "the pin is on the child")
 }
 
@@ -1476,7 +1500,7 @@ func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T)
 		wantCreates              []string
 	}{
 		{name: "during live confirmation", expireDuringConfirmation: true},
-		{name: "during first create", wantCreates: []string{"group-a"}},
+		{name: "during first create", wantCreates: []string{"group.a"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
