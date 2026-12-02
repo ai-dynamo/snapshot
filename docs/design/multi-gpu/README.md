@@ -936,12 +936,12 @@ This table covers the [virtual shareable FD](#interposing-vmm-sharing) that `cuM
 | A CUDA process in the container without CuInterpose | The agent refuses the checkpoint before anything changes: `cuinterpose is missing from CUDA participants [...]`. | CuInterpose |
 | The same allocation exported again, before or after a restore | Each call returns a new FD with the same reference. Every open FD keeps the export, and FDs from before the checkpoint stay valid. | |
 | An importer exports its import | `CUDA_ERROR_INVALID_VALUE`. | CUDA, and the shim applies the same rule |
-| `dup` of the FD, or a copy passed on to a third process | Works. All copies are one socket, and any process with a copy can import, any number of times. | |
+| `dup` of the FD, or a copy passed on to a third process | Works. All copies are one socket. A process with a copy can import, any number of times, if it runs CuInterpose in the creator's container and can open the creator's control socket, as the rows on other containers and other user IDs describe. | |
 | Read from the FD | The read removes the reference from every copy. A later import finds no reference, so the shim passes the FD to the driver as a foreign FD, and the import fails. | CuInterpose: the reference is a packet queued on the socket |
 | `shutdown` of both directions of the FD | The shim sees a hangup and treats the FD as closed. Imports then work only while the creator holds the allocation. | CuInterpose |
 | Last copy closed | The shim sees the hangup, also after a restore, and ends an export that the creator had released. | |
 | Import of a closed FD number, or of a number reused for another file | A closed number returns `CUDA_ERROR_INVALID_HANDLE`. A reused number goes to the driver as a foreign FD. | |
-| `exec` | The FD is close-on-exec. The new program starts with new shim state and does not serve the allocations of the old one. | CuInterpose |
+| `exec` | The FD that an export returns is close-on-exec. A copy made with `dup` is not, unless the application sets `FD_CLOEXEC` on it, so that copy stays open in the new program. The new program starts with new shim state and does not serve the allocations of the old one. | CuInterpose for the flag and the state, the kernel for `dup` |
 | `fork` after `cuInit` | Every intercepted call in the child returns `CUDA_ERROR_NOT_INITIALIZED`, with `runtime belongs to another process` on stderr. A copy of the FD in the child keeps the parent's export open. | CUDA does not support `fork` after initialization |
 | Importer under another user ID than the creator | Fails with `CUDA_ERROR_UNKNOWN` if the importer cannot open the creator's control socket, which has mode `0600`. | CuInterpose |
 | Several restores in a row, or one checkpoint restored several times | Works. References do not change across a restore, and each restore creates its own memory. | |
