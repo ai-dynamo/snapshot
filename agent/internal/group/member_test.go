@@ -80,9 +80,10 @@ func TestAdmissionRefusesAPodIPThatIsNotIPv4(t *testing.T) {
 	require.ErrorIs(t, err, session.ErrNotFound, "a refused admission is not published")
 }
 
-// A session of the coordinator cannot show how many waits a member has at
-// once, so this test counts them in a Store of its own.
-func TestAdmissionWaitsTwoAtATimeUntilTheSessionEnds(t *testing.T) {
+// A session of the coordinator cannot show how many reads a member has in
+// flight, or the wait each asks for, so this test records them in a Store of
+// its own. The session never ends here.
+func TestAdmissionReadsTwoAtATimeAndAsksEachToWaitPastTheDeadline(t *testing.T) {
 	deadline := time.Now().Add(time.Hour)
 	meta := session.Meta{Deadline: deadline}
 	for rank := range 8 {
