@@ -845,7 +845,8 @@ func serveCheckpointStaging(t *testing.T, staging string) string {
 
 // recordCheckpointStaging is serveCheckpointStaging, which also sends on
 // requests, unless it is nil, what each request asks for, before it answers
-// it: prepare, staged restore, commit or abort.
+// it: prepare, staged restore, commit or abort. Any other request fails the
+// test.
 func recordCheckpointStaging(t *testing.T, staging string, requests chan<- string) string {
 	t.Helper()
 	listener := listenPageBroker(t)
@@ -875,9 +876,13 @@ func recordCheckpointStaging(t *testing.T, staging string, requests chan<- strin
 				case request.GetCommit() != nil:
 					asked = "commit"
 					response.Result = &pagebroker.Response_CommitComplete{CommitComplete: &pagebroker.CommitComplete{}}
-				default:
+				case request.GetAbort() != nil:
 					asked = "abort"
 					response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
+				default:
+					// Answered with no result, which the client refuses.
+					asked = fmt.Sprintf("unexpected %T", request.GetCommand())
+					t.Errorf("PageBroker received a request that no step of the test sends: %T", request.GetCommand())
 				}
 				if requests != nil {
 					requests <- asked
