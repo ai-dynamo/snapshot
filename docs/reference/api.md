@@ -228,8 +228,9 @@ The operator reports these fields in `status`.
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
 The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
-A member reaches `Checkpointed` when its bound `PodSnapshotContent` matches
-the recorded UID and is Ready.
+An unfinished member reaches `Checkpointed` when its bound
+`PodSnapshotContent` matches the recorded UID and is Ready. A failed
+`PodSnapshot` or a deleted pinned `PodSnapshot` takes precedence.
 `Checkpointed` and `Failed` are final.
 
 ### PodGroupSnapshotContent
@@ -247,7 +248,7 @@ record binds each member's content by name and UID.
 
 If the record is ready, the reason is `Checkpointed`. If it is unavailable,
 the reason is `ArtifactUnavailable`. The condition's message names the members
-that prevent readiness and why.
+that prevent readiness and why, up to the condition message limit.
 
 ### PodGroupRestore
 
