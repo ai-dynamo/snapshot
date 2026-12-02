@@ -27,15 +27,15 @@ import (
 )
 
 // RestoreKeepalive turns SO_KEEPALIVE back on for the connections that had it
-// at capture, which a group restore restores without it. It visits every process
-// in the network namespace of hostPID, copies each of its sockets with
-// pidfd_getfd, and matches the copy, if it is a TCP socket, by its addresses
-// against connections. A copy refers to the same open socket, so setting the
-// option on it changes the restored socket.
+// at capture, which a group restore restores without it. It visits the
+// processes in the network namespace of hostPID, copies each of their sockets
+// with pidfd_getfd, and matches the copy, if it is a TCP socket, by its
+// addresses against connections. A copy refers to the same open socket, so
+// setting the option on it changes the restored socket. It stops at the socket
+// of the last of those connections.
 func RestoreKeepalive(hostPID int, connections []criu.TCPConnection) error {
 	missing := keepaliveConnections(connections)
-	expected := len(missing)
-	if expected == 0 {
+	if len(missing) == 0 {
 		return nil
 	}
 	namespace, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", hostPID))
@@ -46,13 +46,27 @@ func RestoreKeepalive(hostPID int, connections []criu.TCPConnection) error {
 	if err != nil {
 		return err
 	}
+	var pids []int
+	for _, entry := range entries {
+		if pid, err := strconv.Atoi(entry.Name()); err == nil {
+			pids = append(pids, pid)
+		}
+	}
+	return restoreKeepalive(pids, namespace, missing)
+}
+
+// restoreKeepalive sets SO_KEEPALIVE on the sockets that missing names, which
+// the processes of pids in the network namespace namespace hold, and empties
+// missing as it finds them. It visits no further process once missing is
+// empty, since a process it does not need could only fail the restore.
+func restoreKeepalive(pids []int, namespace string, missing keepaliveSet) error {
+	expected := len(missing)
 	// The processes of one Pod share sockets, so each socket is set once.
 	done := make(map[string]bool)
 	var copyErrs []error
-	for _, entry := range entries {
-		pid, err := strconv.Atoi(entry.Name())
-		if err != nil {
-			continue
+	for _, pid := range pids {
+		if len(missing) == 0 {
+			return nil
 		}
 		if ns, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/net", pid)); err != nil || ns != namespace {
 			continue
@@ -85,8 +99,9 @@ func keepaliveNotFound(expected int, missing keepaliveSet, copyErrs []error) err
 
 // restoreProcessKeepalive sets SO_KEEPALIVE on the sockets of pid that missing
 // names and done does not. It removes each of their connections from missing,
-// and records each socket in done. It returns the first socket it could not
-// copy separately, since another process may hold the same socket.
+// and records each socket in done. It looks at no further socket once missing
+// is empty. It returns the first socket it could not copy separately, since
+// another process may hold the same socket.
 func restoreProcessKeepalive(pid int, missing keepaliveSet, done map[string]bool) (copyErr, err error) {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	fds, err := os.ReadDir(dir)
@@ -101,6 +116,9 @@ func restoreProcessKeepalive(pid int, missing keepaliveSet, done map[string]bool
 		}
 	}()
 	for _, f := range fds {
+		if len(missing) == 0 {
+			break
+		}
 		target, err := os.Readlink(dir + "/" + f.Name())
 		if err != nil || !strings.HasPrefix(target, "socket:[") || done[target] {
 			continue
