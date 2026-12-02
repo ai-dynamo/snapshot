@@ -259,6 +259,10 @@ After changing the endpoint, bucket, region or prefix, restart the agent
 DaemonSet once the operator pod is Ready, so PageBroker reads the operator's
 current configuration. PageBroker does not re-read it while running.
 
+Such a change does not move the default store, and new snapshots wait with
+`StoreNotReady` until a store exists at the new location. See
+[Default Store](#default-store).
+
 ## Node Cache
 
 The node cache is a directory on a node's local disk that holds copies of
@@ -709,6 +713,46 @@ artifact cleanup against each content's recorded store. New snapshots use the le
 PageBroker image and the separate activation steps in
 [Enable Artifact Addressing](#enable-artifact-addressing); see
 [Other Backends](#other-backends) for `storage.type: s3`.
+
+### Default Store
+
+A request that names no store uses the `SnapshotStore` named by
+`storage.defaultStoreName`. When the cluster has no store, the operator creates
+that store at start from the `storage.*` values. The operator never changes a
+store that exists.
+
+A request binds only through a store at the location of the `storage.*` values,
+and one location has one `Ready` store.
+
+- **Changed credentials, CA bundle, addressing or `allowHttp`:** the store keeps
+  its old settings. Edit the `SnapshotStore` too
+- **Changed endpoint, bucket, region or prefix:** the default store stays at the
+  old location, and new snapshots wait with `StoreNotReady`. Create a store at
+  the new location, set `storage.defaultStoreName` to its name, and run
+  `helm upgrade`:
+
+  ```yaml
+  apiVersion: nvidia.com/v1alpha1
+  kind: SnapshotStore
+  metadata:
+    name: default-2
+  spec:
+    s3:
+      endpoint: https://s3.example.com
+      region: us-east-1
+      bucket: new-bucket
+  ```
+
+  Give the store the credentials Secret, CA bundle and addressing of
+  `storage.s3`.
+
+- **Another name at the same location:** delete the old store, create the new
+  store at the same location, change `storage.defaultStoreName`, and run
+  `helm upgrade`. The old store is removed only when no content uses it, and
+  the new store becomes `Ready` only after that
+
+A change of only `storage.defaultStoreName` restarts the operator and not the
+agents.
 
 ### How PageBroker Addresses Artifacts
 
