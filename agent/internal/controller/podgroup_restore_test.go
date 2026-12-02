@@ -1270,6 +1270,20 @@ func TestGroupRestoreStopsDiscoveringTheCoordinatorWhenItsAttemptFails(t *testin
 		podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition).Reason)
 }
 
+func TestRestoreSessionNodeUsesTheCurrentAttempt(t *testing.T) {
+	rg := newRestoreGroup(t)
+	w, _, _ := groupRestoreController(t, nil, rg, nil)
+	earlier := rg.restore.DeepCopy()
+	earlier.Status.Members[0].NodeName = ""
+	member := restoreMemberOf(earlier, rg.pods[1].UID)
+	require.NotNil(t, member)
+
+	node, err := w.restoreSessionNode(member)(t.Context())
+
+	require.NoError(t, err)
+	assert.Equal(t, rg.restore.Status.Members[0].NodeName, node)
+}
+
 func TestGroupRestoreStopsWhenTheContainerChangesBetweenStartReports(t *testing.T) {
 	rg := newRestoreGroup(t)
 	pod := rg.pods[0]

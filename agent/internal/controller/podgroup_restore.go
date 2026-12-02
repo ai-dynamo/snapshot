@@ -237,7 +237,7 @@ func (w *NodeController) restoreSessionNode(m *restoreMember) group.SessionNode 
 		}
 		if len(content.Spec.Members) > 0 {
 			rankZero := content.Spec.Members[0].ID
-			for _, member := range m.restore.Status.Members {
+			for _, member := range restore.Status.Members {
 				if member.ID == rankZero {
 					return member.NodeName, nil
 				}
