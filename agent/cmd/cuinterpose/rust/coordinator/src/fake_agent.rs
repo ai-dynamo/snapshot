@@ -109,6 +109,27 @@ impl FakeAgent {
         self.session.0.lock().unwrap().answer_after = Some((held.to_owned(), first.to_owned()));
     }
 
+    /// Insert `key`, for a test that plays the relay of another rank.
+    pub fn insert(&self, key: &str, value: &[u8]) {
+        self.request("insert", 0, key, Some(value.to_vec()));
+    }
+
+    /// Fail the session as the relay of `rank` does.
+    pub fn fail(&self, rank: Rank) {
+        self.request("fail", rank, "", None);
+    }
+
+    fn request(&self, op: &str, rank: Rank, key: &str, value: Option<Vec<u8>>) {
+        let request = Request {
+            op: op.to_owned(),
+            id: 0,
+            key: key.to_owned(),
+            value,
+            wait_ms: 0,
+        };
+        assert!(serve(&self.session, rank, request).ok, "{op} {key}");
+    }
+
     /// Fail the session with DeadlineExceeded at `when`, as the coordinator does at the
     /// attempt's deadline.
     pub fn expire_at(&self, when: SystemTime) {

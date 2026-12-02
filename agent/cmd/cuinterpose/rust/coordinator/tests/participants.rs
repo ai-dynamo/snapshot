@@ -227,8 +227,11 @@ struct Harness {
     carrier_timeout: Duration,
     /// If set, the coordinator's errors name the full request of a failed exchange.
     debug: bool,
-    /// If set, the coordinator runs as the only relay of a group, through this agent.
+    /// If set, the coordinator runs as a relay of a group, through this agent.
     agent: Option<fake_agent::FakeAgent>,
+    /// The ranks that run a relay. The coordinator is the relay of the last one, and
+    /// the test plays any other.
+    relays: Vec<u32>,
 }
 
 impl Harness {
@@ -250,6 +253,7 @@ impl Harness {
             carrier_timeout: HANG_TIMEOUT,
             debug: false,
             agent: None,
+            relays: vec![0],
         }
     }
 
@@ -287,12 +291,15 @@ impl Harness {
             command.arg("--checkpoint-dir").arg(checkpoint_dir);
         }
         if let Some(agent) = &self.agent {
-            pass(&mut command, &OwnedFd::from(agent.attach(0)), SESSION_FD);
+            let rank = *self.relays.last().unwrap();
+            let relays: Vec<_> = self.relays.iter().map(u32::to_string).collect();
+            pass(&mut command, &OwnedFd::from(agent.attach(rank)), SESSION_FD);
             let deadline = std::time::SystemTime::now() + 2 * HANG_TIMEOUT;
             let deadline = deadline.duration_since(std::time::UNIX_EPOCH).unwrap();
             command
                 .args(["--session-fd", &SESSION_FD.to_string()])
-                .args(["--rank", "0", "--relay-ranks", "0"])
+                .args(["--rank", &rank.to_string()])
+                .args(["--relay-ranks", &relays.join(",")])
                 .args(["--deadline", &deadline.as_secs().to_string()]);
         }
         // The coordinator runs in the workload's root, where TMPDIR may be missing or on
@@ -1244,17 +1251,53 @@ fn relay_failure_fails_the_session_before_and_after_the_attempt_commits() {
         vec![allocation(), with!(mapping(), Mapping.size = 8192)],
         vec![],
     ];
-    // Inspect runs during admission. Prepare and restore run after the commit.
-    for mode in ["--inspect", "--prepare", "--restore"] {
+    // Inspect runs during admission. Prepare and restore run after the commit. The
+    // leader of a prepare has begun no checkpoint when it refuses the inspected topology.
+    for (mode, code) in [
+        ("--inspect", 1),
+        ("--prepare", SOURCE_UNCHANGED),
+        ("--restore", 1),
+    ] {
         if mode == "--restore" {
             harness.write_state(&participants);
         }
         harness.agent = Some(fake_agent::FakeAgent::default());
-        harness.coordinator(mode, &[error], |_| {
+        let status = harness.coordinator(mode, &[error], |_| {
             harness.answer(RecordRequest::Inspect, &participants);
         });
+        assert_eq!(status, code, "{mode}");
         let agent = harness.agent.as_ref().unwrap();
         assert_eq!(agent.fails(), [0], "{mode}");
+    }
+}
+
+#[test]
+fn follower_exit_status_tells_whether_its_own_pod_began_a_checkpoint() {
+    // The coordinator is the relay of rank 1, and the test plays the leader, rank 0.
+    let inspect = b"\x81\xa4step\xa7INSPECT";
+    let begin = b"\x82\xa4step\xb0BEGIN_CHECKPOINT\xa7imports\x80";
+    let none = [vec![], vec![]];
+    let ended = "ABORTED (MemberFailed)";
+    for (began, code) in [(false, SOURCE_UNCHANGED), (true, 1)] {
+        let mut harness = Harness::new();
+        let agent = fake_agent::FakeAgent::default();
+        harness.agent = Some(agent.clone());
+        harness.relays = vec![0, 1];
+        let status = harness.coordinator("--prepare", &[ended], |_| {
+            agent.insert("prepare.1.cmd", inspect);
+            harness.answer(RecordRequest::Inspect, &none);
+            if began {
+                agent.insert("prepare.2.cmd", begin);
+                harness.answer(RecordRequest::BeginCheckpoint, &none);
+            }
+            // The leader fails the session: before BeginCheckpoint it refused the
+            // inspected topology, and after it, for example, the ranks' FABRIC peers.
+            // Another Pod may have begun by then, which this Pod's status does not say.
+            agent.fail(0);
+        });
+        assert_eq!(status, code, "began: {began}");
+        // The session had ended, so the follower did not fail it again.
+        assert_eq!(agent.fails(), [0]);
     }
 }
 
