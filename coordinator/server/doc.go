@@ -7,7 +7,11 @@
 // it, ensures and removes sessions and provides the Authorizer, under the rules
 // Ensure, Remove, and MarkReady state. Sessions live in memory, except their
 // control keys, which use a small file store that does not outlive the process,
-// so a full memory cap never stops a session from ending. Package session holds
+// so a full memory cap never stops a session from ending. Each session reserves
+// space for its data and control buckets when it opens. A full coordinator
+// returns session.ErrTooMany so the host can retry. A session whose data could
+// never fit opens with only a control bucket recording session.ReasonRefused.
+// Package session holds
 // what the coordinator shares with the session client, package coordinator.
 //
 // Every member the coordinator admits is an agent, and every agent is equally

@@ -5,7 +5,9 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -120,34 +122,25 @@ func TestEnsureTheLargestMeta(t *testing.T) {
 }
 
 // TestEndAtTheMemoryCap covers a session that every member left, or whose
-// deadline or grace period runs out, or that the host removes, while another
-// session fills the memory cap: the control keys are in file storage, so the
-// end is recorded, and every member learns it.
+// deadline or grace period runs out, or that the host removes, while the data
+// reservations are full. The control keys are in file storage, so the end is
+// recorded and every member learns it.
 func TestEndAtTheMemoryCap(t *testing.T) {
-	capped := func(cfg *Config) { cfg.MaxBytes, cfg.MaxValue = 8<<20, 64<<10 }
-	// atTheCap returns a session with n members, connected, and a session of
-	// another attempt that has filled the memory cap.
+	// atTheCap returns a session with n members, connected, while another
+	// session reserves enough memory to prevent admitting a new session.
 	atTheCap := func(t *testing.T, h *harness, n int) (Spec, []*member) {
 		t.Helper()
 		spec := h.ensure(n)
 		members := h.connectAll(spec)
-		filler := h.spec(1)
+		filler := h.spec(4 - n)
 		filler.Deadline = spec.Deadline.Add(time.Hour)
 		require.NoError(t, h.srv.Ensure(within(t), filler))
-		h.fillCap(h.connect(filler, 0))
+		require.ErrorIs(t, h.srv.Ensure(within(t), h.spec(1)), session.ErrTooMany)
 		return spec, members
 	}
 
-	t.Run("a session opens", func(t *testing.T) {
-		h := newHarness(t, capped)
-		h.fillCap(h.connect(h.ensure(1), 0))
-		spec := h.spec(1)
-		require.NoError(t, h.srv.Ensure(within(t), spec))
-		h.connect(spec, 0)
-	})
-
 	t.Run("a deadline that passes fails the session", func(t *testing.T) {
-		h := newHarness(t, capped)
+		h := newHarness(t, smallDataReservations)
 		spec, members := atTheCap(t, h, 1)
 		h.clock.Step(time.Hour)
 		endsSoon(t, members[0], &session.AbortError{Reason: session.ReasonDeadlineExceeded})
@@ -157,7 +150,7 @@ func TestEndAtTheMemoryCap(t *testing.T) {
 	})
 
 	t.Run("a grace period that runs out fails the session", func(t *testing.T) {
-		h := newHarness(t, capped)
+		h := newHarness(t, smallDataReservations)
 		_, members := atTheCap(t, h, 2)
 		members[0].nc.Close()
 		h.clock.Await(t, DefaultGrace)
@@ -166,7 +159,7 @@ func TestEndAtTheMemoryCap(t *testing.T) {
 	})
 
 	t.Run("a session every member left closes", func(t *testing.T) {
-		h := newHarness(t, capped)
+		h := newHarness(t, smallDataReservations)
 		spec, members := atTheCap(t, h, 2)
 		for _, m := range members {
 			require.NoError(t, m.leave(within(t)))
@@ -177,21 +170,21 @@ func TestEndAtTheMemoryCap(t *testing.T) {
 	})
 
 	t.Run("a member fails the session", func(t *testing.T) {
-		h := newHarness(t, capped)
+		h := newHarness(t, smallDataReservations)
 		_, members := atTheCap(t, h, 2)
 		require.NoError(t, members[0].fail(within(t), session.ReasonRefused))
 		endsSoon(t, members[1], &session.AbortError{Reason: session.ReasonRefused})
 	})
 
 	t.Run("removing the session records Cancelled", func(t *testing.T) {
-		h := newHarness(t, capped)
+		h := newHarness(t, smallDataReservations)
 		spec, members := atTheCap(t, h, 1)
 		require.NoError(t, h.srv.Remove(within(t), spec.UID))
 		endsSoon(t, members[0], &session.AbortError{Reason: session.ReasonCancelled})
 	})
 
 	t.Run("shutting down fails every session with CoordinatorLost", func(t *testing.T) {
-		h := newHarness(t, capped)
+		h := newHarness(t, smallDataReservations)
 		_, members := atTheCap(t, h, 2)
 		require.NoError(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(within(t)) }))
 		for _, m := range members {
@@ -253,17 +246,11 @@ func (h *harness) fillControl(m *member) {
 	requireCode(h.t, err, codeStoreFailed)
 }
 
-// fillCap fills the memory cap through m until not even an empty value fits.
-func (h *harness) fillCap(m *member) {
-	h.t.Helper()
-	ctx := within(h.t)
-	for pass, size := range []int{60 << 10, 1 << 10, 32, 0} {
-		var err error
-		for i := 0; err == nil; i++ {
-			err = m.insert(ctx, session.NamespaceSnapshot, fmt.Sprintf("%c%d", 'a'+pass, i), make([]byte, size))
-		}
-		requireCode(h.t, err, codeInsufficientResources)
-	}
+// smallDataReservations leaves room for four members in one or two sessions,
+// while keeping room in the separate file store for more control buckets.
+func smallDataReservations(cfg *Config) {
+	cfg.MaxBytes, cfg.MaxValue, cfg.MaxLibraryKeys = 9<<20, 64<<10, 8
+	cfg.MemberBytes = 2 << 20
 }
 
 // awaitRetry waits until the coordinator has failed to record the end of
@@ -461,31 +448,143 @@ func returns(t *testing.T, what string, call func() error) error {
 	}
 }
 
-// TestBucketStorage checks that the coordinator creates the buckets package
-// session names, and where they live: the control bucket in file storage,
-// bounded by the membership, and the data buckets in memory.
+// TestBucketStorage checks the storage and reservations of every bucket.
 func TestBucketStorage(t *testing.T) {
 	h := newHarness(t)
-	spec := h.ensure(3)
-	var names []string
-	for _, b := range h.srv.bucketSpecs(spec) {
-		names = append(names, b.name)
+	for _, members := range []int{1, 16, session.MaxMembers} {
+		spec := h.ensure(members)
+		snapshot, library, ok := h.srv.cfg.dataBytes(members)
+		require.True(t, ok)
+		if members > 1 {
+			assert.Equal(t, int64(members)*session.DefaultMemberBytes, snapshot)
+		}
+		want := []struct {
+			storage jetstream.StorageType
+			bytes   int64
+		}{
+			{jetstream.FileStorage, session.ControlBytes(members)},
+			{jetstream.MemoryStorage, snapshot},
+			{jetstream.MemoryStorage, library},
+		}
+		for i, bucket := range session.Buckets(string(spec.UID)) {
+			stream, err := h.srv.js.Stream(within(t), "KV_"+bucket)
+			require.NoError(t, err)
+			cfg := stream.CachedInfo().Config
+			assert.Equal(t, want[i].storage, cfg.Storage, bucket)
+			assert.Equal(t, want[i].bytes, cfg.MaxBytes, bucket)
+		}
+		require.NoError(t, h.srv.Remove(within(t), spec.UID))
 	}
-	assert.Equal(t, session.Buckets(string(spec.UID)), names)
-	for bucket, want := range map[string]struct {
-		storage  jetstream.StorageType
-		maxBytes int64
+}
+
+// TestDataReservationsFitTheLargestRecords fills the budgets with the longest
+// permitted subjects and maximum-size messages, including headers.
+func TestDataReservationsFitTheLargestRecords(t *testing.T) {
+	h := newHarness(t, func(cfg *Config) {
+		smallDataReservations(cfg)
+		cfg.MemberBytes = 1
+	})
+	ctx := within(t)
+	spec := h.longestSpec(1)
+	require.NoError(t, h.srv.Ensure(ctx, spec))
+	uid := string(spec.UID)
+
+	const headerFraming = "NATS/1.0\r\nX: \r\n\r\n"
+	header := nats.Header{"X": {strings.Repeat("h", valueHeadroom-len(headerFraming))}}
+	for _, tt := range []struct {
+		bucket, namespace string
+		value, keys       int
 	}{
-		session.ControlBucket(string(spec.UID)):  {jetstream.FileStorage, session.ControlBytes(3)},
-		session.SnapshotBucket(string(spec.UID)): {jetstream.MemoryStorage, -1},
-		session.LibraryBucket(string(spec.UID)):  {jetstream.MemoryStorage, -1},
+		{session.SnapshotBucket(uid), string(session.NamespaceCuInterpose), h.srv.cfg.MaxValue, 1},
+		{session.LibraryBucket(uid), string(session.NamespaceLibrary), h.srv.cfg.MaxLibraryValue, h.srv.cfg.MaxLibraryKeys},
 	} {
-		stream, err := h.srv.js.Stream(within(t), "KV_"+bucket)
+		for i := range tt.keys {
+			key := longest(fmt.Sprintf("k%d-", i), session.MaxKeyLength)
+			if tt.namespace == string(session.NamespaceLibrary) {
+				key = base64.RawURLEncoding.EncodeToString([]byte(key))
+			}
+			_, err := h.srv.js.PublishMsg(ctx, &nats.Msg{
+				Subject: session.Subject(tt.bucket, tt.namespace+"."+key),
+				Header:  header,
+				Data:    make([]byte, tt.value),
+			})
+			require.NoError(t, err, "%s key %d", tt.namespace, i)
+		}
+		stream, err := h.srv.js.Stream(ctx, "KV_"+tt.bucket)
 		require.NoError(t, err)
-		cfg := stream.CachedInfo().Config
-		assert.Equal(t, want.storage, cfg.Storage, bucket)
-		assert.Equal(t, want.maxBytes, cfg.MaxBytes, bucket)
+		info, err := stream.Info(ctx)
+		require.NoError(t, err)
+		assert.Equal(t, info.Config.MaxBytes, int64(info.State.Bytes), tt.namespace)
 	}
+}
+
+// TestReservationRollback checks that a refusal at the last bucket frees
+// the previous reservations. The same attempt succeeds once room frees.
+func TestReservationRollback(t *testing.T) {
+	h := newHarness(t, func(cfg *Config) {
+		smallDataReservations(cfg)
+		cfg.MaxLibraryKeys = 640
+	})
+	ctx := within(t)
+	first, retry := h.ensure(1), h.spec(1)
+	err := h.srv.Ensure(ctx, retry)
+	require.ErrorIs(t, err, session.ErrTooMany)
+	require.ErrorContains(t, err, session.LibraryBucket(string(retry.UID)))
+	require.Nil(t, h.srv.lookup(retry.UID))
+	for _, bucket := range session.Buckets(string(retry.UID)) {
+		_, err := h.srv.js.KeyValue(ctx, bucket)
+		require.ErrorIs(t, err, jetstream.ErrBucketNotFound, bucket)
+	}
+	require.NoError(t, h.srv.Remove(ctx, first.UID))
+	require.NoError(t, h.srv.Ensure(ctx, retry))
+}
+
+// TestTerminalSessionsReserveOnlyControl covers an attempt expiring while
+// waiting for memory, as well as attempts that could never reserve their data.
+func TestTerminalSessionsReserveOnlyControl(t *testing.T) {
+	h := newHarness(t, smallDataReservations)
+	ctx := within(t)
+	h.ensure(4)
+	waiting := h.spec(1)
+	waiting.Deadline = h.clock.Now().Add(time.Minute)
+	require.ErrorIs(t, h.srv.Ensure(ctx, waiting), session.ErrTooMany)
+	h.clock.Step(time.Minute)
+
+	tooLarge := h.spec(5)
+	lateAndTooLarge := h.spec(5)
+	lateAndTooLarge.Deadline = h.clock.Now()
+	for _, tt := range []struct {
+		spec   Spec
+		reason string
+	}{
+		{waiting, session.ReasonDeadlineExceeded},
+		{tooLarge, session.ReasonRefused},
+		{lateAndTooLarge, session.ReasonDeadlineExceeded},
+	} {
+		require.NoError(t, h.srv.Ensure(ctx, tt.spec))
+		reason, ok := h.ended(tt.spec)
+		require.True(t, ok)
+		assert.Equal(t, tt.reason, reason)
+		uid := string(tt.spec.UID)
+		for _, bucket := range []string{session.SnapshotBucket(uid), session.LibraryBucket(uid)} {
+			_, err := h.srv.js.KeyValue(ctx, bucket)
+			require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
+		}
+		require.NoError(t, h.srv.Remove(ctx, tt.spec.UID))
+	}
+}
+
+// TestDataReservationOverflow checks a valid one-member budget whose
+// multiplication for a larger session would overflow.
+func TestDataReservationOverflow(t *testing.T) {
+	h := newHarness(t, func(cfg *Config) {
+		cfg.MaxBytes = math.MaxInt64
+		cfg.MemberBytes = math.MaxInt64 / 2
+	})
+	spec := h.ensure(3)
+	reason, ok := h.ended(spec)
+	require.True(t, ok)
+	assert.Equal(t, session.ReasonRefused, reason)
 }
 
 // TestControlBucketFitsAnHonestSession writes what the largest honest session
