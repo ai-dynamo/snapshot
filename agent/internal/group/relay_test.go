@@ -101,6 +101,31 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 		"the first get with id 1 is still the one answered, with its empty value")
 }
 
+// The relays' leader reads every follower's reply at once, and the agent
+// answers each read when its key arrives, which need not be the order the
+// leader asked in. Each answer carries the id of its own read, so the leader
+// can tell which rank a value is from.
+func TestRelayAnswersTheLeadersReadsInTheOrderTheirRepliesArrive(t *testing.T) {
+	members := joinAll(t, 3)
+	each(t, members, func(ctx context.Context, m *Member) error {
+		return m.Admit(ctx, Admission{PodIP: netip.MustParseAddr("10.1.0.1"), RunsRelay: true})
+	})
+	leader, rank1, rank2 := openRelay(t, members[0]), openRelay(t, members[1]), openRelay(t, members[2])
+
+	write(t, leader.conn, map[string]any{"op": "get", "id": 1, "key": "inspect.1.reply.1", "wait_ms": 60_000})
+	write(t, leader.conn, map[string]any{"op": "get", "id": 2, "key": "inspect.1.reply.2", "wait_ms": 60_000})
+
+	assert.Equal(t, answer{"id": uint64(1), "ok": true}, call(t, rank2.conn,
+		map[string]any{"op": "insert", "id": 1, "key": "inspect.1.reply.2", "value": []byte("the records of rank 2")}))
+	assert.Equal(t, answer{"id": uint64(2), "ok": true, "value": []byte("the records of rank 2")}, read(t, leader.conn),
+		"the leader's next frame, once rank 2 has replied")
+
+	assert.Equal(t, answer{"id": uint64(1), "ok": true}, call(t, rank1.conn,
+		map[string]any{"op": "insert", "id": 1, "key": "inspect.1.reply.1", "value": []byte("the records of rank 1")}))
+	assert.Equal(t, answer{"id": uint64(1), "ok": true, "value": []byte("the records of rank 1")}, read(t, leader.conn),
+		"the leader's next frame, once rank 1 has replied")
+}
+
 // A successful get carries its value even when the value is empty, as an
 // empty bin, and no other answer has the field.
 func TestRelayAnswerCarriesAValueOnlyForAGet(t *testing.T) {
