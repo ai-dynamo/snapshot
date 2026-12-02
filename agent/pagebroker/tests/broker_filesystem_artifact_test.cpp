@@ -137,6 +137,48 @@ TEST_F(BrokerFilesystemArtifactTest, MissingPublicationIsNotFound)
   EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::ARTIFACT_NOT_FOUND);
 }
 
+TEST_F(BrokerFilesystemArtifactTest, RefusesAPublicationOutsideTheStorageRootBeforeLookingForIt)
+{
+  Broker broker(staging_, storage_);
+  const Path outside = staging_ / "elsewhere";
+  fs::create_directories(outside / kHandle);
+  std::ofstream(outside / kHandle / "manifest.yaml") << "manifest";
+  auto target = Target();
+  target.mutable_storage()->mutable_filesystem()->set_directory(outside.string());
+  auto artifact = Artifact();
+  artifact.mutable_storage()->mutable_filesystem()->set_directory(outside.string());
+
+  // The answer is the same with and without a manifest.
+  for (const bool published : {true, false}) {
+    SCOPED_TRACE(published);
+    if (!published)
+      fs::remove(outside / kHandle / "manifest.yaml");
+    auto metadata = RequestFor("lookup");
+    *metadata.mutable_get_artifact_metadata()->mutable_target() = target;
+    EXPECT_EQ(broker.HandleRequest(metadata).failure().code(), Failure::INVALID_REQUEST);
+
+    auto restore = RequestFor("load");
+    *restore.mutable_staged_restore()->mutable_artifact() = artifact;
+    EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::INVALID_REQUEST);
+  }
+}
+
+TEST_F(BrokerFilesystemArtifactTest, CommitRefusesACheckpointWithoutAManifest)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+  const auto prepared = broker.HandleRequest(request);
+  ASSERT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+  std::ofstream(Path(prepared.staged_checkpoint_directory().image_directory()) / "pages.img") << "pages";
+
+  request.mutable_commit();
+  const auto committed = broker.HandleRequest(request);
+
+  EXPECT_TRUE(committed.has_failure()) << committed.DebugString();
+  EXPECT_FALSE(fs::exists(Store() / kHandle));
+}
+
 TEST_F(BrokerFilesystemArtifactTest, RejectsADescriptorThatDoesNotNameAPublication)
 {
   Broker broker(staging_, storage_);

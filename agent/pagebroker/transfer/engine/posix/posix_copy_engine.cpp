@@ -107,6 +107,8 @@ PosixCopyEngine::PublishCheckpoint(const Path& source, const StorageBackend& des
     CheckpointPublication* publication, Cancellation cancellation, TransferMode mode) const
 {
   ValidateCheckpointDestination(destination, publication ? &publication->artifact : nullptr, cancellation);
+  if (publication && !fs::is_regular_file(source / kManifestName))
+    throw std::invalid_argument("checkpoint requires manifest.yaml");
   filesystem_storage::PublishCheckpoint(source, destination, storage_root_, inventory, mode, cancellation);
   if (publication)
     publication->published = true;
