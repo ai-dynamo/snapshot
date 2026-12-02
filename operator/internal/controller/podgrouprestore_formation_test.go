@@ -145,7 +145,7 @@ func TestRestoreFormationUndeclaredMemberPrecedesUnscheduled(t *testing.T) {
 	got := reconcileRegistration(t, r, restore)
 	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "Pod \"restore-a\" names member \"unknown\"")
 	assert.Nil(t, got.Status.FormedTime)
-	assert.Equal(t, int32(1), got.Status.JoinedMembers, "an undeclared ID does not count")
+	assert.Equal(t, ptr.To(int32(1)), got.Status.JoinedMembers, "an undeclared ID does not count")
 }
 
 // TestRestoreFormationCountsUniqueClaims checks that two Pods claiming the
@@ -158,8 +158,8 @@ func TestRestoreFormationCountsUniqueClaims(t *testing.T) {
 	got := reconcileRegistration(t, r, restore)
 	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonDuplicateMember, "both name member")
 	assert.Equal(t, int32(2), got.Status.TotalMembers)
-	assert.Equal(t, int32(1), got.Status.JoinedMembers)
-	assert.Zero(t, got.Status.ReleasedMembers)
+	assert.Equal(t, ptr.To(int32(1)), got.Status.JoinedMembers)
+	assert.Nil(t, got.Status.ReleasedMembers)
 }
 
 // TestRestoreFormationCountsBeforeContent checks that the total comes from
@@ -174,8 +174,8 @@ func TestRestoreFormationCountsBeforeContent(t *testing.T) {
 	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot")
 	require.Len(t, got.Status.Pods, 1)
 	assert.Equal(t, int32(2), got.Status.TotalMembers)
-	assert.Zero(t, got.Status.JoinedMembers)
-	assert.Zero(t, got.Status.ReleasedMembers)
+	assert.Equal(t, ptr.To(int32(0)), got.Status.JoinedMembers)
+	assert.Nil(t, got.Status.ReleasedMembers)
 }
 
 func TestRestoreFormationIgnoresReplacementGroupContent(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -90,12 +91,13 @@ func countFormingRestoreMembers(status *snapshotv1alpha1.PodGroupRestoreStatus, 
 		}
 	}
 	status.TotalMembers = int32(len(snapshot.Spec.Members))
-	status.JoinedMembers = 0
+	var joined int32
 	for _, member := range snapshot.Spec.Members {
 		if _, ok := claimed[member.ID]; ok {
-			status.JoinedMembers++
+			joined++
 		}
 	}
+	status.JoinedMembers = ptr.To(joined)
 }
 
 // maxMemberReasonLength is the CRD's limit on a member's reason.
@@ -175,8 +177,8 @@ func derivePodGroupRestoreStatus(
 	attempt := newPodGroupAttempt(&podGroupRestoreKind, restore.Spec.DeadlineSeconds, admission,
 		!restore.DeletionTimestamp.IsZero(), pastDeadline, podGroupRestoreMemberViews(next.Members))
 	next.TotalMembers = int32(attempt.outcomes.members)
-	next.JoinedMembers = next.TotalMembers
-	next.ReleasedMembers = int32(attempt.outcomes.members - attempt.outcomes.notDone)
+	next.JoinedMembers = ptr.To(next.TotalMembers)
+	next.ReleasedMembers = ptr.To(int32(attempt.outcomes.members - attempt.outcomes.notDone))
 	for i := range next.Members {
 		member := &next.Members[i]
 		if isRestorePhaseFinal(member.Phase) {

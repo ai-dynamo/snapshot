@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -174,7 +175,8 @@ func deriveRestoreFormationStatus(
 				Phase:             snapshotv1alpha1.RestorePhasePending,
 			})
 		}
-		next.JoinedMembers = int32(len(next.Members))
+		next.JoinedMembers = ptr.To(int32(len(next.Members)))
+		next.ReleasedMembers = ptr.To(int32(0))
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonGroupFormed, fmt.Sprintf("all %d members have joined", len(next.Members))}, now)
 	}

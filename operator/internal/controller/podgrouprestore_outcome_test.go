@@ -16,6 +16,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -376,7 +377,7 @@ func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {
 			assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
 			require.Len(t, got.Status.Members, 2)
 			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
-			assert.Equal(t, int32(1), got.Status.ReleasedMembers)
+			assert.Equal(t, ptr.To(int32(1)), got.Status.ReleasedMembers)
 			if tc.expired {
 				requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
 				assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
@@ -428,7 +429,7 @@ func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
 			assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
 			require.Len(t, got.Status.Members, 2)
 			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
-			assert.Equal(t, int32(1), got.Status.ReleasedMembers)
+			assert.Equal(t, ptr.To(int32(1)), got.Status.ReleasedMembers)
 			requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
 			assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, got.Status.Members[1].Phase)
 			assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
@@ -471,7 +472,7 @@ func TestRestoreOutcomeSurvivesCandidateListError(t *testing.T) {
 	assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
 	require.Len(t, got.Status.Members, 2)
 	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
-	assert.Equal(t, int32(1), got.Status.ReleasedMembers)
+	assert.Equal(t, ptr.To(int32(1)), got.Status.ReleasedMembers)
 	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
@@ -516,8 +517,8 @@ func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
 			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
 			partial := reconcileRegistration(t, r, restore)
 			assert.Equal(t, int32(2), partial.Status.TotalMembers)
-			assert.Equal(t, int32(2), partial.Status.JoinedMembers)
-			assert.Equal(t, int32(1), partial.Status.ReleasedMembers)
+			assert.Equal(t, ptr.To(int32(2)), partial.Status.JoinedMembers)
+			assert.Equal(t, ptr.To(int32(1)), partial.Status.ReleasedMembers)
 			assert.False(t, podGroupRestoreFinished(&partial.Status))
 
 			peer := restoreReleasedReport
@@ -532,10 +533,10 @@ func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
 			if peerFails {
 				requireRestoreOutcome(t, finished, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonMemberFailed)
 				assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, finished.Status.Members[1].Phase)
-				assert.Equal(t, int32(1), finished.Status.ReleasedMembers)
+				assert.Equal(t, ptr.To(int32(1)), finished.Status.ReleasedMembers)
 			} else {
 				requireRestoreOutcome(t, finished, snapshotv1alpha1.PodGroupConditionReady, string(snapshotv1alpha1.RestorePhaseReleased))
-				assert.Equal(t, int32(2), finished.Status.ReleasedMembers)
+				assert.Equal(t, ptr.To(int32(2)), finished.Status.ReleasedMembers)
 			}
 
 			for _, pod := range pods {

@@ -16,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -87,6 +88,16 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	restore.Status = snapshotv1alpha1.PodGroupRestoreStatus{}
 	require.NoError(t, cl.Create(ctx, restore))
 	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	// Report progress before any Pod has joined.
+	waiting := restoreFormationObservation{
+		restorePodsObservation: restorePodsObservation{source: observed.source},
+	}
+	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, waiting, time.Now())))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+	assert.Equal(t, int32(2), restore.Status.TotalMembers)
+	require.NotNil(t, restore.Status.JoinedMembers)
+	assert.Zero(t, *restore.Status.JoinedMembers)
+
 	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, observed, time.Now())))
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
 
@@ -99,8 +110,9 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	assert.Equal(t, "b", restore.Status.Members[0].ID)
 	assert.Equal(t, "a", restore.Status.Members[1].ID)
 	assert.Equal(t, int32(2), restore.Status.TotalMembers)
-	assert.Equal(t, int32(2), restore.Status.JoinedMembers)
-	assert.Zero(t, restore.Status.ReleasedMembers)
+	assert.Equal(t, ptr.To(int32(2)), restore.Status.JoinedMembers)
+	require.NotNil(t, restore.Status.ReleasedMembers)
+	assert.Zero(t, *restore.Status.ReleasedMembers)
 
 	pins := podGroupRestoreObservation{
 		admission: podGroupAdmission{state: podGroupAdmissionPassed},
