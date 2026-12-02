@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
@@ -260,6 +261,44 @@ func TestGroupCheckpointHoldsItsTrafficUntilItsSourceEnds(t *testing.T) {
 			assert.Equal(t, 1, stub.hold.lifts)
 		})
 	}
+}
+
+// A session reports the release of net-held, as of any barrier, even to a
+// capture whose context has ended since. A member whose capture ended as
+// net-held released holds its traffic by then, and stops before its first
+// dump. The hold stays until the source has ended.
+func TestGroupCheckpointThatEndsAsNetHeldReleasesNeverDumps(t *testing.T) {
+	ctx, endCapture := context.WithCancel(groupTestContext(t))
+	defer endCapture()
+	member, peer := joinMembersOver(t, time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
+		return endsAtBarrier{Session: s, barrier: group.NetHeld, end: endCapture}
+	})
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	steps := make(chan string, 8)
+	stub := stubSourceHold(t, nil)
+	// Not the lift, which comes after the steps are read.
+	stub.keepalive.steps = steps
+	install := holdSourceFunc
+	holdSourceFunc = func(cgroupPath string) (connectionHold, error) {
+		steps <- "hold"
+		return install(cgroupPath)
+	}
+	stubDump(t, steps, nil)
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	// The lift logs after the test may have ended.
+	_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg, inspectNothing(t))
+
+	assert.Equal(t, StepGroupBarrier, StepOf(err), "%v", err)
+	require.ErrorIs(t, err, context.Canceled)
+	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
+	assert.Equal(t, []string{"hold", "keepalive off"}, received(steps))
+	stub.assertHeldUntilTheSourceEnds(t)
+	assert.Equal(t, 1, stub.hold.lifts)
 }
 
 // A member whose source's cgroup cannot hold its traffic is refused before
