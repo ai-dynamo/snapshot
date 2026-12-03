@@ -30,7 +30,7 @@ func TestCreateContainerResolvesAnUnclaimedGroupDestination(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, updates)
 	require.NotNil(t, adjust)
-	assert.Equal(t, []string{podcontract.RestoreProxyPath}, adjust.GetArgs())
+	assert.Equal(t, []string{podcontract.RestoreProxyPath, "--"}, adjust.GetArgs())
 	assert.FileExists(t, filepath.Join(root, "pod-uid", "engine", podcontract.RestoreProxyBinaryName))
 	require.Equal(t, 1, restorer.calls)
 	assert.Equal(t, sandbox.GetLabels(), restorer.pod.Labels)
