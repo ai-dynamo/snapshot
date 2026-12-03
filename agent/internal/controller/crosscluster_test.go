@@ -261,6 +261,32 @@ func TestRestoreRequestCarriesTheDiscoveredArtifactPath(t *testing.T) {
 	assert.Equal(t, "main", captured.ArtifactContainerName)
 }
 
+// A local store restore must not hand the executor a pre-resolved path: the
+// executor's own ResolveArtifact symlink rejection has to keep applying.
+func TestRestoreRequestDerivesLocalStoreArtifactPath(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, content := readySnapshotObjects()
+	w := makeTestController(t, pod, snapshot, content)
+	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	require.NoError(t, types.WriteManifest(path, &types.CheckpointManifest{
+		Artifact: types.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"},
+	}))
+	var captured *executor.RestoreRequest
+	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+		captured = &req
+		return executor.RestoreResult{}, nil
+	}
+
+	requeue := w.reconcileRestorePod(context.Background(), pod)
+
+	assert.False(t, requeue)
+	require.NotNil(t, captured)
+	assert.Empty(t, captured.ArtifactPath)
+	assert.Equal(t, string(content.UID), captured.ContentUID)
+}
+
 func TestRestoreDestinationsCrossClusterUsesTheManifest(t *testing.T) {
 	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
 	w := makeTestController(t, pod)

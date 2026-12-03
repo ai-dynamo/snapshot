@@ -309,7 +309,8 @@ func (w *NodeController) resolveCrossClusterArtifact(podKey string, pod *corev1.
 		BasePath:            w.config.Storage.BasePath,
 		// Store-sourced, like a local store restore: the configured
 		// pageBroker.restoreMode applies to imported artifacts too.
-		RestoreMode: w.config.PageBroker.RestoreMode,
-		Manifest:    checkpoint.manifests[sourceContainer],
+		RestoreMode:  w.config.PageBroker.RestoreMode,
+		Manifest:     checkpoint.manifests[sourceContainer],
+		CrossCluster: true,
 	}, nil
 }

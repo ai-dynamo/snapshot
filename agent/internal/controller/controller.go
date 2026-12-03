@@ -144,6 +144,11 @@ type restoreArtifact struct {
 	RestoreMode string
 	// Manifest is the parsed manifest of a node cache copy, kept for preflight.
 	Manifest *types.CheckpointManifest
+	// CrossCluster marks an artifact the controller discovered by scanning
+	// the store for an imported checkpoint. Only such a path may be handed
+	// to the executor as ArtifactPath: a local store artifact must keep the
+	// executor's own derived-path symlink rejection.
+	CrossCluster bool
 }
 
 type restoreTarget struct {
@@ -1401,10 +1406,17 @@ func (w *NodeController) newRestoreOperation(
 
 func (op *restoreOperation) executeRestore(ctx context.Context) (executor.RestoreResult, error) {
 	w := op.controller
+	// Only a cross-cluster artifact hands the executor a pre-resolved
+	// directory; local store and node-cache restores keep the executor's
+	// own derived-path resolution, including its symlink rejection.
+	artifactPath := ""
+	if op.artifact.CrossCluster {
+		artifactPath = op.artifact.Path
+	}
 	req := executor.RestoreRequest{
 		ContentUID:                  op.artifact.ContentUID,
 		BasePath:                    op.artifact.BasePath,
-		ArtifactPath:                op.artifact.Path,
+		ArtifactPath:                artifactPath,
 		ContainerID:                 op.containerID,
 		StartedAt:                   op.startedAt,
 		PodName:                     op.pod.Name,
