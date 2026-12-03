@@ -177,6 +177,11 @@ permissions are still deployed. Follow these steps before turning off
 
 4. Set `podGroups.enabled=false` with `helm upgrade`.
 
+If you turned pod groups off while group resources remain, set
+`podGroups.enabled=true` on the same Helm release. Then follow the steps above.
+Leave the `nvidia.com/snapshot-podgroup-in-use` finalizer in place. Removing it
+by hand can leave the cluster-scoped `PodGroupSnapshotContent` in the cluster.
+
 ## Agent Config (`config.*`)
 
 `config.*` renders into the agent ConfigMap. The agent reads it at startup, so
