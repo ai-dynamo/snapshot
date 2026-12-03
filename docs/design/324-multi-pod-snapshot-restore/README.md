@@ -196,7 +196,9 @@ formed, its members are fixed and each serves only that attempt; if it fails,
 the owner retires the whole replica, released members included, before
 creating it again. Finally, a plain `PodSnapshot` or a single restore Pod never contacts the
 coordinator, so existing users are unaffected, apart from the new version of
-cuInterpose's protocol, a restore's wait now classified as `Pending`, and the
+cuInterpose's protocol, a cuInterpose preparation that fails before it changes
+anything, which now leaves its source running, a restore's wait now classified
+as `Pending`, and the
 capture of a `hostNetwork` Pod that keeps its TCP connections, which now needs
 cgroup v2 on its node ([API](#api)).
 
@@ -1043,6 +1045,21 @@ deadline waits up to 60 seconds for the session to end with `DeadlineExceeded`
 and exits with that reason, so a relay whose clock runs ahead of the
 coordinator's never replaces it.
 
+A relay's exit status tells its agent what a failed run may have done to its
+own Pod's processes. Preparation starts with an inspection, which only reads,
+so a preparation that fails before it starts a `BEGIN_CHECKPOINT` exchange with
+any process of its Pod exits with status 3. From the first exchange on, a
+failure exits with status 1, and a relay that a signal ends has no status,
+which the agent takes for a failure that may have changed the processes. For a
+Pod captured on its own, the agent fails the capture after status 3 and leaves
+the source running, where it terminates the source after any other failed
+preparation, as SNEP-295 requires. In a group, each relay reports its own Pod
+only, whatever the other Pods have begun: a follower whose leader fails the
+session after the inspection round exits with 3, and one that has run
+`BEGIN_CHECKPOINT` on its processes exits with 1. A group member has recorded
+its start before preparation, so its record still decides what a failure does
+to its source ([Failure handling and recovery](#failure-handling-and-recovery)).
+
 cuInterpose deliberately does not register as a CUDA Checkpoint client: CUDA
 does not order callbacks across clients, so nothing would guarantee that
 cuInterpose rebuilds memory before NCCL uses it. Running between CUDA's phases,
@@ -1767,7 +1784,7 @@ remain a compatible addition.
 | Control volume | Reserves `coordination/` for rendezvous endpoints | Gives every Pod a private and stable endpoint path |
 | Agent DaemonSet | The chart annotates the agent's Pod template with the group protocol versions it supports | Group controllers create member work only on nodes whose agent Pod is Ready and group-capable |
 | Single-Pod restore | Refuses a `PodSnapshot` that belongs to a group; `ClassifyRestoreOutcome` reads `SnapshotPending` and `ContentPending` as `Pending` | A member restores only with its group, and consumers see a wait as one |
-| Single-Pod capture | For a `hostNetwork` Pod whose capture keeps its established TCP connections, the agent holds the source container's traffic itself, with programs on its cgroup, and CRIU skips its network lock, which needs cgroup v2 and BPF cgroup links on the node. Any other capture is unchanged | The capture leaves no rule in the node's firewall ([snapshot#1285](https://github.com/ai-dynamo/snapshot/issues/1285)) |
+| Single-Pod capture | For a `hostNetwork` Pod whose capture keeps its established TCP connections, the agent holds the source container's traffic itself, with programs on its cgroup, and CRIU skips its network lock, which needs cgroup v2 and BPF cgroup links on the node. A cuInterpose preparation that fails before it starts a `BEGIN_CHECKPOINT` exchange exits with status 3, and the agent then leaves the source running. Any other capture is unchanged | The capture leaves no rule in the node's firewall ([snapshot#1285](https://github.com/ai-dynamo/snapshot/issues/1285)), and a preparation that changed nothing costs no source |
 | `SnapshotJob` | Unchanged | Not applicable |
 
 [Appendix D](#d-api-definitions) gives the complete Go types with their
