@@ -48,6 +48,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -119,15 +120,14 @@ type NodeController struct {
 	// restoreAttemptRecords holds, per restoreContainerKey, the
 	// types.ContainerRetryStatus that records the attempts of a
 	// destination whose restore allows retries, and attemptSeeds, per Pod UID,
-	// the *attemptSeed that copied the Pod's retry status annotation in. A
-	// record goes with the Pod, so a new Pod starts a new restore.
+	// the *attemptSeed that copied the Pod's stored retry status in. A record
+	// goes with the Pod, so a new Pod starts a new restore.
 	restoreAttemptRecords sync.Map
 	attemptSeeds          sync.Map
-	// retryStatusQueue holds the Pods whose retry status annotation lags
-	// their records, and retryStatusWritten, per Pod UID, the
-	// retryStatusDigest of the value the agent last wrote.
-	retryStatusQueue   workqueue.TypedRateLimitingInterface[retryStatusKey]
-	retryStatusWritten sync.Map
+	// retryStatusQueue holds the Pods whose stored retry status lags their
+	// records, and retryStatusStore keeps that status.
+	retryStatusQueue workqueue.TypedRateLimitingInterface[retrystatus.PodRef]
+	retryStatusStore retryStatusStore
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
 	// (podRefIndex). The source-pod informer uses it to map a pod event back to its work order.
@@ -309,6 +309,7 @@ func newDefaultController(
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents"},
 		),
 		retryStatusQueue: newRetryStatusQueue(retryStatusRetryDelay),
+		retryStatusStore: retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
 
 		restoreFn:                 executor.Restore,
 		writeControlSentinelFn:    snapshotruntime.WriteControlSentinel,
@@ -497,7 +498,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		})
 	}
 	w.attemptSeeds.Delete(pod.UID)
-	w.retryStatusWritten.Delete(pod.UID)
+	w.retryStatusStore.Forget(pod.UID)
 }
 
 // RestoreContainerStarted records a restore destination's container that the
