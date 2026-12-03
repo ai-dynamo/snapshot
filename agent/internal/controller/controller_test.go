@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,8 +22,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
@@ -37,6 +40,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -1498,6 +1502,74 @@ func TestReconcileRestorePodRunsPreflightOnce(t *testing.T) {
 
 	assert.False(t, requeue)
 	assert.Equal(t, 2, getCalls, "preflight should read PodSnapshot and PodSnapshotContent once")
+}
+
+func TestRestoreFinalizerPatchPreservesConcurrentChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		add      bool
+		replaced bool
+	}{
+		{name: "add", add: true},
+		{name: "remove"},
+		{name: "add after replacement", add: true, replaced: true},
+		{name: "remove after replacement", replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "inference", Name: "target", UID: "original", ResourceVersion: "1",
+			}}
+			if !tc.add {
+				pod.Finalizers = []string{restorePodFinalizer}
+			}
+			const other = "other.example.com/protect"
+			live := pod.DeepCopy()
+			live.ResourceVersion = "2"
+			live.Finalizers = append(live.Finalizers, other)
+			if tc.replaced {
+				live.UID = "replacement"
+			}
+			clientset := fake.NewClientset(live)
+			w := &NodeController{clientset: clientset}
+			var writes int
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				writes++
+				var patch corev1.Pod
+				if err := json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch); err != nil {
+					return true, nil, err
+				}
+				assert.Equal(t, pod.UID, patch.UID)
+				if writes == 1 {
+					assert.Equal(t, "1", patch.ResourceVersion)
+					return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"},
+						pod.Name, errors.New("Pod changed"))
+				}
+				assert.Equal(t, "2", patch.ResourceVersion)
+				return false, nil, nil
+			})
+			if tc.add {
+				err := w.addRestoreFinalizer(t.Context(), pod)
+				if tc.replaced {
+					require.ErrorIs(t, err, targetstatus.ErrReplaced)
+				} else {
+					require.NoError(t, err)
+				}
+			} else {
+				require.NoError(t, w.removeRestoreFinalizer(t.Context(), pod))
+			}
+
+			got, err := clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.replaced {
+				assert.Equal(t, 1, writes, "the conflict must not be retried on a replacement Pod")
+				assert.Equal(t, live.Finalizers, got.Finalizers)
+				return
+			}
+			assert.Equal(t, 2, writes)
+			assert.Contains(t, got.Finalizers, other)
+			assert.Equal(t, tc.add, hasFinalizer(got, restorePodFinalizer))
+		})
+	}
 }
 
 func TestRestoreFinalizerIsNotAddedWhilePreflightIsPending(t *testing.T) {

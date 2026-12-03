@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,6 +40,7 @@ import (
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,6 +51,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -1529,44 +1532,63 @@ func (w *NodeController) applyRestoredCondition(ctx context.Context, pod *corev1
 }
 
 func (w *NodeController) addRestoreFinalizer(ctx context.Context, pod *corev1.Pod) error {
-	if hasFinalizer(pod, restorePodFinalizer) {
-		return nil
-	}
-	finalizers := append(append([]string{}, pod.Finalizers...), restorePodFinalizer)
-	if err := w.patchRestoreFinalizers(ctx, pod, finalizers); err != nil {
+	if err := w.setRestoreFinalizer(ctx, pod, true); err != nil {
 		return fmt.Errorf("add restore protection finalizer: %w", err)
 	}
-	pod.Finalizers = finalizers
 	return nil
 }
 
 func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1.Pod) error {
-	if !hasFinalizer(pod, restorePodFinalizer) {
-		return nil
-	}
-	finalizers := make([]string, 0, len(pod.Finalizers)-1)
-	for _, finalizer := range pod.Finalizers {
-		if finalizer != restorePodFinalizer {
-			finalizers = append(finalizers, finalizer)
-		}
-	}
-	if err := w.patchRestoreFinalizers(ctx, pod, finalizers); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
+	err := w.setRestoreFinalizer(ctx, pod, false)
+	if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, targetstatus.ErrReplaced) {
 		return fmt.Errorf("remove restore protection finalizer: %w", err)
 	}
-	pod.Finalizers = finalizers
 	return nil
 }
 
-func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, finalizers []string) error {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"finalizers": finalizers}})
-	if err != nil {
+// setRestoreFinalizer preserves other controllers' finalizers. A conflict
+// means the whole list must be built again from the same live Pod.
+func (w *NodeController) setRestoreFinalizer(ctx context.Context, pod *corev1.Pod, present bool) error {
+	pods := w.clientset.CoreV1().Pods(pod.Namespace)
+	current := pod
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		if current == nil {
+			live, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			if live.UID != pod.UID {
+				return targetstatus.ErrReplaced
+			}
+			current = live
+		}
+		if hasFinalizer(current, restorePodFinalizer) == present {
+			pod.Finalizers = current.Finalizers
+			return nil
+		}
+		finalizers := slices.Clone(current.Finalizers)
+		if present {
+			finalizers = append(finalizers, restorePodFinalizer)
+		} else {
+			finalizers = slices.DeleteFunc(finalizers, func(finalizer string) bool {
+				return finalizer == restorePodFinalizer
+			})
+		}
+		patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+			"uid": current.UID, "resourceVersion": current.ResourceVersion, "finalizers": finalizers,
+		}})
+		if err != nil {
+			return err
+		}
+		written, err := pods.Patch(ctx, current.Name, ktypes.MergePatchType, patch, metav1.PatchOptions{})
+		if apierrors.IsConflict(err) {
+			current = nil
+		}
+		if err == nil {
+			pod.Finalizers = written.Finalizers
+		}
 		return err
-	}
-	_, err = w.clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, ktypes.MergePatchType, patch, metav1.PatchOptions{})
-	return err
+	})
 }
 
 func (w *NodeController) restoreHandled(pod *corev1.Pod) bool {
