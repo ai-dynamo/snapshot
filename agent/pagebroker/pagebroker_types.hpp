@@ -16,6 +16,7 @@ using v1::PrepareStagedCheckpointRequest;
 using v1::PublishedArtifact;
 using v1::Request;
 using v1::Response;
+using v1::S3Storage;
 using v1::StagedRestoreRequest;
 using v1::StorageBackend;
 }  // namespace snapshot::pagebroker

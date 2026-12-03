@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
+#include "transfer/s3/s3_store_request.hpp"
 
 namespace snapshot::pagebroker {
 namespace {
@@ -124,12 +125,22 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
 PublishedArtifact
 ModelStreamerTransferEngine::ResolveArtifactTarget(const ArtifactTarget& target) const
 {
+  if (target.has_storage()) {
+    if (!target.storage().has_s3())
+      throw std::invalid_argument("artifact store must be an S3 store");
+    (void)MakeStoreConfig(store_.config(), target.store_id(), target.storage().s3());
+  }
   return store_.ResolveTarget(target);
 }
 
 void
 ModelStreamerTransferEngine::ValidateArtifact(const PublishedArtifact& artifact) const
 {
+  if (artifact.has_storage()) {
+    if (!artifact.storage().has_s3())
+      throw std::invalid_argument("artifact store must be an S3 store");
+    (void)MakeStoreConfig(store_.config(), artifact.store_id(), artifact.storage().s3());
+  }
   store_.ValidateArtifactDescriptor(artifact);
 }
 

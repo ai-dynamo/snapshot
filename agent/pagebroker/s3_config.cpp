@@ -50,8 +50,10 @@ Trim(std::string_view text)
   return first == text.npos ? std::string_view{} : text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
 }
 
+}  // namespace
+
 S3Connection
-ParseCredentials(std::string_view text, S3Connection connection)
+ParseS3Credentials(std::string_view text, S3Connection connection)
 {
   if (text.size() > kMaxCredentialsBytes || text.find('\0') != text.npos)
     throw std::invalid_argument("invalid S3 credentials file");
@@ -90,9 +92,7 @@ ParseCredentials(std::string_view text, S3Connection connection)
   return connection;
 }
 
-constexpr char kPathAddressing[] = "path";
-constexpr char kVirtualAddressing[] = "virtual";
-
+namespace {
 bool
 ParseVirtualAddressingEnvironment()
 {
@@ -181,6 +181,8 @@ IsValidStoragePrefix(const std::string& prefix)
   return prefix.empty() || IsSafeRelativePath(prefix);
 }
 
+}  // namespace
+
 bool
 IsValidStoreID(const std::string& id)
 {
@@ -199,6 +201,7 @@ ValidateStorageLocation(const std::string& bucket, const std::string& prefix)
   S3ObjectLocation{bucket, kCheckpointIndexName}.Validate();
 }
 
+namespace {
 void
 ParseTransferLimits(const Json& value, S3Config& config)
 {
@@ -304,7 +307,7 @@ LoadS3Credentials(S3Connection connection)
     return connection;
   }
   try {
-    return ParseCredentials(utils::config::ReadBoundedConfigFile(path, kMaxCredentialsBytes), std::move(connection));
+    return ParseS3Credentials(utils::config::ReadBoundedConfigFile(path, kMaxCredentialsBytes), std::move(connection));
   }
   catch (const std::ios_base::failure&) {
     throw std::invalid_argument("cannot read S3 credentials file");
