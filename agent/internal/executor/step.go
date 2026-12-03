@@ -19,6 +19,7 @@ const (
 	StepValidateManifest      Step = "validating checkpoint manifest against the restore request"
 	StepVerifyCuInterpose     Step = "verifying cuinterpose library identity"
 	StepInspectPlaceholder    Step = "inspecting placeholder container"
+	StepWriteRestoreEnv       Step = "writing the restore environment"
 	StepBuildGPUContext       Step = "building GPU context"
 	StepMountBundle           Step = "mounting agent bundle into placeholder"
 	StepMountCuInterpose      Step = "mounting cuinterpose into placeholder"

@@ -114,6 +114,27 @@ kubectl describe pod <restore-pod> -n <ns>
 kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 ```
 
+### writing the restore environment
+
+Before it restores, the agent writes the destination container's environment,
+from the container's runtime spec, to `restore-environment` in the container's
+control directory. It gives the file to the user the container's process starts
+as.
+
+**Likely causes:**
+
+- The placeholder container exited or restarted before the agent reached it
+- The destination container does not mount the `snapshot-control` volume at
+  `/snapshot-control`
+
+Check the container's mounts and the agent's error, then fix the restore Pod
+and create it again:
+
+```bash
+kubectl describe pod <restore-pod> -n <ns>
+kubectl logs $agent -n <snapshot-ns> -c agent | grep "writing the restore environment"
+```
+
 ### admitting the pod group
 
 For a member of a pod group, the agent checks that the checkpoint is the
