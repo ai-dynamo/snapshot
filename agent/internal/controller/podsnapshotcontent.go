@@ -176,7 +176,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return err
 	}
 	if member != nil && contentStarted(content) {
-		return w.failInterruptedCapture(ctx, content, pod, containerName)
+		return w.failInterruptedCapture(ctx, content, pod)
 	}
 
 	// Several work orders can name one pod, and everything below draws conclusions from live pod
@@ -233,7 +233,8 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return err
 	}
 	now := w.nowFn()
-	ready, next := gate.runProbeIfDue(ctx, pod, containerStatus(pod, containerName), now)
+	source := containerStatus(pod, containerName)
+	ready, next := gate.runProbeIfDue(ctx, pod, source, now)
 	if !ready {
 		// Pod events wake the work order more often than the period, so the
 		// gate paces the checks and says when the next one is due.
@@ -248,7 +249,11 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	w.checkpointGates.Delete(name)
 	logger.Info("Source container is ready for checkpoint", "pod", pod.Name, "container", containerName)
 
-	containerID := containerIDForName(pod, containerName)
+	var containerID, runtimeContainerID string
+	if source != nil {
+		runtimeContainerID = source.ContainerID
+		containerID = snapshotruntime.StripCRIScheme(runtimeContainerID)
+	}
 	if containerID == "" {
 		return w.failBeforeJoin(ctx, content, pod, member, "ContainerNotResolved",
 			fmt.Errorf("could not resolve container %q ID", containerName))
@@ -263,7 +268,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return w.failBeforeJoin(ctx, content, pod, member, reasonImageTooLarge, err)
 	}
 	if member != nil {
-		return w.runGroupCheckpoint(ctx, content, pod, member, containerName, containerID, containerPID,
+		return w.runGroupCheckpoint(ctx, content, pod, member, containerName, runtimeContainerID, containerPID,
 			cuInterposeRequested, contentUID, artifactPath)
 	}
 	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, contentUID, artifactPath)
@@ -942,16 +947,6 @@ func (w *NodeController) killCheckpointProcess(log logr.Logger, pid int, reason 
 		return err
 	}
 	return nil
-}
-
-// containerIDForName returns the running container's CRI-stripped ID, or "" if absent.
-func containerIDForName(pod *corev1.Pod, containerName string) string {
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == containerName {
-			return snapshotruntime.StripCRIScheme(cs.ContainerID)
-		}
-	}
-	return ""
 }
 
 // isContentTerminal reports whether the work order already has a terminal condition.

@@ -22,6 +22,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -150,6 +151,7 @@ func (w *NodeController) forgetCaptureOutcome(name string) {
 		return
 	}
 	w.podGroups.captureOutcomes.Delete(name)
+	w.podGroups.captureTerminationRetries.Delete(name)
 }
 
 // captureSessionNode reads the node of the rank-0 member of m's
@@ -217,27 +219,50 @@ func (w *NodeController) pendingCaptureOutcome(content *snapshotv1alpha1.PodSnap
 	return held.(*captureOutcome)
 }
 
-// failInterruptedCapture fails a member that had started when this agent
-// restarted, and that no outcome of this agent covers. Its source may be
-// suspended mid-capture, so it is terminated, as a started member that fails
-// always is; the member is never checkpointed again.
-func (w *NodeController) failInterruptedCapture(
-	ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, containerName string,
-) error {
+// interruptedCaptureRetries bounds retrying termination of the recorded source.
+const interruptedCaptureRetries = 3
+
+type captureTerminationRetries struct {
+	uid   ktypes.UID
+	count int
+}
+
+func (w *NodeController) retryInterruptedCaptureTermination(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	held, _ := w.podGroups.captureTerminationRetries.Load(content.Name)
+	retries, _ := held.(captureTerminationRetries)
+	if retries.uid != content.UID {
+		retries = captureTerminationRetries{uid: content.UID}
+	}
+	if retries.count == interruptedCaptureRetries {
+		return false
+	}
+	retries.count++
+	w.podGroups.captureTerminationRetries.Store(content.Name, retries)
+	return true
+}
+
+// failInterruptedCapture ends only the container recorded before the member
+// started. That container may still be suspended. It never runs a second dump.
+func (w *NodeController) failInterruptedCapture(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod) error {
 	logger := logr.FromContextOrDiscard(ctx)
-	if containerID := containerIDForName(pod, containerName); containerID != "" {
-		if pid, _, err := w.runtime.ResolveContainer(ctx, containerID); err == nil {
-			w.recoverSourceAfterFailedDump(ctx, logger, pod, pid, executor.SuspendedSource{}, false)
+	cause := errors.New("the member already recorded Started; a member that started is never checkpointed again")
+	if id := content.Status.StartedContainerID; id != "" {
+		if err := w.runtime.TerminateContainer(ctx, id); err != nil {
+			if ctx.Err() != nil || w.retryInterruptedCaptureTermination(content) {
+				return fmt.Errorf("end the interrupted checkpoint's source: %w", err)
+			}
+			cause = fmt.Errorf("the source could not be ended and may still be suspended: %w", err)
+			w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminationFailed, cause.Error())
 		} else {
-			logger.Info("Cannot resolve the interrupted member's source; it may have ended", "error", err.Error())
+			w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminated,
+				"The recorded source container stopped after the checkpoint was interrupted")
 		}
 	}
+	w.podGroups.captureTerminationRetries.Delete(content.Name)
 	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonCheckpointInterrupted,
-		"Checkpoint failed: the agent restarted after the pod group member started")
+		"Checkpoint interrupted: "+cause.Error())
 	return w.recordCaptureOutcome(ctx, content, &captureOutcome{
-		uid:    content.UID,
-		reason: reasonCheckpointInterrupted,
-		cause:  errors.New("the agent restarted after the member started; a member that started is never checkpointed again"),
+		uid: content.UID, reason: reasonCheckpointInterrupted, cause: cause,
 	})
 }
 
@@ -268,7 +293,7 @@ func (w *NodeController) runGroupCheckpoint(
 	content *snapshotv1alpha1.PodSnapshotContent,
 	pod *corev1.Pod,
 	member *captureMember,
-	containerName, containerID string,
+	containerName, runtimeContainerID string,
 	containerPID int,
 	cuInterposeRequested bool,
 	contentUID, artifactPath string,
@@ -299,7 +324,7 @@ func (w *NodeController) runGroupCheckpoint(
 	artifact, err := w.checkpointFn(captureCtx, CheckpointParams{
 		Pod:                  pod,
 		ContainerName:        containerName,
-		ContainerID:          containerID,
+		ContainerID:          snapshotruntime.StripCRIScheme(runtimeContainerID),
 		ContainerPID:         containerPID,
 		ContentUID:           contentUID,
 		HostPath:             artifactPath,
@@ -308,7 +333,7 @@ func (w *NodeController) runGroupCheckpoint(
 		StoreID:              storeID,
 		Group:                g,
 		Committed: func(ctx context.Context) error {
-			if err := w.recordCaptureStarted(ctx, content); err != nil {
+			if err := w.recordCaptureStarted(ctx, content, runtimeContainerID); err != nil {
 				return err
 			}
 			recorded.Store(true)
@@ -320,6 +345,9 @@ func (w *NodeController) runGroupCheckpoint(
 		return w.recordCaptureOutcome(ctx, content, &captureOutcome{
 			uid: content.UID, ready: true, artifactPath: artifactPath, containerName: containerName, artifact: artifact,
 		})
+	}
+	if errors.Is(err, errCaptureAlreadyStarted) {
+		return w.failInterruptedCapture(ctx, content, pod)
 	}
 	failure, err := w.refineFullStaging(ctx, classifyCaptureFailure(err), err, containerPID)
 	attempt := settleAttempt(failure, err)
@@ -426,21 +454,26 @@ func (w *NodeController) failGroupCheckpointAfterPanic(
 	return w.endFailedMember(ctx, logger, content, pod, g, containerPID, started, executor.SuspendedSource{}, reasonAgentPanic, cause)
 }
 
-// recordCaptureStarted sets the Started condition on a member's content: the
-// record, written once and never removed, that the member crossed its point of
-// no return. It writes through content, so the capture's later status writes
-// start from the content it wrote.
-func (w *NodeController) recordCaptureStarted(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
+var errCaptureAlreadyStarted = errors.New("the member already recorded Started")
+
+// recordCaptureStarted records the member's start and its source container
+// together before the checkpoint changes the source. It writes through content
+// so later status writes use the version that recorded the start.
+func (w *NodeController) recordCaptureStarted(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, containerID string) error {
 	current := content.DeepCopy()
-	for range readyStatusConflictLimit {
+	for attempt := 0; ; attempt++ {
 		if contentStarted(current) {
 			*content = *current
-			return nil
+			return errCaptureAlreadyStarted
 		}
 		if isContentTerminal(current) {
 			return fmt.Errorf("PodSnapshotContent %s ended before the member started", current.Name)
 		}
+		if attempt == readyStatusConflictLimit {
+			break
+		}
 		patch := client.MergeFromWithOptions(current.DeepCopy(), client.MergeFromWithOptimisticLock{})
+		current.Status.StartedContainerID = containerID
 		meta.SetStatusCondition(&current.Status.Conditions, metav1.Condition{
 			Type:    snapshotv1alpha1.PodSnapshotConditionStarted,
 			Status:  metav1.ConditionTrue,

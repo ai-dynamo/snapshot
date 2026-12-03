@@ -64,6 +64,10 @@ type podGroups struct {
 	captureOutcomes sync.Map
 	restoreOutcomes sync.Map
 
+	// captureTerminationRetries counts CRI errors separately from other
+	// reconcile errors, by content name and UID.
+	captureTerminationRetries sync.Map
+
 	// leaving counts the members that wait in Leave for their session to end.
 	leaving sync.WaitGroup
 }

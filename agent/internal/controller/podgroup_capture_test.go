@@ -19,12 +19,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -327,6 +329,7 @@ func TestGroupCheckpointOfTwoMembersThroughTheirSession(t *testing.T) {
 		started := condition(got, snapshotv1alpha1.PodSnapshotConditionStarted)
 		require.NotNil(t, started, "the record is kept with Ready")
 		assert.Equal(t, metav1.ConditionTrue, started.Status)
+		assert.Equal(t, g.pods[i].Status.ContainerStatuses[0].ContainerID, got.Status.StartedContainerID)
 	}
 	assert.ElementsMatch(t, []string{
 		"leader admitted, started recorded: false", "leader committed, started recorded: true", "leader dumped",
@@ -527,21 +530,156 @@ func TestGroupCheckpointWhenCoordinatorRefusedSession(t *testing.T) {
 	assert.Empty(t, k.list())
 }
 
+func TestGroupCheckpointWhenTheStartWriteConflicts(t *testing.T) {
+	for _, recorded := range []bool{false, true} {
+		name := "unrelated status update"
+		if recorded {
+			name = "another start is recorded on the final reread"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := newCaptureGroup()
+			g.group.Spec.Members = g.group.Spec.Members[:1]
+			g.group.Status.Members = g.group.Status.Members[:1]
+			g.groupContent.Spec.Members = g.groupContent.Spec.Members[:1]
+			srv := ensureSession(t, captureGroupUID, captureMemberIDs[:1])
+			var w *NodeController
+			executor := &memberCheckpoint{w: func() *NodeController { return w }}
+			const earlierID = "containerd://earlier"
+			var writes []string
+			conflicts := 1
+			if recorded {
+				conflicts = readyStatusConflictLimit
+			}
+			funcs := &interceptor.Funcs{SubResourcePatch: func(ctx context.Context, c client.Client, subResource string,
+				obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+				content := obj.(*snapshotv1alpha1.PodSnapshotContent)
+				if subResource == "status" && contentStarted(content) && !isContentTerminal(content) {
+					writes = append(writes, content.Status.StartedContainerID)
+					if len(writes) <= conflicts {
+						if len(writes) == conflicts {
+							live := &snapshotv1alpha1.PodSnapshotContent{}
+							if err := c.Get(ctx, client.ObjectKeyFromObject(content), live); err != nil {
+								return err
+							}
+							if recorded {
+								live.Status.StartedContainerID = earlierID
+								live.Status.Conditions = content.Status.Conditions
+							} else {
+								meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+									Type: "External", Status: metav1.ConditionTrue, Reason: "OtherStatusUpdated",
+								})
+							}
+							if err := c.Status().Update(ctx, live); err != nil {
+								return err
+							}
+						}
+						return apierrors.NewConflict(schema.GroupResource{Group: snapshotv1alpha1.GroupVersion.Group,
+							Resource: "podsnapshotcontents"}, content.Name, errors.New("status changed"))
+					}
+				}
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			}}
+			w, _ = groupCaptureController(t, srv, g, executor.fn, funcs)
+			var stopped []string
+			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+				stopped = append(stopped, id)
+				return nil
+			}
+			require.NoError(t, w.reconcileCapture(within(t), g.contents[0].Name))
+			waitForLeaving(t, w)
+
+			got := getContent(t, w, g.contents[0].Name)
+			id := g.pods[0].Status.ContainerStatuses[0].ContainerID
+			if recorded {
+				assert.Len(t, writes, conflicts)
+				for _, written := range writes {
+					assert.Equal(t, id, written)
+				}
+				assert.NotContains(t, executor.steps(), "leader dumped")
+				assert.Equal(t, earlierID, got.Status.StartedContainerID)
+				assert.Equal(t, []string{earlierID}, stopped)
+				failed := condition(got, snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+			} else {
+				assert.Equal(t, []string{id, id}, writes)
+				assert.Equal(t, id, got.Status.StartedContainerID)
+				assert.NotNil(t, condition(got, "External"))
+				assert.True(t, isContentReady(got))
+				assert.Empty(t, stopped)
+			}
+		})
+	}
+}
+
 func TestGroupCheckpointAfterARestart(t *testing.T) {
-	t.Run("a member that started fails and is never checkpointed again", func(t *testing.T) {
-		g := newCaptureGroup()
-		meta.SetStatusCondition(&g.contents[0].Status.Conditions, metav1.Condition{
-			Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted"})
-		fc := &fakeCheckpointer{}
-		w, k := groupCaptureController(t, nil, g, fc.fn, nil)
+	for _, tc := range []struct {
+		name         string
+		recorded     string
+		replacement  bool
+		errorsBefore int
+		wantAttempts int
+		wantEvent    string
+	}{
+		{"the recorded container still runs", "containerd://worker-0", false, 0, 1, reasonSourcePodTerminated},
+		{"a replacement started before the record", "containerd://worker-0", true, 0, 1, reasonSourcePodTerminated},
+		{"CRI error then success", "containerd://worker-0", false, 1, 2, reasonSourcePodTerminated},
+		{"CRI errors exhaust retries", "containerd://worker-0", false, interruptedCaptureRetries + 1, interruptedCaptureRetries + 1, reasonSourcePodTerminationFailed},
+		{"no recorded ID", "", false, 0, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newCaptureGroup()
+			content := g.contents[0]
+			content.Status.StartedContainerID = tc.recorded
+			now := metav1.Now()
+			meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue,
+				Reason: "CheckpointStarted", LastTransitionTime: now,
+			})
+			if tc.replacement {
+				g.pods[0].Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+				g.pods[0].Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{
+					StartedAt: metav1.NewTime(now.Add(-time.Minute)),
+				}
+			}
+			fc := &fakeCheckpointer{}
+			w, k := groupCaptureController(t, nil, g, fc.fn, nil)
+			var stopped []string
+			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+				stopped = append(stopped, id)
+				if len(stopped) <= tc.errorsBefore {
+					return errors.New("CRI temporarily unavailable")
+				}
+				return nil
+			}
 
-		require.NoError(t, w.reconcileCapture(within(t), "content-leader"))
+			for range interruptedCaptureRetries {
+				w.captureQueue.AddRateLimited(content.Name)
+			}
+			for retry := range min(tc.errorsBefore, interruptedCaptureRetries) {
+				require.ErrorContains(t, w.reconcileCapture(within(t), content.Name), "CRI temporarily unavailable", retry)
+				assert.Nil(t, condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionFailed))
+				w.captureQueue.AddRateLimited(content.Name)
+			}
+			require.NoError(t, w.reconcileCapture(within(t), content.Name))
 
-		assert.False(t, fc.wasCalled())
-		got := getContent(t, w, "content-leader")
-		assert.Equal(t, reasonCheckpointInterrupted, condition(got, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
-		assert.Equal(t, []int{7}, k.list(), "the started member's source is terminated")
-	})
+			assert.False(t, fc.wasCalled())
+			assert.Empty(t, k.list(), "interruption recovery uses CRI, not a PID")
+			assert.Len(t, stopped, tc.wantAttempts)
+			for _, got := range stopped {
+				assert.Equal(t, tc.recorded, got)
+			}
+			failed := condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+			if tc.wantEvent != "" {
+				assert.Len(t, eventsForReason(w.clientset.(*k8sfake.Clientset), tc.wantEvent), 1)
+			}
+			if tc.wantEvent == reasonSourcePodTerminationFailed {
+				assert.Contains(t, failed.Message, "may still be suspended")
+			}
+		})
+	}
 
 	t.Run("a member without the record joins the attempt", func(t *testing.T) {
 		g := newCaptureGroup()

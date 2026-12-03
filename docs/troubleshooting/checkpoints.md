@@ -70,11 +70,12 @@ The reason is on the member's `PodSnapshot` and in the group's status:
 | --- | --- | --- |
 | `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Let `PodGroupSnapshot` create member snapshots and enable pod groups on their agents. See [Pod Group Membership](../reference/api.md#pod-group-membership) |
 | `CoordinatorUnreachable` | The node agent could not join the group's attempt before its deadline. The agent's log shows what it waited for | Check that the coordinator Pod on the rank-0 member's node is Ready |
-| `CheckpointInterrupted` | The node agent restarted after the member started, so the source was terminated | Take a new `PodGroupSnapshot` |
+| `CheckpointInterrupted` | The agent found a checkpoint that had already started. It tries to stop the recorded container. If it cannot stop it, the source may still be suspended | Check the member's message, then take a new `PodGroupSnapshot` |
 
-A member that fails before it starts is left as Snapshot found it. A member
-that started records it in the `Started` condition of its
-`PodSnapshotContent`, and its source ends.
+A member that fails before it starts is left as Snapshot found it. The
+`Started` condition on its `PodSnapshotContent` shows that it started. After an
+interruption, check the member's message to see whether the source may still
+be running or suspended.
 
 ```bash
 kubectl get podgroupsnapshot <name> -n <ns> -o jsonpath='{.status.members}'
@@ -243,9 +244,11 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 
 Once every member of a pod group has accepted, the attempt commits, and the
 agent sets the `Started` condition on the member's `PodSnapshotContent` before
-it changes the source. If it cannot, the member fails the attempt with
-`MemberFailed`, and its own source is left as Snapshot found it. Other members
-that had already started fail with it.
+it changes the source. The same write records the container ID. If the write
+fails, the agent fails the attempt with `MemberFailed` and leaves the source
+as it found it. Other members that already started fail with it. If the write
+succeeds but the agent loses the response and restarts, the agent reads the
+record and tries to stop only that container.
 
 **Likely causes:**
 

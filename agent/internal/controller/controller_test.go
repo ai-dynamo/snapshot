@@ -54,6 +54,7 @@ type fakeRuntime struct {
 	resolvedContainerIDs []string
 	resolveContainerPID  int
 	resolveContainerPIDs map[string]int
+	terminateContainerFn func(context.Context, string) error
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID string
 }
@@ -100,7 +101,10 @@ func (r *fakeRuntime) ResolveContainerPodUID(_ context.Context, _ string) (strin
 	return "", errors.New("not implemented")
 }
 
-func (r *fakeRuntime) TerminateContainer(_ context.Context, _ string) error {
+func (r *fakeRuntime) TerminateContainer(ctx context.Context, id string) error {
+	if r.terminateContainerFn != nil {
+		return r.terminateContainerFn(ctx, id)
+	}
 	return errors.New("not implemented")
 }
 
