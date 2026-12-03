@@ -102,6 +102,11 @@ storage:
   # pvc and s3 are implemented today.
   type: pvc
 
+  # The SnapshotStore used by requests that name none. The operator creates it
+  # from the values below when the cluster has no store. See "Default Store"
+  # in docs/operate/configure-storage.md.
+  defaultStoreName: default
+
   # PVC configuration (when type=pvc)
   pvc:
     # Create a new PVC (set to false if using existing PVC)

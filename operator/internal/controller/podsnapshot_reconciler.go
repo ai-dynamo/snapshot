@@ -77,9 +77,14 @@ type PodSnapshotReconciler struct {
 	NonCacheReadClient    client.Reader
 	Recorder              record.EventRecorder
 	TestFailureAnnotation string
-	// StoreID binds every new PodSnapshotContent to the configured store. Empty
-	// keeps producing legacy, path-addressed content.
-	StoreID string
+	// BindNewContents binds new content to a store through the store its
+	// PodSnapshot names. When off, new content has no store binding.
+	BindNewContents bool
+	// DefaultStoreName is the store of a PodSnapshot that names none.
+	DefaultStoreName string
+	// CleanupStoreID is the store ID that artifact cleanup serves. Content is
+	// bound only through a store with this ID. Empty skips the check.
+	CleanupStoreID string
 }
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=get;list;watch;update;patch
@@ -87,6 +92,7 @@ type PodSnapshotReconciler struct {
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=create;get;list;watch;update;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=nvidia.com,resources=snapshotstores,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
 
@@ -339,14 +345,65 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		return sr.failPodSnapshot(ctx, snap, "TestCaptureFailure",
 			fmt.Errorf("test-only checkpoint failure requested by source pod annotation %q", annotation))
 	}
-	content, err := sr.ensurePodSnapshotContent(ctx, snap, podSnapshotContentName(snap), pod)
+	resolution, err := resolveSnapshotStore(ctx, sr.Client, snap.Namespace, snap.Spec.SnapshotStoreName, sr.DefaultStoreName, sr.BindNewContents, sr.CleanupStoreID)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !resolution.Usable() {
+		if err := sr.confirmStoreOfLeftoverContent(ctx, snap); err != nil {
+			return sr.waitForStore(ctx, snap, err)
+		}
+		return sr.recordPendingReason(ctx, snap, resolution.Reason, resolution.Message)
+	}
+	content, err := sr.ensurePodSnapshotContent(ctx, snap, podSnapshotContentName(snap), pod, resolution.Store)
 	if err != nil {
 		if errors.Is(err, errContentConflict) {
 			return sr.failPodSnapshot(ctx, snap, "ContentConflict", err)
 		}
 		return ctrl.Result{}, err
 	}
+	if !content.DeletionTimestamp.IsZero() {
+		// Content that a store check deleted is still being removed.
+		return ctrl.Result{RequeueAfter: deletedContentRequeue}, nil
+	}
+	if resolution.Store != nil {
+		if err := sr.confirmStoreStillUsable(ctx, resolution.Store.Name, content); err != nil {
+			return sr.waitForStore(ctx, snap, err)
+		}
+	}
 	return sr.bindContent(ctx, snap, content.Name)
+}
+
+// deletedContentRequeue is the wait for content of this PodSnapshot that is
+// being deleted, before new content is created.
+const deletedContentRequeue = 5 * time.Second
+
+// waitForStore records why the content of the PodSnapshot was deleted: its
+// store is terminating, gone or replaced. The PodSnapshot waits for a usable
+// store, as it does when the store cannot be resolved. Any other error is
+// returned for a retry.
+func (sr *PodSnapshotReconciler) waitForStore(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, err error) (ctrl.Result, error) {
+	switch {
+	case errors.Is(err, errStoreTerminating):
+		return sr.recordPendingReason(ctx, snap, ReasonStoreTerminating, err.Error())
+	case errors.Is(err, errStoreGone), errors.Is(err, errStoreReplaced):
+		return sr.recordPendingReason(ctx, snap, ReasonStoreNotFound, err.Error())
+	}
+	return ctrl.Result{}, err
+}
+
+// confirmStoreOfLeftoverContent checks the store of content that an earlier
+// reconcile created and did not bind. Such content keeps a terminating store
+// from being released, so it is deleted when its store is terminating or gone.
+func (sr *PodSnapshotReconciler) confirmStoreOfLeftoverContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) error {
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	if err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: podSnapshotContentName(snap)}, content); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if verifyContentBacklink(snap, content) != nil || content.Spec.Storage == nil || content.Spec.Storage.SnapshotStoreName == "" {
+		return nil
+	}
+	return sr.confirmStoreStillUsable(ctx, content.Spec.Storage.SnapshotStoreName, content)
 }
 
 func containerReady(pod *corev1.Pod, name string) bool {
@@ -398,8 +455,8 @@ func validateSourcePod(snap *snapshotv1alpha1.PodSnapshot, pod *corev1.Pod) erro
 // so the content almost never exists here — assume it does not and Create it. The only way it can
 // already exist is a prior reconcile that created it but crashed before the status write, surfaced as
 // AlreadyExists; only then do we re-fetch, confirm it is ours (the spec is immutable), and adopt it.
-func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod) (*snapshotv1alpha1.PodSnapshotContent, error) {
-	content := sr.buildPodSnapshotContent(snap, contentName, pod)
+func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, store *snapshotv1alpha1.SnapshotStore) (*snapshotv1alpha1.PodSnapshotContent, error) {
+	content := sr.buildPodSnapshotContent(snap, contentName, pod, store)
 	if err := sr.Create(ctx, content); err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			existing := &snapshotv1alpha1.PodSnapshotContent{}
@@ -420,11 +477,64 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 	return content, nil
 }
 
+// errStoreTerminating means the store is terminating.
+var errStoreTerminating = errors.New("snapshot store is being deleted")
+
+// errStoreGone means the store does not exist.
+var errStoreGone = errors.New("snapshot store does not exist")
+
+// errStoreReplaced means another store has taken the name.
+var errStoreReplaced = errors.New("snapshot store was replaced by a store with another store ID")
+
+// confirmStoreStillUsable reads the store from the API server before the content
+// is bound. If the store is terminating or gone, or has another store ID than
+// the content, it deletes the content. Content on which the capture has
+// started is kept.
+// The store finalizer lists content live, so a store that is still there cannot
+// be released before the content goes.
+func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if captureStarted(content) {
+		return nil
+	}
+	store := &snapshotv1alpha1.SnapshotStore{}
+	err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: storeName}, store)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("re-read SnapshotStore %q: %w", storeName, err)
+	}
+	var reason error
+	switch {
+	case err != nil:
+		reason = errStoreGone
+	case !store.DeletionTimestamp.IsZero():
+		reason = errStoreTerminating
+	case content.Spec.Storage != nil && content.Spec.Storage.StoreID != store.Status.StoreID:
+		reason = errStoreReplaced
+	default:
+		return nil
+	}
+	if err := sr.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("delete PodSnapshotContent %q of store %q: %w", content.Name, storeName, err)
+	}
+	return fmt.Errorf("%w: store %q", reason, storeName)
+}
+
+// captureStarted reports whether the agent has written a result or a
+// publication to the content.
+func captureStarted(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	return len(content.Status.Conditions) > 0 || content.Status.Storage != nil
+}
+
 // buildPodSnapshotContent constructs the desired cluster-scoped PodSnapshotContent for a PodSnapshot.
-func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod) *snapshotv1alpha1.PodSnapshotContent {
+func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.PodSnapshot, contentName string, pod *corev1.Pod, store *snapshotv1alpha1.SnapshotStore) *snapshotv1alpha1.PodSnapshotContent {
 	var storage *snapshotv1alpha1.CheckpointStorageBinding
-	if sr.StoreID != "" {
-		storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: sr.StoreID}
+	labels := map[string]string{snapshotv1alpha1.SnapshotNodeLabel: pod.Spec.NodeName}
+	if store != nil {
+		storage = &snapshotv1alpha1.CheckpointStorageBinding{
+			StoreID:           store.Status.StoreID,
+			SnapshotStoreName: store.Name,
+			ReclaimPolicy:     store.Spec.ReclaimPolicy,
+		}
+		labels[snapshotv1alpha1.SnapshotStoreLabel] = store.Name
 	}
 	return &snapshotv1alpha1.PodSnapshotContent{
 		TypeMeta: metav1.TypeMeta{
@@ -434,9 +544,7 @@ func (sr *PodSnapshotReconciler) buildPodSnapshotContent(snap *snapshotv1alpha1.
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       contentName,
 			Finalizers: []string{maintenance.PodSnapshotContentArtifactCleanupFinalizer},
-			Labels: map[string]string{
-				snapshotv1alpha1.SnapshotNodeLabel: pod.Spec.NodeName,
-			},
+			Labels:     labels,
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{
@@ -616,7 +724,40 @@ func (sr *PodSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			handler.EnqueueRequestsFromMapFunc(sr.sourcePodToPodSnapshots),
 			builder.WithPredicates(sourcePodCapturePredicate()),
 		).
+		Watches(
+			&snapshotv1alpha1.SnapshotStore{},
+			handler.EnqueueRequestsFromMapFunc(sr.storeToWaitingPodSnapshots),
+		).
 		Complete(sr)
+}
+
+// storeToWaitingPodSnapshots returns the PodSnapshots that are not bound yet
+// and use the store that changed.
+func (sr *PodSnapshotReconciler) storeToWaitingPodSnapshots(ctx context.Context, obj client.Object) []reconcile.Request {
+	store, ok := obj.(*snapshotv1alpha1.SnapshotStore)
+	if !ok {
+		return nil
+	}
+	snaps := &snapshotv1alpha1.PodSnapshotList{}
+	if err := sr.List(ctx, snaps); err != nil {
+		log.FromContext(ctx).Error(err, "Failed to list PodSnapshots for a SnapshotStore change", "store", store.Name)
+		return nil
+	}
+	var requests []reconcile.Request
+	for i := range snaps.Items {
+		snap := &snaps.Items[i]
+		if ptr.Deref(snap.Status.BoundPodSnapshotContentName, "") != "" || isPodSnapshotTerminal(snap) {
+			continue
+		}
+		name := snap.Spec.SnapshotStoreName
+		if name == "" {
+			name = sr.DefaultStoreName
+		}
+		if name == store.Name {
+			requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(snap)})
+		}
+	}
+	return requests
 }
 
 func podSnapshotSourcePodIndexValues(obj client.Object) []string {

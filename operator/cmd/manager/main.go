@@ -33,6 +33,8 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
 	storageConfigPath := flag.String("snapshot-storage-config", "", "Path to resolved storage configuration shared with PageBroker")
+	s3AccessSettingsPath := flag.String("snapshot-s3-access-settings", "",
+		"Path to the access settings of the configured S3 store (credentials Secret, addressing, HTTP permission, CA bundle ConfigMap)")
 	artifactCleanupConfig := bindArtifactCleanupFlags(flag.CommandLine)
 	artifactCleanupS3CredentialsPath, artifactCleanupS3CABundlePath := bindArtifactCleanupS3Flags(flag.CommandLine)
 	cuInterposeConfig := bindCuInterposeFlags(flag.CommandLine)
@@ -56,9 +58,8 @@ func main() {
 	sourcePodSeccompProfile := flag.String("source-pod-seccomp-profile", podcontract.DefaultSeccompLocalhostProfile,
 		"Kubelet-local seccomp profile set on SnapshotJob source Pods; empty leaves the Pod template's seccomp settings unchanged")
 	flag.Parse()
-	storageCfg, storeID := mustStorageConfig(*storageConfigPath)
-	captureStoreID, err := newContentStoreID(storeID, *bindNewContents)
-	if err != nil {
+	storageCfg, storeID := mustStorageConfig(*storageConfigPath, *s3AccessSettingsPath)
+	if err := validateContentBinding(storeID, *bindNewContents); err != nil {
 		ctrl.Log.Error(err, "invalid content binding configuration")
 		os.Exit(1)
 	}
@@ -167,13 +168,24 @@ func main() {
 		NonCacheReadClient:    mgr.GetAPIReader(),
 		Recorder:              mgr.GetEventRecorderFor("podsnapshot-controller"),
 		TestFailureAnnotation: *testFailureAnnotation,
-		StoreID:               captureStoreID,
+		BindNewContents:       *bindNewContents,
+		DefaultStoreName:      *defaultSnapshotStore,
+		CleanupStoreID:        storeID,
 	}
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
 		os.Exit(1)
 	}
 
+	if err := mgr.Add(&controller.DefaultSnapshotStoreCreator{
+		Client: mgr.GetClient(),
+		Reader: mgr.GetAPIReader(),
+		Name:   *defaultSnapshotStore,
+		Config: storageCfg,
+	}); err != nil {
+		ctrl.Log.Error(err, "unable to set up the default SnapshotStore")
+		os.Exit(1)
+	}
 	if snapshotNamespace == "" {
 		ctrl.Log.Info("SnapshotStore controller is disabled: POD_NAMESPACE is not set")
 	} else {
@@ -226,6 +238,9 @@ func main() {
 		Recorder:                mgr.GetEventRecorderFor("snapshotjob-controller"),
 		CuInterposeContainer:    *cuInterposeConfig,
 		SourcePodSeccompProfile: *sourcePodSeccompProfile,
+		BindNewContents:         *bindNewContents,
+		DefaultStoreName:        *defaultSnapshotStore,
+		CleanupStoreID:          storeID,
 	}
 	if err := snapshotJobReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up SnapshotJob controller")
