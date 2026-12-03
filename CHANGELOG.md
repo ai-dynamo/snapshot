@@ -240,6 +240,11 @@ commit-level history for each release is on its
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
 
+- A restore Pod that replaces a deleted Pod of the same name no longer gets the
+  restore result of the deleted Pod. With that result on it, the node agent
+  treated the new Pod as a restore that had ended, and did not restore it. The
+  agent also no longer replaces the finalizers of the new Pod.
+
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
