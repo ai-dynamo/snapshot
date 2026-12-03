@@ -296,23 +296,40 @@ func pendingCaptureSourceFailure(snap *snapshotv1alpha1.PodSnapshot, content *sn
 // captureFromSourcePod is the no-content path: it resolves and validates the live source pod, then
 // creates the PodSnapshotContent and records the binding.
 func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) (ctrl.Result, error) {
+	ready := meta.FindStatusCondition(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
+	wasUnscheduled := ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == podSnapshotReasonSourcePodUnscheduled
 	pod, err := sr.getSourcePod(ctx, snap)
-	if err != nil {
+	if apierrors.IsNotFound(err) {
+		// A missing Pod fails the capture permanently, so confirm the cache miss.
+		pod, err = sr.readAuthoritativeSourcePod(ctx, snap)
 		if apierrors.IsNotFound(err) {
-			return sr.failPodSnapshot(ctx, snap, "SourcePodNotFound",
-				fmt.Errorf("source pod %q no longer exists", snap.Spec.Source.PodRef.Name))
+			message := fmt.Sprintf("source pod %q no longer exists", snap.Spec.Source.PodRef.Name)
+			if wasUnscheduled {
+				message += " (last observed waiting to be scheduled)"
+			}
+			return sr.failPodSnapshot(ctx, snap, podSnapshotReasonSourcePodNotFound, errors.New(message))
 		}
+	}
+	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if err = validateSourcePod(snap.Spec.Source.PodRef, pod); err != nil {
 		if errors.Is(err, errPodSnapshotPodUnscheduled) {
-			return sr.recordPendingReason(ctx, snap, podSnapshotReasonSourcePodUnscheduled,
+			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, podSnapshotReasonSourcePodUnscheduled,
 				fmt.Sprintf("waiting for source pod %q to be scheduled to a node", pod.Name))
 		}
 		if errors.Is(err, errPodSnapshotStalePodRef) {
 			return sr.failPodSnapshot(ctx, snap, snapshotv1alpha1.ReasonStalePodReference, err)
 		}
 		return ctrl.Result{}, fmt.Errorf("validate source pod: %w", err)
+	}
+	// If binding fails and the Pod disappears before the next reconcile, its
+	// last recorded observation must already reflect the node assignment.
+	if wasUnscheduled {
+		if err := sr.recordPendingReason(ctx, snap, "Pending",
+			fmt.Sprintf("source pod %q is scheduled to node %q", pod.Name, pod.Spec.NodeName)); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	if annotation := sr.TestFailureAnnotation; annotation != "" && pod.Annotations[annotation] == "true" {
 		target := snap.Spec.Source.PodRef.Containers[0]
@@ -510,14 +527,14 @@ func (sr *PodSnapshotReconciler) markPending(snap *snapshotv1alpha1.PodSnapshot,
 }
 
 // recordPendingReason persists a Pending reason, writing status only when it changed.
-func (sr *PodSnapshotReconciler) recordPendingReason(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, reason, message string) (ctrl.Result, error) {
+func (sr *PodSnapshotReconciler) recordPendingReason(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, reason, message string) error {
 	if !sr.markPending(snap, reason, message) {
-		return ctrl.Result{}, nil
+		return nil
 	}
 	if err := sr.Status().Update(ctx, snap); err != nil {
-		return ctrl.Result{}, fmt.Errorf("record pending reason %s: %w", reason, err)
+		return fmt.Errorf("record pending reason %s: %w", reason, err)
 	}
-	return ctrl.Result{}, nil
+	return nil
 }
 
 // failPodSnapshot marks the PodSnapshot Failed terminally (Failed=True, Ready=False) and records
