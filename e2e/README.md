@@ -721,7 +721,7 @@ straight from that capture manifest, and
 `framework_workloads.app_configmap()` builds the ConfigMap from the same
 `app.py`. Triton (`docs/using-snapshot/triton/`) runs its stock image with its
 own command and has no `app.py`. Its manifests pin the latest stable Triton
-release, and Dependabot proposes each new one.
+release.
 
 Point `SNAPSHOT_E2E_FRAMEWORK_IMAGE` at a different image to test an
 unpublished change (a fork of `vllm/vllm-openai`, for example) without

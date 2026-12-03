@@ -58,25 +58,6 @@ updates:
           - version-update:semver-major
           - version-update:semver-minor
 
-  # The Triton recipe pins the latest stable Triton release, the image the
-  # framework E2E runs. Each new release opens one pull request for the capture
-  # and restore manifests together, and that pull request runs the Triton case.
-  # It must also update the version in
-  # docs/using-snapshot/supported-frameworks/triton.md.
-  - package-ecosystem: docker
-    directories:
-      - /docs/using-snapshot/triton/capture
-      - /docs/using-snapshot/triton/restore
-    schedule:
-      interval: weekly
-    cooldown:
-      default-days: 7
-    groups:
-      triton:
-        group-by: dependency-name
-        patterns:
-          - "*tritonserver"
-
   # The e2e suite is a uv-managed Python project with its own lockfile.
   - package-ecosystem: uv
     directory: /e2e
