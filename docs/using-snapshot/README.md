@@ -81,8 +81,8 @@ V4.1 Flash, and later runs reuse the files. The model cache is a plain Kubernete
 volume, separate from the [snapshot volume](../get-started/installation.md#snapshot-volume) that
 Snapshot installs.
 
-The Triton recipe mounts the model cache at `/models`. Its first run downloads
-33 MB for DenseNet-121.
+The Triton recipes mount the model cache at `/models`. The first run of either
+recipe downloads 33 MB for DenseNet-121.
 
 The PVC requests 2 TiB with `ReadWriteMany` access from the default storage class,
 which holds all four models. Set `storageClassName` in
@@ -111,6 +111,7 @@ Choose one row from the table. The commands on the other pages use it.
 | TensorRT-LLM, Qwen3 0.6B | `tensorrt-llm` | `qwen3-0.6b` | `1` |
 | TensorRT-LLM, GLM 5.3 NVFP4 | `tensorrt-llm` | `glm-5.3` | `8` |
 | Triton, DenseNet-121 ONNX | `triton` | `densenet-onnx` | `1` |
+| Triton, DenseNet-121 ONNX on eight GPUs | `triton` | `densenet-onnx-8-gpu` | `8` |
 
 ### Set the Recipe Values
 
@@ -153,7 +154,8 @@ Before you use an eight-GPU recipe:
   on each framework page:
   [vLLM](supported-frameworks/vllm.md#eight-gpu-recipes),
   [SGLang](supported-frameworks/sglang.md#eight-gpu-recipes),
-  [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#eight-gpu-recipes).
+  [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#eight-gpu-recipes),
+  [Triton](supported-frameworks/triton.md#eight-gpu-recipes).
 - **Driver** - Multi-GPU restore needs a minimum CUDA user-mode driver version.
   See [Prerequisites](../get-started/prerequisites.md#multi-gpu-workloads).
 - **Agent image** - If you checkpoint with a `PodSnapshot`, the source manifest
@@ -162,7 +164,8 @@ Before you use an eight-GPU recipe:
   replica, under Deploy the Source Pod on the page for your framework
   ([vLLM](supported-frameworks/vllm.md#deploy-the-source-pod),
   [SGLang](supported-frameworks/sglang.md#deploy-the-source-pod),
-  [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#deploy-the-source-pod)). A
+  [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#deploy-the-source-pod),
+  [Triton](supported-frameworks/triton.md#deploy-the-source-pod)). A
   `SnapshotJob` creates the source replica itself, so you can skip this.
 
 To get the agent image, read it from the `snapshot-agent` DaemonSet in the

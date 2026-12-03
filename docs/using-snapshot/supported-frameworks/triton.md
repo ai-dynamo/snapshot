@@ -12,7 +12,7 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 > [!NOTE]
 > This example is validated on Triton Inference Server 2.75.0 (the pinned
 > `nvcr.io/nvidia/tritonserver:26.11-py3` image). It serves one ONNX model on
-> one GPU.
+> one GPU, and on eight B200 GPUs.
 
 ## How the Example Works
 
@@ -106,6 +106,17 @@ Triton fills in the rest of the model configuration from the ONNX file. To
 serve a different ONNX model, change the three arguments in a copy of the
 manifest.
 
+### Eight-GPU Recipes
+
+The eight-GPU recipe serves the same model. The `config.pbtxt` file sets no
+`instance_group`, so Triton loads one instance of the model on each GPU of the
+Pod. The recipe has no parallelism setting. For other GPUs, change only the
+`nodeSelector`.
+
+In the source Deployment, the multi-GPU launcher of Snapshot starts
+`tritonserver`. A `SnapshotJob` adds the launcher itself. See
+[Multi-GPU Workloads](../../reference/workload-contract.md#multi-gpu-workloads).
+
 ## Deploy the Source Pod
 
 This section is for a checkpoint with a `PodSnapshot`. It deploys the source Pod
@@ -117,12 +128,25 @@ If you checkpoint with a `SnapshotJob`, skip this section. The job creates the
 source replica itself. Continue with
 [Checkpoint, Option 2](../checkpoint.md#option-2---snapshotjob-checkpoint-a-throwaway-pod).
 
-1. Apply the source manifest:
+1. Apply the source manifest of your recipe. The commands on this page are for
+   the one-GPU recipe. For the eight-GPU recipe, use its manifest and its source
+   name (`$SOURCE_NAME`, from [Set the Names](../README.md#set-the-names)).
 
    ```bash
    kubectl apply \
      --namespace "$WORKLOAD_NAMESPACE" \
      --filename triton/capture/densenet-onnx.yaml
+   ```
+
+   **Eight-GPU recipe.** First set the agent image in the manifest, as
+   [Eight-GPU Recipes](../README.md#eight-gpu-recipes) describes: replace
+   `${SNAPSHOT_AGENT_IMAGE}` in the `snapshot-cuda-install` init container. Then
+   apply that manifest instead of the one above:
+
+   ```bash
+   kubectl apply \
+     --namespace "$WORKLOAD_NAMESPACE" \
+     --filename triton/capture/densenet-onnx-8-gpu.yaml
    ```
 
 2. Wait until Triton loads the model and is safe to checkpoint. The readiness
