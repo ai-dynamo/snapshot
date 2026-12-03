@@ -118,7 +118,8 @@ models, by a single session that follows the attempt it serves.
 - Configure each member as a standalone `PodSnapshot` is configured, so that
   members with different parts in the workload keep their own signals.
 - Keep single-Pod checkpoint and restore unchanged, apart from classifying a
-  restore's wait as `Pending`, and extend the existing resources only with
+  restore's wait as `Pending` and holding the traffic of a `hostNetwork` source
+  that keeps its TCP connections, and extend the existing resources only with
   optional fields.
 
 ### Non-Goals
@@ -192,8 +193,9 @@ formed, its members are fixed and each serves only that attempt; if it fails,
 the owner retires the whole replica, released members included, before
 creating it again. Finally, a plain `PodSnapshot` or a single restore Pod never contacts the
 coordinator, so existing users are unaffected, apart from the new version of
-cuInterpose's protocol and a restore's wait now classified as `Pending`
-([API](#api)).
+cuInterpose's protocol, a restore's wait now classified as `Pending`, and the
+capture of a `hostNetwork` Pod that keeps its TCP connections, which now needs
+cgroup v2 on its node ([API](#api)).
 
 ### User Stories
 
@@ -230,8 +232,9 @@ Redis-compatible server.
 | Capture is not atomic: each source ends at its own dump, and a failure after the commit terminates every member that has started. Release is not atomic either, since a member can fail before its release while its peers are already released. | Admission catches every condition that can be checked without side effects, every member records when it started, and member results report partial outcomes truthfully, so the owner can retire the group and retry with a new attempt. |
 | Snapshot does not freeze restored processes until release, because CUDA, cuInterpose, and library threads do the reconstruction inside them, so an application thread that runs early could observe a half-rebuilt state. | Release relies on the existing workload contract, which this SNEP extends to every thread that could touch shared memory, communicators, or preserved connections; an integration satisfies it only by holding every such thread until release, which a wrapper that gates only the main loop does not, and an enforced hold is left to future work. |
 | Between CRIU restore and CUDA unlock, a thread that calls CUDA blocks on the lock, which is not a recommended use of CUDA Checkpoint, and a failure in that window could leave such a thread stuck. | The locked window involves no coordination and lasts as long as for a single Pod, failing a restore terminates every restored process, and qualification measures both restore windows and injects failures into each. |
-| CRIU's network lock at capture and the agent's hold at restore pause the traffic of preserved connections while retransmission and user timeouts keep running, and keepalive too at capture, so a long dump or a slow peer can break them ([snapshot#577](https://github.com/ai-dynamo/snapshot/issues/577)). | Holds are taken as late and lifted as early as possible, a restore turns keepalive back on only once every member has restored its sockets, and qualification measures the whole interruption, including staggered dumps, to document the supported limits. |
-| At capture, CRIU's network lock covers a member's IP traffic only from the moment CRIU freezes it, and never covers RDMA, shared volumes, or external services, while dumps finish at different times. | Members must stop such traffic before reporting `ready-for-snapshot`, as the workload contract requires, and libraries tear down RDMA transports before the dump, which for NCCL means the application calling NCCL Checkpoint's prepare until CUDA's prepare phase does it. |
+| The agent's holds at capture and at restore pause the traffic of preserved connections while retransmission and user timeouts keep running for sockets with unsent or unacknowledged data, so a long dump or a slow peer can break them ([snapshot#577](https://github.com/ai-dynamo/snapshot/issues/577)). | A capture takes its hold only after `net-freeze`, and a restore lifts its hold as soon as every member has restored its sockets. Keepalive is off under both holds: a capture turns it off on the source's sockets and writes it back into the dumped images, and a restore turns it back on only once every member has restored its sockets. Qualification measures the whole interruption, including staggered dumps, to document the supported limits. |
+| The holds are eBPF programs on a container's cgroup, so every group capture, and every restore that keeps connections, needs cgroup v2 and BPF cgroup links on its node, and a capture's hold lasts only as long as its agent. | Admission installs and lifts a hold that drops nothing, so a node that cannot hold refuses the attempt before anything changes. An agent that dies takes the capture holds of its node with it, and every member it was capturing has started, so it fails and its source is terminated, as after any agent restart. No hold is pinned and none is a firewall rule, so nothing is left to clean up. |
+| At capture, a member's hold covers its container's IP traffic only from the `net-freeze` barrier on, and never covers RDMA, shared volumes, or external services, while dumps finish at different times. | Members must stop such traffic before reporting `ready-for-snapshot`, as the workload contract requires, and libraries tear down RDMA transports before the dump, which for NCCL means the application calling NCCL Checkpoint's prepare until CUDA's prepare phase does it. |
 | Sessions live only as long as the coordinator that holds them, so an attempt in flight ends if the coordinator that hosts its session restarts. | Each session lives in the coordinator on the node of the attempt's rank-0 member, which the attempt depends on anyway, since a restarted agent fails its own member; losing it is fail-stop and reported as `CoordinatorLost`, sessions on other nodes are unaffected, and a broken connection that reconnects does not fail an attempt. Every session pattern is safe to repeat, so replicating sessions later changes only the coordinator. |
 | Sessions hosted on the same node share the coordinator's memory, so a session's reservation caps how many attempts a node hosts at once. Every client the coordinator admits is an agent, and agents are one trust domain: in the coordinator's shared NATS account, a compromised agent can reach another attempt's buckets, for example through the reply subject of a request, which its permissions don't cover. | Each attempt reserves its data when its session is created and can't write past it, so records forged through a workload's relay fail only that workload's attempt, and an attempt that doesn't fit waits in admission. Control keys live outside the data reservations, so every session can still end, and each bucket bounds how many watches its members open. A compromised agent gains nothing it lacks already, since the agent's ServiceAccount can patch any Pod, and the token review keeps everything that isn't an agent out. Beta revisits one NATS account per attempt to isolate agents from each other, while a ValidatingAdmissionPolicy that lets the agent change only Pods' metadata and status narrows what a compromised agent can do. |
 | The agent sits on every coordination path, and an agent can restart in the middle of a restore. | The agent records its intent before CRIU starts and treats `restore-complete` as proof of release, so a restarted agent never replays CRIU and never kills a released workload. |
@@ -429,7 +432,7 @@ session's patterns rather than added to them:
 | Broadcast | The cuInterpose leader sends each round's command to every relay | One `Insert`, read with a waiting `Get` by every relay |
 | Gather to one rank | Relays return records, results, and new fabric handles to the leader | One key per rank, read by the leader |
 | All-gather | At admission, agents exchange their Pod IPs and identities, capture IDs, whether each member runs a relay, and at restore the NVLink fabric of members that shared GPU memory | One key per rank, read by every agent with a waiting `Get` |
-| Phase synchronization | Agents synchronize `admitted`, `net-freeze`, `sockets-restored`, and `release`, and `resume` once CUDA Checkpoint's resume phase is released | One `Barrier` per phase |
+| Phase synchronization | Agents synchronize `admitted`, `net-freeze`, `net-held`, `sockets-restored`, and `release`, and `resume` once CUDA Checkpoint's resume phase is released | One `Barrier` per phase |
 | Publish by key | The owner of a communicator or listening endpoint gives its peers a new identifier | `Insert` by the owner, waiting `Get` by each peer |
 | Failure | Any agent or relay, or the coordinator, ends the attempt | `Fail`, which ends every member's pending wait |
 
@@ -570,7 +573,11 @@ reads the member's rank, the group's size, the deadline, and the group's UID,
 which names the session. Each agent
 waits until its member is safe to capture, which the member's settings define
 as for any `PodSnapshot`: `ready-for-snapshot` by default, or the member's own
-`checkpointReadinessProbe`. It then connects to the session and contributes its Pod IP, its Pod
+`checkpointReadinessProbe`. It then connects to the session, checks that it can
+hold its source container's traffic, by installing and lifting a hold that
+drops nothing on that container's cgroup
+([Cross-Pod TCP connections](#cross-pod-tcp-connections)), and contributes
+its Pod IP, its Pod
 and container identity, and whether the Pod has opted into
 cuInterpose as SNEP-295 defines, to the admission exchange, while the
 relays run a first round that inspects every process and gathers the records to
@@ -580,7 +587,8 @@ barrier once its own checks pass, and the agent of the leader's Pod posts only
 after the leader has accepted the topology, so the barrier completes, and the
 attempt commits, only when every member and the leader have accepted. Admission
 therefore changes nothing in any workload: a mismatch, an invalid sharing
-topology, or a Pod IP that is not IPv4 ends the attempt as `Refused`, and a
+topology, a Pod IP that is not IPv4, or a source container whose cgroup cannot
+be held ends the attempt as `Refused`, and a
 member that never becomes ready ends it at its deadline as `DeadlineExceeded`,
 in both cases with every source as Snapshot found it.
 
@@ -598,11 +606,15 @@ unknown kind the kind of its creator. The leader revalidates a
 topology that now contains only application-owned shared memory, and fails the
 attempt if a rank gained a FABRIC peer since admission. Three more rounds then
 run the destructive cuInterpose phases. Finally,
-every agent locks and checkpoints CUDA, passes a `net-freeze` barrier, and only
-then runs CRIU, which drops all traffic in the Pod's network namespace as soon
-as it freezes the processes and keeps it dropped after the source ends. The
-barrier guarantees that no member's network is frozen while a peer still has a
-step that needs it; after the barrier, each member locks and dumps at its own
+every agent locks and checkpoints CUDA and passes a `net-freeze` barrier, which
+guarantees that no member's network is frozen while a peer still has a
+step that needs it. Each agent then installs a hold that drops all traffic of
+its source container, in both directions, turns `SO_KEEPALIVE` off on that
+container's TCP sockets, and waits at a `net-held` barrier until every member
+holds its own traffic. Only then does it run CRIU, with CRIU's own network lock
+skipped, after which it writes keepalive back into the dumped images. The hold
+stays until the source container's cgroup has no process left. After
+`net-held`, each member dumps at its own
 pace, and dumps that finish at different times reset no other member's sockets,
 as [Cross-Pod TCP connections](#cross-pod-tcp-connections) explains. Every
 artifact records the capture ID, which is the `PodGroupSnapshot`'s UID, its own member ID, and the ordered table of all
@@ -1095,42 +1107,67 @@ so that a node without cgroup v2 or BPF cgroup links refuses the attempt before
 it commits. It also refuses a capture whose `manageCgroupsMode` is `ignore`,
 since CRIU would then leave the restored processes outside that cgroup.
 
-At capture, the agent takes no hold of its own. Because the agent dumps with
-the Pod's network namespace marked as external, CRIU treats it as the dumped
-processes' own namespace, drops all incoming and outgoing traffic in it as soon
-as it freezes them, and never lifts that lock after a dump that ends them, so a
-dumped member cannot reset its peers while its Pod exists. The `net-freeze`
-barrier right before CRIU guarantees that no member's network is frozen while
-any member still has a step that needs its peers, such as CUDA's prepare phase
-or a cuInterpose round, so preserved connections stay live until every member is
-ready to dump. It does not order one member's lock against another member's
-dump, and it need not: after the barrier, each member's CRIU locks and dumps at
-its own pace, and because a dumped member's lock stays in place while its Pod
-exists, its peers' packets are dropped rather than answered with a reset,
-whichever member finishes first. The one case the lock cannot cover is a source
-Pod that is deleted, and whose IP a new Pod reuses and then resets a peer that
-has not dumped yet, which owners rule out by keeping sources until the group's
-capture has ended.
+At capture, each member's agent holds its source container's traffic itself,
+and CRIU skips its own network lock. The `net-freeze` barrier guarantees that
+no member's network is frozen while any member still has a step that needs its
+peers, such as CUDA's prepare phase or a cuInterpose round, so preserved
+connections stay live until every member is ready to dump. The agent then
+installs the same pair of programs on its source container's cgroup, set to
+drop every packet of that container's sockets, in both directions. The Pod's
+other containers, which are not dumped, keep their network. The member waits
+at the `net-held` barrier until every member holds its own traffic, and only
+then dumps. This second barrier exists because a hold acts only while a socket
+of its cgroup exists: once a dump has ended a source, its node answers a
+packet for one of its connections with a reset. After `net-held` no member
+sends, so each member dumps at its own pace, and whichever member finishes
+first, no packet reaches a peer whose sockets are gone. The hold stays until
+the source container's cgroup has no process left, whether the dump succeeded
+or failed, so a source that a failed dump resumed sends nothing to a peer that
+has already dumped. The agent alone has the links of this hold, so the hold
+goes when the agent does, and the member, which has started, then fails.
 
-CRIU's lock covers all of a member's IP traffic from its freeze onwards, but
-nothing before it, and nothing outside the kernel's IP stack. Every such channel
-must already be quiet when a member reports `ready-for-snapshot`: RDMA
-transports cannot be dumped and are torn down by their libraries before the
-dump, and files on shared volumes or calls to external services reflect
-whatever the application did before it quiesced. The lock therefore protects what the
-[workload contract](#workload-contract) cannot, namely kernel traffic on
-connections that the application has stopped using, without replacing that
-contract.
+The hold covers all of the container's IP traffic from the moment it is
+installed, but nothing before it, and nothing outside the kernel's IP stack.
+Every such channel must already be quiet when a member reports
+`ready-for-snapshot`: RDMA transports cannot be dumped and are torn down by
+their libraries before the dump, and files on shared volumes or calls to
+external services reflect whatever the application did before it quiesced. The
+hold therefore protects what the [workload contract](#workload-contract)
+cannot, namely kernel traffic on connections that the application has stopped
+using, without replacing that contract. A source still runs for a moment under
+the hold before CRIU freezes it, about 150 ms in the GB300 runs. What it sends
+then stays in the socket's send queue, is dumped with the socket, and is
+delivered after the restore.
 
-Neither CRIU's lock nor the agent's hold stops the kernel's TCP timers, so
-retransmission and user timeouts, and keepalive at capture, keep running while a
-peer is dumped or restored, and a long interruption can still break a preserved
+A Pod captured on its own keeps CRIU's network lock, which locks the Pod's
+network namespace and goes away with the Pod, with one exception. For a
+`hostNetwork` Pod whose capture keeps its established TCP connections, CRIU
+would lock each connection with DROP rules in the node's firewall and leave
+them there after the dump
+([snapshot#1285](https://github.com/ai-dynamo/snapshot/issues/1285)). The
+agent holds such a source the same way and skips CRIU's lock, with the hold in
+place for each dump as CRIU's lock would be: until the source has ended after
+a dump that succeeded, and until the dump has returned after one that failed.
+
+Neither hold stops the kernel's TCP timers. Retransmission and user timeouts
+keep running for a socket with unsent or unacknowledged data while a peer is
+dumped or restored, and a long interruption can still break a preserved
 connection ([snapshot#577](https://github.com/ai-dynamo/snapshot/issues/577)).
+A hold drops a TCP packet as a firewall does, so TCP sends the segment again
+with its usual backoff, and the connection outlasts the hold for as long as its
+retransmissions allow. Keepalive does not run under either hold. At capture,
+right after it installs the hold, the agent turns `SO_KEEPALIVE` off, through
+`pidfd_getfd`, on every connected TCP socket of the source container that has
+it on. After a dump that succeeds, it writes keepalive back on in the dumped
+images for exactly those sockets, so the checkpoint describes the workload as
+it was. A Pod captured on its own, whose hold is lifted after a failed dump,
+first gets keepalive back in its live sockets.
 At restore, the agent clears `SO_KEEPALIVE` in its copy of the CRIU image, so no
 keepalive probe can abort a preserved connection while a peer is still
 restoring, and turns it back on through `pidfd_getfd` at the `sockets-restored`
 barrier, before the tasks resume. Taking each
-hold as late and lifting it as early as possible shortens that window but does
+hold as late as possible, and lifting the restore's as early as possible,
+shortens that window but does
 not remove it, which is why qualification measures the whole interruption,
 including staggered dumps, and documents the supported limits. Connections
 through Service virtual IPs and to peers outside the group are still reset, and
@@ -1251,7 +1288,8 @@ hold that the crashed agent installed on preserved connections lasts no longer
 than the `nsrestore` that inherited its links, so a restarted agent has no hold
 to remove and looks for none.
 During capture, a restarted agent that finds the `Started` condition fails the
-member, as an agent restart does today. In every other case, a restarted agent
+member, as an agent restart does today, and terminates its source, whose hold
+went with the agent that died. In every other case, a restarted agent
 never rejoins an attempt in flight, at capture or at restore: it cannot tell
 whether a barrier released before it crashed, and the relay it had started is
 gone. It leaves its member's workload as Snapshot found it, and the member's
@@ -1673,6 +1711,7 @@ remain a compatible addition.
 | Control volume | Reserves `coordination/` for rendezvous endpoints | Gives every Pod a private and stable endpoint path |
 | Agent DaemonSet | The chart annotates the agent's Pod template with the group protocol versions it supports | Group controllers create member work only on nodes whose agent Pod is Ready and group-capable |
 | Single-Pod restore | Refuses a `PodSnapshot` that belongs to a group; `ClassifyRestoreOutcome` reads `SnapshotPending` and `ContentPending` as `Pending` | A member restores only with its group, and consumers see a wait as one |
+| Single-Pod capture | For a `hostNetwork` Pod whose capture keeps its established TCP connections, the agent holds the source container's traffic itself, with programs on its cgroup, and CRIU skips its network lock, which needs cgroup v2 and BPF cgroup links on the node. Any other capture is unchanged | The capture leaves no rule in the node's firewall ([snapshot#1285](https://github.com/ai-dynamo/snapshot/issues/1285)) |
 | `SnapshotJob` | Unchanged | Not applicable |
 
 [Appendix D](#d-api-definitions) gives the complete Go types with their
@@ -1810,7 +1849,7 @@ resource while their permissions remain, and only then turn the value off.
 ### Performance and Scalability
 
 Coordination is cheap relative to the data that capture and restore move. A
-capture adds five cuInterpose rounds and two barriers, and a restore eight
+capture adds five cuInterpose rounds and three barriers, and a restore eight
 rounds and three barriers, four once CUDA Checkpoint's resume phase adds `resume`,
 each costing a few in-cluster round trips. The session
 carries only metadata, never allocation bytes, which stay on their creator's
@@ -1875,6 +1914,10 @@ after alpha.
   each restore node, which Linux 5.9 and newer provide and which restore
   admission checks, a capture whose `manageCgroupsMode` is not `ignore`, and
   `pidfd_getfd`, which Linux 5.6 and newer provide.
+- For every group capture, cgroup v2 and BPF cgroup links on each source node,
+  also when the capture keeps no TCP connection, which capture admission
+  checks, and `pidfd_getfd` for the keepalive step. A `hostNetwork` Pod that is
+  captured on its own and keeps its TCP connections needs the same.
 - For communicators over RDMA, NCCL 2.31 or newer for NCCL Checkpoint, with
   `libnccl-checkpoint-shim.so` in the workload's `LD_PRELOAD` from its start,
   and later a release that restores in CUDA Checkpoint's resume phase.
@@ -2018,8 +2061,9 @@ settings, one using SNEP-411's HTTP probe and notification and the other the
 control-volume files, must each be captured only after their own signal and
 notified only after `release`. The
 same harness delays one member's dump and restore to measure how long preserved
-connections survive the hold: it reports the time between one member's network
-lock and its peer's socket dump, and the TCP timeout settings in effect, and
+connections survive the hold: it reports how long each member's traffic was
+held, the time between one member's dump and its peer's, and the TCP timeout
+settings in effect, and
 checks that the original connection still carries traffic after restore. NCCL Checkpoint's Redis client exercises the
 library endpoint.
 
@@ -2129,6 +2173,7 @@ today needs new Pods for the whole group; and import, which
 | A separately deployed Redis, etcd, or NATS | It adds a stateful service to secure and operate, still leaves membership and failure handling to Snapshot, and stores fabric handles where any client of the store can read them; embedding NATS in the coordinator keeps the store off the shelf without another deployment. |
 | A purpose-built protocol and in-memory store, as PyTorch's TCPStore is | It would let Snapshot shape every message, and a session could fail without a separate control store. But Snapshot would own and version a wire protocol across the agent and coordinator versions that coexist during a rollout, and reimplement what JetStream already provides, namely transport, waits, flow control, and memory limits. The gRPC coordinator it replaced (#700, #702) had about 70% more server-side code, plus generated code, and no client yet. |
 | Pods connect to the coordinator directly | It requires credentials inside Pods and possibly inside CRIU images, NetworkPolicy changes in every workload namespace, and exemptions from the TCP hold. |
+| CRIU's own network lock at capture, as in earlier revisions of this SNEP | A dump that fails unlocks the member's network while a peer that has already dumped cannot answer, so a member could not repeat a failed dump. For a `hostNetwork` Pod the lock is a pair of DROP rules per connection in the node's firewall, which a dump that succeeds leaves behind ([snapshot#1285](https://github.com/ai-dynamo/snapshot/issues/1285)). The agent's hold is in place on every member before any dump starts, stays whatever a dump does, and puts nothing in a firewall, on the Pod network and on the host network alike. |
 | The restore's hold as an nftables table in the restore Pod's network namespace, as in earlier revisions of this SNEP | It needs nf_tables on every node, and it cannot serve a `hostNetwork` Pod, whose namespace is the node's: the table would sit in the node's firewall, where it could drop another program's packets, outlive the Pod if the agent crashed, and collide between two members on one node. Programs on the restore container's cgroup act on that container's sockets only, write nothing to a firewall, and go away with their last link. |
 | A Session custom resource, or Secrets that persist each session from alpha | It would let an attempt survive a coordinator restart, but every operation would become an API write, fabric handles and bootstrap identifiers would sit in etcd, and a takeover helps only if it beats the hold and library timeouts; because every session pattern is safe to repeat, replicating sessions stays open as a change to the coordinator alone. |
 | cuInterpose as a CUDA Checkpoint client | CUDA does not order callbacks across clients, whereas cuInterpose must rebuild memory before libraries run, and it needs lockstep rounds at checkpoint as well as at restore. |
@@ -2211,10 +2256,11 @@ with only cuInterpose's leader logic, and its commands become a generic, pure
 broadcast of a step and its arguments. Group parameters come from the resources
 instead of Pod annotations, which removes the shared secret, and the per-Pod
 inspection becomes a group admission, without which every multi-node workload
-would be refused. Finally, the TCP hold applies only at restore, drops only preserved
-connections, and lifts at `sockets-restored`, which removes the prototype's
-conflict between the hold and its own coordination traffic, while capture
-relies on CRIU's own network lock.
+would be refused. Finally, the restore's TCP hold drops only preserved
+connections and lifts at `sockets-restored`, which removes the prototype's
+conflict between the hold and its own coordination traffic, while at capture
+the agent holds each source container's traffic itself, in place of CRIU's own
+network lock.
 
 ### C. Diagram sources
 

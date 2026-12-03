@@ -371,7 +371,10 @@ CHECKPOINT = (
         ("s", "R", "every relay writes cuinterpose.state and exits 0"),
         ("m", "A", "W", "CUDA lock and checkpoint on every process at once"),
         ("m", "A", "C", "barrier snapshot/net-freeze"),
-        ("m", "A", "W", "CRIU dump: locks the Pod's network at the freeze, member table in the manifest, the source ends"),
+        ("m", "A", "W", "hold the source container's traffic, turn keepalive off on its TCP sockets"),
+        ("m", "A", "C", "barrier snapshot/net-held"),
+        ("m", "A", "W", "CRIU dump with its network lock skipped: member table in the manifest, the source ends"),
+        ("s", "A", "turn keepalive back on in the dumped images, lift the hold once the source's cgroup is empty"),
         ("m", "A", "O", "member Captured on its PodSnapshotContent"),
         ("m", "A", "C", "Leave(captured)"),
         ("s", "O", "bind each member's content; every member Captured: group content and PodGroupSnapshot Ready"),
@@ -615,7 +618,9 @@ def phases():
         ("t", "Rounds: destructive phases"),
         ("g", "CUDA lock and checkpoint"),
         ("p", "Barrier: net-freeze"),
-        ("g", "CRIU dump, network locked"),
+        ("g", "Hold the source's traffic"),
+        ("p", "Barrier: net-held"),
+        ("g", "CRIU dump under the hold"),
     ])
 
     # Restore: every step in sequence. CRIU stops before the restored tasks
@@ -657,7 +662,8 @@ def phases():
     svg("phases.svg", W, ly + 34, "Phases of a group checkpoint and a group restore",
         "Checkpoint: the workload quiesces and reports ready-for-snapshot, admission all-gather, an INSPECT round, "
         "admitted barrier, commit, the Started record, CUDA prepare (beta), an inspection and a revalidation round, destructive cuInterpose "
-        "rounds, CUDA lock and checkpoint, net-freeze barrier, CRIU dump with its network lock. Restore: admission, admitted "
+        "rounds, CUDA lock and checkpoint, net-freeze barrier, the hold on the source's traffic, net-held barrier, CRIU dump "
+        "under the hold. Restore: admission, admitted "
         "barrier, commit, the RestoreStarted record, CRIU restore under a narrow "
         "hold, the sockets-restored barrier, after which the hold lifts and the tasks resume, CUDA restore, the "
         "cuInterpose rounds, the rendezvous endpoint, the resume barrier and CUDA resume once CUDA Checkpoint's resume phase is released (beta), "
@@ -674,8 +680,9 @@ def main():
              "inserts a reply that the leader collects.", *ROUND, width=860)
     sequence("checkpoint.svg", "Group checkpoint",
              "Admission with an INSPECT round, the admitted barrier and commit, the Started record, CUDA prepare (beta), an "
-             "INSPECT and a BEGIN_CHECKPOINT round, three destructive rounds, CUDA lock and checkpoint, net-freeze barrier, CRIU "
-             "dump.", *CHECKPOINT, width=960)
+             "INSPECT and a BEGIN_CHECKPOINT round, three destructive rounds, CUDA lock and checkpoint, net-freeze barrier, "
+             "the hold on the source container's traffic, net-held barrier, CRIU dump with its network lock skipped.",
+             *CHECKPOINT, width=960)
     sequence("restore.svg", "Group restore up to release",
              "Admission, commit, CRIU restore under a narrow hold, the sockets-restored barrier before the restored "
              "tasks resume, CUDA restore and the cuInterpose rounds, resume barrier and CUDA resume (beta), release "
