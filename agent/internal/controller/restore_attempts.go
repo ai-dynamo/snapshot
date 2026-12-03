@@ -15,42 +15,29 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// attemptSeed copies a Pod's retry status annotation into memory once, before
-// the agent loads any record of the Pod.
+// attemptSeed copies a Pod's stored retry status into memory once, before the
+// agent loads any record of the Pod.
 type attemptSeed struct {
 	once sync.Once
 	err  error
 }
 
-// seedAttempts copies every entry the Pod's retry status annotation holds for
-// this Pod into memory, the first time the agent loads a record of the Pod, as
-// after an agent restart. Every entry is copied, so the agent's next write of
-// the annotation keeps the entries of destinations it has not restored since.
-// An entry written for another Pod, such as one copied with the Pod's
-// annotations, is skipped. An annotation that cannot be parsed is an error:
-// the restore ends rather than grant attempts it cannot count.
+// seedAttempts copies every entry the retry status store holds for the Pod
+// into memory, the first time the agent loads a record of the Pod, as after an
+// agent restart. Every entry is copied, so the agent's next write keeps the
+// entries of destinations it has not restored since. A status the store
+// cannot read is an error: the restore ends rather than grant attempts it
+// cannot count.
 func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
 	value, _ := w.attemptSeeds.LoadOrStore(pod.UID, &attemptSeed{})
 	seed := value.(*attemptSeed)
 	seed.once.Do(func() {
-		status, found, err := types.RestoreRetryStatusFromAnnotations(pod.Annotations)
+		status, err := w.retryStatusStore.Load(pod)
 		if err != nil {
 			seed.err = err
 			return
 		}
-		if found {
-			// Counted as written, so a write that leaves no records still removes it.
-			w.retryStatusWritten.Store(pod.UID, retryStatusDigest(pod.Annotations[types.RestoreRetryStatusAnnotation]))
-		}
 		for container, entry := range status {
-			if entry.PodUID != pod.UID {
-				continue
-			}
-			if entry.ContainerID == "" {
-				seed.err = fmt.Errorf("%s entry for container %q has no container ID",
-					types.RestoreRetryStatusAnnotation, container)
-				return
-			}
 			w.restoreAttemptRecords.LoadOrStore(restoreContainerKey(pod.UID, container), entry)
 		}
 	})
@@ -72,7 +59,7 @@ func (op *restoreOperation) loadAttempts() (*types.ContainerRetryStatus, bool, e
 }
 
 // storeAttempts keeps the destination's record and queues the Pod's retry
-// status annotation for a write, which runs outside the restore.
+// status for a write, which runs outside the restore.
 func (op *restoreOperation) storeAttempts(record *types.ContainerRetryStatus) {
 	op.controller.restoreAttemptRecords.Store(restoreContainerKey(op.pod.UID, op.destination), *record)
 	op.controller.queueRetryStatus(op.pod)
