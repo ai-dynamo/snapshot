@@ -220,3 +220,23 @@ tests:
       - matchRegex:
           path: data["config.yaml"]
           pattern: '- "team-a"'
+
+  - it: names the claim mounted at the base path in the agent configuration
+    template: templates/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'claimName: "snapshot-pvc"'
+
+  - it: names no claim at the base path with an S3 default store
+    template: templates/configmap.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+    asserts:
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: 'claimName:'

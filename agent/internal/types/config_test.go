@@ -59,10 +59,11 @@ func TestAgentConfigValidateRequiresFixedStorageBasePath(t *testing.T) {
 
 func TestStorageSpecParsesTheClaimNamesTheChartWrites(t *testing.T) {
 	cfg := validAgentConfig()
-	document := "storage:\n  type: pvc\n  basePath: /checkpoints\n  claimNames:\n    - \"team-a\"\n    - \"team-b\"\n"
+	document := "storage:\n  type: pvc\n  basePath: /checkpoints\n  claimName: \"snapshot-pvc\"\n  claimNames:\n    - \"team-a\"\n    - \"team-b\"\n"
 	require.NoError(t, yaml.Unmarshal([]byte(document), cfg))
 
 	require.NoError(t, cfg.Validate())
+	assert.Equal(t, "snapshot-pvc", cfg.Storage.ClaimName)
 	assert.Equal(t, []string{"team-a", "team-b"}, cfg.Storage.ClaimNames)
 }
 

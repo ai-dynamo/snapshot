@@ -118,9 +118,11 @@ type NodeController struct {
 	startedRestoreContainers sync.Map
 
 	// stores reads the SnapshotStore objects. resolveStoreFn finds the store of
-	// bound content; nil skips the lookup.
+	// bound content; nil skips the lookup. claims maps the claim of a PVC store
+	// to its mount path.
 	stores         snapshotstore.Source
 	resolveStoreFn func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
+	claims         snapshotstore.Claims
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
 	// (podRefIndex). The source-pod informer uses it to map a pod event back to its work order.
@@ -326,6 +328,15 @@ func newDefaultController(
 	w.checkpointFn = w.executorCheckpoint
 	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 		return snapshotstore.Resolve(w.stores, binding)
+	}
+	w.claims = snapshotstore.Claims{
+		BasePath:        cfg.Storage.BasePath,
+		ListedDirectory: types.ListedClaimsDirectory,
+		DefaultClaim:    cfg.Storage.ClaimName,
+		Listed:          cfg.Storage.ClaimNames,
+		MountPoints: func() (map[string]bool, error) {
+			return snapshotstore.ReadMountPoints("/proc/self/mountinfo")
+		},
 	}
 	w.fetchManifestFn = func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		return executor.FetchArtifactManifest(ctx, cfg.PageBroker.ControlSocketPath, artifact)
@@ -930,7 +941,8 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
-	if err := w.requireStore(content.Spec.Storage); err != nil {
+	storage, err := w.resolveStorage(content.Spec.Storage)
+	if err != nil {
 		return nil, err
 	}
 	if content.Status.Storage != nil {
@@ -945,6 +957,7 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 				PublishedArtifact: &pagebroker.PublishedArtifact{
 					StoreId:        content.Spec.Storage.StoreID,
 					ArtifactHandle: published.ArtifactHandle,
+					Storage:        storage,
 				},
 			}, nil
 		}
@@ -953,14 +966,28 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 		fmt.Sprintf("Waiting for a published artifact for container %s", target.SourceContainerName))
 }
 
-// requireStore fails with a StoreUnavailable error when the store of a binding
-// cannot be used.
-func (w *NodeController) requireStore(binding *snapshotv1alpha1.CheckpointStorageBinding) error {
+// resolveStorage returns the store of a binding as PageBroker addresses it. It
+// fails with a StoreUnavailable error when the store cannot be used on this
+// node. A PVC store is the directory of the store on its claim. An S3 store
+// has no backend here: PageBroker uses the store it started with.
+func (w *NodeController) resolveStorage(binding *snapshotv1alpha1.CheckpointStorageBinding) (*pagebroker.StorageBackend, error) {
 	if w.resolveStoreFn == nil {
-		return nil
+		return nil, nil
 	}
-	_, err := w.resolveStoreFn(binding)
-	return err
+	store, err := w.resolveStoreFn(binding)
+	if err != nil {
+		return nil, err
+	}
+	if store.Spec.PVC == nil {
+		return nil, nil
+	}
+	directory, err := w.claims.StoreDirectory(store.Spec.PVC)
+	if err != nil {
+		return nil, err
+	}
+	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_Filesystem{
+		Filesystem: &pagebroker.FilesystemStorage{Directory: &directory},
+	}}, nil
 }
 
 // restorePodContainers owns one restore pass for the Pod. Workers never write

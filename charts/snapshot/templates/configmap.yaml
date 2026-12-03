@@ -97,6 +97,10 @@ data:
       {{- if (.Values.storage.nodeCache | default dict).enabled }}
       nodeCacheEnabled: true
       {{- end }}
+      {{- if eq .Values.storage.type "pvc" }}
+      # Claim mounted at the base path.
+      claimName: {{ .Values.storage.pvc.name | quote }}
+      {{- end }}
       {{- with .Values.storage.pvc.claimNames }}
       # Claims mounted below .claims in the base path, each in a directory of
       # its name.
