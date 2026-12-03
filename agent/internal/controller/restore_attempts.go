@@ -27,11 +27,9 @@ func (op *restoreOperation) storeAttempts(record *types.ContainerRetryStatus) {
 	op.controller.restoreAttemptRecords.Store(restoreContainerKey(op.pod.UID, op.destination), *record)
 }
 
-// startAttempt resolves the attempt about to start. A limit of 0 keeps no
-// record, so every pass starts the restore over with a full timeout, as
-// before retries. A restore that allows retries continues the destination's
-// record, which keeps its limit and deadline, or saves the first attempt as a
-// new record before it runs.
+// startAttempt resolves the attempt about to start. A restore that allows
+// retries continues the destination's record, which keeps its limit and
+// deadline, or saves the first attempt as a new record before it runs.
 func (op *restoreOperation) startAttempt() (*types.ContainerRetryStatus, error) {
 	now := op.controller.nowFn()
 	limit, err := op.retryLimit()
@@ -39,13 +37,18 @@ func (op *restoreOperation) startAttempt() (*types.ContainerRetryStatus, error) 
 		return nil, err
 	}
 	if limit == 0 {
-		record := op.firstAttempt(limit, now)
+		// When the limit is 0 there are no retries, so the attempt is only
+		// built and logged, not saved: the restore starts over with a full
+		// timeout whenever it runs again, as before retries. With retries, the
+		// attempt is saved, so this agent continues from its number and
+		// deadline when it runs the restore again.
+		record := op.newAttempt(limit, now)
 		op.logAttempt(record, now)
 		return record, nil
 	}
 	record, found := op.loadAttempts()
 	if !found {
-		record = op.firstAttempt(limit, now)
+		record = op.newAttempt(limit, now)
 	} else if !record.Deadline.IsZero() && !now.Before(record.Deadline) {
 		return nil, fmt.Errorf("restore timed out at %s, before attempt %d could start",
 			record.Deadline.UTC().Format(time.RFC3339), record.Attempt)
@@ -56,9 +59,9 @@ func (op *restoreOperation) startAttempt() (*types.ContainerRetryStatus, error) 
 	return record, nil
 }
 
-// firstAttempt is attempt 1 of a restore, with the limit and the deadline
+// newAttempt is attempt 1 of a restore, with the limit and the deadline
 // that ends every attempt.
-func (op *restoreOperation) firstAttempt(limit int, now time.Time) *types.ContainerRetryStatus {
+func (op *restoreOperation) newAttempt(limit int, now time.Time) *types.ContainerRetryStatus {
 	record := &types.ContainerRetryStatus{
 		Attempt:     1,
 		RetryLimit:  limit,
