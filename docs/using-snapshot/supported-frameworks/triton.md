@@ -20,22 +20,17 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 
 Triton loads the models in its model repository. Then it answers
 `GET /v2/health/ready` with a 200 status. The recipe uses this endpoint as the
-signal that the server is safe to checkpoint:
+signal that the server is safe to checkpoint. It is the readiness probe of the
+source Deployment, and the `checkpointReadinessProbe` of the `SnapshotJob`. A
+`SnapshotJob` without this probe waits for a `ready-for-snapshot` file, which
+Triton does not write. See
+[Lifecycle Hooks](../../reference/workload-contract.md#lifecycle-hooks).
 
-- **`SnapshotJob`** - The job sets a `checkpointReadinessProbe` on
-  `/v2/health/ready`. This probe is one of the
-  [Lifecycle Hooks](../../reference/workload-contract.md#lifecycle-hooks).
-  Snapshot checkpoints the container when the probe succeeds.
-- **`PodSnapshot`** - The readiness probe of the source Deployment is
-  `/v2/health/ready`. Snapshot checkpoints the container when the container is
-  Ready.
+Before Triton reports the model as ready, it runs one inference from the
+`model_warmup` entry in the `config.pbtxt` file of the model.
 
-The `config.pbtxt` file of the model has a `model_warmup` entry. Triton runs
-this entry while it loads the model, and reports the model as ready only after
-that. As a result, the snapshot contains a model that already ran one inference.
-
-Triton has no call that pauses inference. Nothing sends requests to the source
-Pod, so no inference is in flight when Snapshot checkpoints it.
+Triton has no call that pauses inference. Do not send requests to the source
+Pod, so that no inference is in flight at the checkpoint.
 
 ### After the Restore
 
@@ -54,29 +49,22 @@ that the restore worked, see
 ### Image and Settings
 
 The manifests run the Triton `26.11-py3` image without changes, and pin it by
-digest. Triton starts with its own command, `tritonserver`, and two arguments:
+digest. Triton starts with its own command, `tritonserver`. Its
+`--allow-gpu-metrics=false` argument turns off the GPU metrics of Triton, which
+are on by default. With GPU metrics on, the checkpoint fails at
+[dumping with CRIU](../../troubleshooting/checkpoints.md#dumping-with-criu).
 
-| Argument | What it does |
-|----------|--------------|
-| `--model-repository=/models/triton` | Serves the models in the [Model Cache](#model-cache). |
-| `--allow-gpu-metrics=false` | Turns off the GPU metrics of Triton, which are on by default. With GPU metrics on, the checkpoint fails at [dumping with CRIU](../../troubleshooting/checkpoints.md#dumping-with-criu). The other Triton metrics stay on. |
-
-The Triton container also mounts an empty `cuda-compat` volume at
-`/usr/local/cuda/compat`. The image has a CUDA forward-compatibility copy of
-`libcuda` for NVIDIA driver 620. On a node with an older driver, the container
-loads this copy, but the Snapshot restore uses the `libcuda` of the node driver.
-With two different `libcuda` versions, the restore does not complete. The empty
-volume hides the copy, so Triton also uses the `libcuda` of the node driver. On
-a node with driver 620 or newer, the volume has no effect.
+The image has a CUDA forward-compatibility copy of `libcuda` for NVIDIA driver
+620. On a node with an older driver, the restore does not complete while this
+copy is visible. An empty `cuda-compat` volume at `/usr/local/cuda/compat`
+hides it. On a node with driver 620 or newer, the volume has no effect.
 
 ### Model Cache
 
 An init container downloads the model from Hugging Face into the persistent
-[Model Cache](../README.md#model-cache). The model is DenseNet-121 in ONNX
-format. The init container also writes the `config.pbtxt` file of the model.
-
-The recipe mounts the model cache at `/models`. The model repository of Triton
-is the `triton` directory of the model cache:
+[Model Cache](../README.md#model-cache). It also writes the `config.pbtxt` file
+of the model. The `--model-repository=/models/triton` argument of Triton points
+at the `triton` directory of the model cache, which has this layout:
 
 ```text
 /models/triton/densenet_onnx/config.pbtxt
