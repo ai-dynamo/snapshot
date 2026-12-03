@@ -2126,49 +2126,6 @@ func TestCustomStorageFilesReachChild(t *testing.T) {
 	}
 }
 
-// Only an AppArmor profile or "none" needs securityfs, and only where it is
-// missing.
-func TestMountSecurityFSForCRIUMountsOnlyWhenNeeded(t *testing.T) {
-	visible := t.TempDir()
-	if err := os.Mkdir(filepath.Join(visible, "apparmor"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, tc := range map[string]struct {
-		path, profile string
-	}{
-		"no profile":               {path: t.TempDir(), profile: ""},
-		"SELinux":                  {path: t.TempDir(), profile: "selinux:system_u:system_r:container_t:s0"},
-		"none, AppArmor visible":   {path: visible, profile: criu.LSMProfileNone},
-		"AppArmor already visible": {path: visible, profile: "apparmor:cri-containerd.apparmor.d"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			unmount, err := mountSecurityFSForCRIU(tc.path, tc.profile, testr.New(t))
-			if err != nil {
-				t.Fatalf("mountSecurityFSForCRIU: %v", err)
-			}
-			if err := unmount(); err != nil {
-				t.Fatalf("unmount: %v", err)
-			}
-		})
-	}
-}
-
-// within bounds the securityfs unmount: a call that blocks gives an error in
-// time, and a call that returns passes its result through.
-func TestWithin(t *testing.T) {
-	unmountErr := errors.New("unmount failed")
-	if err := within(time.Second, func() error { return unmountErr }); !errors.Is(err, unmountErr) {
-		t.Fatalf("within(returns) = %v, want %v", err, unmountErr)
-	}
-
-	block := make(chan struct{})
-	defer close(block)
-	err := within(10*time.Millisecond, func() error { <-block; return nil })
-	if err == nil || !strings.Contains(err.Error(), "no answer in 10ms") {
-		t.Fatalf("within(blocks) = %v, want a timeout", err)
-	}
-}
-
 func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 	publishedArtifact := &pagebroker.PublishedArtifact{
 		StoreId:        "store-v1-" + strings.Repeat("a", 64),

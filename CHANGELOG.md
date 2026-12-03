@@ -226,6 +226,11 @@ commit-level history for each release is on its
   (#1002). An install with `rbac.create=false` must add this rule to its own
   operator ClusterRole. Before, the SnapshotJob kept an empty status and
   repeated a `SourceJobCreateFailed` event.
+- Checkpoint and restore work on SELinux nodes, such as OpenShift (#1221). The
+  node agent Pod runs at SELinux level `s0`, and CRIU now sees SELinux, so a
+  snapshot records each process's label. Snapshots taken on SELinux nodes by
+  earlier agent versions have no labels, and a restore refuses them under
+  `lsm-labels`: take them again.
 
 ### Deprecated
 
