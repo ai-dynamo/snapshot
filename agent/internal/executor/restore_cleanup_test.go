@@ -38,6 +38,8 @@ func TestCleanupRestore(t *testing.T) {
 		restoreErr       error
 		cleanupErr       error
 		failUnmount      bool
+		gpu              bool
+		stopErr          error
 		replies          []brokerReply
 		wantEvents       []string
 		wantCleanup      []string
@@ -105,6 +107,16 @@ func TestCleanupRestore(t *testing.T) {
 			wantNonRetryable: true,
 		},
 		{
+			name:        "a failed stop after the GPU drain is reported with the cleanup",
+			txn:         customStorage,
+			gpu:         true,
+			restoreErr:  attemptErr,
+			stopErr:     errors.New("stop refused"),
+			replies:     []brokerReply{{command: "abort"}},
+			wantEvents:  []string{"abort", "terminate", "unmount staging", "unmount bundle"},
+			wantCleanup: []string{"terminate failed restore after GPU drain: stop refused"},
+		},
+		{
 			name:        "a refused CustomStorage release after a restore is a cleanup error",
 			txn:         restoreTransaction{id: testRestoreTransaction, attempted: true, customStorage: true, gpuRestored: true},
 			restored:    true,
@@ -127,6 +139,13 @@ func TestCleanupRestore(t *testing.T) {
 			events := make(chan string, 16)
 			txn := tt.txn
 			txn.broker = servePageBrokerReplies(t, events, tt.replies...)
+			if tt.gpu {
+				txn.gpu = testCustomStorageExecution(t, txn.broker.ControlSocketPath)
+				txn.terminate = func(context.Context) error {
+					events <- "terminate"
+					return tt.stopErr
+				}
+			}
 			cleanup := restoreCleanup{mounts: testRestoreMounts(events, tt.failUnmount), restored: tt.restored, err: tt.cleanupErr}
 
 			err := cleanupRestore(context.Background(), testr.New(t), &txn, &cleanup, tt.restoreErr)
