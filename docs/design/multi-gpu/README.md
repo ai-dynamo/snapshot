@@ -909,6 +909,7 @@ An empty cell means that the row describes no limit.
 The tables use these terms:
 
 - A process *holds* an allocation while it has a handle or a mapping of it.
+  It has *released* the allocation once it has neither.
 - A *restored process* is a process that went through the restore.
   A process that starts later is not one.
 - A peer export that fails returns `CUDA_ERROR_UNKNOWN` to the application.
@@ -971,7 +972,7 @@ A restore gives every recreated allocation and multicast object a new handle.
 | One checkpoint restored several times | Each restore creates its own memory and its own handles. | |
 | Restore on other nodes | Every importer must be able to import the new handle on its GPUs. If an import fails, the shim aborts that process. [Groups of Pods](#groups-of-pods) describes the placement check before the restore. | CUDA and the NVLink fabric |
 | What an importer learns | Not the size, and not whether the handle names memory or a multicast object. `cuMemGetAllocationPropertiesFromHandle` answers alike for both. It names the creator's GPU by the number that the importer gives that GPU at the time of the call, so the number changes when a restore renumbers the importer's GPUs, and it is -2 when the importer cannot see that GPU. | CUDA |
-| An import used as the memory of a multicast object | `cuMulticastBindMem`, `cuMulticastBindAddr`, and their `_v2` forms return `CUDA_ERROR_INVALID_VALUE` when the member is a FABRIC import. They succeed with the process's own memory. | CUDA |
+| An import used as the memory of a multicast object | `cuMulticastBindMem`, `cuMulticastBindAddr`, and their `_v2` forms return `CUDA_ERROR_INVALID_VALUE` when the member is a FABRIC import. They succeed with shareable memory that the process created itself, measured with POSIX and with FABRIC memory. | CUDA |
 
 #### Legacy memory IPC sharing
 
@@ -1026,7 +1027,7 @@ These limits bound the sharing mechanisms above.
 | Session message of a group | 33 MiB | The coordinator fails with `session message exceeds size limit`. |
 | Control timeout | `SNAPSHOT_CONTROL_TIMEOUT_SECONDS`, 10 seconds by default | It bounds each peer export, and each process's reply to every coordinator step except `SAVE_ALLOCATIONS` and `LOAD_ALLOCATIONS`. All imports of one process in `RESTORE_UNICAST`, and its part of each multicast phase, must finish within it. |
 | Carrier timeout | `SNAPSHOT_CARRIER_TIMEOUT_SECONDS`, 3600 seconds by default | It bounds each process's `SAVE_ALLOCATIONS` and `LOAD_ALLOCATIONS`. |
-| Group deadline | The attempt's deadline | Every round of a group ends at it, as [Groups of Pods](#groups-of-pods) describes. |
+| Group deadline | The attempt's deadline | Every round of a group waits for its replies until it. A coordinator that still misses replies then waits for the session to end, which happens at the deadline by the session's clock, as [Groups of Pods](#groups-of-pods) describes. |
 | Virtual allocation handles | 2^48 over the life of a process | `CUDA_ERROR_OUT_OF_MEMORY`. |
 | Control requests in one process | One running and eight waiting. Peer exports do not use this queue. | The process refuses the request with `control queue full`, before it changes anything. |
 | Virtual handle tag | The top 16 bits of a virtual allocation handle are `0xd94d` | If the driver returns a handle with that tag, the shim aborts the process. |
@@ -1186,8 +1187,8 @@ These paths end an attempt or a workload:
 | `cuinterpose.state` exists in the checkpoint directory | `--prepare` refuses before any process enters checkpoint mode, exits with status 3, and asks for a new checkpoint directory. The source keeps running. |
 | Any failure of `--prepare` from its first `BEGIN_CHECKPOINT` exchange on, or a signal that ends the coordinator | The agent terminates the source, with the reason `its shared GPU mappings were removed and cannot be restored`. |
 | A process entered checkpoint mode | Every intercepted CUDA call in it returns `CUDA_ERROR_NOT_READY` until `RESTORE_MULTICAST_BINDINGS` completes. |
-| An intercepted call is blocked in the driver, for example a bind that waits for a device or a FABRIC import that waits for the fabric manager | `INSPECT` and `BEGIN_CHECKPOINT` refuse with `CUDA_ERROR_NOT_READY`. |
-| A preparation or restore step fails inside a process | The shim writes `cuinterpose: unrecoverable state change:` and the error, and aborts the process. |
+| An intercepted call is blocked in the driver, for example a bind that waits for a device or a FABRIC import that waits for the fabric manager | `INSPECT` and `BEGIN_CHECKPOINT` refuse with `CUDA_ERROR_NOT_READY`. A refusal of either changes nothing in the process, which runs on. |
+| A step after `BEGIN_CHECKPOINT` fails inside a process: a `PREPARE`, `SAVE_ALLOCATIONS`, `LOAD_ALLOCATIONS`, or `RESTORE` operation | The shim writes `cuinterpose: unrecoverable state change:` and the error, and aborts the process. |
 | The reply to a successful `LOAD_ALLOCATIONS` cannot be sent | The shim aborts the process. |
 | The shim's peer thread fails | The shim marks the process failed. Every intercepted call then fails, and the process refuses export requests with `cuinterpose state failed`. |
 | A member of a group of Pods fails | The session ends for every member, as [Groups of Pods](#groups-of-pods) describes. |
