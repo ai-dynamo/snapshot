@@ -854,8 +854,8 @@ Every other coordinator then exits with an error, without failing the session ag
 
 Outside these rounds, the members' agents wait for each other at the session's barriers.
 The attempt commits at `admitted`, and a capture passes `net-freeze` after GPU capture and before CRIU dumps.
-A restore keeps the direct IPv4 TCP connections between the members' Pod IPs on the Pod network.
-Admission refuses a `hostNetwork` member.
+A restore keeps the direct IPv4 TCP connections between the members' Pod IPs.
+Admission refuses the members whose connections it cannot keep, and [admitting the pod group](../../troubleshooting/restores.md#admitting-the-pod-group) lists those refusals, including the ones for `hostNetwork` Pods.
 Each member's CRIU restore stops at Snapshot's `post-restore` hook, while its sockets are still in repair mode, until every member passes `sockets-restored`.
 
 The members use the session's barriers instead of [CRIU Coordinator](https://github.com/checkpoint-restore/criu-coordinator), which makes peers wait for each other at CRIU's `network-lock` and `network-unlock` action scripts.
