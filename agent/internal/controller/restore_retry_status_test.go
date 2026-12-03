@@ -128,6 +128,21 @@ func TestWriteRetryStatusWritesEveryDestinationOnce(t *testing.T) {
 	}}, store.saves)
 }
 
+func TestWriteRetryStatusPublishesTheRecordsOnThePod(t *testing.T) {
+	w, pod := newRetryStatusController(t)
+	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
+	w.queueRetryStatus(pod)
+
+	writeQueuedRetryStatus(w)
+
+	assert.Len(t, retryStatusApplies(w), 1)
+	status, found := publishedRetryStatus(t, w, pod)
+	require.True(t, found)
+	assert.Equal(t, types.RestoreRetryStatus{
+		"engine-0": {Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID},
+	}, status)
+}
+
 func TestWriteRetryStatusSavesNoEntriesWithNoRecordsLeft(t *testing.T) {
 	w, pod, store := newMemoryRetryStatusController(t)
 	putAttempts(w, pod.UID, "engine-0", types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, ContainerID: "engine-0-id", PodUID: pod.UID})
