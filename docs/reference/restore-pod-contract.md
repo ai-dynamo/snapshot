@@ -135,6 +135,10 @@ failures; if restoration exceeds that budget, kubelet kills the container, and
 the restore is lost (see restart policy below). The node agent always writes
 the sentinel but does not require or inspect the optional probe.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6e2b90743040df1df7c9966887b8c796c294d2d1745dc020c54d997dc7c9ef00 -->
+
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
 `DefaultSeccompLocalhostProfile` to block io_uring for CRIU. Applying it at
@@ -142,6 +146,15 @@ container scope preserves the Pod-level policy inherited by unrelated
 sidecars. An empty value leaves seccomp unmanaged for environments that provide
 the restriction elsewhere. A destination container must not override a
 requested profile with a conflicting profile.
+
+On SELinux nodes, restored processes run with the SELinux label that the
+runtime assigns to the destination container. A restore into a container
+with an SELinux label requires a snapshot with recorded process labels.
+For an `lsm-labels` refusal, see [Inspecting Placeholder Container][lsm-labels].
+
+[lsm-labels]: ../troubleshooting/restores.md#inspecting-placeholder-container
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Snapshot replaces the command of every destination container with its restore
 proxy, `/snapshot-control/snapshot-restore-proxy`. The Pod object is not
