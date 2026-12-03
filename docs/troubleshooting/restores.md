@@ -133,7 +133,9 @@ rather than failed here. That includes a placeholder with an AppArmor or SELinux
 profile when the checkpoint manifest does not confirm a security label for every
 process (check `lsm-labels`). Agents that predate this check write no such
 record, so their checkpoints are refused even when the dumped processes carry
-labels. Re-checkpoint with an agent that records them.
+labels. Re-checkpoint with an agent that records them. On an SELinux node, an
+agent that logged `Failed to make SELinux visible to CRIU` at startup records
+no labels either. Fix that error before you re-checkpoint.
 
 **Likely causes:**
 
