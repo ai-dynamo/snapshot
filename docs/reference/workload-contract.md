@@ -256,6 +256,38 @@ carries depends on what creates it:
 The eight-GPU recipes in [Using Snapshot](../using-snapshot/README.md#choose-your-recipe)
 are complete examples of both.
 
+### Shared GPU Memory
+
+Multi-GPU support checkpoints and restores GPU memory that the processes of the
+target container share through `cuMemExportToShareableHandle`, the legacy
+`cuIpc*` memory calls, or multicast objects. An application that shares memory
+this way must avoid these cases:
+
+- **Do not read from, or shut down, the file descriptor** that
+  `cuMemExportToShareableHandle` returns. Pass it, duplicate it, and close it
+  as usual. After a read, no process can import that descriptor.
+- **Do not let the process that created shared memory exit** while other
+  processes still use the memory. The other processes keep running, but every
+  later checkpoint fails. For memory shared through a FABRIC handle, and for a
+  multicast object, the creator must also keep its own handle or mapping.
+- **Do not write `ready-for-snapshot` in the middle of a hand-off.** Memory
+  that its creator exported and released, and that no process has imported
+  yet, is not saved. Import it first.
+- **Do not share memory with a process outside the target container** through
+  a file descriptor or a `cuIpc*` handle. The import fails. Every CUDA process
+  in the container must also run with the multi-GPU libraries that the launcher
+  loads. Otherwise the checkpoint fails.
+- **Do not import FABRIC memory in a process that Snapshot does not checkpoint
+  together with the creator.** Snapshot does not detect that process. After a
+  restore it still uses the old memory, the restored creator uses new memory,
+  and neither sees an error.
+- **Do not give a FABRIC handle from before the checkpoint to a process that
+  starts after the restore.** Restored processes can import it. A new process
+  needs a handle that the creator exported after the restore.
+
+For every case and the error that it returns, see
+[Multi-GPU support](../design/multi-gpu/README.md#sharing-behavior-across-checkpoint-and-restore).
+
 ## Runtime Compatibility
 
 CRIU restores a process only if everything in it is checkpointable, so the
