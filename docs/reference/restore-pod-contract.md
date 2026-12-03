@@ -126,14 +126,17 @@ builder also injects the deprecated `DYN_SNAPSHOT_CONTROL_DIR` alias during
 the migration window; hand-authored Pods may omit the alias.
 
 The `restore-complete` startup probe shown above is optional workload lifecycle
-policy. Set `Options.EnableStartupGate` when Kubernetes must withhold readiness
-and liveness until restore completes. Kubernetes supports only one
+policy, except on a group target (see
+[Group Restore Targets](#group-restore-targets)), which always carries it. Set
+`Options.EnableStartupGate` when Kubernetes must withhold readiness and
+liveness until restore completes. Kubernetes supports only one
 startup probe, so the builder then replaces any existing startup probe with the
 canonical restore-completion gate while preserving workload liveness and
 readiness probes. Its failure threshold allows 1,800 consecutive one-second
 failures; if restoration exceeds that budget, kubelet kills the container, and
-the restore is lost (see restart policy below). The node agent always writes
-the sentinel but does not require or inspect the optional probe.
+the restore is lost (see restart policy below). A group target's budget is
+longer: see [Group Restore Targets](#group-restore-targets). The node agent
+always writes the sentinel but does not require or inspect the optional probe.
 
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
@@ -150,8 +153,13 @@ container is created. That needs NRI v0.10 or newer, enabled in the container
 runtime: containerd 2.2 or newer. The proxy is the container's PID 1. It waits
 for the restore, then follows the restored process: it forwards signals to it,
 and exits with its exit code, so the container ends when the restored workload
-does. If the proxy is not PID 1, the agent fails the restore. Keep the source's
-command in restore Pods; it never runs. Other containers in the Pod, such as
+does. If the proxy is not PID 1, the agent fails the restore.
+
+The plugin passes the container's own command and arguments to the proxy, after
+a `--`, as
+`/snapshot-control/snapshot-restore-proxy -- <command> <args...>`. Keep the
+source's command in restore Pods; it does not run unless the agent asks for a
+cold start (see [Cold start](#cold-start)). Other containers in the Pod, such as
 sidecars, are left alone. Nodes whose runtime cannot run the proxy restore
 without it; see [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
 
@@ -176,15 +184,37 @@ and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
 as in a Deployment, the container then ends in `CrashLoopBackOff` once the
 restored workload exits. Delete the Pod to restore again.
 
-The proxy reserves two exit codes:
+## Cold start
+
+The agent can ask the proxy to give up on the restore and run the container's
+own command in its place, by writing an empty `cold-start` file in the
+container's control directory (`/snapshot-control`). The proxy checks for it
+before `restore-complete` and `restore-failed`, so it wins over both. It removes
+the file, so a restarted container does not find it, then replaces itself with
+the command that follows the `--`, looked up in the container's `PATH`. That
+command is PID 1, with the environment and user the Pod spec gives.
+
+A cold start runs exactly the command in the Pod spec, so on a node with the
+proxy it must be the real workload command. An inert placeholder such as
+`["sleep", "infinity"]` would leave the Pod Running and healthy while it serves
+nothing.
+
+## Exit codes
+
+The proxy reserves these exit codes:
 
 - 112 (`RestoreNotRepeatableExitCode`): the Pod's one restore is used up. The
   restore failed, or an earlier container in the Pod already used it.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored
-  process.
+  process. On a cold start: there was no command after the `--`, or the proxy
+  could not remove the `cold-start` file.
+- 126 (`ColdStartExecFailedExitCode`): on a cold start, the command was found
+  but could not be run.
+- 127 (`ColdStartCommandNotFoundExitCode`): on a cold start, the command was not
+  found.
 
-Every other exit code is the restored workload's own, or 128 plus the number of
-the signal that ended it.
+Every other exit code is the restored workload's own, or, after a cold start,
+the command's own, or 128 plus the number of the signal that ended it.
 
 ## Nodes Without the Restore Proxy
 
@@ -195,8 +225,9 @@ and the agent restores the workload beside it. On such nodes:
 
 - Give every destination container an inert, long-running command, such as
   `["sleep", "infinity"]`. The source's command would start the workload from
-  scratch next to the restored one. An inert command also works on nodes with
-  the proxy, which replaces it.
+  scratch next to the restored one. Use this only for Pods that can land on
+  such nodes: on a node with the proxy the command is what a cold start runs
+  (see [Cold start](#cold-start)).
 - Add a liveness probe that checks the workload itself, such as its API.
 
 Without the proxy:
@@ -208,4 +239,81 @@ Without the proxy:
   the workload gets no `SIGTERM`; it is killed at the end of the grace period.
 - After a failed restore, the agent kills the container. If it starts again, it
   runs the inert command and is not restored. Delete the Pod to restore again.
-- The proxy's exit codes, 112 and 113, do not apply.
+- The proxy's exit codes, 112, 113, 126 and 127, do not apply, and there is no
+  cold start.
+
+## Group Restore Targets
+
+> [!NOTE]
+> Group restore is alpha. See
+> [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+
+A group restore Pod declares its snapshot and membership at creation. The
+workload controller supplies the labels that identify the group and member.
+
+| Annotation                       | Value |
+|----------------------------------|-------|
+| `nvidia.com/restore-from-group`   | The `PodGroupSnapshot` name in the Pod's namespace. |
+| `nvidia.com/restore-group-labels` | Comma-separated keys of the labels whose values identify the group. |
+| `nvidia.com/restore-member-label` | Key of the label whose value is the member ID. |
+| `nvidia.com/restore-container-map` | Optional `source=destination` pair when the destination container has a different name. |
+
+On Pods with `nvidia.com/restore-from-group`, the agent reports
+`Restored=False` with reason `RestoreIncompatible` for a malformed group
+restore declaration. The operator creates no attempt for that Pod.
+The declaration is malformed when:
+
+- The Pod also carries `nvidia.com/restore-from`.
+- `nvidia.com/restore-from-group` is empty or gives an invalid object name.
+- `nvidia.com/restore-group-labels` is empty, contains an invalid label key,
+  or includes the reserved `nvidia.com/podgroupsnapshot` label.
+- A label named in `nvidia.com/restore-group-labels` is missing from the Pod or
+  has an empty value.
+- `nvidia.com/restore-member-label` is missing or names an invalid or missing
+  label, its value is not a DNS label, or it also appears in
+  `nvidia.com/restore-group-labels`.
+
+A Pod that names a valid snapshot that does not exist waits for that snapshot,
+just as a single-Pod restore does.
+
+Use `podcontract.BuildGroupTarget` to set the annotations and shape the
+destination. It adds the control volume, mount, environment, and
+`restore-complete` startup probe.
+
+```go
+target, err := podcontract.BuildGroupTarget(
+    pod,
+    podcontract.GroupTargetRequest{
+        SnapshotName:         "prepared-model",
+        GroupLabelKeys:       []string{"workload.example.com/replica"},
+        MemberLabelKey:       "workload.example.com/member",
+        SourceContainer:      "main",
+        DestinationContainer: "server",
+    },
+    podcontract.Options{SeccompProfile: podcontract.DefaultSeccompLocalhostProfile},
+)
+```
+
+The startup probe checks every second with `failureThreshold: 2147483647`, so
+it does not expire in practice. Once an attempt exists and one of its Pods
+is scheduled, the formation timeout bounds the wait for the group to form.
+The restore deadline bounds the restore from formation. The workload owner
+bounds the wait until the snapshot exists and the first group Pod is
+scheduled. If that wait expires, the owner deletes the Pods.
+
+The operator validates each Pod before it claims it. The claim writes only
+`nvidia.com/restore-group-uid` in a patch conditional on the Pod's
+`resourceVersion`. A claimed Pod serves one restore attempt.
+
+- Give the destination an inert command. It runs on nodes without the restore
+  proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
+- Let each destination start independently. An init container that waits for
+  peers can prevent the group from forming.
+- Restore a member only with its group. Agents with group support refuse a
+  standalone restore of a `PodSnapshot` or content with `spec.podGroup` with
+  reason `RestoreIncompatible`. Standalone restore of a member is unsupported
+  on older agents.
+- Use `podcontract.ClassifyRestoreOutcome` to read progress. `GroupPending`,
+  `SnapshotPending`, and `ContentPending` classify as `Pending`.
+- A group member's `restore-complete` contains the attempt UID under `attempt`.
+  The agent uses it to confirm that this attempt released the destination.
