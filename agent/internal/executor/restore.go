@@ -30,8 +30,6 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-const failedRestoreTerminationTimeout = 30 * time.Second
-
 // execNSRestoreFunc is overridden in tests: execNSRestore execs the real
 // nsrestore binary inside the placeholder's namespaces, which needs a live
 // placeholder process and is not something a unit test can satisfy.
@@ -90,29 +88,6 @@ func NewRestoreCleanupError(err error) *RestoreCleanupError {
 
 func (e *RestoreCleanupError) Error() string { return e.Err.Error() }
 func (e *RestoreCleanupError) Unwrap() error { return e.Err }
-
-type restoreMount struct {
-	action        string
-	point         nsmount.MountPoint
-	keepOnSuccess bool
-}
-
-func cleanupRestoreMounts(ctx context.Context, mounts []restoreMount, restored bool) error {
-	var cleanupErr error
-	cleanupCtx := context.WithoutCancel(ctx)
-	for i := len(mounts) - 1; i >= 0; i-- {
-		if restored && mounts[i].keepOnSuccess {
-			if err := mounts[i].point.Release(); err != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release retained mount namespace: %w", err))
-			}
-			continue
-		}
-		if err := mounts[i].point.Unmount(cleanupCtx); err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%s: %w", mounts[i].action, err))
-		}
-	}
-	return cleanupErr
-}
 
 // RestoreRequest holds the parameters for a restore operation.
 type RestoreRequest struct {
@@ -802,18 +777,4 @@ func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebr
 		cancelRead.Close()
 		cancelWrite.Close()
 	}, nil
-}
-
-// abortRestoreTransaction keeps failed targets alive until the broker confirms
-// that all imported CUDA mappings and storage transfers have been drained.
-func abortRestoreTransaction(ctx context.Context, gpu *pagebroker.CustomStorageExecution, terminate func(context.Context) error) error {
-	abortErr := gpu.Abort(ctx)
-	if terminate != nil {
-		stopCtx, stop := context.WithTimeout(context.Background(), failedRestoreTerminationTimeout)
-		defer stop()
-		if err := terminate(stopCtx); err != nil {
-			return errors.Join(abortErr, fmt.Errorf("terminate failed restore after GPU drain: %w", err))
-		}
-	}
-	return abortErr
 }
