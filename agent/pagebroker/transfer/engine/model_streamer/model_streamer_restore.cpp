@@ -35,6 +35,9 @@ constexpr char kEndpointKey[] = "endpoint";
 constexpr char kAccessKeyIdKey[] = "access_key_id";
 constexpr char kSecretAccessKeyKey[] = "secret_access_key";
 constexpr char kSessionTokenKey[] = "session_token";
+constexpr char kUseVirtualAddressingKey[] = "use_virtual_addressing";
+constexpr char kNativeTrue[] = "1";
+constexpr char kNativeFalse[] = "0";
 
 constexpr unsigned kResponsePollTimeoutMs = 25;
 constexpr auto kCancellationPollInterval = std::chrono::milliseconds(25);
@@ -185,11 +188,74 @@ ModelStreamerRestore::ModelStreamerRestore(std::chrono::milliseconds submission_
 {
 }
 
+void
+ModelStreamerSessionGate::Enter()
+{
+  std::unique_lock lock(mutex_);
+  changed_.wait(lock, [this] { return pending_ends_ == 0; });
+  ++inside_;
+}
+
+void
+ModelStreamerSessionGate::Leave() noexcept
+{
+  {
+    std::lock_guard lock(mutex_);
+    --inside_;
+  }
+  changed_.notify_all();
+}
+
+bool
+ModelStreamerSessionGate::EndPending() const noexcept
+{
+  return pending_ends_ != 0;
+}
+
+void
+ModelStreamerSessionGate::EndAll(void* const* handle) noexcept
+{
+  {
+    std::unique_lock lock(mutex_);
+    if (*handle == nullptr)
+      return;
+    ++pending_ends_;
+    changed_.wait(lock, [this] { return inside_ == 0; });
+    // Hold the mutex across the native calls: no session can enter, and the
+    // registered handles cannot change. A session that waited here for another
+    // end finds its handle already cleared.
+    for (void** session : handles_) {
+      if (*session != nullptr) {
+        runai_file_streamer_end(*session);
+        *session = nullptr;
+      }
+    }
+    --pending_ends_;
+  }
+  changed_.notify_all();
+}
+
+void
+ModelStreamerSessionGate::Register(void** handle)
+{
+  std::lock_guard lock(mutex_);
+  handles_.push_back(handle);
+}
+
+void
+ModelStreamerSessionGate::Unregister(void** handle) noexcept
+{
+  std::lock_guard lock(mutex_);
+  handles_.erase(std::remove(handles_.begin(), handles_.end(), handle), handles_.end());
+}
+
 ModelStreamerRestore::ModelStreamerRestore(
     ModelStreamerSessionOptions options,
     std::chrono::milliseconds submission_timeout,
-    const model_streamer::settings::Options& settings)
-    : submission_timeout_(submission_timeout),
+    const model_streamer::settings::Options& settings,
+    std::shared_ptr<ModelStreamerSessionGate> gate)
+    : gate_(gate ? std::move(gate) : std::make_shared<ModelStreamerSessionGate>()),
+      submission_timeout_(submission_timeout),
       restore_batch_bytes_(settings.restore_batch_bytes.value_or(kDefaultRestoreBatchBytes)),
       restore_preparation_slots_(settings.restore_preparation_slots.value_or(kDefaultRestorePreparationSlots)),
       options_(std::move(options)),
@@ -209,6 +275,7 @@ ModelStreamerRestore::ModelStreamerRestore(
     if (value->find('\0') != std::string::npos)
       throw std::invalid_argument("Model Streamer session options must not contain NUL bytes");
   }
+  gate_->Register(&streamer_handle_);
 }
 
 ModelStreamerRestore::~ModelStreamerRestore() noexcept
@@ -216,6 +283,7 @@ ModelStreamerRestore::~ModelStreamerRestore() noexcept
   RequestStop();
   if (worker_.joinable())
     worker_.join();
+  gate_->Unregister(&streamer_handle_);
 }
 
 bool
@@ -302,6 +370,10 @@ ModelStreamerRestore::Start()
   append(kAccessKeyIdKey, options_.access_key_id);
   append(kSecretAccessKeyKey, options_.secret_access_key);
   append(kSessionTokenKey, options_.session_token);
+  if (options_.use_virtual_addressing) {
+    keys.push_back(kUseVirtualAddressingKey);
+    values.push_back(*options_.use_virtual_addressing ? kNativeTrue : kNativeFalse);
+  }
   if (!keys.empty()) {
     const int status = runai_file_streamer_set_credentials(
         streamer_handle_, keys.data(), values.data(), static_cast<unsigned>(keys.size()));
@@ -417,6 +489,8 @@ ModelStreamerRestore::SubmitPending()
       return;
     if (!entry)
       break;
+    if (!EnterGate())
+      break;
     if (streamer_handle_ == nullptr)
       Start();
     // Retain the queued reference until submission and registration finish.
@@ -425,6 +499,25 @@ ModelStreamerRestore::SubmitPending()
     if (!AdmitAndSubmit(entry))
       return;
     RemoveHandledSubmission();
+  }
+}
+
+bool
+ModelStreamerRestore::EnterGate()
+{
+  if (inside_gate_)
+    return !gate_->EndPending();
+  gate_->Enter();
+  inside_gate_ = true;
+  return true;
+}
+
+void
+ModelStreamerRestore::LeaveGateIfIdle() noexcept
+{
+  if (inside_gate_ && active_.empty()) {
+    inside_gate_ = false;
+    gate_->Leave();
   }
 }
 
@@ -550,8 +643,10 @@ void
 ModelStreamerRestore::ProcessWork()
 {
   SubmitPending();
-  if (active_.empty())
+  if (active_.empty()) {
+    LeaveGateIfIdle();
     return;
+  }
 
   StreamerResponse response;
   std::shared_ptr<StreamerEntry> completed;
@@ -592,6 +687,7 @@ ModelStreamerRestore::ProcessWork()
   // Healthy idle sessions stay open; only failed entries need a native drain.
   if (unfinished_ == 0 && !active_.empty())
     FinishFailedSession();
+  LeaveGateIfIdle();
 }
 
 void
@@ -612,10 +708,13 @@ ModelStreamerRestore::FinishFailedSession()
 void
 ModelStreamerRestore::StopStreamer() noexcept
 {
-  if (streamer_handle_ != nullptr) {
-    runai_file_streamer_end(streamer_handle_);
-    streamer_handle_ = nullptr;
+  // The end stops native access of this session at once, and waits for the
+  // other sessions of the gate to drain. Leave first so that it can proceed.
+  if (inside_gate_) {
+    inside_gate_ = false;
+    gate_->Leave();
   }
+  gate_->EndAll(&streamer_handle_);
 }
 
 void

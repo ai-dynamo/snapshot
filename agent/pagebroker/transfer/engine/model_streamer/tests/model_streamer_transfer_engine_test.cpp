@@ -30,6 +30,17 @@
 namespace fs = std::filesystem;
 using namespace snapshot::pagebroker;
 
+namespace snapshot::pagebroker {
+class ModelStreamerTransferEngineTestPeer {
+ public:
+  static std::shared_ptr<ModelStreamerRestore> Acquire(
+      const ModelStreamerTransferEngine& engine, const S3Connection& connection)
+  {
+    return engine.AcquireRestore(connection);
+  }
+};
+}  // namespace snapshot::pagebroker
+
 namespace {
 struct FakeResponse {
   RunaiFileStreamerSubmissionId submission_id;
@@ -690,4 +701,42 @@ TEST_F(ModelStreamerTransferEngineTest, CancelledRestoreDrainsBeforeEngineReplac
   EXPECT_EQ(starts, 2U);
   std::ifstream(root_.path() / "recovered/data").get(byte);
   EXPECT_EQ(byte, 'a');
+}
+
+TEST_F(ModelStreamerTransferEngineTest, PassesTheAddressingModeOfTheStore)
+{
+  ModelStreamerTransferEngine engine(Config());
+  EXPECT_THROW(engine.StageRestore(Prepared(), root_.path() / "failed"), std::runtime_error);
+  EXPECT_EQ(configured.at("use_virtual_addressing"), "0");
+}
+
+TEST_F(ModelStreamerTransferEngineTest, KeepsOneSessionForEachConnection)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto other = options_.connection;
+  other.region = "other-region";
+  const auto first = ModelStreamerTransferEngineTestPeer::Acquire(engine, options_.connection);
+  EXPECT_EQ(ModelStreamerTransferEngineTestPeer::Acquire(engine, options_.connection), first);
+  const auto second = ModelStreamerTransferEngineTestPeer::Acquire(engine, other);
+  EXPECT_NE(second, first);
+  EXPECT_EQ(ModelStreamerTransferEngineTestPeer::Acquire(engine, other), second);
+  EXPECT_EQ(ModelStreamerTransferEngineTestPeer::Acquire(engine, options_.connection), first);
+  EXPECT_EQ(starts, 0U);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, LimitsTheNumberOfSessions)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto connection = options_.connection;
+  std::vector<std::shared_ptr<ModelStreamerRestore>> in_use;
+  in_use.push_back(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
+  for (int i = 0; i < 3; ++i) {
+    connection.region = "region-" + std::to_string(i);
+    in_use.push_back(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
+  }
+  connection.region = "one-too-many";
+  EXPECT_THROW(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection), TransferError);
+  // A session that no restore is using makes room.
+  in_use.pop_back();
+  EXPECT_NO_THROW(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
 }

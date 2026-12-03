@@ -3,6 +3,8 @@
 
 #include "model_streamer_transfer_engine.hpp"
 
+#include <algorithm>
+#include <cstddef>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -12,6 +14,9 @@
 
 namespace snapshot::pagebroker {
 namespace {
+// Bounds the reader memory and connections that concurrent stores can use.
+constexpr std::size_t kMaxRestoreSessions = 4;
+
 [[noreturn]] void
 RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
 {
@@ -48,36 +53,52 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
 }  // namespace
 
 ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer)
-    : store_(std::move(config)), model_streamer_(std::move(model_streamer)), restore_(CreateRestore())
+    : store_(std::move(config)), model_streamer_(std::move(model_streamer)),
+      gate_(std::make_shared<ModelStreamerSessionGate>())
 {
   ValidateModelStreamerEnvironment(store_.config().transfer);
+  // Create the session of the configured store now, so that invalid restore
+  // settings fail at startup.
+  const auto& connection = store_.config().transfer.connection;
+  sessions_.push_back(Session{connection, CreateRestore(connection)});
 }
 
 std::shared_ptr<ModelStreamerRestore>
-ModelStreamerTransferEngine::CreateRestore() const
+ModelStreamerTransferEngine::CreateRestore(const S3Connection& connection) const
 {
   model_streamer_.ValidateEnvironment();
-  const auto& options = store_.config().transfer;
-  const auto& connection = options.connection;
   return std::make_shared<ModelStreamerRestore>(
       ModelStreamerSessionOptions{connection.region, connection.endpoint, connection.access_key_id,
-                                  connection.secret_access_key, connection.session_token},
-      options.restore_timeout, model_streamer_);
+                                  connection.secret_access_key, connection.session_token,
+                                  connection.use_virtual_addressing},
+      store_.config().transfer.restore_timeout, model_streamer_, gate_);
 }
 
-// Reuse a healthy coordinator; replace it after a terminal native failure.
-// Existing callers keep the old wrapper until they finish cleanup.
+// Existing callers keep a replaced or removed wrapper until they finish cleanup.
 std::shared_ptr<ModelStreamerRestore>
-ModelStreamerTransferEngine::AcquireRestore() const
+ModelStreamerTransferEngine::AcquireRestore(const S3Connection& connection) const
 {
   // Declare before the lock so destruction joins the old worker after unlocking.
   std::shared_ptr<ModelStreamerRestore> previous;
   std::lock_guard lock(restore_mutex_);
-  if (restore_->Failed()) {
-    auto replacement = CreateRestore();
-    previous = std::exchange(restore_, std::move(replacement));
+  for (auto& session : sessions_) {
+    if (session.connection == connection) {
+      if (session.restore->Failed())
+        previous = std::exchange(session.restore, CreateRestore(connection));
+      return session.restore;
+    }
   }
-  return restore_;
+  if (sessions_.size() == kMaxRestoreSessions) {
+    // Each session holds its own reader memory and connections. Make room by
+    // removing a session that no restore is using.
+    const auto idle = std::find_if(sessions_.begin(), sessions_.end(),
+        [](const Session& session) { return session.restore.use_count() == 1; });
+    if (idle == sessions_.end())
+      throw TransferError(Failure::STORAGE_UNAVAILABLE, "too many S3 stores are being restored at once");
+    previous = std::move(idle->restore);
+    sessions_.erase(idle);
+  }
+  return sessions_.emplace_back(Session{connection, CreateRestore(connection)}).restore;
 }
 
 IoEngine
@@ -91,7 +112,7 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
 {
   try {
     cancellation.ThrowIfCancelled();
-    AcquireRestore()->Stage(preparation.inventory, destination, cancellation);
+    AcquireRestore(store_.config().transfer.connection)->Stage(preparation.inventory, destination, cancellation);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
