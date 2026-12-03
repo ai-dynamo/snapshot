@@ -192,6 +192,7 @@ func TestReleaseRestoreSource(t *testing.T) {
 		wantMounts    int
 		wantCommitted bool
 		wantOpen      bool
+		wantTimed     bool
 		wantErr       string
 		wantStep      Step
 	}{
@@ -201,6 +202,7 @@ func TestReleaseRestoreSource(t *testing.T) {
 			wantEvents:    []string{"unmount staging", "commit"},
 			wantMounts:    1,
 			wantCommitted: true,
+			wantTimed:     true,
 		},
 		{
 			name:        "a failed source unmount leaves the transaction to expire",
@@ -215,6 +217,7 @@ func TestReleaseRestoreSource(t *testing.T) {
 			wantEvents: []string{"unmount staging", "commit"},
 			wantMounts: 1,
 			wantOpen:   true,
+			wantTimed:  true,
 			wantErr:    "commit refused",
 			wantStep:   StepCommitRestore,
 		},
@@ -227,10 +230,16 @@ func TestReleaseRestoreSource(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
 			defer cancel()
 
-			releaseRestoreSource(ctx, testr.New(t), &txn, &cleanup)
+			commitDuration := releaseRestoreSource(ctx, testr.New(t), &txn, &cleanup)
 
 			if got := receivedEvents(events); !reflect.DeepEqual(got, tt.wantEvents) {
 				t.Fatalf("release steps = %v, want %v", got, tt.wantEvents)
+			}
+			if tt.wantTimed && commitDuration <= 0 {
+				t.Fatalf("commit duration = %v, want the commit timed", commitDuration)
+			}
+			if !tt.wantTimed && commitDuration != 0 {
+				t.Fatalf("commit duration = %v, want 0 without a commit", commitDuration)
 			}
 			if len(cleanup.mounts) != tt.wantMounts {
 				t.Fatalf("mounts left tracked = %d, want %d", len(cleanup.mounts), tt.wantMounts)
@@ -251,6 +260,59 @@ func TestReleaseRestoreSource(t *testing.T) {
 				t.Fatalf("cleanup step = %q, want %q", StepOf(cleanup.err), tt.wantStep)
 			}
 		})
+	}
+}
+
+func TestRestoreCleanupUnmountsTrackedMountsInReverse(t *testing.T) {
+	var calls []string
+	var cleanup restoreCleanup
+	for _, name := range []string{"bundle", "shim", "source"} {
+		cleanup.track(restoreMount{action: "unmount " + name, point: testMountPoint{t: t, name: name, calls: &calls}})
+	}
+	var tracked []string
+	for _, mount := range cleanup.mounts {
+		tracked = append(tracked, mount.action)
+	}
+	if want := []string{"unmount bundle", "unmount shim", "unmount source"}; !reflect.DeepEqual(tracked, want) {
+		t.Fatalf("tracked mounts = %v, want %v", tracked, want)
+	}
+
+	cleanup.unmountAll(context.Background())
+
+	if want := []string{"unmount source", "unmount shim", "unmount bundle"}; !reflect.DeepEqual(calls, want) {
+		t.Fatalf("unmount calls = %v, want %v", calls, want)
+	}
+	if len(cleanup.mounts) != 0 || cleanup.err != nil {
+		t.Fatalf("after unmountAll: %d mounts tracked, cleanup error %v; want none", len(cleanup.mounts), cleanup.err)
+	}
+}
+
+func TestRestoreCleanupFailJoinsEveryError(t *testing.T) {
+	unmountErr := errors.New("unmount agent bundle from placeholder: device busy")
+	commitErr := failStep(StepCommitRestore, errors.New("commit refused"))
+	var cleanup restoreCleanup
+
+	cleanup.fail(nil)
+	if cleanup.err != nil {
+		t.Fatalf("cleanup error after a nil failure = %v, want none", cleanup.err)
+	}
+	cleanup.fail(unmountErr)
+	cleanup.fail(commitErr)
+	cleanup.fail(nil)
+
+	if !errors.Is(cleanup.err, unmountErr) || !errors.Is(cleanup.err, commitErr) {
+		t.Fatalf("cleanup error = %v, want both failures", cleanup.err)
+	}
+}
+
+func TestRestoreCleanupUnmountSourceWithNoMounts(t *testing.T) {
+	var cleanup restoreCleanup
+
+	if !cleanup.unmountSource(context.Background()) {
+		t.Fatal("unmountSource() = false with no mounts tracked, want true")
+	}
+	if cleanup.err != nil {
+		t.Fatalf("cleanup error = %v, want none", cleanup.err)
 	}
 }
 
