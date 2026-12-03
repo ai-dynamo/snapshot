@@ -5,24 +5,34 @@ package executor
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/checkpoint-restore/go-criu/v8/crit"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/fdinfo"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/fown"
+	sk_inet "github.com/checkpoint-restore/go-criu/v8/crit/images/sk-inet"
+	sk_opts "github.com/checkpoint-restore/go-criu/v8/crit/images/sk-opts"
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
+	"google.golang.org/protobuf/proto"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
@@ -130,6 +140,9 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		podIP string
+		// hostNetwork is the source Pod's setting, and tcpEstablished the
+		// agent's.
+		hostNetwork, tcpEstablished bool
 		// noStaging leaves PageBroker's staging directory missing, so writing
 		// the manifest, the last step before admission, fails.
 		noStaging     bool
@@ -152,8 +165,25 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			wantReason: session.ReasonRefused,
 		},
 		{
+			name:           "the Pod uses hostNetwork, and the capture keeps its TCP connections",
+			podIP:          "10.0.0.1",
+			hostNetwork:    true,
+			tcpEstablished: true,
+			wantStep:       StepAdmitGroup,
+			wantReason:     session.ReasonRefused,
+		},
+		{
 			name:          "the dump fails",
 			podIP:         "10.0.0.1",
+			wantStep:      StepDumpCRIU,
+			wantDumped:    true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:          "the Pod uses hostNetwork, the capture keeps no TCP connection, and the dump fails",
+			podIP:         "10.0.0.1",
+			hostNetwork:   true,
 			wantStep:      StepDumpCRIU,
 			wantDumped:    true,
 			wantCommitted: true,
@@ -177,8 +207,12 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			cfg := &types.AgentConfig{
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+				CRIU:       types.CRIUSettings{TcpEstablished: tc.tcpEstablished},
 			}
-			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: tc.podIP, Group: member}
+			req := CheckpointRequest{
+				ContentUID: "content-uid", ContainerName: "main", PodIP: tc.podIP, HostNetwork: tc.hostNetwork,
+				Group: member,
+			}
 			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
@@ -340,7 +374,7 @@ func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(
 				peerEnded = runPeer(t, peer, own, group.NetFreeze)
 			} else {
 				// The peer fails the attempt, as its failed preparation would.
-				peerEnded = runLatePeer(t, peer, own, group.NetFreeze, true, letGo, steps)
+				peerEnded = runLatePeer(t, peer, own, true, letGo, steps, group.NetFreeze)
 			}
 			socket := serveCheckpointStaging(t, t.TempDir())
 			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
@@ -433,6 +467,24 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			name:        "the restore Pod's IP is not IPv4",
 			captured:    capturedAs("member-0", "member-0", "member-1"),
 			targetPodIP: "fd00::1",
+			wantStep:    StepAdmitGroup,
+			wantReason:  session.ReasonRefused,
+		},
+		{
+			name:        "the restore moves both members to one IP",
+			captured:    capturedAs("member-0", "member-0", "member-1"),
+			targetPodIP: "10.0.0.2",
+			wantStep:    StepAdmitGroup,
+			wantReason:  session.ReasonRefused,
+		},
+		{
+			name: "a member's Pod IP at capture is not IPv4",
+			captured: func() *types.PodGroupManifest {
+				captured := capturedAs("member-0", "member-0", "member-1")
+				captured.Members[1].PodIP = netip.MustParseAddr("fd00::2")
+				return captured
+			}(),
+			targetPodIP: "10.0.0.1",
 			wantStep:    StepAdmitGroup,
 			wantReason:  session.ReasonRefused,
 		},
@@ -734,7 +786,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			steps := make(chan string, 4)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
-				group.NetFreeze, tc.peerFails, letGo, steps)
+				tc.peerFails, letGo, steps, group.NetFreeze)
 			socket := serveCheckpointStaging(t, t.TempDir())
 			// Only the dump is replaced. The GPU checkpoint before net-freeze
 			// runs, with no CUDA process to checkpoint.
@@ -790,7 +842,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 	steps := make(chan string, 8)
 	letGo := make(chan struct{})
 	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
-		group.NetFreeze, false, letGo, steps)
+		false, letGo, steps, group.NetFreeze)
 	socket := serveCheckpointStaging(t, t.TempDir())
 	originalDump := dumpCheckpointFunc
 	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
@@ -995,16 +1047,23 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			steps := make(chan string, 8)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
-				group.Release, tc.peerFails, letGo, steps)
+				tc.peerFails, letGo, steps, group.SocketsRestored, group.Release)
 			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
-			socket := serveCheckpointStaging(t, t.TempDir())
-			// nsrestore, which runs CRIU in the placeholder, and the check of
-			// the process it restored are replaced.
+			// The staged copy opens no file, so the member keeps no connection.
+			staging := t.TempDir()
+			writeEmptyFilesImage(t, staging)
+			socket := serveCheckpointStaging(t, staging)
+			// nsrestore, which runs CRIU in the placeholder, is replaced by its
+			// post-restore hook alone, on the peer sync socket. The check of the
+			// process it restored is replaced too.
 			originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
 			t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
-				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+				_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
 			) (*RestoreInNamespaceResult, error) {
+				if err := awaitPeers(kept.nsrestore)(); err != nil {
+					return nil, err
+				}
 				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 			}
 			validated := make(chan struct{})
@@ -1052,10 +1111,17 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 // before any member arrives at release.
 func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *testing.T) {
 	member, peer := joinMembers(t)
-	peerEnded := runPeer(t, peer,
-		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+	steps := make(chan string, 8)
+	// The peer restores its sockets, and is then held before release until
+	// the member's restore has returned.
+	letGo := make(chan struct{})
+	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
+		false, letGo, steps, group.SocketsRestored, group.Release)
 	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
-	socket := serveCheckpointStaging(t, t.TempDir())
+	// The staged copy opens no file, so the member keeps no connection.
+	staging := t.TempDir()
+	writeEmptyFilesImage(t, staging)
+	socket := serveCheckpointStaging(t, staging)
 	// What nsrestore writes to its stdout when the in-namespace restore fails.
 	reported := failStep(StepRestoreCUDA, errors.New("restore cuinterpose: cuinterpose coordinator: "+
 		"exit status 3: rank 0 could not import the memory of rank 1"))
@@ -1063,22 +1129,27 @@ func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *
 	require.NoError(t, err)
 	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
 	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
-		nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+	execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+		_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
 	) (*RestoreInNamespaceResult, error) {
+		// CRIU's post-restore hook reports the restored sockets before the
+		// CUDA restore starts.
+		if err := awaitPeers(kept.nsrestore)(); err != nil {
+			return nil, err
+		}
 		return nil, nsrestoreOutputOf(t, string(stdout), "").failure(exitStatusError(t, "exit 1"), nil)
 	}
 	validateRestoredProcessFunc = func(string, int, logr.Logger) error {
 		t.Error("the restore went on past nsrestore")
 		return nil
 	}
-	steps := make(chan string, 8)
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
 		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
 	}
 	restored, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: steps})
+	close(letGo)
 
 	assert.Equal(t, StepRestoreCUDA, StepOf(err), "%v", err)
 	require.EqualError(t, err, reported.Error())
@@ -1086,7 +1157,7 @@ func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *
 	outcome := <-peerEnded
 	assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
 	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed}, "the peer passed release")
-	assert.Equal(t, []string{"unmount staging", "unmount bundle"}, received(steps))
+	assert.Equal(t, []string{"unmount staging", "unmount bundle", "the peer arrives at release"}, received(steps))
 }
 
 func TestRestoreRefusesAPodGroupMembersArtifactOnItsOwn(t *testing.T) {
@@ -1238,16 +1309,18 @@ func runPeer(t *testing.T, peer *group.Member, own group.Admission, next string)
 // that does not wait for it the time to go on without it.
 const peerDelay = 50 * time.Millisecond
 
-// runLatePeer runs a peer as runPeer does, but holds it after the admitted
-// barrier until letGo is closed. The peer then arrives at next or, if fails
-// is set, fails the attempt instead, as a peer whose own step before next
-// failed would. It records which on steps, before it does it. A peer that
-// passes next leaves the attempt, as runPeer's does.
-func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next string, fails bool,
-	letGo <-chan struct{}, steps chan<- string,
+// runLatePeer runs a peer as runPeer does, on through every barrier of next
+// but the last, and holds it before the last until letGo is closed. The peer
+// then arrives at that barrier or, if fails is set, fails the attempt
+// instead, as a peer whose own step before it failed would. It records which
+// on steps, before it does it. A peer that passes that barrier leaves the
+// attempt, as runPeer's does.
+func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, fails bool,
+	letGo <-chan struct{}, steps chan<- string, next ...string,
 ) <-chan peerOutcome {
 	t.Helper()
 	ctx := groupTestContext(t)
+	passed, held := next[:len(next)-1], next[len(next)-1]
 	ended := make(chan peerOutcome, 1)
 	go func() {
 		outcome := peerOutcome{err: peer.Admit(ctx, own)}
@@ -1256,13 +1329,20 @@ func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next str
 		}
 		if outcome.err == nil {
 			outcome.committed = true
+		}
+		for _, barrier := range passed {
+			if outcome.err == nil {
+				outcome.err = peer.Barrier(ctx, barrier)
+			}
+		}
+		if outcome.err == nil {
 			select {
 			case <-letGo:
 				if fails {
 					steps <- "the peer fails"
 				} else {
-					steps <- "the peer arrives at " + next
-					outcome.err = peer.Barrier(ctx, next)
+					steps <- "the peer arrives at " + held
+					outcome.err = peer.Barrier(ctx, held)
 				}
 			case <-ctx.Done():
 				outcome.err = ctx.Err()
@@ -1484,7 +1564,7 @@ func stubCapture(t *testing.T, capture func(*types.CheckpointManifest) (*checkpo
 
 // writeGroupArtifact writes the artifact of content "content" and container
 // "main" under a new base path, which it returns, as a member of the group
-// capture captured.
+// capture captured, with the Pod IP that captured lists for that member.
 func writeGroupArtifact(t *testing.T, captured *types.PodGroupManifest) string {
 	t.Helper()
 	return writeGroupGPUArtifact(t, captured, types.CUDAManifest{})
@@ -1502,6 +1582,7 @@ func writeGroupGPUArtifact(t *testing.T, captured *types.PodGroupManifest, gpus 
 		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 	manifest.PodGroup = captured
 	manifest.CUDA = gpus
+	manifest.K8s.PodIP = captured.Members[captured.Rank()].PodIP.String()
 	require.NoError(t, types.WriteManifest(directory, manifest))
 	return base
 }
@@ -1524,6 +1605,17 @@ func restoreContainerWithGPU(t *testing.T, gpu string) *restoreFakeRuntime {
 	hostProcPath = hostProc
 	// Container visibility alone, so discovery needs no Kubernetes or kubelet.
 	return &restoreFakeRuntime{env: []string{"NVIDIA_VISIBLE_DEVICES=none"}}
+}
+
+// writeEmptyFilesImage writes in dir the image of the files a CRIU dump found
+// open, with none in it.
+func writeEmptyFilesImage(t *testing.T, dir string) {
+	t.Helper()
+	file, err := os.Create(filepath.Join(dir, "files.img"))
+	require.NoError(t, err)
+	defer file.Close()
+	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}}
+	require.NoError(t, crit.New(nil, file, "", false, false).Encode(image))
 }
 
 // stoppingMounter stops a restore at its first mount, the first step after
@@ -1570,4 +1662,183 @@ func capturedAs(member string, ids ...string) *types.PodGroupManifest {
 		})
 	}
 	return captured
+}
+
+func TestGroupRestoreRefusesAHostNetworkPodBeforeItHoldsConnections(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// keptConnections marks the artifact as that of a capture that kept its
+		// established TCP connections.
+		keptConnections bool
+		wantStep        Step
+		wantErr         string
+		wantMounted     bool
+		wantCommitted   bool
+		wantReason      string
+	}{
+		{
+			name:            "the capture kept its TCP connections",
+			keptConnections: true,
+			wantStep:        StepAdmitGroup,
+			wantErr: "the restore Pod sets hostNetwork, and a pod group does not keep the TCP connections " +
+				"of a hostNetwork Pod: run it on the Pod network, without hostNetwork",
+			wantReason: session.ReasonRefused,
+		},
+		{
+			name:          "the capture kept no TCP connection",
+			wantStep:      StepMountBundle,
+			wantMounted:   true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			peerEnded := runPeer(t, peer,
+				group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+			directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+			require.NoError(t, err)
+			manifest, err := types.ReadManifest(directory)
+			require.NoError(t, err)
+			manifest.CRIUDump.CRIU.TcpEstablished = tc.keptConnections
+			require.NoError(t, types.WriteManifest(directory, manifest))
+
+			// The hold is installed only after the restore source is mounted,
+			// which comes after the bundle.
+			mounted := false
+			mounter := stoppingMounter{stop: func() error {
+				mounted = true
+				return errors.New("the bundle mount failed")
+			}}
+			req := RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				TargetPodIP: "10.0.0.1", HostNetwork: true, WithoutProxy: true, SkipCompatCheck: true, Group: member,
+			}
+			_, err = Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			}
+			assert.Equal(t, tc.wantMounted, mounted)
+			outcome := <-peerEnded
+			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
+			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
+		})
+	}
+}
+
+// A capture with tcpClose, and so without tcpEstablished, has CRIU restore
+// every TCP socket closed. Its restore keeps no connection: it installs no
+// hold, and gives nsrestore no peers, so nsrestore's rewrite of the image
+// disconnects the sockets as it does for a Pod restored on its own. The member
+// still passes sockets-restored with the group.
+func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
+	member, peer := joinMembers(t)
+	ctx := groupTestContext(t)
+	peerEnded := make(chan error, 1)
+	go func() {
+		err := peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"})
+		for _, barrier := range []string{group.Admitted, group.SocketsRestored, group.Release} {
+			if err == nil {
+				err = peer.Barrier(ctx, barrier)
+			}
+		}
+		if err == nil {
+			err = peer.Leave(ctx)
+		}
+		peerEnded <- err
+	}()
+	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+	require.NoError(t, err)
+	manifest, err := types.ReadManifest(directory)
+	require.NoError(t, err)
+	manifest.CRIUDump.CRIU.TcpClose = true
+	require.NoError(t, types.WriteManifest(directory, manifest))
+	// The dump found an established connection to the peer, which the restore
+	// of a capture with tcpEstablished keeps.
+	staging := t.TempDir()
+	writePeerConnectionImage(t, staging, netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.2:6001"))
+	peers := criu.IPMap{netip.MustParseAddr("10.0.0.2"): netip.MustParseAddr("10.0.0.2")}
+	inImage, err := criu.PreservedConnections(staging, peers, nil)
+	require.NoError(t, err)
+	require.Len(t, inImage, 1)
+	socket := serveCheckpointStaging(t, staging)
+	// nsrestore is replaced by its post-restore hook, as in
+	// TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease. It records
+	// the connections the agent holds and what the agent passes nsrestore.
+	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+	var held []criu.TCPConnection
+	var passed []string
+	execNSRestoreFunc = func(_ context.Context, _ logr.Logger, _ RestoreRequest, _ *types.RestoreContainerSnapshot,
+		_ nsmount.MountPoint, _ string, _ *pagebroker.CustomStorageExecution, kept *keptConnections,
+	) (*RestoreInNamespaceResult, error) {
+		held = kept.connections
+		cmd := &exec.Cmd{}
+		kept.inherit(cmd)
+		passed = cmd.Args
+		if err := awaitPeers(kept.nsrestore)(); err != nil {
+			return nil, err
+		}
+		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
+	}
+	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
+	req := RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+	}
+	_, err = Restore(ctx, &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: make(chan string, 8)})
+
+	// A hold could not be installed here, so a restore that tried fails.
+	require.NoError(t, err)
+	assert.Empty(t, held, "the connections the agent holds")
+	assert.Equal(t, []string{"--peer-ips", "", "--peer-sync-fd", "3"}, passed, "what the agent passes nsrestore")
+	require.NoError(t, member.Leave(ctx))
+	require.NoError(t, <-peerEnded)
+}
+
+// writePeerConnectionImage writes in dir the image of the files a CRIU dump
+// found open: one established IPv4 TCP connection from local to remote.
+func writePeerConnectionImage(t *testing.T, dir string, local, remote netip.AddrPort) {
+	t.Helper()
+	words := func(addr netip.Addr) []uint32 {
+		address := addr.As4()
+		return []uint32{binary.LittleEndian.Uint32(address[:])}
+	}
+	socket := &fdinfo.FileEntry{
+		Type: fdinfo.FdTypes_INETSK.Enum(),
+		Id:   proto.Uint32(1),
+		Isk: &sk_inet.InetSkEntry{
+			Id:      proto.Uint32(1),
+			Ino:     proto.Uint32(101),
+			Family:  proto.Uint32(unix.AF_INET),
+			Type:    proto.Uint32(unix.SOCK_STREAM),
+			Proto:   proto.Uint32(unix.IPPROTO_TCP),
+			State:   proto.Uint32(1), // TCP_ESTABLISHED
+			SrcPort: proto.Uint32(uint32(local.Port())),
+			DstPort: proto.Uint32(uint32(remote.Port())),
+			SrcAddr: words(local.Addr()),
+			DstAddr: words(remote.Addr()),
+			Flags:   proto.Uint32(0),
+			Backlog: proto.Uint32(0),
+			Fown: &fown.FownEntry{
+				Uid: proto.Uint32(0), Euid: proto.Uint32(0), Signum: proto.Uint32(0), PidType: proto.Uint32(0), Pid: proto.Uint32(0),
+			},
+			Opts: &sk_opts.SkOptsEntry{
+				SoSndbuf: proto.Uint32(0), SoRcvbuf: proto.Uint32(0),
+				SoSndTmoSec: proto.Uint64(0), SoSndTmoUsec: proto.Uint64(0),
+				SoRcvTmoSec: proto.Uint64(0), SoRcvTmoUsec: proto.Uint64(0),
+			},
+			NsId: proto.Uint32(9),
+		},
+	}
+	file, err := os.Create(filepath.Join(dir, "files.img"))
+	require.NoError(t, err)
+	defer file.Close()
+	image := &crit.CriuImage{Magic: "FILES", EntryType: &fdinfo.FileEntry{}, Entries: []*crit.CriuEntry{{Message: socket}}}
+	require.NoError(t, crit.New(nil, file, "", false, false).Encode(image))
 }

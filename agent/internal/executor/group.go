@@ -27,14 +27,20 @@ const groupFailTimeout = 30 * time.Second
 // cannot satisfy.
 var inspectWithRelayFunc = cuda.InspectCuInterpose
 
-// admitCapture runs a capture's admission: the member publishes its Pod IP, its
+// admitCapture runs a capture's admission: the member refuses a hostNetwork
+// Pod when the capture keeps its TCP connections, publishes its Pod IP, its
 // Pod's UID, its captured container and whether it runs a cuInterpose relay,
 // reads every other member's, inspects with the other relays, whose leader
 // validates the group's topology and records which relays share GPU memory
 // over NVLink, and passes the admitted barrier, after which the attempt
 // commits. It returns the members whose Pods share GPU memory over NVLink with
 // this member's.
-func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string, state *types.CheckpointContainerSnapshot) (group.FabricPeers, error) {
+func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string,
+	hostNetwork, keepsConnections bool, state *types.CheckpointContainerSnapshot,
+) (group.FabricPeers, error) {
+	if err := checkPodNetwork("the source Pod", hostNetwork, keepsConnections); err != nil {
+		return group.FabricPeers{}, err
+	}
 	ip, err := netip.ParseAddr(podIP)
 	if err != nil {
 		return group.FabricPeers{}, fmt.Errorf("the Pod's IP: %w", err)
@@ -103,9 +109,13 @@ func groupManifest(g *group.Member, fabricPeers group.FabricPeers) *types.PodGro
 // restores, whether it runs a cuInterpose relay and, if its Pod shared GPU
 // memory over NVLink at capture, where gpus, its restore container's GPUs, are
 // in their NVLink fabric. It reads every other member's, checks that the
-// members that shared GPU memory can share it again, as checkFabric does, and
-// passes the admitted barrier, after which the attempt commits.
-func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, manifest *types.CheckpointManifest, gpus []string) error {
+// members that shared GPU memory can share it again, as checkFabric does, runs
+// check, and passes the admitted barrier, after which the attempt commits.
+// check can read every member's admission, and its failure refuses the
+// attempt.
+func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, manifest *types.CheckpointManifest, gpus []string,
+	check func() error,
+) error {
 	captured := manifest.PodGroup
 	if err := checkGroupArtifact(captured, g.ID(), g.Rank(), len(g.MemberIDs())); err != nil {
 		return err
@@ -135,6 +145,9 @@ func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, mani
 	if unchecked != "" {
 		logr.FromContextOrDiscard(ctx).Info("Checked the members that shared a multicast object by their legacy "+
 			"NVLink clique alone", "reason", unchecked)
+	}
+	if err := check(); err != nil {
+		return err
 	}
 	return g.Barrier(ctx, group.Admitted)
 }

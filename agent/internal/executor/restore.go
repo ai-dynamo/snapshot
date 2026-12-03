@@ -125,6 +125,7 @@ type RestoreRequest struct {
 	PodName                     string
 	PodNamespace                string
 	TargetPodIP                 string
+	HostNetwork                 bool
 	ArtifactContainerName       string
 	DestinationContainerName    string
 	Clientset                   kubernetes.Interface
@@ -322,7 +323,9 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// Every check above only read the artifact and the placeholder, so a
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
-		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs); err != nil {
+		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, func() error {
+			return checkKeptConnections(req.Group, manifest, req.TargetPodIP, req.HostNetwork, snap.PlaceholderPID)
+		}); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
 		groupDuration = time.Since(admitStart)
@@ -381,7 +384,24 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		point:  sourceMount,
 	})
 
-	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
+	var kept *keptConnections
+	if req.Group != nil {
+		checkpointPath := artifactPath
+		if !direct {
+			checkpointPath = staged
+		}
+		kept, err = keepConnections(ctx, log, req.Group, manifest, req.TargetPodIP, snap.PlaceholderPID, checkpointPath)
+		if err != nil {
+			return RestoreResult{}, failStep(StepKeepPeerConnections, err)
+		}
+		// This lifts the hold only when serve has not: when the restore fails
+		// before every member restored its sockets, or serve's lift failed.
+		defer kept.close()
+	}
+	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu, kept)
+	if kept != nil {
+		err = kept.wait(err)
+	}
 	if err != nil {
 		if usePageBrokerGPU {
 			// Abort may stop the placeholder before the controller can write its
@@ -394,6 +414,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			}
 		}
 		return RestoreResult{}, failStepUnlessNamed(StepRunNSRestore, err)
+	}
+	if kept != nil {
+		// CRIU waited at sockets-restored for the other members, which the
+		// summary counts as the group's time, not CRIU's.
+		result.CRIURestoreDuration -= kept.waited
+		groupDuration += kept.waited
 	}
 	gpuRestoreComplete = usePageBrokerGPU
 	lastMount := activeMounts[len(activeMounts)-1]
@@ -763,7 +789,7 @@ func existingMountPaths(targetRoot string, destinations []string, aliases map[st
 	return existing
 }
 
-func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution, kept *keptConnections) (*RestoreInNamespaceResult, error) {
 
 	cmd, closeFiles, err := snapshotruntime.CommandInNamespaces(ctx, snap.PlaceholderPID, mp.NsFd(),
 		snap.TargetRoot, filepath.Join(nsmount.SnapshotBinSrc, "nsrestore"))
@@ -794,6 +820,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 
 	cmd.Args = append(cmd.Args, args...)
+	if kept != nil {
+		kept.inherit(cmd)
+	}
 	if req.Group != nil {
 		relay, err := req.Group.OpenRelay(ctx)
 		if err != nil {

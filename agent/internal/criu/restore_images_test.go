@@ -5,11 +5,16 @@ package criu
 
 import (
 	"bytes"
+	"encoding/binary"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
 	"github.com/checkpoint-restore/go-criu/v8/crit/images/fdinfo"
@@ -33,7 +38,7 @@ func TestRewriteSocketMetadataRewritesInternalUnixSocketPair(t *testing.T) {
 		},
 	}
 
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
 	if err != nil {
 		t.Fatalf("rewrite socket metadata: %v", err)
 	}
@@ -66,7 +71,7 @@ func TestRewriteSocketMetadataPreservesExternalUnixSocketPeer(t *testing.T) {
 		Entries: []*crit.CriuEntry{{Message: client}, {Message: external}},
 	}
 
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
 	if err != nil {
 		t.Fatalf("rewrite socket metadata: %v", err)
 	}
@@ -87,7 +92,7 @@ func TestRewriteSocketMetadataRejectsMissingUnixSocketPeer(t *testing.T) {
 	entry.Usk.Peer = proto.Uint32(4242)
 	image := &crit.CriuImage{Entries: []*crit.CriuEntry{{Message: entry}}}
 
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
 	if err == nil || !strings.Contains(err.Error(), "unresolved peer inode 4242") {
 		t.Fatalf("rewrite socket metadata error = %v", err)
 	}
@@ -102,7 +107,7 @@ func TestRewriteSocketMetadataRejectsMissingUnixSocketInode(t *testing.T) {
 
 	_, _, err := rewriteSocketMetadata(&crit.CriuImage{
 		Entries: []*crit.CriuEntry{{Message: entry}},
-	}, 987654321)
+	}, 987654321, nil)
 	if err == nil || !strings.Contains(err.Error(), "missing inode metadata") {
 		t.Fatalf("rewrite socket metadata error = %v", err)
 	}
@@ -131,6 +136,7 @@ func TestPrepareRestoreImageDirRewritesObservedSocketTopology(t *testing.T) {
 		987654321,
 		t.TempDir(),
 		mounter.mount,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("prepare restore image directory: %v", err)
@@ -231,6 +237,7 @@ func TestPrepareRestoreImageDirWithoutRewritesUsesCheckpointDirectly(t *testing.
 		987654321,
 		t.TempDir(),
 		mounter.mount,
+		nil,
 	)
 	if err != nil {
 		t.Fatalf("prepare restore image directory: %v", err)
@@ -263,11 +270,31 @@ func TestDecodeFilesImageRejectsSymlink(t *testing.T) {
 	}
 }
 
+func TestDecodeFilesImageRejectsFIFOWithoutWaitingForAWriter(t *testing.T) {
+	checkpointPath := t.TempDir()
+	if err := unix.Mkfifo(filepath.Join(checkpointPath, filesImageFilename), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	decoded := make(chan error, 1)
+	go func() {
+		_, err := decodeFilesImage(checkpointPath)
+		decoded <- err
+	}()
+	select {
+	case err := <-decoded:
+		if err == nil || !strings.Contains(err.Error(), "files.img is not a regular file") {
+			t.Fatalf("decodeFilesImage = %v, want the FIFO refused as not a regular file", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("decodeFilesImage is waiting for a writer to the FIFO")
+	}
+}
+
 func TestRewriteSocketMetadataRejectsUnexpectedEntryTypes(t *testing.T) {
 	image := &crit.CriuImage{
 		Entries: []*crit.CriuEntry{{Message: &sk_unix.UnixSkEntry{}}},
 	}
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
 	if err == nil || !strings.Contains(err.Error(), "unexpected files.img entry 0 type") {
 		t.Fatalf("rewrite socket metadata error = %v", err)
 	}
@@ -297,6 +324,7 @@ func TestPrepareRestoreImageDirConcurrentRewriteMetadataIsIndependent(t *testing
 				restoreID,
 				t.TempDir(),
 				mounter.mount,
+				nil,
 			)
 			results <- result{path: path, cleanup: cleanup, err: err}
 		}()
@@ -522,4 +550,253 @@ func decodeFilesImageEntries(t *testing.T, data []byte) []*fdinfo.FileEntry {
 		entries[i] = entry.Message.(*fdinfo.FileEntry)
 	}
 	return entries
+}
+
+func TestPrepareRestoreImageDirKeepsPeerConnections(t *testing.T) {
+	peers := IPMap{netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20")}
+	for _, tc := range []struct {
+		name  string
+		peers IPMap
+		// kept says which of the connections the restore keeps.
+		kept []bool
+	}{
+		{"group member", peers, []bool{true, true, true, false}},
+		{"Pod on its own", nil, []bool{false, false, false, false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkpointPath := t.TempDir()
+			toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
+			for _, entry := range []*fdinfo.FileEntry{toPeer, toOther} {
+				entry.Isk.Opts.SoKeepalive = proto.Bool(true)
+			}
+			entries := []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther}
+			writeFilesImage(t, checkpointPath, entries)
+
+			mounter := &capturingFilesImageMounter{}
+			_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, tc.peers)
+			if err != nil {
+				t.Fatalf("prepare restore image directory: %v", err)
+			}
+			t.Cleanup(func() {
+				if err := cleanup(); err != nil {
+					t.Errorf("cleanup restore image directory: %v", err)
+				}
+			})
+			capturedImages := mounter.capturedImages()
+			if len(capturedImages) != 1 {
+				t.Fatalf("captured files images = %d, want 1", len(capturedImages))
+			}
+			restored := decodeFilesImageEntries(t, capturedImages[0])
+			for i, entry := range entries {
+				got := restored[i].Isk
+				if !tc.kept[i] {
+					if got.GetState() != linuxTCPStateClose || got.GetDstPort() != 0 {
+						t.Errorf("connection %d was not disconnected: %v", i, got)
+					}
+					if got.GetOpts().GetSoKeepalive() != entry.Isk.GetOpts().GetSoKeepalive() {
+						t.Errorf("connection %d changed SO_KEEPALIVE, want it untouched", i)
+					}
+					continue
+				}
+				// A kept connection comes back as dumped, without keepalive.
+				want := proto.Clone(entry).(*fdinfo.FileEntry)
+				if want.Isk.GetOpts().GetSoKeepalive() {
+					want.Isk.Opts.SoKeepalive = proto.Bool(false)
+				}
+				if !proto.Equal(restored[i], want) {
+					t.Errorf("kept connection %d:\n got: %v\nwant: %v", i, restored[i], want)
+				}
+			}
+		})
+	}
+}
+
+func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
+	checkpointPath := t.TempDir()
+	toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
+	toPeer.Isk.Opts.SoKeepalive = proto.Bool(true)
+	writeFilesImage(t, checkpointPath, []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther})
+
+	peers := IPMap{netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20")}
+	ipMap := IPMap{
+		netip.MustParseAddr("100.65.1.10"): netip.MustParseAddr("100.66.1.10"),
+		netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20"),
+	}
+	got, err := PreservedConnections(checkpointPath, peers, ipMap)
+	if err != nil {
+		t.Fatalf("PreservedConnections: %v", err)
+	}
+	connection := func(local, remote string, keepAlive bool) TCPConnection {
+		return TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote), KeepAlive: keepAlive}
+	}
+	want := []TCPConnection{
+		connection("100.66.1.10:40000", "100.66.2.20:6001", true),
+		connection("100.66.1.10:6000", "100.66.2.20:50000", false),
+		connection("100.66.1.10:40001", "100.66.2.20:6001", false),
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("PreservedConnections = %v, want %v", got, want)
+	}
+
+	if got, err := PreservedConnections(checkpointPath, nil, ipMap); err != nil || len(got) != 0 {
+		t.Fatalf("PreservedConnections without peers = %v, %v, want none", got, err)
+	}
+}
+
+// The agent holds the connections PreservedConnections lists, and nsrestore
+// then rewrites the same image. A kept connection the agent did not hold could
+// draw a reset from its peer, and a hold on a connection the restore did not
+// keep would drop its packets, so the two must agree on every socket.
+func TestPreservedConnectionsAreTheConnectionsTheRestoreKeeps(t *testing.T) {
+	toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
+	toPeer.Isk.Opts.SoKeepalive = proto.Bool(true)
+	// The TCP sockets of the observed topology: listeners, connections within
+	// the Pod, and one to an address outside the group.
+	entries := append([]*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther}, observedSocketTopology()[4:]...)
+	checkpointPath := t.TempDir()
+	writeFilesImage(t, checkpointPath, entries)
+	peers := IPMap{netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20")}
+
+	held, err := PreservedConnections(checkpointPath, peers, nil)
+	if err != nil {
+		t.Fatalf("PreservedConnections: %v", err)
+	}
+	mounter := &capturingFilesImageMounter{}
+	_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, peers)
+	if err != nil {
+		t.Fatalf("prepare restore image directory: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup restore image directory: %v", err)
+		}
+	})
+	capturedImages := mounter.capturedImages()
+	if len(capturedImages) != 1 {
+		t.Fatalf("captured files images = %d, want 1", len(capturedImages))
+	}
+	var kept []TCPConnection
+	for i, entry := range decodeFilesImageEntries(t, capturedImages[0]) {
+		socket, dumped := entry.Isk, entries[i].Isk
+		// A connection the restore keeps comes back established, with the
+		// tuple it was dumped with.
+		if socket.GetState() != linuxTCPStateEstablished ||
+			socket.GetSrcPort() != dumped.GetSrcPort() || socket.GetDstPort() != dumped.GetDstPort() {
+			continue
+		}
+		local, _ := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
+		remote, _ := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)
+		kept = append(kept, TCPConnection{
+			Local:     netip.AddrPortFrom(local, uint16(socket.GetSrcPort())),
+			Remote:    netip.AddrPortFrom(remote, uint16(socket.GetDstPort())),
+			KeepAlive: dumped.GetOpts().GetSoKeepalive(),
+		})
+	}
+	if len(kept) != 3 {
+		t.Fatalf("the restore kept %v, want the 3 connections to the peer", kept)
+	}
+	if !slices.Equal(held, kept) {
+		t.Fatalf("PreservedConnections = %v, but the restore kept %v", held, kept)
+	}
+}
+
+// peerSocketTopology returns established connections from a Pod at
+// 100.65.1.10: one it opened to a peer at 100.65.2.20, one the peer opened to
+// it, one to the peer through a dual-stack socket, and one to 100.65.3.30,
+// outside the group.
+func peerSocketTopology() (toPeer, fromPeer, mappedToPeer, toOther *fdinfo.FileEntry) {
+	pod, peer, other := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20"), netip.MustParseAddr("100.65.3.30")
+	toPeer = newTCPSocketEntry(1, 101, 40000, 6001, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(peer))
+	fromPeer = newTCPSocketEntry(2, 102, 6000, 50000, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(peer))
+	mappedToPeer = newTCPSocketEntry(3, 103, 40001, 6001, linuxTCPStateEstablished, mappedIPv4Words(pod), mappedIPv4Words(peer))
+	toOther = newTCPSocketEntry(4, 104, 41000, 443, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(other))
+	for _, entry := range []*fdinfo.FileEntry{toPeer, fromPeer, toOther} {
+		entry.Isk.Family = proto.Uint32(unix.AF_INET)
+		entry.Isk.V6Only = nil
+	}
+	return toPeer, fromPeer, mappedToPeer, toOther
+}
+
+// ipv4Words encodes an IPv4 address the way CRIU's images hold it.
+func ipv4Words(addr netip.Addr) []uint32 {
+	address := addr.As4()
+	return []uint32{binary.LittleEndian.Uint32(address[:])}
+}
+
+// mappedIPv4Words encodes an IPv4 address as the IPv4-mapped IPv6 address a
+// dual-stack socket holds.
+func mappedIPv4Words(addr netip.Addr) []uint32 {
+	address := addr.As16()
+	words := make([]uint32, 4)
+	for i := range words {
+		words[i] = binary.LittleEndian.Uint32(address[i*4:])
+	}
+	return words
+}
+
+func TestReciprocalTCPSocketsAreTheOtherEndInTheSameNamespace(t *testing.T) {
+	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
+	ipv4 := func(id, srcPort, dstPort, state uint32, src, dst netip.Addr) *sk_inet.InetSkEntry {
+		entry := newTCPSocketEntry(id, 100+id, srcPort, dstPort, state, ipv4Words(src), ipv4Words(dst))
+		entry.Isk.Family = proto.Uint32(unix.AF_INET)
+		return entry.Isk
+	}
+	client := ipv4(1, 40000, 6001, linuxTCPStateEstablished, pod, pod)
+	server := ipv4(2, 6001, 40000, linuxTCPStateEstablished, pod, pod)
+	mappedServer := newTCPSocketEntry(3, 103, 6001, 40000, linuxTCPStateEstablished, mappedIPv4Words(pod), mappedIPv4Words(pod)).Isk
+	otherNamespace := ipv4(4, 6001, 40000, linuxTCPStateEstablished, pod, pod)
+	otherNamespace.NsId = proto.Uint32(10)
+	closed := ipv4(5, 6001, 40000, linuxTCPStateClose, pod, pod)
+	otherPort := ipv4(6, 6002, 40000, linuxTCPStateEstablished, pod, pod)
+	otherAddress := ipv4(7, 6001, 40000, linuxTCPStateEstablished, peer, pod)
+	toItself := ipv4(8, 7000, 7000, linuxTCPStateEstablished, pod, pod)
+	toPeer := ipv4(9, 41000, 6001, linuxTCPStateEstablished, pod, peer)
+	sockets := []*sk_inet.InetSkEntry{client, server, mappedServer, otherNamespace, closed, otherPort, otherAddress, toItself, toPeer}
+	ends := indexTCPEnds(sockets)
+	ids := func(sockets []*sk_inet.InetSkEntry) []uint32 {
+		ids := make([]uint32, len(sockets))
+		for i, socket := range sockets {
+			ids[i] = socket.GetId()
+		}
+		return ids
+	}
+
+	for _, tc := range []struct {
+		name   string
+		socket *sk_inet.InetSkEntry
+		want   []*sk_inet.InetSkEntry
+	}{
+		{"both ends in the image", client, []*sk_inet.InetSkEntry{server, mappedServer}},
+		{"the other end of one", server, []*sk_inet.InetSkEntry{client}},
+		{"another network namespace", otherNamespace, nil},
+		{"a socket that is not established", closed, nil},
+		{"a connection to itself", toItself, nil},
+		{"the other end in another Pod", toPeer, nil},
+	} {
+		if got := ends.reciprocal(tc.socket); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: reciprocal = sockets %v, want sockets %v", tc.name, ids(got), ids(tc.want))
+		}
+	}
+}
+
+// BenchmarkKeptTCPConnections selects the kept connections of an image whose
+// sockets all connect to a peer, with no other end in the image.
+func BenchmarkKeptTCPConnections(b *testing.B) {
+	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
+	peers := IPMap{peer: netip.MustParseAddr("100.66.2.20")}
+	for _, n := range []int{34, 1000, 4096} {
+		sockets := make([]*sk_inet.InetSkEntry, n)
+		for i := range sockets {
+			entry := newTCPSocketEntry(uint32(i+1), uint32(i+101), uint32(20000+i), 6001, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(peer))
+			entry.Isk.Family = proto.Uint32(unix.AF_INET)
+			sockets[i] = entry.Isk
+		}
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			for b.Loop() {
+				if kept := keptTCPConnections(sockets, indexTCPEnds(sockets), peers); len(kept) != n {
+					b.Fatalf("kept %d connections, want %d", len(kept), n)
+				}
+			}
+		})
+	}
 }

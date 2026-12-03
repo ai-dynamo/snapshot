@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
@@ -40,21 +41,25 @@ type tcpPortRewrite struct {
 
 type mountFilesImageFunc func(checkpointPath, replacementFilesImagePath string) (func() error, error)
 
-func prepareRestoreImageDir(checkpointPath, scratchDir string) (string, func() error, error) {
+// prepareRestoreImageDir prepares the images CRIU restores from. peers maps the
+// capture-time IPs of the other members of the Pod's group, whose connections the
+// restore keeps.
+func prepareRestoreImageDir(checkpointPath, scratchDir string, peers IPMap) (string, func() error, error) {
 	// The placeholder mount namespace remains container-specific with shareProcessNamespace.
 	var stat unix.Stat_t
 	if err := unix.Stat(placeholderMountNamespacePath, &stat); err != nil {
 		return "", nil, fmt.Errorf("failed to stat placeholder mount namespace at %s: %w", placeholderMountNamespacePath, err)
 	}
-	return prepareRestoreImageDirForRestoreID(checkpointPath, stat.Ino, scratchDir)
+	return prepareRestoreImageDirForRestoreID(checkpointPath, stat.Ino, scratchDir, peers)
 }
 
-func prepareRestoreImageDirForRestoreID(checkpointPath string, restoreID uint64, scratchDir string) (string, func() error, error) {
+func prepareRestoreImageDirForRestoreID(checkpointPath string, restoreID uint64, scratchDir string, peers IPMap) (string, func() error, error) {
 	return prepareRestoreImageDirForRestoreIDWithMount(
 		checkpointPath,
 		restoreID,
 		scratchDir,
 		mountFilesImage,
+		peers,
 	)
 }
 
@@ -63,6 +68,7 @@ func prepareRestoreImageDirForRestoreIDWithMount(
 	restoreID uint64,
 	scratchDir string,
 	mountReplacement mountFilesImageFunc,
+	peers IPMap,
 ) (string, func() error, error) {
 	checkpointPath, err := filepath.Abs(checkpointPath)
 	if err != nil {
@@ -73,7 +79,7 @@ func prepareRestoreImageDirForRestoreIDWithMount(
 	if err != nil {
 		return "", nil, err
 	}
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, restoreID)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, restoreID, peers)
 	if err != nil {
 		return "", nil, err
 	}
@@ -95,15 +101,47 @@ func prepareRestoreImageDirForRestoreIDWithMount(
 	return checkpointPath, restoreImageCleanup(reservationFDs, removeImageView), nil
 }
 
+// TCPConnection is an established TCP connection, seen from this Pod's end.
+type TCPConnection struct {
+	Local, Remote netip.AddrPort
+	// KeepAlive reports whether the socket had SO_KEEPALIVE at capture.
+	KeepAlive bool
+}
+
+// PreservedConnections returns the connections that a restore from
+// checkpointPath keeps for peers, as they will be once ipMap has moved their
+// addresses: the restore's IP map, which covers this Pod and peers.
+func PreservedConnections(checkpointPath string, peers, ipMap IPMap) ([]TCPConnection, error) {
+	image, err := decodeFilesImage(checkpointPath)
+	if err != nil {
+		return nil, err
+	}
+	sockets := inetSockets(image)
+	kept := keptTCPConnections(sockets, indexTCPEnds(sockets), peers)
+	connections := make([]TCPConnection, 0, len(kept))
+	for _, socket := range kept {
+		local, _ := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
+		remote, _ := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)
+		connections = append(connections, TCPConnection{
+			Local:     netip.AddrPortFrom(ipMap.moved(local), uint16(socket.GetSrcPort())),
+			Remote:    netip.AddrPortFrom(ipMap.moved(remote), uint16(socket.GetDstPort())),
+			KeepAlive: socket.GetOpts().GetSoKeepalive(),
+		})
+	}
+	return connections, nil
+}
+
 func decodeFilesImage(checkpointPath string) (*crit.CriuImage, error) {
 	return decodeImage(checkpointPath, filesImageFilename, &fdinfo.FileEntry{})
 }
 
 // decodeImage decodes the CRIU image named filename in checkpointPath. Only a
-// regular file is read; a symlink in its place is refused.
+// regular file is read, and a symlink in its place is refused. The open does
+// not block, so a FIFO in its place is refused too, rather than holding the
+// agent until something writes to it.
 func decodeImage(checkpointPath, filename string, entryType proto.Message) (*crit.CriuImage, error) {
 	path := filepath.Join(checkpointPath, filename)
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open %s: %w", filename, err)
 	}
@@ -129,9 +167,10 @@ func decodeImage(checkpointPath, filename string, entryType proto.Message) (*cri
 }
 
 // rewriteSocketMetadata gives each clone private socket identities while
-// preserving listeners. The caller owns the returned reservation descriptors.
-func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64) ([]int, bool, error) {
-	tcpRewrites, tcpDisconnects, forbiddenPorts := planTCPPortRewrites(image)
+// preserving listeners and connections to peers. The caller owns the returned
+// reservation descriptors.
+func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64, peers IPMap) ([]int, bool, error) {
+	tcpRewrites, tcpDisconnects, kept, forbiddenPorts := planTCPPortRewrites(image, peers)
 	var reservationFDs []int
 	for i := range tcpRewrites {
 		port, reservationFD, err := reserveDualStackTCPPort(forbiddenPorts)
@@ -206,6 +245,17 @@ func rewriteSocketMetadata(image *crit.CriuImage, restoreID uint64) ([]int, bool
 		clear(socket.DstAddr)
 		rewritten = true
 	}
+	for _, socket := range kept {
+		// A keepalive probe from a kept connection could abort it while its peer
+		// is still restoring, so the restore leaves keepalive off until every
+		// member has restored its sockets, and the agent turns it back on. CRIU
+		// keeps the keepalive timings itself, and does not save TCP_USER_TIMEOUT
+		// at all.
+		if socket.GetOpts().GetSoKeepalive() {
+			socket.Opts.SoKeepalive = proto.Bool(false)
+			rewritten = true
+		}
+	}
 	return reservationFDs, rewritten, nil
 }
 
@@ -259,49 +309,127 @@ func restoreImageCleanup(reservationFDs []int, removeImageView func() error) fun
 	}
 }
 
-func planTCPPortRewrites(image *crit.CriuImage) (
-	[]tcpPortRewrite,
-	[]*sk_inet.InetSkEntry,
-	map[uint32]struct{},
+func planTCPPortRewrites(image *crit.CriuImage, peers IPMap) (
+	rewrites []tcpPortRewrite,
+	disconnects []*sk_inet.InetSkEntry,
+	kept []*sk_inet.InetSkEntry,
+	forbiddenPorts map[uint32]struct{},
 ) {
-	var sockets []*sk_inet.InetSkEntry
-	forbiddenPorts := make(map[uint32]struct{})
-
-	for _, entry := range image.Entries {
-		file, ok := entry.Message.(*fdinfo.FileEntry)
-		if !ok || file.GetType() != fdinfo.FdTypes_INETSK || file.Isk == nil {
-			continue
-		}
-		sockets = append(sockets, file.Isk)
-		if port := file.Isk.GetSrcPort(); port != 0 {
+	sockets := inetSockets(image)
+	forbiddenPorts = make(map[uint32]struct{})
+	for _, socket := range sockets {
+		if port := socket.GetSrcPort(); port != 0 {
 			forbiddenPorts[port] = struct{}{}
 		}
-		if port := file.Isk.GetDstPort(); port != 0 {
+		if port := socket.GetDstPort(); port != 0 {
 			forbiddenPorts[port] = struct{}{}
 		}
 	}
 
-	var rewrites []tcpPortRewrite
-	var disconnects []*sk_inet.InetSkEntry
+	ends := indexTCPEnds(sockets)
+	kept = keptTCPConnections(sockets, ends, peers)
 	// Keep listener ports stable. Only rewrite connections whose reciprocal
 	// endpoint is also in the image, so both halves retain a valid TCP tuple.
 	for _, socket := range sockets {
-		if !isEstablishedTCP(socket) || !hasSupportedTCPAddresses(socket) {
+		if !isEstablishedTCP(socket) || !hasSupportedTCPAddresses(socket) || slices.Contains(kept, socket) {
 			continue
 		}
-		rewrite := tcpPortRewrite{socket: socket}
-		for _, peer := range sockets {
-			if reciprocalTCPPair(socket, peer) {
-				rewrite.peers = append(rewrite.peers, peer)
-			}
-		}
+		rewrite := tcpPortRewrite{socket: socket, peers: ends.reciprocal(socket)}
 		if len(rewrite.peers) == 0 {
 			disconnects = append(disconnects, socket)
 		} else if len(rewrite.peers) == 1 && !hasTCPListener(socket, sockets) {
 			rewrites = append(rewrites, rewrite)
 		}
 	}
-	return rewrites, disconnects, forbiddenPorts
+	return rewrites, disconnects, kept, forbiddenPorts
+}
+
+// keptTCPConnections returns the connections of sockets that a restore keeps
+// with their tuples for peers: the established connections to another member
+// of the group whose other end is not in the image, as ends, the index of
+// sockets, tells. That member restores the other end from its own image, and
+// the INET remap plugin moves both addresses to the members' new IPs. The
+// agent holds exactly these before CRIU runs, and nsrestore keeps exactly
+// these when it rewrites the image.
+func keptTCPConnections(sockets []*sk_inet.InetSkEntry, ends tcpEnds, peers IPMap) []*sk_inet.InetSkEntry {
+	var kept []*sk_inet.InetSkEntry
+	for _, socket := range sockets {
+		if isEstablishedTCP(socket) && hasSupportedTCPAddresses(socket) &&
+			isPeerConnection(socket, peers) && len(ends.reciprocal(socket)) == 0 {
+			kept = append(kept, socket)
+		}
+	}
+	return kept
+}
+
+// inetSockets returns the INET sockets of image.
+func inetSockets(image *crit.CriuImage) []*sk_inet.InetSkEntry {
+	var sockets []*sk_inet.InetSkEntry
+	for _, entry := range image.Entries {
+		file, ok := entry.Message.(*fdinfo.FileEntry)
+		if ok && file.GetType() == fdinfo.FdTypes_INETSK && file.Isk != nil {
+			sockets = append(sockets, file.Isk)
+		}
+	}
+	return sockets
+}
+
+// tcpTuple is an established TCP connection as one of its ends holds it, in
+// one network namespace.
+type tcpTuple struct {
+	nsID             uint32
+	src, dst         netip.Addr
+	srcPort, dstPort uint32
+}
+
+// tcpTupleOf returns the tuple of socket, if it is an established TCP
+// connection with addresses the restore supports.
+func tcpTupleOf(socket *sk_inet.InetSkEntry) (tcpTuple, bool) {
+	src, srcOK := normalizedIPAddress(socket.GetFamily(), socket.SrcAddr)
+	dst, dstOK := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)
+	if !isEstablishedTCP(socket) || !srcOK || !dstOK {
+		return tcpTuple{}, false
+	}
+	return tcpTuple{
+		nsID: socket.GetNsId(),
+		src:  src, srcPort: socket.GetSrcPort(),
+		dst: dst, dstPort: socket.GetDstPort(),
+	}, true
+}
+
+// tcpEnds holds the established TCP sockets of an image by tuple, in the
+// image's order, so finding a connection's other end is one lookup and not a
+// scan of the image, which a restore would repeat for every socket.
+type tcpEnds map[tcpTuple][]*sk_inet.InetSkEntry
+
+func indexTCPEnds(sockets []*sk_inet.InetSkEntry) tcpEnds {
+	ends := make(tcpEnds, len(sockets))
+	for _, socket := range sockets {
+		if tuple, ok := tcpTupleOf(socket); ok {
+			ends[tuple] = append(ends[tuple], socket)
+		}
+	}
+	return ends
+}
+
+// reciprocal returns the sockets that are socket's other end: those in its
+// network namespace that hold its tuple with source and destination swapped.
+func (e tcpEnds) reciprocal(socket *sk_inet.InetSkEntry) []*sk_inet.InetSkEntry {
+	tuple, ok := tcpTupleOf(socket)
+	if !ok {
+		return nil
+	}
+	var reciprocal []*sk_inet.InetSkEntry
+	for _, peer := range e[tcpTuple{
+		nsID: tuple.nsID,
+		src:  tuple.dst, srcPort: tuple.dstPort,
+		dst: tuple.src, dstPort: tuple.srcPort,
+	}] {
+		if peer != socket {
+			reciprocal = append(reciprocal, peer)
+		}
+	}
+	return reciprocal
 }
 
 func isTCPSocket(socket *sk_inet.InetSkEntry) bool {
@@ -322,20 +450,12 @@ func isEstablishedTCP(socket *sk_inet.InetSkEntry) bool {
 		socket.GetDstPort() > 0
 }
 
-func reciprocalTCPPair(a, b *sk_inet.InetSkEntry) bool {
-	aSrc, aSrcOK := normalizedIPAddress(a.GetFamily(), a.SrcAddr)
-	aDst, aDstOK := normalizedIPAddress(a.GetFamily(), a.DstAddr)
-	bSrc, bSrcOK := normalizedIPAddress(b.GetFamily(), b.SrcAddr)
-	bDst, bDstOK := normalizedIPAddress(b.GetFamily(), b.DstAddr)
-	return a != b &&
-		isEstablishedTCP(a) &&
-		isEstablishedTCP(b) &&
-		aSrcOK && aDstOK && bSrcOK && bDstOK &&
-		a.GetNsId() == b.GetNsId() &&
-		a.GetSrcPort() == b.GetDstPort() &&
-		a.GetDstPort() == b.GetSrcPort() &&
-		aSrc == bDst &&
-		aDst == bSrc
+// isPeerConnection reports whether socket connects to the capture-time IP of
+// another member of the Pod's group, one of the keys of peers.
+func isPeerConnection(socket *sk_inet.InetSkEntry, peers IPMap) bool {
+	remote, ok := normalizedIPAddress(socket.GetFamily(), socket.DstAddr)
+	_, peer := peers[remote]
+	return ok && peer
 }
 
 func hasSupportedTCPAddresses(socket *sk_inet.InetSkEntry) bool {
