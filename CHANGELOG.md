@@ -34,6 +34,10 @@ commit-level history for each release is on its
 
 ### Added
 
+- `pageBroker.staging.hostPath`: stage checkpoints and restores in a tmpfs the
+  node mounts itself, such as one with `huge=always`, instead of the
+  memory-backed `emptyDir`. Unset keeps today's volume. See
+  [Stage on a Node tmpfs](docs/operate/configure-storage.md#stage-on-a-node-tmpfs).
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.

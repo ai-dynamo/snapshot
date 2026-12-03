@@ -1,0 +1,199 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: PageBroker staging on a node tmpfs
+templates:
+  - templates/daemonset.yaml
+tests:
+  - it: stages in the emptyDir by default
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker-staging")]
+      - notExists:
+          path: spec.template.spec.containers[?(@.name=="agent")].volumeMounts[?(@.name=="pagebroker-staging")]
+      - notExists:
+          path: spec.template.spec.containers[?(@.name=="pagebroker")].volumeMounts[?(@.name=="pagebroker-staging")]
+
+  - it: mounts the node directory over the staging path in both containers
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker-staging")].hostPath
+          value:
+            path: /mnt/snapshot-staging
+            type: Directory
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="agent")].volumeMounts[?(@.name=="pagebroker-staging")].mountPath
+          value: /pagebroker/staging
+      - equal:
+          path: spec.template.spec.containers[?(@.name=="pagebroker")].volumeMounts[?(@.name=="pagebroker-staging")].mountPath
+          value: /pagebroker/staging
+      # The control socket stays in the emptyDir.
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker")].emptyDir.medium
+          value: Memory
+
+  - it: keeps sizeLimit as the staging budget source with a node directory
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker")].emptyDir.sizeLimit
+          value: 56Gi
+
+  - it: is unaffected when pageBroker.staging is explicitly null
+    set:
+      pageBroker.staging: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name=="pagebroker-staging")]
+
+  - it: rejects a relative path
+    set:
+      pageBroker.staging.hostPath: mnt/staging
+    asserts:
+      - failedTemplate:
+          errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "mnt/staging"'
+
+  - it: rejects a path that is not normalized
+    set:
+      pageBroker.staging.hostPath: /mnt/../etc
+    asserts:
+      - failedTemplate:
+          errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "/mnt/../etc"'
+
+  - it: rejects the root directory
+    set:
+      pageBroker.staging.hostPath: /
+    asserts:
+      - failedTemplate:
+          errorMessage: 'pageBroker.staging.hostPath must be an absolute path to a directory, got "/"'
+
+  - it: adds no staging check without a node directory
+    set:
+      seccomp.deploy: false
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  - it: checks the node directory before the agent and PageBroker start
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].volumeMounts
+          value:
+            - name: pagebroker-staging
+              mountPath: /staging
+              readOnly: true
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].env
+          value:
+            - name: STAGING_HOST_PATH
+              value: /mnt/snapshot-staging
+            - name: STAGING_CAP_BYTES
+              value: "60129542144" # the 56Gi default
+      # The seccomp init container still comes first.
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: deploy-seccomp
+
+  - it: checks the node directory without the seccomp init container
+    set:
+      seccomp.deploy: false
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.initContainers
+          count: 1
+      - equal:
+          path: spec.template.spec.initContainers[0].name
+          value: check-staging
+
+  # The check uses the cap the chart renders, not the configured sizeLimit.
+  - it: checks against the lowered cap when a memory limit is smaller
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      pageBroker.staging.sizeLimit: 200Gi
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].env[1].value
+          value: "60129542144" # 64Gi agent limit less 8Gi
+
+  - it: checks against the configured cap when both limits leave headroom
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      pageBroker.staging.sizeLimit: 200Gi
+      daemonset.resources.limits.memory: 224Gi
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].env[1].value
+          value: "214748364800"
+
+  # The init image is read only when an init container renders, so a null
+  # initContainer still renders with seccomp off, as it does without this value.
+  - it: renders with a null initContainer and no init containers
+    set:
+      seccomp.deploy: false
+      daemonset.initContainer: null
+    asserts:
+      - notExists:
+          path: spec.template.spec.initContainers
+
+  - it: uses the default init image with a null initContainer
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      daemonset.initContainer: null
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].image
+          value: busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].imagePullPolicy
+          value: IfNotPresent
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].resources
+          value: &initResources
+            limits:
+              cpu: 100m
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="deploy-seccomp")].resources
+          value: *initResources
+
+  # The null fallback above copies these defaults, so this fails if they drift.
+  - it: gives the init containers the values.yaml resources by default
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].resources
+          value:
+            limits:
+              cpu: 100m
+              memory: 64Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi
+
+  - it: keeps an explicit initContainer resources override
+    set:
+      pageBroker.staging.hostPath: /mnt/snapshot-staging
+      daemonset.initContainer.resources:
+        limits:
+          memory: 32Mi
+    asserts:
+      - equal:
+          path: spec.template.spec.initContainers[?(@.name=="check-staging")].resources
+          # Helm merges the override with the defaults.
+          value:
+            limits:
+              cpu: 100m
+              memory: 32Mi
+            requests:
+              cpu: 10m
+              memory: 16Mi

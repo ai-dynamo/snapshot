@@ -92,17 +92,24 @@ spec:
       # when empty, for nodes where that runtime is containerd's default.
       runtimeClassName: {{ . | quote }}
       {{- end }}
-      {{- if .Values.seccomp.deploy }}
+      {{- $stagingHostPath := include "snapshot.stagingHostPath" . }}
+      {{- if or .Values.seccomp.deploy $stagingHostPath }}
+      {{- $initContainer := .Values.daemonset.initContainer }}
+      {{- if not $initContainer }}
+      {{- /* A null daemonset.initContainer keeps the values.yaml defaults; keep these in step with them. */}}
+      {{- $initContainer = dict "resources" (dict "limits" (dict "cpu" "100m" "memory" "64Mi") "requests" (dict "cpu" "10m" "memory" "16Mi")) }}
+      {{- end }}
+      {{- $initImage := $initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
       initContainers:
+      {{- if .Values.seccomp.deploy }}
         # Deploy seccomp profile to host before starting the agent
         # This profile blocks io_uring syscalls that CRIU doesn't support
-        {{- $initImage := .Values.daemonset.initContainer.image | default "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0" }}
         - name: deploy-seccomp
           image: {{ $initImage }}
           # A digest cannot move, so re-pulling it every start is wasted work;
           # anything else can, so keep pulling.
-          imagePullPolicy: {{ .Values.daemonset.initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
-          {{- with .Values.daemonset.initContainer.resources }}
+          imagePullPolicy: {{ $initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
+          {{- with $initContainer.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
@@ -119,6 +126,46 @@ spec:
               readOnly: true
             - name: host-seccomp
               mountPath: /host-seccomp
+      {{- end }}
+      {{- if $stagingHostPath }}
+        # Staging on a node directory is bounded only if that directory is a
+        # tmpfs no larger than the staging cap. A container binds the mount it
+        # finds when it is created, so the agent and PageBroker must not start
+        # before the tmpfs is there. Failing here keeps them from starting; the
+        # kubelet retries this container, and a retry sees a tmpfs mounted since.
+        - name: check-staging
+          image: {{ $initImage }}
+          imagePullPolicy: {{ $initContainer.imagePullPolicy | default (contains "@sha256:" $initImage | ternary "IfNotPresent" "Always") }}
+          {{- with $initContainer.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          env:
+            - name: STAGING_HOST_PATH
+              value: {{ $stagingHostPath | quote }}
+            - name: STAGING_CAP_BYTES
+              value: {{ include "snapshot.stagingCapBytes" . | quote }}
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              type=$(stat -f -c %T /staging)
+              if [ "$type" != tmpfs ]; then
+                echo "pageBroker.staging.hostPath $STAGING_HOST_PATH is on $type, not a tmpfs. Mount a tmpfs there; this check retries until it is." >&2
+                exit 1
+              fi
+              size=$(( $(stat -f -c %b /staging) * $(stat -f -c %S /staging) ))
+              if [ "$size" -gt "$STAGING_CAP_BYTES" ]; then
+                echo "The tmpfs at $STAGING_HOST_PATH holds $size bytes, more than the staging cap of $STAGING_CAP_BYTES bytes. Mount it no larger than the cap, or raise the cap as in Size the Staging Volume." >&2
+                exit 1
+              fi
+              echo "Staging on the tmpfs at $STAGING_HOST_PATH, $size bytes"
+          volumeMounts:
+            - name: pagebroker-staging
+              mountPath: /staging
+              readOnly: true
+      {{- end }}
       {{- end }}
       containers:
         - name: agent
@@ -152,6 +199,11 @@ spec:
               readOnly: true
             - name: pagebroker
               mountPath: /pagebroker
+            {{- if include "snapshot.stagingHostPath" . }}
+            # Staging on a node tmpfs, mounted over the emptyDir's staging path.
+            - name: pagebroker-staging
+              mountPath: {{ include "snapshot.pageBrokerStagingPath" . | quote }}
+            {{- end }}
             {{- if eq .Values.storage.type "pvc" }}
             # Every agent owns direct access to the shared checkpoint store.
             - name: checkpoints
@@ -272,6 +324,11 @@ spec:
               readOnly: true
             - name: pagebroker
               mountPath: /pagebroker
+            {{- if include "snapshot.stagingHostPath" . }}
+            # Staging on a node tmpfs, mounted over the emptyDir's staging path.
+            - name: pagebroker-staging
+              mountPath: {{ include "snapshot.pageBrokerStagingPath" . | quote }}
+            {{- end }}
             {{- if eq .Values.storage.type "pvc" }}
             - name: checkpoints
               mountPath: {{ .Values.storage.pvc.basePath }}
@@ -328,6 +385,15 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: {{ include "snapshot.stagingSizeLimit" . | quote }}
+        {{- with include "snapshot.stagingHostPath" . }}
+        # The kubelet mounts an emptyDir tmpfs with default options, so huge
+        # pages need a tmpfs the node mounts itself. Directory, not
+        # DirectoryOrCreate: staging must never land on the node's root disk.
+        - name: pagebroker-staging
+          hostPath:
+            path: {{ . | quote }}
+            type: Directory
+        {{- end }}
         {{- if .Values.seccomp.deploy }}
         # Seccomp profile ConfigMap (used by initContainer)
         - name: seccomp-profiles

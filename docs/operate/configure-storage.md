@@ -611,6 +611,59 @@ and it has no way to know the size of a snapshot before CRIU writes it. The head
 of the agent. Leaving `sizeLimit` missing, null, or empty falls back to the
 chart's `56Gi` default, not the node's allocatable memory.
 
+### Stage on a Node tmpfs
+
+The kubelet mounts the staging `emptyDir` with default tmpfs options, so it uses
+the kernel's default page size unless
+`/sys/kernel/mm/transparent_hugepage/shmem_enabled` is `force` on the node. A
+staged S3 restore of a large snapshot writes and frees every page of it, and
+on 4 KiB pages that is much slower than on 2 MiB transparent huge pages. To
+stage on huge pages, mount a tmpfs on each node yourself and set
+`pageBroker.staging.hostPath` to its path:
+
+```bash
+# On every node that runs the agent, for example in the node's boot config.
+mkdir -p /mnt/snapshot-staging
+mount -t tmpfs -o size=200G,huge=always,mode=0700 tmpfs /mnt/snapshot-staging
+findmnt --mountpoint /mnt/snapshot-staging --types tmpfs
+```
+
+```bash
+helm upgrade snapshot ... \
+  --set pageBroker.staging.hostPath=/mnt/snapshot-staging \
+  --set pageBroker.staging.sizeLimit=200Gi \
+  --set daemonset.resources.limits.memory=224Gi
+```
+
+The chart mounts that directory at the staging path in the agent and PageBroker
+containers, in place of the `emptyDir`'s staging directory. The control socket
+stays in the `emptyDir`.
+
+The kubelet does not bound this volume, so the tmpfs size is the cap from
+[Why the Staging Volume Needs a Cap](#why-the-staging-volume-needs-a-cap). Mount
+it no larger than the cap the chart renders, which
+[How the Cap Is Chosen](#how-the-cap-is-chosen) can lower below `sizeLimit`.
+That is why the example raises the agent memory limit with the cap: at the
+default `64Gi`, the chart lowers the cap to `56Gi`. tmpfs sizes are binary, so
+`size=200G` is exactly `200Gi`. `pageBroker.staging.sizeLimit` also sets the
+default S3 `stagingBytes`. Pages are still charged to the container that
+writes them.
+
+The agent Pod checks the directory before it starts:
+
+- A node without the directory keeps the Pod in `ContainerCreating` with a
+  `FailedMount` event. The volume type is `Directory`, so the kubelet never
+  creates it on the root disk.
+- The `check-staging` init container fails unless the directory is a tmpfs no
+  larger than the rendered cap, and logs which condition failed. This catches a
+  directory that exists on the root disk because the tmpfs mount failed or
+  has not happened yet. The kubelet retries the init container, and a retry sees
+  a tmpfs mounted since, so the Pod starts once the node is fixed.
+
+A container sees the mounts at its path from when it starts. A tmpfs mounted or
+unmounted at the path after the agent Pod is running does not reach that Pod, so
+remount only with the Pod stopped on that node.
+
 ### Upgrade from a Chart Without PageBroker
 
 When upgrading from a chart that shipped without PageBroker, do not use

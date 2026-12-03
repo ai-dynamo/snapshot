@@ -204,6 +204,14 @@ pageBroker:
     # RAM on the node, unbounded without this cap. Lowered to fit when it does
     # not leave the writing container room; see docs/operate/configure-storage.md.
     sizeLimit: 56Gi
+    # Absolute path of a tmpfs on the node to stage in, instead of the
+    # memory-backed emptyDir, for example one mounted with huge=always. Mount it
+    # on every node that runs the agent, sized to the staging cap the chart
+    # renders, which is below sizeLimit when a memory limit is too small to
+    # leave headroom. The kubelet does not bound it. The agent Pod does not
+    # start until the directory exists and is a tmpfs no larger than that cap.
+    # Empty uses the emptyDir.
+    hostPath: ""
   # Pinned host memory per visible GPU for GPU transfers, in 128 MiB slots that
   # all GPUs share. More memory keeps more reads in flight. The default 4 GiB is
   # 32 GiB on an eight-GPU node. Must be a multiple of 134217728 (128 MiB).
