@@ -99,10 +99,10 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
     const PublishedArtifact* artifact, std::chrono::steady_clock::duration lifetime)
 {
   deadline_ = Cancellation::Clock::now() + lifetime;
-  if (!resources)
-    return;
   if (artifact)
     publication_ = CheckpointPublication{*artifact, {}, false};
+  if (!resources)
+    return;
   std::lock_guard lock(resources->mutex);
   if (resources->active >= resources->transaction_limit || resources->reserved >= resources->byte_limit ||
       initial_bytes > resources->byte_limit - resources->reserved)
