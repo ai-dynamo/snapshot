@@ -284,4 +284,5 @@ N/A
 - [#999](https://github.com/ai-dynamo/snapshot/issues/999), the tracking issue.
 - [#971](https://github.com/ai-dynamo/snapshot/pull/971), restoring again with the results on the control volume, and its [earlier design](https://github.com/ai-dynamo/snapshot/blob/8004ac700de3a70fa5b7167f3b99fb79e0af8cf7/docs/design/247-restore-again/README.md).
 - [#247](https://github.com/ai-dynamo/snapshot/issues/247), restore retry with a limit, and its SNEP in [#836](https://github.com/ai-dynamo/snapshot/pull/836).
+- [SNEP-883](https://github.com/ai-dynamo/snapshot/pull/884), by [@mohammedabdulwahhab](https://github.com/mohammedabdulwahhab), a similar design for Pods that opt in, after a successful restore. This design takes ideas from it: a Pod annotation that records each destination's container ID, a restore from the same `PodSnapshot` in the same Pod, and healthy siblings left running.
 - [Restore Pod Contract](../../reference/restore-pod-contract.md) and [Workload Contract](../../reference/workload-contract.md).
