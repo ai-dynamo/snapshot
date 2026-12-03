@@ -42,6 +42,8 @@ type podGroupSnapshotObservation struct {
 	admission    podGroupAdmission
 	// deleting is true once the group has a deletion timestamp.
 	deleting bool
+	// restores holds the attempts that reference a deleting snapshot by name and UID.
+	restores []snapshotv1alpha1.PodGroupRestore
 	// deadline is the group's creation time plus spec.deadlineSeconds.
 	deadline time.Time
 }
@@ -178,16 +180,15 @@ func bindPodGroupSnapshotContent(
 
 // podGroupSnapshotChangeIsIrreversible reports whether recording derived over
 // the persisted status of a PodGroupSnapshot would make an irreversible
-// decision (see isIrreversiblePodGroupChange). deleting says whether the group
-// is being deleted, so that Reconcile would release its finalizer once derived
-// is recorded.
+// decision (see isIrreversiblePodGroupChange), including whether the snapshot
+// and its restores have finished so the finalizer can be removed.
 func podGroupSnapshotChangeIsIrreversible(
-	persisted, derived *snapshotv1alpha1.PodGroupSnapshotStatus, deleting bool,
+	observed podGroupSnapshotObservation, persisted, derived *snapshotv1alpha1.PodGroupSnapshotStatus,
 ) bool {
 	return isIrreversiblePodGroupChange(
 		podGroupSnapshotMemberViews(persisted.Members), podGroupSnapshotMemberViews(derived.Members),
 		persisted.Conditions, derived.Conditions,
-		deleting && podGroupSnapshotReleasable(derived),
+		observed.deleting && podGroupSnapshotReleasable(observed, derived),
 	)
 }
 
@@ -336,14 +337,20 @@ func isCheckpointPhaseFinal(phase snapshotv1alpha1.CheckpointPhase) bool {
 }
 
 // podGroupSnapshotReleasable reports whether a deleting PodGroupSnapshot can
-// release its finalizer. The checkpoint is finished when its members are all
-// in a final phase, even if its group content is no longer ready.
-func podGroupSnapshotReleasable(status *snapshotv1alpha1.PodGroupSnapshotStatus) bool {
+// drop its finalizer. Its checkpoint members must all be final and every
+// restore must be finished before the group content and member PodSnapshots
+// can be removed.
+func podGroupSnapshotReleasable(observed podGroupSnapshotObservation, status *snapshotv1alpha1.PodGroupSnapshotStatus) bool {
 	if len(status.Members) == 0 {
 		return false
 	}
 	for _, m := range status.Members {
 		if !isCheckpointPhaseFinal(m.Phase) {
+			return false
+		}
+	}
+	for i := range observed.restores {
+		if !podGroupRestoreFinished(&observed.restores[i].Status) {
 			return false
 		}
 	}

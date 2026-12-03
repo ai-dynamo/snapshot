@@ -20,10 +20,13 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -90,16 +93,16 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	now := time.Now()
-	observed, err := r.observe(ctx, r.Client, group, now)
+	observed, err := r.observe(ctx, group, now, false)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	contentStatus := derivePodGroupSnapshotContentStatus(observed, group.Status, now)
 	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, group.Status, now)
 	if observed.admission.state == podGroupAdmissionPassed ||
-		podGroupSnapshotChangeIsIrreversible(&group.Status, &desired, deleting) ||
+		podGroupSnapshotChangeIsIrreversible(observed, &group.Status, &desired) ||
 		podGroupContentChangeIsIrreversible(observed.groupContent, contentStatus) {
-		if observed, err = r.observe(ctx, r.NonCacheReadClient, group, now); err != nil {
+		if observed, err = r.observe(ctx, group, now, true); err != nil {
 			return ctrl.Result{}, err
 		}
 		contentStatus = derivePodGroupSnapshotContentStatus(observed, group.Status, now)
@@ -128,7 +131,7 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 
 	var nameConflict bool
 	if deleting {
-		if podGroupSnapshotReleasable(&group.Status) {
+		if podGroupSnapshotReleasable(observed, &group.Status) {
 			if err := r.deleteGroupContent(ctx, group); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -150,15 +153,19 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 }
 
 // observe reads the record and each member's PodSnapshot and content.
-// Admission checks the source Pods until the record is bound or member work
-// exists. Reconcile passes the cache first, and the API server when the result
-// would make an irreversible decision, such as a refusal.
+// It also finds the restores that hold a deleting snapshot. Admission checks
+// the source Pods until the record is bound or member work exists. The live
+// pass confirms irreversible decisions through the API server.
 func (r *PodGroupSnapshotReconciler) observe(
 	ctx context.Context,
-	reader client.Reader,
 	group *snapshotv1alpha1.PodGroupSnapshot,
 	now time.Time,
+	live bool,
 ) (podGroupSnapshotObservation, error) {
+	var reader client.Reader = r.Client
+	if live {
+		reader = r.NonCacheReadClient
+	}
 	observed := podGroupSnapshotObservation{
 		members:  make([]podGroupMemberObservation, len(group.Spec.Members)),
 		deleting: !group.DeletionTimestamp.IsZero(),
@@ -188,6 +195,24 @@ func (r *PodGroupSnapshotReconciler) observe(
 		}
 		observed.members[rank] = member
 		memberWorkExists = memberWorkExists || member.podSnapshot != nil
+	}
+
+	if observed.deleting {
+		// Only the cache supports the UID index. The API server confirms the
+		// hold with a namespace list and the same exact reference check.
+		options := []client.ListOption{client.InNamespace(group.Namespace)}
+		if !live {
+			options = append(options, client.MatchingFields{podGroupRestoreSnapshotUIDField: string(group.UID)})
+		}
+		var restores snapshotv1alpha1.PodGroupRestoreList
+		if err := reader.List(ctx, &restores, options...); err != nil {
+			return podGroupSnapshotObservation{}, fmt.Errorf("list PodGroupRestores for PodGroupSnapshot %q: %w", group.Name, err)
+		}
+		for i := range restores.Items {
+			if ref := restores.Items[i].Spec.SnapshotRef; ref.Name == group.Name && ref.UID == group.UID {
+				observed.restores = append(observed.restores, restores.Items[i])
+			}
+		}
 	}
 
 	if memberWorkExists || observed.deleting || !now.Before(observed.deadline) ||
@@ -616,8 +641,8 @@ func podGroupBoundContentIndex(obj client.Object) []string {
 	return nil
 }
 
-// SetupWithManager watches the group, its PodSnapshots, its group content,
-// and the member contents that report checkpoint progress.
+// SetupWithManager watches the group, its PodSnapshots and contents, and the
+// restore attempts that may hold its finalizer.
 func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.NonCacheReadClient == nil {
 		return errors.New("pod group snapshot reconciler requires a non-cache read client")
@@ -640,7 +665,38 @@ func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			&snapshotv1alpha1.PodGroupSnapshotContent{},
 			handler.EnqueueRequestsFromMapFunc(r.groupContentToPodGroupSnapshot),
 		).
+		Watches(
+			&snapshotv1alpha1.PodGroupRestore{},
+			handler.EnqueueRequestsFromMapFunc(podGroupRestoreToPodGroupSnapshot),
+			builder.WithPredicates(podGroupRestoreHoldEvents()),
+		).
 		Complete(r)
+}
+
+// podGroupRestoreHoldEvents wakes the snapshot when a restore stops holding
+// it, either by finishing its last member or by being deleted.
+func podGroupRestoreHoldEvents() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(event.CreateEvent) bool { return false },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			before := e.ObjectOld.(*snapshotv1alpha1.PodGroupRestore)
+			after := e.ObjectNew.(*snapshotv1alpha1.PodGroupRestore)
+			return !podGroupRestoreFinished(&before.Status) && podGroupRestoreFinished(&after.Status)
+		},
+	}
+}
+
+// podGroupRestoreToPodGroupSnapshot wakes the referenced snapshot when a
+// restore changes, so deletion can resume after its last restore finishes.
+func podGroupRestoreToPodGroupSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
+	restore, ok := obj.(*snapshotv1alpha1.PodGroupRestore)
+	if !ok {
+		return nil
+	}
+	return []reconcile.Request{{NamespacedName: client.ObjectKey{
+		Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name,
+	}}}
 }
 
 // podSnapshotContentToPodGroupSnapshot follows the member content's group

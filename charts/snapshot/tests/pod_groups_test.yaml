@@ -10,7 +10,7 @@ release:
   name: snapshot
   namespace: snapshot-system
 tests:
-  - it: leaves the PodGroupSnapshot controller off by default
+  - it: leaves the pod-group controllers off by default
     template: templates/operator-deployment.yaml
     asserts:
       - notContains:
@@ -19,8 +19,14 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --agent-namespace=snapshot-system
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-restore-deadline=1h
+      - notContains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-formation-timeout=30m
 
-  - it: grants no PodGroupSnapshot access by default
+  - it: grants no PodGroupSnapshot or PodGroupRestore access by default
     template: templates/operator-rbac.yaml
     documentSelector:
       path: kind
@@ -32,6 +38,12 @@ tests:
             apiGroups: ["nvidia.com"]
             resources: ["podgroupsnapshots"]
             verbs: ["get", "list", "watch", "patch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores"]
+            verbs: ["get", "list", "watch", "create", "patch", "delete"]
 
   - it: leaves pod groups off with values without a podGroups key
     template: templates/operator-deployment.yaml
@@ -57,7 +69,20 @@ tests:
             resources: ["podgroupsnapshots"]
             verbs: ["get", "list", "watch", "patch"]
 
-  - it: runs the controller and points it at this release's node agents
+  - it: grants no patch on Pods by default
+    template: templates/operator-rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["patch"]
+
+  - it: runs the controllers and points them at this release's node agents
     template: templates/operator-deployment.yaml
     set:
       podGroups.enabled: true
@@ -71,6 +96,40 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --agent-selector=app.kubernetes.io/component=snapshot-agent,app.kubernetes.io/instance=snapshot
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-restore-deadline=1h
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-formation-timeout=30m
+
+  - it: passes the configured restore deadline and formation timeout
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.restoreDeadline: 45m
+      podGroups.formationTimeout: 90s
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-restore-deadline=45m
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pod-group-formation-timeout=90s
+
+  - it: uses the operator defaults when reused pod-group values omit the bounds
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.restoreDeadline: null
+      podGroups.formationTimeout: null
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --enable-pod-groups=true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: ^--pod-group-(restore-deadline|formation-timeout)=
 
   - it: labels the agent Pods for the operator selector
     template: templates/daemonset.yaml
@@ -123,8 +182,62 @@ tests:
             resources: ["podgroupsnapshotcontents/status"]
             verbs: ["patch"]
 
-  # The agent does not support pod groups yet, so groups stay at AgentNotReady
-  # until the agent advertises a group protocol.
+  - it: grants the operator access to PodGroupRestores, their status and finalizers
+    template: templates/operator-rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    set:
+      podGroups.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores"]
+            verbs: ["get", "list", "watch", "create", "patch", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores/status"]
+            verbs: ["patch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores/finalizers"]
+            verbs: ["update"]
+
+  - it: grants the operator patch on Pods, to claim restore targets, and no update
+    template: templates/operator-rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    set:
+      podGroups.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["patch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["update"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["pods"]
+            verbs: ["get", "list", "watch"]
+
+  # Checkpoint admission and restore formation wait for the agent to
+  # advertise a group protocol.
   - it: does not mark the node agent Pods as group-capable
     template: templates/daemonset.yaml
     set:
@@ -139,3 +252,21 @@ tests:
       podGroups.enabled: "true"
     asserts:
       - failedTemplate: {}
+
+  - it: refuses a numeric group restore deadline
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.restoreDeadline: 3600
+    asserts:
+      - failedTemplate:
+          errorPattern: restoreDeadline
+
+  - it: refuses a numeric group formation timeout
+    template: templates/operator-deployment.yaml
+    set:
+      podGroups.enabled: true
+      podGroups.formationTimeout: 1800
+    asserts:
+      - failedTemplate:
+          errorPattern: formationTimeout

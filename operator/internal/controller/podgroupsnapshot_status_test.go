@@ -926,7 +926,53 @@ func TestPodGroupSnapshotReleasable(t *testing.T) {
 			for _, phase := range tc.phases {
 				status.Members = append(status.Members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{Phase: phase})
 			}
-			assert.Equal(t, tc.want, podGroupSnapshotReleasable(status))
+			assert.Equal(t, tc.want, podGroupSnapshotReleasable(podGroupSnapshotObservation{}, status))
+		})
+	}
+}
+
+// TestPodGroupSnapshotReleasableWaitsForRestores checks that every restore
+// must finish, including one whose group failed before all its members ended.
+func TestPodGroupSnapshotReleasableWaitsForRestores(t *testing.T) {
+	ready := snapshotv1alpha1.PodGroupSnapshotStatus{
+		Conditions: []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")},
+		Members:    []snapshotv1alpha1.PodGroupSnapshotMemberStatus{{Phase: snapshotv1alpha1.CheckpointPhaseCheckpointed}},
+	}
+	restore := func(conditionType string, phases ...snapshotv1alpha1.RestorePhase) snapshotv1alpha1.PodGroupRestore {
+		r := snapshotv1alpha1.PodGroupRestore{}
+		if conditionType != "" {
+			r.Status.Conditions = []metav1.Condition{pgCondition(conditionType, "Outcome")}
+		}
+		for _, phase := range phases {
+			r.Status.Members = append(r.Status.Members, snapshotv1alpha1.PodGroupRestoreMemberStatus{Phase: phase})
+		}
+		return r
+	}
+
+	const (
+		pending   = snapshotv1alpha1.RestorePhasePending
+		admitted  = snapshotv1alpha1.RestorePhaseAdmitted
+		restoring = snapshotv1alpha1.RestorePhaseRestoring
+		released  = snapshotv1alpha1.RestorePhaseReleased
+		failed    = snapshotv1alpha1.RestorePhaseFailed
+	)
+	finished := restore(snapshotv1alpha1.PodGroupConditionReady, released)
+	for _, tc := range []struct {
+		name     string
+		restores []snapshotv1alpha1.PodGroupRestore
+		want     bool
+	}{
+		{"no restores", nil, true},
+		{"finished restores", []snapshotv1alpha1.PodGroupRestore{finished, restore(snapshotv1alpha1.PodGroupConditionFailed, failed)}, true},
+		{"failed before formation", []snapshotv1alpha1.PodGroupRestore{restore(snapshotv1alpha1.PodGroupConditionFailed)}, true},
+		{"forming", []snapshotv1alpha1.PodGroupRestore{finished, restore("")}, false},
+		{"formed", []snapshotv1alpha1.PodGroupRestore{restore("", pending)}, false},
+		{"pinned", []snapshotv1alpha1.PodGroupRestore{restore("", admitted)}, false},
+		{"restoring", []snapshotv1alpha1.PodGroupRestore{restore("", restoring)}, false},
+		{"failed with work", []snapshotv1alpha1.PodGroupRestore{restore(snapshotv1alpha1.PodGroupConditionFailed, failed, restoring)}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, podGroupSnapshotReleasable(podGroupSnapshotObservation{restores: tc.restores}, &ready))
 		})
 	}
 }
