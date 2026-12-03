@@ -504,30 +504,12 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 }
 
 // findWhiteoutFiles finds overlay whiteout files in the upperdir.
+//
+// Kernel overlayfs records a deletion in the upperdir as a 0/0 character
+// device under the deleted name, never as a ".wh."-prefixed file, so a ".wh."
+// name there is an ordinary file the workload created and must not turn into
+// a deletion on restore. Detecting the device is tracked in #676; until then
+// no deletions are reported.
 func findWhiteoutFiles(upperDir string) ([]string, error) {
-	var whiteouts []string
-
-	err := filepath.Walk(upperDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		name := info.Name()
-		if strings.HasPrefix(name, ".wh.") {
-			relPath, err := filepath.Rel(upperDir, path)
-			if err != nil {
-				return fmt.Errorf("failed to compute relative path for %s: %w", path, err)
-			}
-			dir := filepath.Dir(relPath)
-			deletedFile := strings.TrimPrefix(name, ".wh.")
-			deletedPath := deletedFile
-			if dir != "." {
-				deletedPath = filepath.Join(dir, deletedFile)
-			}
-			whiteouts = append(whiteouts, deletedPath)
-		}
-		return nil
-	})
-
-	return whiteouts, err
+	return nil, nil
 }
