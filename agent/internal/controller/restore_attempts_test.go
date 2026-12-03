@@ -328,3 +328,18 @@ func TestForgetAttempts(t *testing.T) {
 	assert.Nil(t, savedAttempts(op.controller, op.pod.UID, "main"))
 	assert.NotNil(t, savedAttempts(op.controller, op.pod.UID, "sidecar"), "another destination's record went too")
 }
+
+func TestForgetRestorePodForgetsItsAttemptRecords(t *testing.T) {
+	pod := restorePod(nil)
+	w := makeTestController(t, pod)
+	record := types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2}
+	putAttempts(w, pod.UID, "main", record)
+	putAttempts(w, pod.UID, "sidecar", record)
+	putAttempts(w, "another-pod-uid", "main", record)
+
+	w.forgetRestorePod(pod)
+
+	assert.Nil(t, savedAttempts(w, pod.UID, "main"))
+	assert.Nil(t, savedAttempts(w, pod.UID, "sidecar"))
+	assert.NotNil(t, savedAttempts(w, "another-pod-uid", "main"), "another Pod's record went too")
+}
