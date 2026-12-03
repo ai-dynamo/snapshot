@@ -10,8 +10,8 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 `docs/using-snapshot`.
 
 > [!NOTE]
-> This example is validated on Triton Inference Server 2.68.0 (the pinned
-> `nvcr.io/nvidia/tritonserver:26.04-py3` image). It serves one ONNX model on
+> This example is validated on Triton Inference Server 2.75.0 (the pinned
+> `nvcr.io/nvidia/tritonserver:26.11-py3` image). It serves one ONNX model on
 > one GPU.
 
 ## How the Example Works
@@ -53,13 +53,21 @@ that the restore worked, see
 
 ### Image and Settings
 
-The manifests run the Triton `26.04-py3` image without changes, and pin it by
+The manifests run the Triton `26.11-py3` image without changes, and pin it by
 digest. Triton starts with its own command, `tritonserver`, and two arguments:
 
 | Argument | What it does |
 |----------|--------------|
 | `--model-repository=/models/triton` | Serves the models in the [Model Cache](#model-cache). |
 | `--allow-gpu-metrics=false` | Turns off the GPU metrics of Triton, which are on by default. With GPU metrics on, the checkpoint fails at [dumping with CRIU](../../troubleshooting/checkpoints.md#dumping-with-criu). The other Triton metrics stay on. |
+
+The Triton container also mounts an empty `cuda-compat` volume at
+`/usr/local/cuda/compat`. The image has a CUDA forward-compatibility copy of
+`libcuda` for NVIDIA driver 620. On a node with an older driver, the container
+loads this copy, but the Snapshot restore uses the `libcuda` of the node driver.
+With two different `libcuda` versions, the restore does not complete. The empty
+volume hides the copy, so Triton also uses the `libcuda` of the node driver. On
+a node with driver 620 or newer, the volume has no effect.
 
 ### Model Cache
 
