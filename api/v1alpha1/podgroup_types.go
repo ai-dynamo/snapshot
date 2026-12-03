@@ -116,14 +116,15 @@ const (
 // never a later object that reuses the name. A namespaced object is in the
 // namespace of the object that refers to it.
 type ObjectIdentity struct {
-	// Name of the object.
+	// Name is looked up in the referring object's namespace for namespaced
+	// objects.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	Name string `json:"name"`
 
-	// UID of the object.
+	// UID distinguishes this object from a replacement that reuses its name.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:Type=string
 	// +kubebuilder:validation:MinLength=1

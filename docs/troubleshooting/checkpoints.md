@@ -44,6 +44,11 @@ of its own, so a probe that never passes waits until you delete the
 a `SnapshotJob`'s `activeDeadlineSeconds` stops it. The `PodSnapshot` then
 fails at most five minutes after the Pod ended.
 
+If a `SnapshotJob` reports `DeadlineExceeded` and its message says the source
+Pod was last observed waiting to be scheduled, check the Pod's scheduling
+events. They can show whether any node met its resource requests and scheduling
+constraints before the Job deleted the Pod.
+
 ## A Checkpoint Fails with `InvalidCheckpointReadinessProbe`
 
 The agent refused the container's `checkpointReadinessProbe` before running it,

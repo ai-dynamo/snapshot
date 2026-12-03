@@ -772,7 +772,7 @@ func restoreMember(i int) snapshotv1.PodGroupRestoreMemberStatus {
 	return snapshotv1.PodGroupRestoreMemberStatus{
 		ID:                fmt.Sprintf("worker-%d", i),
 		Pod:               *objectIdentity("pod", i),
-		ContainerMappings: []snapshotv1.ContainerMapping{{Source: "main", Destination: "server"}},
+		ContainerMappings: []snapshotv1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "server"}},
 	}
 }
 
