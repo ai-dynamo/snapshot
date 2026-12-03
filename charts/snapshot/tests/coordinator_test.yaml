@@ -1045,6 +1045,48 @@ tests:
       - failedTemplate:
           errorMessage: "coordinator.port and coordinator.healthPort are both 4224: the coordinator needs two ports"
 
+  - it: refuses a library value limit larger than the session value limit
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.maxValueBytes: 4096
+      coordinator.maxLibraryValueBytes: 8192
+    asserts:
+      - failedTemplate:
+          errorMessage: "coordinator.maxLibraryValueBytes (8192) must not exceed coordinator.maxValueBytes (4096)"
+
+  - it: accepts equal library and session value limits
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.maxValueBytes: 4096
+      coordinator.maxLibraryValueBytes: 4096
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--max-library-value-bytes=4096"
+
+  - it: checks the default library value limit when the value is unset
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.maxValueBytes: 2048
+      coordinator.maxLibraryValueBytes: null
+    asserts:
+      - failedTemplate:
+          errorMessage: "coordinator.maxLibraryValueBytes (4096) must not exceed coordinator.maxValueBytes (2048)"
+
+  - it: accepts the default session value limit when the value is unset
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.maxValueBytes: null
+      coordinator.maxLibraryValueBytes: 8192
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: "--max-value-bytes=0"
+
   # The schema.
 
   - it: refuses a port above 65535
