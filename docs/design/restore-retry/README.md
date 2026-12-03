@@ -153,6 +153,7 @@ The code that implements restore retry is in these packages and files:
 | `agent/internal/executor/restore_failure.go` | `RestoreFailure`, which says where an attempt failed and whether it changed the container |
 | `agent/internal/executor/nsrestore_output.go` | Reading nsrestore's progress message and its PageBroker code |
 | `agent/internal/nri/plugin.go` | The report that a destination container stopped |
+| `agent/internal/retrystatus/annotation_store.go` | The retry status annotation: its name, and how the agent writes it and reads it back |
 | `agent/internal/runtime/container_state.go` | Whether the runtime still runs a container |
-| `agent/internal/types/restore_retry_status.go` | The retry status annotation and its type |
+| `agent/internal/types/restore_retry_status.go` | The retry status type |
 | `api/podcontract/restore_retry.go` | The retry limit annotation |
