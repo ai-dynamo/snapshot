@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -46,9 +47,10 @@ func (h *attemptHarness) restartAgent(t *testing.T) {
 	live, err := h.w.clientset.CoreV1().Pods(h.pod.Namespace).Get(context.Background(), h.pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	h.pod.Annotations = live.Annotations
-	for _, memory := range []*sync.Map{&h.w.restoreAttemptRecords, &h.w.attemptSeeds, &h.w.retryStatusWritten} {
+	for _, memory := range []*sync.Map{&h.w.restoreAttemptRecords, &h.w.attemptSeeds} {
 		memory.Clear()
 	}
+	h.w.retryStatusStore = retrystatus.NewAnnotationStore(h.w.clientset, restoreStatusFieldManager)
 	h.recovering = true
 }
 
