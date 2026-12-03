@@ -301,7 +301,13 @@ CRIU restore, and reads the restored process table. For a CRIU failure the
 cause is the last error CRIU logged and the agent log holds the key lines of
 `restore.log`. The other causes name the operation that failed, such as
 `failed to unmount /dev/shm before restore`, and `restore.log` has nothing on
-them.
+them. When the unmount fails because `/dev/shm` is busy, the error lists
+possible holders found through `/proc`, for example
+`pid 42 "tritonserver" (fd, mmap)`. This inspection is best effort: no listed
+holder does not prove the mount is unused. On a node without the restore proxy,
+recreate the restore Pod with an inert destination command as required by the
+[Restore Pod Contract](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+Otherwise investigate the listed processes or a nested mount before retrying.
 
 **Likely causes:**
 
