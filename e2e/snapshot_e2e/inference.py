@@ -16,8 +16,10 @@ from __future__ import annotations
 import json
 import shlex
 import unicodedata
+from pathlib import Path
 
 from snapshot_e2e import k8s
+from snapshot_e2e import kserve_client
 from snapshot_e2e.frameworks import API_PORT
 from snapshot_e2e.frameworks import REQUEST_TIMEOUT_SECONDS
 
@@ -146,28 +148,6 @@ def request_generate(
     return text
 
 
-_KSERVE_CLIENT = """
-import json, math, sys, urllib.request
-base, model, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
-
-def call(path, body=None):
-    data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read())
-
-inputs = []
-for tensor in call(f"/v2/models/{model}")["inputs"]:
-    shape = [1 if dim < 0 else dim for dim in tensor["shape"]]
-    data = [(index % 251) / 251 for index in range(math.prod(shape))]
-    inputs.append({"name": tensor["name"], "shape": shape, "datatype": tensor["datatype"], "data": data})
-outputs = call(f"/v2/models/{model}/infer", {"inputs": inputs})["outputs"]
-print("__snapshot_e2e_kserve__" + json.dumps({output["name"]: output["data"] for output in outputs}))
-"""
-
-_KSERVE_MARKER = "__snapshot_e2e_kserve__"
-
-
 def kserve_infer(
     namespace: str,
     pod: str,
@@ -177,17 +157,18 @@ def kserve_infer(
     port: int = API_PORT,
 ) -> dict[str, list[float]]:
     """Outputs of one fixed KServe v2 inference, built from the model's metadata."""
+    script = Path(kserve_client.__file__).read_text()
     command = (
-        f"python3 -c {shlex.quote(_KSERVE_CLIENT)} "
+        f"python3 -c {shlex.quote(script)} "
         f"{shlex.quote(f'http://127.0.0.1:{port}')} {shlex.quote(model)} {timeout}"
     )
     output = k8s.exec_command(namespace, pod, command)
-    marker_at = output.rfind(_KSERVE_MARKER)
+    marker_at = output.rfind(kserve_client.MARKER)
     if marker_at < 0:
         raise AssertionError(
             f"KServe v2 inference on {namespace}/{pod} produced no response; exec output:\n{output}"
         )
-    outputs = json.loads(output[marker_at + len(_KSERVE_MARKER):].strip())
+    outputs = json.loads(output[marker_at + len(kserve_client.MARKER):].strip())
     if not outputs or not all(outputs.values()):
         raise AssertionError(f"{model} on {namespace}/{pod} returned no output: {outputs!r}")
     return outputs
