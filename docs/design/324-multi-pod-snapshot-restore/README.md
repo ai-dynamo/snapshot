@@ -2118,6 +2118,26 @@ before pinning, which is pinned with its new ID, and after pinning, which
 fails the member; and cuInterpose's validation
 of multi-rank topologies with teams that span Pods, importers resolved by
 handle, missing ranks, duplicated creators, and a leader other than rank 0.
+The agent's holds have unit tests of the capture order, from the member's
+record through `net-freeze`, the hold and `net-held` to the dump, of CRIU's
+lock skipped exactly when the agent holds, of a hold kept until the source has
+ended after a dump that succeeds and after one that fails, of a failed dump
+repeated under one hold, of a capture whose attempt ends as a barrier
+releases, which never dumps, of keepalive turned off on connected TCP sockets
+and written back into the images, of every kept connection held at restore and
+the hold lifted once after `sockets-restored`, of the links that `nsrestore`
+inherits, of a restore from a capture without `tcpEstablished`, which holds
+nothing, of two members with one IP, refused at capture and at restore only
+when the group keeps connections, and of a connection kept only when both of
+its addresses move. Privileged tests run the programs on real cgroups: a held
+connection stalls in both directions and resumes after the lift, other
+connections of the cgroup and the same addresses in another cgroup are
+unaffected, a hold disappears once the last process with its links is killed,
+and one hold ends while the hold of another cgroup stays. cuInterpose's tests
+also cover the exit status of a preparation by how far it got and the
+multicast peers that an inspection publishes and the leader compares after
+`BEGIN_CHECKPOINT`, and the agent's tests the multicast clique check with and
+without cliques by type.
 
 Integration tests extend the existing end-to-end suite on CPU-only nodes. They
 run as a required check on every pull request, on two Kubernetes nodes, with the
@@ -2148,8 +2168,16 @@ same harness delays one member's dump and restore to measure how long preserved
 connections survive the hold: it reports how long each member's traffic was
 held, the time between one member's dump and its peer's, and the TCP timeout
 settings in effect, and
-checks that the original connection still carries traffic after restore. NCCL Checkpoint's Redis client exercises the
-library endpoint.
+checks that the original connection still carries traffic after restore. A
+member whose first dump fails after its peer has dumped must repeat it under
+its hold, and the restore must keep every connection. A group with keepalive on
+every connection must restore with keepalive on and no connection lost.
+`hostNetwork` members on two nodes must restore onto each other's nodes with
+their connections moved, two `hostNetwork` members on one node must be refused
+at capture and at restore when the group keeps connections, and an agent
+killed under a capture hold or under a restore hold must leave no hold and no
+firewall rule behind and fail the attempt. NCCL Checkpoint's Redis client
+exercises the library endpoint.
 
 End-to-end tests run on GPU nodes, including a multi-node NVLink system for
 cross-node sharing. They restore, in place and relocated, a two-node group that
@@ -2166,6 +2194,62 @@ CUDA throughout, and inject a failure into each window to confirm that no
 process is left blocked. Each of these runs as a named CI job, which names the
 GPU systems it needs.
 
+None of the integration and end-to-end scenarios above is a CI job yet. As of
+2026-12-03, the following have run by hand.
+
+On a local kind cluster, with the agent PRs up to #1328 merged into the
+integration tree of the pod group PRs, two workload Pods had 6 TCP connections
+between them, 3 opened by each, so 12 sockets, with data every 100 ms. The
+cluster is x86 and CPU-only, with Kubernetes 1.36.1, CRIU 4.2.1 and two workers
+that are containers on one kernel 7.0. On the Pod network, a two-Pod group was
+captured and restored onto swapped nodes in four runs: a plain run, one with a
+member's first dump failed and repeated under its hold, one with keepalive on
+every connection, and one with dumps staggered by a member of 4 GiB, which was
+held for 2.80 s while its peer was held for 0.15 s. Each restore kept 12 of 12
+sockets, with no SYN and no RST on either node after the capture began.
+With `hostNetwork` members, two members on two nodes were restored onto each
+other's nodes with all 12 sockets moved to the swapped node IPs. An agent
+killed 0.2 s after it installed a capture hold, and an agent killed under a
+restore hold, each left no hold after at most 7 ms and no change in the node's
+firewall, and the attempt ended with `MemberFailed`. Two `hostNetwork` members
+on one node were refused at capture. Two captured on two nodes, with both
+restore Pods on one node, were refused at restore, and a second restore of
+that capture onto two nodes then succeeded. A `hostNetwork` member and a
+member on the Pod network on one node kept the 3 connections between their Pod
+IPs, while the 3 from the node's bridge address came back closed on both ends.
+A connection to a non-member at a member's IP was kept and then reset, and the
+12 sockets between the members went on.
+
+On AWS GB300, which is arm64 with kernel 6.17 and 64 KiB pages, cuInterpose's
+GPU suites passed at #825's head 175aa0254 on 2026-12-02, with user-mode driver
+620.70.06 over kernel driver 580.173.02: `gpu` 70 of 70, and `fabric` 7 of 7
+in each of five runs. The group test of the `fabric` suite runs two relays
+over a stand-in session inside one test Pod, a creator at rank 0 and an
+importer at rank 1, and compares `inspect.fabric-peers`, multicast peers
+included, byte for byte. The holds ran on GB300 with two CPU-only Pods on two
+nodes and 12 to 20 TCP sockets, on builds of #1316 and #1317 from before
+their review round of 2026-12-02. Four restores onto swapped nodes kept every
+socket, with the hold in place for 0.2 s, and for 17.4 s when one member
+was stopped. Killing `nsrestore` or the agent under a restore hold removed the
+hold within 3 ms and 63 ms, and both members failed. In five captures, one
+member's dump took 0.3 s and the other's up to 13.8 s, with no reset and no
+packet of the Pods on the wire under the holds, and every restore kept all 12
+sockets. In three runs, a first dump that failed after the peer had dumped
+was repeated under the hold, which lasted 3.4 s, and the restore kept every
+socket. A member held for 33.4 s, with a keepalive budget of 15 s on every
+socket, kept all 20, and connections with unsent data outlasted a hold of
+32 s.
+
+Not run on GB300: anything of #1328, a GPU workload or a cuInterpose relay
+under the eBPF holds, and the agent's multicast clique check. The parser of
+cliques by type is tested against the entry format of the `nvidia-smi`
+615.71.09 binary, on a host without a fabric, and GB300's `nvidia-smi` is
+older than v615, so a run there takes the fallback. The last group restore of
+a GPU workload on GB300 ran on 2026-12-01, on the PRs as they stood then, with
+the nftables hold that #1316 replaced: a two-Pod vLLM group with FABRIC memory
+shared across the Pods was captured twice and restored five times, three of
+them onto other nodes, with identical outputs.
+
 ### Graduation Criteria
 
 **Alpha** requires two-Pod capture and restore, both in place and relocated,
@@ -2176,6 +2260,15 @@ member; measured limits for how long preserved connections survive a hold;
 measured durations of both restore windows, with fail-stop verified in each;
 the two-node CI suite below as a required check on every pull request; and an unchanged result
 for the existing single-Pod suite.
+
+As of 2026-12-03, [Test Plan](#test-plan) lists what has run toward alpha.
+In-group TCP connections were captured and restored onto swapped nodes on kind
+and, with CPU-only Pods, on GB300, with repeated and staggered dumps and with
+agents killed under each hold, and cuInterpose's FABRIC sharing, multicast
+included, passed its GPU suites on GB300. Still to show: a GPU workload
+restored as a group under the eBPF holds, `hostNetwork` members and the
+multicast clique check on GB300, the limit of a hold beyond the 33 s that
+connections have survived, and the two-node suite as a required check.
 
 **Beta** requires integration with CUDA Checkpoint's prepare and resume phases,
 including the `resume` barrier that orders the resume phase across members;
@@ -2244,6 +2337,23 @@ today needs new Pods for the whole group; and import, which
   `spec.source.podRef.uid`; what happens when a status write would exceed the
   object size limit; and the follow-up work (cold-start fallback, restore
   retry, import).
+- 2026-12-01: An integration of the PRs captured a two-Pod vLLM group on GB300
+  twice, with FABRIC memory shared across the Pods, and restored it five
+  times, three of them onto other nodes, with identical outputs.
+- 2026-12-03: Aligned with the agent and cuInterpose PRs after the review
+  round of 2026-12-01. Both TCP holds are eBPF programs on a container's
+  cgroup: at restore in place of the nftables table (#1316), and at capture in
+  place of CRIU's network lock, behind a new `net-held` barrier (#1317). A
+  member repeats a failed dump under its hold, which reverses the rule of the
+  previous revision. A group keeps the TCP connections of `hostNetwork`
+  members (#1328). A cuInterpose preparation that changed nothing exits with
+  status 3 and leaves a Pod captured on its own running (#824). Restore
+  admission checks multicast cliques (#825, #827), and Pods that share FABRIC
+  memory need one IMEX channel (#931).
+- 2026-12-03: cuInterpose's GPU suites passed on GB300 at #825's head, and the
+  pod group stack with the agent PRs up to #1328 passed its TCP scenarios on a
+  kind cluster, `hostNetwork` members included. Nothing of #1328 has run on
+  GB300. [Test Plan](#test-plan) lists the runs.
 
 ## Alternatives
 
