@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"syscall"
 	"testing"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -45,9 +47,9 @@ func savedAttempts(w *NodeController, uid ktypes.UID, container string) *types.C
 // the Pod.
 func leaveRetryStatus(t *testing.T, pod *corev1.Pod, status types.RestoreRetryStatus) {
 	t.Helper()
-	value, err := types.FormatRestoreRetryStatus(status)
+	value, err := json.Marshal(status)
 	require.NoError(t, err)
-	pod.Annotations[types.RestoreRetryStatusAnnotation] = value
+	pod.Annotations[retrystatus.Annotation] = string(value)
 }
 
 // attemptHarness runs one restore attempt of the Pod's "main" container.
@@ -140,8 +142,8 @@ func TestRunRestoreKeepsNoRecordWithoutRetries(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			annotations := map[string]string{
-				podcontract.RestoreFromAnnotation:  "snapshot-a",
-				types.RestoreRetryStatusAnnotation: "not the retry status",
+				podcontract.RestoreFromAnnotation: "snapshot-a",
+				retrystatus.Annotation:            "not the retry status",
 			}
 			if tc.annotation != "" {
 				annotations[podcontract.RestoreRetryLimitAnnotation] = tc.annotation
@@ -240,7 +242,7 @@ func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
 		value string
 		want  string
 	}{
-		"not JSON":         {value: "attempt=1", want: "parse " + types.RestoreRetryStatusAnnotation},
+		"not JSON":         {value: "attempt=1", want: "parse " + retrystatus.Annotation},
 		"attempt 0":        {value: `{"main":{"attempt":0,"retryLimit":2}}`, want: "has attempt 0"},
 		"a negative limit": {value: `{"main":{"attempt":1,"retryLimit":-5}}`, want: "retry limit -5"},
 		"no container ID": {
@@ -250,7 +252,7 @@ func TestRunRestoreEndsOnARetryStatusItCannotUse(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			h, run := newAttemptHarness(t, retryLimit("2"), nil)
-			h.pod.Annotations[types.RestoreRetryStatusAnnotation] = tc.value
+			h.pod.Annotations[retrystatus.Annotation] = tc.value
 
 			err := run()
 
@@ -353,7 +355,7 @@ func TestLoadAttemptsReadsThePodOnce(t *testing.T) {
 	require.True(t, found)
 	assert.Equal(t, &types.ContainerRetryStatus{Attempt: 4, RetryLimit: 3, ContainerID: "ctr-sidecar", PodUID: op.pod.UID}, savedAttempts(op.controller, op.pod.UID, "sidecar"))
 
-	op.pod.Annotations[types.RestoreRetryStatusAnnotation] = "not the retry status"
+	op.pod.Annotations[retrystatus.Annotation] = "not the retry status"
 	got, found, err := op.loadAttempts()
 	require.NoError(t, err)
 	require.True(t, found)
