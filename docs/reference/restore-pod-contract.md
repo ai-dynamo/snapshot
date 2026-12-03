@@ -317,3 +317,38 @@ The operator validates each Pod before it claims it. The claim writes only
   `SnapshotPending`, and `ContentPending` classify as `Pending`.
 - A group member's `restore-complete` contains the attempt UID under `attempt`.
   The agent uses it to confirm that this attempt released the destination.
+
+## Cross-Cluster Restores
+
+A checkpoint can be restored in a cluster other than the one that captured it.
+The restore Pod sets both annotations:
+
+```yaml
+nvidia.com/restore-from: <snapshot-name>
+nvidia.com/restore-cross-cluster: "true"
+```
+
+The `restore-from` name is carried for events and condition messages only; no
+local `PodSnapshot` is read. The cross-cluster value must parse as a boolean.
+When it is true, the agent skips the local `PodSnapshot` and
+`PodSnapshotContent` chain — the importing cluster may not run the operator,
+and may not have the CRDs at all. The checkpoint manifest is the identity: the
+artifact's content UID and captured container name come from it, and the
+restore reads the artifact from the agent's snapshot store.
+
+The import keeps the source store layout: each container's directory is
+`<store>/<content-uid>/containers/<container>`, manifest included, exactly as
+the source cluster wrote it. A directory that does not match the UID its
+manifest records is ignored — the same no-symlink check an ordinary restore
+applies to its artifact. The store holds one imported snapshot: a second
+content UID fails the restore rather than picking one, and a checkpoint with
+several containers needs `nvidia.com/restore-container-map` to name the
+captured one.
+
+Everything else is an ordinary restore: compatibility checks still run, and a
+foreign or incompatible artifact fails inside CRIU replay rather than being
+accepted. The node cache is not consulted. Lifecycle hooks recorded in the
+source cluster's `PodSnapshotContent` do not apply; the restored process keeps
+its own `restore-complete` wait, as captured. The agent refuses the annotation
+when `config.restore.allowCrossCluster` is `false`, and the restore then reads
+the local CR chain as usual.

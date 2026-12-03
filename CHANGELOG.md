@@ -34,6 +34,15 @@ commit-level history for each release is on its
 
 ### Added
 
+- Cross-cluster restore: a restore Pod with `nvidia.com/restore-cross-cluster:
+  "true"` restores a checkpoint imported from another cluster's store without
+  local `PodSnapshot` objects. The manifest is the identity, the store keeps
+  the source layout, and compatibility checks and CRIU replay still run. The
+  importing cluster needs only the agent and the snapshot store.
+  `config.restore.allowCrossCluster: false` refuses such restores at the
+  agent. See
+  [Cross-Cluster Restores](docs/reference/restore-pod-contract.md#cross-cluster-restores).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.

@@ -375,6 +375,11 @@ config:
     # restore can opt out with the nvidia.com/snapshot-skip-compat-check
     # annotation on the restore pod.
     skipCompatCheck: false
+    # Allow a pod carrying nvidia.com/restore-cross-cluster to restore a
+    # checkpoint imported from another cluster's store, skipping the local
+    # PodSnapshot chain. The pod annotation scopes the behavior; set false to
+    # refuse such restores at the agent.
+    allowCrossCluster: true
 
   criu:
     # Path to the criu binary

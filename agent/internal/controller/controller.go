@@ -624,26 +624,63 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 // bound PodSnapshotContent, and the node-local artifact. Restore execution is
 // entered only when this method returns a complete artifact.
 func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) (*restorePlan, error) {
-	snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	crossCluster, err := w.crossClusterRestoreRequested(pod.Annotations)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePodSnapshotForRestore(snapshot); err != nil {
-		return nil, err
+	var content *snapshotv1alpha1.PodSnapshotContent
+	var target *restoreTarget
+	var mappings []podcontract.ContainerMapping
+	var artifact *restoreArtifact
+	if crossCluster {
+		// An imported checkpoint has no local CRs: the manifest is the
+		// identity, and the source container comes from it (or the pod's
+		// explicit container map). Everything after this point — path
+		// validation, compat checks, CRIU replay — is the same as a local
+		// restore, so a foreign artifact still fails where it should.
+		artifact, err = w.resolveCrossClusterArtifact(podKey, pod)
+		if err != nil {
+			return nil, err
+		}
+		target = &restoreTarget{
+			SnapshotName:        artifact.SnapshotName,
+			ContentUID:          artifact.ContentUID,
+			SourceContainerName: artifact.SourceContainerName,
+		}
+	} else {
+		snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
+		if err != nil {
+			return nil, err
+		}
+		if err := validatePodSnapshotForRestore(snapshot); err != nil {
+			return nil, err
+		}
+		content, err = w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		if err := validatePodSnapshotContentForRestore(content); err != nil {
+			return nil, err
+		}
+		target, mappings, err = validateRestoreTarget(pod, snapshot, content)
+		if err != nil {
+			return nil, err
+		}
+		artifact, err = w.resolveRestoreArtifact(podKey, target, content)
+		if err != nil {
+			return nil, err
+		}
 	}
-	content, err := w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
+	mappings, err = podcontract.ContainerMappingsFromAnnotations(pod.Annotations, target.SourceContainerName)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePodSnapshotContentForRestore(content); err != nil {
-		return nil, err
-	}
-	target, mappings, err := validateRestoreTarget(pod, snapshot, content)
-	if err != nil {
-		return nil, err
-	}
-	artifact, err := w.resolveRestoreArtifact(fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), target, content)
-	if err != nil {
+	if err := podcontract.Validate(pod, podcontract.Request{
+		SnapshotName:    target.SnapshotName,
+		SourceContainer: target.SourceContainerName,
+		Mappings:        mappings,
+	}); err != nil {
 		return nil, err
 	}
 	// Gate A: the earliest point the checkpoint's own record of what it was
@@ -751,13 +788,28 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 
 // RestoreDestinations returns the names of the containers a restore Pod
 // restores into. When the Pod carries no container map, the destination is the
-// captured container, which the PodSnapshot's spec names. That spec is set at
-// creation and immutable, so this works while the snapshot is still being
-// taken. It checks nothing else: the restore itself still runs the full
-// preflight, including the bound PodSnapshotContent.
+// captured container: the PodSnapshot's spec names it for a local restore, and
+// the imported checkpoint's manifest names it for a cross-cluster restore.
+// That spec is set at creation and immutable, so this works while the snapshot
+// is still being taken. It checks nothing else: the restore itself still runs
+// the full preflight, including the bound PodSnapshotContent for a local
+// restore.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
 	source := ""
-	if _, mapped := pod.Annotations[podcontract.RestoreContainerMapAnnotation]; !mapped {
+	_, mapped := pod.Annotations[podcontract.RestoreContainerMapAnnotation]
+	crossCluster, err := w.crossClusterRestoreRequested(pod.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case crossCluster:
+		artifact, err := w.resolveCrossClusterArtifact(
+			fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), pod)
+		if err != nil {
+			return nil, err
+		}
+		source = artifact.SourceContainerName
+	case !mapped:
 		snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
 		if err != nil {
 			return nil, err

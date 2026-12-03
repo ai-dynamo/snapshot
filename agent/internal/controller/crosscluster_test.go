@@ -1,0 +1,227 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
+)
+
+const importedContentUID = "imported-content-uid-1"
+
+func crossClusterPodAnnotations(snapshotName string) map[string]string {
+	return map[string]string{
+		podcontract.RestoreFromAnnotation:         snapshotName,
+		podcontract.RestoreCrossClusterAnnotation: "true",
+	}
+}
+
+// writeImportedContainer writes one container's checkpoint into the agent's
+// store with the source-cluster layout: content UID directory, containers
+// directory, manifest naming both.
+func writeImportedContainer(t *testing.T, basePath, contentUID, containerName string) string {
+	t.Helper()
+	path, err := nsmount.ResolveArtifactPath(basePath, contentUID, containerName)
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	require.NoError(t, types.WriteManifest(path, &types.CheckpointManifest{
+		Artifact: types.ArtifactManifest{ContentUID: contentUID, ContainerName: containerName},
+	}))
+	return path
+}
+
+func TestPreflightRestoreCrossClusterReadsTheManifest(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	w := makeTestController(t, pod)
+	path := writeImportedContainer(t, w.config.Storage.BasePath, importedContentUID, "main")
+
+	plan, err := w.preflightRestore(context.Background(), pod)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+
+	assert.Equal(t, "imported-snapshot", plan.artifact.SnapshotName)
+	assert.Equal(t, importedContentUID, plan.artifact.ContentUID)
+	assert.Equal(t, "main", plan.artifact.SourceContainerName)
+	assert.Equal(t, path, plan.artifact.Path)
+	assert.NotNil(t, plan.artifact.Manifest)
+	require.Len(t, plan.mappings, 1)
+	assert.Equal(t, "main", plan.mappings[0].Source)
+	assert.Equal(t, "main", plan.mappings[0].Destination)
+}
+
+func TestPreflightRestoreCrossClusterSkipsLocalCRs(t *testing.T) {
+	// Local CRs exist and are Ready, but they describe a different checkpoint.
+	// The annotation says the artifact was imported, so the CR chain is noise
+	// and the manifest is the identity.
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	snapshot, content := readySnapshotObjects()
+	w := makeTestController(t, pod, snapshot, content)
+	path := writeImportedContainer(t, w.config.Storage.BasePath, importedContentUID, "main")
+
+	plan, err := w.preflightRestore(context.Background(), pod)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+
+	assert.NotEqual(t, string(content.UID), plan.artifact.ContentUID)
+	assert.Equal(t, importedContentUID, plan.artifact.ContentUID)
+	assert.Equal(t, "imported-snapshot", plan.artifact.SnapshotName)
+	assert.Equal(t, path, plan.artifact.Path)
+}
+
+func TestPreflightRestoreCrossClusterWaitsForTheImport(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	w := makeTestController(t, pod)
+
+	plan, err := w.preflightRestore(context.Background(), pod)
+
+	assert.Nil(t, plan)
+	require.Error(t, err)
+	assert.Equal(t, "ArtifactPending", pendingRestoreReason(t, err))
+}
+
+func TestPreflightRestoreCrossClusterRefusesAnAmbiguousStore(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	w := makeTestController(t, pod)
+	writeImportedContainer(t, w.config.Storage.BasePath, "imported-content-uid-1", "main")
+	writeImportedContainer(t, w.config.Storage.BasePath, "imported-content-uid-2", "main")
+
+	_, err := w.preflightRestore(context.Background(), pod)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "import one snapshot per store")
+	assert.Contains(t, err.Error(), "imported-content-uid-1")
+	assert.Contains(t, err.Error(), "imported-content-uid-2")
+}
+
+func TestPreflightRestoreCrossClusterNeedsAMapForSeveralContainers(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	w := makeTestController(t, pod)
+	writeImportedContainer(t, w.config.Storage.BasePath, importedContentUID, "main")
+	writeImportedContainer(t, w.config.Storage.BasePath, importedContentUID, "sidecar")
+
+	_, err := w.preflightRestore(context.Background(), pod)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), podcontract.RestoreContainerMapAnnotation)
+
+	mappedPod := restorePod(map[string]string{
+		podcontract.RestoreFromAnnotation:         "imported-snapshot",
+		podcontract.RestoreCrossClusterAnnotation: "true",
+		podcontract.RestoreContainerMapAnnotation: "main=app-0,main=app-1",
+	})
+	// restorePod skips the control volume for pods with an explicit mapping;
+	// build the two-destination shape the mapping names, as multiRestorePod
+	// does for the local case.
+	mappedPod.Spec.Volumes = []corev1.Volume{{
+		Name:         podcontract.SnapshotControlVolumeName,
+		VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}},
+	}}
+	mappedPod.Spec.Containers = []corev1.Container{
+		{Name: "app-0", Env: []corev1.EnvVar{{Name: podcontract.SnapshotControlDirEnv, Value: podcontract.SnapshotControlMountPath}},
+			VolumeMounts: []corev1.VolumeMount{{
+				Name: podcontract.SnapshotControlVolumeName, MountPath: podcontract.SnapshotControlMountPath, SubPath: "app-0",
+			}}},
+		{Name: "app-1", Env: []corev1.EnvVar{{Name: podcontract.SnapshotControlDirEnv, Value: podcontract.SnapshotControlMountPath}},
+			VolumeMounts: []corev1.VolumeMount{{
+				Name: podcontract.SnapshotControlVolumeName, MountPath: podcontract.SnapshotControlMountPath, SubPath: "app-1",
+			}}},
+	}
+	mappedPod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "app-0", ContainerID: "containerd://app-0-id", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+		{Name: "app-1", ContainerID: "containerd://app-1-id", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
+	}
+	plan, err := w.preflightRestore(context.Background(), mappedPod)
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	assert.Equal(t, "main", plan.artifact.SourceContainerName)
+	require.Len(t, plan.mappings, 2)
+	assert.Equal(t, "app-0", plan.mappings[0].Destination)
+	assert.Equal(t, "app-1", plan.mappings[1].Destination)
+}
+
+func TestPreflightRestoreCrossClusterRejectsAMisspelledAnnotation(t *testing.T) {
+	pod := restorePod(map[string]string{
+		podcontract.RestoreFromAnnotation:         "imported-snapshot",
+		podcontract.RestoreCrossClusterAnnotation: "ture",
+	})
+	w := makeTestController(t, pod)
+
+	_, err := w.preflightRestore(context.Background(), pod)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be a boolean")
+}
+
+func TestPreflightRestoreCrossClusterConfigGateFallsBackToLocalCRs(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("snapshot-a"))
+	snapshot, content := readySnapshotObjects()
+	w := makeTestController(t, pod, snapshot, content)
+	disabled := false
+	w.config.Restore.AllowCrossCluster = &disabled
+	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	require.NoError(t, types.WriteManifest(path, &types.CheckpointManifest{
+		Artifact: types.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"},
+	}))
+
+	plan, err := w.preflightRestore(context.Background(), pod)
+
+	// With the gate off the annotation is ignored, so the restore reads the
+	// local CR chain exactly as it did before the feature existed.
+	require.NoError(t, err)
+	require.NotNil(t, plan)
+	assert.Equal(t, string(content.UID), plan.artifact.ContentUID)
+	assert.Equal(t, "snapshot-a", plan.artifact.SnapshotName)
+}
+
+func TestRestoreDestinationsCrossClusterUsesTheManifest(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	w := makeTestController(t, pod)
+	writeImportedContainer(t, w.config.Storage.BasePath, importedContentUID, "main")
+
+	destinations, err := w.RestoreDestinations(context.Background(), pod)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"main"}, destinations)
+
+	mappedPod := restorePod(map[string]string{
+		podcontract.RestoreFromAnnotation:         "imported-snapshot",
+		podcontract.RestoreCrossClusterAnnotation: "true",
+		podcontract.RestoreContainerMapAnnotation: "main=app-0,main=app-1",
+	})
+	destinations, err = w.RestoreDestinations(context.Background(), mappedPod)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"app-0", "app-1"}, destinations)
+}
+
+func TestDiscoverCrossClusterCheckpointIgnoresUnrelatedStoreEntries(t *testing.T) {
+	storeRoot := t.TempDir()
+	writeImportedContainer(t, storeRoot, importedContentUID, "main")
+	// Agent bookkeeping and non-checkpoint directories must not read as
+	// candidates, and a manifest claiming a UID its directory does not match
+	// is skipped rather than trusted.
+	for _, name := range []string{".staging", "artifacts", "not-a-checkpoint"} {
+		require.NoError(t, os.MkdirAll(strings.Join([]string{storeRoot, name}, string(os.PathSeparator)), 0o700))
+	}
+	claimingManifest := strings.Join([]string{storeRoot, "not-a-checkpoint", "containers", "main"}, string(os.PathSeparator))
+	require.NoError(t, os.MkdirAll(claimingManifest, 0o700))
+	require.NoError(t, types.WriteManifest(claimingManifest, &types.CheckpointManifest{
+		Artifact: types.ArtifactManifest{ContentUID: importedContentUID, ContainerName: "main"},
+	}))
+
+	checkpoint, err := discoverCrossClusterCheckpoint(storeRoot)
+	require.NoError(t, err)
+	assert.Equal(t, importedContentUID, checkpoint.contentUID)
+	assert.Len(t, checkpoint.manifests, 1)
+}

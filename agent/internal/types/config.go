@@ -186,6 +186,21 @@ type RestoreSpec struct {
 	// restore this agent handles. It is the per-node escape hatch, for a
 	// cluster admin who would otherwise be stuck annotating pods one by one.
 	SkipCompatCheck bool `yaml:"skipCompatCheck"`
+
+	// AllowCrossCluster admits restores that carry the
+	// nvidia.com/restore-cross-cluster annotation and read a checkpoint
+	// imported from another cluster's store, skipping the local PodSnapshot
+	// chain. A pointer because absent means enabled: the pod annotation already
+	// scopes the behavior to the pods that ask for it, and a DR cluster
+	// upgrading its agent should not have to learn a new config key to keep
+	// importing. Set false to refuse such restores at the agent.
+	AllowCrossCluster *bool `yaml:"allowCrossCluster"`
+}
+
+// CrossClusterRestoreEnabled reports whether cross-cluster restore annotations
+// are honored. Absent config reads as enabled.
+func (c *RestoreSpec) CrossClusterRestoreEnabled() bool {
+	return c.AllowCrossCluster == nil || *c.AllowCrossCluster
 }
 
 func (c *RestoreSpec) RestoreTimeout() time.Duration {

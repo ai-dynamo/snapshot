@@ -166,6 +166,41 @@ func TestSkipCompatCheckFromAnnotations(t *testing.T) {
 	}
 }
 
+func TestGetRestoreCrossCluster(t *testing.T) {
+	cases := map[string]bool{
+		"true":  true,
+		"True":  true,
+		"1":     true,
+		" true": true,
+		"false": false,
+		"0":     false,
+		// An empty value reads as absent, so a template that renders the
+		// annotation unconditionally does not turn the mode on by accident.
+		"": false,
+	}
+	for value, want := range cases {
+		annotations := map[string]string{RestoreCrossClusterAnnotation: value}
+		got, err := GetRestoreCrossCluster(annotations)
+		if err != nil || got != want {
+			t.Errorf("GetRestoreCrossCluster(%q) = %v, %v; want %v, <nil>", value, got, err, want)
+		}
+	}
+
+	if got, err := GetRestoreCrossCluster(nil); got || err != nil {
+		t.Errorf("GetRestoreCrossCluster(nil) = %v, %v; want false, <nil>", got, err)
+	}
+
+	// Unlike the compatibility gate, a value that parses as nothing is an
+	// error: silently restoring through the local CR chain would leave the Pod
+	// waiting on CRs the importing cluster was never going to have.
+	for _, value := range []string{"yes", "ture", "TRUE-ISH"} {
+		annotations := map[string]string{RestoreCrossClusterAnnotation: value}
+		if got, err := GetRestoreCrossCluster(annotations); err == nil {
+			t.Errorf("GetRestoreCrossCluster(%q) = %v, want an error", value, got)
+		}
+	}
+}
+
 func TestRestoreCompleteRoundTrip(t *testing.T) {
 	data := FormatRestoreComplete(RestoreComplete{PID: 4242})
 	if string(data) != "pid=4242\n" {

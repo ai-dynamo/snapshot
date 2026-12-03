@@ -40,8 +40,13 @@ type postRestoreHandler interface {
 // postRestoreAction returns the lifecycle.postRestore action saved with the
 // checkpoint for the source container, or nil. Restore reads it from the
 // PodSnapshotContent only, so every restore of a checkpoint uses the settings
-// it was taken with.
+// it was taken with. A cross-cluster restore has no local content object, so
+// it reads no action: an imported checkpoint's hooks are unknown to this
+// agent, and CRIU replay carries the process's own wait instead.
 func postRestoreAction(content *snapshotv1alpha1.PodSnapshotContent, sourceContainer string) *snapshotv1alpha1.PostRestoreAction {
+	if content == nil {
+		return nil
+	}
 	for i := range content.Spec.Containers {
 		c := &content.Spec.Containers[i]
 		if c.Name == sourceContainer && c.Lifecycle != nil {
