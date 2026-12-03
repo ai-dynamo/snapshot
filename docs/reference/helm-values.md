@@ -144,6 +144,15 @@ payload checksums.
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
+## Pod Groups
+
+Pod groups are alpha. See
+[SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+
+| Value               | Default | Description |
+|---------------------|---------|-------------|
+| `podGroups.enabled` | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+
 ## Agent Config (`config.*`)
 
 `config.*` renders into the agent ConfigMap. The agent reads it at startup, so
