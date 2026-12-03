@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -79,12 +80,16 @@ struct CheckpointInventory {
 
 enum class TransferMode { Staged, Direct };
 
+struct S3Connection;
+
 // Preparation retains borrowed local access separately from the files to transfer.
 struct PreparedRestore {
   CheckpointInventory inventory;
   TransferMode mode = TransferMode::Staged;
   Path local_source;
   FileDescriptor source{-1};
+  // Connection of the S3 store this restore reads from. Null for other stores.
+  std::shared_ptr<const S3Connection> connection;
 };
 
 // Only staging_directory is owned by the transaction and eligible for cleanup.
