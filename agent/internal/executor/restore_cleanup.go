@@ -145,6 +145,9 @@ func (c *restoreCleanup) unmountAll(ctx context.Context) {
 }
 
 func (c *restoreCleanup) unmountSource(ctx context.Context) bool {
+	if len(c.mounts) == 0 {
+		return true
+	}
 	source := c.mounts[len(c.mounts)-1]
 	if err := source.point.Unmount(ctx); err != nil {
 		c.fail(fmt.Errorf("%s: %w", source.action, err))
