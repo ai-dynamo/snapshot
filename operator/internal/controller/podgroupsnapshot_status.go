@@ -335,17 +335,11 @@ func isCheckpointPhaseFinal(phase snapshotv1alpha1.CheckpointPhase) bool {
 	return phase == snapshotv1alpha1.CheckpointPhaseCheckpointed || phase == snapshotv1alpha1.CheckpointPhaseFailed
 }
 
-// podGroupSnapshotReleasable reports whether a PodGroupSnapshot that is being
-// deleted may drop its finalizer: once its attempt has ended, Ready or Failed,
-// and every member is final by its own report, so garbage collection never
-// deletes a member's PodSnapshot while its agent works on it. A group deleted
-// before any member started cancels only the members with no PodSnapshot. The
-// deadline bounds the wait: it fails every member that is not final, and the
-// group if it was not already Failed.
+// podGroupSnapshotReleasable reports whether a deleting PodGroupSnapshot can
+// release its finalizer. The checkpoint is finished when its members are all
+// in a final phase, even if its group content is no longer ready.
 func podGroupSnapshotReleasable(status *snapshotv1alpha1.PodGroupSnapshotStatus) bool {
-	ended := meta.FindStatusCondition(status.Conditions, snapshotv1alpha1.PodGroupConditionReady) != nil ||
-		meta.IsStatusConditionTrue(status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
-	if !ended {
+	if len(status.Members) == 0 {
 		return false
 	}
 	for _, m := range status.Members {

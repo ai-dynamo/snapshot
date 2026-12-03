@@ -912,6 +912,8 @@ func TestPodGroupSnapshotReleasable(t *testing.T) {
 		phases     []snapshotv1alpha1.CheckpointPhase
 		want       bool
 	}{
+		{"empty member list", []metav1.Condition{failed}, nil, false},
+		{"final members without conditions", nil, []snapshotv1alpha1.CheckpointPhase{"Checkpointed", "Checkpointed"}, true},
 		{"running", nil, []snapshotv1alpha1.CheckpointPhase{"Checkpointing", "Admitted"}, false},
 		{"cancelled", []metav1.Condition{failed}, []snapshotv1alpha1.CheckpointPhase{"Failed", "Failed"}, true},
 		{"failed while a member still dumps", []metav1.Condition{failed}, []snapshotv1alpha1.CheckpointPhase{"Failed", "Checkpointing"}, false},
