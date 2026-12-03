@@ -57,6 +57,7 @@ func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 	}{
 		{name: "unmarked", err: failStep(StepRestoreCRIU, cause)},
 		{name: "final inside the step", err: failStep(StepValidateManifest, final(cause)), wantFinal: true},
+		{name: "final outside the step", err: final(failStep(StepRestoreCRIU, cause)), wantFinal: true},
 		{name: "changed outside the step", err: &changedContainerError{err: failStep(StepRestoreCRIU, cause)}, wantChanged: true},
 	}
 	for _, tt := range tests {
@@ -65,10 +66,23 @@ func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 			if failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
 				t.Fatalf("failure = %+v, want Final %v and ContainerChanged %v", failure, tt.wantFinal, tt.wantChanged)
 			}
+			if isFinal(failure) != tt.wantFinal || containerChanged(failure) != tt.wantChanged {
+				t.Fatalf("isFinal = %v, containerChanged = %v; want %v, %v", isFinal(failure), containerChanged(failure), tt.wantFinal, tt.wantChanged)
+			}
 			if !errors.Is(failure.Cause, cause) || failure.Error() != tt.err.Error() {
 				t.Fatalf("failure = %q with cause %v, want the attempt's text and cause", failure, failure.Cause)
 			}
 		})
+	}
+}
+
+func TestRestoreFailureMarksFollowTheFields(t *testing.T) {
+	failure := &RestoreFailure{Step: StepRestoreCRIU, Cause: errors.New("boom"), Final: true, ContainerChanged: true}
+	if !isFinal(failure) || !containerChanged(failure) {
+		t.Fatalf("isFinal = %v, containerChanged = %v; want both", isFinal(failure), containerChanged(failure))
+	}
+	if want := "while restoring with CRIU: boom"; failure.Error() != want {
+		t.Fatalf("Error() = %q, want %q", failure.Error(), want)
 	}
 }
 
@@ -194,6 +208,9 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			if failure.Step != tt.wantStep || failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
 				t.Fatalf("failure = step %q, Final %v, ContainerChanged %v; want %q, %v, %v (%v)",
 					failure.Step, failure.Final, failure.ContainerChanged, tt.wantStep, tt.wantFinal, tt.wantChanged, err)
+			}
+			if isFinal(err) != tt.wantFinal || containerChanged(err) != tt.wantChanged {
+				t.Fatalf("isFinal = %v, containerChanged = %v; want %v, %v (%v)", isFinal(err), containerChanged(err), tt.wantFinal, tt.wantChanged, err)
 			}
 			if failure.Cleanup != nil {
 				t.Fatalf("cleanup = %v, want none", failure.Cleanup)

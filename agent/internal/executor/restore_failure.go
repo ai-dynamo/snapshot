@@ -30,6 +30,12 @@ func (f *RestoreFailure) Unwrap() []error {
 	if f.Step != "" {
 		attempt = failStep(f.Step, f.Cause)
 	}
+	if f.Final {
+		attempt = final(attempt)
+	}
+	if f.ContainerChanged {
+		attempt = &changedContainerError{err: attempt}
+	}
 	if f.Cleanup == nil {
 		return []error{attempt}
 	}
