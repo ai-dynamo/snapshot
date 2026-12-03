@@ -37,6 +37,54 @@ type SnapshotStoreSpec struct {
 	// S3 stores snapshots in an S3-compatible bucket.
 	// +optional
 	S3 *S3StoreSpec `json:"s3,omitempty"`
+
+	// AllowedNamespaces limits the namespaces whose snapshots can bind to
+	// this store. Absent, every namespace can. Bound content is not affected
+	// by a change.
+	// +optional
+	AllowedNamespaces *AllowedNamespaces `json:"allowedNamespaces,omitempty"`
+}
+
+// NamespacesFrom says which namespaces can use a store.
+// +kubebuilder:validation:Enum=All;List
+type NamespacesFrom string
+
+const (
+	// NamespacesFromAll admits every namespace.
+	NamespacesFromAll NamespacesFrom = "All"
+	// NamespacesFromList admits only the namespaces in names.
+	NamespacesFromList NamespacesFrom = "List"
+)
+
+// AllowedNamespaces selects the namespaces that can use a store.
+// +kubebuilder:validation:XValidation:rule="self.from == 'List' || !has(self.names)",message="names is allowed only with from: List"
+type AllowedNamespaces struct {
+	// From is All for every namespace, or List for the namespaces in names.
+	// +kubebuilder:validation:Required
+	From NamespacesFrom `json:"from"`
+
+	// Names are the namespaces that can use the store. With from: List, an
+	// absent or empty list admits none.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=63
+	// +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +listType=set
+	// +optional
+	Names []string `json:"names,omitempty"`
+}
+
+// Admits reports whether a namespace can use the store. A nil receiver admits
+// every namespace.
+func (a *AllowedNamespaces) Admits(namespace string) bool {
+	if a == nil || a.From != NamespacesFromList {
+		return true
+	}
+	for _, name := range a.Names {
+		if name == namespace {
+			return true
+		}
+	}
+	return false
 }
 
 // +kubebuilder:validation:XValidation:rule="self.claimName == oldSelf.claimName && (has(self.subPath) ? self.subPath : '') == (has(oldSelf.subPath) ? oldSelf.subPath : '')",message="claimName and subPath are immutable"
@@ -62,7 +110,6 @@ type PVCStoreSpec struct {
 
 // +kubebuilder:validation:XValidation:rule="self.endpoint == oldSelf.endpoint && self.region == oldSelf.region && self.bucket == oldSelf.bucket && (has(self.prefix) ? self.prefix : '') == (has(oldSelf.prefix) ? oldSelf.prefix : '')",message="endpoint, region, bucket and prefix are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == '.' || p == '..')",message="prefix must not contain a . or .. segment"
-// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || self.prefix == self.prefix.trim()",message="prefix must not start or end with whitespace"
 // +kubebuilder:validation:XValidation:rule="(has(self.allowHTTP) ? self.allowHTTP : false) || !self.endpoint.startsWith('http://')",message="allowHTTP is required for an http:// endpoint"
 
 // S3StoreSpec is a bucket and how to reach it. Endpoint, region, bucket and
@@ -93,9 +140,10 @@ type S3StoreSpec struct {
 	Bucket string `json:"bucket"`
 
 	// Prefix is the key prefix in the bucket that holds the snapshots. It is
-	// relative; empty is the bucket root.
-	// +kubebuilder:validation:MaxLength=1024
-	// +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
+	// relative; empty is the bucket root. It has only visible ASCII characters
+	// and no backslash.
+	// +kubebuilder:validation:MaxLength=384
+	// +kubebuilder:validation:Pattern=`^([!-.0-\[\]-~]+(/[!-.0-\[\]-~]+)*)?$`
 	// +optional
 	Prefix string `json:"prefix,omitempty"`
 

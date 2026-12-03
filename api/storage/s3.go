@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"path"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -92,11 +91,10 @@ func (s S3) NormalizedEndpoint() (string, error) {
 // identifies the bucket root.
 func (s S3) NormalizedPrefix() (string, error) {
 	prefix := s.Prefix
-	if !utf8.ValidString(prefix) || len(prefix) > 1024 || path.IsAbs(prefix) ||
-		strings.TrimSpace(prefix) != prefix || strings.Contains(prefix, `\`) ||
-		strings.ContainsFunc(prefix, unicode.IsControl) {
-		return "", fmt.Errorf("S3 prefix must be a relative key prefix, at most 1024 bytes, " +
-			"without control characters or backslashes")
+	if len(prefix) > 384 || path.IsAbs(prefix) || strings.Contains(prefix, `\`) ||
+		(prefix != "" && !isPrintableASCII(prefix)) {
+		return "", fmt.Errorf("S3 prefix must be a relative key prefix, at most 384 bytes, " +
+			"of visible ASCII characters without backslashes")
 	}
 	if prefix == "" {
 		return "", nil

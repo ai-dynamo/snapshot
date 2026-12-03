@@ -54,6 +54,36 @@ spec:
               SnapshotStoreSpec describes one snapshot store. Set exactly one of pvc or
               s3.
             properties:
+              allowedNamespaces:
+                description: |-
+                  AllowedNamespaces limits the namespaces whose snapshots can bind to
+                  this store. Absent, every namespace can. Bound content is not affected
+                  by a change.
+                properties:
+                  from:
+                    description: From is All for every namespace, or List for the
+                      namespaces in names.
+                    enum:
+                    - All
+                    - List
+                    type: string
+                  names:
+                    description: |-
+                      Names are the namespaces that can use the store. With from: List, an
+                      absent or empty list admits none.
+                    items:
+                      maxLength: 63
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-list-type: set
+                required:
+                - from
+                type: object
+                x-kubernetes-validations:
+                - message: 'names is allowed only with from: List'
+                  rule: self.from == 'List' || !has(self.names)
               pvc:
                 description: PVC stores snapshots in a claim in the Snapshot namespace.
                 properties:
@@ -165,9 +195,10 @@ spec:
                   prefix:
                     description: |-
                       Prefix is the key prefix in the bucket that holds the snapshots. It is
-                      relative; empty is the bucket root.
-                    maxLength: 1024
-                    pattern: ^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$
+                      relative; empty is the bucket root. It has only visible ASCII characters
+                      and no backslash.
+                    maxLength: 384
+                    pattern: ^([!-.0-\[\]-~]+(/[!-.0-\[\]-~]+)*)?$
                     type: string
                   region:
                     description: Region is the bucket's region.
@@ -187,8 +218,6 @@ spec:
                 - message: prefix must not contain a . or .. segment
                   rule: '!has(self.prefix) || !self.prefix.split(''/'').exists(p,
                     p == ''.'' || p == ''..'')'
-                - message: prefix must not start or end with whitespace
-                  rule: '!has(self.prefix) || self.prefix == self.prefix.trim()'
                 - message: allowHTTP is required for an http:// endpoint
                   rule: '(has(self.allowHTTP) ? self.allowHTTP : false) || !self.endpoint.startsWith(''http://'')'
             type: object

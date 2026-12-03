@@ -116,6 +116,29 @@ func TestSnapshotStoreCreateAdmission(t *testing.T) {
 		{"s3-double-slash", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a//b" }, false},
 		{"s3-dot-segment", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a/./b" }, false},
 		{"s3-leading-space", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = " team-a" }, false},
+		{"s3-inner-space", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "team a" }, false},
+		{"s3-non-ascii", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "équipe" }, false},
+		{"s3-punctuation", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "team@a/v1~x" }, true},
+		{"s3-prefix-384-bytes", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = strings.Repeat("a", 384) }, true},
+		{"s3-prefix-385-bytes", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = strings.Repeat("a", 385) }, false},
+		{"namespaces-all", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromAll}
+		}, true},
+		{"namespaces-list", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromList, Names: []string{"team-a"}}
+		}, true},
+		{"namespaces-empty-list", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromList}
+		}, true},
+		{"namespaces-names-with-all", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromAll, Names: []string{"team-a"}}
+		}, false},
+		{"namespaces-unknown-from", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: "Selector"}
+		}, false},
+		{"namespaces-invalid-name", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromList, Names: []string{"Team_A"}}
+		}, false},
 		{"s3-backslash", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a\\b" }, false},
 		{"s3-control-character", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Prefix = "a\tb" }, false},
 		{"s3-endpoint-with-path", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://s3.example.com/bucket" }, false},
@@ -201,6 +224,9 @@ func TestSnapshotStoreUpdateAdmission(t *testing.T) {
 		{"pvc-sub-path-dropped", pvcStore, func(c *snapshotv1.SnapshotStore) { c.Spec.PVC.SubPath = "" }, false},
 		{"pvc-reclaim-policy", pvcStore, func(c *snapshotv1.SnapshotStore) {
 			c.Spec.ReclaimPolicy = snapshotv1.ReclaimPolicyRetain
+		}, true},
+		{"pvc-allowed-namespaces", pvcStore, func(c *snapshotv1.SnapshotStore) {
+			c.Spec.AllowedNamespaces = &snapshotv1.AllowedNamespaces{From: snapshotv1.NamespacesFromList, Names: []string{"team-a"}}
 		}, true},
 		{"s3-endpoint", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://other.example.com" }, false},
 		{"s3-region", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Region = "region-2" }, false},
