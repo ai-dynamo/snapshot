@@ -234,6 +234,53 @@ func TestPodGroupSnapshotReconciler_AddsFinalizerFirst(t *testing.T) {
 	assert.Empty(t, listMemberPodSnapshots(t, r), "the finalizer pass creates nothing")
 }
 
+// TestCreateMemberPodSnapshotsUsesRecordedRank checks that creation uses each
+// member's recorded rank and source together.
+func TestCreateMemberPodSnapshotsUsesRecordedRank(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		rankMismatch bool
+	}{
+		{"reordered status", false},
+		{"rank does not match ID", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := pgGroup("a", "b")
+			objects := pgBoundGroup(group)
+			if tc.rankMismatch {
+				group.Status.Members[1].Rank = 0
+			} else {
+				members := group.Status.Members
+				members[0], members[1] = members[1], members[0]
+			}
+
+			r, _ := makePodGroupReconciler(t, objects...)
+			observed := podGroupSnapshotObservation{
+				groupContent: objects[1].(*snapshotv1alpha1.PodGroupSnapshotContent),
+				deadline:     time.Now().Add(time.Minute),
+			}
+			group = getGroup(t, r)
+			nameConflict, err := r.createMemberPodSnapshots(t.Context(), group, observed)
+			assert.False(t, nameConflict)
+			if tc.rankMismatch {
+				require.ErrorContains(t, err, `member "b" has rank 0`)
+				assert.Empty(t, listMemberPodSnapshots(t, r))
+				return
+			}
+			require.NoError(t, err)
+			for _, member := range group.Spec.Members {
+				snap := &snapshotv1alpha1.PodSnapshot{}
+				key := client.ObjectKey{Namespace: group.Namespace, Name: podGroupMemberPodSnapshotName(group, &member)}
+				require.NoError(t, r.Get(t.Context(), key, snap))
+				want := member.Source.PodRef
+				want.UID = types.UID("pod-uid-" + member.ID)
+				assert.Equal(t, want, snap.Spec.Source.PodRef)
+				assert.Equal(t, member.ID, snap.Spec.PodGroup.MemberID)
+			}
+		})
+	}
+}
+
 // TestPodGroupSnapshotReconciler_CreatesMembersWithDistinctNames checks
 // that two independent groups can use IDs that share a name suffix.
 func TestPodGroupSnapshotReconciler_CreatesMembersWithDistinctNames(t *testing.T) {

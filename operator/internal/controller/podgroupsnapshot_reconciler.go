@@ -286,13 +286,20 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	if group.Status.BoundGroupContentRef == nil || observed.groupContent == nil {
 		return false, nil
 	}
-	var ranks []int
-	for rank, m := range group.Status.Members {
-		if m.SourcePod != nil && m.PodSnapshot == nil && observed.member(rank).podSnapshot == nil {
-			ranks = append(ranks, rank)
+	pending := make(map[string]struct{})
+	for _, member := range group.Status.Members {
+		if member.SourcePod == nil || member.PodSnapshot != nil {
+			continue
+		}
+		rank := int(member.Rank)
+		if rank < 0 || rank >= len(group.Spec.Members) || group.Spec.Members[rank].ID != member.ID {
+			return false, fmt.Errorf("member %q has rank %d, which does not match spec.members", member.ID, rank)
+		}
+		if observed.member(rank).podSnapshot == nil {
+			pending[member.ID] = struct{}{}
 		}
 	}
-	if len(ranks) == 0 {
+	if len(pending) == 0 {
 		return false, nil
 	}
 	live, err := r.readLiveGroup(ctx, group)
@@ -307,12 +314,14 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	// One member's failure does not hold back the others. Errors requeue.
 	var nameConflict bool
 	var errs []error
-	for _, rank := range ranks {
+	for _, member := range live.Status.Members {
+		if _, ok := pending[member.ID]; !ok {
+			continue
+		}
 		if !time.Now().Before(observed.deadline) {
 			break
 		}
-		sourcePod := live.Status.Members[rank].SourcePod
-		conflict, err := r.createMemberPodSnapshot(ctx, live, rank, record, sourcePod)
+		conflict, err := r.createMemberPodSnapshot(ctx, live, int(member.Rank), record, member.SourcePod)
 		nameConflict = nameConflict || conflict
 		errs = append(errs, err)
 	}
