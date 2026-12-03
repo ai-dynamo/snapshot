@@ -14,6 +14,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -104,6 +105,28 @@ func TestSnapshotJobWaitsForAStoreThatIsMissing(t *testing.T) {
 
 	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
 	assert.Equal(t, 1, sourceJobCount(t, r), "the job starts when the store appears")
+}
+
+func TestSnapshotJobWaitsForAStoreThatDoesNotAllowItsNamespace(t *testing.T) {
+	sj := minimalSnapshotJob()
+	store := readyStore("default")
+	store.Spec.AllowedNamespaces = &snapshotv1alpha1.AllowedNamespaces{From: snapshotv1alpha1.NamespacesFromList, Names: []string{"another"}}
+	r := bindingJobReconciler(makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj, store))
+
+	updated := snapshotJobAfterReconcile(t, r, sj)
+
+	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
+	running := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+	require.NotNil(t, running)
+	assert.Equal(t, ReasonNamespaceNotAllowed, running.Reason)
+	assert.Zero(t, sourceJobCount(t, r))
+
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: "default"}, store))
+	store.Spec.AllowedNamespaces.Names = []string{"another", sj.Namespace}
+	require.NoError(t, r.Update(context.Background(), store))
+	snapshotJobAfterReconcile(t, r, sj)
+
+	assert.Equal(t, 1, sourceJobCount(t, r), "the job starts when its namespace is added")
 }
 
 func TestSnapshotJobFailsForAStoreThatIsTerminating(t *testing.T) {

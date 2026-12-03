@@ -182,7 +182,7 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 		if err != nil {
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, err), ctrl.Result{}, nil
 		}
-		resolution, err := resolveSnapshotStore(ctx, r.Client, sj.Spec.PodSnapshotTemplate.SnapshotStoreName, r.DefaultStoreName, r.BindNewContents, r.CleanupStoreID)
+		resolution, err := resolveSnapshotStore(ctx, r.Client, sj.Namespace, sj.Spec.PodSnapshotTemplate.SnapshotStoreName, r.DefaultStoreName, r.BindNewContents, r.CleanupStoreID)
 		if err != nil {
 			return snapshotJobObservation{}, ctrl.Result{}, err
 		}
@@ -199,7 +199,7 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 			}
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec,
 				fmt.Errorf("%s: %s", resolution.Reason, resolution.Message)), ctrl.Result{}, nil
-		case ReasonStoreNotFound, ReasonStoreNotReady:
+		case ReasonStoreNotFound, ReasonStoreNotReady, ReasonNamespaceNotAllowed:
 			return snapshotJobObservation{waiting: &snapshotJobWait{reason: resolution.Reason, message: resolution.Message}}, ctrl.Result{}, nil
 		}
 		desiredJob, buildErr := buildSourceJob(sj, r.SourcePodSeccompProfile)
