@@ -166,7 +166,7 @@ func TestStoppedDuringAttempt(t *testing.T) {
 	assert.Equal(t, executor.StepPrepareRestore, got.Step)
 	assert.True(t, got.ContainerChanged)
 	assert.ErrorIs(t, got, errContainerStopped)
-	assert.Equal(t, pagebroker.Failure_ARTIFACT_NOT_FOUND, failureCode(got.Cause), "the stop hid a final code")
+	assert.Equal(t, pagebroker.Failure_ARTIFACT_NOT_FOUND, failureCode(got.Cause), "the stop hid a non-retryable code")
 	assert.Equal(t, endRestore, chooseRecovery(got, nil, budget{attempts: 2, time: time.Minute}))
 	assert.False(t, original.ContainerChanged, "the attempt's own failure was changed")
 	assert.Same(t, notFound, original.Cause)
