@@ -47,6 +47,26 @@ func TestRestoreSpecParsesSkipCompatCheck(t *testing.T) {
 	}
 }
 
+// Absent config keeps cross-cluster restores enabled, because the pod
+// annotation already scopes the behavior; only an explicit false refuses them.
+func TestRestoreSpecCrossClusterRestoreEnabled(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		document string
+		want     bool
+	}{
+		{"absent reads as enabled", "restore:\n  timeoutSeconds: 60\n", true},
+		{"explicit true is honored", "restore:\n  allowCrossCluster: true\n", true},
+		{"explicit false refuses", "restore:\n  allowCrossCluster: false\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &AgentConfig{}
+			require.NoError(t, yaml.Unmarshal([]byte(tc.document), cfg))
+			assert.Equal(t, tc.want, cfg.Restore.CrossClusterRestoreEnabled())
+		})
+	}
+}
+
 func TestAgentConfigValidateRequiresFixedStorageBasePath(t *testing.T) {
 	for _, basePath := range []string{"checkpoints", " /checkpoints ", "/checkpoints/../other", "/other"} {
 		cfg := validAgentConfig()

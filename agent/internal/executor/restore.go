@@ -131,6 +131,15 @@ type RestoreRequest struct {
 	PageBrokerControlSocketPath string
 	PageBrokerRestoreMode       string
 
+	// ArtifactPath is a caller-resolved artifact directory, set when the
+	// artifact does not live at the path derived from BasePath — an imported
+	// checkpoint the controller discovered at either supported store layout.
+	// Empty derives the path from BasePath, as store restores always have.
+	// The directory must already pass the no-symlink, UID-keyed layout checks;
+	// the mount source keeps its own containment validation. Ignored when
+	// PublishedArtifact is set.
+	ArtifactPath string
+
 	// PublishedArtifact, when set, switches restore to the artifact-addressed
 	// RPCs; read from the content's recorded status, never reconstructed here.
 	PublishedArtifact *pagebroker.PublishedArtifact
@@ -256,6 +265,16 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		manifest, err = fetchArtifactMetadata(ctx, broker, req.PublishedArtifact)
 		if err != nil {
 			return RestoreResult{}, failStep(StepResolveArtifact, err)
+		}
+	} else if req.ArtifactPath != "" {
+		// Cross-cluster restore: the controller discovered and validated the
+		// artifact directory (UID-keyed layout, no symlinked component), so
+		// reuse that location instead of re-deriving the store path, which
+		// only describes the artifacts/ layout.
+		artifactPath = req.ArtifactPath
+		manifest, err = types.ReadManifest(artifactPath)
+		if err != nil {
+			return RestoreResult{}, failStep(StepReadManifest, err)
 		}
 	} else {
 		artifactPath, err = nsmount.ResolveArtifact(req.BasePath, req.ContentUID, req.ArtifactContainerName)

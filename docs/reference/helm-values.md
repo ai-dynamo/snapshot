@@ -163,6 +163,14 @@ restarts the agent pod on each node.
 - `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`.
 - `config.checkpoint.defaultRetryLimit` - Times a failed checkpoint may be retried, beyond the first attempt. Default `0`, which keeps retry off. It applies to a request that asks for no particular number; a `PodSnapshot` sets its own with `spec.checkpointRetryLimit`. It is a default, not a ceiling: a request may ask for more, including when this is `0`. Both are capped at 10, since each fresh attempt suspends the workload again. The agent refuses to start on a value outside 0 to 10, and the chart's schema rejects one at install. `config.checkpoint.timeoutSeconds` above covers every attempt together, and a fresh attempt waits 5 seconds, doubling to at most 60, before it starts, so a large limit ends at that deadline, as `CheckpointTimeout`, rather than with `RetriesExhausted`. See [A Checkpoint Fails with `RetriesExhausted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted).
 - `config.restore.timeoutSeconds` - Maximum seconds for a restore before the agent marks it failed. Default `7200`.
+- `config.restore.allowCrossCluster` - Whether the agent honors the
+  `nvidia.com/restore-cross-cluster` pod annotation, which restores a
+  checkpoint imported from another cluster's store without local
+  `PodSnapshot` objects. Default `true`; the annotation scopes the behavior to
+  the pods that ask for it. Set `false` to ignore the annotation, so those
+  restores use the local CR chain as before (and wait on `SnapshotPending`
+  when no CRs exist). See
+  [Cross-Cluster Restores](restore-pod-contract.md#cross-cluster-restores).
 
 `config.criu.*` - CRIU options:
 

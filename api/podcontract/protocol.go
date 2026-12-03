@@ -47,6 +47,15 @@ const (
 	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
+	// RestoreCrossClusterAnnotation marks a restore Pod as restoring a
+	// checkpoint that was imported from another cluster's store. The value must
+	// parse as a boolean. When true, the node agent skips the local
+	// PodSnapshot/PodSnapshotContent chain — the importing cluster may not run
+	// the operator at all — and takes the artifact's identity from the
+	// checkpoint manifest itself. Compatibility checks and CRIU replay are
+	// unchanged, so a foreign or incompatible artifact still fails there.
+	RestoreCrossClusterAnnotation = "nvidia.com/restore-cross-cluster"
+
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
 
@@ -359,4 +368,21 @@ func validateRestoreContainerName(role, name string) error {
 func SkipCompatCheckFromAnnotations(annotations map[string]string) bool {
 	skip, err := strconv.ParseBool(strings.TrimSpace(annotations[SkipCompatCheckAnnotation]))
 	return err == nil && skip
+}
+
+// GetRestoreCrossCluster reports whether the Pod restores a checkpoint
+// imported from another cluster. An absent or empty annotation means no. A
+// present value must parse as a boolean: unlike SkipCompatCheck, a misspelled
+// value is an error, because silently treating "ture" as a normal restore
+// would leave the Pod waiting on local CRs that were never going to appear.
+func GetRestoreCrossCluster(annotations map[string]string) (bool, error) {
+	value, ok := annotations[RestoreCrossClusterAnnotation]
+	if !ok || strings.TrimSpace(value) == "" {
+		return false, nil
+	}
+	crossCluster, err := strconv.ParseBool(strings.TrimSpace(value))
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean, got %q", RestoreCrossClusterAnnotation, value)
+	}
+	return crossCluster, nil
 }

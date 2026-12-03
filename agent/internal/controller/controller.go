@@ -144,6 +144,11 @@ type restoreArtifact struct {
 	RestoreMode string
 	// Manifest is the parsed manifest of a node cache copy, kept for preflight.
 	Manifest *types.CheckpointManifest
+	// CrossCluster marks an artifact the controller discovered by scanning
+	// the store for an imported checkpoint. Only such a path may be handed
+	// to the executor as ArtifactPath: a local store artifact must keep the
+	// executor's own derived-path symlink rejection.
+	CrossCluster bool
 }
 
 type restoreTarget struct {
@@ -394,7 +399,8 @@ func (w *NodeController) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to add snapshot-content informer handler: %w", err)
 	}
 	go dynFactory.Start(w.stopCh)
-	syncFuncs = append(syncFuncs, contentInformer.HasSynced)
+	// The content informer's HasSynced is deliberately not in syncFuncs: see
+	// the capture-queue start below.
 
 	// Source-pod informer: keyed on CaptureEligibleLabel, the promotion label reconcileCapture adds
 	// only after a source pod passes validation, so only validated pods feed the queue.
@@ -431,13 +437,30 @@ func (w *NodeController) Run(ctx context.Context) error {
 		stopOnce.Do(func() { close(w.stopCh) })
 	}()
 
+	// The restore queue waits only on the informers it reads: its own pod
+	// informer and the capture-eligible source pods. The PodSnapshotContent
+	// informer is deliberately absent — on a cluster without the Snapshot
+	// CRDs it never syncs, and waiting for it would keep the queue from
+	// starting, which would leave cross-cluster restores (the one path that
+	// reads no local CRs) unhandled. Local restores tolerate this: their
+	// preflight reads the API directly, and a not-yet-synced content cache
+	// costs only the usual SnapshotPending retries.
 	if !cache.WaitForCacheSync(w.stopCh, syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
 	}
 
 	go w.runRestoreQueue(ctx)
-	go w.runCaptureQueue(ctx)
-	w.log.Info("PodSnapshot node controller started and caches synced")
+	go func() {
+		// Capture creates PodSnapshotContent work orders, so it starts only
+		// once the content informer has synced. On a cluster without the
+		// CRDs it never does, the goroutine exits at shutdown, and capture
+		// stays off — the only path that needs local CRs.
+		if !cache.WaitForCacheSync(w.stopCh, contentInformer.HasSynced, sourceInformer.HasSynced) {
+			return
+		}
+		w.runCaptureQueue(ctx)
+	}()
+	w.log.Info("PodSnapshot node controller started; restore queue running, capture waits for the content cache")
 	<-ctx.Done()
 	stopOnce.Do(func() { close(w.stopCh) })
 	return nil
@@ -624,26 +647,63 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 // bound PodSnapshotContent, and the node-local artifact. Restore execution is
 // entered only when this method returns a complete artifact.
 func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) (*restorePlan, error) {
-	snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	crossCluster, err := w.crossClusterRestoreRequested(pod.Annotations)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePodSnapshotForRestore(snapshot); err != nil {
-		return nil, err
+	var content *snapshotv1alpha1.PodSnapshotContent
+	var target *restoreTarget
+	var mappings []podcontract.ContainerMapping
+	var artifact *restoreArtifact
+	if crossCluster {
+		// An imported checkpoint has no local CRs: the manifest is the
+		// identity, and the source container comes from it (or the pod's
+		// explicit container map). Everything after this point — path
+		// validation, compat checks, CRIU replay — is the same as a local
+		// restore, so a foreign artifact still fails where it should.
+		artifact, err = w.resolveCrossClusterArtifact(podKey, pod)
+		if err != nil {
+			return nil, err
+		}
+		target = &restoreTarget{
+			SnapshotName:        artifact.SnapshotName,
+			ContentUID:          artifact.ContentUID,
+			SourceContainerName: artifact.SourceContainerName,
+		}
+	} else {
+		snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
+		if err != nil {
+			return nil, err
+		}
+		if err := validatePodSnapshotForRestore(snapshot); err != nil {
+			return nil, err
+		}
+		content, err = w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
+		if err != nil {
+			return nil, err
+		}
+		if err := validatePodSnapshotContentForRestore(content); err != nil {
+			return nil, err
+		}
+		target, mappings, err = validateRestoreTarget(pod, snapshot, content)
+		if err != nil {
+			return nil, err
+		}
+		artifact, err = w.resolveRestoreArtifact(podKey, target, content)
+		if err != nil {
+			return nil, err
+		}
 	}
-	content, err := w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
+	mappings, err = podcontract.ContainerMappingsFromAnnotations(pod.Annotations, target.SourceContainerName)
 	if err != nil {
 		return nil, err
 	}
-	if err := validatePodSnapshotContentForRestore(content); err != nil {
-		return nil, err
-	}
-	target, mappings, err := validateRestoreTarget(pod, snapshot, content)
-	if err != nil {
-		return nil, err
-	}
-	artifact, err := w.resolveRestoreArtifact(fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), target, content)
-	if err != nil {
+	if err := podcontract.Validate(pod, podcontract.Request{
+		SnapshotName:    target.SnapshotName,
+		SourceContainer: target.SourceContainerName,
+		Mappings:        mappings,
+	}); err != nil {
 		return nil, err
 	}
 	// Gate A: the earliest point the checkpoint's own record of what it was
@@ -751,13 +811,28 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 
 // RestoreDestinations returns the names of the containers a restore Pod
 // restores into. When the Pod carries no container map, the destination is the
-// captured container, which the PodSnapshot's spec names. That spec is set at
-// creation and immutable, so this works while the snapshot is still being
-// taken. It checks nothing else: the restore itself still runs the full
-// preflight, including the bound PodSnapshotContent.
+// captured container: the PodSnapshot's spec names it for a local restore, and
+// the imported checkpoint's manifest names it for a cross-cluster restore.
+// That spec is set at creation and immutable, so this works while the snapshot
+// is still being taken. It checks nothing else: the restore itself still runs
+// the full preflight, including the bound PodSnapshotContent for a local
+// restore.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
 	source := ""
-	if _, mapped := pod.Annotations[podcontract.RestoreContainerMapAnnotation]; !mapped {
+	_, mapped := pod.Annotations[podcontract.RestoreContainerMapAnnotation]
+	crossCluster, err := w.crossClusterRestoreRequested(pod.Annotations)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case crossCluster:
+		artifact, err := w.resolveCrossClusterArtifact(
+			fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), pod)
+		if err != nil {
+			return nil, err
+		}
+		source = artifact.SourceContainerName
+	case !mapped:
 		snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
 		if err != nil {
 			return nil, err
@@ -1331,9 +1406,17 @@ func (w *NodeController) newRestoreOperation(
 
 func (op *restoreOperation) executeRestore(ctx context.Context) (executor.RestoreResult, error) {
 	w := op.controller
+	// Only a cross-cluster artifact hands the executor a pre-resolved
+	// directory; local store and node-cache restores keep the executor's
+	// own derived-path resolution, including its symlink rejection.
+	artifactPath := ""
+	if op.artifact.CrossCluster {
+		artifactPath = op.artifact.Path
+	}
 	req := executor.RestoreRequest{
 		ContentUID:                  op.artifact.ContentUID,
 		BasePath:                    op.artifact.BasePath,
+		ArtifactPath:                artifactPath,
 		ContainerID:                 op.containerID,
 		StartedAt:                   op.startedAt,
 		PodName:                     op.pod.Name,
