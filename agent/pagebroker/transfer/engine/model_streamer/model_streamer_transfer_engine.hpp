@@ -9,7 +9,7 @@
 
 #include "s3_config.hpp"
 #include "model_streamer_config.hpp"
-#include "transfer/s3/s3_storage_backend.hpp"
+#include "transfer/s3/s3_store_cache.hpp"
 
 #include "model_streamer_restore.hpp"
 #include "transfer/engine/transfer_engine.hpp"
@@ -19,7 +19,7 @@ namespace snapshot::pagebroker {
 // at request admission through ResolveArtifactTarget() or ValidateArtifact().
 class ModelStreamerTransferEngine final : public TransferEngine {
  public:
-  // Binds artifact operations to the configured S3 store.
+  // Sets the default S3 store for artifact operations.
   explicit ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer = {});
 
   // Identifies the Model Streamer transfer implementation.
@@ -50,7 +50,7 @@ class ModelStreamerTransferEngine final : public TransferEngine {
       CheckpointPublication* publication = nullptr, Cancellation cancellation = {},
       TransferMode mode = TransferMode::Staged) const override;
 
-  // Resolves a logical artifact target in the configured S3 store.
+  // Resolves a logical artifact target in its S3 store.
   PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const override;
 
   // Validates the store identity and handle of an S3 publication descriptor.
@@ -74,7 +74,11 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   // STORAGE_UNAVAILABLE when the session limit is reached and every session
   // has a restore in progress.
   std::shared_ptr<ModelStreamerRestore> AcquireRestore(const S3Connection& connection) const;
-  S3StorageBackend store_;
+  // Returns the backend of the request's store, or the configured backend.
+  std::shared_ptr<const S3StorageBackend> StoreOf(const std::string& store_id, const StorageBackend* storage) const;
+
+  const std::shared_ptr<const S3StorageBackend> store_;
+  mutable S3StoreCache stores_;
   const model_streamer::settings::Options model_streamer_;
   // Shared by every session, so that they end their native sessions together.
   const std::shared_ptr<ModelStreamerSessionGate> gate_;
