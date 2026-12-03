@@ -258,25 +258,35 @@ files on each node's own schedule.
 
 ### Turn Pod Groups Off
 
-To turn pod groups off, delete the group resources before you change the
-value. With pod groups off, their finalizers keep group resources from being
-deleted:
+Each `PodGroupSnapshot` and `PodGroupRestore` holds a finalizer that only the
+operator's group controllers remove. Delete all group resources while the
+controllers and their permissions are still deployed. Follow these steps before
+turning off `podGroups.enabled`.
 
-1. Delete every `PodGroupSnapshot` and `PodGroupRestore`.
-   A deleted `PodGroupSnapshot` can no longer be restored.
-   `kubectl delete` waits until they are gone:
-
-   ```bash
-   kubectl delete podgroupsnapshots,podgrouprestores --all --all-namespaces
-   ```
-
-2. Check that none is left. The command prints `No resources found`:
+1. Stop creating `PodGroupSnapshot` objects and group restore Pods.
+2. To retire the group restore Pods, scale down or delete the workloads that
+   create them, and wait until their Pods are gone.
+3. Delete every `PodGroupRestore` and `PodGroupSnapshot`. A deleted
+   `PodGroupSnapshot` is unavailable for restore. The following command
+   waits for them to be gone.
 
    ```bash
-   kubectl get podgroupsnapshots,podgrouprestores --all-namespaces
+   kubectl delete podgrouprestores,podgroupsnapshots --all --all-namespaces
    ```
 
-3. Set `podGroups.enabled=false` with `helm upgrade`.
+4. Check that none is left. The following command prints
+   `No resources found` when both lists are empty.
+
+   ```bash
+   kubectl get podgrouprestores,podgroupsnapshots --all-namespaces
+   ```
+
+5. Set `podGroups.enabled=false` with `helm upgrade`.
+
+If you turned pod groups off while group resources remain, set
+`podGroups.enabled=true` on the same Helm release. Then follow the steps above.
+Leave the `nvidia.com/snapshot-podgroup-in-use` finalizer in place. Removing it
+by hand can leave the cluster-scoped `PodGroupSnapshotContent` in the cluster.
 
 ## Agent Config (`config.*`)
 
