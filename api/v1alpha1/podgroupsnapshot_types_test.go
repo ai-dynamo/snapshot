@@ -4,6 +4,7 @@
 package v1alpha1
 
 import (
+	"encoding/json"
 	"reflect"
 	"slices"
 	"testing"
@@ -171,5 +172,33 @@ func TestPodGroupMemberTemplateKnowsEverySetting(t *testing.T) {
 				"the group's barriers and list it here, or refuse it in PodGroupMemberTemplate "+
 				"until it has one.", typ.Name(), fields, known)
 		}
+	}
+}
+
+// TestPodGroupProgressCountRoundTrip checks that the status JSON preserves a
+// measured zero and omits a count the operator has not reported.
+func TestPodGroupProgressCountRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		data   string
+		status any
+	}{
+		{"snapshot before reporting", `{}`, &PodGroupSnapshotStatus{}},
+		{"snapshot with zero checkpointed", `{"checkpointedMembers":0}`, &PodGroupSnapshotStatus{}},
+		{"restore before reporting", `{}`, &PodGroupRestoreStatus{}},
+		{"restore with zero joined and released", `{"joinedMembers":0,"releasedMembers":0}`, &PodGroupRestoreStatus{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := json.Unmarshal([]byte(tc.data), tc.status); err != nil {
+				t.Fatal(err)
+			}
+			got, err := json.Marshal(tc.status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got) != tc.data {
+				t.Errorf("status JSON = %s, want %s", got, tc.data)
+			}
+		})
 	}
 }
