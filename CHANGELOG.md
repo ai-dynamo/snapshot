@@ -240,6 +240,10 @@ commit-level history for each release is on its
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
 
+- The node agent removes only its own `nvidia.com/snapshot-capture-eligible`
+  label from a source Pod. For a Pod with no other label, the request deleted
+  all labels, including one that another client wrote a moment before.
+
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
