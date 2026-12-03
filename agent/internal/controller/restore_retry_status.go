@@ -5,18 +5,16 @@ package controller
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
-	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	"k8s.io/client-go/util/workqueue"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
@@ -29,31 +27,35 @@ const (
 	retryStatusRetryDelay = time.Second
 )
 
-// retryStatusKey names a Pod whose retry status annotation lags its records.
-type retryStatusKey struct {
-	namespace string
-	name      string
-	uid       ktypes.UID
+// retryStatusStore keeps the retry status of the restore Pods on the node,
+// where a restarted agent reads it back.
+type retryStatusStore interface {
+	// Load returns the entries the store holds for the Pod.
+	Load(pod *corev1.Pod) (types.RestoreRetryStatus, error)
+	// Save stores the Pod's status. An empty status removes it.
+	Save(ctx context.Context, pod retrystatus.PodRef, status types.RestoreRetryStatus) error
+	// Forget drops what the store keeps of a Pod the agent is done with.
+	Forget(uid ktypes.UID)
 }
 
-func newRetryStatusQueue(retryDelay time.Duration) workqueue.TypedRateLimitingInterface[retryStatusKey] {
+func newRetryStatusQueue(retryDelay time.Duration) workqueue.TypedRateLimitingInterface[retrystatus.PodRef] {
 	return workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.NewTypedItemExponentialFailureRateLimiter[retryStatusKey](retryDelay, 30*retryDelay),
-		workqueue.TypedRateLimitingQueueConfig[retryStatusKey]{Name: "restore-retry-status"},
+		workqueue.NewTypedItemExponentialFailureRateLimiter[retrystatus.PodRef](retryDelay, 30*retryDelay),
+		workqueue.TypedRateLimitingQueueConfig[retrystatus.PodRef]{Name: "restore-retry-status"},
 	)
 }
 
-// queueRetryStatus queues a write of the Pod's retry status annotation. The
-// queue holds a Pod once however many of its records change before the write,
-// and one worker makes every write, so the destinations of a Pod, which
-// restore in parallel, never overwrite each other's entries.
+// queueRetryStatus queues a write of the Pod's retry status. The queue holds a
+// Pod once however many of its records change before the write, and one
+// worker makes every write, so the destinations of a Pod, which restore in
+// parallel, never overwrite each other's entries.
 func (w *NodeController) queueRetryStatus(pod *corev1.Pod) {
-	w.retryStatusQueue.Add(retryStatusKey{namespace: pod.Namespace, name: pod.Name, uid: pod.UID})
+	w.retryStatusQueue.Add(retrystatus.PodRef{Namespace: pod.Namespace, Name: pod.Name, UID: pod.UID})
 }
 
 // runRetryStatusQueue makes the queued writes until the queue shuts down. A
-// write lost to an agent restart leaves the annotation one update behind its
-// records, which the restarted agent picks the restore up from.
+// write lost to an agent restart leaves the stored status one update behind
+// its records, which the restarted agent picks the restore up from.
 func (w *NodeController) runRetryStatusQueue(ctx context.Context) {
 	for w.processRetryStatusQueueItem(ctx) {
 	}
@@ -73,10 +75,10 @@ func (w *NodeController) processRetryStatusQueueItem(ctx context.Context) bool {
 		w.retryStatusQueue.AddRateLimited(key)
 	default:
 		w.retryStatusQueue.Forget(key)
-		log := w.log.WithValues("pod", key.namespace+"/"+key.name)
+		log := w.log.WithValues("pod", key.Namespace+"/"+key.Name)
 		log.Error(err, "Failed to record the restore retry status")
 		pod := &corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{Namespace: key.namespace, Name: key.name, UID: key.uid},
+			ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: key.UID},
 			Spec:       corev1.PodSpec{NodeName: w.config.NodeName},
 		}
 		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
@@ -85,50 +87,17 @@ func (w *NodeController) processRetryStatusQueueItem(ctx context.Context) bool {
 	return true
 }
 
-// writeRetryStatus applies the Pod's retry status annotation from its records
-// as they are when the write runs, so one write carries every update queued
-// before it. A Pod with no records left loses the annotation.
-func (w *NodeController) writeRetryStatus(ctx context.Context, key retryStatusKey) error {
+// writeRetryStatus saves the Pod's retry status from its records as they are
+// when the write runs, so one write carries every update queued before it. A
+// Pod with no records left loses its status.
+func (w *NodeController) writeRetryStatus(ctx context.Context, key retrystatus.PodRef) error {
 	status := types.RestoreRetryStatus{}
-	prefix := string(key.uid) + "/"
+	prefix := string(key.UID) + "/"
 	w.restoreAttemptRecords.Range(func(k, v any) bool {
 		if container, ok := strings.CutPrefix(k.(string), prefix); ok {
 			status[container] = v.(types.ContainerRetryStatus)
 		}
 		return true
 	})
-	value := ""
-	if len(status) > 0 {
-		var err error
-		if value, err = types.FormatRestoreRetryStatus(status); err != nil {
-			return err
-		}
-	}
-	digest := retryStatusDigest(value)
-	written, wasWritten := w.retryStatusWritten.Load(key.uid)
-	if (wasWritten && written.([sha256.Size]byte) == digest) || (!wasWritten && value == "") {
-		return nil
-	}
-	configuration := corev1apply.Pod(key.name, key.namespace).WithUID(key.uid)
-	if value != "" {
-		configuration.WithAnnotations(map[string]string{types.RestoreRetryStatusAnnotation: value})
-	}
-	_, err := w.clientset.CoreV1().Pods(key.namespace).Apply(ctx, configuration, metav1.ApplyOptions{
-		FieldManager: restoreStatusFieldManager,
-		Force:        true,
-	})
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	w.retryStatusWritten.Store(key.uid, digest)
-	return nil
-}
-
-// retryStatusDigest is what retryStatusWritten keeps of a value: enough to
-// tell whether a write would change it, without a second copy of every entry.
-func retryStatusDigest(value string) [sha256.Size]byte {
-	return sha256.Sum256([]byte(value))
+	return w.retryStatusStore.Save(ctx, key, status)
 }
