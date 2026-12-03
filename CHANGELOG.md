@@ -39,8 +39,8 @@ commit-level history for each release is on its
   local `PodSnapshot` objects. The manifest is the identity, the store keeps
   the source layout, and compatibility checks and CRIU replay still run. The
   importing cluster needs only the agent and the snapshot store.
-  `config.restore.allowCrossCluster: false` refuses such restores at the
-  agent. See
+  `config.restore.allowCrossCluster: false` ignores the annotation, so those
+  restores use the local CR chain as before. See
   [Cross-Cluster Restores](docs/reference/restore-pod-contract.md#cross-cluster-restores).
 
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint

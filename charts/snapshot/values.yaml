@@ -378,7 +378,8 @@ config:
     # Allow a pod carrying nvidia.com/restore-cross-cluster to restore a
     # checkpoint imported from another cluster's store, skipping the local
     # PodSnapshot chain. The pod annotation scopes the behavior; set false to
-    # refuse such restores at the agent.
+    # ignore the annotation, so those restores use the local CR chain as
+    # before.
     allowCrossCluster: true
 
   criu:

@@ -193,7 +193,8 @@ type RestoreSpec struct {
 	// chain. A pointer because absent means enabled: the pod annotation already
 	// scopes the behavior to the pods that ask for it, and a DR cluster
 	// upgrading its agent should not have to learn a new config key to keep
-	// importing. Set false to refuse such restores at the agent.
+	// importing. Set false to ignore the annotation; restores then use the
+	// local CR chain as before.
 	AllowCrossCluster *bool `yaml:"allowCrossCluster"`
 }
 

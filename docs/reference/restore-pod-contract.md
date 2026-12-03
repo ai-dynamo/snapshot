@@ -349,6 +349,6 @@ Everything else is an ordinary restore: compatibility checks still run, and a
 foreign or incompatible artifact fails inside CRIU replay rather than being
 accepted. The node cache is not consulted. Lifecycle hooks recorded in the
 source cluster's `PodSnapshotContent` do not apply; the restored process keeps
-its own `restore-complete` wait, as captured. The agent refuses the annotation
+its own `restore-complete` wait, as captured. The agent ignores the annotation
 when `config.restore.allowCrossCluster` is `false`, and the restore then reads
 the local CR chain as usual.

@@ -13,7 +13,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
@@ -25,10 +24,13 @@ import (
 // name come from it, not from a CR chain.
 //
 // Discovery walks the snapshot store for container manifests and keeps their
-// common content UID. The import contract is therefore "preserve the source
-// store layout": an artifact whose directory does not match the UID its
-// manifest records is skipped, the same layout check ordinary restores get
-// from nsmount.ResolveArtifact.
+// common content UID. A candidate counts only when its directory carries the
+// UID its manifest records, with no symlinked component — the same layout
+// guarantee ordinary restores get from nsmount, applied at whichever of the
+// two supported layouts the import landed in:
+//
+//	<store>/<content-uid>/containers/<container>        (source store layout)
+//	<store>/artifacts/<content-uid>/containers/<container> (bound-store layout)
 
 const (
 	// maxCrossClusterContentRoots bounds the store scan. A store holding more
@@ -53,27 +55,49 @@ const (
 var errCrossClusterCheckpointNotFound = errors.New("no imported checkpoint manifest found in the snapshot store")
 
 // crossClusterCheckpoint is the one imported snapshot a scan found: its
-// manifest identity and one parsed manifest per captured container.
+// manifest identity, one parsed manifest per captured container, and the
+// on-disk artifact directory each manifest was found at.
 type crossClusterCheckpoint struct {
 	contentUID string
 	manifests  map[string]*types.CheckpointManifest
+	paths      map[string]string
+}
+
+// importedArtifactDir accepts a candidate container directory for one
+// imported container: its content root must be named after the UID the
+// manifest records, and the directory must contain no symlinked component.
+// It returns the accepted directory, or "" when the candidate does not
+// describe a usable imported artifact.
+func importedArtifactDir(contentRoot, uid, container string) string {
+	if filepath.Base(contentRoot) != uid {
+		return ""
+	}
+	containerDir := filepath.Join(contentRoot, "containers", container)
+	resolved, err := filepath.EvalSymlinks(containerDir)
+	if err != nil || resolved != containerDir {
+		return ""
+	}
+	info, err := os.Stat(containerDir)
+	if err != nil || !info.IsDir() {
+		return ""
+	}
+	return containerDir
 }
 
 // discoverCrossClusterCheckpoint scans the snapshot store for imported
 // container manifests. It returns an error when the store holds checkpoints
-// from more than one content, or one content with several containers that no
-// container map can disambiguate — the caller decides which error a missing
+// from more than one content — the caller decides which error a missing
 // checkpoint becomes.
 func discoverCrossClusterCheckpoint(storeRoot string) (*crossClusterCheckpoint, error) {
 	checkpoints := make(map[string]*crossClusterCheckpoint)
 	manifestsRead := 0
 
-	addManifest := func(manifest *types.CheckpointManifest) error {
+	addManifest := func(manifest *types.CheckpointManifest, artifactDir string) error {
 		uid := strings.TrimSpace(manifest.Artifact.ContentUID)
 		container := strings.TrimSpace(manifest.Artifact.ContainerName)
-		if uid == "" || container == "" {
-			// A manifest that cannot identify its own artifact is not a
-			// candidate; the layout check below would reject it anyway.
+		if uid == "" || container == "" || artifactDir == "" {
+			// A manifest that cannot identify its own artifact, or one whose
+			// directory does not match that identity, is not a candidate.
 			return nil
 		}
 		if _, known := checkpoints[uid]; !known && len(checkpoints) == 1 {
@@ -88,10 +112,15 @@ func discoverCrossClusterCheckpoint(storeRoot string) (*crossClusterCheckpoint, 
 		}
 		checkpoint := checkpoints[uid]
 		if checkpoint == nil {
-			checkpoint = &crossClusterCheckpoint{contentUID: uid, manifests: make(map[string]*types.CheckpointManifest)}
+			checkpoint = &crossClusterCheckpoint{
+				contentUID: uid,
+				manifests:  make(map[string]*types.CheckpointManifest),
+				paths:      make(map[string]string),
+			}
 			checkpoints[uid] = checkpoint
 		}
 		checkpoint.manifests[container] = manifest
+		checkpoint.paths[container] = artifactDir
 		return nil
 	}
 
@@ -116,14 +145,10 @@ func discoverCrossClusterCheckpoint(storeRoot string) (*crossClusterCheckpoint, 
 			if err != nil {
 				continue
 			}
-			// The manifest must describe exactly where it was found, under the
-			// content UID it records. This is the same no-symlink, fixed-layout
-			// check ordinary restores apply, applied to imports.
-			resolved, err := nsmount.ResolveArtifact(storeRoot, manifest.Artifact.ContentUID, manifest.Artifact.ContainerName)
-			if err != nil || resolved != filepath.Join(containersDir, entry.Name()) {
-				continue
-			}
-			if err := addManifest(manifest); err != nil {
+			artifactDir := importedArtifactDir(contentRoot,
+				strings.TrimSpace(manifest.Artifact.ContentUID),
+				strings.TrimSpace(manifest.Artifact.ContainerName))
+			if err := addManifest(manifest, artifactDir); err != nil {
 				return err
 			}
 		}
@@ -238,19 +263,16 @@ func sortedContainerNames(manifests map[string]*types.CheckpointManifest) string
 }
 
 // crossClusterRestoreRequested reports whether this Pod asks for a
-// cross-cluster restore, and whether the agent's config admits it. An
-// annotation the config refuses is reported as not requested, so the restore
-// falls back to the local CR chain and its familiar pending states.
+// cross-cluster restore, and whether the agent's config admits it. The config
+// gate comes first: an agent with allowCrossCluster disabled ignores the
+// annotation entirely — including a misspelled one — so its restores fall
+// back to the local CR chain and that chain's own validation.
 func (w *NodeController) crossClusterRestoreRequested(podAnnotations map[string]string) (bool, error) {
-	requested, err := podcontract.GetRestoreCrossCluster(podAnnotations)
-	if err != nil || !requested {
-		return false, err
-	}
 	if !w.config.Restore.CrossClusterRestoreEnabled() {
 		w.log.V(1).Info("Ignoring cross-cluster restore annotation; disabled by restore.allowCrossCluster")
 		return false, nil
 	}
-	return true, nil
+	return podcontract.GetRestoreCrossCluster(podAnnotations)
 }
 
 // resolveCrossClusterArtifact locates the imported checkpoint for a restore
@@ -268,11 +290,6 @@ func (w *NodeController) resolveCrossClusterArtifact(podKey string, pod *corev1.
 	if err != nil {
 		return nil, err
 	}
-	manifest := checkpoint.manifests[sourceContainer]
-	path, err := nsmount.ResolveArtifact(w.config.Storage.BasePath, checkpoint.contentUID, sourceContainer)
-	if err != nil {
-		return nil, fmt.Errorf("resolve imported checkpoint artifact: %w", err)
-	}
 	snapshotName, err := podcontract.GetRestoreFromSnapshotName(pod.Annotations)
 	if err != nil {
 		return nil, err
@@ -281,8 +298,11 @@ func (w *NodeController) resolveCrossClusterArtifact(podKey string, pod *corev1.
 		SnapshotName:        snapshotName,
 		ContentUID:          checkpoint.contentUID,
 		SourceContainerName: sourceContainer,
-		Path:                path,
+		Path:                checkpoint.paths[sourceContainer],
 		BasePath:            w.config.Storage.BasePath,
-		Manifest:            manifest,
+		// Store-sourced, like a local store restore: the configured
+		// pageBroker.restoreMode applies to imported artifacts too.
+		RestoreMode: w.config.PageBroker.RestoreMode,
+		Manifest:    checkpoint.manifests[sourceContainer],
 	}, nil
 }

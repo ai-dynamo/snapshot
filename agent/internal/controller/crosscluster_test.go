@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -29,17 +30,33 @@ func crossClusterPodAnnotations(snapshotName string) map[string]string {
 }
 
 // writeImportedContainer writes one container's checkpoint into the agent's
-// store with the source-cluster layout: content UID directory, containers
-// directory, manifest naming both.
+// store with the source-store layout the contract requires: content UID
+// directory, containers directory, manifest naming both. The returned path is
+// where discovery must find it.
 func writeImportedContainer(t *testing.T, basePath, contentUID, containerName string) string {
 	t.Helper()
-	path, err := nsmount.ResolveArtifactPath(basePath, contentUID, containerName)
-	require.NoError(t, err)
+	path := filepath.Join(basePath, contentUID, "containers", containerName)
 	require.NoError(t, os.MkdirAll(path, 0o700))
 	require.NoError(t, types.WriteManifest(path, &types.CheckpointManifest{
 		Artifact: types.ArtifactManifest{ContentUID: contentUID, ContainerName: containerName},
 	}))
 	return path
+}
+
+// A bound-store import keeps its artifacts/ level; discovery must accept the
+// UID-keyed directory at that layout too.
+func TestDiscoverCrossClusterCheckpointAcceptsBoundLayout(t *testing.T) {
+	storeRoot := t.TempDir()
+	boundPath := filepath.Join(storeRoot, "artifacts", importedContentUID, "containers", "main")
+	require.NoError(t, os.MkdirAll(boundPath, 0o700))
+	require.NoError(t, types.WriteManifest(boundPath, &types.CheckpointManifest{
+		Artifact: types.ArtifactManifest{ContentUID: importedContentUID, ContainerName: "main"},
+	}))
+
+	checkpoint, err := discoverCrossClusterCheckpoint(storeRoot)
+	require.NoError(t, err)
+	assert.Equal(t, importedContentUID, checkpoint.contentUID)
+	assert.Equal(t, boundPath, checkpoint.paths["main"])
 }
 
 func TestPreflightRestoreCrossClusterReadsTheManifest(t *testing.T) {
@@ -178,12 +195,31 @@ func TestPreflightRestoreCrossClusterConfigGateFallsBackToLocalCRs(t *testing.T)
 
 	plan, err := w.preflightRestore(context.Background(), pod)
 
-	// With the gate off the annotation is ignored, so the restore reads the
-	// local CR chain exactly as it did before the feature existed.
+	// With the gate off the annotation is ignored — including a misspelled
+	// one — so the restore reads the local CR chain exactly as it did before
+	// the feature existed.
 	require.NoError(t, err)
 	require.NotNil(t, plan)
 	assert.Equal(t, string(content.UID), plan.artifact.ContentUID)
 	assert.Equal(t, "snapshot-a", plan.artifact.SnapshotName)
+}
+
+func TestPreflightRestoreCrossClusterGateOffIgnoresAMisspelledAnnotation(t *testing.T) {
+	pod := restorePod(map[string]string{
+		podcontract.RestoreFromAnnotation:         "imported-snapshot",
+		podcontract.RestoreCrossClusterAnnotation: "ture",
+	})
+	w := makeTestController(t, pod)
+	disabled := false
+	w.config.Restore.AllowCrossCluster = &disabled
+
+	plan, err := w.preflightRestore(context.Background(), pod)
+
+	// Validation stays with the enabled agents: a disabled agent treats the
+	// annotation as absent, so a local restore is never failed by a typo.
+	assert.Nil(t, plan)
+	require.Error(t, err)
+	assert.Equal(t, "SnapshotPending", pendingRestoreReason(t, err))
 }
 
 func TestRestoreDestinationsCrossClusterUsesTheManifest(t *testing.T) {

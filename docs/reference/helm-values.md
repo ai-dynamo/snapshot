@@ -167,8 +167,10 @@ restarts the agent pod on each node.
   `nvidia.com/restore-cross-cluster` pod annotation, which restores a
   checkpoint imported from another cluster's store without local
   `PodSnapshot` objects. Default `true`; the annotation scopes the behavior to
-  the pods that ask for it. Set `false` to refuse such restores at the agent.
-  See [Cross-Cluster Restores](restore-pod-contract.md#cross-cluster-restores).
+  the pods that ask for it. Set `false` to ignore the annotation, so those
+  restores use the local CR chain as before (and wait on `SnapshotPending`
+  when no CRs exist). See
+  [Cross-Cluster Restores](restore-pod-contract.md#cross-cluster-restores).
 
 `config.criu.*` - CRIU options:
 

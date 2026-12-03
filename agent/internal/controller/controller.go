@@ -394,7 +394,8 @@ func (w *NodeController) Run(ctx context.Context) error {
 		return fmt.Errorf("failed to add snapshot-content informer handler: %w", err)
 	}
 	go dynFactory.Start(w.stopCh)
-	syncFuncs = append(syncFuncs, contentInformer.HasSynced)
+	// The content informer's HasSynced is deliberately not in syncFuncs: see
+	// the capture-queue start below.
 
 	// Source-pod informer: keyed on CaptureEligibleLabel, the promotion label reconcileCapture adds
 	// only after a source pod passes validation, so only validated pods feed the queue.
@@ -431,13 +432,30 @@ func (w *NodeController) Run(ctx context.Context) error {
 		stopOnce.Do(func() { close(w.stopCh) })
 	}()
 
+	// The restore queue waits only on the informers it reads: its own pod
+	// informer and the capture-eligible source pods. The PodSnapshotContent
+	// informer is deliberately absent — on a cluster without the Snapshot
+	// CRDs it never syncs, and waiting for it would keep the queue from
+	// starting, which would leave cross-cluster restores (the one path that
+	// reads no local CRs) unhandled. Local restores tolerate this: their
+	// preflight reads the API directly, and a not-yet-synced content cache
+	// costs only the usual SnapshotPending retries.
 	if !cache.WaitForCacheSync(w.stopCh, syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
 	}
 
 	go w.runRestoreQueue(ctx)
-	go w.runCaptureQueue(ctx)
-	w.log.Info("PodSnapshot node controller started and caches synced")
+	go func() {
+		// Capture creates PodSnapshotContent work orders, so it starts only
+		// once the content informer has synced. On a cluster without the
+		// CRDs it never does, the goroutine exits at shutdown, and capture
+		// stays off — the only path that needs local CRs.
+		if !cache.WaitForCacheSync(w.stopCh, contentInformer.HasSynced, sourceInformer.HasSynced) {
+			return
+		}
+		w.runCaptureQueue(ctx)
+	}()
+	w.log.Info("PodSnapshot node controller started; restore queue running, capture waits for the content cache")
 	<-ctx.Done()
 	stopOnce.Do(func() { close(w.stopCh) })
 	return nil
