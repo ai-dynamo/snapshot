@@ -12,9 +12,9 @@ type RestoreFailure struct {
 	// a *pagebroker.FailureError or a *compat.IncompatibleError.
 	Step  Step
 	Cause error
-	// Final is set when no other attempt can succeed, or none can start
-	// safely, such as after an abort that left the transaction open.
-	Final bool
+	// NonRetryable is set when no other attempt can succeed, or none can
+	// start safely, such as after an abort that left the transaction open.
+	NonRetryable bool
 	// ContainerChanged is set when the attempt changed the destination
 	// container, so another attempt needs a new container.
 	ContainerChanged bool
@@ -30,6 +30,12 @@ func (f *RestoreFailure) Unwrap() []error {
 	if f.Step != "" {
 		attempt = failStep(f.Step, f.Cause)
 	}
+	if f.NonRetryable {
+		attempt = nonRetryable(attempt)
+	}
+	if f.ContainerChanged {
+		attempt = &changedContainerError{err: attempt}
+	}
 	if f.Cleanup == nil {
 		return []error{attempt}
 	}
@@ -40,7 +46,7 @@ func newRestoreFailure(err, cleanup error) *RestoreFailure {
 	failure := &RestoreFailure{
 		Step:             StepOf(err),
 		Cause:            err,
-		Final:            isFinal(err),
+		NonRetryable:     isNonRetryable(err),
 		ContainerChanged: containerChanged(err),
 	}
 	var stepErr *StepError
@@ -53,18 +59,18 @@ func newRestoreFailure(err, cleanup error) *RestoreFailure {
 	return failure
 }
 
-// finalError marks a failure no other attempt can fix.
-type finalError struct {
+// nonRetryableError marks a failure no other attempt can fix.
+type nonRetryableError struct {
 	err error
 }
 
-func (e *finalError) Error() string { return e.err.Error() }
+func (e *nonRetryableError) Error() string { return e.err.Error() }
 
-func (e *finalError) Unwrap() error { return e.err }
+func (e *nonRetryableError) Unwrap() error { return e.err }
 
-func final(err error) error { return &finalError{err: err} }
+func nonRetryable(err error) error { return &nonRetryableError{err: err} }
 
-func isFinal(err error) bool {
-	var marked *finalError
+func isNonRetryable(err error) bool {
+	var marked *nonRetryableError
 	return errors.As(err, &marked)
 }

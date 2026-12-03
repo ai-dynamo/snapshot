@@ -71,20 +71,31 @@ func (o *nsrestoreOutput) result() (*RestoreInNamespaceResult, error) {
 // the placeholder, so they are named as such with nsenter's own message. A
 // context that ended during the run is named whatever the exit looked like:
 // on the GPU path cancellation is cooperative and nsrestore exits with a
-// status and a reported cause of its own, not a signal.
+// status and a reported cause of its own, not a signal. That note goes under
+// the step nsrestore reported, where a RestoreFailure's Cause keeps it.
 //
 // A failure after nsrestore reported that it was changing the container is
 // marked, for containerChanged.
 func (o *nsrestoreOutput) failure(runErr, ctxErr error) error {
 	err := o.cause(runErr)
-	switch {
-	case errors.Is(ctxErr, context.DeadlineExceeded):
-		err = fmt.Errorf("%w; the restore timeout expired", err)
-	case errors.Is(ctxErr, context.Canceled):
-		err = fmt.Errorf("%w; the restore was cancelled", err)
+	var stepErr *StepError
+	if errors.As(err, &stepErr) {
+		stepErr.Err = noteEndedContext(stepErr.Err, ctxErr)
+	} else {
+		err = noteEndedContext(err, ctxErr)
 	}
 	if changingContainer, _ := o.splitStdout(); changingContainer {
 		return &changedContainerError{err: err}
+	}
+	return err
+}
+
+func noteEndedContext(err, ctxErr error) error {
+	switch {
+	case errors.Is(ctxErr, context.DeadlineExceeded):
+		return fmt.Errorf("%w; the restore timeout expired", err)
+	case errors.Is(ctxErr, context.Canceled):
+		return fmt.Errorf("%w; the restore was cancelled", err)
 	}
 	return err
 }
