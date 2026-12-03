@@ -336,14 +336,12 @@ func isCheckpointPhaseFinal(phase snapshotv1alpha1.CheckpointPhase) bool {
 	return phase == snapshotv1alpha1.CheckpointPhaseCheckpointed || phase == snapshotv1alpha1.CheckpointPhaseFailed
 }
 
-// podGroupSnapshotReleasable reports whether a PodGroupSnapshot that is being
-// deleted can drop its finalizer. Its checkpoint and every restore must be
-// finished, with all members final, before the group content and the members'
-// PodSnapshots can be removed.
+// podGroupSnapshotReleasable reports whether a deleting PodGroupSnapshot can
+// drop its finalizer. Its checkpoint members must all be final and every
+// restore must be finished before the group content and member PodSnapshots
+// can be removed.
 func podGroupSnapshotReleasable(observed podGroupSnapshotObservation, status *snapshotv1alpha1.PodGroupSnapshotStatus) bool {
-	ended := meta.FindStatusCondition(status.Conditions, snapshotv1alpha1.PodGroupConditionReady) != nil ||
-		meta.IsStatusConditionTrue(status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
-	if !ended {
+	if len(status.Members) == 0 {
 		return false
 	}
 	for _, m := range status.Members {

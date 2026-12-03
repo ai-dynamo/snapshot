@@ -131,6 +131,18 @@ tests:
           path: spec.template.spec.containers[0].args[*]
           pattern: ^--pod-group-(restore-deadline|formation-timeout)=
 
+  - it: labels the agent Pods for the operator selector
+    template: templates/daemonset.yaml
+    set:
+      podGroups.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/component"]
+          value: snapshot-agent
+      - equal:
+          path: spec.template.metadata.labels["app.kubernetes.io/instance"]
+          value: snapshot
+
   - it: grants access to group snapshots, their content, status and finalizers
     template: templates/operator-rbac.yaml
     documentSelector:
