@@ -815,6 +815,8 @@ mod tests {
         /// Whether Inspect finds this Pod's import of `X` without a kind, as before any
         /// call that only one kind accepts.
         unknown_memory: bool,
+        /// Whether the inspection after a restore finds no process in this Pod.
+        vanished: bool,
         calls: Calls,
         finished: bool,
     }
@@ -831,6 +833,7 @@ mod tests {
                 after_fail: None,
                 carrier: None,
                 unknown_memory: false,
+                vanished: false,
                 calls: Calls::default(),
                 finished: false,
             }
@@ -856,7 +859,9 @@ mod tests {
                 bail!("participant {PID}: refused");
             }
             let Some(operation) = command.operation(GroupPid { rank, pid: PID }) else {
-                let current = if self.restored {
+                let current = if self.restored && self.vanished {
+                    Manifest::new()
+                } else if self.restored {
                     records(self.rank, restored(1), restored(2))
                 } else if self.unknown_memory && *command == Command::Inspect {
                     without_memory_kind(self.records.clone())
@@ -1232,6 +1237,24 @@ mod tests {
                 .iter()
                 .any(|owner| owner.allocation == imported && owner.owner_pid == REMOTE_OWNER)
         );
+    }
+
+    #[test]
+    fn follower_that_reports_no_restored_process_fails_the_restore() {
+        let agent = FakeAgent::default();
+        let mut pods = pods();
+        for pod in &mut pods {
+            pod.saved = Some(pod.records.clone());
+        }
+        // Rank 1 replies to every step, and then reports no process to compare.
+        pods[1].vanished = true;
+        let results = group(&agent, Mode::Restore, pods, LONG);
+        let leader = format!("{:#}", results[0].0.as_ref().unwrap_err());
+        assert_eq!(
+            leader,
+            "checkpointed participant rank 1 pid 7 is not in the restored records"
+        );
+        assert_eq!(agent.fails(), [0]);
     }
 
     #[test]
