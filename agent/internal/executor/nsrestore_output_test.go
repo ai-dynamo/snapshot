@@ -191,6 +191,9 @@ func TestNSRestoreOutputFailure(t *testing.T) {
 			if err == nil || err.Error() != tt.want {
 				t.Fatalf("failure() = %v, want %q", err, tt.want)
 			}
+			if failure := newRestoreFailure(err, nil); failure.Error() != tt.want {
+				t.Fatalf("restore failure = %q, want %q", failure, tt.want)
+			}
 		})
 	}
 }
@@ -241,6 +244,9 @@ func TestNSRestoreOutputFailureKeepsStepAndTimeoutOnAChangedContainer(t *testing
 	}
 	if want := "while restoring with CRIU: boom; the restore timeout expired"; err.Error() != want {
 		t.Fatalf("failure() = %q, want %q", err, want)
+	}
+	if failure := newRestoreFailure(err, nil); failure.Error() != err.Error() || !failure.ContainerChanged {
+		t.Fatalf("restore failure = %q (ContainerChanged %v), want %q on a changed container", failure, failure.ContainerChanged, err)
 	}
 }
 
