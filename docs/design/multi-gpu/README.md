@@ -19,6 +19,7 @@ SPDX-License-Identifier: Apache-2.0
 - [Design](#design)
   - [Components](#components)
   - [Interposing VMM sharing](#interposing-vmm-sharing)
+    - [Fabric handles](#fabric-handles)
     - [Creator and checkpoint holder](#creator-and-checkpoint-holder)
     - [Multicast tracking](#multicast-tracking)
   - [Adapting legacy allocation and IPC APIs](#adapting-legacy-allocation-and-ipc-apis)
@@ -32,6 +33,7 @@ SPDX-License-Identifier: Apache-2.0
     - [HOST_NUMA allocations](#host_numa-allocations)
   - [Capture](#capture)
   - [Restore](#restore)
+  - [Groups of Pods](#groups-of-pods)
   - [API](#api)
     - [Kubernetes opt-in](#kubernetes-opt-in)
     - [Source Pod shaping](#source-pod-shaping)
@@ -90,7 +92,7 @@ CuInterpose addresses those limits while preserving the application's existing a
 
 ### Non-Goals
 
-- Cross-Pod coordination or live sharing between nodes.
+- Sharing between nodes outside a [group of Pods](#groups-of-pods) that captures and restores together.
   Cross-node restore moves the captured group together to a compatible destination.
 - Replacing native CUDA checkpointing, CRIU, or Snapshot's storage interfaces.
 - Automatically draining GPU work, changing the participant group during capture, or retrying and rolling back a failed lifecycle operation.
@@ -122,7 +124,7 @@ CuInterpose is available as an opt-in Beta within this workload contract.
 ### Limitations
 
 CuInterpose supports memory sharing through CUDA legacy memory IPC and VMM APIs between processes in one container on a single node.
-Memory sharing across nodes through [Multi-Node NVLink (MNNVL)](https://docs.nvidia.com/multi-node-nvlink-systems/mnnvl-user-guide/overview.html) is not yet supported.
+Memory shared across nodes through [Multi-Node NVLink (MNNVL)](https://docs.nvidia.com/multi-node-nvlink-systems/mnnvl-user-guide/overview.html) is captured and restored when the Pods that share it are captured and restored together, as a [group of Pods](#groups-of-pods).
 
 The main operational constraints are:
 
@@ -136,6 +138,7 @@ The main operational constraints are:
 | Virtual shareable FD | The FD from `cuMemExportToShareableHandle` is a socket that carries an allocation reference. Pass it, duplicate it, and close it as usual, but do not read from it. A read removes the reference, and later imports of that FD fail. See [Interposing VMM sharing](#interposing-vmm-sharing). |
 | Creator lifetime | Imports of a virtual shareable FD need the process that created the allocation. Unlike a CUDA export FD, it does not keep the memory importable after that process exits. |
 | Checkpoint during a hand-off | If the creator released its allocation before checkpoint, its open virtual shareable FDs cannot be imported after restore. The shim then writes `cuinterpose: checkpoint dropped` and the number of exports to the application's stderr. |
+| FABRIC creator | A checkpoint needs the process that created each FABRIC allocation or multicast object, in a Pod of the group and still holding it. Only the creator saves and restores the memory. Inspection refuses an import whose creator has exited, or has released the allocation and its mappings, before anything changes. |
 
 ## Background
 
@@ -286,7 +289,8 @@ flowchart TB
 
 `libcuinterpose.so` intercepts CUDA calls and resolves the real driver functions.
 `libcuinterpose_core.so` owns tracking state, driver resources, and host carriers.
-Each core listens on `/tmp/cuinterpose-<namespace-pid>.sock` for both coordinator commands and peer requests for export descriptors.
+Each core listens on its control socket, `/tmp/cuinterpose-<namespace-pid>.sock`, for both coordinator commands and peer requests for export descriptors.
+`CUINTERPOSE_SOCKET_DIR` replaces `/tmp` when it is set, as [Configuration](#configuration) describes.
 
 The Snapshot agent discovers participants and launches a coordinator in the target container's namespaces for each inspection, preparation, or reconstruction operation.
 The agent also orders native CUDA operations and CRIU, then signals that the application may resume after restore.
@@ -303,7 +307,7 @@ It also tracks which processes share the backing so they can reconnect to one re
 
 On export, the shim retains the real CUDA file descriptor and returns one end of a Unix socket pair whose queued packet holds a stable allocation reference.
 This *virtual shareable FD* passes through the application's existing IPC mechanism.
-When the receiving application calls `cuMemImportFromShareableHandle`, its shim peeks the reference without consuming it and requests the real CUDA descriptor from the creator's socket.
+When the receiving application calls `cuMemImportFromShareableHandle`, its shim peeks the reference without consuming it and requests the real CUDA descriptor from the creator's control socket.
 The shim keeps the other end of the pair, which reports a hangup once the application has closed every copy of the virtual shareable FD.
 Its peer thread watches these ends, so a released export ends as soon as the last copy closes.
 Like a CUDA export FD, an open virtual shareable FD keeps the backing importable after the creator releases its own handles and mappings, while the creator process runs.
@@ -334,23 +338,69 @@ The [appendix](#handle-and-state-formats) specifies the handle encodings.
 A reply to a unicast export request includes the full backing size and the CUDA location where the creator allocated it.
 The importer queries `cuMemGetAllocationPropertiesFromHandle` and records its own handles and mappings.
 
-Tracked sharing uses only `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, with pinned DEVICE or HOST_NUMA backing for unicast allocations.
-Multicast objects must also enable POSIX export.
+Tracked sharing uses `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` or [`CU_MEM_HANDLE_TYPE_FABRIC`](#fabric-handles), one handle type per allocation, with pinned DEVICE or HOST_NUMA backing for unicast allocations.
+Multicast objects must also enable exactly one of these exports.
 Imports from processes without CuInterpose must be released, together with their mappings, before checkpoint because the shim cannot reconstruct those external sharing relationships.
+
+#### Fabric handles
+
+A POSIX import gets the real file descriptor from the creator process's [control socket](#components), a Unix socket in the creator's container, as [Interposing VMM sharing](#interposing-vmm-sharing) describes.
+A process on another node imports memory through a FABRIC handle, and it has no such socket to reach.
+FABRIC handles therefore stay real at runtime: an export returns the driver's handle, and an import passes the application's handle to the driver.
+A pseudo-handle would fill the same 64 opaque bytes, so turning it into the creator's current handle would need a lookup at every import, for the workload's whole life.
+Across nodes, only the agent or the coordination session could answer that lookup, and CuInterpose does not depend on either at runtime.
+Real handles keep runtime imports in the driver, and restore translates old handles through the table of replacements described below.
+
+The shim records every FABRIC handle that a process exports or imports, and the handle joins each importer to its creator.
+A handle does not name the process that created its memory.
+The importer therefore records the import under creator PID 0, which is never a process, and an allocation ID derived from the handle.
+It cannot observe the allocation's size or a multicast object's properties, so it records size 0 and empty multicast properties.
+
+A FABRIC handle does not say whether it names memory or a multicast object, so an import starts with its kind unknown.
+Calls that accept either kind go to the driver with the real handle or address: `cuMemMap`, `cuMemUnmap`, `cuMemSetAccess`, `cuMemRelease`, `cuMemRetainAllocationHandle`, and `cuMemGetAllocationPropertiesFromHandle`.
+The mappings that they record do not depend on the kind.
+The first call that only one kind accepts classifies the import, once the driver accepts that call.
+The object of `cuMulticastAddDevice`, `cuMulticastBindMem`, `cuMulticastBindAddr`, or `cuMulticastUnbind` becomes a multicast object, and the member of a binding, by handle or by address, becomes memory.
+A refused call leaves the import unknown.
+The creator always knows the kind, so its export record names it.
+An import of unknown kind appears in its process's records only as an import record without a kind.
+`BEGIN_CHECKPOINT` gives each import of unknown kind the kind of [its creator](#creator-and-checkpoint-holder), and the process refuses to enter checkpoint mode while any import is still unknown.
+
+During restore, each creator exports a new handle for its recreated backing or multicast object and returns the old and new handles to the coordinator.
+Each importer then imports the new handle that replaces the one it recorded, wherever the creator runs.
+Each process keeps every replacement that it receives or exports, and maps a handle replaced in several restores to its newest replacement.
+An import translates its handle through that table first, so a handle that the application kept from before the checkpoint imports the restored memory.
+Restoring a FABRIC import needs a newer CUDA user-mode driver, listed in [FABRIC Memory Sharing](../../get-started/prerequisites.md#fabric-memory-sharing).
 
 #### Creator and checkpoint holder
 
 Several processes may retain the same allocation, but saving its contents in every process would duplicate the checkpoint data.
 The coordinator therefore selects one *holder*, a process with a handle or mapping, to save and recreate the backing.
 The *creator* is the process that originally allocated it.
-Existing imports can remain valid after the creator releases its own handles and mappings, so another holder may need to preserve the allocation.
+The two handle types differ in which process can be the holder, and in how a new import reaches the backing.
 
+For POSIX sharing, any process that retains the allocation can be the holder.
+Existing imports can remain valid after the creator releases its own handles and mappings, so another holder may need to preserve the allocation.
 The coordinator prefers the creator if it still has a handle or mapping.
 Otherwise it selects the holder with the **lowest namespace PID** among processes that still retain the allocation.
 Each recorded holder must have a local handle or mapping, and the creator process must still belong to the group.
-
-New imports contact the creator, which serves them from its cached export while it retains a handle or mapping, or while a virtual shareable FD for the allocation is still open.
+A new POSIX import contacts the creator's control socket for the real file descriptor.
+The creator serves it from its cached export while it retains a handle or mapping, or while a virtual shareable FD for the allocation is still open.
 Checkpoint drops cached exports, so a virtual shareable FD cannot be imported after restore unless the creator still holds the allocation.
+
+For FABRIC sharing, the holder is always the creator.
+Its importers do not know the allocation's size, so no other process can save it, and the coordinator refuses a FABRIC import whose creator no longer holds the allocation.
+A new FABRIC import does not contact the creator.
+The importer passes the handle to CUDA, after it translates a handle from before a restore to [its replacement](#fabric-handles).
+
+The coordinator validates the records of a group of Pods as one topology, and a single Pod is a group of one.
+Each Pod names its processes by PID in its own namespace, so the coordinator names a process of the group by its Pod's rank together with that PID.
+It resolves each [FABRIC import](#fabric-handles) to the process that exported the same handle, in any Pod, and takes the allocation size, location, and multicast properties from that creator.
+A multicast team can therefore have devices in several Pods.
+POSIX sharing cannot cross Pods, because a POSIX import names its creator by PID in the importer's own namespace.
+The coordinator refuses a FABRIC import whose creator is not in the group, no longer holds the allocation, or exported another kind.
+An import of unknown kind takes its creator's kind, so preparation inspects before `BEGIN_CHECKPOINT`, which carries those kinds to each process.
+A coordinator started without a session runs its Pod alone, as a group of one, so FABRIC sharing between the processes of its one container checkpoints and restores, and a Pod that imports FABRIC memory from another Pod is refused at inspection, before anything changes.
 
 #### Multicast tracking
 
@@ -621,7 +671,9 @@ sequenceDiagram
     C-->>A: Group passes preflight
     Note over A,S: Application finishes outstanding work and prevents new work
     A->>C: Prepare participant group
-    C->>S: BEGIN_CHECKPOINT, one process at a time
+    C->>S: INSPECT
+    S-->>C: Records, with FABRIC imports of unknown kind
+    C->>S: BEGIN_CHECKPOINT with their creators' kinds, one process at a time
     S-->>C: Frozen resource records
     C->>C: Validate group and select holders
     C->>S: PREPARE_MULTICAST
@@ -710,6 +762,8 @@ CRIU also restores namespace PIDs, shim records, and host carriers.
 `LOAD_ALLOCATIONS` recreates backing in the selected holders, copies carrier contents into it, and restores their mappings, permissions, and export FDs.
 `RESTORE_UNICAST` reconnects the other holders to that same backing at their original addresses.
 For each reconstruction phase, the coordinator sends requests across the group and waits for every participant's reply before advancing.
+Creators of FABRIC memory return the new handles that replace their recorded ones in `LOAD_ALLOCATIONS` and `RESTORE_MULTICAST_CREATORS`.
+The coordinator keeps a table of old and new handles and sends it with every later phase, and the final comparison applies the table to the captured records.
 
 Multicast reconstruction requires four separate group barriers:
 
@@ -724,6 +778,98 @@ These barriers explain why multicast restore needs more phases than teardown.
 During teardown, participants can remove their existing references concurrently in one phase.
 During reconstruction, importers must wait for creators to make the new objects available, and memory binding must wait for every device to join.
 A process can create one resource and import another, so the coordinator applies these dependencies per resource rather than dividing processes into separate creator and importer groups.
+
+### Groups of Pods
+
+Pods that share FABRIC memory across nodes capture and restore as one group.
+Each Pod that uses CuInterpose still runs one coordinator.
+It talks to the shim in each of its own Pod's processes over that process's [control socket](#components).
+In a group, the agent passes the coordinator a socket to the `cuinterpose` namespace of the attempt's coordination session and the group arguments of the [coordinator CLI](#coordinator-cli).
+The coordinator of the lowest rank leads the group. It validates the group's records as [one topology](#creator-and-checkpoint-holder) and keeps the table of old and new FABRIC handles.
+
+Each run of a coordinator has one mode, `inspect`, `prepare`, or `restore`, which its `--inspect`, `--prepare`, or `--restore` argument selects.
+Every operation of a mode is one round, and `k` numbers the rounds of a mode from 1:
+
+1. The leader inserts the round's command under `<mode>.<k>.cmd`, which names the step and its arguments.
+   A command carries only its step's arguments.
+   `BEGIN_CHECKPOINT` carries the creator's kind of each FABRIC import of unknown kind, and `SAVE_ALLOCATIONS` the owners of each process, both keyed by rank and PID.
+   `RESTORE_UNICAST` and `RESTORE_MULTICAST_IMPORTERS` carry the old and new FABRIC handles so far.
+2. Every coordinator runs the step on its own processes, and each one except the leader inserts its reply under `<mode>.<k>.reply.<rank>`: its Pod's records, or each process's reply.
+3. The leader reads every reply, checks each process's reply and carrier bytes against the topology, folds the results into the group state, and removes the round's keys.
+
+The modes run these steps:
+
+| Mode | Steps |
+| --- | --- |
+| `inspect` | `INSPECT`, then validation |
+| `prepare` | `INSPECT` with validation, `BEGIN_CHECKPOINT` with validation, `PREPARE_MULTICAST`, `SAVE_ALLOCATIONS`, `PREPARE_UNICAST` |
+| `restore` | `INSPECT` with the saved records, `LOAD_ALLOCATIONS`, `RESTORE_UNICAST`, the four multicast phases, and a final `INSPECT` |
+
+After the last step, the leader inserts `DONE` as the next command, and every coordinator exits.
+At prepare, each coordinator writes its own Pod's `cuinterpose.state` when the mode ends.
+
+In `inspect`, the leader inserts `inspect.fabric-peers` after validation and before `DONE`.
+Its value is a MessagePack map from each relay rank to `{peers, multicast}`.
+`peers` is a sorted array of the other ranks that share FABRIC memory or multicast objects with it.
+`multicast` is the sorted subset of `peers` with which it shares a multicast object.
+Two ranks share when a process in one imports what a process in the other created, and the creator's kind says whether that is memory or a multicast object.
+A rank without peers maps to two empty arrays.
+Processes keep running between `inspect` and `prepare`.
+After `BEGIN_CHECKPOINT`, the leader therefore computes the relation again.
+It fails with `MemberFailed` if a rank gained a peer that `inspect` did not publish, or if two published peers share a multicast object that `inspect` did not publish.
+
+At capture, each agent whose Pod runs a coordinator reads its own rank's entry after the inspection and records it in its artifact's manifest as `podGroup.fabricPeers` and `podGroup.multicastPeers`.
+A manifest without `multicastPeers` shared no multicast object.
+A missing key, or a value in another form, refuses the capture, which happens only when the coordinator and the agent come from different builds.
+At restore admission, a member whose manifest lists peers reads where its restore container's GPUs are in their NVLink fabric.
+The agent runs `nvidia-smi --query-gpu` for `fabric.state`, `fabric.status`, `fabric.clusterUuid`, `fabric.cliqueId`, and `fabric.cliques.entries` of every GPU of the node.
+`fabric.cliqueId` is the legacy clique ID, which is the ID of the GPU's first unicast pointer clique.
+`fabric.cliques.entries` lists the GPU's cliques by type, such as `Unicast Pointer:1 | Multicast Pointer:1`.
+An `nvidia-smi` older than v615 does not know that field and refuses the query, and the agent then asks without it, for that query and every later one.
+One query serves every restore that asks while it runs, and the agent reuses its result for 30 seconds, but only for GPUs that were ready.
+It reads a GPU again when the last query did not list it or found it not ready, since a GPU may still be registering when the agent starts.
+A GPU's fabric state can also change later, for example when its fabric degrades.
+A restore that reuses a result from before the change passes admission, and fails later if its members cannot share their GPU memory.
+The member publishes the result with its peers in its admission, as `fabric: {peers, multicast, gpus: [{uuid, clusterUUID, cliqueID, state, status, cliques: [{type, id}]}]}`.
+A GPU whose cliques by type were not reported has no `cliques`.
+Before the `admitted` barrier, it checks the set of members that shared FABRIC memory with it, directly or through others, in rank order, so all of them reach the same verdict.
+Every GPU of that set must be registered with its fabric, with state `Completed` and status `Success`, and all of those GPUs must report one cluster UUID and one legacy clique ID.
+If a GPU of the set is not ready, or two of its GPUs differ in cluster or clique, the attempt ends with `Refused`, before CRIU runs.
+Each set is checked on its own, so sets of members that share no memory with each other, directly or through others, may be in different cliques.
+The legacy clique ID says nothing of multicast.
+So within that set, the GPUs of each subset of members that shared a multicast object, directly or through others, must also have a `Multicast Pointer` clique in common, or the attempt ends with `Refused`.
+A GPU that lists no `Multicast Pointer` clique, as in an NVLink partition with no multicast teams, has none in common.
+A GPU whose cliques by type were not reported is left out of that comparison.
+The GPUs of the subset that did report must still have a `Multicast Pointer` clique in common, and one reported GPU that lists none is enough to refuse, since no clique of the others could change that.
+If they do, and the cliques by type of at least one GPU of the subset were not reported, the subset passes on the legacy clique ID alone, and the agent logs that it could not check the multicast cliques.
+A member that shared no FABRIC memory publishes no fabric and is not checked.
+The check catches placement mistakes, but it does not promise that every later import succeeds.
+
+The attempt's deadline bounds every round.
+At restore each coordinator starts only after its own Pod's CRIU and CUDA restores, and the per-process timeouts of a step already bound each coordinator's own work, so the leader waits for replies until the deadline.
+A leader that reaches the deadline with replies missing, or a follower without a command by then, does not fail the session.
+The session ends with `DeadlineExceeded` at the deadline by its own clock, which can be later than the coordinator's, so the coordinator then gets the key `<mode>.end`, which nobody inserts, until the session ends, and exits with the session's reason.
+A session that has not ended 60 seconds past the deadline is an error, which fails it as any other error does.
+A coordinator that fails ends the attempt for every member through the session.
+The reason follows the commit point: `Refused` in `--inspect`, which runs before the attempt commits, and `MemberFailed` in `--prepare` and `--restore`, which run after it.
+Every other coordinator then exits with an error, without failing the session again, and each agent fails its member's capture or restore.
+A coordinator's exit status describes its own Pod only: in `--prepare`, a relay that started no `BEGIN_CHECKPOINT` exchange with its own processes exits with 3, whatever the other Pods have begun.
+What happens to a member's source after a failed attempt is not decided by that status. A member records its start before preparation, and the group controller ends every member that started, as SNEP-324 describes.
+
+Outside these rounds, the members' agents wait for each other at the session's barriers.
+The attempt commits at `admitted`, and a capture passes `net-freeze` after GPU capture and before CRIU dumps.
+A restore keeps the direct IPv4 TCP connections between the members' Pod IPs.
+Admission refuses the members whose connections it cannot keep, and [admitting the pod group](../../troubleshooting/restores.md#admitting-the-pod-group) lists those refusals, including the ones for `hostNetwork` Pods.
+Each member's CRIU restore stops at Snapshot's `post-restore` hook, while its sockets are still in repair mode, until every member passes `sockets-restored`.
+
+The members use the session's barriers instead of [CRIU Coordinator](https://github.com/checkpoint-restore/criu-coordinator), which makes peers wait for each other at CRIU's `network-lock` and `network-unlock` action scripts.
+CRIU Coordinator would replace only the `net-freeze` and `sockets-restored` barrier calls, and it would add a second service to deploy and secure, with its own membership configuration.
+Snapshot would then have to bridge failures between the two services, for example to stop a member waiting in CRIU when another member fails during GPU capture.
+The session already gives the group one membership, one deadline, and one failure reason, which two services would have to agree on.
+A restore also relies on CRIU aborting when Snapshot's `post-restore` hook fails, but CRIU continues when a `network-unlock` action script fails.
+
+A Pod alone runs the same steps as the leader of a group of one, without a session.
+The agent side, which creates the socket and serves the session for each coordinator, is in `agent/internal/group`.
 
 ### API
 
@@ -802,6 +948,7 @@ The agent invokes the coordinator with an explicit participant list:
 cuinterpose-coordinator (--inspect | --prepare | --restore)
     --socket-dir DIR --process PID [--process PID ...]
     [--checkpoint-dir DIR]
+    [--session-fd FD --rank RANK --relay-ranks RANK,... --deadline UNIX_SECONDS]
 ```
 
 | Argument | Contract |
@@ -812,9 +959,17 @@ cuinterpose-coordinator (--inspect | --prepare | --restore)
 | `--socket-dir DIR` | Required directory containing participant control sockets. |
 | `--process PID` | Required namespace PID of a participant. Repeat for every participant. The coordinator does not discover additional processes. |
 | `--checkpoint-dir DIR` | Required for `--prepare` and `--restore`, and rejected with `--inspect`. |
+| `--session-fd FD` | The coordinator's end of the Unix socket to the [group's session](#groups-of-pods), which it inherits from the agent. Without it, the Pod runs alone. With it, every argument below is required. |
+| `--rank RANK` | This Pod's rank in the group. |
+| `--relay-ranks RANK,...` | Every rank that runs a coordinator. It must contain `--rank`. The lowest leads the group. |
+| `--deadline UNIX_SECONDS` | The attempt's deadline. Every wait for a round's command or replies ends at it. A coordinator whose wait reaches it then waits up to 60 seconds more for the session's own end, and exits with the session's reason, as [Groups of Pods](#groups-of-pods) describes. If the session has not ended by then, the coordinator requests its failure and exits with an error that names the command or replies it waited for. Past the deadline, the agent answers that request by waiting for the session to end with `DeadlineExceeded`, as it does at the deadline by its own clock. |
 
 Select exactly one operation.
 The [capture](#capture) and [restore](#restore) sequences define when the agent invokes each operation relative to the CUDA Driver and CRIU.
+
+The coordinator exits with 0 on success, with 2 for a usage error, and with 1 for any other failure.
+The one exception is a `--prepare` that fails before it starts a `BEGIN_CHECKPOINT` exchange with any process, which exits with 3.
+[Failure behavior](#failure-behavior) describes what the agent does with each status.
 
 #### Capture requirements
 
@@ -839,6 +994,8 @@ Otherwise, the helper's native multi-GPU jobfile requirement still applies.
   This override supports test isolation.
 - `SNAPSHOT_CONTROL_TIMEOUT_SECONDS` sets the internal control timeout, defaulting to 10 seconds.
 - `SNAPSHOT_CARRIER_TIMEOUT_SECONDS` sets the internal carrier save/load timeout, defaulting to 3600 seconds.
+- `CUINTERPOSE_COORDINATOR_DEBUG=1` makes the coordinator's errors name the full request of a failed exchange with a participant.
+  By default they name the step, the participant's PID and socket, and the cause.
 
 Each process reads these environment settings from its own environment.
 
@@ -849,7 +1006,9 @@ If a reply is lost, the coordinator cannot determine which driver mutations comp
 It therefore abandons the attempt rather than retrying.
 
 Read-only inspection is different because it leaves the source workload unchanged.
-Once preparation begins, the agent terminates the source workload if preparation fails or a reply is lost.
+Preparation starts with such an inspection, so a preparation that fails before it starts a `BEGIN_CHECKPOINT` exchange with any process has changed nothing either.
+The coordinator then exits with status 3, and the agent fails the capture and leaves the source workload running.
+From the first `BEGIN_CHECKPOINT` exchange on, the agent terminates the source workload if preparation fails, a reply is lost, or a signal ends the coordinator.
 Callers that run the coordinator directly must enforce the same rule.
 
 An application operation can return an ordinary driver error when it has not irreversibly changed tracked state.
@@ -863,7 +1022,8 @@ Restore needs to know which processes shared each allocation and verify that rec
 CuInterpose records that information in two checkpoint files:
 
 - `cuinterpose.state` is versioned MessagePack metadata mapping namespace PIDs to captured allocation, mapping, and multicast records.
-  It contains no allocation contents, persistent driver handles, or socket paths.
+  It contains no allocation contents or socket paths.
+  Its only driver handles are the FABRIC handles recorded before the checkpoint, which restore uses to match each import to the new handle that replaces it.
 - `manifest.yaml` records the PIDs that participate in coordinator operations and both library hashes alongside Snapshot's full list of native CUDA participants.
 
 ```yaml
@@ -921,6 +1081,8 @@ Workloads that make many small direct allocations can still waste substantial me
   They use `0600` permissions within the target container, and the design assumes cooperating processes and trusted privileged Snapshot agents.
 - Host carriers place shared allocation contents in CRIU images.
   Checkpoint storage must protect these contents like other process memory.
+- With `CUINTERPOSE_COORDINATOR_DEBUG=1`, a failed exchange's error can include FABRIC handles.
+  A process on the same NVLink fabric could use them to import the memory they name, so treat that output as sensitive.
 - The installer runs without root privileges, drops capabilities, and uses a read-only root filesystem.
   It leaves workload security contexts unchanged.
 
@@ -1045,7 +1207,7 @@ The packet queued on a virtual shareable FD contains a fixed 24-byte value:
 
 | Bytes | Value |
 | --- | --- |
-| 4 | `CUI\x01` |
+| 4 | `CUI\x02` |
 | 4 | Creator namespace PID, little-endian |
 | 16 | Allocation ID |
 
@@ -1059,7 +1221,7 @@ The virtual memory-IPC handle occupies a 64-byte `CUipcMemHandle`:
 
 | Field | Bytes |
 | --- | --- |
-| ASCII `CUIPC001` | 8 |
+| ASCII `CUIPC002` | 8 |
 | Creator namespace PID | 4 |
 | Allocation ID | 16 |
 | Reserved zeros | 20 |
@@ -1072,7 +1234,7 @@ The handle records the requested size separately from the rounded backing extent
 #### Decoded state example
 
 ```yaml
-version: 1
+version: 2
 body:
   41:
     - allocation:
@@ -1140,6 +1302,11 @@ multicast_binding:
 The offset nested under `source` identifies a location within the member allocation.
 The outer `offset` field identifies the location where that memory is bound within the multicast object.
 Separate `multicast`, `multicast_device`, and `multicast_mapping` records describe the object, attached devices, and virtual mappings.
+
+[FABRIC sharing](#fabric-handles) adds a `fabric_export` record to the creator and a `fabric_import` record to each importer.
+Both hold an allocation reference, the 64-byte handle as MessagePack binary data, and a `kind`, `memory` or `multicast`, which is nil in a `fabric_import` of unknown kind.
+A `begin_checkpoint` request carries `imports`, a list of `{allocation, kind}` that names the creator's kind of each import of unknown kind.
+An operation carries only the arguments of its step, and a process replies with only that step's result: `saved` with its carrier bytes, `loaded` with its carrier bytes and the FABRIC handles that it replaced, `multicast_recreated` with the multicast handles that it replaced, and `completed` for every other step.
 
 ### Further reading
 
