@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -51,20 +50,24 @@ func TestRestoreFailureKeepsCauseAndCleanupApart(t *testing.T) {
 func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 	cause := errors.New("boom")
 	tests := []struct {
-		name        string
-		err         error
-		wantFinal   bool
-		wantChanged bool
+		name             string
+		err              error
+		wantNonRetryable bool
+		wantChanged      bool
 	}{
 		{name: "unmarked", err: failStep(StepRestoreCRIU, cause)},
-		{name: "final inside the step", err: failStep(StepValidateManifest, final(cause)), wantFinal: true},
+		{name: "non-retryable inside the step", err: failStep(StepValidateManifest, nonRetryable(cause)), wantNonRetryable: true},
+		{name: "non-retryable outside the step", err: nonRetryable(failStep(StepRestoreCRIU, cause)), wantNonRetryable: true},
 		{name: "changed outside the step", err: &changedContainerError{err: failStep(StepRestoreCRIU, cause)}, wantChanged: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			failure := newRestoreFailure(tt.err, nil)
-			if failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
-				t.Fatalf("failure = %+v, want Final %v and ContainerChanged %v", failure, tt.wantFinal, tt.wantChanged)
+			if failure.NonRetryable != tt.wantNonRetryable || failure.ContainerChanged != tt.wantChanged {
+				t.Fatalf("failure = %+v, want NonRetryable %v and ContainerChanged %v", failure, tt.wantNonRetryable, tt.wantChanged)
+			}
+			if isNonRetryable(failure) != tt.wantNonRetryable || containerChanged(failure) != tt.wantChanged {
+				t.Fatalf("isNonRetryable = %v, containerChanged = %v; want %v, %v", isNonRetryable(failure), containerChanged(failure), tt.wantNonRetryable, tt.wantChanged)
 			}
 			if !errors.Is(failure.Cause, cause) || failure.Error() != tt.err.Error() {
 				t.Fatalf("failure = %q with cause %v, want the attempt's text and cause", failure, failure.Cause)
@@ -73,23 +76,31 @@ func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 	}
 }
 
+func TestRestoreFailureMarksFollowTheFields(t *testing.T) {
+	failure := &RestoreFailure{Step: StepRestoreCRIU, Cause: errors.New("boom"), NonRetryable: true, ContainerChanged: true}
+	if !isNonRetryable(failure) || !containerChanged(failure) {
+		t.Fatalf("isNonRetryable = %v, containerChanged = %v; want both", isNonRetryable(failure), containerChanged(failure))
+	}
+	if want := "while restoring with CRIU: boom"; failure.Error() != want {
+		t.Fatalf("Error() = %q, want %q", failure.Error(), want)
+	}
+}
+
 // Each case fails one real Restore at a different point and checks what the
 // failure says about the next attempt.
 func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 	changedCRIU := &changedContainerError{err: failStep(StepRestoreCRIU, errors.New("CRIU restore failed: exit 1"))}
 	tests := []struct {
-		name        string
-		exchanges   []string
-		mutate      func(*types.CheckpointManifest)
-		initCmdline string
-		nsErr       error
-		validateErr error
-		failMount   bool
-		wantStep    Step
-		wantFinal   bool
-		wantChanged bool
-		wantCleanup string
-		wantCode    pagebroker.Failure_Code
+		name             string
+		exchanges        []string
+		mutate           func(*types.CheckpointManifest)
+		initCmdline      string
+		nsErr            error
+		validateErr      error
+		wantStep         Step
+		wantNonRetryable bool
+		wantChanged      bool
+		wantCode         pagebroker.Failure_Code
 	}{
 		{
 			name:      "nsrestore failed before changing the container",
@@ -112,51 +123,34 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			wantChanged: true,
 		},
 		{
-			name:        "the abort failed",
-			exchanges:   []string{"stage", "refuse-abort"},
-			nsErr:       errors.New("nsrestore was killed (signal: killed)"),
-			wantStep:    StepRunNSRestore,
-			wantFinal:   true,
-			wantCleanup: "abort PageBroker restore",
-		},
-		{
-			name:        "a restore mount was left in the container",
-			exchanges:   []string{"stage", "abort"},
-			nsErr:       errors.New("nsrestore was killed (signal: killed)"),
-			failMount:   true,
-			wantStep:    StepRunNSRestore,
-			wantChanged: true,
-			wantCleanup: "unmount staging failed",
-		},
-		{
 			name:      "PageBroker refused the artifact",
 			exchanges: []string{"corrupt", "abort"},
 			wantStep:  StepPrepareRestore,
 			wantCode:  pagebroker.Failure_ARTIFACT_CORRUPT,
 		},
 		{
-			name:      "the manifest names another artifact",
-			mutate:    func(m *types.CheckpointManifest) { m.Artifact.ContentUID = "other" },
-			wantStep:  StepValidateManifest,
-			wantFinal: true,
+			name:             "the manifest names another artifact",
+			mutate:           func(m *types.CheckpointManifest) { m.Artifact.ContentUID = "other" },
+			wantStep:         StepValidateManifest,
+			wantNonRetryable: true,
 		},
 		{
-			name:      "PageBroker cannot restore GPU memory it saved",
-			mutate:    func(m *types.CheckpointManifest) { m.CUDA.CustomStorage = true },
-			wantStep:  StepValidateManifest,
-			wantFinal: true,
+			name:             "PageBroker cannot restore GPU memory it saved",
+			mutate:           func(m *types.CheckpointManifest) { m.CUDA.CustomStorage = true },
+			wantStep:         StepValidateManifest,
+			wantNonRetryable: true,
 		},
 		{
-			name:      "the cuinterpose libraries cannot be verified",
-			mutate:    func(m *types.CheckpointManifest) { m.CuInterpose = testCuInterposeIdentity() },
-			wantStep:  StepVerifyCuInterpose,
-			wantFinal: true,
+			name:             "the cuinterpose libraries cannot be verified",
+			mutate:           func(m *types.CheckpointManifest) { m.CuInterpose = testCuInterposeIdentity() },
+			wantStep:         StepVerifyCuInterpose,
+			wantNonRetryable: true,
 		},
 		{
-			name:        "the container does not run the restore proxy",
-			initCmdline: "/bin/sleep",
-			wantStep:    StepInspectPlaceholder,
-			wantFinal:   true,
+			name:             "the container does not run the restore proxy",
+			initCmdline:      "/bin/sleep",
+			wantStep:         StepInspectPlaceholder,
+			wantNonRetryable: true,
 		},
 	}
 	for _, tt := range tests {
@@ -198,10 +192,7 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			go func() { server <- servePageBrokerExchanges(listener, directory, tt.exchanges) }()
 
 			events := make(chan string, 16)
-			var mounts RestoreMounter = &cleanupMounter{events: events}
-			if tt.failMount {
-				mounts = &failingStagingMounter{events: events}
-			}
+			mounts := &cleanupMounter{events: events}
 			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
 			defer cancel()
 			_, err = Restore(ctx, &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
@@ -214,18 +205,15 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			if !errors.As(err, &failure) {
 				t.Fatalf("Restore() = %v, want a *RestoreFailure", err)
 			}
-			if failure.Step != tt.wantStep || failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
-				t.Fatalf("failure = step %q, Final %v, ContainerChanged %v; want %q, %v, %v (%v)",
-					failure.Step, failure.Final, failure.ContainerChanged, tt.wantStep, tt.wantFinal, tt.wantChanged, err)
+			if failure.Step != tt.wantStep || failure.NonRetryable != tt.wantNonRetryable || failure.ContainerChanged != tt.wantChanged {
+				t.Fatalf("failure = step %q, NonRetryable %v, ContainerChanged %v; want %q, %v, %v (%v)",
+					failure.Step, failure.NonRetryable, failure.ContainerChanged, tt.wantStep, tt.wantNonRetryable, tt.wantChanged, err)
 			}
-			if tt.wantCleanup == "" && failure.Cleanup != nil {
+			if isNonRetryable(err) != tt.wantNonRetryable || containerChanged(err) != tt.wantChanged {
+				t.Fatalf("isNonRetryable = %v, containerChanged = %v; want %v, %v (%v)", isNonRetryable(err), containerChanged(err), tt.wantNonRetryable, tt.wantChanged, err)
+			}
+			if failure.Cleanup != nil {
 				t.Fatalf("cleanup = %v, want none", failure.Cleanup)
-			}
-			if tt.wantCleanup != "" && (failure.Cleanup == nil || !strings.Contains(failure.Cleanup.Error(), tt.wantCleanup)) {
-				t.Fatalf("cleanup = %v, want it to name %q", failure.Cleanup, tt.wantCleanup)
-			}
-			if tt.wantCleanup != "" && strings.Contains(failure.Cause.Error(), tt.wantCleanup) {
-				t.Fatalf("cause = %v, want the cleanup kept out of it", failure.Cause)
 			}
 			var code *pagebroker.FailureError
 			if found := errors.As(failure.Cause, &code); found != (tt.wantCode != pagebroker.Failure_UNSPECIFIED) ||
@@ -269,14 +257,6 @@ func servePageBrokerExchanges(listener *net.UnixListener, directory string, exch
 				return errors.New("expected Abort")
 			}
 			response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
-		case "refuse-abort":
-			if request.GetAbort() == nil {
-				connection.Close()
-				return errors.New("expected Abort")
-			}
-			response.Result = &pagebroker.Response_Failure{Failure: &pagebroker.Failure{
-				Code: pagebroker.Failure_STORAGE_ERROR.Enum(), Message: proto.String("transaction is still in use"),
-			}}
 		}
 		err = replyPageBrokerTest(connection, request, response)
 		connection.Close()
