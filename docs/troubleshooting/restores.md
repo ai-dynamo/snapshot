@@ -65,11 +65,12 @@ released members that are still running.
 
 ## A Group Restore Pod Fails After the Agent Restarted
 
-The node agent restarted after it set `nvidia.com/RestoreStarted` and before
-it wrote `restore-complete`. The restore may have run partway, so the agent
-fails the member and never restores into the Pod again. The
-`nvidia.com/Restored` message says so. Retire the replica and create new restore
-Pods. The operator creates the next attempt.
+Check the `nvidia.com/Restored` message. If the agent restarted before it
+wrote `restore-complete`, the restore may have run partway. The agent fails the
+member without restoring into the Pod again. If the marker is present, the
+message can identify a failure in the member's own post-restore action.
+Retire the replica and create new restore Pods. The operator creates the next
+attempt.
 
 A standalone restore of a group member is refused before CRIU with
 `RestoreIncompatible`. The `nvidia.com/Restored` message identifies the group
@@ -156,6 +157,23 @@ kubectl describe pod <restore-pod> -n <ns>
 kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 ```
 
+### building GPU context
+
+The agent builds the mapping PageBroker uses to place checkpointed GPU memory
+on the placeholder's GPUs.
+
+**Likely causes:**
+
+- The placeholder has no visible GPUs
+- The device mapping recorded at checkpoint does not match the devices allocated now
+
+Check `NVIDIA_VISIBLE_DEVICES` and the GPU resource request on the restore pod.
+
+A checkpoint reports the same step when the agent builds the context from the
+source container's CUDA processes and GPUs. Check that the source pod still
+holds its GPU allocation and that its CUDA processes are running; a process
+that exited between the checkpoint request and the dump leaves nothing to map.
+
 ### admitting the pod group
 
 For a member of a pod group, the agent checks that the checkpoint is the
@@ -188,23 +206,6 @@ it restores anything. If it cannot, the member fails the attempt with
 ```bash
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions}'
 ```
-
-### building GPU context
-
-The agent builds the mapping PageBroker uses to place checkpointed GPU memory
-on the placeholder's GPUs.
-
-**Likely causes:**
-
-- The placeholder has no visible GPUs
-- The device mapping recorded at checkpoint does not match the devices allocated now
-
-Check `NVIDIA_VISIBLE_DEVICES` and the GPU resource request on the restore pod.
-
-A checkpoint reports the same step when the agent builds the context from the
-source container's CUDA processes and GPUs. Check that the source pod still
-holds its GPU allocation and that its CUDA processes are running; a process
-that exited between the checkpoint request and the dump leaves nothing to map.
 
 ### mounting agent bundle into placeholder
 

@@ -319,10 +319,12 @@ After release it writes the attempt UID in `restore-complete` under `attempt`.
 The agent reports the member's failure in `nvidia.com/Restored`. If the failure
 has a group reason, the agent also sets `nvidia.com/GroupRestoreFailed`.
 If the attempt failed or the API server confirms it is gone, the agent ends
-each destination on its node that still carries the attempt's claim.
-A destination with a matching release marker keeps running. The same cleanup
-applies to a claimed Pod outside the formed membership. The workload
-controller retires the replica and creates new Pods to retry.
+each unreleased destination it can identify on its node that still carries the
+attempt's claim. The same cleanup applies to a claimed Pod outside the formed
+membership. The agent leaves a destination with a matching release marker
+alone during attempt cleanup. The member's own post-restore action can still
+fail and end it. The workload controller retires the replica and creates new
+Pods to retry.
 
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
