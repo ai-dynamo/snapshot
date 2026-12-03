@@ -12,10 +12,13 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
@@ -220,6 +223,42 @@ func TestPreflightRestoreCrossClusterGateOffIgnoresAMisspelledAnnotation(t *test
 	assert.Nil(t, plan)
 	require.Error(t, err)
 	assert.Equal(t, "SnapshotPending", pendingRestoreReason(t, err))
+}
+
+func TestDiscoverCrossClusterCheckpointRejectsAMisattributedManifest(t *testing.T) {
+	storeRoot := t.TempDir()
+	mainDir := filepath.Join(storeRoot, importedContentUID, "containers", "main")
+	require.NoError(t, os.MkdirAll(mainDir, 0o700))
+	// A manifest in main/ that claims to be sidecar must not be read as a
+	// sidecar artifact: sidecar's directory exists, but carries no manifest.
+	require.NoError(t, types.WriteManifest(mainDir, &types.CheckpointManifest{
+		Artifact: types.ArtifactManifest{ContentUID: importedContentUID, ContainerName: "sidecar"},
+	}))
+	require.NoError(t, os.MkdirAll(filepath.Join(storeRoot, importedContentUID, "containers", "sidecar"), 0o700))
+
+	_, err := discoverCrossClusterCheckpoint(storeRoot)
+	require.ErrorIs(t, err, errCrossClusterCheckpointNotFound)
+}
+
+func TestRestoreRequestCarriesTheDiscoveredArtifactPath(t *testing.T) {
+	pod := restorePod(crossClusterPodAnnotations("imported-snapshot"))
+	w := makeTestController(t, pod)
+	path := writeImportedContainer(t, w.config.Storage.BasePath, importedContentUID, "main")
+	var captured *executor.RestoreRequest
+	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+		captured = &req
+		return executor.RestoreResult{}, nil
+	}
+
+	requeue := w.reconcileRestorePod(context.Background(), pod)
+
+	assert.False(t, requeue)
+	require.NotNil(t, captured, "the restore must run, not stop at preflight")
+	// Replay must open the directory discovery accepted: a direct-layout
+	// import does not exist at the path the executor would derive itself.
+	assert.Equal(t, path, captured.ArtifactPath)
+	assert.Equal(t, importedContentUID, captured.ContentUID)
+	assert.Equal(t, "main", captured.ArtifactContainerName)
 }
 
 func TestRestoreDestinationsCrossClusterUsesTheManifest(t *testing.T) {

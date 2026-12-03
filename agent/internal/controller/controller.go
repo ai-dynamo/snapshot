@@ -1404,6 +1404,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 	req := executor.RestoreRequest{
 		ContentUID:                  op.artifact.ContentUID,
 		BasePath:                    op.artifact.BasePath,
+		ArtifactPath:                op.artifact.Path,
 		ContainerID:                 op.containerID,
 		StartedAt:                   op.startedAt,
 		PodName:                     op.pod.Name,

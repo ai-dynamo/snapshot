@@ -145,6 +145,13 @@ func discoverCrossClusterCheckpoint(storeRoot string) (*crossClusterCheckpoint, 
 			if err != nil {
 				continue
 			}
+			// The manifest must name the directory it was found in: a
+			// containers/main/manifest.yaml claiming "sidecar" would
+			// otherwise be read as a sidecar artifact and could select the
+			// wrong container.
+			if strings.TrimSpace(manifest.Artifact.ContainerName) != entry.Name() {
+				continue
+			}
 			artifactDir := importedArtifactDir(contentRoot,
 				strings.TrimSpace(manifest.Artifact.ContentUID),
 				strings.TrimSpace(manifest.Artifact.ContainerName))
