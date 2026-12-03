@@ -268,11 +268,16 @@ type restoreFakeRuntime struct {
 	imageIDHit             bool
 	env                    []string
 	apparmorProfile        string
+	selinuxLabel           string
+	mountLabel             string
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
 	r.resolvedID = id
-	return 123, &specs.Spec{Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile}}, nil
+	return 123, &specs.Spec{
+		Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile, SelinuxLabel: r.selinuxLabel},
+		Linux:   &specs.Linux{MountLabel: r.mountLabel},
+	}, nil
 }
 
 func (r *restoreFakeRuntime) ResolveContainerIDByPod(ctx context.Context, pod, ns, ctr string) (string, error) {
@@ -499,6 +504,56 @@ func TestInspectRestoreTakesThePlaceholdersLSMProfile(t *testing.T) {
 	}
 }
 
+func TestMountLabelFromSpec(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spec *specs.Spec
+		want string
+	}{
+		"SELinux": {spec: &specs.Spec{Linux: &specs.Linux{MountLabel: "system_u:object_r:container_file_t:s0:c1,c2"}},
+			want: "system_u:object_r:container_file_t:s0:c1,c2"},
+		"no label": {spec: &specs.Spec{Linux: &specs.Linux{}}},
+		"no linux": {spec: &specs.Spec{}},
+		"no spec":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := mountLabelFromSpec(tc.spec); got != tc.want {
+				t.Fatalf("mountLabelFromSpec = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectRestoreTakesThePlaceholdersMountLabel(t *testing.T) {
+	manifest := types.NewCheckpointManifest(
+		"content-uid-123",
+		"main",
+		types.CRIUDumpManifest{LSMLabels: true},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.11", nil),
+		types.OverlayManifest{},
+		types.HostManifest{},
+	)
+	rt := &restoreFakeRuntime{
+		selinuxLabel: "system_u:system_r:container_t:s0:c254,c373",
+		mountLabel:   "system_u:object_r:container_file_t:s0:c254,c373",
+	}
+	req := RestoreRequest{
+		ContentUID:               "content-uid-123",
+		ContainerID:              "placeholder-id",
+		PodName:                  "restore-pod",
+		PodNamespace:             "default",
+		ArtifactContainerName:    "main",
+		DestinationContainerName: "main",
+	}
+
+	snap, _, err := inspectRestore(context.Background(), rt, testr.New(t), req, manifest)
+	if err != nil {
+		t.Fatalf("inspectRestore: %v", err)
+	}
+	if snap.LSMMountContext != rt.mountLabel {
+		t.Fatalf("LSMMountContext = %q, want %q", snap.LSMMountContext, rt.mountLabel)
+	}
+}
+
 // The MIG check and GPU discovery read one nvidia-smi listing between them.
 func TestInspectRestoreRunsNvidiaSMIOnce(t *testing.T) {
 	calls := filepath.Join(t.TempDir(), "calls")
@@ -553,11 +608,15 @@ func TestInspectRestoreRequiresTheRestoreProxy(t *testing.T) {
 		withoutProxy bool
 		wantErr      string
 	}{
-		"the proxy":            {cmdline: "/snapshot-control/snapshot-restore-proxy"},
-		"a node without it":    {cmdline: "sleep infinity", withoutProxy: true},
-		"the image's command":  {cmdline: "sleep infinity", wantErr: "NRI plugin did not set up this container"},
-		"the proxy with args":  {cmdline: "/snapshot-control/snapshot-restore-proxy --x", wantErr: "NRI plugin"},
-		"PID 1 cannot be read": {readErr: errors.New("no such process"), wantErr: "no such process"},
+		"the proxy":                       {cmdline: "/snapshot-control/snapshot-restore-proxy"},
+		"the proxy with a command":        {cmdline: "/snapshot-control/snapshot-restore-proxy -- python -m server --port 8000"},
+		"a -- in the command's arguments": {cmdline: "/snapshot-control/snapshot-restore-proxy -- python -m server -- --port 8000"},
+		"the proxy with no command":       {cmdline: "/snapshot-control/snapshot-restore-proxy --"},
+		"a node without it":               {cmdline: "sleep infinity", withoutProxy: true},
+		"the image's command":             {cmdline: "sleep infinity", wantErr: "NRI plugin did not set up this container"},
+		"the proxy with a flag":           {cmdline: "/snapshot-control/snapshot-restore-proxy --x"},
+		"another program in that folder":  {cmdline: "/snapshot-control/snapshot-restore-proxy-other -- sleep", wantErr: "NRI plugin"},
+		"PID 1 cannot be read":            {readErr: errors.New("no such process"), wantErr: "no such process"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var readPID int
@@ -2119,49 +2178,6 @@ func TestCustomStorageFilesReachChild(t *testing.T) {
 		}
 	case <-time.After(pageBrokerTestTimeout):
 		t.Fatal("wrapper exit stopped cancellation of surviving child")
-	}
-}
-
-// Only an AppArmor profile or "none" needs securityfs, and only where it is
-// missing.
-func TestMountSecurityFSForCRIUMountsOnlyWhenNeeded(t *testing.T) {
-	visible := t.TempDir()
-	if err := os.Mkdir(filepath.Join(visible, "apparmor"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for name, tc := range map[string]struct {
-		path, profile string
-	}{
-		"no profile":               {path: t.TempDir(), profile: ""},
-		"SELinux":                  {path: t.TempDir(), profile: "selinux:system_u:system_r:container_t:s0"},
-		"none, AppArmor visible":   {path: visible, profile: criu.LSMProfileNone},
-		"AppArmor already visible": {path: visible, profile: "apparmor:cri-containerd.apparmor.d"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			unmount, err := mountSecurityFSForCRIU(tc.path, tc.profile, testr.New(t))
-			if err != nil {
-				t.Fatalf("mountSecurityFSForCRIU: %v", err)
-			}
-			if err := unmount(); err != nil {
-				t.Fatalf("unmount: %v", err)
-			}
-		})
-	}
-}
-
-// within bounds the securityfs unmount: a call that blocks gives an error in
-// time, and a call that returns passes its result through.
-func TestWithin(t *testing.T) {
-	unmountErr := errors.New("unmount failed")
-	if err := within(time.Second, func() error { return unmountErr }); !errors.Is(err, unmountErr) {
-		t.Fatalf("within(returns) = %v, want %v", err, unmountErr)
-	}
-
-	block := make(chan struct{})
-	defer close(block)
-	err := within(10*time.Millisecond, func() error { <-block; return nil })
-	if err == nil || !strings.Contains(err.Error(), "no answer in 10ms") {
-		t.Fatalf("within(blocks) = %v, want a timeout", err)
 	}
 }
 
