@@ -839,7 +839,9 @@ Each set is checked on its own, so sets of members that share no memory with eac
 The legacy clique ID says nothing of multicast.
 So within that set, the GPUs of each subset of members that shared a multicast object, directly or through others, must also have a `Multicast Pointer` clique in common, or the attempt ends with `Refused`.
 A GPU that lists no `Multicast Pointer` clique, as in an NVLink partition with no multicast teams, has none in common.
-If the cliques by type of one of those GPUs were not reported, the subset passes on the legacy clique ID alone, and the agent logs that it could not check the multicast cliques.
+A GPU whose cliques by type were not reported is left out of that comparison.
+The GPUs of the subset that did report must still have a `Multicast Pointer` clique in common, and one reported GPU that lists none is enough to refuse, since no clique of the others could change that.
+If they do, and the cliques by type of at least one GPU of the subset were not reported, the subset passes on the legacy clique ID alone, and the agent logs that it could not check the multicast cliques.
 A member that shared no FABRIC memory publishes no fabric and is not checked.
 The check catches placement mistakes, but it does not promise that every later import succeeds.
 

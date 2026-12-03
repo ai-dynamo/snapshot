@@ -81,8 +81,9 @@ restore Pods as it does for the source Pods: a restored process exports its
 memory again and its importers import it again. Give the restore Pods of
 members that share FABRIC memory, directly or through other members, the same
 channel, the way the source Pods got theirs, for example a ComputeDomain
-channel claim with the NVIDIA DRA driver. Members that share no memory with
-each other may use different channels. Snapshot does not check channels at
+channel claim with the NVIDIA DRA driver. Sets of members that share no memory
+with each other, directly or through other members, may use different
+channels. Snapshot does not check channels at
 admission. With different channels, CUDA refuses the import, for which its
 documentation names `CUDA_ERROR_NOT_PERMITTED`, and the restore fails.
 
@@ -95,7 +96,9 @@ multicast clique, so their NVLink partition needs multicast teams.
 Otherwise the restore is refused at
 [admitting the pod group](../troubleshooting/restores.md#admitting-the-pod-group).
 The agent can check the multicast clique only where the node's `nvidia-smi` is
-v615 or newer. With an older one it checks the first rule alone.
+v615 or newer. The GPUs of a node with an older one are left out of that
+check, so a placement that puts them outside the others' multicast clique
+passes admission and fails later in the restore.
 For how FABRIC sharing is checkpointed and restored, see
 [Multi-GPU support](../design/multi-gpu/README.md#fabric-handles).
 
