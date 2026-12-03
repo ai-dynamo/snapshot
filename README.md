@@ -98,7 +98,7 @@ Before installing Snapshot, make sure the following are in place:
 - A Kubernetes cluster with NVIDIA GPU nodes running Linux kernel 5.13 or newer
 - containerd or CRI-O as the container runtime
 - [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer, with MIG disabled
-- NVIDIA kernel-mode driver 580 or newer
+- NVIDIA kernel-mode driver 580 or newer (595 or newer on GB10 / DGX Spark)
 - A shared snapshot store: an RWX storage class or an S3 bucket — see [Configure Storage](docs/operate/configure-storage.md)
 - The [Helm](https://helm.sh/docs/intro/install) CLI
 - A cluster that permits privileged pods for the node agent (see [Allow the Privileged Node Agent](docs/get-started/installation.md#allow-the-privileged-node-agent))
