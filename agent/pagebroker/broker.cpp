@@ -127,13 +127,13 @@ AbortSucceeded(const Request& request)
 }
 
 const StorageBackend&
-ValidateRestoreSource(const StorageBackend& source)
+ValidateStagedRestore(const StagedRestoreRequest& request)
 {
-  if (source.kind_case() == StorageBackend::KIND_NOT_SET)
+  if (!request.has_source() || request.source().kind_case() == StorageBackend::KIND_NOT_SET)
     throw std::invalid_argument("restore source is required");
-  if (!source.has_filesystem())
+  if (!request.source().has_filesystem())
     throw std::invalid_argument("restore source must be filesystem storage");
-  return source;
+  return request.source();
 }
 
 void
@@ -144,13 +144,13 @@ ValidateArtifactMetadata(const GetArtifactMetadataRequest& request)
 }
 
 const StorageBackend&
-ValidateCheckpointDestination(const StorageBackend& destination)
+ValidateStagedCheckpoint(const PrepareStagedCheckpointRequest& request)
 {
-  if (destination.kind_case() == StorageBackend::KIND_NOT_SET)
+  if (!request.has_destination() || request.destination().kind_case() == StorageBackend::KIND_NOT_SET)
     throw std::invalid_argument("checkpoint destination is required");
-  if (!destination.has_filesystem())
+  if (!request.destination().has_filesystem())
     throw std::invalid_argument("checkpoint destination must be filesystem storage");
-  return destination;
+  return request.destination();
 }
 
 bool
@@ -640,9 +640,11 @@ Broker::DirectRestore(const Request& request)
       return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
     return StageRestore(request, source, engine, &input.artifact());
   }
-  const auto& source = ValidateRestoreSource(input.source());
+  if (!input.source().has_filesystem())
+    throw std::invalid_argument(input.source().kind_case() == StorageBackend::KIND_NOT_SET
+        ? "restore source is required" : "restore source must be filesystem storage");
   const auto& engine = Engine(input.io_engine());
-  return StageRestore(request, source, engine);
+  return StageRestore(request, input.source(), engine);
 }
 
 Response
@@ -661,7 +663,7 @@ Broker::Restore(const Request& request)
     engine.ValidateArtifact(operation.artifact());
     return StageRestore(request, {}, engine, &operation.artifact());
   }
-  const auto& source = ValidateRestoreSource(operation.source());
+  const auto& source = ValidateStagedRestore(operation);
   const auto& engine = Engine(operation.io_engine());
   return StageRestore(request, source, engine);
 }
@@ -758,7 +760,7 @@ Broker::PrepareCheckpoint(const Request& request)
     const auto artifact = engine.ResolveArtifactTarget(operation.target());
     return StageCheckpoint(request, {}, engine, &artifact);
   }
-  const auto& destination = ValidateCheckpointDestination(operation.destination());
+  const auto& destination = ValidateStagedCheckpoint(operation);
   const auto& engine = Engine(operation.io_engine());
   return StageCheckpoint(request, destination, engine);
 }
@@ -953,9 +955,11 @@ Response
 Broker::PrepareDirectCheckpoint(const Request& request)
 {
   const auto& input = request.prepare_direct_checkpoint();
-  const auto& destination = ValidateCheckpointDestination(input.destination());
+  if (!input.destination().has_filesystem())
+    throw std::invalid_argument(input.destination().kind_case() == StorageBackend::KIND_NOT_SET
+        ? "checkpoint destination is required" : "checkpoint destination must be filesystem storage");
   const auto& engine = Engine(input.io_engine());
-  return StageCheckpoint(request, destination, engine);
+  return StageCheckpoint(request, input.destination(), engine);
 }
 
 Response
