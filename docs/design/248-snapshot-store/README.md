@@ -59,11 +59,11 @@ definition (CRD).
 
 - Register more than one snapshot store in a cluster, on a PersistentVolumeClaim
   (PVC) or on S3-compatible storage. An administrator can add an S3 store
-  without a restart of Snapshot when the store's addressing mode and
-  certificate authority (CA) bundle match the ones PageBroker started with. The
-  operator refuses a store that differs until PageBroker can restore per store,
-  which is follow-up work. A PVC store needs three steps first: mount its claim
-  on the operator and on the agents, run a Helm upgrade, and restart.
+  without a restart of Snapshot when the store's certificate authority (CA)
+  bundle matches the one PageBroker started with. The operator refuses a store
+  that differs until PageBroker can restore per store, which is follow-up work.
+  A PVC store needs three steps first: mount its claim on the operator and on
+  the agents, run a Helm upgrade, and restart.
 - Let a `PodSnapshot` or `SnapshotJob` select a store by name. A request that
   names no store uses the installation's default store.
 - Bind each `PodSnapshotContent` to one store when the content is created, and
@@ -118,7 +118,7 @@ the `storeID` and refuses a location that another store in the cluster already
 holds. The operator then runs the access check: it writes, reads, lists, and
 deletes a test object at the location. When the check passes, the operator
 sets the `Ready` condition. Every store, Ready or not, is validated again when
-its Secret or ConfigMap changes, and at a fixed interval. A Ready store whose
+its Secret or ConfigMap changes, and every 10 minutes. A Ready store whose
 credentials are revoked therefore changes to `Ready=False` and stops taking
 new bindings. A store that is not Ready also retries with a backoff.
 
@@ -154,13 +154,14 @@ binding. See [Default store](#default-store).
 - Two teams share a cluster. Team A trains large models and owns an
   S3-compatible store in the same data center as its GPUs. That store has more
   bandwidth than the cluster's default store, so team A's checkpoints upload
-  faster, and its restores do not compete with other teams' traffic. Team B
-  runs small jobs and is satisfied with the default store. The administrator
-  creates a `fast-s3` store with team A's bucket and credentials. Team A's
-  `SnapshotJob` sets `snapshotStoreName: fast-s3`. Team B's jobs set nothing
-  and use the default store. Each team restores from the store it checkpointed
-  to. Any namespace can name `fast-s3`. Convention, not RBAC, keeps team B off
-  that store; see [Security](#security).
+  faster, and its restores do not compete with other teams' traffic. Team B runs
+  small jobs and is satisfied with the default store. The administrator creates
+  a `fast-s3` store with team A's bucket and credentials. The store uses the
+  same CA bundle as the default store. Team A's `SnapshotJob` sets
+  `snapshotStoreName: fast-s3`. Team B's jobs set nothing and use the default
+  store. Each team restores from the store it checkpointed to. The `fast-s3`
+  store lists only `team-a` in `allowedNamespaces`, so team B cannot use it; see
+  [Security](#security).
 - A platform team retires an old bucket. The team creates a store for the new
   bucket, points `storage.defaultStoreName` at the new store, and upgrades.
   New snapshots go to the new bucket. Old snapshots stay readable where they
@@ -177,7 +178,7 @@ binding. See [Default store](#default-store).
 | --- | --- | --- |
 | PVC not mounted | A PVC store names a claim that the agents cannot see. Checkpoints fail on every node. | The operator sets the store to `Ready=False` with reason `ClaimNotMounted` when the claim is neither the default claim at `/checkpoints` nor in its own `--pvc-claim-names` list. The list names the claims, besides the default claim, that are mounted on the operator and on the agents. To add a claim, the administrator changes that list and the mounts, which restarts both components; see [Configuration](#configuration). This is a documented limitation for this iteration. |
 | Agent without the claim | The store is `Ready`, because the operator's list has the claim, but one agent does not have the claim. That agent still runs the previous pod spec during a rolling upgrade, or the claim is missing on its node. | The agent maps `claimName` to a mount path from its own `config.yaml`. Before any I/O, the agent checks that the path is a mount point and not only an existing directory. The directory of a listed claim can exist with nothing mounted on it, because Kubernetes creates the directory inside the shared default claim when another pod mounts the claim there. A claim that the agent cannot map, or a path that is not a mount point, fails the operation with `StoreUnavailable`. Nothing is retried against another store. When the retry is implemented, the agent retries `StoreUnavailable`, and the operation succeeds when the node's agent has the mount. Until then, the operation fails and needs a new attempt. |
-| Listed claim cannot mount | A pod starts only when all its volumes mount. A listed claim that cannot mount keeps a restarted operator or agent pod from starting. That stops snapshots on every store that the pod serves, not only on the broken store. | Three things limit the damage. A claim that does not exist or is not bound is refused before any pod restarts; see [Configuration](#configuration). The agent DaemonSet replaces one pod at a time and stops at the first pod that cannot start, so the other nodes and the running operator continue to work. Kubernetes does not remove a claim while a pod mounts it. One case remains: the storage behind a working claim fails, and a pod then restarts. To recover, the administrator removes the claim from `storage.pvc.claimNames` and upgrades. The claim's stores change to `Ready=False` with `ClaimNotMounted`. Isolation per claim is out of scope for this iteration. |
+| Listed claim cannot mount | A pod starts only when all its volumes mount. A listed claim that cannot mount keeps a restarted operator or agent pod from starting. That stops snapshots on every store that the pod serves, not only on the broken store. | Three things limit the damage. A claim that does not exist or is not bound is refused before any pod restarts; see [Configuration](#configuration). The agent DaemonSet replaces one pod at a time and stops at the first pod that cannot start, so the other nodes and the running operator continue to work. Kubernetes does not remove a claim while a pod mounts it. One case remains: the storage behind a working claim fails, and a pod then restarts. To recover, the administrator removes the claim from `storage.pvc.claimNames` and upgrades. The claim's stores change to `Ready=False` with `ClaimNotMounted`. Isolation per claim is out of scope for this iteration. The default claim also holds the mount points of the listed claims, so a default claim that is full or read-only keeps a restarting pod from starting. Each listed claim also adds a volume on every node, so the volume limit of the storage driver per node bounds the number of claims. |
 | Store edited after binding | The location fields change. Content bound to the old `storeID` reads or deletes in the wrong place. Or `reclaimPolicy` changes, and existing content loses data that it was meant to keep. | Location fields are immutable through Common Expression Language (CEL) rules, and the policy is frozen on the content at binding. Credentials and TLS settings stay editable, because they are not identity inputs. The agent and the maintenance code compare the store's `status.storeID` with the content's binding before any I/O, and refuse a mismatch. |
 | Store deleted under content | Content loses the only description of where its snapshots are. | The protection finalizer holds the store. A terminating store still resolves for existing content. If an administrator removes the finalizer by force, the content gets the existing `StoreInactive` handling from SNEP-237. |
 | Secret missing or revoked | The Secret of an S3 store is deleted, or rotated to an invalid key. | The store changes to `Ready=False` with reason `CredentialsUnavailable`, and new bindings stop. In-flight operations fail with the existing credential errors. Nothing is deleted on an access error. |
@@ -189,8 +190,8 @@ binding. See [Default store](#default-store).
 | Rollback with retained data | The previous release ignores `reclaimPolicy` and `.retained`. After a rollback, its sweep deletes retained directories in the store that `storage.*` names, and the deletion of a `Retain` content deletes its data. | The new release cannot prevent this. The rollback procedure tells the administrator to copy retained data out of that store first. The previous operator does not reach the locations of other stores. |
 | Nested stores | The location of one store is a parent of the location of another store, in this cluster or in another cluster. | Nesting is allowed, because each store keeps its snapshots under its own `artifacts/` directory. A sweep looks only there and deletes only orphans named by a UUID. A content deletion removes only the handles recorded on that content. The operator refuses a store whose location lies inside the `artifacts/` directory of an older store; see [Store uniqueness](#store-uniqueness). |
 | Old agent, new store | During a rolling upgrade, an agent from before this proposal receives content bound to a non-default store. | The agent passes its startup store to PageBroker. That store's `storeID` does not match the content, so PageBroker returns `STORE_MISMATCH`, and the checkpoint fails before any I/O. That agent treats the failure as final: the `PodSnapshot` fails with `BrokerRejected` and is not retried. The snapshot needs a new attempt after the node is upgraded. Create non-default stores only after every node runs the new agent. |
-| Restore from several S3 stores | The native restore engine holds one session per PageBroker process. A session is fixed to one endpoint, one region, and one set of credentials. The engine reads its CA bundle and addressing mode once, at start. | Restores whose stores share the endpoint, the region, and the credentials run in parallel. A restore that differs in any of the three waits until the other restores drain. PageBroker then replaces the session. A long restore delays the other restores, and a waiting transaction can expire. An S3 store whose CA bundle or addressing mode differs from PageBroker's startup settings cannot restore. The operator therefore refuses such a store with `RestoreSettingsMismatch`, instead of letting checkpoints succeed and restores fail. Parallel restore across sessions is follow-up work; see [Agent and PageBroker](#agent-and-pagebroker). |
-| Any namespace may use a store | A store is cluster-scoped, and any `PodSnapshot` can name it. A team's store is therefore not reserved for that team. Another namespace can checkpoint into the store and restore from it. | This is intended for this release. A store is usable by every namespace, like a `StorageClass`, and RBAC on naming a store is a non-goal. Workloads never see the store's credentials. An optional namespace allow-list on the store can be added later without a breaking API change. |
+| Restore from several S3 stores | The native restore engine holds one session per PageBroker process. A session is fixed to one endpoint, one region, one set of credentials, and one addressing mode. The engine reads its CA bundle once, at start. | Restores whose stores share the endpoint, the region, the credentials, and the addressing mode run in parallel. A restore that differs in any of the four waits until the other restores drain. PageBroker then replaces the session. A long restore delays the other restores, and a waiting transaction can expire. An S3 store whose CA bundle differs from PageBroker's startup bundle cannot restore. The operator therefore refuses such a store with `RestoreSettingsMismatch`, instead of letting checkpoints succeed and restores fail. Parallel restore across sessions is follow-up work; see [Agent and PageBroker](#agent-and-pagebroker). |
+| Any namespace may use a store | A store is cluster-scoped, and by default any `PodSnapshot` can name it. A team's store is therefore not reserved for that team, and another namespace can checkpoint into it and restore from it. | A store has an optional `allowedNamespaces` field. When it is absent, every namespace can use the store. With `from: List`, only the listed namespaces can bind to it, and an empty list allows none. The operator checks it when it binds a `PodSnapshot` and when it resolves a `SnapshotJob`. Content that is already bound keeps working, because the binding is frozen. Workloads never see the store's credentials. RBAC on naming a store is a non-goal. |
 | Default misconfigured | `storage.defaultStoreName` names a store that does not exist, is not Ready, or is being deleted. Unnamed `PodSnapshot`s fail. | The default is one configured name, so two defaults cannot exist. An unnamed `PodSnapshot` fails with the same reasons as a named one, and retries until the store is usable. The operator reports a missing default at start, and a Warning event flags a terminating default; see [Default store](#default-store). |
 
 ## Design Details
@@ -204,9 +205,9 @@ one store block is set, `pvc` or `s3`, and the set block names the kind of
 store. The location fields of the block are the `storeID` inputs defined in
 `../../../api/storage`. They are immutable through CEL transition rules, and a
 store cannot move from one block to the other. The `reclaimPolicy` field, the
-credentials, and the TLS settings stay editable. An edit to `reclaimPolicy`
-applies to content bound after the edit. A store name has at most 63
-characters, because the name is used as a label value.
+`allowedNamespaces` list, the credentials, and the TLS settings stay editable.
+An edit to `reclaimPolicy` applies to content bound after the edit. A store name
+has at most 63 characters, because the name is used as a label value.
 
 ```go
 // +kubebuilder:resource:scope=Cluster
@@ -225,8 +226,21 @@ type SnapshotStoreSpec struct {
     // +kubebuilder:default=Delete
     ReclaimPolicy ReclaimPolicy `json:"reclaimPolicy,omitempty"`
     PVC *PVCStoreSpec `json:"pvc,omitempty"`
-    S3  *S3StoreSpec  `json:"s3,omitempty"`
+        S3  *S3StoreSpec  `json:"s3,omitempty"`
+    // Absent: every namespace can use the store.
+    AllowedNamespaces *AllowedNamespaces `json:"allowedNamespaces,omitempty"`
 }
+
+// +kubebuilder:validation:XValidation:rule="self.from == 'List' || !has(self.names)",message="names is allowed only with from: List"
+type AllowedNamespaces struct {
+    // +kubebuilder:validation:Enum=All;List
+    From string `json:"from"`
+    // +kubebuilder:validation:MaxItems=64
+    // +kubebuilder:validation:items:MaxLength=63
+    // +kubebuilder:validation:items:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+    Names []string `json:"names,omitempty"`
+}
+
 
 // A claim in the namespace Snapshot is installed in. It must be mounted into
 // the operator and every node agent.
@@ -248,7 +262,6 @@ type PVCStoreSpec struct {
 // so an update that drops the empty field is not taken for a location change.
 // +kubebuilder:validation:XValidation:rule="self.endpoint == oldSelf.endpoint && self.region == oldSelf.region && self.bucket == oldSelf.bucket && self.?prefix.orValue('') == oldSelf.?prefix.orValue('')",message="endpoint, region, bucket and prefix are immutable"
 // +kubebuilder:validation:XValidation:rule="!has(self.prefix) || !self.prefix.split('/').exists(p, p == '.' || p == '..')",message="prefix must not contain a . or .. segment"
-// +kubebuilder:validation:XValidation:rule="!has(self.prefix) || self.prefix == self.prefix.trim()",message="prefix must not start or end with whitespace"
 // +kubebuilder:validation:XValidation:rule="self.?allowHTTP.orValue(false) || !self.endpoint.startsWith('http://')",message="allowHTTP is required for an http:// endpoint"
 type S3StoreSpec struct {
     // An absolute http(s) URL with no path, query, fragment or userinfo. The
@@ -264,9 +277,10 @@ type S3StoreSpec struct {
     // +kubebuilder:validation:MaxLength=63
     // +kubebuilder:validation:Pattern=`^[a-z0-9][a-z0-9.-]*[a-z0-9]$`
     Bucket string `json:"bucket"`
-    // A relative key prefix; empty is the bucket root.
-    // +kubebuilder:validation:MaxLength=1024
-    // +kubebuilder:validation:Pattern=`^([^/\\\x00-\x1f\x7f-\x9f]+(/[^/\\\x00-\x1f\x7f-\x9f]+)*)?$`
+    // A relative key prefix; empty is the bucket root. Visible ASCII, with
+    // no backslash.
+    // +kubebuilder:validation:MaxLength=384
+    // +kubebuilder:validation:Pattern=`^([!-.0-\[\]-~]+(/[!-.0-\[\]-~]+)*)?$`
     Prefix string `json:"prefix,omitempty"`
     // A Secret in the Snapshot namespace holding a shared-credentials file.
     // Omitted: workload identity is used.
@@ -321,6 +335,13 @@ the operator's storage configuration file stays `basePath` until PageBroker
 reads the new name. The digest hashes the value and not the key, so
 `storeID` does not change.
 
+`allowedNamespaces` limits who may bind to the store. Absent means every
+namespace, and `from: All` says so explicitly. With `from: List`, only the
+namespaces in `names` can use the store, and an absent or empty `names` allows
+none, so removing the last name never opens the store. An edit applies to later
+bindings. Content that is already bound keeps its binding, and restore,
+deletion, and sweeps do not read the list.
+
 `Ready` carries the reasons `ClaimNotMounted`, `CredentialsUnavailable`,
 `DuplicateStore`, `InvalidLocation`, `RestoreSettingsMismatch`,
 `StoreTerminating`, and `StoreUnreachable`.
@@ -368,34 +389,39 @@ type CheckpointStorageBinding struct {
 1. The `SnapshotJob` reconciler resolves the store of the template before it
    starts the source Pod. A long run is therefore not spent on a snapshot that
    cannot be bound. A terminating store sets `InvalidSpec`, which is terminal,
-   because that store does not come back. A missing store or a store that is
-   not Ready is a wait: the job reports `StoreNotFound` or `StoreNotReady`,
-   starts no pod, and continues when the store appears or becomes Ready. A
-   store and a job that are applied together therefore succeed in either
-   order.
+   because that store does not come back. A missing store or a store that is not
+   Ready is a wait: the job reports `StoreNotFound` or `StoreNotReady`, starts
+   no pod, and a namespace that `allowedNamespaces` does not admit is a wait
+   with `NamespaceNotAllowed`; the job and continues when the store appears or
+   becomes Ready. A store and a job that are applied together therefore succeed
+   in either order.
 2. The `PodSnapshot` reconciler reads `spec.snapshotStoreName`. When the field
    is empty, the reconciler reads the default store name from the operator's
    configuration.
-3. At binding, the reconciler requires `Ready=True` and no deletion timestamp.
-   Otherwise, the reconciler sets `Ready=False` on the `PodSnapshot` with
-   `StoreNotFound`, `StoreNotReady`, or `StoreTerminating`, and requeues. A
-   watch on `SnapshotStore` picks up later changes. This check is the
-   authority: the job check is early, and this check is where the `storeID`
-   is frozen.
+3. At binding, the reconciler requires `Ready=True`, no deletion timestamp, and
+   a namespace that `allowedNamespaces` admits. Otherwise, the reconciler sets
+   `Ready=False` on the `PodSnapshot` with `StoreNotFound`, `StoreNotReady`,
+   `StoreTerminating`, or `NamespaceNotAllowed`, and requeues. A watch on
+   `SnapshotStore` picks up later changes. This check is the authority: the job
+   check is early, and this check is where the `storeID` is frozen.
 4. The reconciler creates the `PodSnapshotContent` with `spec.storage.storeID`,
    `snapshotStoreName`, and `reclaimPolicy`, and labels it
    `nvidia.com/snapshot-store=<name>`. The reconciler then reads the store again
    from the API server. If the store is terminating or gone, the reconciler
-   deletes the new content and fails the snapshot with `StoreTerminating`. If
-   the store has another `status.storeID` than the one frozen at step 3, because
-   a new store took the name, the reconciler deletes the content in the same way
-   and fails the snapshot with `StoreNotFound`. That content holds no data, so
-   its deletion does not need the `storeID` match that other deletions need. If
-   the store is gone, no store finalizer waits on the content, so the deletion
-   completes. If the reconciler stops after it creates the content, or the read
-   or the delete fails, the next reconcile of the `PodSnapshot` repeats this
-   read. It deletes content that it created against a store that is gone or
-   terminating.
+   deletes the new content, sets the same condition as step 3,
+   `StoreTerminating` or `StoreNotFound`, and requeues. If the store has another
+   `status.storeID` than the one frozen at step 3, because a new store took the
+   name, the reconciler deletes the content in the same way and sets
+   `StoreNotFound`. That content holds no data, so its deletion does not need
+   the `storeID` match that other deletions need. Its cleanup finalizer is
+   dropped by delete-content without resolving the store, because the content
+   records no handles. This re-read runs only for content on which capture has
+   not started. A later reconcile of a `PodSnapshot` whose capture has started
+   or finished never reads the store for this purpose and never deletes its
+   content, so a terminating store, which still serves existing content, does
+   not remove bound content. If the reconciler stops after it creates the
+   content, or the read or the delete fails, the next reconcile repeats this
+   read while capture has not started.
 5. The store reconciler removes the `nvidia.com/snapshotstore-protection`
    finalizer only when two conditions hold: the store is terminating, and no
    content references the store. Content references a store when it names the
@@ -447,16 +473,17 @@ the snapshots of another store. Between clusters, a location can be shared.
   mounted; see [Agent and PageBroker](#agent-and-pagebroker). The API also
   rejects a `..` segment, as the store identity code already does, so a
   `subPath` cannot leave its claim. A `prefix` or `subPath` has one spelling:
-  the API rejects a leading or trailing `/`, a `//`, a `.` segment, leading or
-  trailing whitespace, a backslash, and a control character. The identity code
-  rejects the last three too, so a value that could never be Ready is refused
-  at creation.
+  the API rejects a leading or trailing `/`, a `//`, and a `.` segment. A
+  `prefix` is visible ASCII without a backslash. The identity code and
+  PageBroker reject the same characters, so a value that could never be Ready is
+  refused at creation.
 - **Characters in a `subPath`.** Each part of a `subPath` has only letters,
-  digits, `_`, `-`, and `.`. These are the characters that the privileged
-  mount helper accepts in a path, and a direct restore mounts a directory
-  below the `subPath`. A space, other punctuation, and a non-ASCII letter are
-  rejected. A `prefix` keeps the wider rule above, because a prefix is never
-  mounted and existing buckets use such characters.
+  digits, `_`, `-`, and `.`. These are the characters that the privileged mount
+  helper accepts in a path, and a direct restore mounts a directory below the
+  `subPath`. A space, other punctuation, and a non-ASCII letter are rejected. A
+  `prefix` is visible ASCII (0x21 to 0x7E, so no space) without a backslash, at
+  most 384 bytes, which is the rule of PageBroker. A space or a non-ASCII letter
+  in a `prefix` is rejected too.
 - **Nesting.** Every store keeps its snapshots in its own `artifacts/`
   directory, and no store should sit inside that directory of another store.
   The API does not check this, because the single store of a release without
@@ -484,10 +511,10 @@ the snapshots of another store. Between clusters, a location can be shared.
   play no part in the decision. A store refused as `DuplicateStore` takes no
   new bindings, and the content that it already has keeps its backend; see
   [Maintenance](#maintenance).
-- **Access.** Before `Ready`, the operator writes a test object at the
-  location, reads it back, finds it in a listing, and deletes it. Those are
-  the four permissions that a snapshot needs over its life: checkpoint,
-  restore, cleanup, and deletion. The object is
+- **Access.** Before `Ready`, the operator writes a test object at the location,
+  reads it back, finds it in a listing that returns at most that one object, and
+  deletes it. Those are the four permissions that a snapshot needs over its
+  life: checkpoint, restore, cleanup, and deletion. The object is
   `artifacts/.access-check-<cluster ID>`. The object sits inside `artifacts/`,
   where the snapshots are, so a policy scoped to another path cannot pass the
   check. The check proves access to that one key. A policy written per key can
@@ -649,41 +676,40 @@ artifacts are not supported there, even when the job names a PVC store.
 
 S3 payload restores do not use the S3 client cache. They go through the native
 restore engine, which holds one session per PageBroker process and reads its CA
-bundle and addressing mode once, at start. A session is fixed to one endpoint,
-one region, and one set of credentials for its whole life. Restores whose stores
-share all three run in parallel in one session, as today. That includes stores
-in the same region that use the same workload identity. When the next restore
-differs in any of the three, or when the credentials have changed, that restore
-waits until the running restores drain. While it waits, new restores on the
-current session queue behind it, so the wait is bounded by the restores that
-already run. PageBroker then ends the session and starts a session with the new
-settings. This reuses the path that replaces a failed session today. Until
-restores run in parallel across sessions, a long restore delays the other
-restores, and a waiting transaction can expire.
+bundle once, at start. PageBroker passes the addressing mode of the store to the
+engine for each session. A session is fixed to one endpoint, one region, one set
+of credentials, and one addressing mode for its whole life. Explicit credentials
+stay fixed. Empty credentials select the default chain of the SDK, which
+refreshes tokens inside the session. Restores whose stores share all four run in
+parallel in one session, as today. That includes stores in the same region that
+use the same workload identity. When the next restore differs in any of the
+four, or when the credentials have changed, that restore waits until the running
+restores drain. While it waits, new restores on the current session queue behind
+it, so the wait is bounded by the restores that already run. PageBroker then
+ends the session and starts a session with the new settings. This reuses the
+path that replaces a failed session today. Until restores run in parallel across
+sessions, a long restore delays the other restores, and a waiting transaction
+can expire.
 
-The addressing mode and the CA bundle of the engine are fixed at start and
-shared by every session. An S3 store that differs in either could checkpoint
-but never restore. The operator refuses such a store. The operator reads the
-startup settings from its storage configuration file, which holds the same
-values that PageBroker starts with. The operator compares them with the
-store's `addressing` and the bytes of the CA bundle that its ConfigMap holds,
-and sets `Ready=False` with `RestoreSettingsMismatch`. The operator compares
-bundle bytes and not references, so two ConfigMaps with the same bundle
-match, and an edit of the store's ConfigMap is detected on the next
-reconcile. The operator reads the startup bundle when it starts, which is the
-bundle that PageBroker holds, because both restart on the same upgrade. An
-edit of the startup ConfigMap itself takes effect only after a restart of
-both, as today. The condition names the setting and the value that PageBroker
-runs with. The check is part of every reconcile, so a store becomes
-Ready after a restart that changes the settings. The chart sets the
-addressing mode and the CA bundle of PageBroker from `storage.s3.addressing`
-and `storage.s3.caBundleConfigMapRef`, whatever `storage.type` is. An
-installation whose default store is a PVC can therefore set them, so that
-it can use S3 stores with path addressing or a private CA. Without them,
-PageBroker uses virtual addressing and the system roots, and an S3 store in
-the installation must use those settings. The S3 limits and the native reader
-settings of PageBroker also apply in every mode. See
-[Configuration](#configuration).
+The CA bundle of the engine is fixed at start and shared by every session. An S3
+store with another CA bundle could checkpoint but never restore. The operator
+refuses such a store. The operator reads the startup bundle through its storage
+configuration file, which holds the same values that PageBroker starts with. The
+operator compares it with the bytes of the CA bundle that the ConfigMap of the
+store holds, and sets `Ready=False` with `RestoreSettingsMismatch`. The
+addressing mode needs no comparison, because it is per store. The operator
+compares bundle bytes and not references, so two ConfigMaps with the same bundle
+match, and an edit of the store's ConfigMap is detected on the next reconcile.
+The operator reads the startup bundle when it starts, which is the bundle that
+PageBroker holds, because both restart on the same upgrade. An edit of the
+startup ConfigMap itself takes effect only after a restart of both, as today.
+The check is part of every reconcile, so a store becomes Ready after a restart
+that changes the bundle. The chart sets the CA bundle of PageBroker from
+`storage.s3.caBundleConfigMapRef`, whatever `storage.type` is. An installation
+whose default store is a PVC can therefore set it, so that it can use S3 stores
+with a private CA. Without it, PageBroker uses the system roots, and an S3 store
+in the installation must use them. The S3 limits and the native reader settings
+of PageBroker also apply in every mode. See [Configuration](#configuration).
 
 #### Credential delivery
 
@@ -695,7 +721,9 @@ in the request:
 
 1. At Prepare, the agent reads the store's Secret, and the CA bundle ConfigMap
    if set, with an uncached `Get`. A Forbidden read fails the operation with
-   `StoreUnavailable`.
+   `StoreUnavailable`. An empty value under the selected key fails the operation
+   before any call, and the operator shows `CredentialsUnavailable` on the
+   store. An empty value is never taken for workload identity.
 2. The agent puts their contents in `S3Storage.credentials` and
    `S3Storage.ca_bundle` on every call that carries a `StorageBackend`. The
    credentials are in the shared-credentials format that PageBroker parses
@@ -715,6 +743,11 @@ refresh on their own. The rule is the same on every platform. Where the
 default chain cannot perform the token exchange of a platform, PageBroker and
 the operator need a credential provider for that platform, behind the same
 rule. That provider is follow-up work, with no change to the store.
+
+The token exchange of such a store is an HTTPS request of the engine, and it
+trusts the startup CA bundle. A store with no Secret on an endpoint with a
+private CA therefore needs that CA in the startup bundle. A CA for each
+streamer must cover these requests too.
 
 Credentials are read per transaction, not per store. A rotated Secret reaches
 the next transaction, while an in-flight transaction keeps its key. For a
@@ -752,31 +785,34 @@ stays, because the sweep skips it too.
 
 Sweeps run per store and never cross stores. A sweep looks only inside
 `<location>/artifacts/`. A sweep deletes a directory only when all of these
-conditions hold: the directory name is a UUID, the `PodSnapshotContent` UID
-that PageBroker names it by; no content in the cluster has that UID; the
-directory carries no `.retained`; and its `.origin` names this cluster. The
-sweep checks the content first, and reads `.retained` right before the
-deletion, after `delete-content` has written it. Today, only the content check
-exists: every directory there with a safe name and no matching content is an
-orphan. Leftovers from before the upgrade therefore have no `.origin`. They
-are never swept, and they need a one-time manual cleanup. Directories that
-this release writes always have the marker, including a directory that a late
-publication recreates after cleanup, because PageBroker writes the marker
-before the data. One window remains: a sweep can delete the directory between
-the marker check of PageBroker and its first object write. The result is one
-directory without a marker, which needs the same manual cleanup as a
-pre-upgrade leftover. The active-operation tracking that SNEP-237 plans as its
-second stage closes that window, because cleanup then waits for in-flight
-publications. Content whose store is gone keeps its finalizer and gets
-`StoreInactive`. SNEP-237 defines that
-[handling](../237-s3-storage/README.md#limitations-risks-and-mitigations), and
-this proposal does not change it.
+conditions hold: the directory name is a UUID, the `PodSnapshotContent` UID that
+PageBroker names it by; no content in the cluster has that UID; the directory
+carries no `.retained`; and its `.origin` names this cluster. The sweep checks
+the content first, and reads `.retained` right before the deletion, after
+`delete-content` has written it. Today, only the content check exists: every
+directory there with a safe name and no matching content is an orphan. Leftovers
+from before the upgrade therefore have no `.origin`. They are never swept, and
+they need a one-time manual cleanup. Directories that this release writes always
+have the marker, including a directory that a late publication recreates after
+cleanup, because PageBroker writes the marker before the data. One window
+remains: a sweep can delete the directory between the marker check of PageBroker
+and its first object write. The result is one directory without a marker, which
+needs the same manual cleanup as a pre-upgrade leftover. The active-operation
+tracking that SNEP-237 plans as its second stage closes that window, because
+cleanup then waits for in-flight publications. Content whose store is gone keeps
+its finalizer and gets `StoreInactive`, except content that records no handles:
+delete-content drops its finalizer without resolving the store. SNEP-237 defines
+that [handling](../237-s3-storage/README.md#limitations-risks-and-mitigations),
+and this proposal does not change it.
 
 ### Security
 
-- **Who may create a store.** Cluster-level RBAC, like `StorageClass`. To name
-  a store, a user needs only write access to `PodSnapshot` or `SnapshotJob`.
-  The creation of a store says that any `PodSnapshot` can use it.
+- **Who may create a store.** Cluster-level RBAC. Creating a store is an
+  administrator action. A store can name any Secret in the Snapshot namespace,
+  so whoever creates stores can use those Secrets. To name a store, a user needs
+  only write access to `PodSnapshot` or `SnapshotJob`, and the
+  `allowedNamespaces` of the store must admit the namespace. Without that field,
+  any `PodSnapshot` can use the store.
 - **Operator.** The operator gets new rules, none of which it holds today:
   `get`/`list`/`watch` on Secrets and ConfigMaps in the Snapshot namespace,
   with a metadata-only watch so that no contents are cached; `get` and
@@ -786,19 +822,20 @@ this proposal does not change it.
   cluster ID; and full access to `snapshotstores` and their status.
 - **Credentials.** Secrets live in the Snapshot namespace and replace the S3
   file mounts of today. A namespaced Role gives the agent `get`, and neither
-  process caches the contents. A store is not reserved for a namespace; see the
-  risk row. The operator maintains the agent's Role so that its `resourceNames`
-  list only the Secrets and ConfigMaps that stores reference. The operator
-  updates the Role before it sets `Ready=True` on a store, so the agent can read
-  the Secret at the first binding. Every node can still read the credentials of
-  every store. An empty `resourceNames` list allows every object of the kind.
-  When no store references a Secret, the operator therefore removes the Secret
-  rule from the Role, and likewise the ConfigMap rule. The agent's ClusterRole
-  gets `get`/`list`/`watch` on `snapshotstores`, and `get` on the `kube-system`
-  namespace for the cluster ID that the agent puts in `.origin`. A store without
-  a Secret uses the workload identity of the service accounts. The agent holds a
-  Secret only in memory and sends it only over the local socket. Neither process
-  writes a Secret to a volume or a log.
+  process caches the contents. A store is open to every namespace unless
+  `allowedNamespaces` limits it; see the risk row. The operator maintains the
+  agent's Role so that its `resourceNames` list only the Secrets and ConfigMaps
+  that stores reference. The operator updates the Role before it sets
+  `Ready=True` on a store, so the agent can read the Secret at the first
+  binding. Every node can still read the credentials of every store. An empty
+  `resourceNames` list allows every object of the kind. When no store references
+  a Secret, the operator therefore removes the Secret rule from the Role, and
+  likewise the ConfigMap rule. The agent's ClusterRole gets `get`/`list`/`watch`
+  on `snapshotstores`, and `get` on the `kube-system` namespace for the cluster
+  ID that the agent puts in `.origin`. A store without a Secret uses the
+  workload identity of the service accounts. The agent holds a Secret only in
+  memory and sends it only over the local socket. Neither process writes a
+  Secret to a volume or a log.
 - **PageBroker.** No Kubernetes client, RBAC, or long-lived credentials.
   PageBroker trusts the agent on the local socket, as today.
 - **Shared stores.** Every cluster that shares a store holds credentials that
@@ -848,21 +885,25 @@ path, and nobody has to choose one. The listed claims are mounted inside the
 mount of the default claim, so Kubernetes creates an empty `.claims/<claimName>`
 directory in the default claim. The reserved parent is what keeps a claim from
 hiding a directory at the claim root; see [Store uniqueness](#store-uniqueness).
-The chart refuses a list that contains `storage.pvc.name`, because one claim
-name would then map to two paths. `storage.pvc.name`, the single claim at
-`/checkpoints`, is deprecated as a store location: `claimNames` replaces it for
-stores. It still names the claim that holds non-target artifacts, and a
-dedicated value takes that over before `storage.pvc.name` is removed. When
-`storage.pvc.name` is removed, `/checkpoints` holds only `.claims/` with the
-mounts of the listed claims. The chart writes the claim names into the agent's
-`config.yaml` and into the operator's `--pvc-claim-names` flag, so the
-`claimName` of a store always resolves to the directory that was mounted. The
-claims must already exist in the Snapshot namespace and be mountable on every
-agent node. On install and upgrade, the chart looks up each listed claim and
-fails when a claim does not exist or is not bound. A wrong name is therefore an
-error message and not a pod that cannot start. `helm template` and a dry run
-cannot look claims up, so they skip the check. The list is the whole set, so an
-upgrade repeats the claims that it keeps:
+When the default store is S3, no claim is mounted at `/checkpoints`, and the
+container runtime creates the mount point of each listed claim. The chart
+refuses a list that contains `storage.pvc.name`, because one claim name would
+then map to two paths. `storage.pvc.name`, the single claim at `/checkpoints`,
+is deprecated as a store location: `claimNames` replaces it for stores. It still
+names the claim that holds non-target artifacts, and a dedicated value takes
+that over before `storage.pvc.name` is removed. When `storage.pvc.name` is
+removed, `/checkpoints` holds only `.claims/` with the mounts of the listed
+claims. The chart writes the claim names into the agent's `config.yaml` and into
+the operator's `--pvc-claim-names` flag, so the `claimName` of a store always
+resolves to the directory that was mounted. The claims must already exist in the
+Snapshot namespace and be mountable on every agent node. On a cluster with more
+than one node, the access mode of a claim must allow it to be mounted on the
+operator and on all agent nodes at once, for example ReadWriteMany. On install
+and upgrade, the chart looks up each listed claim and fails when a claim does
+not exist or is not bound. A wrong name is therefore an error message and not a
+pod that cannot start. `helm template` and a dry run cannot look claims up, so
+they skip the check. The list is the whole set, so an upgrade repeats the claims
+that it keeps:
 
 ```yaml
 storage:
@@ -898,20 +939,20 @@ become the `s3` fields of the store, with `allowHttp` landing in `allowHTTP`.
 `pvc.name` becomes `claimName`, with the store `subPath` at the claim root.
 `pvc.basePath` is a different thing: the fixed container mount path
 `/checkpoints`. It is not an identity input, and it goes away with the single
-claim. `pvc.create`, `size`, and `storageClass` still only provision the
-claim. An empty `s3.credentialsSecretRef` gives a default store with no
-Secret. What changes is the delivery: the chart no longer mounts the S3
-Secret. The agent reads the Secret through the API and passes it per
-transaction. The CA ConfigMap stays mounted in PageBroker, because the native
-restore engine reads its CA bundle and addressing mode once, at start.
+claim. `pvc.create`, `size`, and `storageClass` still only provision the claim.
+An empty `s3.credentialsSecretRef` gives a default store with no Secret. What
+changes is the delivery: the chart no longer mounts the S3 Secret. The agent
+reads the Secret through the API and passes it per transaction. The CA ConfigMap
+stays mounted in PageBroker, because the native restore engine reads its CA
+bundle once, at start.
 
-In an installation whose default store is a PVC, `s3.addressing`,
-`caBundleConfigMapRef`, and `caBundleConfigMapKey` keep the same names and
-set the addressing mode and the CA bundle of PageBroker. They do not
-define a store, and `endpoint`, `region`, and `bucket` stay optional. A change
-restarts the operator and the agents. `allowHttp` stays a value of the default
-store, because each store sets its own `allowHTTP`. An installation that has
-set these values with a PVC today had them ignored, and they now apply.
+In an installation whose default store is a PVC, `caBundleConfigMapRef` and
+`caBundleConfigMapKey` keep the same names and set the CA bundle of PageBroker.
+They do not define a store, and `endpoint`, `region`, and `bucket` stay
+optional. A change restarts the operator and the agents. `addressing` and
+`allowHttp` stay values of the default store, because each store sets its own
+addressing mode and `allowHTTP`. An installation that has set the CA values with
+a PVC today had them ignored, and they now apply.
 
 The chart renders these values into the operator's storage configuration
 file, which the operator reads through `--snapshot-storage-config`. The chart
@@ -1013,6 +1054,9 @@ touched.
   for stores without a Secret: the default credential chain, tracked in issue
   988, and refreshable credentials from a projected service-account token,
   tracked in issue 987.
+- Per-streamer addressing in the native restore engine, so that PageBroker can
+  pass the addressing mode of a store with each session. The CA bundle stays a
+  setting of the whole process until the engine takes it per streamer.
 
 ### Test Plan
 
@@ -1021,37 +1065,44 @@ touched.
   `subPath`, an `http://` endpoint without `allowHTTP`, an `addressing` value
   outside the enum, and each `api/storage` limit. An update that drops an empty
   `prefix` is accepted. An absent `subPath` is the claim root. A `subPath` or
-  `prefix` with a leading or trailing `/`, a `//`, or a `.` segment, leading or
-  trailing whitespace, a backslash, or a control character is rejected. A
-  `subPath` with a space inside, other punctuation, or a non-ASCII letter is
-  rejected, and the same `prefix` is accepted. A
-  reference without `key` gets the default key, and an empty `key` is rejected.
-- **Operator:** The default store seeded from a prefix with a trailing `/`
-  has the same `storeID` as before. Ready and NotReady for each reason.
-  Digest detection, including two stores created at the same time. The access check runs inside
-  `artifacts/`, including with credentials that can write but not read, list,
-  or delete. A store inside the `artifacts/` directory of an older store is
-  `InvalidLocation`, and the older store stays Ready, including a seeded
-  default whose prefix has an `artifacts` segment. A Ready store changes to
-  `Ready=False` when its Secret is revoked or deleted. A store on the default
-  claim with a `subPath` beside `.claims/` is accepted. An S3 store whose
-  addressing or CA bundle differs from the startup settings is
-  `RestoreSettingsMismatch`, in an S3-default and in a PVC-default
-  installation, and becomes Ready when the settings change. In a PVC-default
-  installation, `storage.s3.addressing` and the CA bundle set the startup
-  settings. An absent `addressing` and `virtual` compare as equal. With
-  binding off, the default store is created, and a request that names another store fails
-  with `StoreNotReady`. `.origin` is written at binding and for content bound
-  earlier. Default resolution from the configured name, with the named store
-  missing, and after the name changes. The default store is created only when
-  no store exists, and `StoreValuesDiffer` fires when the values move. A job
-  that names a missing store waits and proceeds when the store appears.
-  A stop between the creation of the content and the re-read of the store is
-  retried, and the content is deleted when the store is gone. Terminating
-  store, finalizer, `Retain`, and registry rebuild. A
-  `DuplicateStore` store is deletable while legacy content exists. The
-  agent's Role lists only referenced Secrets and ConfigMaps, and has no Secret
-  rule when no store references one.
+  `prefix` with a leading or trailing `/`, a `//`, or a `.` segment is rejected.
+  A `prefix` with a space, a non-ASCII letter, a backslash, a control character,
+  or more than 384 bytes is rejected. A `subPath` with a space inside, other
+  punctuation, or a non-ASCII letter is rejected. A reference without `key` gets
+  the default key, and an empty `key` is rejected. `names` without `from: List`
+  is rejected.
+- **Operator:** The default store seeded from a prefix with a trailing `/` has
+  the same `storeID` as before. Ready and NotReady for each reason. Digest
+  detection, including two stores created at the same time. The access check
+  runs inside `artifacts/`, including with credentials that can write but not
+  read, list, or delete. A store inside the `artifacts/` directory of an older
+  store is `InvalidLocation`, and the older store stays Ready, including a
+  seeded default whose prefix has an `artifacts` segment. A Ready store changes
+  to `Ready=False` when its Secret is revoked or deleted. A Secret whose
+  selected key is empty is `CredentialsUnavailable`. A store with `from: List`
+  refuses a `PodSnapshot` in an unlisted namespace with `NamespaceNotAllowed`,
+  and binds when the namespace is added. An empty `names` allows none. Bound
+  content keeps working after the list changes. A `SnapshotJob` in an unlisted
+  namespace waits. A store on the default claim with a `subPath` beside
+  `.claims/` is accepted. An S3 store whose CA bundle differs from the startup
+  bundle is `RestoreSettingsMismatch`, in an S3-default and in a PVC-default
+  installation, and becomes Ready when the bundle changes. In a PVC-default
+  installation, the CA bundle values set the startup bundle. Two stores with
+  different `addressing` are both Ready and restore through separate sessions.
+  With an S3 default, a listed claim mounts at
+  `/checkpoints/.claims/<claimName>`, and a PVC store on it passes the access
+  check. With binding off, the default store is created, and a request that
+  names another store fails with `StoreNotReady`. `.origin` is written at
+  binding and for content bound earlier. Default resolution from the configured
+  name, with the named store missing, and after the name changes. The default
+  store is created only when no store exists, and `StoreValuesDiffer` fires when
+  the values move. A job that names a missing store waits and proceeds when the
+  store appears. A stop between the creation of the content and the re-read of
+  the store is retried, and the content is deleted when the store is gone.
+  Terminating store, finalizer, `Retain`, and registry rebuild. A
+  `DuplicateStore` store is deletable while legacy content exists. The agent's
+  Role lists only referenced Secrets and ConfigMaps, and has no Secret rule when
+  no store references one.
 - **Chart:** a change of only `storage.defaultStoreName` changes the pod
   template of the operator and leaves the pod template of the agent DaemonSet
   unchanged. A listed claim that is missing or not bound fails the upgrade. A
@@ -1106,6 +1157,11 @@ touched.
   secrets out of the request, but adds a file contract between the two
   components, with its own permissions and cleanup. Rejected. The request
   already carries the store.
+- **Credential endpoint on the operator.** The agent asks the operator for the
+  credentials of one snapshot, so the agent holds no Secret access and the
+  operator does not maintain the Role. It adds an endpoint with node
+  verification, and every checkpoint and restore then depends on the operator.
+  Rejected.
 - **Mounting arbitrary PVCs at runtime.** Needs the agent to mount claims, or
   a restart per claim. Deferred, and recorded as the limitation.
 - **A default marker on the store (`isDefault`).** Lets the default move with
