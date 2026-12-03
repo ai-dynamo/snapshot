@@ -48,11 +48,11 @@ func TestChooseRecovery(t *testing.T) {
 		"TRANSACTION_NOT_FOUND, a lost handle": {
 			failure: untouched(pagebroker.NewFailureError(pagebroker.Failure_TRANSACTION_NOT_FOUND, "expired")), left: left, want: retryInPlace,
 		},
-		"a final failure": {
-			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), Final: true}, left: left, want: endRestore,
+		"a non-retryable failure": {
+			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), NonRetryable: true}, left: left, want: endRestore,
 		},
-		"a final failure on the last attempt": {
-			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), Final: true}, want: endRestore,
+		"a non-retryable failure on the last attempt": {
+			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), NonRetryable: true}, want: endRestore,
 		},
 		"the restore timed out": {failure: untouched(storeUnreachable), ctxErr: context.DeadlineExceeded, left: left, want: endRestore},
 		"the agent is stopping": {failure: untouched(storeUnreachable), ctxErr: context.Canceled, left: left, want: endRestore},
@@ -64,7 +64,7 @@ func TestChooseRecovery(t *testing.T) {
 			failure: changed, left: budget{time: time.Minute}, want: endRestore,
 		},
 	}
-	for code := range finalCodes {
+	for code := range nonRetryableCodes {
 		cases[code.String()+" in a step error"] = struct {
 			failure *executor.RestoreFailure
 			ctxErr  error
@@ -83,14 +83,14 @@ func TestChooseRecovery(t *testing.T) {
 	}
 }
 
-func TestFinalCodesNameTheArtifactOrTheRequest(t *testing.T) {
-	var final []string
-	for code := range finalCodes {
-		final = append(final, code.String())
+func TestNonRetryableCodesNameTheArtifactOrTheRequest(t *testing.T) {
+	var nonRetryable []string
+	for code := range nonRetryableCodes {
+		nonRetryable = append(nonRetryable, code.String())
 	}
 	assert.ElementsMatch(t, []string{
 		"ARTIFACT_NOT_FOUND", "ARTIFACT_CORRUPT", "UNSUPPORTED_ARTIFACT", "ACCESS_DENIED", "STORE_MISMATCH", "INVALID_REQUEST",
-	}, final)
+	}, nonRetryable)
 }
 
 func TestRestoreRetryBackoff(t *testing.T) {
@@ -140,7 +140,7 @@ func TestRestoreFailureOf(t *testing.T) {
 	stepped := restoreFailureOf(&executor.StepError{Step: executor.StepRunNSRestore, Err: errors.New("exit status 1")})
 	assert.Equal(t, executor.StepRunNSRestore, stepped.Step)
 	assert.Equal(t, "while running nsrestore: exit status 1", stepped.Error(), "the step is named once")
-	assert.False(t, stepped.Final)
+	assert.False(t, stepped.NonRetryable)
 	assert.False(t, stepped.ContainerChanged)
 
 	plain := restoreFailureOf(errors.New("boom"))
@@ -225,11 +225,11 @@ func TestRunRestoreEndsWithoutRetryingWhatNoAttemptChanges(t *testing.T) {
 		failure *executor.RestoreFailure
 		want    string
 	}{
-		"a final failure": {
-			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("checkpoint is for another image"), Final: true},
+		"a non-retryable failure": {
+			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("checkpoint is for another image"), NonRetryable: true},
 			want:    "not retried: no other attempt can succeed",
 		},
-		"a final PageBroker code": {
+		"a non-retryable PageBroker code": {
 			failure: untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_CORRUPT, "bad index")),
 			want:    "not retried: PageBroker reported ARTIFACT_CORRUPT",
 		},

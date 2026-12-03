@@ -30,7 +30,7 @@ const (
 	recoveryNotRetried    = "not retried: "
 
 	notRetriedTimedOut         = "the restore timed out"
-	notRetriedFinal            = "no other attempt can succeed"
+	notRetriedNonRetryable     = "no other attempt can succeed"
 	notRetriedPageBrokerCode   = "PageBroker reported %s"
 	notRetriedContainerChanged = "another attempt needs a new container"
 
@@ -62,10 +62,11 @@ type budget struct {
 	time time.Duration
 }
 
-// finalCodes name the artifact or the request, so no attempt changes them.
-// A restore reads them by what they mean to a restore: TRANSACTION_NOT_FOUND
-// ends a capture, but a restore only loses a handle on a durable artifact.
-var finalCodes = map[pagebroker.Failure_Code]bool{
+// nonRetryableCodes name the artifact or the request, so no attempt changes
+// them. A restore reads them by what they mean to a restore:
+// TRANSACTION_NOT_FOUND ends a capture, but a restore only loses a handle on a
+// durable artifact.
+var nonRetryableCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_ARTIFACT_NOT_FOUND:   true,
 	pagebroker.Failure_ARTIFACT_CORRUPT:     true,
 	pagebroker.Failure_UNSUPPORTED_ARTIFACT: true,
@@ -91,13 +92,13 @@ func failureCode(err error) pagebroker.Failure_Code {
 }
 
 // chooseRecovery decides what follows a failed attempt. The restore ends when
-// no retry can help: its deadline passed, the failure is final, PageBroker
-// reported a fault in the artifact or the request, or the attempt changed the
-// container. Otherwise it retries in the same container while attempts and
-// time remain, and runs out of retries when they do not.
+// no retry can help: its deadline passed, the failure is non-retryable,
+// PageBroker reported a fault in the artifact or the request, or the attempt
+// changed the container. Otherwise it retries in the same container while
+// attempts and time remain, and runs out of retries when they do not.
 func chooseRecovery(f *executor.RestoreFailure, ctxErr error, left budget) recovery {
 	switch {
-	case ctxErr != nil, f.Final, finalCodes[failureCode(f.Cause)], f.ContainerChanged:
+	case ctxErr != nil, f.NonRetryable, nonRetryableCodes[failureCode(f.Cause)], f.ContainerChanged:
 		return endRestore
 	case left.attempts <= 0 || left.time <= 0:
 		return retriesExhausted
@@ -201,9 +202,9 @@ func whyNotRetried(f *executor.RestoreFailure, ctxErr error) string {
 	switch {
 	case ctxErr != nil:
 		return notRetriedTimedOut
-	case f.Final:
-		return notRetriedFinal
-	case finalCodes[failureCode(f.Cause)]:
+	case f.NonRetryable:
+		return notRetriedNonRetryable
+	case nonRetryableCodes[failureCode(f.Cause)]:
 		return fmt.Sprintf(notRetriedPageBrokerCode, failureCode(f.Cause))
 	default:
 		return notRetriedContainerChanged
