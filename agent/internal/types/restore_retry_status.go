@@ -13,6 +13,10 @@ import (
 // message.
 const FailureCauseMaxBytes = 1024
 
+// RestoreRetryStatus holds one entry per destination container that started
+// an attempt, keyed by container name.
+type RestoreRetryStatus map[string]ContainerRetryStatus
+
 // ContainerRetryStatus is one destination container's attempts.
 type ContainerRetryStatus struct {
 	// Attempt is the current or last attempt, from 1.
