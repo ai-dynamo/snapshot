@@ -53,7 +53,7 @@ Some failures are transient by design and come with load, so they peak during a 
 ### Goals
 
 - **Restores succeed more often.** A failure that does not recur costs an attempt, not the Pod.
-- **Retriable failures are told apart from final ones.** A failure known to be final ends the restore at once.
+- **Retryable failures are told apart from ones that are not.** A failure known to be non-retryable ends the restore at once.
 - **Users choose how much to retry.** Each workload sets its own limit, and one that sets none behaves as today.
 - **Retries are visible.** An operator can see that a restore was retried and why.
 
@@ -130,13 +130,13 @@ Retry will live in the node agent's handling of one destination container, `rest
 
 - **Compatibility refusals** from the preflight or the inspect gate.
 - **An invalid restore request**: a malformed restore annotation, including the new retry limit, a destination container the Pod does not have, or a Pod that does not match its PodSnapshot. These already fail before any attempt.
-- **An artifact this node cannot use**, each setting `Final` ([Attempt failure](#attempt-failure)):
+- **An artifact this node cannot use**, each setting `NonRetryable` ([Attempt failure](#attempt-failure)):
   - a manifest that does not match the request ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L265-L267))
   - a cuinterpose library whose identity differs ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L268-L274))
   - a placeholder without the restore proxy where one is required ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L587-L591))
   - a mismatched CustomStorage mode ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L276-L279))
 - **PageBroker failures that name the artifact or the request**: `ARTIFACT_NOT_FOUND`, `ARTIFACT_CORRUPT`, `UNSUPPORTED_ARTIFACT`, `ACCESS_DENIED`, `STORE_MISMATCH`, and `INVALID_REQUEST`.
-- **A PageBroker abort that failed**, since the transaction may still be open ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L205-L218)). It sets `Final` too.
+- **A PageBroker abort that failed**, since the transaction may still be open ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L205-L218)). It sets `NonRetryable` too.
 - **The restore timeout.**
 - **A failure that changed the container**, in each case listed under [In-place retry](#in-place-retry).
 - **A failed `restore-complete` write or post-restore action**, since the restored process already runs.
@@ -182,15 +182,15 @@ An attempt will count as having changed the container when:
 type RestoreFailure struct {
 	Step             Step  // as StepError carries today
 	Cause            error // typed where the failing code knows the type
-	Final            bool  // no further attempt can succeed
+	NonRetryable     bool  // no further attempt can succeed
 	ContainerChanged bool  // another attempt would need a new container
 	Cleanup          error // reported, never read as the cause
 }
 ```
 
 - **`Step` and `Cause` come from `failStep`**, as today ([step.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/step.go#L62-L76)). A typed cause keeps its type, such as `*compat.IncompatibleError` for a compatibility refusal.
-- **`Final` is set for a failure no attempt can fix**, in each case marked under [Failures that end the restore](#failures-that-end-the-restore). When it is set, the restore will end without another attempt.
-- **`ContainerChanged` is set for an attempt that changed the container**, in each case listed under [In-place retry](#in-place-retry). When it is set, the restore will end. It stays apart from `Final`, so the event and a later fallback can tell a changed container from a failure no attempt can fix.
+- **`NonRetryable` is set for a failure no attempt can fix**, in each case marked under [Failures that end the restore](#failures-that-end-the-restore). When it is set, the restore will end without another attempt.
+- **`ContainerChanged` is set for an attempt that changed the container**, in each case listed under [In-place retry](#in-place-retry). When it is set, the restore will end. It stays apart from `NonRetryable`, so the event and a later fallback can tell a changed container from a failure no attempt can fix.
 - **`Cleanup` holds the unmount and abort errors**, marked with capture's `CleanupFailure` ([checkpoint.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/checkpoint.go#L45-L46)). `Restore` returns them today, joined into the attempt's error ([restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L212-L214), [restore.go](https://github.com/ai-dynamo/snapshot/blob/b6343d0641aac414c9b51876ee579723f63e1801/agent/internal/executor/restore.go#L234)). A field of their own will keep them from mixing with `Cause`, so the reported cause and the decision see only what broke the attempt.
 
 ### What nsrestore reports
@@ -228,7 +228,7 @@ Like capture's `classifyCaptureFailure` ([capture_failure.go](https://github.com
 ```go
 func chooseRecovery(f *executor.RestoreFailure, ctxErr error, left budget) recovery {
 	switch {
-	case ctxErr != nil, f.Final, finalCodes[failureCode(f.Cause)], f.ContainerChanged:
+	case ctxErr != nil, f.NonRetryable, nonRetryableCodes[failureCode(f.Cause)], f.ContainerChanged:
 		return endRestore
 	case left.attempts <= 0 || left.time <= 0:
 		return retriesExhausted
