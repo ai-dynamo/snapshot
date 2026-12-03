@@ -19,7 +19,7 @@ type PodGroupSnapshotContentMember struct {
 //
 // +kubebuilder:validation:XValidation:rule="self.members.all(m, self.members.exists_one(n, n.id == m.id))",message="member IDs must be unique"
 type PodGroupSnapshotContentSpec struct {
-	// Members in rank order, copied from the capturing PodGroupSnapshot.
+	// Members in rank order, copied from the PodGroupSnapshot request.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=256
 	// +listType=atomic
@@ -37,7 +37,7 @@ type PodGroupSnapshotContentMemberStatus struct {
 	// +kubebuilder:validation:Required
 	ID string `json:"id"`
 	// Content is the member's PodSnapshotContent, bound once: the operator
-	// reaches it through the capturing request's own member PodSnapshot and
+	// finds it through the request's own member PodSnapshot and
 	// checks each back-reference before writing it.
 	// +kubebuilder:validation:Required
 	Content ObjectIdentity `json:"content"`
@@ -60,11 +60,11 @@ type PodGroupSnapshotContentStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
-// PodGroupSnapshotContent records one captured group: which member contents,
-// with which IDs and ranks, must be restored together. The operator creates it
-// when capture starts, before any member, named
-// podgroupsnapshotcontent-<PodGroupSnapshot UID>, and is the only writer of its
-// status. It holds no reference back to a request.
+// PodGroupSnapshotContent records one group snapshot. It lists the member
+// contents, IDs, and ranks that must be restored together. The operator creates
+// it as podgroupsnapshotcontent-<PodGroupSnapshot UID> before it creates member
+// PodSnapshots. Only the operator writes its status. The record holds no
+// reference back to the request.
 //
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
