@@ -863,11 +863,19 @@ memory directly or through others, may use other cliques. Otherwise the attempt
 ends as `Refused` before CRIU. This catches placement mistakes, but it does not
 promise that every later import succeeds.
 
+For a capture that kept its established TCP connections, each agent also
+checks before the barrier that it can hold them: a hold can be installed on its
+restore container's cgroup, and the capture's `manageCgroupsMode` puts the
+restored processes into that cgroup
+([Cross-Pod TCP connections](#cross-pod-tcp-connections)). Otherwise the
+attempt ends as `Refused`.
+
 Each agent then posts to the `admitted` barrier once its own checks pass. When
 the barrier completes, the attempt commits, and each agent records the
 `nvidia.com/RestoreStarted` condition on its restore Pod before anything
 irreversible happens, holds the preserved connections
-in its Pod, and restores the processes with CRIU using the group IP map. CRIU
+on its restore container's cgroup, and restores the processes with CRIU using
+the group IP map. CRIU
 stops before it resumes the restored tasks, with every socket still in repair
 mode, until every member has restored its sockets at the `sockets-restored`
 barrier. Each agent then lifts its hold, turns keepalive back on for the
@@ -1062,11 +1070,30 @@ The group closes all three gaps with information that admission already provides
 The agent passes CRIU's address-rewrite hook the mapping from every member's old
 IP to its new one, and the restore-image rewriter keeps every established
 connection to another member exactly as dumped rather than disconnecting it.
-Before CRIU runs, the agent drops, inside the Pod's network namespace, only the
-packets of those preserved connections, in both directions. It lifts that hold
+Before CRIU runs, the agent drops only the packets of those preserved
+connections, in both directions, with a pair of eBPF `cgroup_skb` programs on
+the restore container's cgroup, where CRIU puts the restored processes and with
+them their sockets. It lifts that hold
 at the `sockets-restored` barrier, by which time every peer socket exists, and
 before CRIU resumes any task. New connections, including library bootstrap
 traffic, are never affected.
+
+The kernel runs the programs only for the sockets of that cgroup, in whichever
+network namespace they are, so the hold writes nothing to any firewall. The
+programs are attached with BPF links and never pinned, so the kernel removes
+the hold with its last link. `nsrestore` inherits copies of the links and does
+nothing with them: if the agent dies before it lifts the hold, the hold lasts
+while `nsrestore` lives, which then gets no answer from the agent, aborts CRIU,
+and exits. CRIU and the restored processes never have the links, and an agent
+that starts has no earlier hold to find. The programs run after the kernel has
+found a packet's socket, so a hold protects a connection only while its socket
+exists. Until CRIU has restored the socket, only the peer protects the
+connection, by sending nothing, which holds because every member holds its own
+end. When the capture kept its established connections, restore admission
+installs and lifts a hold of no connection on the restore container's cgroup,
+so that a node without cgroup v2 or BPF cgroup links refuses the attempt before
+it commits. It also refuses a capture whose `manageCgroupsMode` is `ignore`,
+since CRIU would then leave the restored processes outside that cgroup.
 
 At capture, the agent takes no hold of its own. Because the agent dumps with
 the Pod's network namespace marked as external, CRIU treats it as the dumped
@@ -1219,7 +1246,10 @@ failure could otherwise erase the only proof that CRIU started; the agent writes
 it once, under a field manager of its own, and never removes it, so no later
 status update can drop it. Helpers left by the crashed
 agent, such as `nsrestore` or a relay, lose their inherited sockets and stop at
-their next step, and failing the member terminates whatever they restored.
+their next step, and failing the member terminates whatever they restored. A
+hold that the crashed agent installed on preserved connections lasts no longer
+than the `nsrestore` that inherited its links, so a restarted agent has no hold
+to remove and looks for none.
 During capture, a restarted agent that finds the `Started` condition fails the
 member, as an agent restart does today. In every other case, a restarted agent
 never rejoins an attempt in flight, at capture or at restore: it cannot tell
@@ -1711,8 +1741,10 @@ requires access to the same fabric domain, which the platform grants per
 workload.
 
 The agent's privileges do not grow in kind, because it already enters workload
-namespaces, although it now also creates a loopback listener and narrow packet
-rules there, both of which it removes on every exit path. The coordinator
+namespaces, although it now also creates a loopback listener there, which it
+removes on every exit path, and attaches eBPF programs to a workload
+container's cgroup, which drop packets of that container's sockets only and
+which the kernel removes with their last link. The coordinator
 writes nothing to the API, and it runs apart from the agent, in a Pod of its own
 on every node: on the Pod network, with no host namespace, non-root, with no
 capabilities and a read-only root filesystem, under a ServiceAccount that can
@@ -1839,9 +1871,10 @@ after alpha.
   containers, over unchanged 580 node drivers.
 - A CRIU build with the inet-socket update hook, which is currently available
   only on CRIU's development branch, so the agent must pin the commit it builds.
-- For TCP connections kept between members, nf_tables in each node's kernel,
-  which restore admission checks, and `pidfd_getfd`, which Linux 5.6 and newer
-  provide.
+- For TCP connections kept between members, cgroup v2 and BPF cgroup links on
+  each restore node, which Linux 5.9 and newer provide and which restore
+  admission checks, a capture whose `manageCgroupsMode` is not `ignore`, and
+  `pidfd_getfd`, which Linux 5.6 and newer provide.
 - For communicators over RDMA, NCCL 2.31 or newer for NCCL Checkpoint, with
   `libnccl-checkpoint-shim.so` in the workload's `LD_PRELOAD` from its start,
   and later a release that restores in CUDA Checkpoint's resume phase.
@@ -2096,6 +2129,7 @@ today needs new Pods for the whole group; and import, which
 | A separately deployed Redis, etcd, or NATS | It adds a stateful service to secure and operate, still leaves membership and failure handling to Snapshot, and stores fabric handles where any client of the store can read them; embedding NATS in the coordinator keeps the store off the shelf without another deployment. |
 | A purpose-built protocol and in-memory store, as PyTorch's TCPStore is | It would let Snapshot shape every message, and a session could fail without a separate control store. But Snapshot would own and version a wire protocol across the agent and coordinator versions that coexist during a rollout, and reimplement what JetStream already provides, namely transport, waits, flow control, and memory limits. The gRPC coordinator it replaced (#700, #702) had about 70% more server-side code, plus generated code, and no client yet. |
 | Pods connect to the coordinator directly | It requires credentials inside Pods and possibly inside CRIU images, NetworkPolicy changes in every workload namespace, and exemptions from the TCP hold. |
+| The restore's hold as an nftables table in the restore Pod's network namespace, as in earlier revisions of this SNEP | It needs nf_tables on every node, and it cannot serve a `hostNetwork` Pod, whose namespace is the node's: the table would sit in the node's firewall, where it could drop another program's packets, outlive the Pod if the agent crashed, and collide between two members on one node. Programs on the restore container's cgroup act on that container's sockets only, write nothing to a firewall, and go away with their last link. |
 | A Session custom resource, or Secrets that persist each session from alpha | It would let an attempt survive a coordinator restart, but every operation would become an API write, fabric handles and bootstrap identifiers would sit in etcd, and a takeover helps only if it beats the hold and library timeouts; because every session pattern is safe to repeat, replicating sessions stays open as a change to the coordinator alone. |
 | cuInterpose as a CUDA Checkpoint client | CUDA does not order callbacks across clients, whereas cuInterpose must rebuild memory before libraries run, and it needs lockstep rounds at checkpoint as well as at restore. |
 | Every member validates all cuInterpose records, with no leader | It treats every rank alike, but every member then receives every other member's records, up to 32 MiB each, and every coordinator must reach the same verdict; a single validator in the leader is simpler to reason about and already proven by the prototype. |
