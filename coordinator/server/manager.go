@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/natswatch"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
@@ -501,14 +502,14 @@ func (s *Server) watch(ctx context.Context, a *attempt) (jetstream.KeyWatcher, f
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				s.drain(w)
+				natswatch.Drain(w, s.connClosed)
 			}()
 		}
 		return nil, nil, fmt.Errorf("watch the session: %w", err)
 	}
 	return w, func() {
 		cancel()
-		s.drain(w)
+		natswatch.Drain(w, s.connClosed)
 	}, nil
 }
 
@@ -549,38 +550,10 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 	}
 }
 
-// drain consumes a cancelled watch until its channel closes, which happens once
-// its subscription has, or until the coordinator's connection has closed.
-// nats.go may never close the channel of a watch cancelled before WatchFiltered
-// returned (nats-io/nats.go#2223), so the connection's close, which Shutdown
-// does before it waits for what the server started, is what bounds the wait.
-// nats.go delivers nothing after it, so emptying the channel frees the one
-// delivery that may be blocked on it.
-func (s *Server) drain(w jetstream.KeyWatcher) {
-	for {
-		select {
-		case _, ok := <-w.Updates():
-			if !ok {
-				return
-			}
-		case <-s.connClosed:
-			for {
-				select {
-				case _, ok := <-w.Updates():
-					if !ok {
-						return
-					}
-				default:
-					return
-				}
-			}
-		}
-	}
-}
-
 // Remove discards the session of an attempt the host is done with: it fails
-// the session first with session.ReasonCancelled if it is still open, then
-// deletes its buckets and forgets the session. A member that has not received
+// the session first if it is still open, with DeadlineExceeded at or past its
+// deadline and Cancelled before it. Then it deletes the buckets and forgets
+// the session. A member that has not received
 // the end by then learns from finding its session gone, with
 // session.ErrCoordinatorLost. The rule is to remove a session once its group
 // resource is deleted, or once the resource is final and the session has
@@ -608,8 +581,12 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	if a == nil {
 		return nil
 	}
-	if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
-		s.log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
+	reason := session.ReasonCancelled
+	if !s.cfg.Clock.Now().Before(a.spec.Deadline) {
+		reason = session.ReasonDeadlineExceeded
+	}
+	if err := s.endWith(ctx, a, []byte(reason)); err != nil && !ended(err) {
+		s.log.Error(err, "Ending a session before removing it failed", "attempt", uid, "reason", reason)
 	}
 	a.cancel()
 	if err := s.deleteBuckets(ctx, a.spec); err != nil {

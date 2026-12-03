@@ -585,6 +585,7 @@ type running struct {
 // its own, which holds the coordinator's store directory.
 func start(t *testing.T, cfg Config) *running {
 	t.Setenv("TMPDIR", t.TempDir())
+	cfg.skipNameValidation = true
 	ctx, cancel := context.WithCancel(context.Background())
 	r := &running{cancel: cancel, done: make(chan struct{})}
 	go func() {
