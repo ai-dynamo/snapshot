@@ -612,7 +612,10 @@ step that needs it. Each agent then installs a hold that drops all traffic of
 its source container, in both directions, turns `SO_KEEPALIVE` off on that
 container's TCP sockets, and waits at a `net-held` barrier until every member
 holds its own traffic. Only then does it run CRIU, with CRIU's own network lock
-skipped, after which it writes keepalive back into the dumped images. The hold
+skipped, after which it writes keepalive back into the dumped images. A member
+whose attempt has ended by then starts no dump, since a barrier reports a
+release that was recorded even to a member whose attempt ended during the wait,
+and a dump that has started runs to its end. The hold
 stays until the source container's cgroup has no process left. After
 `net-held`, each member dumps at its own
 pace, and dumps that finish at different times reset no other member's sockets,
@@ -1088,7 +1091,14 @@ the restore container's cgroup, where CRIU puts the restored processes and with
 them their sockets. It lifts that hold
 at the `sockets-restored` barrier, by which time every peer socket exists, and
 before CRIU resumes any task. New connections, including library bootstrap
-traffic, are never affected.
+traffic, are never affected. Only a capture that kept its established
+connections, with `tcpEstablished`, has any to keep: from any other capture,
+CRIU restores every TCP socket closed, so the agent selects no connection and
+installs no hold, and the member still passes `sockets-restored`. The agent,
+which holds
+the kept connections, and `nsrestore`, which keeps them in the image, select
+them the same way, once per restore, and find a socket's other end through an
+index of the image's sockets and not through a scan for each socket.
 
 The kernel runs the programs only for the sockets of that cgroup, in whichever
 network namespace they are, so the hold writes nothing to any firewall. The
@@ -1849,7 +1859,7 @@ resource while their permissions remain, and only then turn the value off.
 ### Performance and Scalability
 
 Coordination is cheap relative to the data that capture and restore move. A
-capture adds five cuInterpose rounds and three barriers, and a restore eight
+capture adds six cuInterpose rounds and three barriers, and a restore eight
 rounds and three barriers, four once CUDA Checkpoint's resume phase adds `resume`,
 each costing a few in-cluster round trips. The session
 carries only metadata, never allocation bytes, which stay on their creator's
@@ -1858,7 +1868,9 @@ node. The largest payloads are cuInterpose's records, which consist mostly of
 typical workload a member's records stay well under a MiB, far below the 32 MiB
 cap on Snapshot's values, and they are gathered only to the leader; the handle table
 grows by 128 bytes per recreated handle, one old and one new, and NCCL
-identifiers take 128 bytes per communicator.
+identifiers take 128 bytes per communicator. Selecting the connections that a
+restore keeps is linear in the image's sockets, about 0.9 ms for 4,096 of them
+in the implementation's benchmark.
 Pushed waits and per-node coalescing keep library traffic to about one upstream
 request per key per node, which comfortably supports at least 100
 concurrent library clients per session with per-operation latency well under 100
