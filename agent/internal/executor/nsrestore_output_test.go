@@ -80,6 +80,13 @@ func TestNSRestoreOutputFailure(t *testing.T) {
 			want:   "while restoring with CRIU: CRIU restore failed: context canceled; the restore timeout expired",
 		},
 		{
+			name:   "reported step keeps the cancel suffix",
+			stdout: `{"error":"CRIU restore failed: context canceled","step":"restoring with CRIU"}` + "\n",
+			runErr: exitStatusError(t, "exit 1"),
+			ctxErr: context.Canceled,
+			want:   "while restoring with CRIU: CRIU restore failed: context canceled; the restore was cancelled",
+		},
+		{
 			name:   "reported cause names the timeout",
 			stdout: `{"restoredPID":0,"error":"CRIU restore failed: context canceled"}` + "\n",
 			runErr: exitStatusError(t, "exit 1"),
