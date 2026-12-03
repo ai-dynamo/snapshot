@@ -78,7 +78,8 @@ kubectl logs deployment/snapshot-operator --namespace snapshot --container crd-i
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 3}
+Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
+CRDs already up to date, no changes applied  {"count": 4}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
@@ -91,7 +92,7 @@ kubectl rollout restart deployment/snapshot-operator --namespace snapshot
 ```
 
 With `rbac.create=true`, the operator gets permission to read and update the
-three Snapshot CRDs, and to create a CRD. It cannot change a CRD it does not
+four Snapshot CRDs, and to create a CRD. It cannot change a CRD it does not
 own.
 
 ## Manage the CRDs Yourself
