@@ -240,6 +240,11 @@ commit-level history for each release is on its
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
 
+- The node agent no longer acts again on a checkpoint that it recorded as ready
+  or failed a moment ago. It could checkpoint the source Pod a second time
+  after a failure that left the workload running. It could also end the other
+  containers of the Pod and report `CheckpointFailed` on it.
+
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
