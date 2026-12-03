@@ -69,6 +69,12 @@ spec:
       # them to reach an S3 store that runs in the cluster. Other names still
       # resolve: cluster DNS forwards them.
       dnsPolicy: ClusterFirstWithHostNet
+      # Labels the agent's volumes s0 rather than with this Pod's own MCS
+      # categories. CRIU hands its log on them to the process it checkpoints,
+      # and SELinux lets that process write it only at s0.
+      securityContext:
+        seLinuxOptions:
+          level: s0
       {{- with .Values.daemonset.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
