@@ -16,8 +16,24 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/certwatcher"
 )
+
+// TestManagerValidatesControllerNames checks the production default and the
+// override used when a test starts several managers in one process.
+func TestManagerValidatesControllerNames(t *testing.T) {
+	cfg := Config{RESTConfig: &rest.Config{Host: "https://127.0.0.1:6443"}}
+	mgr, err := newManager(cfg)
+	require.NoError(t, err)
+	assert.False(t, ptr.Deref(mgr.GetControllerOptions().SkipNameValidation, false))
+
+	cfg.skipNameValidation = true
+	mgr, err = newManager(cfg)
+	require.NoError(t, err)
+	assert.True(t, ptr.Deref(mgr.GetControllerOptions().SkipNameValidation, false))
+}
 
 // The lines waitForCertificate logs.
 const (
