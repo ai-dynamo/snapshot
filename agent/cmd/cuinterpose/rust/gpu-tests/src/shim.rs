@@ -9,7 +9,7 @@ use cuinterpose_protocol::{
     Manifest, MemoryLocation, Record, Reply, Request, Response, socket_path,
 };
 use std::env;
-use std::ffi::{CStr, c_int};
+use std::ffi::{CStr, c_char, c_int};
 use std::fs;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
@@ -201,6 +201,16 @@ pub fn coordinate(action: &str, pids: &[u32], checkpoint_dir: Option<&Path>) -> 
 /// and returns the saved records. Every target must be idle in CUDA. A native
 /// checkpoint locks the targets' CUDA, so only the test process can run one.
 pub fn checkpoint(pids: &[u32], native: bool) -> Manifest {
+    checkpoint_with(pids, native.then_some(&[]))
+}
+
+/// As `checkpoint` with a native checkpoint whose restore gives each process of `swapped`
+/// GPU 0 as device 1 and GPU 1 as device 0, as a restore onto other GPUs renumbers them.
+pub fn checkpoint_swapping_gpus(pids: &[u32], swapped: &[u32]) -> Manifest {
+    checkpoint_with(pids, Some(swapped))
+}
+
+fn checkpoint_with(pids: &[u32], native: Option<&[u32]>) -> Manifest {
     let directory = tempfile::Builder::new()
         .prefix("checkpoint-")
         .tempdir_in(work_dir())
@@ -212,8 +222,10 @@ pub fn checkpoint(pids: &[u32], native: bool) -> Manifest {
             "coordinator {action} failed:\n{}",
             result.stderr
         );
-        if action == "--prepare" && native {
-            native_checkpoint(pids);
+        if action == "--prepare"
+            && let Some(swapped) = native
+        {
+            native_checkpoint(pids, swapped);
         }
     }
     let state = fs::read(directory.path().join(STATE_FILENAME)).unwrap();
@@ -222,13 +234,15 @@ pub fn checkpoint(pids: &[u32], native: bool) -> Manifest {
 
 type Step<T> = unsafe extern "C" fn(c_int, *mut T) -> sys::CUresult;
 
-/// Locks, checkpoints, restores, and unlocks every target in turn.
-fn native_checkpoint(pids: &[u32]) {
+/// Locks, checkpoints, restores, and unlocks every target in turn. The restore gives
+/// each target of `swapped` its two GPUs under each other's device number.
+fn native_checkpoint(pids: &[u32], swapped: &[u32]) {
     assert!(
         process::role().is_none(),
         "run native checkpoints from the test process"
     );
     let targets = pids.to_vec();
+    let swapped = swapped.to_vec();
     let (done, finished) = mpsc::channel();
     // A driver call that never returns must fail the test instead of hanging the binary.
     thread::spawn(move || {
@@ -245,7 +259,23 @@ fn native_checkpoint(pids: &[u32]) {
             &targets,
             checkpoint,
         );
-        step::<sys::CUcheckpointRestoreArgs>(c"cuCheckpointProcessRestore", &targets, restore);
+        // Each pair names a GPU that was checkpointed and the GPU that takes its place.
+        let [first, second] = [0, 1].map(|device| sys::CUuuid {
+            bytes: cuda::device_uuid(device).map(|byte| c_char::from_ne_bytes([byte])),
+        });
+        let mut pairs =
+            [(first, second), (second, first)].map(|(old, new)| sys::CUcheckpointGpuPair {
+                oldUuid: old,
+                newUuid: new,
+            });
+        for &pid in &targets {
+            let mut restore: sys::CUcheckpointRestoreArgs = restore;
+            if swapped.contains(&pid) {
+                restore.gpuPairs = pairs.as_mut_ptr();
+                restore.gpuPairsCount = pairs.len() as u32;
+            }
+            step(c"cuCheckpointProcessRestore", &[pid], restore);
+        }
         step::<sys::CUcheckpointUnlockArgs>(c"cuCheckpointProcessUnlock", &targets, unlock);
         done.send(()).unwrap();
     });

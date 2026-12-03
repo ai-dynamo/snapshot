@@ -274,6 +274,12 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 
 	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req.DumpRetriesRemaining, req.DumpWorthRepeating, req.OnDumpRepeat)
 	if err != nil {
+		// Preparation is the first step that can change the source. When it asked no
+		// process to begin a checkpoint, the source runs on as Snapshot found it and
+		// there is nothing to recover.
+		if errors.Is(err, cuda.ErrSourceUnchanged) {
+			return nil, err
+		}
 		repeats := 0
 		if captureTimings != nil {
 			repeats = captureTimings.DumpRetries
@@ -472,12 +478,19 @@ func checkCuInterposeMountReadOnly(mounts []types.MountInfo) error {
 	return nil
 }
 
+// coordinatorProcRoot and coordinatorBinary are overridden in tests, which run a
+// stand-in for the coordinator in their own namespaces.
+var (
+	coordinatorProcRoot = snapshotruntime.HostProcPath
+	coordinatorBinary   = cuda.DefaultCoordinatorBinaryPath
+)
+
 func coordinatorTarget(hostPID int, namespacePIDs []int) cuda.CuInterposeTarget {
 	return cuda.CuInterposeTarget{
-		ProcRoot:      snapshotruntime.HostProcPath,
+		ProcRoot:      coordinatorProcRoot,
 		HostPID:       hostPID,
 		NamespacePIDs: namespacePIDs,
-		Binary:        cuda.DefaultCoordinatorBinaryPath,
+		Binary:        coordinatorBinary,
 	}
 }
 

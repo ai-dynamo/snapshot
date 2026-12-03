@@ -357,7 +357,8 @@ func TestConfigureCheckpointPreservesNativeAndCoordinatorParticipants(t *testing
 }
 
 // Preparation changes shared state, so it runs only for coordinator participants and
-// inside captureCheckpoint, whose errors Checkpoint treats as requiring source termination.
+// inside captureCheckpoint, whose errors Checkpoint treats as requiring source termination
+// unless preparation reports that it left the source unchanged.
 func TestCapturePreparesOnlyCoordinatorParticipants(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
@@ -382,6 +383,135 @@ func TestCapturePreparesOnlyCoordinatorParticipants(t *testing.T) {
 				&types.CheckpointContainerSnapshot{PID: -1, CUDAHostPIDs: []int{1}, CUDANSPIDs: []int{1}},
 				t.TempDir(), "", logr.Discard(), nil, 0, nil, nil)
 			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+// coordinatorEnding makes the capture run a coordinator that only runs ending, a shell
+// command, in the test's own namespaces.
+func coordinatorEnding(t *testing.T, ending string) {
+	t.Helper()
+	dir := t.TempDir()
+	binary := filepath.Join(dir, "coordinator.sh")
+	require.NoError(t, os.WriteFile(binary, []byte("#!/bin/sh\n"+ending+"\n"), 0700))
+	// nsenter needs privileges, so a stand-in only runs the command.
+	nsenter := "#!/bin/sh\nwhile [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nsenter"), []byte(nsenter), 0700))
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	originalProcRoot, originalBinary := coordinatorProcRoot, coordinatorBinary
+	t.Cleanup(func() { coordinatorProcRoot, coordinatorBinary = originalProcRoot, originalBinary })
+	coordinatorProcRoot, coordinatorBinary = "/proc", binary
+}
+
+// A failed preparation leaves a source to recover only if the coordinator may have
+// asked a process to begin a checkpoint. The coordinator is a stand-in, and the rest
+// of the capture runs for real up to it.
+func TestCheckpointRecoversTheSourceOnlyIfPreparationMayHaveBegun(t *testing.T) {
+	workingDirectory := t.TempDir()
+	t.Chdir(workingDirectory)
+	for _, tc := range []struct {
+		name          string
+		ending        string
+		needsRecovery bool
+	}{
+		{"the coordinator asked no process to begin a checkpoint", "exit 3", false},
+		{"the coordinator failed after it began", "exit 1", true},
+		{"a signal ended the coordinator", "kill -KILL $$", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			coordinatorEnding(t, tc.ending)
+			listener := listenPageBroker(t)
+			imageDirectory := t.TempDir()
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: listener.Addr().String()},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main"}
+			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+			defer cancel()
+
+			seen := make(chan string, 8)
+			served := make(chan error, 1)
+			go func() {
+				for {
+					connection, err := listener.Accept()
+					if err != nil {
+						served <- nil
+						return
+					}
+					request, err := readPageBrokerTestRequest(connection)
+					if err != nil {
+						_ = connection.Close()
+						served <- err
+						return
+					}
+					response := &pagebroker.Response{}
+					switch {
+					case request.GetPrepareStagedCheckpoint() != nil:
+						seen <- "prepare"
+						response.Result = &pagebroker.Response_StagedCheckpointDirectory{
+							StagedCheckpointDirectory: &pagebroker.StagedCheckpointDirectory{ImageDirectory: &imageDirectory},
+						}
+					case request.GetAbort() != nil:
+						seen <- "abort"
+						response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
+					default:
+						_ = connection.Close()
+						served <- fmt.Errorf("unexpected request %v", request)
+						return
+					}
+					err = replyPageBrokerTest(connection, request, response)
+					_ = connection.Close()
+					if err != nil {
+						served <- err
+						return
+					}
+				}
+			}()
+
+			originalCapture := captureCheckpointFunc
+			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+			captureCheckpointFunc = func(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings,
+				data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string,
+				log logr.Logger, gpu *pagebroker.CustomStorageExecution,
+				retriesRemaining int, worthRepeating func(error) (bool, string), onRepeat func(int, error),
+			) (*checkpointPhaseTimings, error) {
+				// The stubbed inspection found no CUDA process. The capture runs for
+				// real on a tree whose one process, this test, uses the coordinator.
+				identity := testCuInterposeIdentity()
+				identity.PIDs = []int{1}
+				data.CuInterpose = identity
+				state.PID = os.Getpid()
+				state.CUDAHostPIDs = []int{os.Getpid()}
+				state.CUDANSPIDs = []int{1}
+				return captureCheckpoint(ctx, criuOpts, criuSettings, data, state, checkpointDir, cudaJobFile,
+					log, gpu, retriesRemaining, worthRepeating, onRepeat)
+			}
+
+			_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
+				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
+				})
+			require.Equal(t, StepCheckpointGPU, StepOf(err), "%v", err)
+			require.ErrorContains(t, err, "prepare cuinterpose: cuinterpose coordinator: ")
+			suspended, needsRecovery := SuspendedSourceOf(err)
+			assert.Equal(t, tc.needsRecovery, needsRecovery, "%v", err)
+			assert.Equal(t, !tc.needsRecovery, errors.Is(err, cuda.ErrSourceUnchanged), "%v", err)
+			if tc.needsRecovery {
+				// Nothing restores the mappings that preparation removes, so recovery
+				// can only end this source.
+				assert.True(t, suspended.CuInterposePrepared)
+				assert.Equal(t, []int{os.Getpid()}, suspended.GPUPIDs)
+			}
+
+			_ = listener.Close()
+			waitPageBrokerTest(t, served)
+			close(seen)
+			var phases []string
+			for phase := range seen {
+				phases = append(phases, phase)
+			}
+			assert.Equal(t, []string{"prepare", "abort"}, phases, "either failure releases the transaction")
 		})
 	}
 }

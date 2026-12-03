@@ -84,6 +84,14 @@ pub fn device_attribute(attribute: CUdevice_attribute, device: i32) -> i32 {
     value
 }
 
+/// The UUID of the GPU that this process numbers `device`. A native restore can give a
+/// process its GPUs under other device numbers, and the UUID still names the GPU.
+pub fn device_uuid(device: CUdevice) -> [u8; 16] {
+    let mut uuid = sys::CUuuid { bytes: [0; 16] };
+    cu!(cuDeviceGetUuid_v2(&mut uuid, device));
+    uuid.bytes.map(|byte| byte.to_ne_bytes()[0])
+}
+
 /// The GPU's nearest host NUMA node. HOST_NUMA uses node 0 on hosts without NUMA.
 fn host_numa_node(device: i32) -> i32 {
     device_attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device).max(0)
