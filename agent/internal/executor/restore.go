@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -444,6 +445,16 @@ func lsmProfileFromSpec(spec *specs.Spec) string {
 	return criu.LSMProfileNone
 }
 
+// mountLabelFromSpec returns the SELinux label the runtime gave the
+// placeholder container's mounts, for CRIU's lsm_mount_context, as CRI-O and
+// Podman pass it on their restores. A container without one gets "".
+func mountLabelFromSpec(spec *specs.Spec) string {
+	if spec == nil || spec.Linux == nil {
+		return ""
+	}
+	return spec.Linux.MountLabel
+}
+
 // readInitCmdline returns the command line of the container's PID 1, given
 // its host PID. Tests replace it.
 var readInitCmdline = func(pid int) (string, error) {
@@ -463,7 +474,8 @@ func checkRestoreProxy(pid int) error {
 	if err != nil {
 		return fmt.Errorf("read the command of the container's PID 1: %w", err)
 	}
-	if cmdline != podcontract.RestoreProxyPath {
+	// Adding " " makes sure the path is not just the start of a different app's name (snapshot-restore-proxy-other).
+	if !strings.HasPrefix(cmdline+" ", podcontract.RestoreProxyPath+" ") {
 		return fmt.Errorf("the container's PID 1 is %q, not %s: the agent's NRI plugin did not set up this container; check that NRI is enabled in the container runtime",
 			cmdline, podcontract.RestoreProxyPath)
 	}
@@ -580,6 +592,7 @@ func inspectRestore(
 		TargetRoot:      targetRoot,
 		CgroupRoot:      cgroupRoot,
 		LSMProfile:      lsmProfile,
+		LSMMountContext: mountLabelFromSpec(ociSpec),
 		CUDADeviceMap:   cudaDeviceMap,
 		GPUMountAliases: gpuMountAliases,
 	}, discoverDuration + deviceMapDuration, nil
@@ -631,6 +644,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 	if snap.LSMProfile != "" {
 		args = append(args, "--lsm-profile", snap.LSMProfile)
+	}
+	if snap.LSMMountContext != "" {
+		args = append(args, "--lsm-mount-context", snap.LSMMountContext)
 	}
 	if req.TargetPodIP != "" {
 		args = append(args, "--target-pod-ip", req.TargetPodIP)
