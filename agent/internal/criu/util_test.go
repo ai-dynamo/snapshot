@@ -373,7 +373,7 @@ func TestRestorePreservesManifestImageIoMode(t *testing.T) {
 				CRIU:   types.CRIUSettings{ImageIoMode: tc.mode},
 				ExtMnt: map[string]string{"root": "/"},
 			}}
-			opts, err := BuildRestoreOpts(manifest, "", "", logr.Discard())
+			opts, err := BuildRestoreOpts(manifest, "", "", "", logr.Discard())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -390,7 +390,7 @@ func TestBuildRestoreOptsLSMProfile(t *testing.T) {
 			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
 				ExtMnt: map[string]string{"root": "/"},
 			}}
-			opts, err := BuildRestoreOpts(manifest, "", profile, logr.Discard())
+			opts, err := BuildRestoreOpts(manifest, "", profile, "", logr.Discard())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -399,6 +399,26 @@ func TestBuildRestoreOptsLSMProfile(t *testing.T) {
 			}
 			if profile == "" && opts.LsmProfile != nil {
 				t.Fatal("lsm_profile is set without a profile")
+			}
+		})
+	}
+}
+
+func TestBuildRestoreOptsLSMMountContext(t *testing.T) {
+	for _, label := range []string{"", "system_u:object_r:container_file_t:s0:c254,c373"} {
+		t.Run(label, func(t *testing.T) {
+			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+				ExtMnt: map[string]string{"root": "/"},
+			}}
+			opts, err := BuildRestoreOpts(manifest, "", "", label, logr.Discard())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := opts.GetLsmMountContext(); got != label {
+				t.Fatalf("lsm_mount_context = %q, want %q", got, label)
+			}
+			if label == "" && opts.LsmMountContext != nil {
+				t.Fatal("lsm_mount_context is set without a mount label")
 			}
 		})
 	}
