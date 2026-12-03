@@ -1220,20 +1220,20 @@ member tears its communicators down before it reports `ready-for-snapshot`, so a
 refused capture leaves its source untouched by Snapshot but possibly unable to
 communicate, which the `Refused` message states.
 
-A group member's capture does not retry, whatever its
-[SNEP-394](../394-capture-retry/README.md) retry budget. A failure of its own
+A group member repeats a failed dump as a Pod on its own does under
+[SNEP-394](../394-capture-retry/README.md): against its workload while it
+stays suspended and SNEP-394's dumpability check passes, within the same retry
+budget and the group's deadline. Its hold makes that safe. The hold is
+installed once, before the first dump, and stays across the failed dump, the
+wait and the repeat, so a source that CRIU resumed sends nothing to a peer that
+has already dumped. The member passes `net-freeze` and `net-held` once, and its
+sockets stay without keepalive for as long as it is held. Nothing else of a
+member's capture retries. A failure of its own
 fails the attempt for the reason above: `Refused` until the member calls the
-`admitted` barrier, and `MemberFailed` from then on, which covers a failed dump.
-Past the deadline, the attempt ends with `DeadlineExceeded` instead. The owner
-retries with a new `PodGroupSnapshot`, since a session serves one attempt. When
-a dump fails, CRIU unlocks the member's network and resumes its processes, while a
-peer that has already dumped stays behind its own lock. Keepalive, retransmission
-or an application timeout could then close a connection on one side only, and a
-restore would keep it on the other. This holds even when the workload's GPU state
-stays suspended, the case in which SNEP-394 repeats only the dump: the kernel's
-TCP timers run whether or not the processes do. Repeating a member's dump waits
-for a test with two Pods and an open TCP connection that shows the members stay
-consistent.
+`admitted` barrier, and `MemberFailed` from then on, which covers a failed dump
+that is not repeated. Past the deadline, the attempt ends with
+`DeadlineExceeded` instead. The owner retries with a new `PodGroupSnapshot`,
+since a session serves one attempt.
 
 A failed restore can leave some members running, and its status cannot always
 say which: Snapshot doesn't stop a released member when its peers fail, and a
@@ -2174,6 +2174,7 @@ today needs new Pods for the whole group; and import, which
 | A purpose-built protocol and in-memory store, as PyTorch's TCPStore is | It would let Snapshot shape every message, and a session could fail without a separate control store. But Snapshot would own and version a wire protocol across the agent and coordinator versions that coexist during a rollout, and reimplement what JetStream already provides, namely transport, waits, flow control, and memory limits. The gRPC coordinator it replaced (#700, #702) had about 70% more server-side code, plus generated code, and no client yet. |
 | Pods connect to the coordinator directly | It requires credentials inside Pods and possibly inside CRIU images, NetworkPolicy changes in every workload namespace, and exemptions from the TCP hold. |
 | CRIU's own network lock at capture, as in earlier revisions of this SNEP | A dump that fails unlocks the member's network while a peer that has already dumped cannot answer, so a member could not repeat a failed dump. For a `hostNetwork` Pod the lock is a pair of DROP rules per connection in the node's firewall, which a dump that succeeds leaves behind ([snapshot#1285](https://github.com/ai-dynamo/snapshot/issues/1285)). The agent's hold is in place on every member before any dump starts, stays whatever a dump does, and puts nothing in a firewall, on the Pod network and on the host network alike. |
+| A member that never repeats a failed dump, as in the previous revision of this SNEP | It was the rule while CRIU locked the network: a failed dump unlocked the member's network and resumed its processes while a peer that had already dumped stayed behind its own lock, so keepalive, retransmission or an application timeout could close a connection on one side only, and a restore would keep it on the other. The member's hold now stays across the failed dump and its repeat, and the test that the rule waited for, two Pods with open TCP connections and a first dump that fails after the peer has dumped, has run on GB300 and on kind (#1317, #1328). |
 | The restore's hold as an nftables table in the restore Pod's network namespace, as in earlier revisions of this SNEP | It needs nf_tables on every node, and it cannot serve a `hostNetwork` Pod, whose namespace is the node's: the table would sit in the node's firewall, where it could drop another program's packets, outlive the Pod if the agent crashed, and collide between two members on one node. Programs on the restore container's cgroup act on that container's sockets only, write nothing to a firewall, and go away with their last link. |
 | A Session custom resource, or Secrets that persist each session from alpha | It would let an attempt survive a coordinator restart, but every operation would become an API write, fabric handles and bootstrap identifiers would sit in etcd, and a takeover helps only if it beats the hold and library timeouts; because every session pattern is safe to repeat, replicating sessions stays open as a change to the coordinator alone. |
 | cuInterpose as a CUDA Checkpoint client | CUDA does not order callbacks across clients, whereas cuInterpose must rebuild memory before libraries run, and it needs lockstep rounds at checkpoint as well as at restore. |
