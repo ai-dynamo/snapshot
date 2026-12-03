@@ -62,6 +62,9 @@ var ErrClaimChanged = errors.New("the restore Pod's claim changed")
 // container from the one the restore pinned.
 var ErrContainerChanged = errors.New("the pinned restore container was replaced")
 
+// ErrPodIPChanged reports that a Pod no longer has the IP the restore pinned.
+var ErrPodIPChanged = errors.New("the pinned restore Pod IP changed")
+
 // Apply writes conditions on the status of pod, as manager, fenced on uid: the
 // Pod's pinned UID, or, before the operator pins the member, the UID of the Pod
 // the agent read. An empty attempt expects an unclaimed Pod. Apply checks
@@ -84,6 +87,20 @@ var ErrContainerChanged = errors.New("the pinned restore container was replaced"
 func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
 	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, conditions ...corev1.PodCondition,
 ) (*corev1.Pod, error) {
+	return apply(ctx, client, pod, uid, attempt, manager, expected, "", conditions...)
+}
+
+// ApplyWithPodIP fences a commit write on the pinned address as well as the
+// Pod, its claim and its container. Each retry checks the new status.
+func ApplyWithPodIP(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
+	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, podIP string, conditions ...corev1.PodCondition,
+) (*corev1.Pod, error) {
+	return apply(ctx, client, pod, uid, attempt, manager, expected, podIP, conditions...)
+}
+
+func apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
+	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, podIP string, conditions ...corev1.PodCondition,
+) (*corev1.Pod, error) {
 	if err := validate(manager, conditions); err != nil {
 		return nil, err
 	}
@@ -97,6 +114,9 @@ func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 		}
 		if attempt == "" && (!maps.Equal(pod.Annotations, current.Annotations) || !maps.Equal(pod.Labels, current.Labels)) {
 			return nil, fmt.Errorf("pod %s/%s changed its restore declaration", current.Namespace, current.Name)
+		}
+		if err := CheckPodIP(current, podIP); err != nil {
+			return nil, err
 		}
 		if err := CheckContainer(current, expected); err != nil {
 			return nil, err
@@ -119,6 +139,15 @@ func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 		}
 	}
 	return nil, fmt.Errorf("pod %s/%s: the status write conflicted %d times", pod.Namespace, pod.Name, conflictLimit)
+}
+
+// CheckPodIP verifies the pinned address. An empty expected address omits
+// the check so a terminal report can still describe a changed pin.
+func CheckPodIP(pod *corev1.Pod, expected string) error {
+	if expected != "" && pod.Status.PodIP != expected {
+		return fmt.Errorf("%w: the restore Pod's IP is %q, expected %q", ErrPodIPChanged, pod.Status.PodIP, expected)
+	}
+	return nil
 }
 
 // CheckContainer fails if the Pod shows a replacement for the expected

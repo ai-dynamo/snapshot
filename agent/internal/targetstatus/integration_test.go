@@ -161,6 +161,52 @@ func TestApplyAgainstAnAPIServer(t *testing.T) {
 		assert.Nil(t, condition(read(t, client, pod), podcontract.RestoredCondition))
 	})
 
+	t.Run("checks the pinned IP at both commit writes", func(t *testing.T) {
+		for _, tc := range []struct {
+			manager string
+			cond    corev1.PodCondition
+		}{
+			{StartedFieldManager, started()},
+			{RestoreFieldManager, restored(corev1.ConditionFalse, podcontract.RestoreReasonInProgress)},
+		} {
+			t.Run(tc.manager, func(t *testing.T) {
+				for _, retry := range []bool{false, true} {
+					name := "changed before the first write"
+					if retry {
+						name = "changed before a conflict retry"
+					}
+					t.Run(name, func(t *testing.T) {
+						pod := createPod(t, client)
+						pods := client.CoreV1().Pods(pod.Namespace)
+						const pinned = "10.0.0.1"
+						pod.Status.PodIP = pinned
+						stale, err := pods.UpdateStatus(t.Context(), pod, metav1.UpdateOptions{})
+						require.NoError(t, err)
+						changed := stale.DeepCopy()
+						changed.Status.PodIP = "10.0.0.2"
+						live, err := pods.UpdateStatus(t.Context(), changed, metav1.UpdateOptions{})
+						require.NoError(t, err)
+						observed := live
+						var reads int32
+						if retry {
+							observed = stale
+							reads = 1
+						}
+						counting := &countingClient{Interface: client}
+						_, err = ApplyWithPodIP(t.Context(), counting, observed, pod.UID, "", tc.manager, nil, pinned, tc.cond)
+						require.ErrorIs(t, err, ErrPodIPChanged)
+						assert.Contains(t, err.Error(), live.Status.PodIP)
+						assert.Equal(t, reads, counting.gets.Load())
+						assert.Nil(t, condition(read(t, client, pod), tc.cond.Type))
+						// A terminal message is still writable after the pin changes.
+						mustApply(t, client, live, pod.UID, RestoreFieldManager,
+							restored(corev1.ConditionFalse, podcontract.RestoreReasonFailed))
+					})
+				}
+			})
+		}
+	})
+
 	t.Run("refuses a Pod replaced while a write is outstanding", func(t *testing.T) {
 		original := read(t, client, createPod(t, client))
 		replacement := replace(t, client, original)

@@ -392,6 +392,55 @@ func podCondition(t *testing.T, w *NodeController, name string, conditionType st
 	return nil
 }
 
+func TestGroupRestoreStopsAtACommitWriteWhenThePodIPChanges(t *testing.T) {
+	for _, reason := range []string{"RestoreStarted", podcontract.RestoreReasonInProgress} {
+		t.Run(reason, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			var w *NodeController
+			executor := &memberRestore{w: func() *NodeController { return w }}
+			w, _, _ = groupRestoreController(t, srv, rg, executor.fn)
+			clientset := w.clientset.(*fake.Clientset)
+			pod := rg.pods[0]
+			const changedIP = "10.1.0.99"
+			var conflicted atomic.Bool
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				patch := action.(clientgotesting.PatchAction)
+				if patch.GetSubresource() != "status" || patch.GetName() != pod.Name ||
+					!strings.Contains(string(patch.GetPatch()), reason) || !conflicted.CompareAndSwap(false, true) {
+					return false, nil, nil
+				}
+				obj, err := clientset.Tracker().Get(action.GetResource(), pod.Namespace, pod.Name)
+				if err != nil {
+					return true, nil, err
+				}
+				changed := obj.(*corev1.Pod).DeepCopy()
+				changed.Status.PodIP = changedIP
+				if err := clientset.Tracker().Update(action.GetResource(), changed, pod.Namespace); err != nil {
+					return true, nil, err
+				}
+				return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod.Name, errors.New("the Pod IP changed"))
+			})
+
+			restoreBoth(t, w, rg)
+			waitForLeaving(t, w)
+
+			assert.True(t, conflicted.Load())
+			assert.NotContains(t, executor.steps(), "leader released")
+			for _, step := range executor.steps() {
+				assert.NotContains(t, step, "leader committed:")
+			}
+			failed := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, failed)
+			assert.Equal(t, podcontract.RestoreReasonFailed, failed.Reason)
+			assert.Contains(t, failed.Message, changedIP)
+			group := podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition)
+			require.NotNil(t, group)
+			assert.Equal(t, snapshotv1alpha1.PodGroupReasonPodIPChanged, group.Reason)
+		})
+	}
+}
+
 func TestGroupRestoreOfTwoMembersThroughTheirSession(t *testing.T) {
 	rg := newRestoreGroup(t)
 	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
