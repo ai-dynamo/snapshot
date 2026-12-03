@@ -67,7 +67,9 @@ func BuildDumpOptions(
 		// operator treats the source's death as the expected outcome of a
 		// successful capture.
 		LeaveRunning: proto.Bool(false),
-		// Always externalize network namespace
+		// Always externalize network namespace. CRIU dumps a network namespace
+		// only when it is not CRIU's own, so this names nothing for a
+		// hostNetwork Pod, whose namespace is the node's, as the agent's is.
 		External: []string{fmt.Sprintf("net[%d]:extNetNs", state.NetNSInode)},
 	}
 	criuOpts.ExtMnt = toExtMountMaps(externalized)

@@ -75,8 +75,10 @@ func LastRestoreError(checkpointPath, workDir string) string {
 const criuRestoreSummary = "Restoring FAILED."
 
 // criuFollowOnError matches errors CRIU logs after the failure that caused
-// them: the restore summary and the exit of a task that hit the real error.
-var criuFollowOnError = regexp.MustCompile(`^(Restoring FAILED\.|\d+ exited, status=\d+|\d+ killed by signal \d+: .*)$`)
+// them: the restore summary, the exit of a task that hit the real error, and
+// the descriptor that a task could not open, which follows what the open of
+// its file or socket logged, such as a bind that failed.
+var criuFollowOnError = regexp.MustCompile(`^(Restoring FAILED\.|\d+ exited, status=\d+|\d+ killed by signal \d+: .*|Unable to open fd=\d+ id=0x[0-9a-f]+)$`)
 
 // lastCRIUError returns the message of the last "Error (file:line): msg" line
 // logged before the restore summary, skipping follow-on errors unless nothing

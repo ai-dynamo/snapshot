@@ -51,10 +51,22 @@ func holdConnection(address string) int {
 	return 0
 }
 
-// A capture turns the keepalive of the sockets of its source container off,
-// in the processes of the container's cgroup, and back on, without touching
-// the socket's keepalive times or a socket of another cgroup.
-func TestSuspendKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
+// holder is a process of a container: it is in a cgroup of its own, below the
+// test's, and has one connection, with keepalive on, to a socket of the test
+// process, which is in another cgroup and in the same network namespace.
+type holder struct {
+	cgroup string
+	// connection is the holder's connection, as its end has it.
+	connection criu.TCPConnection
+	// server is the test process's end of the connection.
+	server *net.TCPConn
+	// options returns the SO_KEEPALIVE, keepalive time, interval and probe
+	// count of the holder's socket.
+	options func() string
+}
+
+func startHolder(t *testing.T) *holder {
+	t.Helper()
 	if os.Getenv("SNAPSHOT_PRIVILEGED_TESTS") != "1" {
 		t.Skip("set SNAPSHOT_PRIVILEGED_TESTS=1 in a privileged Linux environment")
 	}
@@ -80,24 +92,24 @@ func TestSuspendKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
-	holder := exec.Command(os.Args[0])
-	holder.Env = append(os.Environ(), holderEnv+"="+listener.Addr().String())
-	holder.Stderr = os.Stderr
-	questions, err := holder.StdinPipe()
+	t.Cleanup(func() { listener.Close() })
+	process := exec.Command(os.Args[0])
+	process.Env = append(os.Environ(), holderEnv+"="+listener.Addr().String())
+	process.Stderr = os.Stderr
+	questions, err := process.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	output, err := holder.StdoutPipe()
+	output, err := process.StdoutPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := holder.Start(); err != nil {
+	if err := process.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		questions.Close()
-		_ = holder.Wait()
+		_ = process.Wait()
 	})
 	answers := bufio.NewScanner(output)
 	answer := func() string {
@@ -107,47 +119,58 @@ func TestSuspendKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
 		}
 		return answers.Text()
 	}
-	options := func() string {
-		t.Helper()
-		if _, err := fmt.Fprintln(questions); err != nil {
-			t.Fatal(err)
-		}
-		return answer()
-	}
 	holderAddr := netip.MustParseAddrPort(answer())
-	// The other end of the holder's connection is this process's, in another
-	// cgroup, and has keepalive too.
 	server, err := listener.Accept()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer server.Close()
-	setKeepalive(t, server.(*net.TCPConn), true)
-	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), []byte(strconv.Itoa(holder.Process.Pid)), 0o600); err != nil {
+	t.Cleanup(func() { server.Close() })
+	if err := os.WriteFile(filepath.Join(cgroup, "cgroup.procs"), []byte(strconv.Itoa(process.Process.Pid)), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if got := options(); got != "1 5 2 5" {
+	h := &holder{
+		cgroup:     cgroup,
+		connection: criu.TCPConnection{Local: holderAddr, Remote: netip.MustParseAddrPort(listener.Addr().String()), KeepAlive: true},
+		server:     server.(*net.TCPConn),
+		options: func() string {
+			t.Helper()
+			if _, err := fmt.Fprintln(questions); err != nil {
+				t.Fatal(err)
+			}
+			return answer()
+		},
+	}
+	if got := h.options(); got != "1 5 2 5" {
 		t.Fatalf("the holder's SO_KEEPALIVE, time, interval and probes are %q before, want 1 5 2 5", got)
 	}
+	return h
+}
 
-	suspended, err := SuspendKeepalive(cgroup)
+// A capture turns the keepalive of the sockets of its source container off,
+// in the processes of the container's cgroup, and back on, without touching
+// the socket's keepalive times or a socket of another cgroup.
+func TestSuspendKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
+	h := startHolder(t)
+	// The other end of the holder's connection has keepalive too.
+	setKeepalive(t, h.server, true)
+
+	suspended, err := SuspendKeepalive(h.cgroup)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := criu.TCPConnection{Local: holderAddr, Remote: netip.MustParseAddrPort(listener.Addr().String()), KeepAlive: true}
 	sockets := suspended.Sockets()
 	if len(sockets) != 1 {
 		t.Fatalf("turned keepalive off on %v, want the holder's socket alone", sockets)
 	}
 	for _, got := range sockets {
-		if got != want {
-			t.Errorf("turned keepalive off on %v, want %v", got, want)
+		if got != h.connection {
+			t.Errorf("turned keepalive off on %v, want %v", got, h.connection)
 		}
 	}
-	if got := options(); got != "0 5 2 5" {
+	if got := h.options(); got != "0 5 2 5" {
 		t.Errorf("the holder's SO_KEEPALIVE, time, interval and probes are %q under the hold, want 0 5 2 5", got)
 	}
-	if got := keepaliveOptions(t, server.(*net.TCPConn)); got != [4]int{1, 5, 2, 5} {
+	if got := keepaliveOptions(t, h.server); got != [4]int{1, 5, 2, 5} {
 		t.Errorf("the keepalive options of a socket of another cgroup are %v, want 1 5 2 5", got)
 	}
 
@@ -158,7 +181,39 @@ func TestSuspendKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
 	if resumed != 1 {
 		t.Errorf("turned keepalive back on on %d sockets, want 1", resumed)
 	}
-	if got := options(); got != "1 5 2 5" {
+	if got := h.options(); got != "1 5 2 5" {
 		t.Errorf("the holder's SO_KEEPALIVE, time, interval and probes are %q after, want 1 5 2 5", got)
+	}
+}
+
+// A restore turns the keepalive of its restored sockets back on in the
+// processes of the restore container's cgroup. It does not visit a process of
+// another cgroup in the same network namespace, which on the host network is
+// any process of the node, even for a connection that the process has.
+func TestRestoreKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
+	h := startHolder(t)
+	// As CRIU restores a kept connection: without keepalive.
+	if _, err := SuspendKeepalive(h.cgroup); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.options(); got != "0 5 2 5" {
+		t.Fatalf("the holder's SO_KEEPALIVE, time, interval and probes are %q as restored, want 0 5 2 5", got)
+	}
+	// The connection's other end, of a process outside the cgroup.
+	if err := h.server.SetKeepAlive(false); err != nil {
+		t.Fatal(err)
+	}
+	outside := criu.TCPConnection{Local: h.connection.Remote, Remote: h.connection.Local, KeepAlive: true}
+
+	err := RestoreKeepalive(h.cgroup, []criu.TCPConnection{h.connection, outside})
+	want := fmt.Sprintf("found 1 of the 2 connections that had SO_KEEPALIVE, and not %s to %s", outside.Local, outside.Remote)
+	if err == nil || err.Error() != want {
+		t.Errorf("RestoreKeepalive with a connection of a process outside the cgroup = %v, want %q", err, want)
+	}
+	if got := h.options(); got != "1 5 2 5" {
+		t.Errorf("the holder's SO_KEEPALIVE, time, interval and probes are %q after, want 1 5 2 5", got)
+	}
+	if got := keepaliveOptions(t, h.server)[0]; got != 0 {
+		t.Errorf("SO_KEEPALIVE of a socket of another cgroup is %d, want 0", got)
 	}
 }

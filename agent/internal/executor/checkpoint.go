@@ -311,7 +311,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	if req.Group != nil {
 		admitStart := time.Now()
 		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName,
-			req.HostNetwork, cfg.CRIU.TcpEstablished, state)
+			cfg.CRIU.TcpEstablished, state)
 		if err != nil {
 			return nil, failStep(StepAdmitGroup, err)
 		}
