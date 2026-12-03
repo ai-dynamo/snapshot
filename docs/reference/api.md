@@ -228,6 +228,9 @@ The operator reports these fields in `status`.
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
 The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
+An unfinished member reaches `Checkpointed` when its bound
+`PodSnapshotContent` matches the recorded UID and is Ready. A failed
+`PodSnapshot` or a deleted pinned `PodSnapshot` takes precedence.
 `Checkpointed` and `Failed` are final.
 
 ### PodGroupSnapshotContent
@@ -242,6 +245,10 @@ record binds each member's content by name and UID.
 | `status.members`           | []PodGroupSnapshotContentMemberStatus | Bindings keyed by `id`. Each entry names a declared member. |
 | `status.members[].content` | ObjectIdentity                        | Name and UID of the member's `PodSnapshotContent`. A binding cannot change or be removed. |
 | `status.conditions`        | []Condition                           | `Ready` when every declared member is bound and its content exists with the recorded UID and is Ready. |
+
+If the record is ready, the reason is `Checkpointed`. If it is unavailable,
+the reason is `ArtifactUnavailable`. The condition's message names the members
+that prevent readiness and why, up to the condition message limit.
 
 ### PodGroupRestore
 
@@ -299,7 +306,7 @@ Read the condition's `reason` and `message` for detail.
 |------------|-----------|
 | `Formed`   | The restore group has fixed its membership. The reason is `GroupFormed`. |
 | `Admitted` | The attempt has committed, with reason `Committed`. |
-| `Ready`    | Every group snapshot member is `Checkpointed`, or every group restore member is `Released`. For group content, every member is bound and Ready. |
+| `Ready`    | For a group snapshot, every member is `Checkpointed` and the bound group content is Ready. For a group restore, every member is `Released`. For group content, every member is bound and Ready. |
 | `Failed`   | The attempt failed. |
 
 Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
