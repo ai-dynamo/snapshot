@@ -334,16 +334,24 @@ func (r *PodGroupSnapshotReconciler) readLiveGroup(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
 ) (*snapshotv1alpha1.PodGroupSnapshot, error) {
 	live := &snapshotv1alpha1.PodGroupSnapshot{}
-	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(group), live); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil, nil
-		}
+	err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(group), live)
+	var reason string
+	switch {
+	case apierrors.IsNotFound(err):
+		reason = "group not found"
+	case err != nil:
 		return nil, fmt.Errorf("confirm PodGroupSnapshot %q before creating member work: %w", group.Name, err)
+	case live.UID != group.UID:
+		reason = "group UID changed"
+	case !live.DeletionTimestamp.IsZero():
+		reason = "group is being deleted"
+	case live.ResourceVersion != group.ResourceVersion:
+		reason = "group resourceVersion changed"
+	default:
+		return live, nil
 	}
-	if live.UID != group.UID || !live.DeletionTimestamp.IsZero() || live.ResourceVersion != group.ResourceVersion {
-		return nil, nil
-	}
-	return live, nil
+	log.FromContext(ctx).V(1).Info("Skip group checkpoint work", "reason", reason)
+	return nil, nil
 }
 
 // createMemberPodSnapshot creates one member's PodSnapshot with its recorded
