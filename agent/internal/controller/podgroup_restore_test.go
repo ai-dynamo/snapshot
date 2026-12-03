@@ -104,7 +104,7 @@ func newRestoreGroup(t *testing.T) *restoreGroup {
 		pod := groupTarget(t, fmt.Sprintf("target-%d", rank), fmt.Sprintf("10.1.0.%d", rank+1))
 		pod.Labels["member"] = id
 		rg.pods = append(rg.pods, pod)
-		mapping := []snapshotv1alpha1.ContainerMapping{{Source: "main", Destination: "engine"}}
+		mapping := []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "engine"}}
 		rg.restore.Status.Pods = append(rg.restore.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
 			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true, ContainerMappings: mapping,
 		})
