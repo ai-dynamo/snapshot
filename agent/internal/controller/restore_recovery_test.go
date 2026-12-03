@@ -463,7 +463,7 @@ func TestFailureSummary(t *testing.T) {
 			err:  untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_CORRUPT, "bad index")),
 			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_CORRUPT: bad index", SnapshotUnusable: true},
 		},
-		"a final code that names this node": {
+		"a non-retryable code that names this node": {
 			err:  untouched(pagebroker.NewFailureError(pagebroker.Failure_ACCESS_DENIED, "no access")),
 			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ACCESS_DENIED: no access"},
 		},
@@ -502,7 +502,7 @@ func TestRunRestoreRecordsTheLastFailure(t *testing.T) {
 			limit: "2", failure: changedByCRIU,
 			want: types.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"},
 		},
-		"ended by a final failure": {
+		"ended by a non-retryable failure": {
 			limit: "2", failure: untouched(pagebroker.NewFailureError(pagebroker.Failure_ARTIFACT_NOT_FOUND, "gone")),
 			want: types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker ARTIFACT_NOT_FOUND: gone", SnapshotUnusable: true},
 		},

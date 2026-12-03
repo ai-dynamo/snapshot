@@ -75,8 +75,8 @@ var nonRetryableCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_INVALID_REQUEST:      true,
 }
 
-// snapshotUnusableCodes are the final codes that name the snapshot. The others
-// name this node's access or configuration, or the request.
+// snapshotUnusableCodes are the non-retryable codes that name the snapshot. The
+// others name this node's access or configuration, or the request.
 var snapshotUnusableCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_ARTIFACT_NOT_FOUND:   true,
 	pagebroker.Failure_ARTIFACT_CORRUPT:     true,
