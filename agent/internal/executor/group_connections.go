@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -17,15 +18,30 @@ import (
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cgrouphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/tcphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
-// liftHoldFunc is overridden in tests: tcphold.Lift changes the nftables of a
-// Pod's network namespace.
-var liftHoldFunc = tcphold.Lift
+// connectionHold is a cgrouphold.Hold.
+type connectionHold interface {
+	Files() []*os.File
+	Dropped() (ingress, egress uint64, err error)
+	Lift() error
+}
+
+// installHoldFunc is overridden in tests: cgrouphold.Install attaches programs
+// to a container's cgroup, which takes the agent's capabilities.
+var installHoldFunc = func(cgroupPath string, connections []criu.TCPConnection) (connectionHold, error) {
+	installed, err := cgrouphold.Install(cgroupPath, connections)
+	if err != nil {
+		return nil, err
+	}
+	return installed, nil
+}
 
 // keptConnections is the agent's side of a group member's restore, which keeps
 // the member's TCP connections to the other members.
@@ -41,6 +57,20 @@ var liftHoldFunc = tcphold.Lift
 // restored its sockets, the agent lifts the hold, turns keepalive back on, and
 // lets CRIU continue, so no task runs while a peer it talks to does not exist
 // yet.
+//
+// The hold is on the cgroup of the restore Pod's container, into which CRIU
+// moves the restored processes before they create their sockets. The agent has
+// the hold's links from the install until its lift, which detaches the
+// programs whoever else has the links: in serve once every member has restored
+// its sockets, or in close when the restore failed before that. nsrestore
+// inherits a copy of the links, as does the nsenter that starts it and exits
+// with it, and does nothing with them. They keep the hold in place for as long
+// as nsrestore lives when the agent dies before its lift: nsrestore then gets
+// no answer, aborts the CRIU restore, which ends the restored processes, and
+// exits, and the kernel removes the hold with the last copy. The links are
+// close-on-exec in nsrestore, so CRIU and the restored processes never have
+// them, and the hold is not pinned, so no hold outlasts both the agent and
+// nsrestore.
 type keptConnections struct {
 	log     logr.Logger
 	attempt string
@@ -50,6 +80,8 @@ type keptConnections struct {
 	socketsRestored func(context.Context) error
 	pid             int
 	connections     []criu.TCPConnection
+	// hold drops the packets of connections. It is nil when there are none.
+	hold connectionHold
 	// lifted is set once a lift has removed the hold, after which there is
 	// nothing left to lift.
 	lifted atomic.Bool
@@ -69,13 +101,13 @@ type keptConnections struct {
 }
 
 // keepConnections holds the connections a restore from checkpointPath keeps for
-// g's other members, in the network namespace of the placeholder pid, and
+// g's other members, on the cgroup of the placeholder that snap describes, and
 // serves nsrestore's end of the peer sync socket until nsrestore reports its
 // restored sockets. Only a capture that kept its established connections has
 // any to keep. Every member passes the sockets-restored barrier, whether or not
 // it keeps a connection.
 func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, manifest *types.CheckpointManifest,
-	targetPodIP string, pid int, checkpointPath string,
+	targetPodIP string, snap *types.RestoreContainerSnapshot, checkpointPath string,
 ) (*keptConnections, error) {
 	peers, ipMap, err := groupIPMaps(g, manifest, targetPodIP)
 	if err != nil {
@@ -100,31 +132,66 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 		attempt:         g.Attempt(),
 		peers:           peers,
 		socketsRestored: func(ctx context.Context) error { return g.Barrier(ctx, group.SocketsRestored) },
-		pid:             pid,
+		pid:             snap.PlaceholderPID,
 		connections:     connections,
 		agent:           agent,
 		nsrestore:       nsrestore,
 		served:          make(chan error, 1),
 	}
-	if len(connections) > 0 {
-		if err := tcphold.Install(pid, k.attempt, connections); err != nil {
-			k.close()
-			return nil, err
-		}
-		log.Info("Holding the connections kept for the group's other members",
-			"attempt", k.attempt, "connections", len(connections))
+	if err := k.install(manifest, snap.CgroupRoot); err != nil {
+		k.close()
+		return nil, err
 	}
 	k.start(ctx)
 	return k, nil
 }
 
+// install installs the hold on k's connections, if it has any, on the cgroup
+// at cgroupRoot.
+func (k *keptConnections) install(manifest *types.CheckpointManifest, cgroupRoot string) error {
+	if len(k.connections) == 0 {
+		return nil
+	}
+	cgroupPath, err := heldCgroup(manifest, cgroupRoot)
+	if err != nil {
+		return err
+	}
+	if k.hold, err = installHoldFunc(cgroupPath, k.connections); err != nil {
+		return err
+	}
+	k.log.Info("Holding the connections kept for the group's other members",
+		"attempt", k.attempt, "cgroup", cgroupPath, "connections", len(k.connections))
+	for _, c := range k.connections {
+		k.log.V(1).Info("Holding a connection", "attempt", k.attempt,
+			"local", c.Local.String(), "remote", c.Remote.String(), "keepalive", c.KeepAlive)
+	}
+	return nil
+}
+
+// heldCgroup returns the directory of the cgroup on which a restore from
+// manifest holds its kept connections: the one at cgroupRoot, the
+// placeholder's, where CRIU puts the restored processes, and with them their
+// sockets, in every manageCgroupsMode but ignore.
+func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, error) {
+	if cgroupRoot == "" {
+		return "", errors.New("the cgroup of the restore Pod's container is not known, and a pod group holds " +
+			"the kept TCP connections on it: check that the node uses cgroup v2")
+	}
+	if mode := manifest.CRIUDump.CRIU.ManageCgroupsMode; !criu.RestoresIntoCgroupRoot(mode) {
+		return "", fmt.Errorf("the capture's manageCgroupsMode %q leaves the restored processes out of the "+
+			"container's cgroup, where a pod group holds the kept TCP connections: capture with manageCgroupsMode soft", mode)
+	}
+	return filepath.Join(snapshotruntime.HostCgroupPath, cgroupRoot), nil
+}
+
 // checkKeptConnections refuses, before g's attempt commits, a restore that
 // could not keep its connections to g's other members: one whose IP map moves
 // two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one into a hostNetwork Pod or one where
-// the network namespace of the placeholder pid cannot hold them.
+// kept its established connections, one into a hostNetwork Pod or one where a
+// hold of no connection cannot be installed on the placeholder's cgroup, at
+// cgroupRoot, and lifted.
 func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string, hostNetwork bool,
-	pid int,
+	cgroupRoot string,
 ) error {
 	if err := checkPodNetwork("the restore Pod", hostNetwork, manifest.CRIUDump.CRIU.TcpEstablished); err != nil {
 		return err
@@ -135,18 +202,19 @@ func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, t
 	if !manifest.CRIUDump.CRIU.TcpEstablished {
 		return nil
 	}
-	return tcphold.Check(pid)
+	cgroupPath, err := heldCgroup(manifest, cgroupRoot)
+	if err != nil {
+		return err
+	}
+	return cgrouphold.Check(cgroupPath)
 }
 
 // checkPodNetwork refuses a member whose Pod, which pod names, uses hostNetwork
 // when the member keeps its TCP connections. Such a Pod's network namespace is
-// the node's. A hold there would sit in the node's firewall, where it could drop
-// another program's packets with the same addresses and ports, under a name
-// that every member of the attempt on that node shares. The node's IP is every
-// hostNetwork Pod's, so a connection to a peer's IP need not reach the peer.
-// CRIU's dump locks the connections it keeps in the Pod's network namespace as
-// well, and leaves them locked once the dump succeeds, so the capture would
-// leave rules in the node's firewall too.
+// the node's. CRIU's dump locks the connections it keeps in the Pod's network
+// namespace, and leaves them locked once the dump succeeds, so the capture
+// would leave rules in the node's firewall. The node's IP is every hostNetwork
+// Pod's, so a connection to a peer's IP need not reach the peer.
 func checkPodNetwork(pod string, hostNetwork, keepsConnections bool) error {
 	if !hostNetwork || !keepsConnections {
 		return nil
@@ -198,11 +266,19 @@ func peerSyncSocket() (agent, nsrestore *os.File, err error) {
 	return os.NewFile(uintptr(fds[0]), "peer-sync-agent"), os.NewFile(uintptr(fds[1]), "peer-sync-nsrestore"), nil
 }
 
-// inherit passes nsrestore the peer IPs and its end of the peer sync socket.
+// inherit passes nsrestore the peer IPs, its end of the peer sync socket, and
+// the hold's links.
 func (k *keptConnections) inherit(cmd *exec.Cmd) {
 	cmd.Args = append(cmd.Args, "--peer-ips", k.peers.String(),
 		"--peer-sync-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
 	cmd.ExtraFiles = append(cmd.ExtraFiles, k.nsrestore)
+	if k.hold == nil {
+		return
+	}
+	for _, link := range k.hold.Files() {
+		cmd.Args = append(cmd.Args, "--hold-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
+		cmd.ExtraFiles = append(cmd.ExtraFiles, link)
+	}
 }
 
 // serve waits for nsrestore to report its restored sockets, then for every
@@ -263,16 +339,19 @@ func (k *keptConnections) wait(nsrestoreErr error) error {
 }
 
 // lift removes the hold, if the member keeps any connection and no lift has
-// removed it yet. Lifting a hold that is gone succeeds, so a lift that failed
-// can be tried again.
+// removed it yet. A lift that failed can be tried again.
 func (k *keptConnections) lift() error {
-	if len(k.connections) == 0 || k.lifted.Load() {
+	if k.hold == nil || k.lifted.Load() {
 		return nil
 	}
-	if err := liftHoldFunc(k.pid, k.attempt); err != nil {
+	if err := k.hold.Lift(); err != nil {
 		return err
 	}
 	k.lifted.Store(true)
+	// A lifted hold has its final counts, which cannot fail to be read.
+	ingress, egress, _ := k.hold.Dropped()
+	k.log.Info("Lifted the hold on the kept connections",
+		"attempt", k.attempt, "dropped_ingress", ingress, "dropped_egress", egress)
 	return nil
 }
 

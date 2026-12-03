@@ -324,7 +324,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
 		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, func() error {
-			return checkKeptConnections(req.Group, manifest, req.TargetPodIP, req.HostNetwork, snap.PlaceholderPID)
+			return checkKeptConnections(req.Group, manifest, req.TargetPodIP, req.HostNetwork, snap.CgroupRoot)
 		}); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
@@ -390,7 +390,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if !direct {
 			checkpointPath = staged
 		}
-		kept, err = keepConnections(ctx, log, req.Group, manifest, req.TargetPodIP, snap.PlaceholderPID, checkpointPath)
+		kept, err = keepConnections(ctx, log, req.Group, manifest, req.TargetPodIP, snap, checkpointPath)
 		if err != nil {
 			return RestoreResult{}, failStep(StepKeepPeerConnections, err)
 		}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -48,6 +49,12 @@ func main() {
 	peerSyncFD := flag.Int("peer-sync-fd", -1, "Inherited socket on which a group member's restore reports its restored sockets and waits for the agent")
 	relaySessionFD := flag.Int("relay-session-fd", -1, "Inherited session socket of the cuInterpose relay of a pod group member")
 	relayArgs := flag.String("relay-args", "", "Space-separated arguments that place the cuInterpose relay in its pod group")
+	var holdFDs []int
+	flag.Func("hold-fd", "Inherited link of the hold on a group member's kept TCP connections, once per link. The hold lasts while this process has it", func(value string) error {
+		fd, err := strconv.Atoi(value)
+		holdFDs = append(holdFDs, fd)
+		return err
+	})
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinDst, "Path where the agent binary bundle is mounted in this namespace")
 	flag.Parse()
 
@@ -74,6 +81,9 @@ func main() {
 			fatal(log, err, "invalid peer sync socket")
 		}
 		opts.PeerSync = os.NewFile(uintptr(*peerSyncFD), "peer-sync")
+	}
+	if err := keepHoldLinks(holdFDs); err != nil {
+		fatal(log, err, "invalid hold links")
 	}
 	if *relaySessionFD >= 0 {
 		if err := validateInheritedDescriptors([]inheritedDescriptor{{"relay session socket", *relaySessionFD, unix.S_IFSOCK}}); err != nil {
@@ -155,6 +165,23 @@ func validateInheritedDescriptors(descriptors []inheritedDescriptor) error {
 			return fmt.Errorf("invalid %s descriptor type", descriptor.name)
 		}
 		unix.CloseOnExec(descriptor.fd)
+	}
+	return nil
+}
+
+// keepHoldLinks keeps the inherited links of the agent's hold on the kept TCP
+// connections open in this process alone, until it exits. The hold is then in
+// place for as long as this process lives, also when the agent is gone, and no
+// longer: CRIU and the restored processes, which may outlive this process, do
+// not inherit the links.
+func keepHoldLinks(fds []int) error {
+	for _, fd := range fds {
+		if fd < minimumInheritedDescriptor {
+			return fmt.Errorf("hold link descriptor %d is not an inherited descriptor", fd)
+		}
+		if _, err := unix.FcntlInt(uintptr(fd), unix.F_SETFD, unix.FD_CLOEXEC); err != nil {
+			return fmt.Errorf("hold link descriptor %d: %w", fd, err)
+		}
 	}
 	return nil
 }
