@@ -66,11 +66,11 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	}
 	containerID := w.groupDestinationContainerID(live, destination)
 	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
-		if isRestoreTerminal(live) {
-			return nil, w.handleTerminalRestorePod(ctx, live)
-		}
 		if outcome.panicPod != nil {
 			return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
+		}
+		if isRestoreTerminal(live) {
+			return nil, w.handleTerminalRestorePod(ctx, live)
 		}
 		return nil, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
 	}

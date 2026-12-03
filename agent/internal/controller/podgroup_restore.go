@@ -321,18 +321,13 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 	if pod.DeletionTimestamp != nil {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
 	}
-	retryPanicReport := false
-	if outcome := w.pendingRestoreOutcome(pod); outcome != nil && outcome.panicPod != nil {
-		if claim == "" && (!maps.Equal(pod.Annotations, outcome.panicPod.Annotations) ||
-			!maps.Equal(pod.Labels, outcome.panicPod.Labels)) {
-			w.podGroups.restoreOutcomes.Delete(pod.UID)
-		} else if !w.restoreHandled(pod) {
-			retryPanicReport = w.finishGroupRestore(ctx, log, outcome.panicPod, outcome) != nil
-			if claim == "" {
-				return retryPanicReport
+	if claim == "" {
+		if outcome := w.pendingRestoreOutcome(pod); outcome != nil && outcome.panicPod != nil {
+			if maps.Equal(pod.Annotations, outcome.panicPod.Annotations) &&
+				maps.Equal(pod.Labels, outcome.panicPod.Labels) {
+				return w.reportGroupRestoreWait(ctx, log, pod, outcome.reason, outcome.message)
 			}
-		} else if claim == "" {
-			return w.removeRestoreFinalizerWithEvent(ctx, pod)
+			w.podGroups.restoreOutcomes.Delete(pod.UID)
 		}
 	}
 	if claim == "" {
@@ -368,11 +363,6 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 		}
 		pod = released
 	}
-	if retryPanicReport {
-		// A failed attempt can still end its destination while reporting
-		// fails. An active attempt must wait for the saved report.
-		return true
-	}
 	if w.restoreHandled(pod) {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
 	}
@@ -380,6 +370,17 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 		return w.handleTerminalRestorePod(ctx, pod)
 	}
 	if outcome := w.pendingRestoreOutcome(pod); outcome != nil {
+		if outcome.panicPod != nil {
+			if reason == "" {
+				// The operator needs the failure before it can end the attempt.
+				return w.reportGroupRestoreWait(ctx, log, pod, outcome.reason, outcome.message)
+			}
+			// Cleanup confirmed release. Keep that decision across report
+			// and finalizer retries, even if the container changes.
+			saved := *outcome
+			saved.skipDestinationCleanup = true
+			outcome = &saved
+		}
 		return w.finishGroupRestore(ctx, log, pod, outcome) != nil
 	}
 	if isRestoreTerminal(pod) {
@@ -942,6 +943,9 @@ func (w *NodeController) pendingRestoreOutcome(pod *corev1.Pod) *restoreOutcome 
 	}
 	outcome := held.(*restoreOutcome)
 	if outcome.attempt != ktypes.UID(pod.Annotations[podcontract.RestoreGroupUIDAnnotation]) {
+		if outcome.attempt == "" && outcome.panicPod != nil {
+			w.podGroups.restoreOutcomes.Delete(pod.UID)
+		}
 		return nil
 	}
 	return outcome
@@ -1022,8 +1026,12 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 func (w *NodeController) failGroupRestoreAfterPanic(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	outcome := failedOutcome(nil, pod, "", cause)
 	outcome.panicPod = pod.DeepCopy()
+	if outcome.attempt == "" {
+		outcome.reason = reasonGroupPending
+	}
+	w.podGroups.restoreOutcomes.Store(pod.UID, outcome)
 	for range panicStatusRetries {
-		if err := w.finishGroupRestore(ctx, w.log, pod, outcome); err == nil {
+		if !w.reportGroupRestoreWait(ctx, w.log, pod, outcome.reason, outcome.message) {
 			return false
 		}
 	}

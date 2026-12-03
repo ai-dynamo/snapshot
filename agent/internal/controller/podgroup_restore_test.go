@@ -1179,6 +1179,8 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 			pod := rg.pods[0]
 			if tc.unclaimed {
 				delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			} else {
+				pod.Finalizers = []string{restorePodFinalizer}
 			}
 			w, k, _ := groupRestoreController(t, nil, rg, nil)
 			w.restoreQueue.ShutDown()
@@ -1200,7 +1202,7 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 				if action.GetSubresource() != "status" {
 					return false, nil, nil
 				}
-				if tc.unclaimed && strings.Contains(string(action.(clientgotesting.PatchAction).GetPatch()), reasonGroupPending) {
+				if tc.unclaimed && strings.Contains(string(action.(clientgotesting.PatchAction).GetPatch()), "Waiting for the operator to claim") {
 					starts++
 					panic(cause)
 				}
@@ -1245,9 +1247,32 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 
 			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
 			require.NotNil(t, restored)
-			assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
 			assert.Contains(t, restored.Message, cause)
 			assert.Equal(t, 1, starts, "the retry does not replay the work")
+			if tc.unclaimed {
+				assert.Equal(t, reasonGroupPending, restored.Reason)
+				assert.False(t, w.restoreHandled(pod))
+				assert.False(t, isRestoreTerminal(readTarget(t, w, pod)))
+				return
+			}
+			assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+			if !tc.ends {
+				assert.True(t, hasFinalizer(readTarget(t, w, pod), restorePodFinalizer))
+				assert.False(t, w.restoreHandled(pod))
+				assert.Empty(t, eventsForReason(w.clientset.(*fake.Clientset), podcontract.RestoreReasonFailed))
+				failRestoreAttempt(rg)
+				require.NoError(t, w.podGroups.restores.Update(mustUnstructured(t, rg.restore)))
+				assert.False(t, serveTarget(t, w, pod))
+				assert.False(t, hasFinalizer(readTarget(t, w, pod), restorePodFinalizer))
+				assert.Len(t, eventsForReason(w.clientset.(*fake.Clientset), session.ReasonCancelled), 1)
+				finalizerWrites := 0
+				for _, action := range w.clientset.(*fake.Clientset).Actions() {
+					if action.Matches("patch", "pods") && action.GetSubresource() == "" {
+						finalizerWrites++
+					}
+				}
+				assert.Equal(t, 1, finalizerWrites)
+			}
 			if tc.ends {
 				assert.Equal(t, []int{7}, k.list(), "the failed attempt still ends the unreleased destination")
 				group := podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition)
@@ -1256,6 +1281,65 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReleasedGroupPanicFinalizesOnceAfterAFailedFinalizerWrite(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := rg.pods[0]
+	pod.Finalizers = []string{restorePodFinalizer}
+	w, k, sentinels := groupRestoreController(t, nil, rg, nil)
+	sentinels.complete = true
+	assert.False(t, w.failGroupRestoreAfterPanic(t.Context(), pod, errors.New("restore work panicked")))
+	failRestoreAttempt(rg)
+	require.NoError(t, w.podGroups.restores.Update(mustUnstructured(t, rg.restore)))
+
+	clientset := w.clientset.(*fake.Clientset)
+	var finalizerWrites int
+	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() == "" {
+			finalizerWrites++
+			if finalizerWrites == 1 {
+				return true, nil, errors.New("failed to remove the finalizer")
+			}
+		}
+		return false, nil, nil
+	})
+	assert.True(t, serveTarget(t, w, pod))
+	live := readTarget(t, w, pod)
+	assert.True(t, hasFinalizer(live, restorePodFinalizer))
+	live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+	_, err := clientset.CoreV1().Pods(pod.Namespace).UpdateStatus(t.Context(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, 2, finalizerWrites)
+	assert.False(t, hasFinalizer(readTarget(t, w, pod), restorePodFinalizer))
+	assert.Len(t, eventsForReason(clientset, podcontract.RestoreReasonFailed), 1)
+	assert.Empty(t, k.list())
+}
+
+func TestCorrectedGroupRestoreClaimCanProceedAfterAnUnclaimedPanic(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := rg.pods[0]
+	delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	pod.Labels["member"] = "incorrect"
+	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+	var w *NodeController
+	executor := &memberRestore{w: func() *NodeController { return w }}
+	w, _, _ = groupRestoreController(t, srv, rg, executor.fn)
+
+	assert.False(t, w.failGroupRestoreAfterPanic(t.Context(), pod, errors.New("restore work panicked")))
+	reported := readTarget(t, w, pod)
+	assert.False(t, isRestoreTerminal(reported))
+	assert.False(t, w.restoreHandled(reported))
+	reported.Labels["member"] = "leader"
+	reported.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(restoreGroupUID)
+	_, err := w.clientset.CoreV1().Pods(pod.Namespace).Update(t.Context(), reported, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	assert.Equal(t, []bool{false, false}, restoreBoth(t, w, rg))
+	waitForLeaving(t, w)
+	assert.True(t, isRestoreSucceeded(readTarget(t, w, pod)))
 }
 
 func TestGroupRestoreThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
