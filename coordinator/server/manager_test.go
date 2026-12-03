@@ -371,9 +371,9 @@ func TestInvalidReason(t *testing.T) {
 	}
 }
 
-// TestRemove covers removing a session: one still open fails with Cancelled,
-// and its buckets go. What a member makes of that is sessiontest's to test: a
-// member may find the buckets gone before it receives the end.
+// TestRemove covers removing a session, including the outcome that is recorded
+// before its buckets are deleted. A member may find the buckets gone before it
+// receives the end.
 func TestRemove(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
@@ -390,6 +390,32 @@ func TestRemove(t *testing.T) {
 		}
 		require.Nil(t, h.srv.lookup(spec.UID))
 		require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
+	})
+
+	t.Run("removal reaches the deadline before the timer runs", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.ensure(2)
+		a := h.srv.lookup(spec.UID)
+		require.NotNil(t, a)
+		require.True(t, a.deadline.Stop(), "keep the deadline callback from recording the outcome first")
+		h.clock.SetTime(spec.Deadline)
+
+		require.NoError(t, h.srv.Remove(ctx, spec.UID))
+
+		require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, []string{"opened", "failed " + session.ReasonDeadlineExceeded}, h.events(spec))
+	})
+
+	t.Run("an ended session keeps its outcome", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.ensure(2)
+		require.NoError(t, h.srv.FailUncommitted(ctx, spec.UID, session.ReasonRefused))
+		h.clock.SetTime(spec.Deadline)
+
+		require.NoError(t, h.srv.Remove(ctx, spec.UID))
+
+		require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
+		assert.Equal(t, []string{"opened", "failed " + session.ReasonRefused}, h.events(spec))
 	})
 
 	t.Run("an unknown attempt", func(t *testing.T) {

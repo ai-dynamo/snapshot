@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/natswatch"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/go-logr/logr"
 	"github.com/nats-io/nats.go"
@@ -567,8 +568,8 @@ func (s *client) await(ctx context.Context, kv jetstream.KeyValue, keys []string
 // time the connection has closed.
 func (s *client) stop(w watcher) {
 	w.cancel()
-	if !s.spawn(func() { s.drain(w) }) {
-		s.drain(w)
+	if !s.spawn(func() { natswatch.Drain(w, s.connClosed) }) {
+		natswatch.Drain(w, s.connClosed)
 	}
 }
 
@@ -586,32 +587,4 @@ func (s *client) spawn(f func()) bool {
 		f()
 	}()
 	return true
-}
-
-// drain consumes a cancelled watch until its channel closes, which happens once
-// its subscription has, or until the connection has closed. nats.go may never
-// close the channel of a watch cancelled before WatchFiltered returned
-// (nats-io/nats.go#2223), so the connection's close is what bounds the wait.
-// nats.go delivers nothing after it, so emptying the channel frees the one
-// delivery that may be blocked on it.
-func (s *client) drain(w jetstream.KeyWatcher) {
-	for {
-		select {
-		case _, ok := <-w.Updates():
-			if !ok {
-				return
-			}
-		case <-s.connClosed:
-			for {
-				select {
-				case _, ok := <-w.Updates():
-					if !ok {
-						return
-					}
-				default:
-					return
-				}
-			}
-		}
-	}
 }
