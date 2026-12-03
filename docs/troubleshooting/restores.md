@@ -33,6 +33,28 @@ kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=
 Add the volume to the restore Pod at the same `mountPath`. The volume's
 backing store can differ; only the path inside the container has to match.
 
+## A Restore Fails with `StoreUnavailable`
+
+The snapshot is bound to a `SnapshotStore`, and the agent on the restore Pod's
+node cannot use that store. The agent fails the restore before it reads
+anything; nothing was restored. The message names the cause:
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `the SnapshotStore objects are not read from the cluster` | The agent has not listed the stores, for example right after it started or because the `SnapshotStore` CRD is not installed | Check the agent log for the store watch, and install the CRDs of this release |
+| `SnapshotStore "<name>" does not exist`, `no SnapshotStore has store ID <id>` | The store of the snapshot was deleted, or the snapshot comes from another cluster | Create a store at the location of the snapshot. When the content names a store in `spec.storage.snapshotStoreName`, the new store must have that name |
+| `SnapshotStore "<name>" has store ID <a>, and the content is bound to <b>` | The store the content names is at another location | That store cannot serve the snapshot, and no second store can have its name. Take the snapshot again |
+| `SnapshotStore "<name>" has no store ID` | The operator has not checked the store | Wait until the store has a `status.storeID` |
+
+```bash
+kubectl get snapshotstore
+kubectl get podsnapshotcontent <name> -o jsonpath='{.spec.storage}'
+```
+
+The failure is final for that Pod. Recreate the restore Pod once the store is
+usable. A restore that is already in progress when the store becomes unusable
+is not failed; the agent retries it.
+
 ## Restore Fails at a Step
 
 ### resolving checkpoint artifact

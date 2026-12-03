@@ -491,6 +491,9 @@ func (w *NodeController) attemptCheckpoint(
 ) (*pagebroker.PublishedArtifact, error) {
 	storeID := ""
 	if content.Spec.Storage != nil {
+		if err := w.requireStore(content.Spec.Storage); err != nil {
+			return nil, err
+		}
 		storeID = content.Spec.Storage.StoreID
 	}
 	params := CheckpointParams{

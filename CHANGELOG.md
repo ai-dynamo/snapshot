@@ -60,6 +60,13 @@ commit-level history for each release is on its
   Secret is set. See
   [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
 
+- The node agent resolves the `SnapshotStore` of bound content before a
+  checkpoint or a restore. When it cannot use the store, the operation fails
+  with reason `StoreUnavailable` before any I/O. A restore that is already in
+  progress is retried and not failed. Content without a store binding is not
+  affected. See
+  [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
+
 - S3 restore tuning accepts
   `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
   and shared admission bytes. The default remains 10 GB; restart PageBroker
