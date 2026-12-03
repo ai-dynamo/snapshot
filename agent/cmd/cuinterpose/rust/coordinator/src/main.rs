@@ -11,6 +11,7 @@
 //! failure that may have changed them.
 
 mod group;
+mod relay;
 mod state;
 #[cfg(test)]
 mod test_records;
@@ -19,10 +20,11 @@ mod topology;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use cuinterpose_protocol::{
-    self as protocol, FabricReplacement, ImportKind, Manifest, NamespacePid, Operation, Record,
-    Reply, Request, Response,
+    self as protocol, ImportKind, Manifest, NamespacePid, Operation, Record, Reply, Request,
+    Response,
 };
-use group::{GroupPid, HandleTable, Membership, Topology};
+use group::{GroupPid, Rank};
+use relay::{Command, Mode, Outcome};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -80,21 +82,12 @@ struct Peer {
     namespace_pid: NamespacePid,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum RecordRequest<'a> {
     Inspect,
     /// With the creator's kind of each FABRIC import of unknown kind, by the PID of the
     /// process that holds it.
     BeginCheckpoint(&'a BTreeMap<NamespacePid, Vec<ImportKind>>),
-}
-
-impl std::fmt::Display for RecordRequest<'_> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(match self {
-            Self::Inspect => "Inspect",
-            Self::BeginCheckpoint(_) => "BeginCheckpoint",
-        })
-    }
 }
 
 /// Bound the wait for a participant's reply. Saving and loading allocation contents
@@ -176,16 +169,16 @@ impl Peer {
 /// CUDA multicast call in one process can wait for another process to start the same
 /// phase. A bounded worker pool could leave such a call waiting for an exchange that has
 /// not started. Every started exchange is joined even if a participant fails. Each
-/// participant runs its own entry of `operations`, which all name the same step.
+/// participant's exchange takes its own entry of `operations`, which are in the order
+/// of `peers` and all name the same step.
 fn command_all(
     peers: &[Peer],
-    operations: &BTreeMap<NamespacePid, Operation>,
+    operations: Vec<Operation>,
 ) -> Result<BTreeMap<NamespacePid, Reply>> {
     std::thread::scope(|scope| {
         let mut jobs = Vec::with_capacity(peers.len());
         let mut failures = Vec::new();
-        for peer in peers {
-            let operation = operations[&peer.namespace_pid].clone();
+        for (peer, operation) in peers.iter().zip(operations) {
             match std::thread::Builder::new().spawn_scoped(scope, move || peer.execute(operation)) {
                 Ok(job) => jobs.push((peer, job)),
                 Err(error) => failures.push(format!(
@@ -219,34 +212,9 @@ fn command_all(
                 }
             }
         }
-        let step = operations.values().next().map(ToString::to_string);
-        ensure!(
-            failures.is_empty(),
-            "{}: {}",
-            step.unwrap_or_default(),
-            failures.join("\n")
-        );
+        ensure!(failures.is_empty(), "{}", failures.join("\n"));
         Ok(replies)
     })
-}
-
-/// Run one step on every participant, check each reply against the topology, and return
-/// the FABRIC handles that the participants exported in place of checkpointed ones.
-fn execute(
-    peers: &[Peer],
-    topology: &Topology,
-    operation: impl Fn(NamespacePid) -> Operation,
-) -> Result<Vec<FabricReplacement>> {
-    let operations: BTreeMap<_, _> = peers
-        .iter()
-        .map(|peer| (peer.namespace_pid, operation(peer.namespace_pid)))
-        .collect();
-    let mut replacements = Vec::new();
-    for (pid, reply) in command_all(peers, &operations)? {
-        let process = GroupPid { rank: 0, pid };
-        replacements.extend(topology.completed(process, &operations[&pid], reply)?);
-    }
-    Ok(replacements)
 }
 
 fn collect_records(peers: &[Peer], request: RecordRequest) -> Result<Manifest> {
@@ -256,7 +224,7 @@ fn collect_records(peers: &[Peer], request: RecordRequest) -> Result<Manifest> {
             peer.records(request)
                 .with_context(|| {
                     format!(
-                        "{request}: participant {} ({})",
+                        "participant {} ({})",
                         peer.namespace_pid,
                         peer.endpoint.display()
                     )
@@ -264,6 +232,89 @@ fn collect_records(peers: &[Peer], request: RecordRequest) -> Result<Manifest> {
                 .map(|records| (peer.namespace_pid, records))
         })
         .collect()
+}
+
+/// This Pod's processes, on which its relay runs the steps of a mode.
+struct LocalPod<'a> {
+    peers: &'a [Peer],
+    /// Prepare: where the records frozen by BeginCheckpoint are published.
+    state: Option<PathBuf>,
+    /// Restore: the records published at capture, until the first Inspect sends them.
+    saved: Option<Manifest>,
+    frozen: Option<Manifest>,
+    /// Set before the Pod starts its first BeginCheckpoint exchange.
+    source: &'a mut Source,
+}
+
+impl<'a> LocalPod<'a> {
+    fn new(
+        peers: &'a [Peer],
+        state: Option<PathBuf>,
+        saved: Option<Manifest>,
+        source: &'a mut Source,
+    ) -> Self {
+        Self {
+            peers,
+            state,
+            saved,
+            frozen: None,
+            source,
+        }
+    }
+}
+
+impl relay::Pod for LocalPod<'_> {
+    fn run(&mut self, command: &Command, rank: Rank) -> Result<Outcome> {
+        let no_imports = BTreeMap::new();
+        let request = match command {
+            Command::Inspect => Some(RecordRequest::Inspect),
+            Command::BeginCheckpoint { imports } => Some(RecordRequest::BeginCheckpoint(
+                imports.get(&rank).unwrap_or(&no_imports),
+            )),
+            _ => None,
+        };
+        if let Some(request) = request {
+            if matches!(request, RecordRequest::BeginCheckpoint(_)) {
+                *self.source = Source::MayHaveChanged;
+            }
+            let records = collect_records(self.peers, request)?;
+            if matches!(request, RecordRequest::BeginCheckpoint(_)) {
+                self.frozen = Some(records.clone());
+            }
+            return Ok(Outcome::Records {
+                current: records,
+                saved: self.saved.take(),
+            });
+        }
+        let operations = self
+            .peers
+            .iter()
+            .map(|peer| {
+                let process = GroupPid {
+                    rank,
+                    pid: peer.namespace_pid,
+                };
+                command
+                    .operation(process)
+                    .with_context(|| format!("{command} runs no operation"))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Outcome::Replies(command_all(self.peers, operations)?))
+    }
+
+    fn finish(&mut self) -> Result<()> {
+        let Some(path) = &self.state else {
+            return Ok(());
+        };
+        let records = self
+            .frozen
+            .as_mut()
+            .context("preparation finished without BeginCheckpoint")?;
+        // Publication failure is also fail-stop, even if publication succeeded before a
+        // directory sync failed. Prepared processes cannot resume safely.
+        state::write_atomic(path, records)
+            .with_context(|| format!("publish checkpoint state {}", path.display()))
+    }
 }
 
 fn run() -> Result<(), Failure> {
@@ -301,110 +352,35 @@ fn coordinate(args: Arguments, source: &mut Source) -> Result<()> {
             namespace_pid,
         });
     }
-    if args.inspect {
-        // Preflight inspection does not freeze the registry, so preparation must
-        // validate it again after BeginCheckpoint prevents application mutations.
-        Topology::validate(
-            &group::alone(collect_records(&peers, RecordRequest::Inspect)?),
-            Membership::Alone,
-        )?;
-        return Ok(());
-    }
-    let path = args
-        .checkpoint_dir
-        .context("--checkpoint-dir is required")?
-        .join("cuinterpose.state");
-    let expected = if args.prepare {
-        // Reject existing output before BeginCheckpoint freezes any participant.
-        match std::fs::symlink_metadata(&path) {
-            Ok(_) => bail!(
-                "{} already exists; use a new checkpoint directory",
-                path.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    let (mode, state, saved) = if args.inspect {
+        (Mode::Inspect, None, None)
+    } else {
+        let path = args
+            .checkpoint_dir
+            .context("--checkpoint-dir is required")?
+            .join("cuinterpose.state");
+        if args.prepare {
+            // Reject existing output before BeginCheckpoint freezes any participant.
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => bail!(
+                    "{} already exists; use a new checkpoint directory",
+                    path.display()
+                ),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            (Mode::Prepare, Some(path), None)
+        } else {
+            let saved =
+                state::read(&path).with_context(|| format!("cannot parse {}", path.display()))?;
+            ensure!(
+                seen.iter().eq(saved.keys()),
+                "restored processes do not match the checkpointed participants"
+            );
+            (Mode::Restore, None, Some(saved))
         }
-        Manifest::new()
-    } else {
-        state::read(&path).with_context(|| format!("cannot parse {}", path.display()))?
     };
-    if args.restore {
-        ensure!(
-            seen.iter().eq(expected.keys()),
-            "restored processes do not match the checkpointed participants"
-        );
-    }
-    // Inspect does not freeze registries, but the application stops changing them before
-    // preparation. The inspected topology names the creator's kind of each FABRIC import
-    // of unknown kind, which BeginCheckpoint classifies.
-    let inspected = Topology::validate(
-        &group::alone(collect_records(&peers, RecordRequest::Inspect)?),
-        Membership::Alone,
-    )?;
-    if args.prepare {
-        let imports = peers
-            .iter()
-            .map(|peer| {
-                let process = GroupPid {
-                    rank: 0,
-                    pid: peer.namespace_pid,
-                };
-                (peer.namespace_pid, inspected.imports(process))
-            })
-            .collect();
-        // BeginCheckpoint freezes registries, not GPU work. From this point preparation
-        // is fail-stop: callers must abandon the checkpoint and all source processes.
-        *source = Source::MayHaveChanged;
-        let mut participants = group::alone(collect_records(
-            &peers,
-            RecordRequest::BeginCheckpoint(&imports),
-        )?);
-        let topology = Topology::validate(&participants, Membership::Alone)?;
-        execute(&peers, &topology, |_| Operation::PrepareMulticast)?;
-        execute(&peers, &topology, |pid| {
-            let holder = GroupPid { rank: 0, pid };
-            let owners = topology.owners(holder);
-            Operation::SaveAllocations {
-                owners: owners.iter().map(|owner| owner.named_to(holder)).collect(),
-            }
-        })?;
-        execute(&peers, &topology, |_| Operation::PrepareUnicast)?;
-        // Publication failure is also fail-stop, even if publication succeeded before a
-        // directory sync failed. Prepared processes cannot resume safely.
-        state::write_atomic(&path, participants.get_mut(&0).unwrap())
-            .with_context(|| format!("publish checkpoint state {}", path.display()))?;
-    } else {
-        let saved = group::alone(expected);
-        let topology = Topology::validate(&saved, Membership::Alone)?;
-        drop(inspected);
-        // Importers need the FABRIC handles that creators export in the step before.
-        let mut handles = HandleTable::default();
-        handles.record(execute(&peers, &topology, |_| Operation::LoadAllocations)?)?;
-        let replacements = handles.replacements();
-        execute(&peers, &topology, |_| Operation::RestoreUnicast {
-            replacements: replacements.clone(),
-        })?;
-        handles.record(execute(&peers, &topology, |_| {
-            Operation::RestoreMulticastCreators
-        })?)?;
-        let replacements = handles.replacements();
-        execute(&peers, &topology, |_| {
-            Operation::RestoreMulticastImporters {
-                replacements: replacements.clone(),
-            }
-        })?;
-        execute(&peers, &topology, |_| Operation::RestoreMulticastDevices)?;
-        execute(&peers, &topology, |_| Operation::RestoreMulticastBindings)?;
-        let participants = collect_records(&peers, RecordRequest::Inspect)
-            .context("inspect restored participants")?;
-        group::verify_restored(
-            saved,
-            group::alone(participants),
-            &handles,
-            Membership::Alone,
-        )?;
-    }
-    Ok(())
+    relay::run(mode, &mut LocalPod::new(&peers, state, saved, source))
 }
 
 fn main() -> std::process::ExitCode {
