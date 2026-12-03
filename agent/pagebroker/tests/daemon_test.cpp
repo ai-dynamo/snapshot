@@ -51,8 +51,6 @@ S3Config TestS3Config()
   config.bucket = "test-bucket";
   config.transfer.connection.region = "us-east-1";
   config.transfer.connection.endpoint = "https://unused.invalid";
-  const auto* addressing = std::getenv(kS3VirtualAddressingEnv);
-  config.transfer.connection.use_virtual_addressing = !addressing || std::string(addressing) != kS3VirtualAddressingDisabled;
   if (const auto* ca = std::getenv(kAwsCaBundleEnv))
     config.transfer.connection.ca_file = ca;
   return config;

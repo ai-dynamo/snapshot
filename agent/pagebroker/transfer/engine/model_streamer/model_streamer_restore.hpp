@@ -33,8 +33,7 @@ struct ModelStreamerSessionOptions {
   std::string access_key_id;
   std::string secret_access_key;
   std::string session_token;
-  // Passed to the session when set. A library that does not know the setting
-  // ignores it and uses the addressing mode of the process environment.
+  // Passed to the session when set; otherwise the library uses its default.
   std::optional<bool> use_virtual_addressing;
 };
 
