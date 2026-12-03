@@ -493,7 +493,7 @@ func stubCapture(t *testing.T, capture func(*types.CheckpointManifest) (*checkpo
 	t.Cleanup(func() { captureCheckpointFunc = original })
 	captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, data *types.CheckpointManifest,
 		_ *types.CheckpointContainerSnapshot, _, _ string, _ logr.Logger, _ *pagebroker.CustomStorageExecution,
-		_ int, _ func(error) (bool, string), _ func(int, error), _ *group.Member,
+		_ dumpRetryOptions, _ *group.Member,
 	) (*checkpointPhaseTimings, error) {
 		return capture(data)
 	}

@@ -318,7 +318,8 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		data.PodGroup = groupManifest(req.Group)
 	}
 
-	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req.DumpRetriesRemaining, req.DumpWorthRepeating, req.OnDumpRepeat, req.Group)
+	retries := dumpRetryOptions{remaining: req.DumpRetriesRemaining, worthRepeating: req.DumpWorthRepeating, onRepeat: req.OnDumpRepeat}
+	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, retries, req.Group)
 	if err != nil {
 		repeats := 0
 		if captureTimings != nil {
@@ -604,7 +605,13 @@ func withDumpDirectory(err error, dir string) error {
 // against a live process tree, which a unit test cannot satisfy.
 var captureCheckpointFunc = captureCheckpoint
 
-func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, retriesRemaining int, worthRepeating func(error) (bool, string), onRepeat func(int, error), g *group.Member) (*checkpointPhaseTimings, error) {
+type dumpRetryOptions struct {
+	remaining      int
+	worthRepeating func(error) (bool, string)
+	onRepeat       func(int, error)
+}
+
+func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, retries dumpRetryOptions, g *group.Member) (*checkpointPhaseTimings, error) {
 	timings := &checkpointPhaseTimings{}
 
 	// GPU capture must finish before CRIU and filesystem capture.
@@ -630,7 +637,7 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	// the tree the dump was meant to capture. Only a capture that may repeat pays
 	// for it: recording walks /proc for every task, with the workload suspended.
 	var recordedTree snapshotruntime.TreeSnapshot
-	if retriesRemaining > 0 {
+	if retries.remaining > 0 {
 		if recordedTree, err = snapshotTreeFunc(snapshotruntime.HostProcPath,
 			snapshotruntime.ProcessTreePIDs(state.PID)); err != nil {
 			log.Info("Cannot record the process tree; the dump will not be repeated", "error", err.Error())
@@ -645,13 +652,13 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		if recordedTree == nil {
 			return timings, err
 		}
-		if attempt >= retriesRemaining {
+		if attempt >= retries.remaining {
 			return timings, err
 		}
 		// Asked before the tree is probed: a dump nothing could make fit is not worth
 		// repeating however seizable the workload still is.
-		if worthRepeating != nil {
-			if ok, reason := worthRepeating(err); !ok {
+		if retries.worthRepeating != nil {
+			if ok, reason := retries.worthRepeating(err); !ok {
 				log.V(1).Info("Not repeating the dump", "reason", reason)
 				return timings, err
 			}
@@ -678,8 +685,8 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		// does not spend a retry it never took.
 		timings.DumpRetries++
 		log.Info("Repeating the dump against the suspended workload", "attempt", timings.DumpRetries, "error", err.Error())
-		if onRepeat != nil {
-			onRepeat(timings.DumpRetries, err)
+		if retries.onRepeat != nil {
+			retries.onRepeat(timings.DumpRetries, err)
 			// Reporting is bounded but not instant, and the next statement starts a
 			// dump against a workload that is still suspended.
 			if ctx.Err() != nil {
