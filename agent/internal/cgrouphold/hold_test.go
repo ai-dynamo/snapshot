@@ -59,6 +59,25 @@ func TestEmbeddedObjectHasTheHoldsPrograms(t *testing.T) {
 	}
 }
 
+func TestEmbeddedObjectDropsOnlyHeldConnectionsUnlessToldOtherwise(t *testing.T) {
+	spec, err := loadHold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	variable := spec.Variables[holdVarDropAll]
+	if variable == nil {
+		t.Fatalf("the object has no variable %s", holdVarDropAll)
+	}
+	var all uint8
+	if err := variable.Get(&all); err != nil {
+		t.Fatal(err)
+	}
+	if all != 0 || !variable.Constant() {
+		t.Errorf("%s is %d and constant is %t, want a constant 0 that only the loader changes",
+			holdVarDropAll, all, variable.Constant())
+	}
+}
+
 func TestInstallRefusesIPv6(t *testing.T) {
 	_, err := Install(t.TempDir(), []criu.TCPConnection{connection("[fd00::1]:40000", "[fd00::2]:6001")})
 	if err == nil || !strings.Contains(err.Error(), "only IPv4") {
@@ -70,6 +89,13 @@ func TestInstallRefusesADirectoryThatIsNoCgroup(t *testing.T) {
 	_, err := Install(t.TempDir(), nil)
 	if err == nil || !strings.Contains(err.Error(), "not a cgroup v2 directory") {
 		t.Fatalf("Install error = %v, want one for a directory outside cgroup v2", err)
+	}
+}
+
+func TestInstallAllRefusesADirectoryThatIsNoCgroup(t *testing.T) {
+	_, err := InstallAll(t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "not a cgroup v2 directory") {
+		t.Fatalf("InstallAll error = %v, want one for a directory outside cgroup v2", err)
 	}
 }
 

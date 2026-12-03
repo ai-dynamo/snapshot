@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -19,6 +20,8 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
@@ -184,6 +187,8 @@ type fakeHold struct {
 	// liftErrs fails the lifts, in order.
 	liftErrs []error
 	lifts    int
+	// onLift is called by each lift, unless it is nil.
+	onLift func()
 }
 
 func (h *fakeHold) Files() []*os.File { return h.files }
@@ -192,6 +197,9 @@ func (h *fakeHold) Dropped() (ingress, egress uint64, err error) { return 3, 5, 
 
 func (h *fakeHold) Lift() error {
 	h.lifts++
+	if h.onLift != nil {
+		h.onLift()
+	}
 	if h.lifts <= len(h.liftErrs) {
 		return h.liftErrs[h.lifts-1]
 	}
@@ -312,6 +320,97 @@ func TestKeptConnectionsPassTheHoldsLinksToNSRestore(t *testing.T) {
 	without.inherit(cmd)
 	if slices.Contains(cmd.Args, "--hold-fd") || len(cmd.ExtraFiles) != 1 {
 		t.Errorf("a member without a hold passes %v and %d files, want the peer sync socket alone", cmd.Args, len(cmd.ExtraFiles))
+	}
+}
+
+// The restore of a pod group member whose Pod uses GPUs through cuInterpose
+// hands nsrestore the peer sync socket, the links of the hold, the relay's
+// session socket and PageBroker's files, after the files that enter the
+// restore Pod's namespaces. Each flag names the number that nsrestore has for
+// its own file, and no two flags name the same number.
+func TestNSRestoreInheritsEachDescriptorAtItsOwnNumber(t *testing.T) {
+	file := func(name string) *os.File {
+		f, err := os.Create(filepath.Join(t.TempDir(), name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	k := newTestKept(t, nil)
+	k.hold = &fakeHold{files: []*os.File{file("hold-egress"), file("hold-ingress")}}
+	relay := &group.Relay{File: file("relay-session"), Args: []string{"--rank", "0"}}
+	execution := &pagebroker.CustomStorageExecution{
+		Socket: file("execution"), BrokerProcess: file("broker"), SocketDirectory: file("socket-directory"),
+		SocketName: "broker.sock", GPUContext: &pagebroker.GpuContext{}, TransactionID: "restore",
+	}
+	hostProc := file("host-proc")
+
+	cmd := exec.Command("nsrestore")
+	// As CommandInNamespaces leaves it: the mount namespace, the binary and
+	// the root.
+	cmd.ExtraFiles = []*os.File{file("mount-namespace"), file("nsrestore-binary"), file("root")}
+	k.inherit(cmd)
+	inheritRelay(cmd, relay)
+	closeFiles, err := addCustomStorageFiles(context.Background(), cmd, execution, hostProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeFiles()
+
+	// Each flag's file, in the order of the flags.
+	want := []struct {
+		flag string
+		file *os.File
+	}{
+		{"--peer-sync-fd", k.nsrestore},
+		{"--hold-fd", k.hold.Files()[0]},
+		{"--hold-fd", k.hold.Files()[1]},
+		{"--relay-session-fd", relay.File},
+		{"--pagebroker-socket-directory-fd", execution.SocketDirectory},
+		{"--host-proc-fd", hostProc},
+		{"--pagebroker-execution-fd", execution.Socket},
+		// The cancellation pipe is made by addCustomStorageFiles.
+		{"--cancel-fd", nil},
+		{"--pagebroker-process-fd", execution.BrokerProcess},
+	}
+	numbers := make(map[int]string)
+	next := 0
+	for i := 1; i < len(cmd.Args)-1; i++ {
+		if !strings.HasSuffix(cmd.Args[i], "-fd") {
+			continue
+		}
+		if next == len(want) {
+			t.Fatalf("nsrestore gets the descriptor flag %s, which the test does not know", cmd.Args[i])
+		}
+		expected := want[next]
+		next++
+		if cmd.Args[i] != expected.flag {
+			t.Fatalf("descriptor flag %d is %s, want %s", next, cmd.Args[i], expected.flag)
+		}
+		number, err := strconv.Atoi(cmd.Args[i+1])
+		if err != nil {
+			t.Fatalf("%s %q is not a number", expected.flag, cmd.Args[i+1])
+		}
+		if other, taken := numbers[number]; taken {
+			t.Errorf("%s and %s both name descriptor %d", other, expected.flag, number)
+		}
+		numbers[number] = expected.flag
+		index := number - firstExtraFileDescriptor
+		if index < 3 || index >= len(cmd.ExtraFiles) {
+			t.Fatalf("%s names descriptor %d, which is none of the %d files that nsrestore inherits after the namespace files",
+				expected.flag, number, len(cmd.ExtraFiles)-3)
+		}
+		if expected.file != nil && cmd.ExtraFiles[index] != expected.file {
+			t.Errorf("%s names descriptor %d, which is %s, want %s",
+				expected.flag, number, cmd.ExtraFiles[index].Name(), expected.file.Name())
+		}
+	}
+	if next != len(want) {
+		t.Errorf("nsrestore gets %d descriptor flags, want %d", next, len(want))
+	}
+	if len(numbers) != len(cmd.ExtraFiles)-3 {
+		t.Errorf("the flags name %d descriptors, and nsrestore inherits %d files after the namespace files", len(numbers), len(cmd.ExtraFiles)-3)
 	}
 }
 

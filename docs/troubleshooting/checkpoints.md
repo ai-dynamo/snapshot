@@ -130,6 +130,7 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
+- The agent cannot hold the source container's traffic on its cgroup (`can hold connections`): the node does not use cgroup v2, or the agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities
 
 ### recording that the member started
 
@@ -186,8 +187,11 @@ it.
 
 Once its GPU state is checkpointed, a member of a pod group waits at the
 `net-freeze` barrier until every other member arrives, so no member's network
-freezes while another member still needs it. The step fails when the attempt
-ends first. The source has stopped by then.
+freezes while another member still needs it. Each member then holds its source
+container's traffic and waits at the `net-held` barrier until every other
+member holds its own, so no member's dump takes its sockets away while another
+member can still send to them. The step fails when the attempt ends first. The
+source has stopped by then.
 
 **Likely causes:**
 
@@ -197,6 +201,33 @@ ends first. The source has stopped by then.
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
+### holding the source container's traffic
+
+Before the dump of a pod group member, and of a `hostNetwork` Pod whose
+capture keeps established TCP connections, the agent drops every packet of the
+source container, in both directions, with a pair of eBPF programs on the
+container's cgroup. CRIU then skips its own network lock, which for a
+`hostNetwork` Pod would leave rules in the node's firewall. While the programs
+are in place, the container's connected TCP sockets have `SO_KEEPALIVE` off, so
+that no connection ends for a keepalive probe that got no answer. The
+checkpoint records the sockets with the keepalive they had. The agent removes
+the programs once the container's processes are gone, or right after a failed
+dump of a Pod captured on its own, which CRIU has resumed, and whose sockets
+get their keepalive back first. A pod group member stays held after a failed
+dump, also while the agent repeats the dump within the checkpoint's retry
+limit.
+
+**Likely causes:**
+
+- The node does not use cgroup v2, or its kernel is older than 5.9
+- The agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities, which a privileged agent has
+- The source container ended before the hold was installed
+- The agent cannot reach a socket of one of the container's processes to turn its keepalive off (`turn keepalive off`), for example because the node restricts ptrace
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'hold'
 ```
 
 ### dumping with CRIU
