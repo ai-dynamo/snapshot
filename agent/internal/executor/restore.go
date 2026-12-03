@@ -542,6 +542,16 @@ func lsmProfileFromSpec(spec *specs.Spec) string {
 	return criu.LSMProfileNone
 }
 
+// mountLabelFromSpec returns the SELinux label the runtime gave the
+// placeholder container's mounts, for CRIU's lsm_mount_context, as CRI-O and
+// Podman pass it on their restores. A container without one gets "".
+func mountLabelFromSpec(spec *specs.Spec) string {
+	if spec == nil || spec.Linux == nil {
+		return ""
+	}
+	return spec.Linux.MountLabel
+}
+
 // readInitCmdline returns the command line of the container's PID 1, given
 // its host PID. Tests replace it.
 var readInitCmdline = func(pid int) (string, error) {
@@ -679,6 +689,7 @@ func inspectRestore(
 		TargetRoot:      targetRoot,
 		CgroupRoot:      cgroupRoot,
 		LSMProfile:      lsmProfile,
+		LSMMountContext: mountLabelFromSpec(ociSpec),
 		CUDADeviceMap:   cudaDeviceMap,
 		GPUMountAliases: gpuMountAliases,
 	}, discoverDuration + deviceMapDuration, nil
@@ -730,6 +741,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 	if snap.LSMProfile != "" {
 		args = append(args, "--lsm-profile", snap.LSMProfile)
+	}
+	if snap.LSMMountContext != "" {
+		args = append(args, "--lsm-mount-context", snap.LSMMountContext)
 	}
 	if req.TargetPodIP != "" {
 		args = append(args, "--target-pod-ip", req.TargetPodIP)

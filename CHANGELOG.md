@@ -231,6 +231,14 @@ commit-level history for each release is on its
   snapshot records each process's label. Snapshots taken on SELinux nodes by
   earlier agent versions have no labels, and a restore refuses them under
   `lsm-labels`: take them again.
+- On an SELinux node, a restored process can use its `/dev/shm` when the
+  restore Pod has other SELinux categories than the source Pod. Before, CRIU
+  made `/dev/shm` again with the source Pod's label. The restore succeeded, but
+  each read or write of `/dev/shm` failed with `Permission denied`. Plain
+  Kubernetes gives each Pod its own categories. On OpenShift, the Pods of a
+  namespace share them, unless an SCC or `seLinuxOptions.level` sets others
+  (#1221). The fix is in the restore, so it also applies to snapshots taken
+  before the upgrade.
 
 ### Deprecated
 

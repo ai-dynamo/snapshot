@@ -268,11 +268,16 @@ type restoreFakeRuntime struct {
 	imageIDHit             bool
 	env                    []string
 	apparmorProfile        string
+	selinuxLabel           string
+	mountLabel             string
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
 	r.resolvedID = id
-	return 123, &specs.Spec{Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile}}, nil
+	return 123, &specs.Spec{
+		Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile, SelinuxLabel: r.selinuxLabel},
+		Linux:   &specs.Linux{MountLabel: r.mountLabel},
+	}, nil
 }
 
 func (r *restoreFakeRuntime) ResolveContainerIDByPod(ctx context.Context, pod, ns, ctr string) (string, error) {
@@ -496,6 +501,56 @@ func TestInspectRestoreTakesThePlaceholdersLSMProfile(t *testing.T) {
 	var incompatible *compat.IncompatibleError
 	if !errors.As(err, &incompatible) || incompatible.Mismatches[0].Check != compat.CheckLSMLabels {
 		t.Fatalf("inspectRestore(unlabeled) = %v, want an lsm-labels refusal", err)
+	}
+}
+
+func TestMountLabelFromSpec(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spec *specs.Spec
+		want string
+	}{
+		"SELinux": {spec: &specs.Spec{Linux: &specs.Linux{MountLabel: "system_u:object_r:container_file_t:s0:c1,c2"}},
+			want: "system_u:object_r:container_file_t:s0:c1,c2"},
+		"no label": {spec: &specs.Spec{Linux: &specs.Linux{}}},
+		"no linux": {spec: &specs.Spec{}},
+		"no spec":  {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if got := mountLabelFromSpec(tc.spec); got != tc.want {
+				t.Fatalf("mountLabelFromSpec = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestInspectRestoreTakesThePlaceholdersMountLabel(t *testing.T) {
+	manifest := types.NewCheckpointManifest(
+		"content-uid-123",
+		"main",
+		types.CRIUDumpManifest{LSMLabels: true},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.11", nil),
+		types.OverlayManifest{},
+		types.HostManifest{},
+	)
+	rt := &restoreFakeRuntime{
+		selinuxLabel: "system_u:system_r:container_t:s0:c254,c373",
+		mountLabel:   "system_u:object_r:container_file_t:s0:c254,c373",
+	}
+	req := RestoreRequest{
+		ContentUID:               "content-uid-123",
+		ContainerID:              "placeholder-id",
+		PodName:                  "restore-pod",
+		PodNamespace:             "default",
+		ArtifactContainerName:    "main",
+		DestinationContainerName: "main",
+	}
+
+	snap, _, err := inspectRestore(context.Background(), rt, testr.New(t), req, manifest)
+	if err != nil {
+		t.Fatalf("inspectRestore: %v", err)
+	}
+	if snap.LSMMountContext != rt.mountLabel {
+		t.Fatalf("LSMMountContext = %q, want %q", snap.LSMMountContext, rt.mountLabel)
 	}
 }
 
