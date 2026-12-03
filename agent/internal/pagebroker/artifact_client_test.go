@@ -391,3 +391,60 @@ func TestCheckpointCommitRejectsInvalidWireWithoutRetry(t *testing.T) {
 		})
 	}
 }
+
+func filesystemPublication() *PublishedArtifact {
+	directory := "/checkpoints/.claims/team-a"
+	artifact := testPublication()
+	artifact.ArtifactHandle = "artifacts/content-1/containers/main"
+	artifact.Storage = &StorageBackend{Kind: &StorageBackend_Filesystem{Filesystem: &FilesystemStorage{Directory: &directory}}}
+	return artifact
+}
+
+func TestDirectArtifactRestoreSendsThePublication(t *testing.T) {
+	artifact := filesystemPublication()
+	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+		want := &Request{RequestId: request.RequestId, TransactionId: proto.String("tx"), Command: &Request_DirectRestore{
+			DirectRestore: &DirectRestoreRequest{Selector: &DirectRestoreRequest_Artifact{Artifact: artifact}},
+		}}
+		if !proto.Equal(request, want) {
+			return fmt.Errorf("unexpected selector: %v", request)
+		}
+		return sendResponse(connection, replyFor(request, &Response_DirectRestoreReady{DirectRestoreReady: &DirectRestoreReady{}}))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := client.DirectArtifactRestore(ctx, "tx", artifact); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectArtifactRestoreNeedsAFilesystemStore(t *testing.T) {
+	client := Client{ControlSocketPath: filepath.Join(t.TempDir(), "absent.sock")}
+
+	err := client.DirectArtifactRestore(context.Background(), "tx", testPublication())
+
+	if err == nil || isTransportError(err) || !strings.Contains(err.Error(), "filesystem store") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestLegacyDirectRestoreKeepsItsSourceSelector(t *testing.T) {
+	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+		want := &Request{RequestId: request.RequestId, TransactionId: proto.String("tx"), Command: &Request_DirectRestore{
+			DirectRestore: &DirectRestoreRequest{
+				Selector: &DirectRestoreRequest_Source{Source: filesystem("/checkpoints/source")}, IoEngine: posixCopy(),
+			},
+		}}
+		if !proto.Equal(request, want) {
+			return fmt.Errorf("unexpected selector: %v", request)
+		}
+		return sendResponse(connection, replyFor(request, &Response_DirectRestoreReady{DirectRestoreReady: &DirectRestoreReady{}}))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := client.DirectRestore(ctx, "tx", "/checkpoints/source"); err != nil {
+		t.Fatal(err)
+	}
+}
