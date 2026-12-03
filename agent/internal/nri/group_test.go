@@ -97,4 +97,5 @@ func TestCreateContainerSkipsGroupTargetsOfAnotherHostNamespace(t *testing.T) {
 	adjust, _, err := p.CreateContainer(context.Background(), restoreSandbox(map[string]string{podcontract.RestoreFromGroupAnnotation: "snapshot-a"}), &api.Container{Name: "engine"})
 	require.NoError(t, err, "a Pod of another install is not this plugin's to refuse")
 	assert.Nil(t, adjust)
+	assert.Zero(t, restorer.calls)
 }

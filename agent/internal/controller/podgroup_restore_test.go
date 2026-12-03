@@ -333,7 +333,7 @@ func (m *memberRestore) fn(ctx context.Context, rt snapshotruntime.Runtime, _ lo
 	if err != nil {
 		return executor.RestoreResult{}, err
 	}
-	return executor.RestoreResult{RestoredPID: 42, PlaceholderHostPID: pid}, nil
+	return executor.RestoreResult{RestoredPID: pid + 35, PlaceholderHostPID: pid}, nil
 }
 
 // report reads what the Pod reports, as the API server has it.
@@ -464,8 +464,8 @@ func TestGroupRestoreOfTwoMembersThroughTheirSession(t *testing.T) {
 		assert.Nil(t, podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition))
 	}
 	for _, pid := range []int{7, 8} {
-		assert.Equal(t, "pid=42\nattempt=restore-group-uid\n",
-			s.get(fmt.Sprintf("%d/%s", pid, podcontract.RestoreCompleteFile)), "restore-complete names the attempt that released the member")
+		assert.Equal(t, fmt.Sprintf("pid=%d\nattempt=restore-group-uid\n", pid+35),
+			s.get(fmt.Sprintf("%d/%s", pid, podcontract.RestoreCompleteFile)), "restore-complete names the restored member and its attempt")
 	}
 	assert.Empty(t, k.list())
 	events := eventsForReason(w.clientset.(*fake.Clientset), restoreRequestedReason)
@@ -906,6 +906,7 @@ func TestEndingGroupDestinationRetriesWhenTheContainerChanges(t *testing.T) {
 	rg.unform()
 	failRestoreAttempt(rg)
 	w, k, sentinels := groupRestoreController(t, nil, rg, nil)
+	w.runtime.(*fakeRuntime).resolveContainerPIDs["replacement"] = 9
 	pod := rg.pods[0]
 	w.readControlSentinelFn = func(int, string) ([]byte, error) {
 		restarted := pod.DeepCopy()
@@ -921,7 +922,7 @@ func TestEndingGroupDestinationRetriesWhenTheContainerChanges(t *testing.T) {
 
 	w.readControlSentinelFn = sentinels.read
 	assert.False(t, serveTarget(t, w, pod))
-	assert.Equal(t, []int{7}, k.list())
+	assert.Equal(t, []int{9}, k.list())
 	assert.Equal(t, []string{"target-0-engine", "replacement"}, w.runtime.(*fakeRuntime).resolvedContainerIDs)
 }
 
@@ -1971,8 +1972,11 @@ func TestRunWithoutGroupRestoreCRDServesStandaloneCapture(t *testing.T) {
 		}
 	})
 
-	require.Eventually(t, func() bool {
-		return isContentReady(getContent(t, w, content.GetName()))
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		got := &snapshotv1alpha1.PodSnapshotContent{}
+		if assert.NoError(c, w.client.Get(t.Context(), client.ObjectKeyFromObject(content), got)) {
+			assert.True(c, isContentReady(got))
+		}
 	}, 5*time.Second, 10*time.Millisecond, "a missing group CRD does not hold standalone work")
 	assert.True(t, fc.wasCalled())
 }
