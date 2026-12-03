@@ -384,6 +384,7 @@ def exec_with_stdin(
     `head -c` does: exec protocols before v5 cannot close stdin, so the
     command may never see end of file.
     """
+    deadline = time.monotonic() + timeout
     session = stream(
         client.CoreV1Api().connect_get_namespaced_pod_exec,
         pod,
@@ -398,8 +399,15 @@ def exec_with_stdin(
     )
     try:
         for start in range(0, len(data), chunk_size):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"writing stdin to {namespace}/{pod} took longer than {timeout}s"
+                )
+            session.sock.settimeout(remaining)
             session.write_stdin(data[start:start + chunk_size])
-        session.run_forever(timeout=timeout)
+        session.sock.settimeout(None)
+        session.run_forever(timeout=max(deadline - time.monotonic(), 0))
         return session.read_all()
     finally:
         session.close()
