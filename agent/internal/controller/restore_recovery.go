@@ -85,7 +85,7 @@ func failureCode(err error) pagebroker.Failure_Code {
 // time remain, and runs out of retries when they do not.
 func chooseRecovery(f *executor.RestoreFailure, ctxErr error, left budget) recovery {
 	switch {
-	case ctxErr != nil, f.Final, finalCodes[failureCode(f.Cause)], f.ContainerChanged:
+	case ctxErr != nil, f.NonRetryable, finalCodes[failureCode(f.Cause)], f.ContainerChanged:
 		return endRestore
 	case left.attempts <= 0 || left.time <= 0:
 		return retriesExhausted
@@ -154,7 +154,7 @@ func whyNotRetried(f *executor.RestoreFailure, ctxErr error) string {
 	switch {
 	case ctxErr != nil:
 		return notRetriedTimedOut
-	case f.Final:
+	case f.NonRetryable:
 		return notRetriedFinal
 	case finalCodes[failureCode(f.Cause)]:
 		return fmt.Sprintf(notRetriedPageBrokerCode, failureCode(f.Cause))

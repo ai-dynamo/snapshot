@@ -47,10 +47,10 @@ func TestChooseRecovery(t *testing.T) {
 			failure: untouched(pagebroker.NewFailureError(pagebroker.Failure_TRANSACTION_NOT_FOUND, "expired")), left: left, want: retryInPlace,
 		},
 		"a final failure": {
-			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), Final: true}, left: left, want: endRestore,
+			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), NonRetryable: true}, left: left, want: endRestore,
 		},
 		"a final failure on the last attempt": {
-			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), Final: true}, want: endRestore,
+			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("mismatch"), NonRetryable: true}, want: endRestore,
 		},
 		"the restore timed out": {failure: untouched(storeUnreachable), ctxErr: context.DeadlineExceeded, left: left, want: endRestore},
 		"the agent is stopping": {failure: untouched(storeUnreachable), ctxErr: context.Canceled, left: left, want: endRestore},
@@ -138,7 +138,7 @@ func TestRestoreFailureOf(t *testing.T) {
 	stepped := restoreFailureOf(&executor.StepError{Step: executor.StepRunNSRestore, Err: errors.New("exit status 1")})
 	assert.Equal(t, executor.StepRunNSRestore, stepped.Step)
 	assert.Equal(t, "while running nsrestore: exit status 1", stepped.Error(), "the step is named once")
-	assert.False(t, stepped.Final)
+	assert.False(t, stepped.NonRetryable)
 	assert.False(t, stepped.ContainerChanged)
 
 	plain := restoreFailureOf(errors.New("boom"))
@@ -224,7 +224,7 @@ func TestRunRestoreEndsWithoutRetryingWhatNoAttemptChanges(t *testing.T) {
 		want    string
 	}{
 		"a final failure": {
-			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("checkpoint is for another image"), Final: true},
+			failure: &executor.RestoreFailure{Step: executor.StepValidateManifest, Cause: errors.New("checkpoint is for another image"), NonRetryable: true},
 			want:    "not retried: no other attempt can succeed",
 		},
 		"a final PageBroker code": {
