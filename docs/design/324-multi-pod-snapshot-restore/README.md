@@ -889,9 +889,10 @@ GPU's legacy clique ID, which says nothing of multicast. So within such a set,
 the GPUs of the members that shared a multicast object, directly or through
 others, must also have a `Multicast Pointer` clique in common. The agent reads
 each GPU's cliques by type from `nvidia-smi`'s `fabric.cliques.entries`. An
-`nvidia-smi` older than v615 does not report them, and those members then pass
-on the legacy clique ID alone, which the agent logs. Otherwise the attempt
-ends as `Refused` before CRIU. This catches placement mistakes, but it does not
+`nvidia-smi` older than v615 does not report them. The GPUs that do report
+must still have such a clique in common. If they do, and a GPU of those
+members reported none, the members pass on the legacy clique ID alone, which
+the agent logs. Otherwise the attempt ends as `Refused` before CRIU. This catches placement mistakes, but it does not
 promise that every later import succeeds.
 
 For a capture that kept its established TCP connections, each agent also
@@ -1990,8 +1991,9 @@ after alpha.
   check channels at admission: with different channels, CUDA refuses the
   import, and the restore fails.
 - For the multicast clique check at restore admission, an `nvidia-smi` of v615
-  or newer on the restore nodes, which reports a GPU's cliques by type. With an
-  older one, admission checks the legacy clique ID alone.
+  or newer on the restore nodes, which reports a GPU's cliques by type. The
+  GPUs of a node with an older one are left out of that check, and admission
+  checks only their legacy clique ID.
 - A CRIU build with the inet-socket update hook, which is currently available
   only on CRIU's development branch, so the agent must pin the commit it builds.
 - For TCP connections kept between members, cgroup v2 and BPF cgroup links on
