@@ -84,7 +84,7 @@ class ModelStreamerRestore {
     void ReleaseMappings() noexcept;
     // Adds a nonempty file, or returns false when it belongs in the next batch.
     // On exception, discard the entry; its arrays may be partially populated.
-    bool TryAddFile(const CheckpointFile& file, const Path& destination, uintmax_t batch_bytes);
+    bool TryAddFile(const CheckpointFile& file, const Path& destination, uintmax_t batch_bytes, bool preallocate);
 
     // Caller-only: fence pending native admission before releasing mappings.
     void Withdraw() noexcept;
@@ -204,6 +204,7 @@ class ModelStreamerRestore {
   void* streamer_handle_ = nullptr;
   const std::chrono::milliseconds submission_timeout_;
   const uintmax_t restore_batch_bytes_;
+  const bool restore_preallocate_;
   const std::size_t restore_preparation_slots_;
   const ModelStreamerSessionOptions options_;
   const std::exception_ptr stopped_error_;
