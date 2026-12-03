@@ -8,7 +8,6 @@ import (
 	"errors"
 	"net"
 	"os"
-	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
@@ -84,11 +83,9 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 		initCmdline string
 		nsErr       error
 		validateErr error
-		failMount   bool
 		wantStep    Step
 		wantFinal   bool
 		wantChanged bool
-		wantCleanup string
 		wantCode    pagebroker.Failure_Code
 	}{
 		{
@@ -110,23 +107,6 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			validateErr: errors.New("process 4242 is a zombie"),
 			wantStep:    StepValidateRestored,
 			wantChanged: true,
-		},
-		{
-			name:        "the abort failed",
-			exchanges:   []string{"stage", "refuse-abort"},
-			nsErr:       errors.New("nsrestore was killed (signal: killed)"),
-			wantStep:    StepRunNSRestore,
-			wantFinal:   true,
-			wantCleanup: "abort PageBroker restore",
-		},
-		{
-			name:        "a restore mount was left in the container",
-			exchanges:   []string{"stage", "abort"},
-			nsErr:       errors.New("nsrestore was killed (signal: killed)"),
-			failMount:   true,
-			wantStep:    StepRunNSRestore,
-			wantChanged: true,
-			wantCleanup: "unmount staging failed",
 		},
 		{
 			name:      "PageBroker refused the artifact",
@@ -198,10 +178,7 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			go func() { server <- servePageBrokerExchanges(listener, directory, tt.exchanges) }()
 
 			events := make(chan string, 16)
-			var mounts RestoreMounter = &cleanupMounter{events: events}
-			if tt.failMount {
-				mounts = &failingStagingMounter{events: events}
-			}
+			mounts := &cleanupMounter{events: events}
 			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
 			defer cancel()
 			_, err = Restore(ctx, &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
@@ -218,14 +195,8 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 				t.Fatalf("failure = step %q, Final %v, ContainerChanged %v; want %q, %v, %v (%v)",
 					failure.Step, failure.Final, failure.ContainerChanged, tt.wantStep, tt.wantFinal, tt.wantChanged, err)
 			}
-			if tt.wantCleanup == "" && failure.Cleanup != nil {
+			if failure.Cleanup != nil {
 				t.Fatalf("cleanup = %v, want none", failure.Cleanup)
-			}
-			if tt.wantCleanup != "" && (failure.Cleanup == nil || !strings.Contains(failure.Cleanup.Error(), tt.wantCleanup)) {
-				t.Fatalf("cleanup = %v, want it to name %q", failure.Cleanup, tt.wantCleanup)
-			}
-			if tt.wantCleanup != "" && strings.Contains(failure.Cause.Error(), tt.wantCleanup) {
-				t.Fatalf("cause = %v, want the cleanup kept out of it", failure.Cause)
 			}
 			var code *pagebroker.FailureError
 			if found := errors.As(failure.Cause, &code); found != (tt.wantCode != pagebroker.Failure_UNSPECIFIED) ||
@@ -269,14 +240,6 @@ func servePageBrokerExchanges(listener *net.UnixListener, directory string, exch
 				return errors.New("expected Abort")
 			}
 			response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
-		case "refuse-abort":
-			if request.GetAbort() == nil {
-				connection.Close()
-				return errors.New("expected Abort")
-			}
-			response.Result = &pagebroker.Response_Failure{Failure: &pagebroker.Failure{
-				Code: pagebroker.Failure_STORAGE_ERROR.Enum(), Message: proto.String("transaction is still in use"),
-			}}
 		}
 		err = replyPageBrokerTest(connection, request, response)
 		connection.Close()

@@ -42,6 +42,7 @@ func TestCleanupRestore(t *testing.T) {
 		wantEvents  []string
 		wantCleanup []string
 		wantFinal   bool
+		wantChanged bool
 	}{
 		{
 			name:       "a failed CPU restore unmounts before it aborts",
@@ -58,6 +59,16 @@ func TestCleanupRestore(t *testing.T) {
 			wantEvents:  []string{"unmount staging", "unmount bundle", "abort"},
 			wantCleanup: []string{`abort PageBroker restore "` + testRestoreTransaction + `": `},
 			wantFinal:   true,
+		},
+		{
+			name:        "a mount left behind by a failed restore changes the container",
+			txn:         open,
+			restoreErr:  attemptErr,
+			failUnmount: true,
+			replies:     []brokerReply{{command: "abort"}},
+			wantEvents:  []string{"unmount staging", "unmount bundle", "abort"},
+			wantCleanup: []string{"unmount PageBroker restore source from placeholder: unmount staging failed"},
+			wantChanged: true,
 		},
 		{
 			name:       "a preparation that never reached PageBroker is not aborted",
@@ -132,8 +143,8 @@ func TestCleanupRestore(t *testing.T) {
 				if !errors.As(err, &failure) || !errors.Is(failure.Cause, tt.restoreErr) {
 					t.Fatalf("cleanupRestore() = %v, want a RestoreFailure caused by %v", err, tt.restoreErr)
 				}
-				if failure.Final != tt.wantFinal || failure.ContainerChanged {
-					t.Fatalf("failure Final %v, ContainerChanged %v; want %v, false", failure.Final, failure.ContainerChanged, tt.wantFinal)
+				if failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
+					t.Fatalf("failure Final %v, ContainerChanged %v; want %v, %v", failure.Final, failure.ContainerChanged, tt.wantFinal, tt.wantChanged)
 				}
 				cleanupErr = failure.Cleanup
 			} else if err != nil && !errors.As(err, new(*RestoreCleanupError)) {

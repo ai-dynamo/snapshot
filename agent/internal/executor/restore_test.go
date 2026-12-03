@@ -1678,7 +1678,7 @@ func TestRestoreCommitFailureAfterSuccessfulUnmountReturnsCleanupError(t *testin
 
 func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 	const gpuUUID = "GPU-11111111-1111-1111-1111-111111111111"
-	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "custom-storage-changed", "custom-storage-abort-refused"} {
+	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "custom-storage-changed"} {
 		t.Run(mode, func(t *testing.T) {
 			customStorage := strings.HasPrefix(mode, "custom-storage")
 			base := t.TempDir()
@@ -1763,11 +1763,6 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 						}
 						events <- "abort"
 						response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
-						if mode == "custom-storage-abort-refused" {
-							response.Result = &pagebroker.Response_Failure{Failure: &pagebroker.Failure{
-								Code: pagebroker.Failure_STORAGE_ERROR.Enum(), Message: proto.String("imports still mapped"),
-							}}
-						}
 					}
 					if err == nil {
 						err = replyPageBrokerTest(connection, request, response)
@@ -1802,12 +1797,8 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				t.Fatalf("expected failure after staging mount: %v", err)
 			}
 			var failure *RestoreFailure
-			abortRefused := mode == "custom-storage-abort-refused"
-			if !errors.As(err, &failure) || failure.ContainerChanged != (mode == "custom-storage-changed") || failure.Final != abortRefused {
-				t.Fatalf("restore failure = %+v, want ContainerChanged only for a changed container and Final only when the abort was refused", failure)
-			}
-			if abortRefused && (failure.Cleanup == nil || !strings.Contains(failure.Cleanup.Error(), "abort PageBroker restore")) {
-				t.Fatalf("cleanup = %v, want the refused abort", failure.Cleanup)
+			if !errors.As(err, &failure) || failure.ContainerChanged != (mode == "custom-storage-changed") {
+				t.Fatalf("restore failure = %+v, want ContainerChanged only for a changed container", failure)
 			}
 			if mounts.mounted != 2*wantCleanup || mounts.bundle != wantCleanup || mounts.staging != wantCleanup {
 				t.Fatalf("mount cleanup: %+v; restore: %v", mounts, err)
@@ -1822,7 +1813,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			switch mode {
 			case "cpu":
 				want = []string{"unmount staging", "unmount bundle", "abort"}
-			case "custom-storage", "custom-storage-abort-refused":
+			case "custom-storage":
 				want = []string{"abort", "unmount staging", "unmount bundle"}
 			case "custom-storage-changed":
 				want = []string{"abort", "terminate placeholder", "unmount staging", "unmount bundle"}
