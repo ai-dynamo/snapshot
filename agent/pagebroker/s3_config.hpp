@@ -9,11 +9,6 @@
 #include "transfer/s3/s3_client.hpp"
 
 namespace snapshot::pagebroker {
-// Process environment contract shared by native setup and engine validation.
-inline constexpr char kS3VirtualAddressingEnv[] = "RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING";
-inline constexpr char kS3VirtualAddressingEnabled[] = "1";
-inline constexpr char kS3VirtualAddressingDisabled[] = "0";
-
 // Shares connection settings between SDK uploads and native Model Streamer
 // restores while keeping their resource limits and timeouts separate.
 struct S3TransferOptions {

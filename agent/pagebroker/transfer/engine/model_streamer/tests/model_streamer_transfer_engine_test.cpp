@@ -135,7 +135,6 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     return result;
   }
 
-  ScopedEnvironment addressing_{"RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING", "0"};
   ScopedEnvironment ca_{"AWS_CA_BUNDLE", nullptr};
   test::TemporaryDirectory root_;
   S3TransferOptions options_;
@@ -477,27 +476,20 @@ TEST_F(ModelStreamerTransferEngineTest, RejectsUnappliedProcessSettingsBeforeNat
   EXPECT_EQ(starts, 0);
 }
 
-TEST_F(ModelStreamerTransferEngineTest, AcceptsMatchingAddressingSettings)
+TEST_F(ModelStreamerTransferEngineTest, AddressingModeDoesNotDependOnTheProcessEnvironment)
 {
-  for (const auto* value : {static_cast<const char*>(nullptr), "1", "0"}) {
-    ScopedEnvironment addressing(kS3VirtualAddressingEnv, value);
-    options_.connection.use_virtual_addressing = !value || std::string_view(value) == "1";
-    EXPECT_NO_THROW(ModelStreamerTransferEngine{Config()});
-    options_.connection.use_virtual_addressing = !options_.connection.use_virtual_addressing;
-    EXPECT_THROW(ModelStreamerTransferEngine{Config()}, std::invalid_argument);
+  for (const auto* value : {static_cast<const char*>(nullptr), "1", "0", "invalid"}) {
+    ScopedEnvironment addressing("RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING", value);
+    for (const bool use_virtual_addressing : {false, true}) {
+      options_.connection.use_virtual_addressing = use_virtual_addressing;
+      EXPECT_NO_THROW(ModelStreamerTransferEngine{Config()});
+    }
   }
   EXPECT_EQ(starts, 0);
 }
 
 TEST_F(ModelStreamerTransferEngineTest, RejectsConflictingS3SettingsAndInvalidTimeouts)
 {
-  options_.connection.use_virtual_addressing = true;
-  EXPECT_THROW(ModelStreamerTransferEngine{Config()}, std::invalid_argument);
-  options_.connection.use_virtual_addressing = false;
-  for (const auto* value : {"", "true", "invalid"}) {
-    ScopedEnvironment invalid_addressing("RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING", value);
-    EXPECT_THROW(ModelStreamerTransferEngine{Config()}, std::invalid_argument);
-  }
   options_.connection.ca_file = "/test-only/ca.pem";
   EXPECT_THROW(ModelStreamerTransferEngine{Config()}, std::invalid_argument);
   ScopedEnvironment matching_ca("AWS_CA_BUNDLE", "/test-only/ca.pem");
@@ -705,9 +697,13 @@ TEST_F(ModelStreamerTransferEngineTest, CancelledRestoreDrainsBeforeEngineReplac
 
 TEST_F(ModelStreamerTransferEngineTest, PassesTheAddressingModeOfTheStore)
 {
-  ModelStreamerTransferEngine engine(Config());
-  EXPECT_THROW(engine.StageRestore(Prepared(), root_.path() / "failed"), std::runtime_error);
-  EXPECT_EQ(configured.at("use_virtual_addressing"), "0");
+  for (const bool use_virtual_addressing : {false, true}) {
+    options_.connection.use_virtual_addressing = use_virtual_addressing;
+    ModelStreamerTransferEngine engine(Config());
+    const auto destination = root_.path() / (use_virtual_addressing ? "virtual" : "path");
+    EXPECT_THROW(engine.StageRestore(Prepared(), destination), std::runtime_error);
+    EXPECT_EQ(configured.at("use_virtual_addressing"), use_virtual_addressing ? "1" : "0");
+  }
 }
 
 TEST_F(ModelStreamerTransferEngineTest, KeepsOneSessionForEachConnection)
