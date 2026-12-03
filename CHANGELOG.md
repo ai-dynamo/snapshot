@@ -34,6 +34,13 @@ commit-level history for each release is on its
 
 ### Added
 
+- Restore environment: before it restores into a container, the node agent
+  writes the container's environment to `restore-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. See
+  [The Restore Pod's Environment](docs/reference/workload-contract.md#the-restore-pods-environment).
+
 - Lifecycle hooks: `PodSnapshot.spec.containers` and
   `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
   `checkpointReadinessProbe`, which decides when to checkpoint instead of the
