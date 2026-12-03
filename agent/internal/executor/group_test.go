@@ -5,22 +5,27 @@ package executor
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -34,6 +39,10 @@ import (
 func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 	otherVersion := capturedAs("worker", "leader", "worker")
 	otherVersion.Version = types.PodGroupManifestVersion + 1
+	sharedWithItself := capturedAs("worker", "leader", "worker")
+	sharedWithItself.FabricPeers = []int{1}
+	multicastWithoutMemory := capturedAs("worker", "leader", "worker")
+	multicastWithoutMemory.MulticastPeers = []int{0}
 	for _, tc := range []struct {
 		name     string
 		captured *types.PodGroupManifest
@@ -60,6 +69,17 @@ func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 			name:     "an artifact of a capture with more members",
 			captured: capturedAs("worker", "leader", "worker", "spare"),
 			want:     "the capture had 3 members, the restore has 2",
+		},
+		{
+			name:     "an artifact that shared GPU memory with its own member",
+			captured: sharedWithItself,
+			want:     "the artifact lists rank 1 as a member it shared GPU memory with, which is not another member's rank",
+		},
+		{
+			name:     "an artifact that shared a multicast object with a member it shared no GPU memory with",
+			captured: multicastWithoutMemory,
+			want: "the artifact lists rank 0 as a member it shared a multicast object with, " +
+				"which is not among the members it shared GPU memory with",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,6 +190,221 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	}
 }
 
+func TestGroupCheckpointThatCuInterposeRefusesNeverCommits(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	// The relays' leader finds the group's topology invalid, and the member's
+	// coordinator exits with an error.
+	var inspected cuda.CuInterposeTarget
+	stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
+		inspected = target
+		return errors.New("cuinterpose coordinator: exit status 1: the group's topology is invalid")
+	})
+	captured := false
+	stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+		captured = true
+		return nil, errors.New("the capture started")
+	})
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	recorded := false
+	req := CheckpointRequest{
+		ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+		RecordMemberStarted: func(context.Context) error {
+			recorded = true
+			return nil
+		},
+	}
+	_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+
+	assert.Equal(t, StepAdmitGroup, StepOf(err), "%v", err)
+	assert.ErrorContains(t, err, "the group's topology is invalid")
+	require.NotNil(t, inspected.Relay, "the coordinator inspects as the member's relay")
+	assert.Equal(t, []string{"--rank", "0", "--relay-ranks", "0"}, inspected.Relay.Args[:4])
+	assert.False(t, recorded, "the member was recorded as started")
+	assert.False(t, captured, "the capture started")
+	outcome := <-peerEnded
+	assert.False(t, outcome.committed, "the peer passed the admitted barrier")
+	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
+func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// record is what the relays' leader records at inspect, or nothing
+		// if it is nil.
+		record        []byte
+		wantStep      Step
+		wantErr       string
+		wantPeers     []int
+		wantMulticast []int
+		wantReason    string
+	}{
+		{
+			name:          "the leader records memory and a multicast object",
+			record:        fabricPeersOfTwo(true),
+			wantStep:      StepDumpCRIU,
+			wantPeers:     []int{1},
+			wantMulticast: []int{1},
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:          "the leader records memory alone",
+			record:        fabricPeersOfTwo(false),
+			wantStep:      StepDumpCRIU,
+			wantPeers:     []int{1},
+			wantMulticast: []int{},
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:       "the leader records nothing",
+			wantStep:   StepAdmitGroup,
+			wantErr:    "the leader of the cuInterpose relays recorded no inspect.fabric-peers",
+			wantReason: session.ReasonRefused,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), RunsRelay: true},
+				group.NetFreeze)
+			socket := serveCheckpointStaging(t, t.TempDir())
+			// The member's coordinator inspects as the relays' leader.
+			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
+				if tc.record == nil {
+					return nil
+				}
+				return insertThroughRelay(target.Relay, "inspect.fabric-peers", tc.record)
+			})
+			var recorded *types.PodGroupManifest
+			stubCapture(t, func(data *types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+				recorded = data.PodGroup
+				return nil, failStep(StepDumpCRIU, errors.New("stop after the manifest is recorded"))
+			})
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				assert.Nil(t, recorded, "the capture started")
+			} else {
+				require.NotNil(t, recorded, "the capture started")
+				assert.Equal(t, tc.wantPeers, recorded.FabricPeers)
+				assert.Equal(t, tc.wantMulticast, recorded.MulticastPeers)
+			}
+			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: tc.wantReason})
+		})
+	}
+}
+
+// A cuInterpose preparation that fails once BeginCheckpoint has run has removed
+// shared GPU mappings, in the Pod where it failed and in every Pod whose
+// preparation succeeded. No member dumps after that, and every member reports
+// a source that can only be ended, so the agent does not resume it.
+func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// ownFails is whether the preparation that fails is the member's own.
+		// Otherwise the member's succeeds, and its peer's fails.
+		ownFails bool
+		wantStep Step
+		wantErr  string
+	}{
+		{
+			name:     "the member's own preparation fails",
+			ownFails: true,
+			wantStep: StepCheckpointGPU,
+			wantErr:  "prepare cuinterpose: cuinterpose coordinator: exit status 1: BeginCheckpoint succeeded, then rank 1 failed",
+		},
+		{
+			name:     "a peer's preparation fails after the member's own succeeded",
+			wantStep: StepGroupBarrier,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The member is the follower of the two relays, at rank 1.
+			peer, member := joinMembers(t)
+			own := group.Admission{PodIP: netip.MustParseAddr("10.0.0.1"), RunsRelay: true}
+			steps := make(chan string, 4)
+			letGo := make(chan struct{})
+			var peerEnded <-chan peerOutcome
+			if tc.ownFails {
+				// The peer's preparation succeeded, and it waits at net-freeze.
+				peerEnded = runPeer(t, peer, own, group.NetFreeze)
+			} else {
+				// The peer fails the attempt, as its failed preparation would.
+				peerEnded = runLatePeer(t, peer, own, group.NetFreeze, true, letGo, steps)
+			}
+			socket := serveCheckpointStaging(t, t.TempDir())
+			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
+				return insertThroughRelay(target.Relay, "inspect.fabric-peers", fabricPeersOfTwo(false))
+			})
+			var prepared cuda.CuInterposeTarget
+			checkpointed := make(chan struct{})
+			stubGPUCheckpoint(t, func(target cuda.CuInterposeTarget) error {
+				prepared = target
+				if tc.ownFails {
+					return errors.New("cuinterpose coordinator: exit status 1: BeginCheckpoint succeeded, then rank 1 failed")
+				}
+				return nil
+			}, func() { close(checkpointed) })
+			originalDump := dumpCheckpointFunc
+			t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+			dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+				*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+			) error {
+				steps <- "dump"
+				return nil
+			}
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+			}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.2", Group: member}
+			var err error
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+			}()
+			if !tc.ownFails {
+				// The peer fails only once the member's GPU checkpoint is done,
+				// so the member is at net-freeze, or on its way there.
+				holdPeer(t, checkpointed, returned, letGo)
+			}
+			<-returned
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.ownFails {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			}
+			require.NotNil(t, prepared.Relay, "the coordinator prepares as the member's relay")
+			assert.Equal(t, []string{"--rank", "1", "--relay-ranks", "0,1"}, prepared.Relay.Args[:4])
+			suspended, needsRecovery := SuspendedSourceOf(err)
+			require.True(t, needsRecovery, "the failure reports what it left of the source")
+			assert.True(t, suspended.CuInterposePrepared, "whether the member's source can only be ended")
+			outcome := <-peerEnded
+			assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+			if tc.ownFails {
+				require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed},
+					"the peer passed net-freeze, the last barrier before its dump")
+				assert.Empty(t, received(steps), "a member started its CRIU dump")
+			} else {
+				assert.Equal(t, []string{"the peer fails"}, received(steps), "a member started its CRIU dump")
+			}
+		})
+	}
+}
+
 func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -230,6 +465,145 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			assert.Equal(t, tc.wantMounted, mounted)
+			outcome := <-peerEnded
+			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
+			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
+		})
+	}
+}
+
+func TestGroupRestoreRefusesMembersThatSharedGPUMemoryOutsideOneNVLinkClique(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// fabricPeers and multicastPeers are what the member's artifact
+		// records, ownGPU what its node's nvidia-smi reports, and peerFabric
+		// what the peer publishes.
+		fabricPeers    []int
+		multicastPeers []int
+		ownGPU         types.GPUFabric
+		peerFabric     *group.FabricAdmission
+		wantStep       Step
+		wantErr        string
+		// wantUnchecked is whether the member logs that it could not check
+		// the multicast cliques.
+		wantUnchecked bool
+		wantCommitted bool
+		wantReason    string
+	}{
+		{
+			name:          "the members shared no GPU memory",
+			wantStep:      StepMountBundle,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:        "the peer's GPU is in the member's clique",
+			fabricPeers: []int{1},
+			ownGPU:      inClique("GPU-a", "cluster-a", "1"),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, GPUs: []types.GPUFabric{inClique("GPU-b", "cluster-a", "1")},
+			},
+			wantStep:      StepMountBundle,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:        "the peer's GPU is in another clique",
+			fabricPeers: []int{1},
+			ownGPU:      inClique("GPU-a", "cluster-a", "1"),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, GPUs: []types.GPUFabric{inClique("GPU-b", "cluster-a", "2")},
+			},
+			wantStep:   StepAdmitGroup,
+			wantErr:    "rank 1's GPU GPU-b is in NVLink clique 2, but rank 0's GPU GPU-a is in clique 1",
+			wantReason: session.ReasonRefused,
+		},
+		{
+			name:        "the members shared a multicast object, and their GPUs have a multicast clique in common",
+			fabricPeers: []int{1}, multicastPeers: []int{1},
+			ownGPU: inCliques("GPU-a", 1, 4),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, Multicast: []int{0}, GPUs: []types.GPUFabric{inCliques("GPU-b", 1, 4)},
+			},
+			wantStep:      StepMountBundle,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
+			name:        "the members shared a multicast object, and their GPUs have no multicast clique in common",
+			fabricPeers: []int{1}, multicastPeers: []int{1},
+			ownGPU: inCliques("GPU-a", 1, 4),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, Multicast: []int{0}, GPUs: []types.GPUFabric{inCliques("GPU-b", 1)},
+			},
+			wantStep: StepAdmitGroup,
+			wantErr: "must be restored onto GPUs in one NVLink clique: ranks [0 1] shared a multicast object, and their " +
+				"GPUs have no multicast clique in common: rank 0's GPU GPU-a is in multicast cliques [4], " +
+				"rank 1's GPU GPU-b is in none",
+			wantReason: session.ReasonRefused,
+		},
+		{
+			name:        "the members shared a multicast object, and the peer's node does not report cliques by type",
+			fabricPeers: []int{1}, multicastPeers: []int{1},
+			ownGPU: inCliques("GPU-a", 1, 4),
+			peerFabric: &group.FabricAdmission{
+				Peers: []int{0}, Multicast: []int{0}, GPUs: []types.GPUFabric{inClique("GPU-b", "cluster-a", "1")},
+			},
+			wantStep:      StepMountBundle,
+			wantUnchecked: true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			peerEnded := runPeer(t, peer, group.Admission{
+				PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1", Fabric: tc.peerFabric,
+			}, group.Release)
+			captured := capturedAs("member-0", "member-0", "member-1")
+			captured.FabricPeers, captured.MulticastPeers = tc.fabricPeers, tc.multicastPeers
+			base := writeGroupGPUArtifact(t, captured,
+				types.CUDAManifest{PIDs: []int{1}, SourceGPUUUIDs: []string{"GPU-source"}})
+			runtime := restoreContainerWithGPU(t, "GPU-a")
+			original := readGPUFabricFunc
+			t.Cleanup(func() { readGPUFabricFunc = original })
+			readGPUFabricFunc = func(_ context.Context, gpus []string) ([]types.GPUFabric, error) {
+				if tc.fabricPeers == nil {
+					t.Error("a member that shared no GPU memory read its GPUs' NVLink fabric")
+				}
+				assert.Equal(t, []string{"GPU-a"}, gpus, "the GPUs whose NVLink fabric the member read")
+				return []types.GPUFabric{tc.ownGPU}, nil
+			}
+			unchecked := 0
+			log := funcr.New(func(_, line string) {
+				t.Log(line)
+				if strings.Contains(line, "by their legacy NVLink clique alone") {
+					unchecked++
+					assert.Contains(t, line, "nvidia-smi reported no cliques by type for rank 1's GPU GPU-b")
+				}
+			}, funcr.Options{})
+
+			mounted := false
+			mounter := stoppingMounter{stop: func() error {
+				mounted = true
+				return errors.New("the bundle mount failed")
+			}}
+			req := RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+			}
+			_, err := Restore(groupTestContext(t), runtime, log, req, mounter)
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			}
+			if tc.wantUnchecked {
+				assert.Equal(t, 1, unchecked, "how often the member logged what it could not check")
+			} else {
+				assert.Zero(t, unchecked, "how often the member logged what it could not check")
+			}
+			assert.Equal(t, tc.wantCommitted, mounted, "whether the restore went past its admission")
 			outcome := <-peerEnded
 			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
 			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
@@ -671,6 +1045,50 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 	}
 }
 
+// nsrestore reports a cuInterpose coordinator that failed after the native CUDA
+// restore, while the application still waits for restore-complete. The restore
+// fails with the coordinator's error and returns no restored process, so its
+// caller has nothing to signal restore-complete for, and the attempt fails
+// before any member arrives at release.
+func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer,
+		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+	socket := serveCheckpointStaging(t, t.TempDir())
+	// What nsrestore writes to its stdout when the in-namespace restore fails.
+	reported := failStep(StepRestoreCUDA, errors.New("restore cuinterpose: cuinterpose coordinator: "+
+		"exit status 3: rank 0 could not import the memory of rank 1"))
+	stdout, err := json.Marshal(RestoreInNamespaceResult{Error: reported.Error(), Step: string(StepOf(reported))})
+	require.NoError(t, err)
+	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
+		nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+	) (*RestoreInNamespaceResult, error) {
+		return nil, nsrestoreOutputOf(t, string(stdout), "").failure(exitStatusError(t, "exit 1"), nil)
+	}
+	validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+		t.Error("the restore went on past nsrestore")
+		return nil
+	}
+	steps := make(chan string, 8)
+	req := RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+	}
+	restored, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: steps})
+
+	assert.Equal(t, StepRestoreCUDA, StepOf(err), "%v", err)
+	require.EqualError(t, err, reported.Error())
+	assert.Equal(t, RestoreResult{}, restored, "the restore returned a process to signal restore-complete for")
+	outcome := <-peerEnded
+	assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed}, "the peer passed release")
+	assert.Equal(t, []string{"unmount staging", "unmount bundle"}, received(steps))
+}
+
 func TestRestoreRefusesAPodGroupMembersArtifactOnItsOwn(t *testing.T) {
 	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
 	mounter := stoppingMounter{stop: func() error {
@@ -982,6 +1400,74 @@ func inspectNothing(t *testing.T) func(context.Context, snapshotruntime.Runtime,
 	}
 }
 
+// inspectCUDA inspects a source with one CUDA process, and without anything
+// else a capture's later steps would read.
+func inspectCUDA(t *testing.T) func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+	return func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+		return &types.CheckpointContainerSnapshot{PID: -1, RootFS: t.TempDir(), CUDAHostPIDs: []int{1001}, CUDANSPIDs: []int{1}}, 0, nil
+	}
+}
+
+// stubCuInterpose has every CUDA process of the source load cuInterpose's
+// core, so its coordinator runs, and replaces that coordinator's inspection,
+// in the group's admission, with inspect.
+func stubCuInterpose(t *testing.T, inspect func(cuda.CuInterposeTarget) error) {
+	t.Helper()
+	originalLibraries, originalCoordinator := inspectCuInterposeFunc, inspectWithRelayFunc
+	t.Cleanup(func() { inspectCuInterposeFunc, inspectWithRelayFunc = originalLibraries, originalCoordinator })
+	inspectCuInterposeFunc = func(_ context.Context, state *types.CheckpointContainerSnapshot, _, _ bool) (*types.CuInterposeManifest, error) {
+		manifest := testCuInterposeIdentity()
+		manifest.PIDs = state.CUDANSPIDs
+		return manifest, nil
+	}
+	inspectWithRelayFunc = func(_ context.Context, target cuda.CuInterposeTarget) error { return inspect(target) }
+}
+
+// stubGPUCheckpoint replaces the two steps of a capture's GPU checkpoint that
+// run against the source: the cuInterpose coordinator's preparation, with
+// prepare, and the CUDA checkpoint of the source's processes, which succeeds
+// and then calls checkpointed.
+func stubGPUCheckpoint(t *testing.T, prepare func(cuda.CuInterposeTarget) error, checkpointed func()) {
+	t.Helper()
+	originalPrepare, originalCheckpoint := prepareCuInterposeFunc, checkpointProcessTreeFunc
+	t.Cleanup(func() { prepareCuInterposeFunc, checkpointProcessTreeFunc = originalPrepare, originalCheckpoint })
+	prepareCuInterposeFunc = func(_ context.Context, target cuda.CuInterposeTarget, _ string) error { return prepare(target) }
+	checkpointProcessTreeFunc = func(context.Context, []int, string, string, logr.Logger) (cuda.CheckpointPhaseTimings, error) {
+		checkpointed()
+		return cuda.CheckpointPhaseTimings{}, nil
+	}
+}
+
+// fabricPeersOfTwo is rmp_serde's encoding of what the relays' leader records
+// for two ranks that share memory: {0: {peers: [1], multicast: []},
+// 1: {peers: [0], multicast: []}}, or, with multicast set,
+// {0: {peers: [1], multicast: [1]}, 1: {peers: [0], multicast: [0]}}.
+func fabricPeersOfTwo(multicast bool) []byte {
+	if multicast {
+		return []byte("\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x91\x01" +
+			"\x01\x82\xa5peers\x91\x00\xa9multicast\x91\x00")
+	}
+	return []byte("\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x90" +
+		"\x01\x82\xa5peers\x91\x00\xa9multicast\x90")
+}
+
+// insertThroughRelay inserts value under key in the session's cuinterpose
+// namespace, through relay's session socket, as the relay's coordinator would.
+func insertThroughRelay(relay *cuda.CuInterposeRelay, key string, value []byte) error {
+	request := map[string]any{"op": "insert", "id": 1, "key": key, "value": value}
+	if err := relaytest.WriteFrame(relay.Session, request); err != nil {
+		return err
+	}
+	answer, err := relaytest.ReadFrame(relay.Session)
+	if err != nil {
+		return err
+	}
+	if answer["ok"] != true {
+		return fmt.Errorf("insert %s: %v", key, answer["code"])
+	}
+	return nil
+}
+
 // stubCapture replaces the GPU checkpoint and the dump, the first steps after
 // a capture's admission, with capture, which receives the manifest.
 func stubCapture(t *testing.T, capture func(*types.CheckpointManifest) (*checkpointPhaseTimings, error)) {
@@ -1001,6 +1487,13 @@ func stubCapture(t *testing.T, capture func(*types.CheckpointManifest) (*checkpo
 // capture captured.
 func writeGroupArtifact(t *testing.T, captured *types.PodGroupManifest) string {
 	t.Helper()
+	return writeGroupGPUArtifact(t, captured, types.CUDAManifest{})
+}
+
+// writeGroupGPUArtifact is writeGroupArtifact for a member whose container
+// was captured with gpus.
+func writeGroupGPUArtifact(t *testing.T, captured *types.PodGroupManifest, gpus types.CUDAManifest) string {
+	t.Helper()
 	base := t.TempDir()
 	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
 	require.NoError(t, err)
@@ -1008,8 +1501,29 @@ func writeGroupArtifact(t *testing.T, captured *types.PodGroupManifest) string {
 	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 	manifest.PodGroup = captured
+	manifest.CUDA = gpus
 	require.NoError(t, types.WriteManifest(directory, manifest))
 	return base
+}
+
+// restoreContainerWithGPU returns a runtime whose restore container has one
+// GPU, gpu: the container's own nvidia-smi listing names it, and the host's
+// driver procfs gives its place in bus order.
+func restoreContainerWithGPU(t *testing.T, gpu string) *restoreFakeRuntime {
+	t.Helper()
+	tools := t.TempDir()
+	listing := "#!/bin/sh\necho 'GPU 0: Test GPU (UUID: " + gpu + ")'\n"
+	require.NoError(t, os.WriteFile(filepath.Join(tools, "nsenter"), []byte(listing), 0o700))
+	t.Setenv("PATH", tools+string(os.PathListSeparator)+os.Getenv("PATH"))
+	hostProc := t.TempDir()
+	card := filepath.Join(hostProc, "driver", "nvidia", "gpus", "0000:10:00.0")
+	require.NoError(t, os.MkdirAll(card, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(card, "information"), []byte("GPU UUID: \t "+gpu+"\n"), 0o600))
+	original := hostProcPath
+	t.Cleanup(func() { hostProcPath = original })
+	hostProcPath = hostProc
+	// Container visibility alone, so discovery needs no Kubernetes or kubelet.
+	return &restoreFakeRuntime{env: []string{"NVIDIA_VISIBLE_DEVICES=none"}}
 }
 
 // stoppingMounter stops a restore at its first mount, the first step after
