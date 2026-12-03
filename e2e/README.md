@@ -455,8 +455,14 @@ pre-capture generation) → `PodSnapshot` → restore pod pinned to the source n
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
 
+`triton` runs the stock Triton Inference Server recipe, which has no guide
+program: source pod Ready (`/v2/health/ready`, after the model's warm-up) → a
+KServe v2 inference → `PodSnapshot` → restore pod Ready → the same inference
+gives the source's output, and Triton's success count continues from the
+source's, where a server that started itself would count only its warm-up.
+
 ```bash
-# one framework (CI runs one per matrix job); omit the variable for all three
+# one framework (CI runs one per matrix job); omit the variable for all of them
 SNAPSHOT_E2E_FRAMEWORK=vllm \
   uv run --project e2e pytest e2e/tests/test_frameworks.py -vv -s
 
@@ -489,6 +495,11 @@ Model weights come from one of two places:
   sets `HF_HOME=/models` and `HF_HUB_OFFLINE=1`, and drops the guide's download
   init container. In vCluster mode the setup enables `sync.toHost.persistentVolumes`
   so the NFS mount options reach the node. The model must already be in the cache.
+  Triton's ONNX model is not in a Hugging Face cache, so with these variables
+  set, the test downloads it on the runner from a pinned URL, checks its
+  SHA-256, and writes it onto the guide's `model-cache` claim through a
+  short-lived Pod. The guide's init container then finds it and skips the
+  download.
 - **Guide download** (default without the variables): the guides' own plumbing
   runs unchanged. Every recipe's init container downloads into the guides'
   [model cache](../docs/using-snapshot/README.md#model-cache), the `model-cache` PVC, which
@@ -708,7 +719,9 @@ configmap <framework>-app --from-file=app.py -n
 Snapshot-built image. `frameworks.framework_image()` reads the engine image
 straight from that capture manifest, and
 `framework_workloads.app_configmap()` builds the ConfigMap from the same
-`app.py`.
+`app.py`. Triton (`docs/using-snapshot/triton/`) runs its stock image with its
+own command and has no `app.py`. Its manifests pin the latest stable Triton
+release, and Dependabot proposes each new one.
 
 Point `SNAPSHOT_E2E_FRAMEWORK_IMAGE` at a different image to test an
 unpublished change (a fork of `vllm/vllm-openai`, for example) without

@@ -612,6 +612,51 @@ def test_combined_restore_wait_records_each_boundary_once(
     assert exec_calls == ["restore", "restore"]
 
 
+def test_combined_restore_wait_without_a_ready_file_waits_for_pod_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    restored = SimpleNamespace(
+        type="nvidia.com/Restored",
+        status="True",
+        reason="RestoreSucceeded",
+        message="restored",
+    )
+
+    def pod(ready: bool) -> SimpleNamespace:
+        return SimpleNamespace(
+            status=SimpleNamespace(
+                phase="Running",
+                conditions=[restored],
+                container_statuses=[SimpleNamespace(name="main", ready=ready)],
+            ),
+        )
+
+    ready = pod(True)
+    pods = iter([pod(False), pod(False), ready])
+    observed: list[str] = []
+    monkeypatch.setattr(lifecycle.k8s, "read_pod", lambda namespace, name: next(pods))
+    monkeypatch.setattr(
+        lifecycle.k8s,
+        "exec_command",
+        lambda namespace, name, command: pytest.fail("must not exec without a ready file"),
+    )
+    monkeypatch.setattr(lifecycle, "wait_for", _poll_without_sleeping)
+
+    restored_pod, text = lifecycle.wait_for_restore_traffic_ready(
+        "snapshot-e2e",
+        "restore",
+        ready_file=None,
+        error_file=None,
+        timeout=1,
+        on_restore_succeeded=lambda: observed.append("restore"),
+        on_traffic_ready=lambda: observed.append("traffic"),
+    )
+
+    assert restored_pod is ready
+    assert text == ""
+    assert observed == ["restore", "traffic"]
+
+
 def test_combined_restore_wait_fails_when_restored_pod_terminates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

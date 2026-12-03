@@ -439,8 +439,8 @@ def wait_for_restore_traffic_ready(
     namespace: str,
     pod_name: str,
     *,
-    ready_file: str,
-    error_file: str,
+    ready_file: str | None,
+    error_file: str | None,
     timeout: int,
     on_restore_succeeded: Callable[[], None] | None = None,
     on_traffic_ready: Callable[[], None] | None = None,
@@ -458,6 +458,9 @@ def wait_for_restore_traffic_ready(
     into the placeholder's PID namespace with its original PIDs, and an exec
     session in that namespace during the restore could occupy one of them.
     The poll interval bounds the delay this adds to the traffic boundary.
+
+    Without a ready_file, the restored Pod's readiness is the traffic signal
+    and the returned text is empty.
     """
     marker = "__snapshot_e2e_outcome__"
     restored_pod: client.V1Pod | None = None
@@ -489,7 +492,12 @@ def wait_for_restore_traffic_ready(
                     f"{namespace}/{pod_name}: {restored.reason}: {restored.message}"
                 )
 
-        if restored_pod is not None and ready_text is None:
+        if restored_pod is not None and ready_text is None and ready_file is None:
+            if k8s.pod_containers_ready(pod):
+                ready_text = ""
+                if on_traffic_ready is not None:
+                    on_traffic_ready()
+        elif restored_pod is not None and ready_text is None:
             try:
                 output = k8s.exec_command(
                     namespace,
@@ -2075,7 +2083,7 @@ def pod_runtime_state(namespace: str, pod: str) -> str:
         # a stuck CUDA driver ioctl, a futex, or a socket read tell very
         # different stories, and none of them reach the container log.
         "echo '-- kernel wait channels (pid/tid state wchan) --'; "
-        "for p in $(ps -eo pid,cmd --sort=pid 2>/dev/null | awk 'NR>1 && ($2 ~ /python|sglang|vllm|trtllm/) {print $1}' | head -8); do "
+        "for p in $(ps -eo pid,cmd --sort=pid 2>/dev/null | awk 'NR>1 && ($2 ~ /python|sglang|vllm|trtllm|tritonserver/) {print $1}' | head -8); do "
         "  for t in /proc/$p/task/*; do "
         "    printf '%s/%s %s %s\\n' \"$p\" \"$(basename $t)\" \"$(awk '{print $3}' $t/stat 2>/dev/null)\" \"$(cat $t/wchan 2>/dev/null)\"; "
         "  done; "

@@ -368,6 +368,43 @@ def exec_payload(
     return payload.lstrip("\n")
 
 
+def exec_with_stdin(
+    namespace: str,
+    pod: str,
+    command: str,
+    data: bytes,
+    *,
+    container: str | None = None,
+    timeout: int = 600,
+    chunk_size: int = 1 << 20,
+) -> str:
+    """Exec output of a command that reads data on its stdin.
+
+    The command must stop reading after len(data) bytes by itself, as
+    `head -c` does: exec protocols before v5 cannot close stdin, so the
+    command may never see end of file.
+    """
+    session = stream(
+        client.CoreV1Api().connect_get_namespaced_pod_exec,
+        pod,
+        namespace,
+        command=["/bin/bash", "-lc", command],
+        container=container,
+        stderr=True,
+        stdin=True,
+        stdout=True,
+        tty=False,
+        _preload_content=False,
+    )
+    try:
+        for start in range(0, len(data), chunk_size):
+            session.write_stdin(data[start:start + chunk_size])
+        session.run_forever(timeout=timeout)
+        return session.read_all()
+    finally:
+        session.close()
+
+
 def snapshot_custom_resource_api_is_accessible(namespace: str) -> None:
     api = client.CustomObjectsApi()
     api.list_namespaced_custom_object(

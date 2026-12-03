@@ -16,9 +16,11 @@ pass here.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import shlex
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +32,9 @@ from snapshot_e2e import lifecycle
 from snapshot_e2e.frameworks import CONTAINER
 from snapshot_e2e.frameworks import MODEL_CACHE_MOUNT
 from snapshot_e2e.frameworks import MODEL_CACHE_VOLUME
+from snapshot_e2e.frameworks import REQUEST_TIMEOUT_SECONDS
 from snapshot_e2e.frameworks import FrameworkSpec
+from snapshot_e2e.frameworks import ModelFile
 from snapshot_e2e.frameworks import SharedModelCache
 from snapshot_e2e.frameworks import framework_image
 from snapshot_e2e.frameworks import framework_image_overridden
@@ -225,6 +229,115 @@ def shared_model_cache_volume(
     pvc["metadata"]["namespace"] = config.namespace
     pvc["spec"]["volumeName"] = cache.pvc_name
     return pv, pvc
+
+
+MODEL_SEEDED_MARKER = "__snapshot_e2e_model_seeded__"
+
+
+def download_model_file(model_file: ModelFile) -> bytes:
+    """The file from the first of its URLs that serves the pinned digest."""
+    failures = []
+    for url in model_file.urls:
+        try:
+            with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                data = response.read()
+        except OSError as exc:
+            failures.append(f"{url}: {type(exc).__name__}: {exc}")
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        if digest == model_file.sha256:
+            return data
+        failures.append(f"{url}: served sha256 {digest}")
+    raise AssertionError(
+        f"no URL served {model_file.path} with sha256 {model_file.sha256}:\n"
+        + "\n".join(failures)
+    )
+
+
+def model_seed_pod(*, config: k8s.E2EConfig, run: TestRun, claim: str) -> dict[str, Any]:
+    """An idle Pod with the model cache claim mounted, to write model files through."""
+    image = workload_image()
+    scheduling = workload_scheduling(cpu_only=config.cpu_only)
+    return {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+            "name": f"{run.suffix}-model-seed",
+            "namespace": config.namespace,
+            "labels": dict(run.labels),
+        },
+        "spec": {
+            "restartPolicy": "Never",
+            "terminationGracePeriodSeconds": 1,
+            "nodeSelector": scheduling.get("nodeSelector", {}),
+            "tolerations": scheduling.get("tolerations", []),
+            "containers": [
+                {
+                    "name": CONTAINER,
+                    "image": image,
+                    "imagePullPolicy": "IfNotPresent" if "@sha256:" in image else "Always",
+                    "command": list(INERT_COMMAND),
+                    "volumeMounts": [
+                        {"name": MODEL_CACHE_VOLUME, "mountPath": MODEL_CACHE_MOUNT}
+                    ],
+                }
+            ],
+            "volumes": [
+                {"name": MODEL_CACHE_VOLUME, "persistentVolumeClaim": {"claimName": claim}}
+            ],
+        },
+    }
+
+
+def seed_model_files(
+    *,
+    config: k8s.E2EConfig,
+    run: TestRun,
+    spec: FrameworkSpec,
+    timeout: int = 600,
+) -> None:
+    """Writes spec.model_files onto the guide's model cache claim from the runner.
+
+    The guide's download init container then finds each file and does not
+    download it. A file already there with the pinned digest is kept.
+    """
+    pvc = model_cache_pvc(config=config, spec=spec)
+    if pvc is None:
+        raise AssertionError(f"{spec.name} has model files but no model cache claim")
+    seed = model_seed_pod(config=config, run=run, claim=pvc["metadata"]["name"])
+    name = seed["metadata"]["name"]
+    k8s.create_pod(seed)
+    try:
+        lifecycle.wait_for_container_running(config.namespace, name, timeout=timeout)
+        for model_file in spec.model_files:
+            target = shlex.quote(f"{MODEL_CACHE_MOUNT}/{model_file.path}")
+            verify = f"printf '%s  %s\\n' {model_file.sha256} \"$1\" | sha256sum --check --status"
+            present = k8s.exec_command(
+                config.namespace,
+                name,
+                f"set -- {target}; if [[ -f \"$1\" ]] && {verify}; then "
+                f"printf '%s' {MODEL_SEEDED_MARKER}; fi",
+            )
+            if MODEL_SEEDED_MARKER in present:
+                print(f"[{spec.name}] {model_file.path} is already on the model cache")
+                continue
+            data = download_model_file(model_file)
+            output = k8s.exec_with_stdin(
+                config.namespace,
+                name,
+                f"set -euo pipefail; set -- {target}.part; mkdir -p \"$(dirname \"$1\")\"; "
+                f"head -c {len(data)} > \"$1\"; {verify}; mv \"$1\" {target}; "
+                f"printf '%s' {MODEL_SEEDED_MARKER}",
+                data,
+                timeout=timeout,
+            )
+            if MODEL_SEEDED_MARKER not in output:
+                raise AssertionError(
+                    f"could not write {model_file.path} to the model cache: {output}"
+                )
+            print(f"[{spec.name}] wrote {model_file.path} ({len(data)} bytes) to the model cache")
+    finally:
+        k8s.delete_pod(config.namespace, name)
 
 
 def pod_from_deployment(

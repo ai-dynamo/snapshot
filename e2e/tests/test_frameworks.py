@@ -3,7 +3,7 @@
 
 """Checkpoint/restore e2e for the inference framework guides.
 
-One test per framework (vLLM, SGLang, TensorRT-LLM), all with the same shape,
+One test per framework (vLLM, SGLang, TensorRT-LLM, Triton), all with the same shape,
 driven by the guide's own program and manifests (see framework_workloads):
 
 1. The source pod loads the model, generates once, pauses the engine, and
@@ -18,6 +18,11 @@ driven by the guide's own program and manifests (see framework_workloads):
 4. The test asserts the restore condition, the restore-ready file, a live
    /generate answer, and that the container never loaded a model itself —
    a restore that silently degraded to a cold start must not pass.
+
+Triton has the same shape without a guide program: its stock server is Ready
+once its models are warm, the restored Pod is Ready once the restore is
+complete and the server answers, and the check is a KServe v2 inference whose
+output matches the source's and whose success count continues from it.
 
 Select frameworks with SNAPSHOT_E2E_FRAMEWORK=vllm[,sglang,...]; CI runs one
 per matrix job. With SNAPSHOT_E2E_STORAGE=s3, Snapshot is installed against an
@@ -144,10 +149,20 @@ def test_framework_checkpoint_restore_serves_inference(
         framework_image = frameworks.framework_image(framework)
         result.update_environment(frameworkImage=framework_image)
         # Shared NFS cache when configured (offline, no download); otherwise the
-        # guide's own cache plumbing, which downloads from Hugging Face.
+        # guide's own cache plumbing, which downloads from Hugging Face. The
+        # shared cache holds Hugging Face models only, so where it stands in
+        # for blocked downloads, other model files are written onto the
+        # guide's own cache from here.
         model_cache = frameworks.SharedModelCache.from_env()
+        seed_model_files = model_cache is not None and bool(framework.model_files)
+        if seed_model_files:
+            model_cache = None
         result.update_environment(
-            modelCacheMode="shared-nfs" if model_cache is not None else "framework-default"
+            modelCacheMode="shared-nfs"
+            if model_cache is not None
+            else "runner-seeded"
+            if seed_model_files
+            else "framework-default"
         )
         if model_cache is not None:
             pv, pvc = fw.shared_model_cache_volume(config=config, cache=model_cache)
@@ -157,8 +172,11 @@ def test_framework_checkpoint_restore_serves_inference(
             guide_pvc = fw.model_cache_pvc(config=config, spec=framework)
             if guide_pvc is not None:
                 snap.ensure_pvc(guide_pvc)
+            if seed_model_files:
+                fw.seed_model_files(config=config, run=run, spec=framework)
 
-        k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
+        if framework.has_app:
+            k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
         source_manifest = fw.source_pod(
             config=config,
             run=run,
@@ -178,8 +196,16 @@ def test_framework_checkpoint_restore_serves_inference(
             fw.cuinterpose_library_hashes(config, source) if multi_gpu == "enabled" else None
         )
         source_main = next(c for c in source.spec.containers if c.name == frameworks.CONTAINER)
-        model, revision, parallelism = frameworks.guide_model(source_main.args)
-        prompts = inference.chat_prompts(config.namespace, run.source_pod, model, revision)
+        prompts: dict[str, str] = {}
+        source_inference: inference.KServeInference | None = None
+        if framework.has_app:
+            model, revision, parallelism = frameworks.guide_model(source_main.args)
+            prompts = inference.chat_prompts(config.namespace, run.source_pod, model, revision)
+        else:
+            parallelism = 1
+            source_inference = inference.kserve_infer(
+                config.namespace, run.source_pod, framework.model
+            )
         result.update_environment(comparisonDimensions={
             "multiGpu": multi_gpu or "disabled",
             "tensorParallelSize": parallelism,
@@ -267,26 +293,42 @@ def test_framework_checkpoint_restore_serves_inference(
             ),
         )
         assert restored_pod.spec.node_name == source_node
-        restored_text = restored_text.strip()
         restore_node = restored_pod.spec.node_name
         result.redact(restore_node, "restore-node")
-        assert restored_text, f"{framework.restore_ready_file} is empty"
-        print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
+        if framework.has_app:
+            restored_text = restored_text.strip()
+            assert restored_text, f"{framework.restore_ready_file} is empty"
+            print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
         if source_libraries is not None:
             assert fw.cuinterpose_library_hashes(config, restored_pod) == source_libraries, (
                 "restored guide libraries differ from the captured bundle"
             )
 
-        answers = inference.verify_chat_answers(config.namespace, run.restore_pod, prompts)
-        print(f"[{framework.name}] /generate after restore: {answers!r}")
+        if source_inference is None:
+            answers = inference.verify_chat_answers(config.namespace, run.restore_pod, prompts)
+            print(f"[{framework.name}] /generate after restore: {answers!r}")
+        else:
+            restored_inference = inference.kserve_infer(
+                config.namespace, run.restore_pod, framework.model
+            )
+            # A server that started itself counts only its warm-up.
+            assert restored_inference.successes_before == source_inference.successes_after, (
+                f"the restored server counted {restored_inference.successes_before} successful "
+                f"inferences, the source {source_inference.successes_after}"
+            )
+            inference.assert_same_outputs(source_inference.outputs, restored_inference.outputs)
+            print(
+                f"[{framework.name}] {framework.model} after restore: the source's output, "
+                f"{restored_inference.successes_after} successful inferences"
+            )
 
-        # The container's own command, the source's app.py, must not have
-        # run: the restore proxy replaces it. Had it loaded a model, its log
-        # would show the pre-checkpoint line and the "restore" would be an
-        # ordinary cold start wearing a Restored condition.
+        # The container's own command must not have run: the restore proxy
+        # replaces it. Had it started the workload, its log would show the
+        # framework's cold-start line and the "restore" would be an ordinary
+        # cold start wearing a Restored condition.
         restore_logs = k8s.pod_logs(config.namespace, run.restore_pod, tail_lines=2000)
-        assert "pre-checkpoint output=" not in restore_logs, (
-            "the restore container loaded a model itself instead of being restored"
+        assert framework.cold_start_log not in restore_logs, (
+            "the restore container started the workload itself instead of being restored"
         )
         result.mark_event("inference.verified")
         result.finish_test()
