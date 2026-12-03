@@ -84,7 +84,11 @@ func runS3Check(ctx context.Context, api objectAPI, bucket, key string) error {
 	if !bytes.Equal(got, accessCheckPayload) {
 		return &Failure{Step: StepRead, Err: fmt.Errorf("the object read back differs from the one written")}
 	}
-	listing, err := api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(key)})
+	// The test object sorts first among the keys it is a prefix of, so one
+	// key is enough.
+	listing, err := api.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: aws.String(bucket), Prefix: aws.String(key), MaxKeys: aws.Int32(1),
+	})
 	if err != nil {
 		return s3Failure(StepList, err)
 	}

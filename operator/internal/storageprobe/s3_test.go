@@ -20,12 +20,13 @@ import (
 )
 
 type fakeObjects struct {
-	objects map[string][]byte
-	failOn  string
-	err     error
-	calls   []string
-	corrupt bool
-	hide    bool
+	objects     map[string][]byte
+	failOn      string
+	err         error
+	calls       []string
+	corrupt     bool
+	hide        bool
+	listMaxKeys int32
 }
 
 func (f *fakeObjects) fail(step string) error {
@@ -63,6 +64,7 @@ func (f *fakeObjects) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input
 	if err := f.fail(StepList); err != nil {
 		return nil, err
 	}
+	f.listMaxKeys = aws.ToInt32(in.MaxKeys)
 	out := &s3.ListObjectsV2Output{}
 	if f.hide {
 		return out, nil
@@ -85,6 +87,7 @@ func TestS3CheckRunsTheFourStepsAndLeavesNothing(t *testing.T) {
 	api := &fakeObjects{}
 	require.NoError(t, runS3Check(t.Context(), api, "bucket", "team-a/artifacts/.access-check-c"))
 	assert.Equal(t, []string{StepWrite, StepRead, StepList, StepDelete}, api.calls)
+	assert.Equal(t, int32(1), api.listMaxKeys, "the listing asks for the test object only")
 	assert.Empty(t, api.objects)
 }
 
