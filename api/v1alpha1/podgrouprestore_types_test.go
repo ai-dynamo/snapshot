@@ -45,12 +45,12 @@ func TestPodGroupRestoreDeepCopyIsIndependent(t *testing.T) {
 			GroupContentRef:    &ObjectIdentity{Name: "group-content", UID: "content-uid"},
 			Pods: []PodGroupRestorePod{{
 				Name: "llm-worker-0-r1", UID: "pod-uid", MemberID: "worker-0",
-				ContainerMappings: []ContainerMapping{{Source: "main", Destination: "server"}},
+				ContainerMappings: []PodGroupRestoreContainerMapping{{Source: "main", Destination: "server"}},
 			}},
 			Members: []PodGroupRestoreMemberStatus{{
 				ID:                "worker-0",
 				Pod:               ObjectIdentity{Name: "llm-worker-0-r1", UID: "pod-uid"},
-				ContainerMappings: []ContainerMapping{{Source: "main", Destination: "server"}},
+				ContainerMappings: []PodGroupRestoreContainerMapping{{Source: "main", Destination: "server"}},
 				NodeName:          "node-c",
 				Containers:        []PodGroupRestoreContainerStatus{{Name: "server", ContainerID: "containerd://c1"}},
 				TargetPodIP:       "10.1.9.2",

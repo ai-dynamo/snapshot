@@ -27,11 +27,11 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          PodGroupSnapshotContent records one captured group: which member contents,
-          with which IDs and ranks, must be restored together. The operator creates it
-          when capture starts, before any member, named
-          podgroupsnapshotcontent-<PodGroupSnapshot UID>, and is the only writer of its
-          status. It holds no reference back to a request.
+          PodGroupSnapshotContent records one group snapshot. It lists the member
+          contents, IDs, and ranks that must be restored together. The operator creates
+          it as podgroupsnapshotcontent-<PodGroupSnapshot UID> before it creates member
+          PodSnapshots. Only the operator writes its status. The record holds no
+          reference back to the request.
         properties:
           apiVersion:
             description: |-
@@ -55,7 +55,8 @@ spec:
               and is immutable.
             properties:
               members:
-                description: Members in rank order, copied from the capturing PodGroupSnapshot.
+                description: Members in rank order, copied from the PodGroupSnapshot
+                  request.
                 items:
                   description: PodGroupSnapshotContentMember identifies a member of
                     the group in rank order.
@@ -156,17 +157,20 @@ spec:
                     content:
                       description: |-
                         Content is the member's PodSnapshotContent, bound once: the operator
-                        reaches it through the capturing request's own member PodSnapshot and
+                        finds it through the request's own member PodSnapshot and
                         checks each back-reference before writing it.
                       properties:
                         name:
-                          description: Name of the object.
+                          description: |-
+                            Name is looked up in the referring object's namespace for namespaced
+                            objects.
                           maxLength: 253
                           minLength: 1
                           pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                           type: string
                         uid:
-                          description: UID of the object.
+                          description: UID distinguishes this object from a replacement
+                            that reuses its name.
                           maxLength: 128
                           minLength: 1
                           type: string
