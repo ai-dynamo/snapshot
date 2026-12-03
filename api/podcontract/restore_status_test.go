@@ -31,9 +31,19 @@ func TestClassifyRestoreOutcome(t *testing.T) {
 			want: RestoreOutcomePending,
 		},
 		{
-			name:       "unrecognized dependency reason",
-			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, "SnapshotPending")},
-			want:       RestoreOutcomeUnknown,
+			name:       "snapshot pending",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonSnapshotPending)},
+			want:       RestoreOutcomePending,
+		},
+		{
+			name:       "content pending",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonContentPending)},
+			want:       RestoreOutcomePending,
+		},
+		{
+			name:       "group pending",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonGroupPending)},
+			want:       RestoreOutcomePending,
 		},
 		{
 			name:       "incompatible",

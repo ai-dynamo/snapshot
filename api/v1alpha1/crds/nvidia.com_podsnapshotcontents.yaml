@@ -65,6 +65,16 @@ spec:
               populated by the PodSnapshotReconciler (operator) at creation time and is
               immutable thereafter.
             properties:
+              checkpointRetryLimit:
+                description: |-
+                  CheckpointRetryLimit is the PodSnapshot's retry limit, copied here when the
+                  content is created.
+                  Unset means the request expressed no preference and the agent's cluster-wide
+                  default applies, which is distinct from an explicit 0.
+                format: int32
+                maximum: 10
+                minimum: 0
+                type: integer
               containers:
                 description: |-
                   Containers is the PodSnapshot's container settings, with defaults
@@ -274,6 +284,40 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              podGroup:
+                description: |-
+                  PodGroup identifies the member in its PodGroupSnapshotContent. A member
+                  is checkpointed and restored only with its group.
+                  The PodSnapshot controller copies this field unchanged from the bound
+                  PodSnapshot.
+                properties:
+                  memberID:
+                    description: |-
+                      MemberID identifies the member in the PodGroupSnapshotContent's spec.members.
+                      Its rank is that member's position in the list.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  name:
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - memberID
+                - name
+                - uid
+                type: object
               snapshotRef:
                 description: |-
                   PodSnapshotRef is the back-pointer to the bound PodSnapshot. It may span

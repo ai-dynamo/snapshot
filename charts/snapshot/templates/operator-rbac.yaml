@@ -10,6 +10,10 @@ metadata:
   labels:
     {{- include "snapshot.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
+  {{- with .Values.operator.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 ---
 # ClusterRole for the operator reconcilers. Mirrors their kubebuilder RBAC markers.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -41,6 +45,9 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["snapshotjobs/status"]
     verbs: ["patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotjobs/finalizers"]
+    verbs: ["update"]
   - apiGroups: ["batch"]
     resources: ["jobs"]
     verbs: ["create", "get", "list", "watch", "delete"]
@@ -60,6 +67,9 @@ rules:
       - podsnapshots.nvidia.com
       - podsnapshotcontents.nvidia.com
       - snapshotjobs.nvidia.com
+      - podgroupsnapshots.nvidia.com
+      - podgroupsnapshotcontents.nvidia.com
+      - podgrouprestores.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}
 ---

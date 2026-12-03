@@ -39,6 +39,7 @@ func main() {
 	gpuMountAliases := flag.String("gpu-mount-aliases", "{}", "Checkpoint path to destination GPU path JSON")
 	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
+	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinDst, "Path where the agent binary bundle is mounted in this namespace")
 	flag.Parse()
@@ -52,12 +53,13 @@ func main() {
 	}
 
 	opts := executor.RestoreOptions{
-		CheckpointPath: *checkpointPath,
-		CUDADeviceMap:  *cudaDeviceMap,
-		CgroupRoot:     *cgroupRoot,
-		LSMProfile:     *lsmProfile,
-		TargetPodIP:    *targetPodIP,
-		BundleDir:      *bundleDir,
+		CheckpointPath:  *checkpointPath,
+		CUDADeviceMap:   *cudaDeviceMap,
+		CgroupRoot:      *cgroupRoot,
+		LSMProfile:      *lsmProfile,
+		LSMMountContext: *lsmMountContext,
+		TargetPodIP:     *targetPodIP,
+		BundleDir:       *bundleDir,
 	}
 
 	var err error
