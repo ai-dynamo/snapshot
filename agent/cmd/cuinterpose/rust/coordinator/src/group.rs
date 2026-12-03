@@ -531,16 +531,29 @@ impl HandleTable {
     }
 }
 
-/// Check that every restored process holds the records it was checkpointed with, after
-/// replacing each recorded FABRIC handle with the one that restore exported. The check
-/// ends the restore, so it takes both sets of records, and translates and sorts them in
-/// place.
+/// Check that the restored processes are the checkpointed ones, and that each holds the
+/// records it was checkpointed with, after replacing each recorded FABRIC handle with the
+/// one that restore exported. The check ends the restore, so it takes both sets of
+/// records, and translates and sorts them in place.
 pub fn verify_restored(
     mut saved: Pods,
     restored: Pods,
     handles: &HandleTable,
     membership: Membership,
 ) -> Result<()> {
+    // The loop below compares only what was restored, so a checkpointed process that is
+    // missing there would pass unnoticed.
+    for (&rank, pod) in &saved {
+        for &pid in pod.keys() {
+            ensure!(
+                restored
+                    .get(&rank)
+                    .is_some_and(|pod| pod.contains_key(&pid)),
+                "checkpointed participant {} is not in the restored records",
+                name(membership, GroupPid { rank, pid })
+            );
+        }
+    }
     for (rank, pod) in restored {
         for (pid, mut actual) in pod {
             let process = GroupPid { rank, pid };
@@ -1363,5 +1376,42 @@ mod tests {
             error,
             "restored participant rank 1 pid 2 is not in the manifest"
         );
+    }
+
+    #[test]
+    fn every_checkpointed_participant_must_be_restored() {
+        let table = HandleTable::default();
+        let refused = |saved: &Pods, restored: Pods, membership| {
+            let result = verify_restored(saved.clone(), restored, &table, membership);
+            format!("{:#}", result.expect_err("accepted"))
+        };
+        // Processes 1 and 2 of each of two ranks were checkpointed.
+        let pod = || vec![(1, vec![allocation()]), (2, vec![])];
+        let saved = pods([(0, pod()), (1, pod())]);
+        // Process 2 of rank 1 is missing, and then the whole of rank 1.
+        let mut restored = saved.clone();
+        restored.get_mut(&1).unwrap().remove(&2);
+        assert_eq!(
+            refused(&saved, restored.clone(), Membership::Group),
+            "checkpointed participant rank 1 pid 2 is not in the restored records"
+        );
+        restored.remove(&1);
+        assert_eq!(
+            refused(&saved, restored, Membership::Group),
+            "checkpointed participant rank 1 pid 1 is not in the restored records"
+        );
+        // A Pod alone names the process without a rank.
+        let saved = alone(Manifest::from_iter(pod()));
+        let mut restored = saved.clone();
+        restored.get_mut(&0).unwrap().remove(&2);
+        assert_eq!(
+            refused(&saved, restored, Membership::Alone),
+            "checkpointed participant 2 is not in the restored records"
+        );
+        assert_eq!(
+            refused(&saved, Pods::new(), Membership::Alone),
+            "checkpointed participant 1 is not in the restored records"
+        );
+        verify_restored(saved.clone(), saved, &table, Membership::Alone).unwrap();
     }
 }
