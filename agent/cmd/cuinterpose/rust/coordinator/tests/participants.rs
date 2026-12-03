@@ -3,6 +3,8 @@
 
 //! Run the coordinator against scripted participants on real Unix sockets.
 
+#[path = "../src/fake_agent.rs"]
+mod fake_agent;
 #[path = "../src/test_records.rs"]
 mod test_records;
 
@@ -13,11 +15,10 @@ use cuinterpose_protocol::{
     Request, Response,
 };
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::io::FdFlags;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -57,6 +58,9 @@ const HANG_TIMEOUT: Duration = Duration::from_secs(60);
 /// The agent passes the mount namespace, binary, and root descriptors before the
 /// checkpoint directory, so the coordinator inherits the directory as descriptor 6.
 const CHECKPOINT_FD: RawFd = 6;
+
+/// The agent passes the session socket of a group member's relay as this descriptor.
+const SESSION_FD: RawFd = 7;
 
 /// SaveAllocations owners expected by participants 1 and 2.
 type Owners = [Vec<AllocationOwner>; 2];
@@ -135,22 +139,31 @@ fn reply(connection: UnixStream, namespace_pid: NamespacePid, result: Result<Rep
 /// Pass `directory` to the coordinator as descriptor `CHECKPOINT_FD` and return the path
 /// that names it there, as the agent does.
 fn inherit(command: &mut Command, directory: &OwnedFd) -> PathBuf {
-    let directory = directory.try_clone().unwrap();
+    pass(command, directory, CHECKPOINT_FD);
+    PathBuf::from(format!("/proc/self/fd/{CHECKPOINT_FD}"))
+}
+
+/// Pass `descriptor` to the coordinator as descriptor `number`.
+fn pass(command: &mut Command, descriptor: &OwnedFd, number: RawFd) {
+    // A number above every descriptor that the coordinator receives keeps one dup2 from
+    // replacing the source of another.
+    let descriptor = rustix::io::fcntl_dupfd_cloexec(descriptor, 64).unwrap();
     let duplicate = move || {
-        // SAFETY: `target` only names the descriptor that dup2 replaces. It is forgotten,
-        // so it never closes anything.
-        let mut target = unsafe { OwnedFd::from_raw_fd(CHECKPOINT_FD) };
-        // The coordinator inherits the descriptor only without close-on-exec. dup2 does
-        // not clear it if `directory` already has this number.
-        let result = rustix::io::dup2(&directory, &mut target)
-            .and_then(|()| rustix::io::fcntl_setfd(&target, FdFlags::empty()));
-        std::mem::forget(target);
-        result.map_err(Into::into)
+        // dup2 and fcntl take raw numbers, so `number` need not be open before dup2.
+        // SAFETY: the closure owns `descriptor`, which stays open.
+        if unsafe { libc::dup2(descriptor.as_raw_fd(), number) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // The coordinator inherits the descriptor only without close-on-exec.
+        // SAFETY: F_SETFD only clears the flags of the descriptor dup2 just made.
+        if unsafe { libc::fcntl(number, libc::F_SETFD, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
     };
     // SAFETY: The child calls only dup2 and fcntl, which are async-signal-safe, between
     // fork and exec.
     unsafe { command.pre_exec(duplicate) };
-    PathBuf::from(format!("/proc/self/fd/{CHECKPOINT_FD}"))
 }
 
 /// Coordinator process, killed on drop. A panic before `finish` returns also prints its stderr.
@@ -214,6 +227,11 @@ struct Harness {
     carrier_timeout: Duration,
     /// If set, the coordinator's errors name the full request of a failed exchange.
     debug: bool,
+    /// If set, the coordinator runs as a relay of a group, through this agent.
+    agent: Option<fake_agent::FakeAgent>,
+    /// The ranks that run a relay. The coordinator is the relay of the last one, and
+    /// the test plays any other.
+    relays: Vec<u32>,
 }
 
 impl Harness {
@@ -234,6 +252,8 @@ impl Harness {
             inherited: None,
             carrier_timeout: HANG_TIMEOUT,
             debug: false,
+            agent: None,
+            relays: vec![0],
         }
     }
 
@@ -269,6 +289,18 @@ impl Harness {
                 None => self.state.parent().unwrap().to_owned(),
             };
             command.arg("--checkpoint-dir").arg(checkpoint_dir);
+        }
+        if let Some(agent) = &self.agent {
+            let rank = *self.relays.last().unwrap();
+            let relays: Vec<_> = self.relays.iter().map(u32::to_string).collect();
+            pass(&mut command, &OwnedFd::from(agent.attach(rank)), SESSION_FD);
+            let deadline = std::time::SystemTime::now() + 2 * HANG_TIMEOUT;
+            let deadline = deadline.duration_since(std::time::UNIX_EPOCH).unwrap();
+            command
+                .args(["--session-fd", &SESSION_FD.to_string()])
+                .args(["--rank", &rank.to_string()])
+                .args(["--relay-ranks", &relays.join(",")])
+                .args(["--deadline", &deadline.as_secs().to_string()]);
         }
         // The coordinator runs in the workload's root, where TMPDIR may be missing or on
         // another filesystem, so publication must create its temporary file in the
@@ -1178,5 +1210,172 @@ fn import_whose_kind_differs_from_its_creators_is_refused_before_begin_checkpoin
         harness.coordinator(mode, &[error, detail], |_| {
             harness.answer(RecordRequest::Inspect, &[creator.clone(), importer.clone()]);
         });
+    }
+}
+
+// Relay mode.
+
+#[test]
+fn relay_alone_in_its_group_runs_every_mode_through_the_session() {
+    let mut harness = Harness::new();
+    harness.agent = Some(fake_agent::FakeAgent::default());
+    let participants = [vec![shared(), mapping()], vec![shared()]];
+    harness.coordinator("--inspect", &[], |_| {
+        harness.answer(RecordRequest::Inspect, &participants);
+    });
+    let owners = [vec![owner(1, A)], vec![owner(1, A)]];
+    harness.prepare(&participants, &owners, [4096, 0]);
+    harness.restore(&participants, [4096, 0], &participants, &[]);
+    let agent = harness.agent.as_ref().unwrap();
+    assert!(agent.fails().is_empty());
+    assert_eq!(
+        agent.keys(),
+        [
+            "inspect.2.cmd",
+            "inspect.fabric-peers",
+            "prepare.6.cmd",
+            "restore.9.cmd"
+        ]
+    );
+    // A relay alone in its group has no FABRIC peers: {0: {peers: [], multicast: []}}.
+    let peers = agent.value("inspect.fabric-peers").unwrap();
+    assert_eq!(peers, b"\x81\x00\x82\xa5peers\x90\xa9multicast\x90");
+}
+
+#[test]
+fn relay_failure_fails_the_session_before_and_after_the_attempt_commits() {
+    let mut harness = Harness::new();
+    // A relay in a group names the rank, even as the group's only relay.
+    let error = "participant rank 0 pid 1: invalid mapping or mapping out of bounds";
+    let participants = [
+        vec![allocation(), with!(mapping(), Mapping.size = 8192)],
+        vec![],
+    ];
+    // Inspect runs during admission. Prepare and restore run after the commit. The
+    // leader of a prepare has begun no checkpoint when it refuses the inspected topology.
+    for (mode, code) in [
+        ("--inspect", 1),
+        ("--prepare", SOURCE_UNCHANGED),
+        ("--restore", 1),
+    ] {
+        if mode == "--restore" {
+            harness.write_state(&participants);
+        }
+        harness.agent = Some(fake_agent::FakeAgent::default());
+        let status = harness.coordinator(mode, &[error], |_| {
+            harness.answer(RecordRequest::Inspect, &participants);
+        });
+        assert_eq!(status, code, "{mode}");
+        let agent = harness.agent.as_ref().unwrap();
+        assert_eq!(agent.fails(), [0], "{mode}");
+    }
+}
+
+#[test]
+fn follower_exit_status_tells_whether_its_own_pod_began_a_checkpoint() {
+    // The coordinator is the relay of rank 1, and the test plays the leader, rank 0.
+    let inspect = b"\x81\xa4step\xa7INSPECT";
+    let begin = b"\x82\xa4step\xb0BEGIN_CHECKPOINT\xa7imports\x80";
+    let none = [vec![], vec![]];
+    let ended = "ABORTED (MemberFailed)";
+    for (began, code) in [(false, SOURCE_UNCHANGED), (true, 1)] {
+        let mut harness = Harness::new();
+        let agent = fake_agent::FakeAgent::default();
+        harness.agent = Some(agent.clone());
+        harness.relays = vec![0, 1];
+        let status = harness.coordinator("--prepare", &[ended], |_| {
+            agent.insert("prepare.1.cmd", inspect);
+            harness.answer(RecordRequest::Inspect, &none);
+            if began {
+                agent.insert("prepare.2.cmd", begin);
+                harness.answer(RecordRequest::BeginCheckpoint, &none);
+            }
+            // The leader fails the session: before BeginCheckpoint it refused the
+            // inspected topology, and after it, for example, the ranks' FABRIC peers.
+            // Another Pod may have begun by then, which this Pod's status does not say.
+            agent.fail(0);
+        });
+        assert_eq!(status, code, "began: {began}");
+        // The session had ended, so the follower did not fail it again.
+        assert_eq!(agent.fails(), [0]);
+    }
+}
+
+#[test]
+fn session_arguments_are_all_or_nothing_and_in_range() {
+    let harness = Harness::new();
+    let dir = harness.directory.path().to_str().unwrap();
+    let inspect = ["--inspect", "--socket-dir", dir, "--process", "1"];
+    let session = [
+        "--session-fd",
+        "0",
+        "--rank",
+        "1",
+        "--relay-ranks",
+        "0,1",
+        "--deadline",
+        "1",
+    ];
+    let deadline = |value| [&inspect[..], &session[..7], &[value]].concat();
+    let cases: [(Vec<&str>, &[&str]); 9] = [
+        ([&inspect[..], &["--rank", "1"]].concat(), &["--session-fd"]),
+        (
+            [&inspect[..], &session[..2]].concat(),
+            &["required arguments", "--rank"],
+        ),
+        (
+            [
+                &inspect[..],
+                &session[..4],
+                &["--relay-ranks", "0,2"],
+                &session[6..],
+            ]
+            .concat(),
+            &["--relay-ranks does not contain --rank 1"],
+        ),
+        // Descriptor 0 is the coordinator's standard input, which is not a socket.
+        (
+            [&inspect[..], &session[..]].concat(),
+            &["--session-fd 0 is not a socket"],
+        ),
+        // The coordinator inherits no descriptor 63.
+        (
+            [&inspect[..], &["--session-fd", "63"], &session[2..]].concat(),
+            &["--session-fd 63 is not an open descriptor"],
+        ),
+        (
+            [&inspect[..], &["--session-fd=-1"], &session[2..]].concat(),
+            &["invalid value '-1' for '--session-fd <SESSION_FD>'"],
+        ),
+        // A deadline that fits no Duration, one that fits no system time, and one that
+        // fits only without the relay's wait past it.
+        (
+            deadline("18446744073709551616"),
+            &["invalid value '18446744073709551616' for '--deadline <DEADLINE>'"],
+        ),
+        (
+            deadline("18446744073709551615"),
+            &["invalid value '18446744073709551615' for '--deadline <DEADLINE>'"],
+        ),
+        (
+            deadline("9223372036854775807"),
+            &["invalid value '9223372036854775807' for '--deadline <DEADLINE>'"],
+        ),
+    ];
+    for (args, errors) in cases {
+        let (status, stderr) = Coordinator::spawn(
+            Command::new(BINARY).args(&args).stdin(Stdio::null()),
+            HANG_TIMEOUT,
+        )
+        .finish();
+        assert!(!status.success(), "{args:?}: {stderr}");
+        assert!(!stderr.contains("panicked"), "{args:?}: {stderr}");
+        for error in errors {
+            assert!(
+                stderr.contains(error),
+                "{args:?}: {error:?} not in {stderr:?}"
+            );
+        }
+        harness.assert_no_request("invalid arguments contacted a participant", Duration::ZERO);
     }
 }
