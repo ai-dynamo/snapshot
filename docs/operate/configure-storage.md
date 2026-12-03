@@ -756,6 +756,36 @@ and one location has one `Ready` store.
 A change of only `storage.defaultStoreName` restarts the operator and not the
 agents.
 
+### Limit a Store to Namespaces
+
+By default, a snapshot in any namespace can use a store. To reserve a store,
+list the namespaces in `allowedNamespaces`:
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotStore
+metadata:
+  name: default
+spec:
+  allowedNamespaces:
+    from: List
+    names:
+      - team-a
+  s3:
+    endpoint: https://s3.example.com
+    region: us-east-1
+    bucket: snapshots
+```
+
+- **`from: List`:** only the namespaces in `names` can use the store. An empty
+  or absent `names` admits no namespace
+- **`from: All`, or no `allowedNamespaces`:** every namespace can use the store
+
+A `PodSnapshot` or a `SnapshotJob` in another namespace waits with
+`NamespaceNotAllowed` and continues when its namespace is added. The list can
+be edited. A snapshot that is already taken is not affected by an edit: its
+restore and its deletion do not read the list.
+
 ### How PageBroker Addresses Artifacts
 
 With `pageBroker.artifactAddressing=true`, the sidecar receives the resolved

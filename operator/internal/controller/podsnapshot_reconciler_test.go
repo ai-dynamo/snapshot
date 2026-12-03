@@ -426,7 +426,7 @@ func TestSnapshotReconciler_BindingOffWaitsForAnotherStore(t *testing.T) {
 		"not bound to a store")
 }
 
-func TestSnapshotReconciler_StoreThatTerminatesDuringBindingFailsTheSnapshotAndDropsTheContent(t *testing.T) {
+func TestSnapshotReconciler_StoreThatTerminatesDuringBindingMakesTheSnapshotWaitAndDropsTheContent(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	cached := makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default"))
@@ -442,14 +442,14 @@ func TestSnapshotReconciler_StoreThatTerminatesDuringBindingFailsTheSnapshotAndD
 	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
-	assert.True(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the snapshot waits for a usable store")
 	contents := &snapshotv1alpha1.PodSnapshotContentList{}
 	require.NoError(t, r.List(context.Background(), contents))
 	require.Len(t, contents.Items, 1, "the content carries a cleanup finalizer, so it stays until maintenance removes it")
 	assert.False(t, contents.Items[0].DeletionTimestamp.IsZero(), "the content that was created is being deleted")
 }
 
-func TestSnapshotReconciler_StoreThatIsGoneDuringBindingFailsTheSnapshot(t *testing.T) {
+func TestSnapshotReconciler_StoreThatIsGoneDuringBindingMakesTheSnapshotWait(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
@@ -457,10 +457,10 @@ func TestSnapshotReconciler_StoreThatIsGoneDuringBindingFailsTheSnapshot(t *test
 
 	reconcileSnapshot(t, r, snap.Name)
 
-	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
+	assert.Equal(t, ReasonStoreNotFound, readyReasonOf(t, r, snap.Name))
 }
 
-func TestSnapshotReconciler_StoreReplacedDuringBindingFailsTheSnapshotAndDropsTheContent(t *testing.T) {
+func TestSnapshotReconciler_StoreReplacedDuringBindingMakesTheSnapshotWaitAndDropsTheContent(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
@@ -473,7 +473,7 @@ func TestSnapshotReconciler_StoreReplacedDuringBindingFailsTheSnapshotAndDropsTh
 	assert.Equal(t, ReasonStoreNotFound, readyReasonOf(t, r, snap.Name))
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
-	assert.True(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the snapshot waits for a usable store")
 	assert.Nil(t, updated.Status.BoundPodSnapshotContentName)
 	contents := &snapshotv1alpha1.PodSnapshotContentList{}
 	require.NoError(t, r.List(context.Background(), contents))
@@ -507,7 +507,7 @@ func TestSnapshotReconciler_StoreIsReadAgainWhenTheContentIsAdopted(t *testing.T
 	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
-	assert.True(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the snapshot waits for a usable store")
 	assert.Nil(t, updated.Status.BoundPodSnapshotContentName, "adopted content is not bound without the read")
 }
 
@@ -534,11 +534,94 @@ func TestSnapshotReconciler_LeftoverContentIsDroppedWhenItsStoreStartsTerminatin
 	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
-	assert.True(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the snapshot waits for a usable store")
 	contents := &snapshotv1alpha1.PodSnapshotContentList{}
 	require.NoError(t, r.List(context.Background(), contents))
 	require.Len(t, contents.Items, 1)
 	assert.False(t, contents.Items[0].DeletionTimestamp.IsZero(), "the leftover content is being deleted")
+}
+
+func TestSnapshotReconciler_SnapshotBindsNewContentWhenTheStoreIsUsableAgain(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
+	live := r.NonCacheReadClient
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).Build()
+	reconcileSnapshot(t, r, snap.Name)
+	require.Equal(t, ReasonStoreNotFound, readyReasonOf(t, r, snap.Name))
+	r.NonCacheReadClient = live
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}}
+
+	result, err := r.Reconcile(context.Background(), request)
+	require.NoError(t, err)
+	assert.Equal(t, deletedContentRequeue, result.RequeueAfter, "content that is being deleted is not bound")
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
+	assert.Nil(t, updated.Status.BoundPodSnapshotContentName)
+
+	contents := &snapshotv1alpha1.PodSnapshotContentList{}
+	require.NoError(t, r.List(context.Background(), contents))
+	require.Len(t, contents.Items, 1)
+	contents.Items[0].Finalizers = nil
+	require.NoError(t, r.Update(context.Background(), &contents.Items[0]))
+	reconcileSnapshot(t, r, snap.Name)
+
+	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
+	assert.NotNil(t, updated.Status.BoundPodSnapshotContentName, "new content is bound when the old content is gone")
+}
+
+func TestSnapshotReconciler_ContentWithAStartedCaptureIsKeptWhenItsStoreTerminates(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
+	content := r.buildPodSnapshotContent(snap, podSnapshotContentName(snap), scheduledPod(), readyStore("default"))
+	content.Status.Conditions = []metav1.Condition{{
+		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionFalse, Reason: "Checkpointing",
+		LastTransitionTime: metav1.Now(),
+	}}
+	terminating := readyStore("default")
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(terminating).Build()
+
+	require.NoError(t, r.confirmStoreStillUsable(context.Background(), "default", content))
+}
+
+func TestSnapshotReconciler_StoreAdmitsOnlyTheListedNamespaces(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	store := readyStore("default")
+	store.Spec.AllowedNamespaces = &snapshotv1alpha1.AllowedNamespaces{From: snapshotv1alpha1.NamespacesFromList, Names: []string{"team-b"}}
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), store))
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	assert.Equal(t, ReasonNamespaceNotAllowed, readyReasonOf(t, r, snap.Name))
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	key := types.NamespacedName{Namespace: "inference", Name: snap.Name}
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated))
+	assert.Nil(t, updated.Status.BoundPodSnapshotContentName)
+
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: "default"}, store))
+	store.Spec.AllowedNamespaces.Names = []string{"team-b", "inference"}
+	require.NoError(t, r.Update(context.Background(), store))
+	reconcileSnapshot(t, r, snap.Name)
+
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	assert.NotNil(t, updated.Status.BoundPodSnapshotContentName, "the snapshot binds when its namespace is added")
+}
+
+func TestSnapshotReconciler_EmptyNamespaceListAdmitsNone(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	store := readyStore("default")
+	store.Spec.AllowedNamespaces = &snapshotv1alpha1.AllowedNamespaces{From: snapshotv1alpha1.NamespacesFromList}
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), store))
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	assert.Equal(t, ReasonNamespaceNotAllowed, readyReasonOf(t, r, snap.Name))
 }
 
 func TestSnapshotReconciler_LeftoverContentIsKeptWhileItsStoreIsOnlyNotReady(t *testing.T) {

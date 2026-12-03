@@ -18,6 +18,9 @@ import (
 const (
 	ReasonStoreNotFound = "StoreNotFound"
 	ReasonStoreNotReady = "StoreNotReady"
+	// ReasonNamespaceNotAllowed means the store does not admit the namespace
+	// of the request.
+	ReasonNamespaceNotAllowed = "NamespaceNotAllowed"
 )
 
 // snapshotStoreResolution is the result of looking up the store of a request. It
@@ -31,10 +34,11 @@ type snapshotStoreResolution struct {
 
 func (r snapshotStoreResolution) Usable() bool { return r.Reason == "" }
 
-// resolveSnapshotStore returns the store a request names, or the default store.
-// While binding is off, only the default store is usable. cleanupStoreID is
-// the store ID that artifact cleanup serves; empty skips that check.
-func resolveSnapshotStore(ctx context.Context, reader client.Reader, requested, defaultName string,
+// resolveSnapshotStore returns the store a request in namespace names, or the
+// default store. While binding is off, only the default store is usable.
+// cleanupStoreID is the store ID that artifact cleanup serves; empty skips
+// that check.
+func resolveSnapshotStore(ctx context.Context, reader client.Reader, namespace, requested, defaultName string,
 	bindingEnabled bool, cleanupStoreID string,
 ) (snapshotStoreResolution, error) {
 	name := requested
@@ -61,11 +65,12 @@ func resolveSnapshotStore(ctx context.Context, reader client.Reader, requested, 
 		}
 		return snapshotStoreResolution{}, fmt.Errorf("get SnapshotStore %q: %w", name, err)
 	}
-	return storeUsability(store, cleanupStoreID), nil
+	return storeUsability(store, namespace, cleanupStoreID), nil
 }
 
-// storeUsability says whether new content can be bound through the store.
-func storeUsability(store *snapshotv1alpha1.SnapshotStore, cleanupStoreID string) snapshotStoreResolution {
+// storeUsability says whether new content of a request in namespace can be
+// bound through the store.
+func storeUsability(store *snapshotv1alpha1.SnapshotStore, namespace, cleanupStoreID string) snapshotStoreResolution {
 	if !store.DeletionTimestamp.IsZero() {
 		return snapshotStoreResolution{
 			Store:   store,
@@ -80,6 +85,13 @@ func storeUsability(store *snapshotv1alpha1.SnapshotStore, cleanupStoreID string
 			message = fmt.Sprintf("store %q is not ready: %s: %s", store.Name, cond.Reason, cond.Message)
 		}
 		return snapshotStoreResolution{Store: store, Reason: ReasonStoreNotReady, Message: message}
+	}
+	if !store.Spec.AllowedNamespaces.Admits(namespace) {
+		return snapshotStoreResolution{
+			Store:   store,
+			Reason:  ReasonNamespaceNotAllowed,
+			Message: fmt.Sprintf("store %q does not allow namespace %q in allowedNamespaces", store.Name, namespace),
+		}
 	}
 	// Artifact cleanup does not read the reclaim policy of content.
 	if store.Spec.ReclaimPolicy == snapshotv1alpha1.ReclaimPolicyRetain {

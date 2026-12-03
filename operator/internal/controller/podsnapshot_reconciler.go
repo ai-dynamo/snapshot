@@ -328,13 +328,13 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		return sr.failPodSnapshot(ctx, snap, "TestCaptureFailure",
 			fmt.Errorf("test-only checkpoint failure requested by source pod annotation %q", annotation))
 	}
-	resolution, err := resolveSnapshotStore(ctx, sr.Client, snap.Spec.SnapshotStoreName, sr.DefaultStoreName, sr.BindNewContents, sr.CleanupStoreID)
+	resolution, err := resolveSnapshotStore(ctx, sr.Client, snap.Namespace, snap.Spec.SnapshotStoreName, sr.DefaultStoreName, sr.BindNewContents, sr.CleanupStoreID)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !resolution.Usable() {
 		if err := sr.confirmStoreOfLeftoverContent(ctx, snap); err != nil {
-			return sr.failForStore(ctx, snap, err)
+			return sr.waitForStore(ctx, snap, err)
 		}
 		return sr.recordPendingReason(ctx, snap, resolution.Reason, resolution.Message)
 	}
@@ -345,22 +345,32 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		}
 		return ctrl.Result{}, err
 	}
+	if !content.DeletionTimestamp.IsZero() {
+		// Content that a store check deleted is still being removed.
+		return ctrl.Result{RequeueAfter: deletedContentRequeue}, nil
+	}
 	if resolution.Store != nil {
 		if err := sr.confirmStoreStillUsable(ctx, resolution.Store.Name, content); err != nil {
-			return sr.failForStore(ctx, snap, err)
+			return sr.waitForStore(ctx, snap, err)
 		}
 	}
 	return sr.bindContent(ctx, snap, content.Name)
 }
 
-// failForStore fails the PodSnapshot when the store of its content is
-// terminating, gone or replaced. Any other error is returned for a retry.
-func (sr *PodSnapshotReconciler) failForStore(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, err error) (ctrl.Result, error) {
+// deletedContentRequeue is the wait for content of this PodSnapshot that is
+// being deleted, before new content is created.
+const deletedContentRequeue = 5 * time.Second
+
+// waitForStore records why the content of the PodSnapshot was deleted: its
+// store is terminating, gone or replaced. The PodSnapshot waits for a usable
+// store, as it does when the store cannot be resolved. Any other error is
+// returned for a retry.
+func (sr *PodSnapshotReconciler) waitForStore(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot, err error) (ctrl.Result, error) {
 	switch {
 	case errors.Is(err, errStoreTerminating):
-		return sr.failPodSnapshot(ctx, snap, ReasonStoreTerminating, err)
-	case errors.Is(err, errStoreReplaced):
-		return sr.failPodSnapshot(ctx, snap, ReasonStoreNotFound, err)
+		return sr.recordPendingReason(ctx, snap, ReasonStoreTerminating, err.Error())
+	case errors.Is(err, errStoreGone), errors.Is(err, errStoreReplaced):
+		return sr.recordPendingReason(ctx, snap, ReasonStoreNotFound, err.Error())
 	}
 	return ctrl.Result{}, err
 }
@@ -450,34 +460,51 @@ func (sr *PodSnapshotReconciler) ensurePodSnapshotContent(ctx context.Context, s
 	return content, nil
 }
 
-// errStoreTerminating means the store is terminating or gone.
-var errStoreTerminating = errors.New("snapshot store is being deleted or is gone")
+// errStoreTerminating means the store is terminating.
+var errStoreTerminating = errors.New("snapshot store is being deleted")
+
+// errStoreGone means the store does not exist.
+var errStoreGone = errors.New("snapshot store does not exist")
 
 // errStoreReplaced means another store has taken the name.
 var errStoreReplaced = errors.New("snapshot store was replaced by a store with another store ID")
 
 // confirmStoreStillUsable reads the store from the API server before the content
 // is bound. If the store is terminating or gone, or has another store ID than
-// the content, it deletes the content.
+// the content, it deletes the content. Content on which the capture has
+// started is kept.
 // The store finalizer lists content live, so a store that is still there cannot
 // be released before the content goes.
 func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if captureStarted(content) {
+		return nil
+	}
 	store := &snapshotv1alpha1.SnapshotStore{}
 	err := sr.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: storeName}, store)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("re-read SnapshotStore %q: %w", storeName, err)
 	}
-	reason := errStoreTerminating
-	if err == nil && store.DeletionTimestamp.IsZero() {
-		if content.Spec.Storage == nil || content.Spec.Storage.StoreID == store.Status.StoreID {
-			return nil
-		}
+	var reason error
+	switch {
+	case err != nil:
+		reason = errStoreGone
+	case !store.DeletionTimestamp.IsZero():
+		reason = errStoreTerminating
+	case content.Spec.Storage != nil && content.Spec.Storage.StoreID != store.Status.StoreID:
 		reason = errStoreReplaced
+	default:
+		return nil
 	}
 	if err := sr.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("delete PodSnapshotContent %q of store %q: %w", content.Name, storeName, err)
 	}
 	return fmt.Errorf("%w: store %q", reason, storeName)
+}
+
+// captureStarted reports whether the agent has written a result or a
+// publication to the content.
+func captureStarted(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	return len(content.Status.Conditions) > 0 || content.Status.Storage != nil
 }
 
 // buildPodSnapshotContent constructs the desired cluster-scoped PodSnapshotContent for a PodSnapshot.
