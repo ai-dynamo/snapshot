@@ -56,6 +56,9 @@ func main() {
 	} else {
 		cfg.HostCPUFeatures = cpuFeatures
 	}
+	if err := criu.ExposeSELinuxForCheckpoint(agentLog); err != nil {
+		agentLog.Error(err, "Failed to make SELinux visible to CRIU; checkpoints taken here will not record SELinux labels")
+	}
 
 	rt, err := snapshotruntime.New(*runtimeType, *runtimeSocket)
 	if err != nil {

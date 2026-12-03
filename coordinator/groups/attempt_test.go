@@ -47,7 +47,7 @@ func restoreMember(id string) v1alpha1.PodGroupRestoreMemberStatus {
 	return v1alpha1.PodGroupRestoreMemberStatus{
 		ID:                id,
 		Pod:               v1alpha1.ObjectIdentity{Name: "restore-pod-" + id, UID: types.UID("restore-pod-uid-" + id)},
-		ContainerMappings: []v1alpha1.ContainerMapping{{Source: "main", Destination: "main"}},
+		ContainerMappings: []v1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		Phase:             v1alpha1.RestorePhasePending,
 	}
 }

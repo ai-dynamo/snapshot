@@ -4,14 +4,18 @@
 package criu
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/checkpoint-restore/go-criu/v8/crit"
 	"github.com/checkpoint-restore/go-criu/v8/crit/images/creds"
 	criu_core "github.com/checkpoint-restore/go-criu/v8/crit/images/criu-core"
+	"github.com/go-logr/logr/testr"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -192,5 +196,76 @@ func mustWrite(t *testing.T, path string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte("cache"), 0o644); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Only an AppArmor profile or "none" needs securityfs, and only where it is
+// missing.
+func TestMountSecurityFSForCRIUMountsOnlyWhenNeeded(t *testing.T) {
+	visible := t.TempDir()
+	if err := os.Mkdir(filepath.Join(visible, "apparmor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct {
+		path, profile string
+	}{
+		"no profile":               {path: t.TempDir(), profile: ""},
+		"SELinux":                  {path: t.TempDir(), profile: "selinux:system_u:system_r:container_t:s0"},
+		"none, AppArmor visible":   {path: visible, profile: LSMProfileNone},
+		"AppArmor already visible": {path: visible, profile: "apparmor:cri-containerd.apparmor.d"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			unmount, err := mountSecurityFSForCRIU(tc.path, tc.profile, testr.New(t))
+			if err != nil {
+				t.Fatalf("mountSecurityFSForCRIU: %v", err)
+			}
+			if err := unmount(); err != nil {
+				t.Fatalf("unmount: %v", err)
+			}
+		})
+	}
+}
+
+// Only an SELinux profile needs SELinux made visible to CRIU.
+func TestExposeSELinuxForCRIUSkipsOtherProfiles(t *testing.T) {
+	for _, profile := range []string{"", LSMProfileNone, "apparmor:cri-containerd.apparmor.d"} {
+		hide, err := exposeSELinuxForCRIU(profile, testr.New(t))
+		if err != nil {
+			t.Fatalf("exposeSELinuxForCRIU(%q): %v", profile, err)
+		}
+		if err := hide(); err != nil {
+			t.Fatalf("hide(%q): %v", profile, err)
+		}
+	}
+}
+
+func TestIsSELinuxLabel(t *testing.T) {
+	for label, want := range map[string]bool{
+		"system_u:system_r:container_t:s0:c2,c28": true,
+		"system_u:system_r:spc_t:s0":              true,
+		"unconfined":                              false,
+		"cri-containerd.apparmor.d (enforce)":     false,
+		"kernel":                                  false,
+		"":                                        false,
+	} {
+		if got := isSELinuxLabel(label); got != want {
+			t.Errorf("isSELinuxLabel(%q) = %t, want %t", label, got, want)
+		}
+	}
+}
+
+// within bounds the securityfs unmount: a call that blocks gives an error in
+// time, and a call that returns passes its result through.
+func TestWithin(t *testing.T) {
+	unmountErr := errors.New("unmount failed")
+	if err := within(time.Second, func() error { return unmountErr }); !errors.Is(err, unmountErr) {
+		t.Fatalf("within(returns) = %v, want %v", err, unmountErr)
+	}
+
+	block := make(chan struct{})
+	defer close(block)
+	err := within(10*time.Millisecond, func() error { <-block; return nil })
+	if err == nil || !strings.Contains(err.Error(), "no answer in 10ms") {
+		t.Fatalf("within(blocks) = %v, want a timeout", err)
 	}
 }
