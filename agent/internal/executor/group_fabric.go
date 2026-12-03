@@ -30,9 +30,10 @@ var readGPUFabricFunc = cuda.ReadGPUFabric
 // that shared a multicast object, directly or through others, must also have
 // a Multicast Pointer clique in common. A GPU in none, as in a partition with
 // no multicast teams, has none in common. An nvidia-smi older than v615 does
-// not report a GPU's cliques by type, and a set with such a GPU passes on the
-// legacy ID alone. checkFabric then returns, with no error, which GPU that
-// was, for the caller to log.
+// not report a GPU's cliques by type. The GPUs of a set whose cliques were
+// reported must still have one in common, and the set then passes on the
+// legacy ID alone for the others. checkFabric returns, with no error, the
+// first GPU whose cliques were not reported, for the caller to log.
 func checkFabric(rank int, admissions []group.Admission) (unchecked string, err error) {
 	ranks := sharingGPUMemory(rank, admissions, false)
 	if len(ranks) == 1 {
@@ -88,23 +89,34 @@ func checkFabric(rank int, admissions []group.Admission) (unchecked string, err 
 
 // checkMulticastCliques refuses the GPUs of ranks, the members of one set that
 // shared a multicast object, unless they have a Multicast Pointer clique in
-// common. Every one of those members has published its GPUs' fabric. If
-// nvidia-smi reported no cliques by type for one of the GPUs, the check is
-// skipped, and checkMulticastCliques returns which GPU that was.
+// common. Every one of those members has published its GPUs' fabric.
+//
+// A GPU for which nvidia-smi reported no cliques by type says nothing, so it
+// is left out, and checkMulticastCliques returns the first of them as skipped.
+// What the other GPUs reported still decides: if they have no multicast clique
+// in common, no clique of the left out GPUs could change that, and the set is
+// refused. That holds for one reported GPU too. A GPU known to be in no
+// multicast clique can share no multicast object, whatever the others are in.
 func checkMulticastCliques(ranks []int, admissions []group.Admission) (skipped string, err error) {
 	var common []uint32
 	var cliques []string
-	for i, r := range ranks {
-		for j, gpu := range admissions[r].Fabric.GPUs {
-			multicast, reported := gpu.MulticastCliques()
-			if !reported {
-				return fmt.Sprintf("nvidia-smi reported no cliques by type for rank %d's GPU %s", r, gpu.UUID), nil
+	reported := 0
+	for _, r := range ranks {
+		for _, gpu := range admissions[r].Fabric.GPUs {
+			multicast, ok := gpu.MulticastCliques()
+			if !ok {
+				if skipped == "" {
+					skipped = fmt.Sprintf("nvidia-smi reported no cliques by type for rank %d's GPU %s", r, gpu.UUID)
+				}
+				cliques = append(cliques, fmt.Sprintf("rank %d's GPU %s reported no cliques by type", r, gpu.UUID))
+				continue
 			}
-			if i == 0 && j == 0 {
+			if reported == 0 {
 				common = multicast
 			} else {
 				common = slices.DeleteFunc(common, func(id uint32) bool { return !slices.Contains(multicast, id) })
 			}
+			reported++
 			in := "none"
 			if len(multicast) > 0 {
 				in = "multicast cliques " + fmt.Sprint(multicast)
@@ -112,11 +124,11 @@ func checkMulticastCliques(ranks []int, admissions []group.Admission) (skipped s
 			cliques = append(cliques, fmt.Sprintf("rank %d's GPU %s is in %s", r, gpu.UUID, in))
 		}
 	}
-	if len(common) == 0 {
+	if reported > 0 && len(common) == 0 {
 		return "", fabricRefusal("ranks %v shared a multicast object, and their GPUs have no multicast clique in common: %s",
 			ranks, strings.Join(cliques, ", "))
 	}
-	return "", nil
+	return skipped, nil
 }
 
 // fabricRefusal is checkFabric's refusal, with what format says differs.
