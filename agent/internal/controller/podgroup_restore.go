@@ -285,6 +285,13 @@ func failedOutcome(m *restoreMember, pod *corev1.Pod, groupReason string, cause 
 		message: cause.Error(), groupReason: groupReason}
 }
 
+func groupPostRestoreFailure(m *restoreMember, pod *corev1.Pod, err error) *restoreOutcome {
+	if postRestoreDestinationChanged(err) {
+		return replacedContainerOutcome(m, pod, err)
+	}
+	return failedOutcome(m, pod, "", err)
+}
+
 func replacedContainerOutcome(m *restoreMember, pod *corev1.Pod, cause error) *restoreOutcome {
 	outcome := failedOutcome(m, pod, "", cause)
 	outcome.skipDestinationCleanup = true
@@ -783,12 +790,12 @@ func (w *NodeController) restoreGroupMember(
 		return failedOutcome(m, pod, "", err)
 	}
 	w.leaveAttempt(ctx, log, run.member)
-	if err := op.notifyPostRestore(restoreCtx); err != nil {
-		if err := op.failPostRestore(ctx, err); errors.Is(err, errRestoreInterrupted) {
+	if err := op.notifyGroupPostRestore(restoreCtx, m.attempt()); err != nil {
+		err = op.failGroupPostRestore(ctx, err)
+		if errors.Is(err, errRestoreInterrupted) {
 			return nil
-		} else if err != nil {
-			return failedOutcome(m, pod, "", err)
 		}
+		return groupPostRestoreFailure(m, pod, err)
 	}
 	return succeededOutcome(m, pod, fmt.Sprintf("Restored member %s of PodGroupRestore %s into destination container %s",
 		m.id, m.restore.Name, m.mapping.Destination))
@@ -871,17 +878,17 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 		if errors.As(err, new(*restorePendingError)) {
 			return true
 		}
-		err = op.failPostRestore(ctx, err)
+		err = op.failGroupPostRestore(ctx, err)
 		if errors.Is(err, errRestoreInterrupted) {
 			return false
 		}
-		return w.finishGroupRestore(ctx, log, pod, failedOutcome(m, pod, "", err)) != nil
+		return w.finishGroupRestore(ctx, log, pod, groupPostRestoreFailure(m, pod, err)) != nil
 	}
 	if err := w.recoverGroupPostRestore(ctx, op, m); err != nil {
 		if errors.Is(err, errRestoreInterrupted) {
 			return false
 		}
-		return w.finishGroupRestore(ctx, log, pod, failedOutcome(m, pod, "", err)) != nil
+		return w.finishGroupRestore(ctx, log, pod, groupPostRestoreFailure(m, pod, err)) != nil
 	}
 	return w.finishGroupRestore(ctx, log, pod, succeededOutcome(m, pod,
 		fmt.Sprintf("Restored member %s of PodGroupRestore %s into destination container %s", m.id, m.restore.Name, destination))) != nil
@@ -928,11 +935,11 @@ func (w *NodeController) recoverGroupPostRestore(ctx context.Context, op *restor
 	postCtx, cancel := context.WithDeadline(ctx, m.deadline)
 	defer cancel()
 	if postCtx.Err() != nil {
-		return op.failPostRestore(ctx, postRestoreStepError(executor.StepPostRestore,
+		return op.failGroupPostRestore(ctx, postRestoreStepError(executor.StepPostRestore,
 			fmt.Errorf("the deadline of PodGroupRestore %s passed before the post-restore action could run again", m.restore.Name)))
 	}
-	if err := op.notifyPostRestore(postCtx); err != nil {
-		return op.failPostRestore(ctx, err)
+	if err := op.notifyGroupPostRestore(postCtx, m.attempt()); err != nil {
+		return op.failGroupPostRestore(ctx, err)
 	}
 	return nil
 }

@@ -2194,7 +2194,7 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 			assert.Nil(t, podCondition(t, w, "target-0", podcontract.GroupRestoreFailedCondition))
 			assert.Zero(t, calls.Load())
 			// As a post-restore action that failed: the workload ends.
-			assert.Equal(t, string(restoreFailedSentinelContents), s.get("7/"+podcontract.RestoreFailedFile))
+			assert.Empty(t, s.get("7/"+podcontract.RestoreFailedFile), "the destination was already released")
 			assert.Equal(t, []int{7}, k.list())
 		})
 	}
@@ -2212,6 +2212,113 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 		assert.Equal(t, podcontract.RestoreReasonSucceeded, podCondition(t, w, "target-0", podcontract.RestoredCondition).Reason)
 		assert.Empty(t, k.list())
 	})
+}
+
+func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		firstReadErr bool
+		empty        bool
+		replaced     bool
+		deadline     bool
+		unresolved   bool
+		wantRequests int32
+		wantKills    []int
+	}{
+		{name: "replaced between requests", replaced: true, wantRequests: 1},
+		{name: "failed read waits", firstReadErr: true, wantRequests: 1},
+		{name: "empty container ID waits", empty: true, wantRequests: 1},
+		{name: "deadline with the pin unresolved", deadline: true, unresolved: true, wantRequests: 1},
+		{name: "deadline with the pin resolved", deadline: true, wantRequests: 1, wantKills: []int{7}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			withPostRestore(rg, intstr.FromInt32(8000))
+			pin := pod.Status.ContainerStatuses[0].ContainerID
+			if tc.empty {
+				pod.Status.ContainerStatuses[0].ContainerID = ""
+			}
+			w, k, sentinels := groupRestoreController(t, nil, rg, nil)
+			sentinels.complete = true
+			var requests atomic.Int32
+			w.hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+				requests.Add(1)
+				code := http.StatusOK
+				if tc.deadline || tc.replaced {
+					code = http.StatusServiceUnavailable
+				}
+				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(""))}, nil
+			})}
+			if tc.firstReadErr {
+				checking := false
+				failReads(w, func(obj client.Object) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
+						checking = true
+					}
+					return nil
+				})
+				w.clientset.(*fake.Clientset).PrependReactor("get", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
+					if checking {
+						checking = false
+						return true, nil, errors.New("Pod read failed")
+					}
+					return false, nil, nil
+				})
+			}
+			var waits int
+			w.postRestoreWaitFn = func(ctx context.Context, _ time.Duration) error {
+				waits++
+				if waits > 1 {
+					return context.DeadlineExceeded
+				}
+				if tc.empty || tc.firstReadErr {
+					assert.Zero(t, requests.Load(), "an unconfirmed destination gets no request")
+				}
+				if tc.deadline {
+					if tc.unresolved {
+						w.runtime.(*fakeRuntime).resolveContainerPID = 0
+					}
+					return context.DeadlineExceeded
+				}
+				live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				live.Status.ContainerStatuses[0].ContainerID = pin
+				if tc.replaced {
+					live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+				}
+				_, err = w.clientset.CoreV1().Pods(pod.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
+				return err
+			}
+			hostWrites := 0
+			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+				hostWrites++
+				return nil
+			}
+
+			assert.False(t, serveTarget(t, w, pod))
+
+			assert.Equal(t, tc.wantRequests, requests.Load())
+			assert.Equal(t, tc.wantKills, k.list())
+			assert.Zero(t, hostWrites, "cleanup cannot write into a replacement's shared control directory")
+			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			switch {
+			case tc.replaced:
+				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+				assert.Contains(t, restored.Message, "containerd://replacement")
+				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile))
+			case tc.deadline:
+				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile), "a released member does not need a failure marker")
+			default:
+				assert.Equal(t, podcontract.RestoreReasonSucceeded, restored.Reason)
+			}
+		})
+	}
 }
 
 func TestGroupRestoreRecoveryKeepsTheAttemptsDeadline(t *testing.T) {
