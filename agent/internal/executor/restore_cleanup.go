@@ -23,7 +23,7 @@ func cleanupRestore(ctx context.Context, log logr.Logger, txn *restoreTransactio
 		abortErr, stopErr := txn.abort(ctx)
 		if abortErr != nil {
 			if restoreErr != nil {
-				cleanup.final = true
+				cleanup.nonRetryable = true
 				cleanup.fail(fmt.Errorf("abort PageBroker restore: %w", abortErr))
 			} else {
 				cleanup.fail(fmt.Errorf("release PageBroker restore: %w", abortErr))
@@ -37,7 +37,7 @@ func cleanupRestore(ctx context.Context, log logr.Logger, txn *restoreTransactio
 	if !txn.customStorage && txn.open() {
 		if err := abortPageBrokerTransaction(txn.broker, txn.id); err != nil {
 			if restoreErr != nil {
-				cleanup.final = true
+				cleanup.nonRetryable = true
 			}
 			cleanup.fail(fmt.Errorf("abort PageBroker restore %q: %w", txn.id, err))
 		}
@@ -55,8 +55,8 @@ func restoreOutcome(log logr.Logger, restoreErr error, cleanup *restoreCleanup) 
 		}
 		return nil
 	}
-	if cleanup.final {
-		restoreErr = final(restoreErr)
+	if cleanup.nonRetryable {
+		restoreErr = nonRetryable(restoreErr)
 	}
 	if cleanup.changedContainer {
 		restoreErr = &changedContainerError{err: restoreErr}
@@ -125,7 +125,7 @@ type restoreCleanup struct {
 	// A mount left behind stays in the container, and an abort that failed
 	// may leave the transaction open: another attempt must not run beside it.
 	changedContainer bool
-	final            bool
+	nonRetryable     bool
 }
 
 func (c *restoreCleanup) track(mount restoreMount) {

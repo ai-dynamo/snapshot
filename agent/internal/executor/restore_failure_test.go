@@ -50,24 +50,24 @@ func TestRestoreFailureKeepsCauseAndCleanupApart(t *testing.T) {
 func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 	cause := errors.New("boom")
 	tests := []struct {
-		name        string
-		err         error
-		wantFinal   bool
-		wantChanged bool
+		name             string
+		err              error
+		wantNonRetryable bool
+		wantChanged      bool
 	}{
 		{name: "unmarked", err: failStep(StepRestoreCRIU, cause)},
-		{name: "final inside the step", err: failStep(StepValidateManifest, final(cause)), wantFinal: true},
-		{name: "final outside the step", err: final(failStep(StepRestoreCRIU, cause)), wantFinal: true},
+		{name: "non-retryable inside the step", err: failStep(StepValidateManifest, nonRetryable(cause)), wantNonRetryable: true},
+		{name: "non-retryable outside the step", err: nonRetryable(failStep(StepRestoreCRIU, cause)), wantNonRetryable: true},
 		{name: "changed outside the step", err: &changedContainerError{err: failStep(StepRestoreCRIU, cause)}, wantChanged: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			failure := newRestoreFailure(tt.err, nil)
-			if failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
-				t.Fatalf("failure = %+v, want Final %v and ContainerChanged %v", failure, tt.wantFinal, tt.wantChanged)
+			if failure.NonRetryable != tt.wantNonRetryable || failure.ContainerChanged != tt.wantChanged {
+				t.Fatalf("failure = %+v, want NonRetryable %v and ContainerChanged %v", failure, tt.wantNonRetryable, tt.wantChanged)
 			}
-			if isFinal(failure) != tt.wantFinal || containerChanged(failure) != tt.wantChanged {
-				t.Fatalf("isFinal = %v, containerChanged = %v; want %v, %v", isFinal(failure), containerChanged(failure), tt.wantFinal, tt.wantChanged)
+			if isNonRetryable(failure) != tt.wantNonRetryable || containerChanged(failure) != tt.wantChanged {
+				t.Fatalf("isNonRetryable = %v, containerChanged = %v; want %v, %v", isNonRetryable(failure), containerChanged(failure), tt.wantNonRetryable, tt.wantChanged)
 			}
 			if !errors.Is(failure.Cause, cause) || failure.Error() != tt.err.Error() {
 				t.Fatalf("failure = %q with cause %v, want the attempt's text and cause", failure, failure.Cause)
@@ -77,9 +77,9 @@ func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 }
 
 func TestRestoreFailureMarksFollowTheFields(t *testing.T) {
-	failure := &RestoreFailure{Step: StepRestoreCRIU, Cause: errors.New("boom"), Final: true, ContainerChanged: true}
-	if !isFinal(failure) || !containerChanged(failure) {
-		t.Fatalf("isFinal = %v, containerChanged = %v; want both", isFinal(failure), containerChanged(failure))
+	failure := &RestoreFailure{Step: StepRestoreCRIU, Cause: errors.New("boom"), NonRetryable: true, ContainerChanged: true}
+	if !isNonRetryable(failure) || !containerChanged(failure) {
+		t.Fatalf("isNonRetryable = %v, containerChanged = %v; want both", isNonRetryable(failure), containerChanged(failure))
 	}
 	if want := "while restoring with CRIU: boom"; failure.Error() != want {
 		t.Fatalf("Error() = %q, want %q", failure.Error(), want)
@@ -91,16 +91,16 @@ func TestRestoreFailureMarksFollowTheFields(t *testing.T) {
 func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 	changedCRIU := &changedContainerError{err: failStep(StepRestoreCRIU, errors.New("CRIU restore failed: exit 1"))}
 	tests := []struct {
-		name        string
-		exchanges   []string
-		mutate      func(*types.CheckpointManifest)
-		initCmdline string
-		nsErr       error
-		validateErr error
-		wantStep    Step
-		wantFinal   bool
-		wantChanged bool
-		wantCode    pagebroker.Failure_Code
+		name             string
+		exchanges        []string
+		mutate           func(*types.CheckpointManifest)
+		initCmdline      string
+		nsErr            error
+		validateErr      error
+		wantStep         Step
+		wantNonRetryable bool
+		wantChanged      bool
+		wantCode         pagebroker.Failure_Code
 	}{
 		{
 			name:      "nsrestore failed before changing the container",
@@ -129,28 +129,28 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			wantCode:  pagebroker.Failure_ARTIFACT_CORRUPT,
 		},
 		{
-			name:      "the manifest names another artifact",
-			mutate:    func(m *types.CheckpointManifest) { m.Artifact.ContentUID = "other" },
-			wantStep:  StepValidateManifest,
-			wantFinal: true,
+			name:             "the manifest names another artifact",
+			mutate:           func(m *types.CheckpointManifest) { m.Artifact.ContentUID = "other" },
+			wantStep:         StepValidateManifest,
+			wantNonRetryable: true,
 		},
 		{
-			name:      "PageBroker cannot restore GPU memory it saved",
-			mutate:    func(m *types.CheckpointManifest) { m.CUDA.CustomStorage = true },
-			wantStep:  StepValidateManifest,
-			wantFinal: true,
+			name:             "PageBroker cannot restore GPU memory it saved",
+			mutate:           func(m *types.CheckpointManifest) { m.CUDA.CustomStorage = true },
+			wantStep:         StepValidateManifest,
+			wantNonRetryable: true,
 		},
 		{
-			name:      "the cuinterpose libraries cannot be verified",
-			mutate:    func(m *types.CheckpointManifest) { m.CuInterpose = testCuInterposeIdentity() },
-			wantStep:  StepVerifyCuInterpose,
-			wantFinal: true,
+			name:             "the cuinterpose libraries cannot be verified",
+			mutate:           func(m *types.CheckpointManifest) { m.CuInterpose = testCuInterposeIdentity() },
+			wantStep:         StepVerifyCuInterpose,
+			wantNonRetryable: true,
 		},
 		{
-			name:        "the container does not run the restore proxy",
-			initCmdline: "/bin/sleep",
-			wantStep:    StepInspectPlaceholder,
-			wantFinal:   true,
+			name:             "the container does not run the restore proxy",
+			initCmdline:      "/bin/sleep",
+			wantStep:         StepInspectPlaceholder,
+			wantNonRetryable: true,
 		},
 	}
 	for _, tt := range tests {
@@ -205,12 +205,12 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			if !errors.As(err, &failure) {
 				t.Fatalf("Restore() = %v, want a *RestoreFailure", err)
 			}
-			if failure.Step != tt.wantStep || failure.Final != tt.wantFinal || failure.ContainerChanged != tt.wantChanged {
-				t.Fatalf("failure = step %q, Final %v, ContainerChanged %v; want %q, %v, %v (%v)",
-					failure.Step, failure.Final, failure.ContainerChanged, tt.wantStep, tt.wantFinal, tt.wantChanged, err)
+			if failure.Step != tt.wantStep || failure.NonRetryable != tt.wantNonRetryable || failure.ContainerChanged != tt.wantChanged {
+				t.Fatalf("failure = step %q, NonRetryable %v, ContainerChanged %v; want %q, %v, %v (%v)",
+					failure.Step, failure.NonRetryable, failure.ContainerChanged, tt.wantStep, tt.wantNonRetryable, tt.wantChanged, err)
 			}
-			if isFinal(err) != tt.wantFinal || containerChanged(err) != tt.wantChanged {
-				t.Fatalf("isFinal = %v, containerChanged = %v; want %v, %v (%v)", isFinal(err), containerChanged(err), tt.wantFinal, tt.wantChanged, err)
+			if isNonRetryable(err) != tt.wantNonRetryable || containerChanged(err) != tt.wantChanged {
+				t.Fatalf("isNonRetryable = %v, containerChanged = %v; want %v, %v (%v)", isNonRetryable(err), containerChanged(err), tt.wantNonRetryable, tt.wantChanged, err)
 			}
 			if failure.Cleanup != nil {
 				t.Fatalf("cleanup = %v, want none", failure.Cleanup)

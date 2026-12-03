@@ -196,19 +196,19 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 	}
 	if err := validateRestoreManifest(req, manifest); err != nil {
-		return RestoreResult{}, failStep(StepValidateManifest, final(err))
+		return RestoreResult{}, failStep(StepValidateManifest, nonRetryable(err))
 	}
 	if manifest.CuInterpose != nil {
 		// These libraries belong to the checkpointed process. The agent supplies their
 		// files, but an upgraded bundle may differ from the bytes loaded at capture.
 		if err := cuda.VerifyCuInterposeLibraryIdentity(nsmount.CuInterposeBundlePath, manifest.CuInterpose); err != nil {
-			return RestoreResult{}, failStep(StepVerifyCuInterpose, final(err))
+			return RestoreResult{}, failStep(StepVerifyCuInterpose, nonRetryable(err))
 		}
 	}
 
 	txn.customStorage = manifest.CUDA.CustomStorage
 	if err := validateCustomStorageRestore(req, manifest); err != nil {
-		return RestoreResult{}, failStep(StepValidateManifest, final(err))
+		return RestoreResult{}, failStep(StepValidateManifest, nonRetryable(err))
 	}
 
 	snap, gpuDeviceMapDuration, err := inspectRestore(ctx, rt, log, req, manifest)
@@ -463,7 +463,7 @@ func checkRestoreProxy(pid int) error {
 		return fmt.Errorf("read the command of the container's PID 1: %w", err)
 	}
 	if cmdline != podcontract.RestoreProxyPath {
-		return final(fmt.Errorf("the container's PID 1 is %q, not %s: the agent's NRI plugin did not set up this container; check that NRI is enabled in the container runtime",
+		return nonRetryable(fmt.Errorf("the container's PID 1 is %q, not %s: the agent's NRI plugin did not set up this container; check that NRI is enabled in the container runtime",
 			cmdline, podcontract.RestoreProxyPath))
 	}
 	return nil
