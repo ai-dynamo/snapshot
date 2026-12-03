@@ -852,7 +852,9 @@ The session ends with `DeadlineExceeded` at the deadline by its own clock, which
 A session that has not ended 60 seconds past the deadline is an error, which fails it as any other error does.
 A coordinator that fails ends the attempt for every member through the session.
 The reason follows the commit point: `Refused` in `--inspect`, which runs before the attempt commits, and `MemberFailed` in `--prepare` and `--restore`, which run after it.
-Every other coordinator then exits with an error, without failing the session again, and each agent handles the failure as for a single Pod.
+Every other coordinator then exits with an error, without failing the session again, and each agent fails its member's capture or restore.
+A coordinator's exit status describes its own Pod only: in `--prepare`, a relay that started no `BEGIN_CHECKPOINT` exchange with its own processes exits with 3, whatever the other Pods have begun.
+What happens to a member's source after a failed attempt is not decided by that status. A member records its start before preparation, and the group controller ends every member that started, as SNEP-324 describes.
 
 Outside these rounds, the members' agents wait for each other at the session's barriers.
 The attempt commits at `admitted`, and a capture passes `net-freeze` after GPU capture and before CRIU dumps.
