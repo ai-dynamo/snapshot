@@ -254,6 +254,72 @@ func TestReleaseRestoreSource(t *testing.T) {
 	}
 }
 
+func TestRestoreTransactionAbort(t *testing.T) {
+	tests := []struct {
+		name        string
+		gpuRestored bool
+		wantEvents  []string
+	}{
+		{name: "an unfinished GPU restore drains through its execution, then stops the container", wantEvents: []string{"abort", "terminate"}},
+		{name: "a finished GPU restore leaves its execution to the restored process", gpuRestored: true, wantEvents: []string{"abort"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			events := make(chan string, 4)
+			broker := servePageBrokerReplies(t, events, brokerReply{command: "abort"})
+			txn := restoreTransaction{
+				broker: broker, id: testRestoreTransaction, attempted: true, customStorage: true,
+				gpu: testCustomStorageExecution(t, broker.ControlSocketPath), gpuRestored: tt.gpuRestored,
+				terminate: func(context.Context) error {
+					events <- "terminate"
+					return nil
+				},
+			}
+			defer txn.close()
+
+			if err := txn.abort(context.Background()); err != nil {
+				t.Fatalf("abort() = %v", err)
+			}
+			if got := receivedEvents(events); !reflect.DeepEqual(got, tt.wantEvents) {
+				t.Fatalf("abort steps = %v, want %v", got, tt.wantEvents)
+			}
+		})
+	}
+}
+
+func TestCleanupRestoreClosesTheGPUExecution(t *testing.T) {
+	gpu := testCustomStorageExecution(t, filepath.Join(t.TempDir(), "pagebroker.sock"))
+	txn := restoreTransaction{customStorage: true, gpu: gpu, gpuRestored: true}
+
+	if err := cleanupRestore(context.Background(), testr.New(t), &txn, &restoreCleanup{}, nil); err != nil {
+		t.Fatalf("cleanupRestore() = %v", err)
+	}
+	if err := gpu.Socket.Close(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("closing the execution socket again = %v, want it closed already", err)
+	}
+}
+
+func testCustomStorageExecution(t *testing.T, controlSocketPath string) *pagebroker.CustomStorageExecution {
+	t.Helper()
+	socketFD, err := unix.Socket(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory, err := os.Open(filepath.Dir(controlSocketPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	brokerFD, err := unix.PidfdOpen(os.Getpid(), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &pagebroker.CustomStorageExecution{
+		Socket: os.NewFile(uintptr(socketFD), "execution"), SocketDirectory: directory,
+		BrokerProcess: os.NewFile(uintptr(brokerFD), "broker"),
+		SocketName:    filepath.Base(controlSocketPath), TransactionID: testRestoreTransaction, GPUContext: &pagebroker.GpuContext{},
+	}
+}
+
 type brokerReply struct {
 	command string
 	refuse  bool
