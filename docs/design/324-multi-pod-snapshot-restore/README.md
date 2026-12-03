@@ -604,7 +604,11 @@ Once the attempt commits, each agent sets the `Started` condition on its
 member's `PodSnapshotContent`, which is the object it already reconciles and the
 only one whose status it may write, so the record needs no new permission and
 the operator copies it to the group as it already copies Ready and Failed to the
-`PodSnapshot`. Each agent then, where CUDA Checkpoint supports it, invokes its
+`PodSnapshot`. The same status write records `startedContainerID`, the runtime
+ID of the source container that the agent checkpoints. The agent resolves that
+container before admission, so a container that replaced it can start before
+`Started` is written, and only the ID tells the two apart. Each agent then,
+where CUDA Checkpoint supports it, invokes its
 prepare phase on every CUDA process of every Pod at once, so that communication
 libraries tear down their connections while CUDA is still usable and while their
 peers do the same; invoking it one process at a time would deadlock libraries
@@ -1362,8 +1366,11 @@ hold that the crashed agent installed on preserved connections lasts no longer
 than the `nsrestore` that inherited its links, so a restarted agent has no hold
 to remove and looks for none.
 During capture, a restarted agent that finds the `Started` condition fails the
-member, as an agent restart does today, and terminates its source, whose hold
-went with the agent that died. In every other case, a restarted agent
+member, as an agent restart does today, and ends only the container recorded
+in `startedContainerID`, if it still runs; the hold on its traffic went with
+the agent that died. A container that replaced it was never checkpointed and
+is left alone, as is the source of a content that records no ID. In every
+other case, a restarted agent
 never rejoins an attempt in flight, at capture or at restore: it cannot tell
 whether a barrier released before it crashed, and the relay it had started is
 gone. It leaves its member's workload as Snapshot found it, and the member's
@@ -1777,7 +1784,7 @@ remain a compatible addition.
 | `PodGroupSnapshot` | New kind: an immutable spec with the members in rank order, each with a `PodSnapshotSource` whose Pod UID is optional and its own container settings, and one `podSnapshotMetadata` for every member's `PodSnapshot` | One capture request, written by an owner or by hand, whose validation cost doesn't grow with its members |
 | `PodGroupSnapshot` status | Adds `boundGroupContentRef` and the counters `checkpointedMembers` and `totalMembers`; each member's entry keeps the source Pod that admission checked, its child `PodSnapshot` and progress, while the binding of its content lives only in the group content | The request reports progress and the outcome; the record holds the captured set |
 | `PodGroupRestore` | Created only by the operator, at a group's first Pod, named after its snapshot and a hash of the snapshot's UID and the group key, with no owner reference; labeled with its group labels and `nvidia.com/podgroupsnapshot`; an immutable spec with the snapshot, a `matchLabels` selector holding the group key, the formation timeout and the restore deadline; a status that records every Pod that matched, with its validated container mapping, a `Formed` condition that says why the group waits, and, written once at formation, the group content and each member's Pod and mapping; deleted by the operator once none of the Pods it recorded exists | One attempt per group, with no request from the owner, that makes the group's formation visible and bounded |
-| `PodSnapshot` and `PodSnapshotContent` | An optional, immutable `spec.podGroup` (`name`, `uid`, `memberID`) names the group content a member belongs to, set by the group controller and copied unchanged into the content; group-owned children also carry an owner reference, take their settings from the member's template and the group's metadata, pin the Pod UID the group controller checked, and cannot be restored on their own: the agent's standalone preflight refuses them with `RestoreIncompatible`, whatever its settings, and agents that predate groups can't enforce this, so standalone restore of a member is unsupported on them; the agent sets a new `Started` condition on a member's `PodSnapshotContent` before its first irreversible step | The agent checks membership against the group content and reads the attempt's live context from the request, each member keeps its own settings, and the operator learns which sources Snapshot changed |
+| `PodSnapshot` and `PodSnapshotContent` | An optional, immutable `spec.podGroup` (`name`, `uid`, `memberID`) names the group content a member belongs to, set by the group controller and copied unchanged into the content; group-owned children also carry an owner reference, take their settings from the member's template and the group's metadata, pin the Pod UID the group controller checked, and cannot be restored on their own: the agent's standalone preflight refuses them with `RestoreIncompatible`, whatever its settings, and agents that predate groups can't enforce this, so standalone restore of a member is unsupported on them; the agent sets a new `Started` condition on a member's `PodSnapshotContent` before its first irreversible step, and in the same status write a new write-once `status.startedContainerID`, the runtime ID of the container it checkpoints | The agent checks membership against the group content and reads the attempt's live context from the request, each member keeps its own settings, the operator learns which sources Snapshot changed, and a restarted agent ends only the container that started |
 | Artifact manifest | Adds an optional `podGroup` section with the capture ID, the member's own ID, the ordered member table of Pod UIDs, containers, and Pod IPs, the ranks of the members that the Pod shared FABRIC memory with (`fabricPeers`), and those of them that it shared a multicast object with (`multicastPeers`) | Restore admission checks that all members come from one capture, builds the IP map from the artifacts, and checks that members that shared FABRIC memory land in one NVLink clique, and those that shared a multicast object in a common multicast clique |
 | Restore Pod contract | New annotations, set at creation through `podcontract.BuildGroupTarget`: `nvidia.com/restore-from-group`, `nvidia.com/restore-group-labels` and `nvidia.com/restore-member-label`, each Pod's group key and member ID coming from its own labels; the existing `nvidia.com/restore-container-map`, per Pod, only when the destination's name differs, and with one pair, since a member has exactly one destination; the group restore startup probe, with the largest failure threshold the API accepts, and the control volume, which the operator checks on the live Pod before it claims it; an IPv4 primary Pod IP; new annotation `nvidia.com/restore-group-uid: <PodGroupRestore UID>`, written only by the operator in a conditional patch when it claims the Pod; the destination's own command must be inert, as for a standalone restore; the NRI plugin recognizes the Pod by `restore-from-group` and resolves its destination from the map, or through the member label and the group content, without waiting for the claim | One template for every replica, identity from labels the workload controller already sets, and one attempt per Pod, never inherited through a reused name |
 | `restore-complete` file | Adds an `attempt` key holding the `PodGroupRestore` UID next to `pid`, keeping the existing format | Lets a restarted agent prove release for this attempt |
@@ -2515,6 +2522,26 @@ const (
 // PodSnapshotContent before the member's first irreversible step and is never
 // removed; it sits next to the existing Ready and Failed condition types.
 const PodSnapshotConditionStarted = "Started"
+
+// PodSnapshotContent gains a rule that keeps status.startedContainerID once
+// written. It sits on the root, as PodGroupSnapshot's rule for
+// boundGroupContentRef does, so that clearing status cannot drop the ID.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.startedContainerID) || (has(self.status) && has(self.status.startedContainerID) && self.status.startedContainerID == oldSelf.status.startedContainerID)",message="status.startedContainerID is write-once"
+type PodSnapshotContent struct {
+	// Unchanged.
+}
+
+// PodSnapshotContentStatus gains one field, which the agent writes with the
+// Started condition, in the same status write.
+type PodSnapshotContentStatus struct {
+	// Conditions, Source and Storage are unchanged.
+
+	// StartedContainerID is the runtime ID of the container that a pod group
+	// member started to checkpoint. A restarted agent ends only this container.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	StartedContainerID string `json:"startedContainerID,omitempty"`
+}
 
 // Reasons used on conditions and on member results. TargetPodDeleted fails
 // a restore member whose Pod is gone or was replaced after formation; like a
