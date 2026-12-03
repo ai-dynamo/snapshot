@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/natswatch"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go/jetstream"
@@ -501,14 +502,14 @@ func (s *Server) watch(ctx context.Context, a *attempt) (jetstream.KeyWatcher, f
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				s.drain(w)
+				natswatch.Drain(w, s.connClosed)
 			}()
 		}
 		return nil, nil, fmt.Errorf("watch the session: %w", err)
 	}
 	return w, func() {
 		cancel()
-		s.drain(w)
+		natswatch.Drain(w, s.connClosed)
 	}, nil
 }
 
@@ -545,35 +546,6 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 			return nil, nil
 		case try == 1:
 			s.log.Error(err, "Watching the session again failed; retrying", "attempt", a.spec.UID)
-		}
-	}
-}
-
-// drain consumes a cancelled watch until its channel closes, which happens once
-// its subscription has, or until the coordinator's connection has closed.
-// nats.go may never close the channel of a watch cancelled before WatchFiltered
-// returned (nats-io/nats.go#2223), so the connection's close, which Shutdown
-// does before it waits for what the server started, is what bounds the wait.
-// nats.go delivers nothing after it, so emptying the channel frees the one
-// delivery that may be blocked on it.
-func (s *Server) drain(w jetstream.KeyWatcher) {
-	for {
-		select {
-		case _, ok := <-w.Updates():
-			if !ok {
-				return
-			}
-		case <-s.connClosed:
-			for {
-				select {
-				case _, ok := <-w.Updates():
-					if !ok {
-						return
-					}
-				default:
-					return
-				}
-			}
 		}
 	}
 }
