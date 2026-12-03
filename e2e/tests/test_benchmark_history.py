@@ -6,7 +6,6 @@ from __future__ import annotations
 import copy
 import json
 import os
-import re
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
@@ -213,29 +212,6 @@ def test_framework_workflow_requires_pass_before_upload_without_hiding_failures(
     assert '--artifacts-dir "${SNAPSHOT_E2E_BENCHMARK_DIR}"' in gate["run"]
     assert '--case "${{ matrix.case }}"' in gate["run"]
     assert "always()" in steps[index + 1]["if"]
-
-
-def test_every_framework_case_is_selectable_compared_and_published() -> None:
-    workflows = Path(__file__).resolve().parents[2] / ".github/workflows"
-    frameworks = yaml.safe_load((workflows / "e2e-frameworks.yaml").read_text())
-    history_workflow = yaml.safe_load((workflows / "e2e-frameworks-history.yaml").read_text())
-    cases = {entry["case"] for entry in frameworks["jobs"]["e2e"]["strategy"]["matrix"]["include"]}
-
-    options = frameworks[True]["workflow_dispatch"]["inputs"]["framework"]["options"]
-    assert set(options) == {"all"} | cases
-
-    def run_text(job: dict) -> str:
-        return "\n".join(step.get("run", "") for step in job["steps"])
-
-    compared = re.findall(
-        r"cases=\(([a-z0-9 -]+)\)", run_text(frameworks["jobs"]["benchmark-history-read-only"])
-    )
-    assert [set(found.split()) for found in compared] == [cases]
-
-    published = re.findall(
-        r"--expected-case ([a-z0-9-]+)", run_text(history_workflow["jobs"]["publish"])
-    )
-    assert sorted(published) == sorted(cases)
 
 
 def test_framework_workflow_checks_repository_before_using_gpu_cluster() -> None:

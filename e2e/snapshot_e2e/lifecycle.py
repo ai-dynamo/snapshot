@@ -2083,7 +2083,7 @@ def pod_runtime_state(namespace: str, pod: str) -> str:
         # a stuck CUDA driver ioctl, a futex, or a socket read tell very
         # different stories, and none of them reach the container log.
         "echo '-- kernel wait channels (pid/tid state wchan) --'; "
-        "for p in $(ps -eo pid,cmd --sort=pid 2>/dev/null | awk 'NR>1 && ($2 ~ /python|sglang|vllm|trtllm|tritonserver/) {print $1}' | head -8); do "
+        "for p in $(ps -eo pid,cmd --sort=pid 2>/dev/null | awk 'NR>1 && ($2 ~ /python|sglang|vllm|trtllm/) {print $1}' | head -8); do "
         "  for t in /proc/$p/task/*; do "
         "    printf '%s/%s %s %s\\n' \"$p\" \"$(basename $t)\" \"$(awk '{print $3}' $t/stat 2>/dev/null)\" \"$(cat $t/wchan 2>/dev/null)\"; "
         "  done; "

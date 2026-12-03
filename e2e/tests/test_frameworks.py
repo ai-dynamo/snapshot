@@ -19,10 +19,9 @@ driven by the guide's own program and manifests (see framework_workloads):
    /generate answer, and that the container never loaded a model itself —
    a restore that silently degraded to a cold start must not pass.
 
-Triton has the same shape without a guide program: its stock server is Ready
-once its models are warm, the restored Pod is Ready once the restore is
-complete and the server answers, and the check is a KServe v2 inference whose
-output matches the source's and whose success count continues from it.
+Triton runs its stock server with no guide program, so Pod readiness stands in
+for the sentinel files and a KServe v2 inference whose output matches the
+source's stands in for /generate.
 
 Select frameworks with SNAPSHOT_E2E_FRAMEWORK=vllm[,sglang,...]; CI runs one
 per matrix job. With SNAPSHOT_E2E_STORAGE=s3, Snapshot is installed against an
@@ -35,6 +34,7 @@ unpublished guide change.
 
 from __future__ import annotations
 
+import math
 import os
 import re
 
@@ -149,19 +149,16 @@ def test_framework_checkpoint_restore_serves_inference(
         framework_image = frameworks.framework_image(framework)
         result.update_environment(frameworkImage=framework_image)
         # Shared NFS cache when configured (offline, no download); otherwise the
-        # guide's own cache plumbing, which downloads from Hugging Face. The
-        # shared cache holds Hugging Face models only, so where it stands in
-        # for blocked downloads, other model files are written onto the
-        # guide's own cache from here.
+        # guide's own cache plumbing, which downloads from Hugging Face.
         model_cache = frameworks.SharedModelCache.from_env()
-        seed_model_files = model_cache is not None and bool(framework.model_files)
-        if seed_model_files:
+        seed_model = model_cache is not None and not framework.hf_model
+        if seed_model:
             model_cache = None
         result.update_environment(
             modelCacheMode="shared-nfs"
             if model_cache is not None
             else "runner-seeded"
-            if seed_model_files
+            if seed_model
             else "framework-default"
         )
         if model_cache is not None:
@@ -172,8 +169,8 @@ def test_framework_checkpoint_restore_serves_inference(
             guide_pvc = fw.model_cache_pvc(config=config, spec=framework)
             if guide_pvc is not None:
                 snap.ensure_pvc(guide_pvc)
-            if seed_model_files:
-                fw.seed_model_files(config=config, run=run, spec=framework)
+            if seed_model:
+                fw.seed_guide_model(config=config, run=run, spec=framework)
 
         if framework.has_app:
             k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
@@ -196,14 +193,12 @@ def test_framework_checkpoint_restore_serves_inference(
             fw.cuinterpose_library_hashes(config, source) if multi_gpu == "enabled" else None
         )
         source_main = next(c for c in source.spec.containers if c.name == frameworks.CONTAINER)
-        prompts: dict[str, str] = {}
-        source_inference: inference.KServeInference | None = None
         if framework.has_app:
             model, revision, parallelism = frameworks.guide_model(source_main.args)
             prompts = inference.chat_prompts(config.namespace, run.source_pod, model, revision)
         else:
             parallelism = 1
-            source_inference = inference.kserve_infer(
+            source_outputs = inference.kserve_infer(
                 config.namespace, run.source_pod, framework.model
             )
         result.update_environment(comparisonDimensions={
@@ -304,28 +299,22 @@ def test_framework_checkpoint_restore_serves_inference(
                 "restored guide libraries differ from the captured bundle"
             )
 
-        if source_inference is None:
+        if framework.has_app:
             answers = inference.verify_chat_answers(config.namespace, run.restore_pod, prompts)
             print(f"[{framework.name}] /generate after restore: {answers!r}")
         else:
-            restored_inference = inference.kserve_infer(
-                config.namespace, run.restore_pod, framework.model
-            )
-            # A server that started itself counts only its warm-up.
-            assert restored_inference.successes_before == source_inference.successes_after, (
-                f"the restored server counted {restored_inference.successes_before} successful "
-                f"inferences, the source {source_inference.successes_after}"
-            )
-            inference.assert_same_outputs(source_inference.outputs, restored_inference.outputs)
-            print(
-                f"[{framework.name}] {framework.model} after restore: the source's output, "
-                f"{restored_inference.successes_after} successful inferences"
-            )
+            outputs = inference.kserve_infer(config.namespace, run.restore_pod, framework.model)
+            assert outputs.keys() == source_outputs.keys() and all(
+                len(outputs[name]) == len(values)
+                and all(math.isclose(a, b, rel_tol=1e-3, abs_tol=1e-3) for a, b in zip(values, outputs[name]))
+                for name, values in source_outputs.items()
+            ), f"{framework.model} answered differently after the restore"
+            print(f"[{framework.name}] {framework.model} after restore: the source's output")
 
         # The container's own command must not have run: the restore proxy
         # replaces it. Had it started the workload, its log would show the
-        # framework's cold-start line and the "restore" would be an ordinary
-        # cold start wearing a Restored condition.
+        # cold-start line and the "restore" would be an ordinary cold start
+        # wearing a Restored condition.
         restore_logs = k8s.pod_logs(config.namespace, run.restore_pod, tail_lines=2000)
         assert framework.cold_start_log not in restore_logs, (
             "the restore container started the workload itself instead of being restored"

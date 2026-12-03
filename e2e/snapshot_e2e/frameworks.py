@@ -38,32 +38,11 @@ REQUEST_TIMEOUT_SECONDS = 120
 # 2 * restore_timeout_seconds + 3 * REQUEST_TIMEOUT_SECONDS + 60s for source
 # prompt rendering, or pytest is
 # interrupted before the failure dump runs -- e.g. sglang's 600s override
-# makes that 900+300+180+2*600+3*120+60 = 3000s (50 min), the largest of them.
+# makes that 900+300+180+2*600+3*120+60 = 3000s (50 min), the largest of the three.
 SOURCE_READY_TIMEOUT_SECONDS = 900
 CHECKPOINT_TIMEOUT_SECONDS = 300
 RESTORE_TIMEOUT_SECONDS = 300
 POD_DELETE_TIMEOUT_SECONDS = 180
-
-# The guide's app.py, which serves POST /generate.
-GENERATE_API = "generate"
-# The framework's own server and its KServe v2 HTTP API, with no guide program.
-KSERVE_V2_API = "kserve-v2"
-
-
-@dataclass(frozen=True)
-class ModelFile:
-    """A model file the guide downloads from outside a Hugging Face cache.
-
-    The guide's download init container skips a file that is already on its
-    model cache volume. Where pods cannot reach the file's host, the runner
-    downloads it from one of urls instead, checks the digest, and writes it
-    there first.
-    """
-
-    # Relative to the model cache volume.
-    path: str
-    sha256: str
-    urls: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -71,8 +50,8 @@ class FrameworkSpec:
     name: str
     model: str
     # Written by the restored process once its API is listening; holds the
-    # first post-restore generation. None without a guide program: the
-    # restored Pod's readiness probe is then the traffic signal.
+    # first post-restore generation. None for a stock server with no guide
+    # program: the restored Pod's readiness is then the traffic signal.
     restore_ready_file: str | None = None
     # Written by the restored process if resuming or serving raised; holds the
     # traceback. The restored process keeps the dead source container's stdout,
@@ -87,12 +66,12 @@ class FrameworkSpec:
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
     capture_manifest: str = "qwen3-0.6b"
-    api: str = GENERATE_API
-    # Logged only when the container's own command starts the workload. The
-    # restore proxy replaces that command, so this line in a restore Pod's log
-    # means the restore was a cold start.
+    # Logged only when the container's own command starts the workload, which
+    # the restore proxy replaces: in a restore Pod's log it means a cold start.
     cold_start_log: str = "pre-checkpoint output="
-    model_files: tuple[ModelFile, ...] = ()
+    # The shared model cache holds Hugging Face repositories only. Without
+    # one, the runner writes the guide's model file onto the guide's cache.
+    hf_model: bool = True
 
     @property
     def case_name(self) -> str:
@@ -100,7 +79,7 @@ class FrameworkSpec:
 
     @property
     def has_app(self) -> bool:
-        return self.api == GENERATE_API
+        return self.restore_ready_file is not None
 
     @property
     def manifest_dir(self) -> Path:
@@ -167,21 +146,8 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         model="densenet_onnx",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         capture_manifest="densenet-onnx",
-        api=KSERVE_V2_API,
         cold_start_log="Started HTTPService",
-        model_files=(
-            ModelFile(
-                path="triton/densenet_onnx/1/model.onnx",
-                sha256="79c3bc0974696a2ea9efd2f7bca19fdd630834bd0086f1b4a1c3db3dce3b2a51",
-                urls=(
-                    "https://huggingface.co/onnxmodelzoo/densenet-7/resolve/"
-                    "3cfc26acaec3b719b772ae4b4b4784dd88c2a414/densenet-7.onnx",
-                    "https://github.com/onnx/models/raw/"
-                    "4c46cd00fbdb7cd30b6c1c17ab54f2e1f4f7b177/"
-                    "validated/vision/classification/densenet-121/model/densenet-7.onnx",
-                ),
-            ),
-        ),
+        hf_model=False,
     ),
 }
 

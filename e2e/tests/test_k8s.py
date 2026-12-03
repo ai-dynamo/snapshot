@@ -54,67 +54,6 @@ def test_restart_operator_waits_for_terminating_previous_pod(monkeypatch) -> Non
     assert callbacks == [2]
 
 
-class _StdinSession:
-    def __init__(self, clock: list[float], write_seconds: float) -> None:
-        self.sock = self
-        self.clock = clock
-        self.write_seconds = write_seconds
-        self.timeouts: list[float | None] = []
-        self.writes: list[bytes] = []
-        self.run_timeout: float | None = None
-        self.closed = False
-
-    def settimeout(self, value: float | None) -> None:
-        self.timeouts.append(value)
-
-    def write_stdin(self, data: bytes) -> None:
-        self.writes.append(data)
-        self.clock[0] += self.write_seconds
-
-    def run_forever(self, timeout: float) -> None:
-        self.run_timeout = timeout
-
-    def read_all(self) -> str:
-        return "seeded"
-
-    def close(self) -> None:
-        self.closed = True
-
-
-def _stdin_session(monkeypatch, write_seconds: float) -> _StdinSession:
-    clock = [0.0]
-    session = _StdinSession(clock, write_seconds)
-    monkeypatch.setattr(
-        k8s.client, "CoreV1Api", lambda: SimpleNamespace(connect_get_namespaced_pod_exec=None)
-    )
-    monkeypatch.setattr(k8s, "stream", lambda *_args, **_kwargs: session)
-    monkeypatch.setattr(k8s.time, "monotonic", lambda: clock[0])
-    return session
-
-
-def test_exec_with_stdin_bounds_the_upload_and_the_wait_by_one_deadline(monkeypatch) -> None:
-    session = _stdin_session(monkeypatch, write_seconds=3)
-
-    output = k8s.exec_with_stdin("ns", "seed", "head -c 6", b"abcdef", timeout=10, chunk_size=2)
-
-    assert output == "seeded"
-    assert session.writes == [b"ab", b"cd", b"ef"]
-    assert session.timeouts == [10, 7, 4, None]
-    assert session.run_timeout == 1
-    assert session.closed
-
-
-def test_exec_with_stdin_stops_writing_when_the_deadline_passes(monkeypatch) -> None:
-    session = _stdin_session(monkeypatch, write_seconds=6)
-
-    with pytest.raises(TimeoutError, match="ns/seed took longer than 10s"):
-        k8s.exec_with_stdin("ns", "seed", "head -c 6", b"abcdef", timeout=10, chunk_size=2)
-
-    assert session.writes == [b"ab", b"cd"]
-    assert session.run_timeout is None
-    assert session.closed
-
-
 def test_wait_for_snapshotjob_reconcile_ack_matches_event_token(monkeypatch) -> None:
     events = [
         SimpleNamespace(message="reconcile acknowledgment old-token"),

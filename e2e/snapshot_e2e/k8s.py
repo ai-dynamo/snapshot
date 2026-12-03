@@ -368,29 +368,17 @@ def exec_payload(
     return payload.lstrip("\n")
 
 
-def exec_with_stdin(
-    namespace: str,
-    pod: str,
-    command: str,
-    data: bytes,
-    *,
-    container: str | None = None,
-    timeout: int = 600,
-    chunk_size: int = 1 << 20,
-) -> str:
+def exec_with_stdin(namespace: str, pod: str, command: str, data: bytes, *, timeout: int) -> str:
     """Exec output of a command that reads data on its stdin.
 
     The command must stop reading after len(data) bytes by itself, as
-    `head -c` does: exec protocols before v5 cannot close stdin, so the
-    command may never see end of file.
+    `head -c` does: exec protocols before v5 cannot close stdin.
     """
-    deadline = time.monotonic() + timeout
     session = stream(
         client.CoreV1Api().connect_get_namespaced_pod_exec,
         pod,
         namespace,
         command=["/bin/bash", "-lc", command],
-        container=container,
         stderr=True,
         stdin=True,
         stdout=True,
@@ -398,16 +386,11 @@ def exec_with_stdin(
         _preload_content=False,
     )
     try:
-        for start in range(0, len(data), chunk_size):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"writing stdin to {namespace}/{pod} took longer than {timeout}s"
-                )
-            session.sock.settimeout(remaining)
-            session.write_stdin(data[start:start + chunk_size])
+        session.sock.settimeout(timeout)
+        for start in range(0, len(data), 1 << 20):
+            session.write_stdin(data[start:start + (1 << 20)])
         session.sock.settimeout(None)
-        session.run_forever(timeout=max(deadline - time.monotonic(), 0))
+        session.run_forever(timeout=timeout)
         return session.read_all()
     finally:
         session.close()

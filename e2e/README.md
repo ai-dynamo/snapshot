@@ -454,11 +454,9 @@ manifests: source pod Ready (`ready-for-snapshot`, written only after a
 pre-capture generation) → `PodSnapshot` → restore pod pinned to the source node
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
-
-`triton` runs the stock Triton recipe, which has no guide program. The test
-sends the same KServe v2 inference before the checkpoint and after the restore.
-The outputs must match, and Triton's success count must continue from the
-source's.
+`triton` runs the stock Triton recipe, which has no guide program: Pod readiness
+replaces the sentinel files, and a KServe v2 inference that gives the source's
+output replaces `/generate`.
 
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all of them
@@ -494,9 +492,8 @@ Model weights come from one of two places:
   sets `HF_HOME=/models` and `HF_HUB_OFFLINE=1`, and drops the guide's download
   init container. In vCluster mode the setup enables `sync.toHost.persistentVolumes`
   so the NFS mount options reach the node. The model must already be in the cache.
-  Triton's ONNX model is not in a Hugging Face cache, so the test downloads it
-  on the runner, checks its SHA-256, and writes it onto the guide's
-  `model-cache` claim.
+  Triton's model is not a Hugging Face repository, so the test downloads it on
+  the runner and writes it onto the guide's `model-cache` claim instead.
 - **Guide download** (default without the variables): the guides' own plumbing
   runs unchanged. Every recipe's init container downloads into the guides'
   [model cache](../docs/using-snapshot/README.md#model-cache), the `model-cache` PVC, which

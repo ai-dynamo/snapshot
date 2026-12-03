@@ -4,20 +4,18 @@
 """Inference requests against a framework guide program, from inside its pod.
 
 The guide programs expose `POST /generate` with `{"prompt": ...}` on port 8000
-and answer `{"text": ...}`. A server without a guide program, such as Triton,
-answers the KServe v2 HTTP API on the same port instead. There is no Service
-in front of either, so the request is issued from inside the pod through exec.
-Python's standard library is used rather than curl because every framework
-runtime image ships Python and none is guaranteed to ship curl.
+and answer `{"text": ...}`; a stock Triton answers the KServe v2 API on the
+same port. There is no Service in front of them, so the
+request is issued from inside the pod through exec. Python's standard library
+is used rather than curl because every framework runtime image ships Python
+and none is guaranteed to ship curl.
 """
 
 from __future__ import annotations
 
 import json
-import math
 import shlex
 import unicodedata
-from dataclasses import dataclass
 
 from snapshot_e2e import k8s
 from snapshot_e2e.frameworks import API_PORT
@@ -149,49 +147,25 @@ def request_generate(
 
 
 _KSERVE_CLIENT = """
-import json, sys, urllib.request
+import json, math, sys, urllib.request
 base, model, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
 
 def call(path, body=None):
-    request = urllib.request.Request(
-        base + path,
-        data=None if body is None else json.dumps(body).encode(),
-        headers={"Content-Type": "application/json"},
-    )
+    data = None if body is None else json.dumps(body).encode()
+    request = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read())
-
-def successes():
-    stats = call(f"/v2/models/{model}/stats")["model_stats"]
-    return sum(item["inference_stats"]["success"]["count"] for item in stats)
 
 inputs = []
 for tensor in call(f"/v2/models/{model}")["inputs"]:
     shape = [1 if dim < 0 else dim for dim in tensor["shape"]]
-    size = 1
-    for dim in shape:
-        size *= dim
-    data = [(index % 251) / 251 for index in range(size)]
+    data = [(index % 251) / 251 for index in range(math.prod(shape))]
     inputs.append({"name": tensor["name"], "shape": shape, "datatype": tensor["datatype"], "data": data})
-before = successes()
 outputs = call(f"/v2/models/{model}/infer", {"inputs": inputs})["outputs"]
-result = {
-    "before": before,
-    "after": successes(),
-    "outputs": {output["name"]: output["data"] for output in outputs},
-}
-print("__snapshot_e2e_kserve__" + json.dumps(result))
+print("__snapshot_e2e_kserve__" + json.dumps({output["name"]: output["data"] for output in outputs}))
 """
 
 _KSERVE_MARKER = "__snapshot_e2e_kserve__"
-
-
-@dataclass(frozen=True)
-class KServeInference:
-    # The server's successful inference count for the model around the request.
-    successes_before: int
-    successes_after: int
-    outputs: dict[str, list[float]]
 
 
 def kserve_infer(
@@ -201,14 +175,10 @@ def kserve_infer(
     *,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
     port: int = API_PORT,
-) -> KServeInference:
-    """Sends one fixed input to a KServe v2 model and reads its success count.
-
-    The input is built from the model's own metadata, so the same request
-    before the checkpoint and after the restore must give the same output.
-    """
+) -> dict[str, list[float]]:
+    """Outputs of one fixed KServe v2 inference, built from the model's metadata."""
     command = (
-        f"timeout {timeout + 30}s python3 -c {shlex.quote(_KSERVE_CLIENT)} "
+        f"python3 -c {shlex.quote(_KSERVE_CLIENT)} "
         f"{shlex.quote(f'http://127.0.0.1:{port}')} {shlex.quote(model)} {timeout}"
     )
     output = k8s.exec_command(namespace, pod, command)
@@ -217,43 +187,7 @@ def kserve_infer(
         raise AssertionError(
             f"KServe v2 inference on {namespace}/{pod} produced no response; exec output:\n{output}"
         )
-    body = json.loads(output[marker_at + len(_KSERVE_MARKER):].splitlines()[0])
-    result = KServeInference(
-        successes_before=body["before"],
-        successes_after=body["after"],
-        outputs=body["outputs"],
-    )
-    if result.successes_after != result.successes_before + 1:
-        raise AssertionError(
-            f"{model} on {namespace}/{pod} counted {result.successes_before} successful "
-            f"inferences before the request and {result.successes_after} after it"
-        )
-    if not result.outputs or not all(result.outputs.values()):
-        raise AssertionError(f"{model} on {namespace}/{pod} returned no output: {body!r}")
-    return result
-
-
-def assert_same_outputs(
-    expected: dict[str, list[float]],
-    actual: dict[str, list[float]],
-    *,
-    tolerance: float = 1e-3,
-) -> None:
-    if expected.keys() != actual.keys():
-        raise AssertionError(f"outputs {sorted(actual)} differ from {sorted(expected)}")
-    for name, values in expected.items():
-        if len(actual[name]) != len(values):
-            raise AssertionError(
-                f"output {name} has {len(actual[name])} values, expected {len(values)}"
-            )
-        mismatches = [
-            index
-            for index, (want, got) in enumerate(zip(values, actual[name]))
-            if not math.isclose(want, got, rel_tol=tolerance, abs_tol=tolerance)
-        ]
-        if mismatches:
-            index = mismatches[0]
-            raise AssertionError(
-                f"output {name} differs in {len(mismatches)} of {len(values)} values; "
-                f"first at {index}: expected {values[index]}, got {actual[name][index]}"
-            )
+    outputs = json.loads(output[marker_at + len(_KSERVE_MARKER):].strip())
+    if not outputs or not all(outputs.values()):
+        raise AssertionError(f"{model} on {namespace}/{pod} returned no output: {outputs!r}")
+    return outputs

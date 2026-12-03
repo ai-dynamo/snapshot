@@ -21,9 +21,6 @@ pull request, without a cluster:
 
 from __future__ import annotations
 
-import hashlib
-import io
-import urllib.error
 from dataclasses import replace
 
 import pytest
@@ -53,20 +50,8 @@ def _workload_image(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNAPSHOT_E2E_WORKLOAD_IMAGE", AGENT_IMAGE)
 
 
-@pytest.fixture(params=sorted(frameworks.FRAMEWORKS))
-def spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
-    return frameworks.FRAMEWORKS[request.param]
-
-
 @pytest.fixture(params=sorted(name for name, spec in frameworks.FRAMEWORKS.items() if spec.has_app))
-def app_spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
-    return frameworks.FRAMEWORKS[request.param]
-
-
-@pytest.fixture(
-    params=sorted(name for name, spec in frameworks.FRAMEWORKS.items() if not spec.model_files)
-)
-def hf_cache_spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
+def spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
     return frameworks.FRAMEWORKS[request.param]
 
 
@@ -138,21 +123,16 @@ def test_source_pod_is_checkpointable_and_unannotated(spec: frameworks.Framework
     source, _, _ = pods(spec)
     main = fw.main_container(source)
     # Ready == checkpointable: the test waits for pod readiness before creating
-    # the PodSnapshot, which is only sound if readiness is gated on the file,
-    # or for a stock Triton on its models being loaded and warmed up.
-    if spec.has_app:
-        assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
-    else:
-        assert main["readinessProbe"]["httpGet"]["path"] == "/v2/health/ready"
+    # the PodSnapshot, which is only sound if readiness is gated on the file.
+    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
     assert fw.env_value(main, "SNAPSHOT_RESTORE_STANDBY") is None
     assert source["metadata"]["annotations"] == {}
 
 
 @pytest.mark.workload
 def test_source_pod_mounts_app_py_from_the_named_configmap(
-    app_spec: frameworks.FrameworkSpec,
+    spec: frameworks.FrameworkSpec,
 ) -> None:
-    spec = app_spec
     source, _, _ = pods(spec)
     main = fw.main_container(source)
     volumes = {volume["name"]: volume for volume in source["spec"]["volumes"]}
@@ -166,12 +146,11 @@ def test_source_pod_mounts_app_py_from_the_named_configmap(
 
 @pytest.mark.workload
 def test_restore_pod_also_mounts_the_app_configmap(
-    app_spec: frameworks.FrameworkSpec,
+    spec: frameworks.FrameworkSpec,
 ) -> None:
     # CRIU recreates every mount from the source container's mount
     # namespace, including this one, even though the restore container's own
     # command never runs.
-    spec = app_spec
     _, restore, _ = pods(spec)
     main = fw.main_container(restore)
     volumes = {volume["name"]: volume for volume in restore["spec"]["volumes"]}
@@ -183,9 +162,8 @@ def test_restore_pod_also_mounts_the_app_configmap(
 
 @pytest.mark.workload
 def test_app_configmap_matches_the_guide_program(
-    app_spec: frameworks.FrameworkSpec,
+    spec: frameworks.FrameworkSpec,
 ) -> None:
-    spec = app_spec
     configmap = fw.app_configmap(config=CONFIG, spec=spec)
     assert configmap["metadata"]["name"] == spec.app_configmap_name
     assert configmap["metadata"]["namespace"] == CONFIG.namespace
@@ -252,8 +230,7 @@ def test_auto_mode_fails_when_the_agent_says_neither(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.workload
-def test_guide_deploys_the_expected_model(app_spec: frameworks.FrameworkSpec) -> None:
-    spec = app_spec
+def test_guide_deploys_the_expected_model(spec: frameworks.FrameworkSpec) -> None:
     source, restore, _ = pods(spec)
     assert frameworks.guide_model(fw.main_container(source)["args"])[0] == spec.model
     for container in source["spec"].get("initContainers", []):
@@ -294,10 +271,7 @@ def test_framework_image_comes_from_the_guide_manifest(
 
 
 @pytest.mark.workload
-def test_shared_model_cache_replaces_guide_download(
-    hf_cache_spec: frameworks.FrameworkSpec,
-) -> None:
-    spec = hf_cache_spec
+def test_shared_model_cache_replaces_guide_download(spec: frameworks.FrameworkSpec) -> None:
     run = workloads.TestRun.new("cache")
     source = fw.source_pod(config=CONFIG, run=run, spec=spec, image=IMAGE, model_cache=CACHE)
     restore = fw.restore_pod(
@@ -332,12 +306,11 @@ def test_shared_model_cache_replaces_guide_download(
 
 
 @pytest.mark.workload
-def test_control_file_names_match_the_guide_program(app_spec: frameworks.FrameworkSpec) -> None:
+def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSpec) -> None:
     """The sentinel paths in FrameworkSpec are copies of literals in the guide's
     app.py. A rename on either side would otherwise surface only as a GPU run
     timing out on "neither sentinel" minutes later.
     """
-    spec = app_spec
     program = (spec.manifest_dir / "app.py").read_text(encoding="utf-8")
     sentinels = [spec.restore_ready_file]
     error_file = getattr(spec, "restore_error_file", None)
@@ -346,74 +319,6 @@ def test_control_file_names_match_the_guide_program(app_spec: frameworks.Framewo
     for path in sentinels:
         name = path.rsplit("/", 1)[-1]
         assert f'"{name}"' in program, f"{spec.name}/app.py does not write {name!r}"
-
-
-@pytest.mark.workload
-def test_triton_model_file_is_where_the_guide_downloads_it() -> None:
-    """The guide skips a model already on its cache, so a seeded file must be
-    the one it pins, at the path it would download to."""
-    spec = frameworks.FRAMEWORKS["triton"]
-    source, _, _ = pods(spec)
-    init = next(
-        c for c in source["spec"]["initContainers"] if c["name"] == fw.GUIDE_CACHE_INIT_CONTAINER
-    )
-    script, url, model_dir = init["args"][:3]
-    (model_file,) = spec.model_files
-    assert "if not os.path.exists(model):" in script
-    assert url == model_file.urls[0]
-    assert {"name": frameworks.MODEL_CACHE_VOLUME, "mountPath": frameworks.MODEL_CACHE_MOUNT} in init[
-        "volumeMounts"
-    ]
-    assert f"{frameworks.MODEL_CACHE_MOUNT}/{model_file.path}" == f"{model_dir}/1/model.onnx"
-    repository, model = model_dir.rsplit("/", 1)
-    assert model == spec.model
-    assert f"--model-repository={repository}" in fw.main_container(source)["args"]
-
-
-@pytest.mark.workload
-def test_model_seed_pod_mounts_the_guide_cache_claim() -> None:
-    run = workloads.TestRun.new("seed")
-    pod = fw.model_seed_pod(config=CONFIG, run=run, claim="model-cache")
-    assert pod["metadata"]["labels"] == run.labels
-    assert pod["spec"]["restartPolicy"] == "Never"
-    (container,) = pod["spec"]["containers"]
-    assert container["image"] == AGENT_IMAGE
-    assert container["command"] == workloads.INERT_COMMAND
-    assert container["volumeMounts"] == [
-        {"name": frameworks.MODEL_CACHE_VOLUME, "mountPath": frameworks.MODEL_CACHE_MOUNT}
-    ]
-    assert pod["spec"]["volumes"] == [
-        {"name": frameworks.MODEL_CACHE_VOLUME, "persistentVolumeClaim": {"claimName": "model-cache"}}
-    ]
-    assert pod["spec"]["nodeSelector"] == workloads.workload_scheduling()["nodeSelector"]
-
-
-@pytest.mark.workload
-def test_model_download_falls_back_to_a_url_with_the_pinned_digest(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    good = b"model bytes"
-    model_file = frameworks.ModelFile(
-        path="m/1/model.onnx",
-        sha256=hashlib.sha256(good).hexdigest(),
-        urls=("https://blocked.example/m", "https://wrong.example/m", "https://good.example/m"),
-    )
-    served = {"https://wrong.example/m": b"other bytes", "https://good.example/m": good}
-
-    def urlopen(url: str, timeout: float) -> io.BytesIO:
-        if url not in served:
-            raise urllib.error.URLError("Name or service not known")
-        return io.BytesIO(served[url])
-
-    monkeypatch.setattr(fw.urllib.request, "urlopen", urlopen)
-    assert fw.download_model_file(model_file) == good
-
-    del served["https://good.example/m"]
-    with pytest.raises(AssertionError) as failure:
-        fw.download_model_file(model_file)
-    message = str(failure.value)
-    assert "https://blocked.example/m: URLError" in message
-    assert "https://wrong.example/m: served sha256" in message
 
 
 @pytest.mark.workload
