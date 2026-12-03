@@ -185,8 +185,11 @@ The owner must not delete or replace a source until the group's capture has
 ended, Ready or Failed, and group restore Pods must carry the group restore
 startup probe, which never expires in practice. Placement stays with the owner,
 which keeps a group whose members share GPU memory across nodes within one
-fabric domain. Restore admission refuses members that shared GPU memory unless
-each set of members linked by that memory is on GPUs ready in one NVLink clique.
+fabric domain and gives the Pods that share it one IMEX channel. Restore
+admission refuses members that shared GPU memory unless
+each set of members linked by that memory is on GPUs ready in one NVLink clique,
+and members that shared a multicast object unless their GPUs also have a
+multicast clique in common.
 A restore Pod replaced before its group forms simply joins the group, and
 Snapshot bounds formation once the group holds a node. Once the group has
 formed, its members are fixed and each serves only that attempt; if it fails,
@@ -228,7 +231,7 @@ Redis-compatible server.
 
 | Risk or limitation | Mitigation or decision |
 | --- | --- |
-| Every restore keeps the original group size and GPU count per member, and a group whose members share GPU memory across nodes must restore within one fabric domain. | Admission checks the group size and each member's compatibility before CRIU. It also refuses members that shared GPU memory at capture unless each set of members linked by that memory is on GPUs ready in one NVLink clique of one cluster. This catches placement mistakes, but it does not promise that every later import succeeds, for example in a restore Pod without the fabric access that [Dependencies](#dependencies) lists. |
+| Every restore keeps the original group size and GPU count per member, and a group whose members share GPU memory across nodes must restore within one fabric domain. | Admission checks the group size and each member's compatibility before CRIU. It also refuses members that shared GPU memory at capture unless each set of members linked by that memory is on GPUs ready in one NVLink clique of one cluster, and members that shared a multicast object unless their GPUs also have a multicast clique in common. This catches placement mistakes, but it does not promise that every later import succeeds, for example between restore Pods on different IMEX channels, which Snapshot does not check ([Dependencies](#dependencies)). |
 | Capture is not atomic: each source ends at its own dump, and a failure after the commit terminates every member that has started. Release is not atomic either, since a member can fail before its release while its peers are already released. | Admission catches every condition that can be checked without side effects, every member records when it started, and member results report partial outcomes truthfully, so the owner can retire the group and retry with a new attempt. |
 | Snapshot does not freeze restored processes until release, because CUDA, cuInterpose, and library threads do the reconstruction inside them, so an application thread that runs early could observe a half-rebuilt state. | Release relies on the existing workload contract, which this SNEP extends to every thread that could touch shared memory, communicators, or preserved connections; an integration satisfies it only by holding every such thread until release, which a wrapper that gates only the main loop does not, and an enforced hold is left to future work. |
 | Between CRIU restore and CUDA unlock, a thread that calls CUDA blocks on the lock, which is not a recommended use of CUDA Checkpoint, and a failure in that window could leave such a thread stuck. | The locked window involves no coordination and lasts as long as for a single Pod, failing a restore terminates every restored process, and qualification measures both restore windows and injects failures into each. |
@@ -583,7 +586,8 @@ and container identity, and whether the Pod has opted into
 cuInterpose as SNEP-295 defines, to the admission exchange, while the
 relays run a first round that inspects every process and gathers the records to
 the leader for a global validation. The leader also publishes which ranks
-share FABRIC memory. Every agent then posts to the `admitted`
+share FABRIC memory, and which of them share a multicast object. Every agent
+then posts to the `admitted`
 barrier once its own checks pass, and the agent of the leader's Pod posts only
 after the leader has accepted the topology, so the barrier completes, and the
 attempt commits, only when every member and the leader have accepted. Admission
@@ -606,7 +610,8 @@ whose teardown is collective. Two more rounds then inspect again and move the
 shims into their checkpointing phase, the second giving each FABRIC import of
 unknown kind the kind of its creator. The leader revalidates a
 topology that now contains only application-owned shared memory, and fails the
-attempt if a rank gained a FABRIC peer since admission. Three more rounds then
+attempt if a rank gained a FABRIC peer, or a multicast object with one, since
+admission. Three more rounds then
 run the destructive cuInterpose phases. Finally,
 every agent locks and checkpoints CUDA and passes a `net-freeze` barrier, which
 guarantees that no member's network is frozen while a peer still has a
@@ -626,7 +631,8 @@ artifact records the capture ID, which is the `PodGroupSnapshot`'s UID, its own 
 members with their Pod UIDs, containers, and Pod IPs, which is what a restore
 later uses to check that all members come from the same capture and to build
 the IP map. It also records the ranks of the members that its Pod shared FABRIC
-memory with, as the leader published them, for restore admission.
+memory with, and those of them that it shared a multicast object with, as the
+leader published them, for restore admission.
 
 ![Group checkpoint](diagrams/checkpoint.svg)
 
@@ -876,7 +882,13 @@ member table in its own artifact and the new IPs, together with the assurance
 that all members restore the same capture. Members that shared FABRIC memory,
 directly or through others, must also land on GPUs that are all ready in one
 NVLink clique of one cluster, while separate sets of members, which share no
-memory directly or through others, may use other cliques. Otherwise the attempt
+memory directly or through others, may use other cliques. That clique is a
+GPU's legacy clique ID, which says nothing of multicast. So within such a set,
+the GPUs of the members that shared a multicast object, directly or through
+others, must also have a `Multicast Pointer` clique in common. The agent reads
+each GPU's cliques by type from `nvidia-smi`'s `fabric.cliques.entries`. An
+`nvidia-smi` older than v615 does not report them, and those members then pass
+on the legacy clique ID alone, which the agent logs. Otherwise the attempt
 ends as `Refused` before CRIU. This catches placement mistakes, but it does not
 promise that every later import succeeds.
 
@@ -1011,12 +1023,16 @@ since a round costs well under a millisecond.
 
 A capture's inspection also publishes which members share FABRIC memory. After
 it validates the topology and before it inserts `DONE`, the leader inserts
-`inspect.fabric-peers`. It maps each relay rank to the sorted ranks whose
-processes import what its own processes created, or the other way round. Each
+`inspect.fabric-peers`. It maps each relay rank to `{peers, multicast}`.
+`peers` are the sorted ranks whose processes import what its own processes
+created, or the other way round, and `multicast` are those of them with which
+it shares a multicast object, as the creator's kind tells. Each
 agent that runs a relay records its own rank's entry in its artifact as
-`fabricPeers`, which restore admission checks. Processes keep running until
+`fabricPeers` and `multicastPeers`, which restore admission checks. Processes
+keep running until
 preparation, so after `BEGIN_CHECKPOINT` the leader fails the attempt if a rank
-gained a peer that the inspection did not publish.
+gained a peer, or a multicast object with a published peer, that the inspection
+did not publish.
 
 A round has no timeout of its own. SNEP-295's per-process timeouts bound each
 relay's work in a step, by default an hour to save or load allocations and 10
@@ -1744,7 +1760,7 @@ remain a compatible addition.
 | `PodGroupSnapshot` status | Adds `boundGroupContentRef` and the counters `checkpointedMembers` and `totalMembers`; each member's entry keeps the source Pod that admission checked, its child `PodSnapshot` and progress, while the binding of its content lives only in the group content | The request reports progress and the outcome; the record holds the captured set |
 | `PodGroupRestore` | Created only by the operator, at a group's first Pod, named after its snapshot and a hash of the snapshot's UID and the group key, with no owner reference; labeled with its group labels and `nvidia.com/podgroupsnapshot`; an immutable spec with the snapshot, a `matchLabels` selector holding the group key, the formation timeout and the restore deadline; a status that records every Pod that matched, with its validated container mapping, a `Formed` condition that says why the group waits, and, written once at formation, the group content and each member's Pod and mapping; deleted by the operator once none of the Pods it recorded exists | One attempt per group, with no request from the owner, that makes the group's formation visible and bounded |
 | `PodSnapshot` and `PodSnapshotContent` | An optional, immutable `spec.podGroup` (`name`, `uid`, `memberID`) names the group content a member belongs to, set by the group controller and copied unchanged into the content; group-owned children also carry an owner reference, take their settings from the member's template and the group's metadata, pin the Pod UID the group controller checked, and cannot be restored on their own: the agent's standalone preflight refuses them with `RestoreIncompatible`, whatever its settings, and agents that predate groups can't enforce this, so standalone restore of a member is unsupported on them; the agent sets a new `Started` condition on a member's `PodSnapshotContent` before its first irreversible step | The agent checks membership against the group content and reads the attempt's live context from the request, each member keeps its own settings, and the operator learns which sources Snapshot changed |
-| Artifact manifest | Adds an optional `podGroup` section with the capture ID, the member's own ID, the ordered member table of Pod UIDs, containers, and Pod IPs, and the ranks of the members that the Pod shared FABRIC memory with | Restore admission checks that all members come from one capture, builds the IP map from the artifacts, and checks that members that shared FABRIC memory land in one NVLink clique |
+| Artifact manifest | Adds an optional `podGroup` section with the capture ID, the member's own ID, the ordered member table of Pod UIDs, containers, and Pod IPs, the ranks of the members that the Pod shared FABRIC memory with (`fabricPeers`), and those of them that it shared a multicast object with (`multicastPeers`) | Restore admission checks that all members come from one capture, builds the IP map from the artifacts, and checks that members that shared FABRIC memory land in one NVLink clique, and those that shared a multicast object in a common multicast clique |
 | Restore Pod contract | New annotations, set at creation through `podcontract.BuildGroupTarget`: `nvidia.com/restore-from-group`, `nvidia.com/restore-group-labels` and `nvidia.com/restore-member-label`, each Pod's group key and member ID coming from its own labels; the existing `nvidia.com/restore-container-map`, per Pod, only when the destination's name differs, and with one pair, since a member has exactly one destination; the group restore startup probe, with the largest failure threshold the API accepts, and the control volume, which the operator checks on the live Pod before it claims it; an IPv4 primary Pod IP; new annotation `nvidia.com/restore-group-uid: <PodGroupRestore UID>`, written only by the operator in a conditional patch when it claims the Pod; the destination's own command must be inert, as for a standalone restore; the NRI plugin recognizes the Pod by `restore-from-group` and resolves its destination from the map, or through the member label and the group content, without waiting for the claim | One template for every replica, identity from labels the workload controller already sets, and one attempt per Pod, never inherited through a reused name |
 | `restore-complete` file | Adds an `attempt` key holding the `PodGroupRestore` UID next to `pid`, keeping the existing format | Lets a restarted agent prove release for this attempt |
 | Restore Pod conditions | New condition `nvidia.com/RestoreStarted`, set to True before the agent starts restoring into the Pod, its first irreversible step, under a field manager of its own; ending an unreleased destination of a failed attempt restores nothing and does not set it; and never removed or relabelled; new condition `nvidia.com/GroupRestoreFailed`, set to True with the group's reason when a member fails for one, in the same apply as `nvidia.com/Restored`, under the agent's field manager; every such write is a server-side apply that carries the Pod's UID and the `resourceVersion` the agent read; `nvidia.com/Restored` keeps its public reasons and gains only `GroupPending`, a wait reason that `ClassifyRestoreOutcome` reads as `Pending`, as it now reads `SnapshotPending` and `ContentPending` | Restart safety, an exact `startedAt`, and the group's reasons, with waits classified as `Pending` rather than `Unknown` |
@@ -1946,10 +1962,19 @@ after alpha.
 - For GPU memory shared through FABRIC handles, CUDA user-mode driver
   (`libcuda.so`) 620.58 or newer in every process that imports such a handle,
   since an older one does not recreate the import's fabric event after a native
-  CUDA restore, and, across nodes, fabric-domain access for restore Pods, for
-  example through an IMEX channel granted by a ComputeDomain. Validation used
+  CUDA restore. Validation used
   libcuda 620.70.06 from the public `cuda-compat` package inside the
   containers, over unchanged 580 node drivers.
+- For that memory, one IMEX channel for the Pods that share it, directly or
+  through others, at capture and at restore alike, for example through a
+  ComputeDomain channel claim. CUDA shares FABRIC memory only between processes
+  that use the same channel, and the driver uses the lowest-numbered channel
+  that a process can access, so each Pod gets one channel. Snapshot does not
+  check channels at admission: with different channels, CUDA refuses the
+  import, and the restore fails.
+- For the multicast clique check at restore admission, an `nvidia-smi` of v615
+  or newer on the restore nodes, which reports a GPU's cliques by type. With an
+  older one, admission checks the legacy clique ID alone.
 - A CRIU build with the inet-socket update hook, which is currently available
   only on CRIU's development branch, so the agent must pin the commit it builds.
 - For TCP connections kept between members, cgroup v2 and BPF cgroup links on
@@ -2949,8 +2974,8 @@ type PodGroupRestoreList struct {
 ```
 
 Each artifact's manifest gains an optional section, identical across the
-members of one capture except for `MemberID` and `FabricPeers`, and standalone
-artifacts omit it.
+members of one capture except for `MemberID`, `FabricPeers` and
+`MulticastPeers`, and standalone artifacts omit it.
 
 ```go
 package types
@@ -2975,6 +3000,11 @@ type PodGroupManifest struct {
 	// over NVLink with this member's, in either direction. A restore checks
 	// that their GPUs and this member's are all in one NVLink clique.
 	FabricPeers []int `yaml:"fabricPeers,omitempty"`
+	// MulticastPeers are those of FabricPeers whose Pods shared a multicast
+	// object with this member's. A restore checks that their GPUs and this
+	// member's also have a multicast clique in common. An artifact without
+	// them shared no multicast object.
+	MulticastPeers []int `yaml:"multicastPeers,omitempty"`
 }
 
 type PodGroupManifestMember struct {
