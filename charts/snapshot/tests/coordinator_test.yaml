@@ -1066,26 +1066,16 @@ tests:
           path: spec.template.spec.containers[0].args
           content: "--max-library-value-bytes=4096"
 
-  - it: checks the default library value limit when the value is unset
+  - it: leaves the library value limit to the coordinator when it is unset
     template: templates/coordinator-daemonset.yaml
     set:
       podGroups.enabled: true
       coordinator.maxValueBytes: 2048
       coordinator.maxLibraryValueBytes: null
     asserts:
-      - failedTemplate:
-          errorMessage: "coordinator.maxLibraryValueBytes (4096) must not exceed coordinator.maxValueBytes (2048)"
-
-  - it: accepts the default session value limit when the value is unset
-    template: templates/coordinator-daemonset.yaml
-    set:
-      podGroups.enabled: true
-      coordinator.maxValueBytes: null
-      coordinator.maxLibraryValueBytes: 8192
-    asserts:
       - contains:
           path: spec.template.spec.containers[0].args
-          content: "--max-value-bytes=0"
+          content: "--max-library-value-bytes=0"
 
   # The schema.
 

@@ -477,10 +477,10 @@ true
 {{- if eq (int64 $c.port) (int64 $c.healthPort) -}}
 {{- fail (printf "coordinator.port and coordinator.healthPort are both %d: the coordinator needs two ports" (int64 $c.port)) -}}
 {{- end -}}
-{{- /* A null value renders as zero, which the coordinator treats as its default. */ -}}
-{{- $maxLibraryValueBytes := int64 (default 4096 $c.maxLibraryValueBytes) -}}
-{{- $maxValueBytes := int64 (default 33488896 $c.maxValueBytes) -}}
-{{- if gt $maxLibraryValueBytes $maxValueBytes -}}
+{{- /* The coordinator applies its defaults and validates the limits when either flag is zero. */ -}}
+{{- $maxLibraryValueBytes := int64 $c.maxLibraryValueBytes -}}
+{{- $maxValueBytes := int64 $c.maxValueBytes -}}
+{{- if and $maxLibraryValueBytes $maxValueBytes (gt $maxLibraryValueBytes $maxValueBytes) -}}
 {{- fail (printf "coordinator.maxLibraryValueBytes (%d) must not exceed coordinator.maxValueBytes (%d)" $maxLibraryValueBytes $maxValueBytes) -}}
 {{- end -}}
 {{- if and $tls.trust.configMapName $tls.trust.secretName -}}
