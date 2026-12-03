@@ -234,6 +234,7 @@ Redis-compatible server.
 | Between CRIU restore and CUDA unlock, a thread that calls CUDA blocks on the lock, which is not a recommended use of CUDA Checkpoint, and a failure in that window could leave such a thread stuck. | The locked window involves no coordination and lasts as long as for a single Pod, failing a restore terminates every restored process, and qualification measures both restore windows and injects failures into each. |
 | The agent's holds at capture and at restore pause the traffic of preserved connections while retransmission and user timeouts keep running for sockets with unsent or unacknowledged data, so a long dump or a slow peer can break them ([snapshot#577](https://github.com/ai-dynamo/snapshot/issues/577)). | A capture takes its hold only after `net-freeze`, and a restore lifts its hold as soon as every member has restored its sockets. Keepalive is off under both holds: a capture turns it off on the source's sockets and writes it back into the dumped images, and a restore turns it back on only once every member has restored its sockets. Qualification measures the whole interruption, including staggered dumps, to document the supported limits. |
 | The holds are eBPF programs on a container's cgroup, so every group capture, and every restore that keeps connections, needs cgroup v2 and BPF cgroup links on its node, and a capture's hold lasts only as long as its agent. | Admission installs and lifts a hold that drops nothing, so a node that cannot hold refuses the attempt before anything changes. An agent that dies takes the capture holds of its node with it, and every member it was capturing has started, so it fails and its source is terminated, as after any agent restart. No hold is pinned and none is a firewall rule, so nothing is left to clean up. |
+| A restore tells the members apart by their Pod IPs alone, and a `hostNetwork` member's IP is its node's. | A group that keeps its TCP connections refuses two members with one IP at admission, at capture and at restore, so it has at most one `hostNetwork` member on a node. A connection is kept only between members' Pod IPs: one from another address of a node, such as a bridge's, comes back closed, and one to anything else at a member's IP is kept and then reset. A `hostNetwork` member's listening ports must be free on the restore Pod's node. [Cross-Pod TCP connections](#cross-pod-tcp-connections) gives the details. Telling two members on one IP apart needs an identity beyond the IP in an artifact's member table, which is left to later work, and `hostNetwork` members have run on a kind cluster only (#1328). |
 | At capture, a member's hold covers its container's IP traffic only from the `net-freeze` barrier on, and never covers RDMA, shared volumes, or external services, while dumps finish at different times. | Members must stop such traffic before reporting `ready-for-snapshot`, as the workload contract requires, and libraries tear down RDMA transports before the dump, which for NCCL means the application calling NCCL Checkpoint's prepare until CUDA's prepare phase does it. |
 | Sessions live only as long as the coordinator that holds them, so an attempt in flight ends if the coordinator that hosts its session restarts. | Each session lives in the coordinator on the node of the attempt's rank-0 member, which the attempt depends on anyway, since a restarted agent fails its own member; losing it is fail-stop and reported as `CoordinatorLost`, sessions on other nodes are unaffected, and a broken connection that reconnects does not fail an attempt. Every session pattern is safe to repeat, so replicating sessions later changes only the coordinator. |
 | Sessions hosted on the same node share the coordinator's memory, so a session's reservation caps how many attempts a node hosts at once. Every client the coordinator admits is an agent, and agents are one trust domain: in the coordinator's shared NATS account, a compromised agent can reach another attempt's buckets, for example through the reply subject of a request, which its permissions don't cover. | Each attempt reserves its data when its session is created and can't write past it, so records forged through a workload's relay fail only that workload's attempt, and an attempt that doesn't fit waits in admission. Control keys live outside the data reservations, so every session can still end, and each bucket bounds how many watches its members open. A compromised agent gains nothing it lacks already, since the agent's ServiceAccount can patch any Pod, and the token review keeps everything that isn't an agent out. Beta revisits one NATS account per attempt to isolate agents from each other, while a ValidatingAdmissionPolicy that lets the agent change only Pods' metadata and status narrows what a compromised agent can do. |
@@ -587,8 +588,9 @@ barrier once its own checks pass, and the agent of the leader's Pod posts only
 after the leader has accepted the topology, so the barrier completes, and the
 attempt commits, only when every member and the leader have accepted. Admission
 therefore changes nothing in any workload: a mismatch, an invalid sharing
-topology, a Pod IP that is not IPv4, or a source container whose cgroup cannot
-be held ends the attempt as `Refused`, and a
+topology, a Pod IP that is not IPv4, a source container whose cgroup cannot
+be held, or two members with one IP in a capture that keeps TCP connections
+ends the attempt as `Refused`, and a
 member that never becomes ready ends it at its deadline as `DeadlineExceeded`,
 in both cases with every source as Snapshot found it.
 
@@ -879,11 +881,11 @@ ends as `Refused` before CRIU. This catches placement mistakes, but it does not
 promise that every later import succeeds.
 
 For a capture that kept its established TCP connections, each agent also
-checks before the barrier that it can hold them: a hold can be installed on its
-restore container's cgroup, and the capture's `manageCgroupsMode` puts the
-restored processes into that cgroup
-([Cross-Pod TCP connections](#cross-pod-tcp-connections)). Otherwise the
-attempt ends as `Refused`.
+checks before the barrier that it can keep them: a hold can be installed on its
+restore container's cgroup, the capture's `manageCgroupsMode` puts the
+restored processes into that cgroup, and no two members have one IP, now or at
+capture ([Cross-Pod TCP connections](#cross-pod-tcp-connections)). Otherwise
+the attempt ends as `Refused`.
 
 Each agent then posts to the `admitted` barrier once its own checks pass. When
 the barrier completes, the attempt commits, and each agent records the
@@ -1182,6 +1184,34 @@ not remove it, which is why qualification measures the whole interruption,
 including staggered dumps, and documents the supported limits. Connections
 through Service virtual IPs and to peers outside the group are still reset, and
 the mechanism is limited to IPv4.
+
+A restore tells the members apart by their Pod IPs alone, and it keeps a
+connection only when it moves both of its addresses, that is, when both were
+members' Pod IPs at capture. A `hostNetwork` member takes part with its node's
+IP. Both holds are on a container's cgroup and CRIU's lock is skipped, so
+nothing of such a member is in its node's firewall, and a group keeps the TCP
+connections of `hostNetwork` members on different nodes, also when their Pods
+come back on each other's nodes. Two members that share an IP cannot be told
+apart, so a group that keeps its connections refuses them at admission, at
+capture and at restore, which leaves such a group at most one `hostNetwork`
+member on a node. A group that keeps no connection is not checked. A connection
+from another address of a Pod or of a node comes back closed on both ends, as
+one to outside the group does. Many networks give a node such an address, a
+bridge's or a tunnel's, to reach its own Pods, so a connection that a
+`hostNetwork` member opens to a member on the Pod network is often not kept.
+Where the network rewrites an address between two members, one end keeps the
+connection and the other does not, and it ends with a reset, as a connection
+through a Service's virtual IP does. Because the match is by address, a
+connection to anything else at a member's IP is kept too: another container of
+its Pod or, for a `hostNetwork` member, anything on its node. It comes back
+connected to the member's new IP, where nothing has its other end, and ends
+with a reset once the hold is lifted. A `hostNetwork` member also listens on
+its node's ports, so every port it listened on must be free on the restore
+Pod's node, and a socket bound to another address of its node restores only on
+that node. Either one fails the restore after the commit, with CRIU's message.
+The agent's process scans, which turn keepalive off and back on, visit the
+container's cgroup and not its network namespace, which for a `hostNetwork` Pod
+is the node's.
 
 ### Failure handling and recovery
 
