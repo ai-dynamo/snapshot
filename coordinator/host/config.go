@@ -49,6 +49,9 @@ type Config struct {
 	// Log receives what the coordinator logs, its manager included. Only
 	// waiting-barrier logs name barriers. No log includes a key, value, or token.
 	Log logr.Logger
+
+	// skipNameValidation lets tests run more than one manager in a process.
+	skipNameValidation bool
 }
 
 // validate reports a missing or malformed field of cfg. server.New checks the

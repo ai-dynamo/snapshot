@@ -148,15 +148,11 @@ func newManager(cfg Config) (manager.Manager, error) {
 		return nil, fmt.Errorf("register the API's kinds: %w", err)
 	}
 	mgr, err := manager.New(cfg.RESTConfig, manager.Options{
-		Scheme:  scheme,
-		Logger:  cfg.Log,
-		Cache:   cache.Options{ReaderFailOnMissingInformer: true},
-		Metrics: metricsserver.Options{BindAddress: "0"},
-		// controller-runtime refuses a controller name already used in the
-		// process, so that two controllers never report the same metrics. A
-		// coordinator's process runs one manager, which serves no metrics, and
-		// tests run Run more than once in a process.
-		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+		Scheme:     scheme,
+		Logger:     cfg.Log,
+		Cache:      cache.Options{ReaderFailOnMissingInformer: true},
+		Metrics:    metricsserver.Options{BindAddress: "0"},
+		Controller: config.Controller{SkipNameValidation: ptr.To(cfg.skipNameValidation)},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create the manager: %w", err)
