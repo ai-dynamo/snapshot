@@ -43,7 +43,8 @@ commit-level history for each release is on its
   `user-namespace` check, which the compatibility bypass does not waive.
   `podcontract.Build` now creates the control volume with `medium: Memory`, to
   keep the file off the node's disk. Set it on a control volume that you write
-  yourself. See
+  yourself: the agent emits a `ControlVolumeOnDisk` warning event without it.
+  See
   [The Restore Pod's Environment](docs/reference/workload-contract.md#the-restore-pods-environment).
 
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint

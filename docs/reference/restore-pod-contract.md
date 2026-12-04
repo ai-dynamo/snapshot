@@ -131,7 +131,8 @@ does for Secret volumes. The volume holds
 [`restore-environment`](workload-contract.md#the-restore-pods-environment),
 which can contain Secret values, and a volume in memory keeps them off the
 node's disk. The builder does not change a control volume that the Pod already
-has. Set `medium: Memory` on a control volume that you write yourself. The
+has. Set `medium: Memory` on a control volume that you write yourself. Without
+it, the agent emits a `ControlVolumeOnDisk` warning event on the Pod. The
 restore proxy binary in the volume, about 10 MB for each destination container,
 counts against the memory limit of the agent, which writes it.
 
