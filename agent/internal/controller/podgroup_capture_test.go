@@ -454,6 +454,80 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 	}
 }
 
+// TestGroupCheckpointRetriesAStopWhenReadingTheSourceFails covers both callers
+// of the bounded stop. A failed read has the same budget as a failed CRI call.
+func TestGroupCheckpointRetriesAStopWhenReadingTheSourceFails(t *testing.T) {
+	for _, interrupted := range []bool{false, true} {
+		for _, readFailures := range []int{1, containerStopAttempts} {
+			t.Run(fmt.Sprintf("interrupted=%t/readFailures=%d", interrupted, readFailures), func(t *testing.T) {
+				g := newCaptureGroup()
+				content, pod := g.contents[0], g.pods[0]
+				id := pod.Status.ContainerStatuses[0].ContainerID
+				var srv *coordinatortest.Coordinator
+				if interrupted {
+					content.Status.StartedContainerID = id
+					meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+						Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue,
+						Reason: "CheckpointStarted",
+					})
+				} else {
+					srv = ensureSession(t, captureGroupUID, captureMemberIDs)
+				}
+				stopping := false
+				reads := 0
+				intercept := &interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch,
+					key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Pod); ok && key == client.ObjectKeyFromObject(pod) {
+						if stopping {
+							reads++
+							if reads <= readFailures {
+								return errors.New("source Pod read failed")
+							}
+						}
+						if interrupted {
+							stopping = true
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}}
+				wantReason, wantMessage := reasonCheckpointInterrupted, "already recorded Started"
+				if !interrupted {
+					wantReason = classifyCaptureFailure(errors.New("dump failed")).reason
+					wantMessage = "dump failed"
+				}
+				w, _ := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+					if err := params.RecordMemberStarted(ctx); err != nil {
+						return nil, err
+					}
+					stopping = true
+					return nil, errors.New("dump failed")
+				}, intercept)
+				stopped := recordContainerStops(w, 0)
+
+				require.NoError(t, w.reconcileCapture(within(t), content.Name))
+
+				failed := condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, wantReason, failed.Reason)
+				wantEvent := reasonSourcePodTerminated
+				if readFailures == containerStopAttempts {
+					assert.Empty(t, stopped())
+					assert.Equal(t, containerStopAttempts, reads)
+					wantEvent = reasonSourcePodTerminationFailed
+					if interrupted {
+						wantMessage = "may still be suspended"
+					}
+				} else {
+					assert.Equal(t, []string{id}, stopped())
+					assert.Equal(t, readFailures+1, reads)
+				}
+				assert.Contains(t, failed.Message, wantMessage)
+				assert.Len(t, eventsForReason(w.clientset.(*k8sfake.Clientset), wantEvent), 1)
+			})
+		}
+	}
+}
+
 func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)

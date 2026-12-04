@@ -29,6 +29,13 @@ const (
 // stopContainer retries a CRI stop of the recorded container within one
 // budget. The runtime treats a container already gone as stopped.
 func (w *NodeController) stopContainer(ctx context.Context, id string) error {
+	return retryContainerStop(ctx, func(ctx context.Context) error {
+		return w.runtime.TerminateContainer(ctx, id)
+	})
+}
+
+// retryContainerStop gives verification and termination one shared time budget.
+func retryContainerStop(ctx context.Context, stop func(context.Context) error) error {
 	ctx, cancel := context.WithTimeout(ctx, containerStopTimeout)
 	defer cancel()
 	var lastErr error
@@ -37,7 +44,7 @@ func (w *NodeController) stopContainer(ctx context.Context, id string) error {
 		Factor:   2,
 		Steps:    containerStopAttempts,
 	}, func(ctx context.Context) (bool, error) {
-		lastErr = w.runtime.TerminateContainer(ctx, id)
+		lastErr = stop(ctx)
 		return lastErr == nil, nil
 	})
 	if lastErr != nil {

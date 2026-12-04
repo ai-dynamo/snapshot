@@ -248,29 +248,34 @@ func (w *NodeController) stopRecordedSource(ctx context.Context, content *snapsh
 	if err != nil {
 		return false, err
 	}
-	live := &corev1.Pod{}
 	key := client.ObjectKeyFromObject(pod)
-	if err := w.client.Get(ctx, key, live); err != nil {
-		if apierrors.IsNotFound(err) {
-			return false, nil
+	var stopped bool
+	err = retryContainerStop(ctx, func(ctx context.Context) error {
+		live := &corev1.Pod{}
+		if err := w.client.Get(ctx, key, live); err != nil {
+			if apierrors.IsNotFound(err) {
+				return nil
+			}
+			return fmt.Errorf("read source Pod %s before stopping its container: %w", key, err)
 		}
-		return false, fmt.Errorf("read source Pod %s before stopping its container: %w", key, err)
-	}
-	if live.UID != pod.UID || live.Spec.NodeName != w.config.NodeName {
-		return false, nil
-	}
-	target := containerStatus(live, name)
-	if target == nil {
-		return false, nil
-	}
-	last := target.LastTerminationState.Terminated
-	if id != target.ContainerID && (last == nil || id != last.ContainerID) {
-		return false, nil
-	}
-	if err := w.stopContainer(ctx, id); err != nil {
-		return false, err
-	}
-	return true, nil
+		if live.UID != pod.UID || live.Spec.NodeName != w.config.NodeName {
+			return nil
+		}
+		target := containerStatus(live, name)
+		if target == nil {
+			return nil
+		}
+		last := target.LastTerminationState.Terminated
+		if id != target.ContainerID && (last == nil || id != last.ContainerID) {
+			return nil
+		}
+		if err := w.runtime.TerminateContainer(ctx, id); err != nil {
+			return err
+		}
+		stopped = true
+		return nil
+	})
+	return stopped, err
 }
 
 // contentStarted reports whether a member's PodSnapshotContent records that

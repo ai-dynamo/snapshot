@@ -382,13 +382,14 @@ func (w *NodeController) runCheckpoint(
 		// Only an attempt that suspended the workload has one to recover, and a
 		// source recovery could not put back has nothing left to capture.
 		retryWillFollow := wantRetry
-		if attempt.suspendedSource {
+		if attempt.sourceEnded {
+			sourceLive = false
+		} else if attempt.suspendedSource {
 			retryWillFollow = w.recoverSourceAfterFailedDump(ctx, logger, pod, containerPID, attempt.suspended, wantRetry)
 			sourceLive = retryWillFollow
 		}
 		if !retryWillFollow {
-			// A retry can have ended the revived source before artifact verification failed.
-			w.endSource(ctx, logger, pod, containerPID, sourceLive && !errors.Is(err, errCheckpointArtifactVerification))
+			w.endSource(ctx, logger, pod, containerPID, sourceLive)
 			return w.failCheckpoint(ctx, logger, content, pod,
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
@@ -415,6 +416,8 @@ func (w *NodeController) runCheckpoint(
 // failedAttempt is what one failed attempt left behind.
 type failedAttempt struct {
 	failure captureFailure
+	// sourceEnded means the dump completed before the capture failed.
+	sourceEnded bool
 	// suspended describes the workload the attempt left suspended, and
 	// suspendedSource reports whether it left one at all.
 	suspended       executor.SuspendedSource
@@ -425,9 +428,9 @@ type failedAttempt struct {
 // differently, and what it left behind. It takes the failure rather than
 // classifying one, so it runs last and a refinement cannot undo its verdicts.
 func settleAttempt(failure captureFailure, err error) failedAttempt {
-	// The dump terminates the source, so a commit that failed after it has no
-	// workload left for another attempt to capture.
-	if executor.StepOf(err) == executor.StepCommitCheckpoint {
+	// A completed dump ends the source before artifact commit and verification.
+	sourceEnded := executor.StepOf(err) == executor.StepCommitCheckpoint || errors.Is(err, errCheckpointArtifactVerification)
+	if sourceEnded {
 		failure.retryable = false
 	}
 	// An attempt whose abort failed may still be holding its transaction, and the
@@ -437,7 +440,7 @@ func settleAttempt(failure captureFailure, err error) failedAttempt {
 		failure.retryable = false
 	}
 	suspended, suspendedSource := executor.SuspendedSourceOf(err)
-	return failedAttempt{failure: failure, suspended: suspended, suspendedSource: suspendedSource}
+	return failedAttempt{failure: failure, sourceEnded: sourceEnded, suspended: suspended, suspendedSource: suspendedSource}
 }
 
 // endSource terminates a workload an earlier attempt revived, once no further
