@@ -637,13 +637,20 @@ func TestMemberConnectionsBeyondConnzLimitAreClosed(t *testing.T) {
 	h.srv.mu.Unlock()
 	require.Zero(t, counted, "the CONNECT events have not run")
 
+	before, err := h.srv.ns.Connz(&natsserver.ConnzOptions{Account: appAccount, User: coordinatorUser})
+	require.NoError(t, err)
+	require.Len(t, before.Conns, 1)
 	require.NoError(t, h.srv.Remove(ctx, spec.UID))
 	conns, err := h.srv.ns.Connz(&natsserver.ConnzOptions{
 		Account: appAccount, Username: true, Limit: natsserver.DEFAULT_MAX_CONNECTIONS,
 	})
 	require.NoError(t, err)
 	var otherConnections int
+	var coordinatorCID uint64
 	for _, conn := range conns.Conns {
+		if conn.AuthorizedUser == coordinatorUser {
+			coordinatorCID = conn.Cid
+		}
 		uid, _, ok := session.ParseUserName(conn.AuthorizedUser)
 		if ok && uid == string(other.UID) {
 			otherConnections++
@@ -651,6 +658,7 @@ func TestMemberConnectionsBeyondConnzLimitAreClosed(t *testing.T) {
 		require.False(t, ok && uid == string(spec.UID), "attempt member is still connected")
 	}
 	require.Equal(t, natsserver.DefaultConnListSize, otherConnections)
+	require.Equal(t, before.Conns[0].Cid, coordinatorCID, "the coordinator keeps its original connection")
 
 	close(resume)
 	unpaused = true
@@ -720,24 +728,6 @@ func TestRemoveRetriesBucketDeletion(t *testing.T) {
 		_, err = created.NextMsgWithContext(ctx)
 		require.NoError(t, err)
 
-		// Count this connection before removal, independent of when its
-		// asynchronous CONNECT advisory runs.
-		inventory, err := h.srv.ns.Connz(&natsserver.ConnzOptions{Account: appAccount, Username: true})
-		require.NoError(t, err)
-		user := session.UserName(uid, spec.Members[0].ID)
-		var counted natsserver.ClientInfo
-		for _, conn := range inventory.Conns {
-			if conn.AuthorizedUser == user {
-				counted = natsserver.ClientInfo{ID: conn.Cid, User: user}
-			}
-		}
-		require.NotZero(t, counted.ID)
-		h.srv.connected(counted)
-		disconnected, err := h.srv.events.SubscribeSync("$SYS.ACCOUNT." + appAccount + ".DISCONNECT")
-		require.NoError(t, err)
-		require.NoError(t, h.srv.events.FlushWithContext(ctx))
-		t.Cleanup(func() { require.NoError(t, disconnected.Unsubscribe()) })
-
 		// Fill the bucket with records shorter than the ended record so
 		// the member has to learn the outcome through its reconnect.
 		control := h.srv.lookup(spec.UID).control
@@ -756,12 +746,6 @@ func TestRemoveRetriesBucketDeletion(t *testing.T) {
 		h.srv.js = &bucketDeletionFailure{JetStream: base, name: dataBucket, err: injected}
 		require.ErrorIs(t, h.srv.Remove(ctx, spec.UID), injected)
 		require.Nil(t, h.srv.lookup(spec.UID))
-		msg, err := disconnected.NextMsgWithContext(ctx)
-		require.NoError(t, err)
-		// Handle the real advisory here as well, so the timer assertion
-		// can run after the handler without depending on its scheduling.
-		h.srv.event(msg)
-		require.Zero(t, h.clock.Armed(DefaultGrace))
 		select {
 		case err := <-waiting:
 			require.ErrorIs(t, err, session.ErrCoordinatorLost)

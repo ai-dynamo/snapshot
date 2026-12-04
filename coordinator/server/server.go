@@ -74,6 +74,10 @@ const (
 
 // The embedded server's limits beyond those Config sets.
 const (
+	// serverConnectionLimit bounds connections and covers the full inventory
+	// when closing the members of a removed session.
+	serverConnectionLimit = natsserver.DEFAULT_MAX_CONNECTIONS
+
 	// valueHeadroom is what a bucket's maximum message size adds to its
 	// maximum value, for the headers a write carries. Meta carries the exact
 	// value limits, which clients enforce themselves.
@@ -226,10 +230,8 @@ func setDefault[T comparable](v *T, def T) {
 // the process, which holds each attempt's session in three key-value buckets,
 // authenticates every client, and enforces what a store lacks: the
 // membership, the deadline, the grace period, and closing once every member
-// has left. Sessions live in memory except their control keys, which use a small
-// file store that does not outlive the process. Package session, which it
-// shares with the client, defines the layout, the limits, and the permissions a
-// member's connection gets.
+// has left. Package session defines the layout, limits, and permissions
+// a member's connection gets.
 //
 // The server starts refusing every client, and admits them only once the host
 // calls MarkReady. The host does so once it has tried to ensure the session of
@@ -317,6 +319,7 @@ func (s *Server) start() error {
 		// The client speaks first, with its TLS handshake, so the server's INFO
 		// line, which names it, never goes out in plaintext.
 		TLSHandshakeFirst: true,
+		MaxConn:           serverConnectionLimit,
 		MaxPayload:        int32(session.MaxPayload(s.cfg.MaxValue)),
 		MaxPending:        session.MaxPending(s.cfg.MaxValue),
 		WriteDeadline:     writeDeadline,
