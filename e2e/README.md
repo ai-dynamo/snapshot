@@ -454,9 +454,13 @@ manifests: source pod Ready (`ready-for-snapshot`, written only after a
 pre-capture generation) → `PodSnapshot` → restore pod pinned to the source node
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
+`triton` runs the one-GPU stock Triton recipe, which has no guide program: Pod
+readiness replaces the sentinel files, and a KServe v2 inference that gives the
+source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
+case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
 
 ```bash
-# one framework (CI runs one per matrix job); omit the variable for all three
+# one framework (CI runs one per matrix job); omit the variable for all of them
 SNAPSHOT_E2E_FRAMEWORK=vllm \
   uv run --project e2e pytest e2e/tests/test_frameworks.py -vv -s
 
@@ -489,6 +493,8 @@ Model weights come from one of two places:
   sets `HF_HOME=/models` and `HF_HUB_OFFLINE=1`, and drops the guide's download
   init container. In vCluster mode the setup enables `sync.toHost.persistentVolumes`
   so the NFS mount options reach the node. The model must already be in the cache.
+  Triton's model is not a Hugging Face repository, so the test downloads it on
+  the runner and writes it onto the guide's `model-cache` claim instead.
 - **Guide download** (default without the variables): the guides' own plumbing
   runs unchanged. Every recipe's init container downloads into the guides'
   [model cache](../docs/using-snapshot/README.md#model-cache), the `model-cache` PVC, which

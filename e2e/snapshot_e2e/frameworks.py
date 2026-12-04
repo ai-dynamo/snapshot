@@ -50,12 +50,13 @@ class FrameworkSpec:
     name: str
     model: str
     # Written by the restored process once its API is listening; holds the
-    # first post-restore generation.
-    restore_ready_file: str
+    # first post-restore generation. None for a stock server with no guide
+    # program: the restored Pod's readiness is then the traffic signal.
+    restore_ready_file: str | None = None
     # Written by the restored process if resuming or serving raised; holds the
     # traceback. The restored process keeps the dead source container's stdout,
     # so this file is the only place such a failure is visible.
-    restore_error_file: str
+    restore_error_file: str | None = None
     # The guides' model cache PVC manifest, relative to manifest_dir.
     model_cache_manifest: str | None = None
     # Overrides RESTORE_TIMEOUT_SECONDS for this framework's restore-condition
@@ -64,10 +65,21 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
+    capture_manifest: str = "qwen3-0.6b"
+    # Logged only when the container's own command starts the workload, which
+    # the restore proxy replaces: in a restore Pod's log it means a cold start.
+    cold_start_log: str = "pre-checkpoint output="
+    # The shared model cache holds Hugging Face repositories only. Without
+    # one, the runner writes the guide's model file onto the guide's cache.
+    hf_model: bool = True
 
     @property
     def case_name(self) -> str:
         return f"{self.name}-{self.recipe}" if self.recipe else self.name
+
+    @property
+    def has_app(self) -> bool:
+        return self.restore_ready_file is not None
 
     @property
     def manifest_dir(self) -> Path:
@@ -75,7 +87,7 @@ class FrameworkSpec:
 
     @property
     def deployment_manifest(self) -> Path:
-        return self.manifest_dir / "capture" / f"{self.recipe or 'qwen3-0.6b'}.yaml"
+        return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}.yaml"
 
     @property
     def restore_deployment_manifest(self) -> Path:
@@ -128,6 +140,14 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         restore_ready_file="/snapshot-control/trtllm-restore-ready",
         restore_error_file="/snapshot-control/trtllm-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+    ),
+    "triton": FrameworkSpec(
+        name="triton",
+        model="densenet_onnx",
+        model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        capture_manifest="densenet-onnx",
+        cold_start_log="Started HTTPService",
+        hf_model=False,
     ),
 }
 
