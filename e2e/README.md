@@ -454,9 +454,10 @@ manifests: source pod Ready (`ready-for-snapshot`, written only after a
 pre-capture generation) → `PodSnapshot` → restore pod pinned to the source node
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
-`triton` runs the stock Triton recipe, which has no guide program: Pod readiness
-replaces the sentinel files, and a KServe v2 inference that gives the source's
-output replaces `/generate`.
+`triton` runs the one-GPU stock Triton recipe, which has no guide program: Pod
+readiness replaces the sentinel files, and a KServe v2 inference that gives the
+source's output replaces `/generate`. The eight-GPU Triton recipe has no e2e
+case: `SNAPSHOT_E2E_RECIPE` accepts only `glm-5.3` and `deepseek-v4.1-flash`.
 
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all of them
