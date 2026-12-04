@@ -563,6 +563,16 @@ func (w *NodeController) nriContainerForPin(pod *corev1.Pod, destination, pinned
 	return "", nil
 }
 
+// nriCheckForMember checks the NRI observation for the member's pinned
+// destination when cleanup is about to act on it.
+func (w *NodeController) nriCheckForMember(pod *corev1.Pod, m *restoreMember) func() error {
+	destination, pinned := m.mapping.Destination, pinnedContainerID(m)
+	return func() error {
+		_, err := w.nriContainerForPin(pod, destination, pinned)
+		return err
+	}
+}
+
 // confirmPinMismatch reads the Pod from the API server, once, for a target
 // whose cached Pod differs from its pin. It fails the member with
 // PodIPChanged only when the API server's Pod differs too; a Pod there that
@@ -754,14 +764,22 @@ func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, p
 func (w *NodeController) restoreGroupMember(
 	ctx, restoreCtx context.Context, log logr.Logger, pod *corev1.Pod, m *restoreMember, op *restoreOperation, run *groupRestoreRun,
 ) (outcome *restoreOutcome) {
+	checkNRI := w.nriCheckForMember(pod, m)
+	failStarted := func(cause error, groupReason string) *restoreOutcome {
+		err := op.failRestoreWithCheck(ctx, cause, checkNRI)
+		failed := failedOutcome(m, pod, groupReason, err)
+		failed.skipDestinationCleanup = errors.Is(err, targetstatus.ErrContainerChanged)
+		return failed
+	}
 	// As runRestore does: without this a started member's placeholder keeps
 	// waiting for a restore that panicked.
 	defer recoverPanic(op.log, "group restore", func(err error) {
 		failAttempt(ctx, log, run.member)
 		if run.recorded.Load() {
-			err = op.failRestore(ctx, err)
+			outcome = failStarted(err, "")
+		} else {
+			outcome = failedOutcome(m, pod, "", err)
 		}
-		outcome = failedOutcome(m, pod, "", err)
 	}, "destination", op.destination)
 	restored, err := op.executeRestore(restoreCtx)
 	if err != nil {
@@ -786,10 +804,11 @@ func (w *NodeController) restoreGroupMember(
 				return failedOutcome(m, pod, snapshotv1alpha1.PodGroupReasonPodIPChanged, err)
 			}
 			if run.recorded.Load() {
-				err = op.failRestore(ctx, err)
-			} else {
-				logWithStep(op.log, err).Error(err, "Restore failed before the member started; leaving the Pod as found")
+				failed := failStarted(err, "")
+				failed.groupReason = attemptEndReason(err, m.deadline, w.nowFn())
+				return failed
 			}
+			logWithStep(op.log, err).Error(err, "Restore failed before the member started; leaving the Pod as found")
 			return failedOutcome(m, pod, attemptEndReason(err, m.deadline, w.nowFn()), err)
 		}
 		logWithStep(op.log, err).Error(cleanupErr, "Restore completed with cleanup errors")
@@ -803,7 +822,7 @@ func (w *NodeController) restoreGroupMember(
 		// connection open without publishing a failure from this node's clock.
 		w.finishAttemptInBackground(ctx, log, run.member.Attempt(), run.member.WaitForEnd)
 		cause := fmt.Errorf("the deadline of PodGroupRestore %s passed before release: %w", m.restore.Name, context.DeadlineExceeded)
-		return failedOutcome(m, pod, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, op.failRestore(ctx, cause))
+		return failStarted(cause, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
 	}
 	if err := op.completeRestore(ctx, restored); err != nil {
 		failAttempt(ctx, log, run.member)
@@ -852,10 +871,7 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 	pod = live
 	destination := m.mapping.Destination
 	pinned := pinnedContainerID(m)
-	checkNRI := func() error {
-		_, err := w.nriContainerForPin(pod, destination, pinned)
-		return err
-	}
+	checkNRI := w.nriCheckForMember(pod, m)
 	replaced := func(err error) bool {
 		cause := fmt.Errorf("the agent restarted after the member started, and its container was replaced: %w; "+
 			"a restore-complete left in its control volume proves nothing, and a member that started is never restored again", err)

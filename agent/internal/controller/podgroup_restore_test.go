@@ -282,11 +282,12 @@ func refuseProcessMarkerReads(t *testing.T, w *NodeController) {
 // barrier, the commit callback, then the first irreversible step and the
 // release barrier. A member that fails ends the attempt.
 type memberRestore struct {
-	w        func() *NodeController
-	refuse   map[string]bool
-	panics   map[string]bool
-	mu       sync.Mutex
-	timeline []string
+	w           func() *NodeController
+	refuse      map[string]bool
+	panics      map[string]bool
+	beforePanic func()
+	mu          sync.Mutex
+	timeline    []string
 }
 
 func (m *memberRestore) record(step string) {
@@ -326,6 +327,9 @@ func (m *memberRestore) fn(ctx context.Context, rt snapshotruntime.Runtime, _ lo
 	}
 	m.record(fmt.Sprintf("%s committed: %s", g.ID(), m.report(req.PodName)))
 	if m.panics[g.ID()] {
+		if m.beforePanic != nil {
+			m.beforePanic()
+		}
 		panic("restore panicked after the member started")
 	}
 	if err := g.Barrier(ctx, group.Release); err != nil {
@@ -1606,28 +1610,52 @@ func TestCorrectedGroupRestoreClaimCanProceedAfterAnUnclaimedPanic(t *testing.T)
 }
 
 func TestGroupRestoreThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
-	rg := newRestoreGroup(t)
-	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
-	var w *NodeController
-	executorFake := &memberRestore{w: func() *NodeController { return w }, panics: map[string]bool{"leader": true}}
-	w, k, s := groupRestoreController(t, srv, rg, executorFake.fn)
+	for _, replacement := range []bool{false, true} {
+		name := "NRI reports the pin"
+		if replacement {
+			name = "NRI reports a replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			var w *NodeController
+			executorFake := &memberRestore{w: func() *NodeController { return w }, panics: map[string]bool{"leader": true}}
+			w, k, s := groupRestoreController(t, srv, rg, executorFake.fn)
+			pod := rg.pods[0]
+			key := restoreContainerKey(pod.UID, "engine")
+			w.startedRestoreContainers.Store(key, snapshotruntime.StripCRIScheme(pod.Status.ContainerStatuses[0].ContainerID))
+			if replacement {
+				executorFake.beforePanic = func() { w.startedRestoreContainers.Store(key, "replacement") }
+			}
 
-	restoreBoth(t, w, rg)
+			restoreBoth(t, w, rg)
 
-	restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
-	assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
-	assert.Contains(t, restored.Message, "panic")
-	assert.Equal(t, session.ReasonMemberFailed, podCondition(t, w, "target-1", podcontract.GroupRestoreFailedCondition).Reason,
-		"the attempt fails for the peer")
-	// A member that started is ended. The peer may learn that the attempt
-	// failed before its admitted barrier returns, and then never start.
-	assert.Equal(t, string(restoreFailedSentinelContents), s.get("7/"+podcontract.RestoreFailedFile))
-	if podCondition(t, w, "target-1", podcontract.RestoreStartedCondition) != nil {
-		assert.Equal(t, string(restoreFailedSentinelContents), s.get("8/"+podcontract.RestoreFailedFile))
-		assert.ElementsMatch(t, []int{7, 8}, k.list())
-	} else {
-		assert.Empty(t, s.get("8/"+podcontract.RestoreFailedFile), "a peer that never started is left as found")
-		assert.Equal(t, []int{7}, k.list())
+			restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
+			assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+			outcome := w.pendingRestoreOutcome(readTarget(t, w, pod))
+			require.NotNil(t, outcome)
+			assert.Equal(t, replacement, outcome.skipDestinationCleanup)
+			var terminated []int
+			if replacement {
+				assert.Contains(t, restored.Message, "NRI saw")
+				assert.Empty(t, s.get("7/"+podcontract.RestoreFailedFile))
+			} else {
+				assert.Contains(t, restored.Message, "panic")
+				assert.Equal(t, string(restoreFailedSentinelContents), s.get("7/"+podcontract.RestoreFailedFile))
+				terminated = append(terminated, 7)
+			}
+			assert.Equal(t, session.ReasonMemberFailed, podCondition(t, w, "target-1", podcontract.GroupRestoreFailedCondition).Reason,
+				"the attempt fails for the peer")
+			// The peer may learn that the attempt failed before its admitted
+			// barrier returns, and then never start.
+			if podCondition(t, w, "target-1", podcontract.RestoreStartedCondition) != nil {
+				assert.Equal(t, string(restoreFailedSentinelContents), s.get("8/"+podcontract.RestoreFailedFile))
+				terminated = append(terminated, 8)
+			} else {
+				assert.Empty(t, s.get("8/"+podcontract.RestoreFailedFile), "a peer that never started is left as found")
+			}
+			assert.ElementsMatch(t, terminated, k.list())
+		})
 	}
 }
 
@@ -1844,31 +1872,120 @@ func TestGroupRestoreRetriesSuccessAfterTheContainerChanges(t *testing.T) {
 	}
 }
 
-func TestGroupRestoreDoesNotReleaseAfterItsDeadline(t *testing.T) {
-	rg := newRestoreGroup(t)
-	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
-	deadline := rg.restore.Status.FormedTime.Add(600 * time.Second)
-	var w *NodeController
-	w, k, s := groupRestoreController(t, srv, rg,
-		func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
-			require.NoError(t, req.RecordMemberStarted(ctx))
-			w.nowFn = func() time.Time { return deadline }
-			return executor.RestoreResult{PlaceholderHostPID: 7, RestoredPID: 42}, nil
+func TestGroupRestoreExecutorFailureChecksNRI(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		replacement  bool
+		hostFallback bool
+	}{
+		{name: "NRI reports the pin"},
+		{name: "NRI reports the pin during host fallback", hostFallback: true},
+		{name: "replacement during PID lookup", replacement: true},
+		{name: "replacement during PID lookup before host fallback", replacement: true, hostFallback: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			key := restoreContainerKey(pod.UID, "engine")
+			var w *NodeController
+			w, k, s := groupRestoreController(t, srv, rg,
+				func(ctx context.Context, rt snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					require.NoError(t, req.RecordMemberStarted(ctx))
+					if tc.hostFallback {
+						rt.(*fakeRuntime).resolveContainerPID = 0
+					}
+					if tc.replacement {
+						w.runtime = &runtimeBeforeLookup{Runtime: rt, before: func() {
+							w.startedRestoreContainers.Store(key, "replacement")
+						}}
+					}
+					return executor.RestoreResult{}, &session.AbortError{Reason: session.ReasonCancelled}
+				})
+			w.startedRestoreContainers.Store(key, snapshotruntime.StripCRIScheme(pod.Status.ContainerStatuses[0].ContainerID))
+			hostWrites := 0
+			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+				hostWrites++
+				return nil
+			}
+
+			assert.False(t, serveTarget(t, w, pod))
+
+			outcome := w.pendingRestoreOutcome(readTarget(t, w, pod))
+			require.NotNil(t, outcome)
+			assert.Equal(t, tc.replacement, outcome.skipDestinationCleanup)
+			groupFailed := podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition)
+			require.NotNil(t, groupFailed)
+			assert.Equal(t, session.ReasonCancelled, groupFailed.Reason)
+			switch {
+			case tc.replacement:
+				assert.Contains(t, outcome.message, "NRI saw")
+				assert.Empty(t, s.written)
+				assert.Zero(t, hostWrites)
+				assert.Empty(t, k.list())
+			case tc.hostFallback:
+				assert.Empty(t, s.written)
+				assert.Equal(t, 1, hostWrites)
+				assert.Empty(t, k.list())
+			default:
+				assert.NotEmpty(t, s.get("7/"+podcontract.RestoreFailedFile))
+				assert.Zero(t, hostWrites)
+				assert.Equal(t, []int{7}, k.list())
+			}
 		})
+	}
+}
 
-	assert.False(t, serveTarget(t, w, rg.pods[0]))
-	assert.Empty(t, s.get("7/"+podcontract.RestoreCompleteFile))
-	assert.Equal(t, []int{7}, k.list())
-	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
-		podCondition(t, w, rg.pods[0].Name, podcontract.GroupRestoreFailedCondition).Reason)
+func TestGroupRestoreDoesNotReleaseAfterItsDeadline(t *testing.T) {
+	for _, replacement := range []bool{false, true} {
+		name := "NRI reports the pin"
+		if replacement {
+			name = "NRI reports a replacement"
+		}
+		t.Run(name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			deadline := rg.restore.Status.FormedTime.Add(600 * time.Second)
+			pod := rg.pods[0]
+			key := restoreContainerKey(pod.UID, "engine")
+			var w *NodeController
+			w, k, s := groupRestoreController(t, srv, rg,
+				func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					require.NoError(t, req.RecordMemberStarted(ctx))
+					if replacement {
+						w.startedRestoreContainers.Store(key, "replacement")
+					}
+					w.nowFn = func() time.Time { return deadline }
+					return executor.RestoreResult{PlaceholderHostPID: 7, RestoredPID: 42}, nil
+				})
 
-	// The local clock reached the deadline first. The session's outcome
-	// is still available for the coordinator's deadline decision.
-	peer, err := coordinator.Connect(within(t), srv.Config(restoreGroupUID, "worker"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = peer.Close() })
-	require.NoError(t, peer.Fail(within(t), session.ReasonDeadlineExceeded))
-	waitForLeaving(t, w)
+			w.startedRestoreContainers.Store(key, snapshotruntime.StripCRIScheme(pod.Status.ContainerStatuses[0].ContainerID))
+
+			assert.False(t, serveTarget(t, w, pod))
+			assert.Empty(t, s.get("7/"+podcontract.RestoreCompleteFile))
+			outcome := w.pendingRestoreOutcome(readTarget(t, w, pod))
+			require.NotNil(t, outcome)
+			assert.Equal(t, replacement, outcome.skipDestinationCleanup)
+			if replacement {
+				assert.Contains(t, outcome.message, "NRI saw")
+				assert.Empty(t, s.written)
+				assert.Empty(t, k.list())
+			} else {
+				assert.NotEmpty(t, s.get("7/"+podcontract.RestoreFailedFile))
+				assert.Equal(t, []int{7}, k.list())
+			}
+			assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
+				podCondition(t, w, rg.pods[0].Name, podcontract.GroupRestoreFailedCondition).Reason)
+
+			// The local clock reached the deadline first. The session's outcome
+			// is still available for the coordinator's deadline decision.
+			peer, err := coordinator.Connect(within(t), srv.Config(restoreGroupUID, "worker"))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = peer.Close() })
+			require.NoError(t, peer.Fail(within(t), session.ReasonDeadlineExceeded))
+			waitForLeaving(t, w)
+		})
+	}
 }
 
 func TestGroupRestoreAfterARestart(t *testing.T) {
