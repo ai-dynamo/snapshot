@@ -54,7 +54,6 @@ const recheck = 5 * time.Second
 //	remove  a is final, and its session has ended or its deadline has passed
 //	cancel  a's deletion has started, and its session is still open
 //	fail    a has a Failed member, and its session is still open
-//	none    a is not ensurable: the ranks needed to create a session are unknown
 //	ensure  node runs a's rank-0 member, member work exists, a is not final,
 //	        and the coordinator holds no session
 //	none    otherwise
@@ -90,8 +89,6 @@ func decide(a *attempt, node string, h held, now time.Time) (action, time.Durati
 		return cancel, again
 	case a.failureReason != "" && open:
 		return fail, again
-	case !a.ensurable:
-		return none, again
 	case a.sessionNode == node && a.memberWork && !a.final && !h.session:
 		return ensure, 0
 	}

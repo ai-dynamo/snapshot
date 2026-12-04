@@ -33,7 +33,7 @@ func (c listFailingCache) List(context.Context, client.ObjectList, ...client.Lis
 func TestStartupReturnsAFailedList(t *testing.T) {
 	listErr := errors.New("no such index")
 	srv := &server.Server{}
-	s := &startup{cache: listFailingCache{err: listErr}, server: srv, log: logr.Discard()}
+	s := &startup{cache: listFailingCache{err: listErr}, reconciler: &reconciler{server: srv}, log: logr.Discard()}
 	require.ErrorIs(t, s.Start(t.Context()), listErr)
 	assert.False(t, srv.Ready())
 }

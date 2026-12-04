@@ -643,8 +643,8 @@ func (s *Server) FailUncommitted(ctx context.Context, uid types.UID, reason stri
 			s.end(a, []byte(reason))
 			return nil
 		}
-		var conflict *jetstream.APIError
-		if !errors.As(err, &conflict) || (conflict.ErrorCode != jetstream.JSErrCodeStreamWrongLastSequence &&
+		conflict, ok := errors.AsType[*jetstream.APIError](err)
+		if !ok || (conflict.ErrorCode != jetstream.JSErrCodeStreamWrongLastSequence &&
 			conflict.ErrorCode != jetstream.JSErrCodeStreamWrongLastSequenceConstant) {
 			return err
 		}

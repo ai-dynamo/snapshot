@@ -8,7 +8,6 @@ import (
 	"fmt"
 
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
-	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 )
@@ -32,7 +31,6 @@ import (
 type startup struct {
 	cache      cache.Cache
 	reconciler *reconciler
-	server     *server.Server
 	log        logr.Logger
 }
 
@@ -52,7 +50,7 @@ func (s *startup) Start(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return nil
 	}
-	s.server.MarkReady()
+	s.reconciler.server.MarkReady()
 	return nil
 }
 
