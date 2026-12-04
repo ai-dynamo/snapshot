@@ -51,7 +51,7 @@ test:
 	$(MAKE) -C agent test
 	$(MAKE) -C operator test
 
-# Only the operator has envtest-backed admission tests today.
+# Run the operator and coordinator integration tests with envtest.
 test-integration:
 	$(MAKE) -C operator test-integration
 	$(MAKE) -C coordinator test-integration
