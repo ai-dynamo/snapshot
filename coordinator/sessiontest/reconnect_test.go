@@ -222,8 +222,29 @@ func TestCoordinatorLost(t *testing.T) {
 				h, ses, err := writeBeforeRecreated(t, tt.write)
 				_, got := ses.rawBucket(t, 1, tt.bucket(string(ses.spec.UID))).Get(within(t), tt.key)
 				require.ErrorIs(t, got, jetstream.ErrKeyNotFound, "the write reached the recreated session")
+				h.clock.Step(server.DefaultGrace)
 				assert.Equal(t, []string{"opened"}, h.events(ses.spec),
 					"the recreated session must stay open: the member reconnected before it existed")
+				require.ErrorIs(t, err, session.ErrCoordinatorLost)
+			})
+		}
+	})
+
+	t.Run("a member cannot report an absent key from a recreated session", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(context.Context, coordinator.Session) error
+		}{
+			{"get", func(ctx context.Context, s coordinator.Session) error {
+				_, err := s.Snapshot().Get(ctx, "missing", 0)
+				return err
+			}},
+			{"delete", func(ctx context.Context, s coordinator.Session) error {
+				return s.Snapshot().Delete(ctx, "missing")
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := writeBeforeRecreated(t, tc.run)
 				require.ErrorIs(t, err, session.ErrCoordinatorLost)
 			})
 		}
@@ -364,6 +385,8 @@ func TestRemoved(t *testing.T) {
 		ctx := within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
+		arrived := barrier(ctx, sessions[0], "admitted")
+		awaitKey(t, ses.raw(t, 1), session.BarrierKey("admitted", ses.spec.Members[0].ID))
 		// Arrivals, which only a member writes, until the bucket refuses one:
 		// the ended key is no smaller.
 		control := ses.raw(t, 0)
@@ -383,9 +406,21 @@ func TestRemoved(t *testing.T) {
 		start := time.Now()
 		require.NoError(t, h.srv.Remove(ctx, ses.spec.UID))
 		assert.Equal(t, []string{"opened"}, h.events(ses.spec), "the end must not have been recorded")
+		removed, cancel := context.WithTimeout(ctx, 2*coordinator.ClientPingInterval)
+		defer cancel()
+		select {
+		case err := <-arrived:
+			require.ErrorIs(t, err, session.ErrCoordinatorLost)
+		case <-removed.Done():
+			t.Fatal("the barrier still waits after the coordinator removed its session")
+		}
 		for _, s := range sessions {
-			awaitDone(t, s)
-			require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+			select {
+			case <-s.Done():
+				require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+			case <-removed.Done():
+				t.Fatal("the member still waits after the coordinator removed its session")
+			}
 		}
 		t.Logf("every member found its session gone %s after Remove", time.Since(start).Round(time.Millisecond))
 	})

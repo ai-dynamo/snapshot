@@ -315,3 +315,11 @@ func TestTLSHandshakeFirst(t *testing.T) {
 		require.Error(t, err)
 	})
 }
+
+// TestShutdownKeepsServerUnready covers a readiness call after shutdown.
+func TestShutdownKeepsServerUnready(t *testing.T) {
+	h := newHarness(t)
+	require.NoError(t, h.srv.Shutdown(within(t)))
+	h.srv.MarkReady()
+	require.False(t, h.srv.Ready())
+}

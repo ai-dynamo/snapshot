@@ -4,7 +4,6 @@
 package server
 
 import (
-	"strings"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -21,11 +20,10 @@ type barrierArrivals map[string]map[string]struct{}
 
 // record applies a put or deletion of one valid member's arrival.
 func (arrivals barrierArrivals) record(a *attempt, key string, present bool) {
-	parts := strings.Split(key, ".")
-	if len(parts) != 3 || session.ValidateName(parts[1]) != nil || !a.has(parts[2]) {
+	name, member, ok := session.ParseBarrierKey(key)
+	if !ok || !a.has(member) {
 		return
 	}
-	name, member := parts[1], parts[2]
 	atBarrier := arrivals[name]
 	if present {
 		if atBarrier == nil {
@@ -67,7 +65,7 @@ func (s *Server) logWaitingBarriers(a *attempt, arrivals barrierArrivals) {
 				}
 			}
 		}
-		s.log.Info("Waiting for members at a barrier", "attempt", a.spec.UID,
+		s.cfg.Log.Info("Waiting for members at a barrier", "attempt", a.spec.UID,
 			"barrier", name, "arrived", len(atBarrier), "members", len(a.members),
 			"missingMembers", missing, "additionalMissingMembers", missingCount-len(missing))
 	}
