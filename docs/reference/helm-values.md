@@ -252,13 +252,8 @@ refuses one without the other, `coordinator.tls.serverName` or
 writes. See
 [Security Boundaries](../overview/architecture-overview.md#security-boundaries).
 
-The operator replaces its CA near expiry, or when the CA Secret is lost or
-damaged. After a replacement near expiry, the trust bundle keeps the replaced
-CA until it expires; a lost or damaged CA Secret loses it. A replacement can
-disrupt group attempts that reconnect while it propagates. Recovery needs both
-sides to reload from their mounted files: each coordinator its serving
-certificate, and each agent its trust in `ca.crt`. The kubelet refreshes those
-files on each node's own schedule.
+See [Built-in Coordinator TLS](../get-started/installation.md#built-in-coordinator-tls)
+for certificate lifetimes and how the operator rotates them.
 
 ### Turn Pod Groups Off
 
