@@ -118,9 +118,9 @@ file:
 - exists before `restore-complete`, on nodes with and without the restore proxy.
 - has the format of `/proc/<pid>/environ`: `NAME=value` entries, each followed
   by a NUL byte.
-- is readable only by the user and group that the container's process starts
-  as (mode `0600`), because the environment can hold Secret values. A restored
-  process that runs as a different user cannot read it.
+- belongs to the user and group that the container's process starts as. Only
+  that user can read it (mode `0600`), because the environment can hold Secret
+  values. A restored process that runs as a different user cannot read it.
 
 The restored process runs in its own PID namespace, so it cannot read this
 environment from the container's other processes through `/proc`.

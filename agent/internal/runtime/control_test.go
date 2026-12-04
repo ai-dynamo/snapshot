@@ -17,13 +17,27 @@ import (
 
 // fakeContainer lays out procRoot/<pid>/root/snapshot-control, as the agent
 // sees a container through /host/proc, and returns procRoot, the PID and the
-// control directory. The PID is arbitrary: nothing reads the real /proc.
+// control directory. The PID is arbitrary: nothing reads the real /proc. The
+// container shares the node's user namespace: procRoot/<pid>/ns/user is a
+// link to procRoot/1/ns/user.
 func fakeContainer(t *testing.T) (procRoot string, pid int, controlDir string) {
 	t.Helper()
 	procRoot = t.TempDir()
 	pid = 4242
 	controlDir = filepath.Join(procRoot, "4242", "root", "snapshot-control")
 	if err := os.MkdirAll(controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"1", "4242"} {
+		if err := os.MkdirAll(filepath.Join(procRoot, dir, "ns"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	nodeUserNS := filepath.Join(procRoot, "1", "ns", "user")
+	if err := os.WriteFile(nodeUserNS, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(nodeUserNS, filepath.Join(procRoot, "4242", "ns", "user")); err != nil {
 		t.Fatal(err)
 	}
 	return procRoot, pid, controlDir
@@ -223,6 +237,31 @@ func TestWriteRestoreEnvironmentFailsWithoutTheOwner(t *testing.T) {
 
 	if err := writeRestoreEnvironment(procRoot, pid, process); err == nil {
 		t.Fatal("writeRestoreEnvironment gave a file to root without being root")
+	}
+	entries, err := os.ReadDir(controlDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Errorf("control dir has %d entries, want none", len(entries))
+	}
+}
+
+// In a user namespace of its own, the spec's user is not the node's user with
+// the same ID, so the write fails and leaves no file behind.
+func TestWriteRestoreEnvironmentRefusesAUserNamespace(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainer(t)
+	containerUserNS := filepath.Join(procRoot, "4242", "ns", "user")
+	if err := os.Remove(containerUserNS); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(containerUserNS, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: uint32(os.Getuid()), GID: uint32(os.Getgid())}}
+
+	if err := writeRestoreEnvironment(procRoot, pid, process); err == nil {
+		t.Fatal("writeRestoreEnvironment in a user namespace of its own: want an error")
 	}
 	entries, err := os.ReadDir(controlDir)
 	if err != nil {
