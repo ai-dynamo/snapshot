@@ -281,7 +281,12 @@ func TestRunWaitsForTheCertificate(t *testing.T) {
 	t.Run("the files are written", func(t *testing.T) {
 		w := startWaiting(t)
 		_, cert := testcert.New(t)
-		writeCert(t, w.dir, cert)
+		staged, err := os.MkdirTemp(w.dir, "tls-")
+		require.NoError(t, err)
+		writeCert(t, staged, cert)
+		for _, name := range []string{corev1.TLSCertKey, corev1.TLSPrivateKeyKey} {
+			require.NoError(t, os.Rename(filepath.Join(staged, name), filepath.Join(w.dir, name)))
+		}
 		poll(t, "readiness", func() bool {
 			w.requireRunning(t)
 			require.Equal(t, http.StatusOK, probe(w.health, "/healthz"), "liveness")
