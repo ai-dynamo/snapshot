@@ -137,10 +137,10 @@ const (
 	// for values that must follow the restore Pod, such as its name.
 	//
 	// The format is that of /proc/<pid>/environ: NAME=value entries, each
-	// followed by a NUL byte. The file is readable only by the user and group
-	// the container's process starts as, because the environment can hold
-	// Secret values. A restored process that runs as another user cannot read
-	// it.
+	// followed by a NUL byte. The file belongs to the user and group the
+	// container's process starts as, and only that user can read it, because
+	// the environment can hold Secret values. A restored process that runs as
+	// another user cannot read it.
 	RestoreEnvironmentFile = "restore-environment"
 
 	// RestoreCompletePIDKey names the restored process's PID, relative to the

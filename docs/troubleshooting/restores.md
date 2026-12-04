@@ -126,12 +126,15 @@ as.
 - The placeholder container exited or restarted before the agent reached it
 - The destination container does not mount the `snapshot-control` volume at
   `/snapshot-control`
+- The restore Pod sets `hostUsers: false`. Snapshot does not support user
+  namespaces
 
-Check the container's mounts and the agent's error, then fix the restore Pod
-and create it again:
+Check the container's mounts, `hostUsers`, and the agent's error. Then fix the
+restore Pod and create it again:
 
 ```bash
 kubectl describe pod <restore-pod> -n <ns>
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.spec.hostUsers}'
 kubectl logs $agent -n <snapshot-ns> -c agent | grep "writing the restore environment"
 ```
 

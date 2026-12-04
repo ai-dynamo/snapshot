@@ -380,7 +380,7 @@ Sentinel files inside the volume:
 |-----------------------|------------|---------------------------------------------------------------------------------------------|
 | `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
 | `restore-complete`    | Node agent | The restore finished and the workload may resume.                                           |
-| `restore-environment` | Node agent | The destination container's environment, written before `restore-complete`. See [The Restore Pod's Environment](workload-contract.md#the-restore-pods-environment). |
+| `restore-environment` | Node agent | [The Restore Pod's Environment](workload-contract.md#the-restore-pods-environment).         |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
 
 A checkpoint always terminates the source process, so there is no
