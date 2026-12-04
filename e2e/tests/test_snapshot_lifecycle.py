@@ -625,6 +625,14 @@ def test_one_cpu_snapshot_restores_into_two_containers(
             assert (
                 f"{snap.RESTORE_TOKEN_ENV}={restore_tokens[destination]}" in environment
             ), environment
+            # The file is in memory: this Pod's control volume is a tmpfs.
+            control_mount = k8s.exec_command(
+                config.namespace,
+                run.restore_pod,
+                f"grep ' {snap.CONTROL_DIR} tmpfs ' /proc/mounts",
+                container=destination,
+            )
+            assert control_mount.strip(), "the control volume is not a tmpfs"
 
         assert_restore_events(
             config.namespace,
