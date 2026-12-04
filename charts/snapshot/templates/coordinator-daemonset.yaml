@@ -137,8 +137,7 @@ spec:
                 path: tls.crt
               - key: tls.key
                 path: tls.key
-        # The coordinator's /tmp, in memory. The size covers realistic control
-        # traffic; kubelet eviction remains the backstop, not a strict bound.
+        # The coordinator's /tmp is a tmpfs. Writes past sizeLimit fail.
         - name: coordinator-tmp
           emptyDir:
             medium: Memory

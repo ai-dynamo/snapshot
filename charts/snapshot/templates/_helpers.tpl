@@ -439,13 +439,11 @@ true
 {{/* Where the coordinator reads tls.crt and tls.key. */}}
 {{- define "snapshot.coordinatorTLSDir" -}}/etc/snapshot-coordinator/tls{{- end -}}
 
-{{/* The sizeLimit of the coordinator's /tmp, in bytes. /tmp holds the control
-     buckets' file store, which coordinator.maxMemoryBytes bounds, and
-     JetStream's own files, which the margin covers for realistic load.
-     The coordinator normally refuses writes before eviction; the kubelet
-     remains the backstop, not a strict bound. */}}
+{{/* The sizeLimit in bytes of the coordinator's /tmp tmpfs. It holds the
+     control buckets' file store and a 64 MiB margin for JetStream's own files.
+     Writes past the sizeLimit fail. */}}
 {{- define "snapshot.coordinatorTmpSizeLimit" -}}
-{{- $jetStreamMargin := include "snapshot.quantityBytes" "64Mi" | int64 -}}
+{{- $jetStreamMargin := 67108864 -}}
 {{- add (int64 .Values.coordinator.maxMemoryBytes) $jetStreamMargin -}}
 {{- end -}}
 

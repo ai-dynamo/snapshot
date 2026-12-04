@@ -253,9 +253,9 @@ coordinator:
   # reserves at least its largest stored record, including subject, headers,
   # and framing. The library bucket reserves space for its key and value limits.
   memberBytes: 2097152
-  # The largest value, in bytes, an agent may write to a session. Each reading
-  # member can buffer MaxPending(maxValueBytes), about 62 MiB at this default,
-  # in addition to the data and control stores and runtime overhead.
+  # The largest value, in bytes, an agent may write to a session. At this
+  # default the coordinator can buffer about 124 MiB per reading connection.
+  # Each reading member's client allows about 62 MiB of outstanding replies.
   maxValueBytes: 32505856
   # The largest value, in bytes, a communication library may write to a session.
   maxLibraryValueBytes: 4096
