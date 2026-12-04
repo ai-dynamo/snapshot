@@ -1,8 +1,9 @@
 # Prepare a Triton Inference Server Workload
 
 This guide makes a Triton Inference Server workload snapshot-ready. You do not
-add a program to the container. Triton runs from its stock image with its own
-command. With a `SnapshotJob`, Snapshot reads the readiness endpoint of Triton
+change the image or add an entrypoint program. Triton runs from its stock image
+with its own command. The eight-GPU recipe also runs the multi-GPU launcher of
+Snapshot, from a shared volume. With a `SnapshotJob`, Snapshot reads the readiness endpoint of Triton
 to know when to checkpoint. With a `PodSnapshot`, you wait for the rollout and
 then start the checkpoint yourself.
 

@@ -104,7 +104,7 @@ commit-level history for each release is on its
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
 - Triton Inference Server recipe: checkpoint and restore a stock Triton image
-  with no program added to the container, on one GPU or on eight B200 GPUs. See
+  with no change to the image, on one GPU or on eight B200 GPUs. See
   [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
 - `seccomp.applyToSourcePods=false` stops the operator from adding the
   block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
