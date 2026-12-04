@@ -527,7 +527,7 @@ func TestGroupRestoreWaitsForItsPin(t *testing.T) {
 	restored := podCondition(t, w, rg.pods[0].Name, podcontract.RestoredCondition)
 	require.NotNil(t, restored)
 	assert.Equal(t, corev1.ConditionFalse, restored.Status)
-	assert.Equal(t, reasonGroupPending, restored.Reason)
+	assert.Equal(t, podcontract.RestoreReasonGroupPending, restored.Reason)
 	assert.False(t, podcontract.ClassifyRestoreOutcome([]corev1.PodCondition{*restored}).Terminal(),
 		"the agent's own wait is not an outcome")
 	assert.Empty(t, restoreFn.steps())
@@ -543,7 +543,7 @@ func TestDeclaredGroupRestoreWaitsForClaim(t *testing.T) {
 			rg := newRestoreGroup(t)
 			pod := rg.pods[0]
 			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
-			want := reasonGroupPending
+			want := podcontract.RestoreReasonGroupPending
 			if !valid {
 				delete(pod.Labels, "member")
 				want = podcontract.RestoreReasonIncompatible
@@ -575,7 +575,7 @@ func TestClaimedGroupRestoreWaitsForFormation(t *testing.T) {
 	assert.False(t, serveTarget(t, w, rg.pods[0]))
 	got := podCondition(t, w, rg.pods[0].Name, podcontract.RestoredCondition)
 	require.NotNil(t, got)
-	assert.Equal(t, reasonGroupPending, got.Reason)
+	assert.Equal(t, podcontract.RestoreReasonGroupPending, got.Reason)
 	assert.Empty(t, k.list())
 }
 
@@ -1013,7 +1013,7 @@ func TestGroupRestoreCacheMissConfirmsAttemptLive(t *testing.T) {
 			case tc.live:
 				assert.Empty(t, k.list())
 				require.NotNil(t, got)
-				assert.Equal(t, reasonGroupPending, got.Reason)
+				assert.Equal(t, podcontract.RestoreReasonGroupPending, got.Reason)
 			case tc.ambiguous:
 				assert.Empty(t, k.list())
 				require.NotNil(t, got)
@@ -1503,7 +1503,7 @@ func TestGroupRestoreWaitsOutATransientRead(t *testing.T) {
 		assert.True(t, serveTarget(t, w, rg.pods[0]), "a failed read of the %s is tried again", kind)
 		restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
 		require.NotNil(t, restored)
-		assert.Equal(t, reasonGroupPending, restored.Reason)
+		assert.Equal(t, podcontract.RestoreReasonGroupPending, restored.Reason)
 		assert.Contains(t, restored.Message, want)
 		assert.Nil(t, podCondition(t, w, "target-0", podcontract.GroupRestoreFailedCondition))
 	}
@@ -1671,7 +1671,7 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 			assert.Contains(t, restored.Message, cause)
 			assert.Equal(t, 1, starts, "the retry does not replay the work")
 			if tc.unclaimed {
-				assert.Equal(t, reasonGroupPending, restored.Reason)
+				assert.Equal(t, podcontract.RestoreReasonGroupPending, restored.Reason)
 				assert.False(t, w.restoreHandled(pod))
 				assert.False(t, isRestoreTerminal(readTarget(t, w, pod)))
 				return
@@ -2357,7 +2357,7 @@ func TestCheckGroupPin(t *testing.T) {
 			assert.Equal(t, tc.reads, podReads(w), "a mismatch in the cache is confirmed with one read")
 			switch {
 			case tc.pending:
-				assert.Equal(t, reasonGroupPending, pendingRestoreReason(t, err))
+				assert.Equal(t, podcontract.RestoreReasonGroupPending, pendingRestoreReason(t, err))
 			case tc.wantReason != "":
 				var check *groupCheckError
 				require.ErrorAs(t, err, &check)
@@ -2584,11 +2584,23 @@ func TestEnqueueGroupTargets(t *testing.T) {
 	require.NoError(t, indexer.Add(other))
 	w.restorePodLister = corev1listers.NewPodLister(indexer)
 
-	w.enqueueGroupTargets(mustUnstructured(t, rg.restore))
+	obj := mustUnstructured(t, rg.restore)
+	for name, event := range map[string]any{
+		"update": obj,
+		"missed deletion": cache.DeletedFinalStateUnknown{
+			Key: client.ObjectKeyFromObject(rg.restore).String(),
+			Obj: obj,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w.enqueueGroupTargets(event)
 
-	require.Equal(t, 1, w.restoreQueue.Len(), "only the targets on this node are queued")
-	key, _ := w.restoreQueue.Get()
-	assert.Equal(t, client.ObjectKeyFromObject(rg.pods[0]), key)
+			require.Equal(t, 1, w.restoreQueue.Len(), "only the targets on this node are queued")
+			key, _ := w.restoreQueue.Get()
+			defer w.restoreQueue.Done(key)
+			assert.Equal(t, client.ObjectKeyFromObject(rg.pods[0]), key)
+		})
+	}
 }
 
 func TestRestoreAttemptWakeupSkipsAnUndeclaredUnclaimedPod(t *testing.T) {
@@ -2970,7 +2982,7 @@ func TestGroupPostRestoreFailureRetriesOnlyItsFinalReport(t *testing.T) {
 				t.Error("a saved post-restore outcome must not run group cleanup")
 				return nil, nil
 			}
-			outcome := groupPostRestoreFailure(restoreMemberOf(rg.restore, pod.UID), pod, errors.New("the pinned destination may still be running"))
+			outcome := failedOutcomeWithoutCleanup(restoreMemberOf(rg.restore, pod.UID), pod, errors.New("the pinned destination may still be running"))
 			require.ErrorContains(t, w.finishGroupRestore(t.Context(), w.log, pod, outcome), "final report write failed")
 
 			assert.False(t, serveTarget(t, w, pod))

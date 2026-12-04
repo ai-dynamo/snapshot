@@ -8,17 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"time"
 
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
-
-// groupFailTimeout bounds failing an attempt after a member's capture or
-// restore failed, which may have to wait for the coordinator.
-const groupFailTimeout = 30 * time.Second
 
 // admitCapture runs a capture's admission: the member publishes its Pod IP, its
 // Pod's UID and its captured container, reads every other member's, and passes
@@ -94,21 +89,11 @@ func failGroupOnFailure(ctx context.Context, log logr.Logger, g *group.Member, r
 		return
 	}
 	if r := recover(); r != nil {
-		failGroup(ctx, log, g)
+		g.FailAttempt(ctx, log)
 		panic(r)
 	}
 	if *retErr != nil {
-		failGroup(ctx, log, g)
-	}
-}
-
-// failGroup ends g's attempt for every member, after this member's capture or
-// restore failed.
-func failGroup(ctx context.Context, log logr.Logger, g *group.Member) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), groupFailTimeout)
-	defer cancel()
-	if err := g.Fail(ctx); err != nil {
-		log.Error(err, "Failed to fail the pod group's attempt", "attempt", g.Attempt())
+		g.FailAttempt(ctx, log)
 	}
 }
 

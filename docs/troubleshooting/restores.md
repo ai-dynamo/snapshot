@@ -57,7 +57,8 @@ message of `nvidia.com/Restored` for a reason of the member's own:
 | Reason | Cause | What to do |
 | --- | --- | --- |
 | `PodIPChanged` | The Pod, its destination container, or its IP is not the one the operator pinned, for example after a container restart | Retire the replica and create new restore Pods |
-| `CoordinatorUnreachable` | The node agent could not join the group's attempt. The agent's log shows what it waited for | Check that the coordinator Pod on the rank-0 member's node is Ready |
+| `CoordinatorUnreachable` | The join ended early. The group resource may have been deleted or replaced, its configuration may be invalid, or the session may not contain the member | Check the group resource and the agent log for the member's join error |
+| `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
 
 The agent ends the failed attempt's claimed destinations that have yet to
 be released. Retire the whole replica before retrying, including any
@@ -203,6 +204,7 @@ it restores anything. If it cannot, the member fails the attempt with
 
 - The API server was unreachable or refused the status write
 - The restore Pod was deleted or replaced after the operator pinned it
+- The agent could not query the container runtime to verify the destination after admission
 
 ```bash
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions}'

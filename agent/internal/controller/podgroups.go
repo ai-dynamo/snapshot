@@ -20,12 +20,6 @@ import (
 
 // The agent's own reasons for a pod group member, besides the session's.
 const (
-	// reasonGroupPending is the agent's wait on nvidia.com/Restored while a
-	// group target waits for its PodGroupRestore to pin it. Like
-	// SnapshotPending, it is internal to the agent: the Pod contract does not
-	// name it, and podcontract.ClassifyRestoreOutcome reads it as not final.
-	reasonGroupPending = "GroupPending"
-
 	// reasonInvalidPodGroupMember fails a content with invalid membership or
 	// one that requires group support while it is disabled.
 	reasonInvalidPodGroupMember = "InvalidPodGroupMember"
@@ -41,10 +35,6 @@ const (
 	reasonCheckpointInterrupted = "CheckpointInterrupted"
 	reasonRestoreInterrupted    = "RestoreInterrupted"
 )
-
-// groupFailTimeout bounds failing an attempt the controller joined but did not
-// hand to the executor, which may have to wait for the coordinator.
-const groupFailTimeout = 30 * time.Second
 
 // podGroups is the agent's part in pod groups, set by EnablePodGroups.
 type podGroups struct {
@@ -106,18 +96,6 @@ func (w *NodeController) finishAttemptInBackground(ctx context.Context, log logr
 			log.Info("The pod group's attempt ended without every member done", "attempt", attempt, "error", err.Error())
 		}
 	}()
-}
-
-// failAttempt ends g's attempt for every member and closes the connection.
-// The executor does this itself for a capture or restore that fails, so it is
-// the safety net for a member that the controller joined and that failed
-// outside the executor. Failing an attempt that has ended changes nothing.
-func failAttempt(ctx context.Context, log logr.Logger, g *group.Member) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), groupFailTimeout)
-	defer cancel()
-	if err := g.Fail(ctx); err != nil {
-		log.Error(err, "Failed to fail the pod group's attempt", "attempt", g.Attempt())
-	}
 }
 
 // sessionEndReason returns the reason of the session's end when err comes

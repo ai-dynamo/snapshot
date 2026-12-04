@@ -1949,6 +1949,22 @@ func TestRunRestoreRetriesFullRestoreUntilFailureCleanupSucceeds(t *testing.T) {
 	assert.Equal(t, 2, restoreCalls, "CRIU restore should retry when the previous cleanup did not finish")
 }
 
+// TestFailRestoreWithCheckPreservesTheRestoreError keeps both the original
+// restore failure and the identity failure that prevented cleanup.
+func TestFailRestoreWithCheckPreservesTheRestoreError(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	op := restoreOperation{controller: w, pod: pod, log: w.log}
+	restoreErr := errors.New("CRIU restore failed")
+
+	err := op.failRestoreWithCheck(context.Background(), restoreErr, func() error {
+		return targetstatus.ErrContainerChanged
+	})
+	assert.ErrorIs(t, err, restoreErr)
+	assert.ErrorIs(t, err, targetstatus.ErrContainerChanged)
+}
+
 func TestRunRestoreFailureKillsPlaceholder(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	pod.Finalizers = []string{restorePodFinalizer}

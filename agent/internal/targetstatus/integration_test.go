@@ -28,9 +28,8 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// The suite runs against the envtest release that KUBEBUILDER_ASSETS names;
-// make test-integration runs it on the oldest supported Kubernetes and the
-// newest.
+// The suite runs against the envtest release that KUBEBUILDER_ASSETS names.
+// Each invocation of make test-integration selects one Kubernetes version.
 func TestApplyAgainstAnAPIServer(t *testing.T) {
 	env := &envtest.Environment{}
 	restConfig, err := env.Start()

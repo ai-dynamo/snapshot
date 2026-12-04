@@ -62,7 +62,7 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
 	replaced := func(live *corev1.Pod, err error) (*corev1.Pod, bool) {
-		report := replacedContainerOutcome(member, live, err)
+		report := failedOutcomeWithoutCleanup(member, live, err)
 		report.groupReason = reason
 		return nil, w.finishGroupRestore(ctx, log, live, report) != nil
 	}
@@ -78,11 +78,8 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if terminated {
 		// The container ID can still locate the host Pod's control volume
 		// even after its process has exited.
-		for _, status := range live.Status.ContainerStatuses {
-			if status.Name == destination {
-				op.containerID = snapshotruntime.StripCRIScheme(status.ContainerID)
-				break
-			}
+		if status := containerStatus(live, destination); status != nil {
+			op.containerID = snapshotruntime.StripCRIScheme(status.ContainerID)
 		}
 	} else {
 		pid, err = op.resolveRestorePID(ctx)
@@ -243,12 +240,8 @@ func groupDestinationTerminated(pod *corev1.Pod, destination string) bool {
 			return false
 		}
 	}
-	for _, container := range pod.Status.ContainerStatuses {
-		if container.Name == destination {
-			return container.State.Terminated != nil
-		}
-	}
-	return false
+	status := containerStatus(pod, destination)
+	return status != nil && status.State.Terminated != nil
 }
 
 const groupControlVolumeMissing = "cannot determine whether the restore destination was released because its control volume is gone"

@@ -372,7 +372,7 @@ func (w *NodeController) endFailedMember(
 	ctx context.Context, logger logr.Logger, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod,
 	g *group.Member, reason string, cause error,
 ) error {
-	failAttempt(ctx, logger, g)
+	g.FailAttempt(ctx, logger)
 	if !contentStarted(content) {
 		w.leaveSourceAsFound(ctx, pod)
 	} else if content.Status.StartedContainerID != "" {

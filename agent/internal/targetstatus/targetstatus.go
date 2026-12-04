@@ -13,8 +13,8 @@
 //
 // A write is a server-side apply of the Pod's status subresource that sets
 // metadata.uid and metadata.resourceVersion, which the API server checks. It
-// needs no permission beyond patch on pods/status, and it changes only the
-// conditions its field manager owns, so the kubelet's conditions are kept.
+// needs patch on pods/status and get on pods for the retry. It changes only
+// the conditions its field manager owns, so the kubelet's conditions are kept.
 package targetstatus
 
 import (

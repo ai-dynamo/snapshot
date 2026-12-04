@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -184,6 +185,17 @@ func (m *Member) Barrier(ctx context.Context, name string) error {
 		return fmt.Errorf("barrier %s: %w", name, err)
 	}
 	return nil
+}
+
+// FailAttempt fails the attempt and closes its connection, even when the
+// member's own context was cancelled. The coordinator has up to 30 seconds
+// to accept this member's report or publish the attempt's end.
+func (m *Member) FailAttempt(ctx context.Context, log logr.Logger) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if err := m.Fail(ctx); err != nil {
+		log.Error(err, "Failed to fail the pod group's attempt", "attempt", m.Attempt())
+	}
 }
 
 // Fail ends the attempt for every member, unless it has ended already, and

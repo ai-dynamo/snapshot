@@ -85,5 +85,5 @@ func groupRestoreContentReadError(kind, name string, err error) error {
 	if apierrors.IsNotFound(err) {
 		return fmt.Errorf("%s %s is gone: %w", kind, name, err)
 	}
-	return newRestorePendingError(reasonGroupPending, fmt.Sprintf("Unable to read %s %s; retrying: %v", kind, name, err))
+	return newRestorePendingError(podcontract.RestoreReasonGroupPending, fmt.Sprintf("Unable to read %s %s; retrying: %v", kind, name, err))
 }

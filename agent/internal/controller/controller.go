@@ -1432,12 +1432,12 @@ func (op *restoreOperation) failRestoreWithCheck(ctx context.Context, restoreErr
 	}
 	if check != nil {
 		if err := check(); err != nil {
-			return err
+			return errors.Join(restoreErr, err)
 		}
 	}
 	if err != nil {
 		op.markRestoreFailedOnHost(podUID)
-		return errors.Join(restoreErr, err)
+		return errors.Join(restoreErr, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err))
 	}
 	if err := op.endRestoreDestination(pid); err != nil {
 		return errors.Join(restoreErr, err)
@@ -1454,7 +1454,7 @@ func (op *restoreOperation) resolveRestorePID(ctx context.Context) (int, error) 
 	if err == nil {
 		err = fmt.Errorf("runtime returned invalid PID %d", pid)
 	}
-	return 0, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err)
+	return 0, err
 }
 
 // hostPodUID gives kubelet's Pod directory name. It can differ from the API
@@ -1874,10 +1874,9 @@ func (w *NodeController) restoreArtifactReady(log logr.Logger, podKey, artifactP
 // published the target container ID. The restore controller polls the node
 // runtime when status publication lags container creation.
 func restoreContainerIDFromStatus(pod *corev1.Pod, containerName string) string {
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == containerName && status.ContainerID != "" && status.State.Running != nil {
-			return snapshotruntime.StripCRIScheme(status.ContainerID)
-		}
+	status := containerStatus(pod, containerName)
+	if status != nil && status.ContainerID != "" && status.State.Running != nil {
+		return snapshotruntime.StripCRIScheme(status.ContainerID)
 	}
 	return ""
 }
