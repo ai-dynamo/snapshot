@@ -1415,11 +1415,26 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 }
 
 func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) error {
+	return op.failRestoreWithCheck(ctx, restoreErr, nil)
+}
+
+// failRestoreWithCheck checks the destination after the runtime lookup, just
+// before writing a marker or signalling the destination.
+func (op *restoreOperation) failRestoreWithCheck(ctx context.Context, restoreErr error, check func() error) error {
 	logWithStep(op.log, restoreErr).Error(restoreErr, "External restore failed")
 	// Re-resolve because restore may fail before discovering the placeholder PID.
 	pid, err := op.resolveRestorePID(ctx)
+	var podUID string
 	if err != nil {
-		op.markRestoreFailedOnHost(op.hostPodUID(ctx))
+		podUID = op.hostPodUID(ctx)
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		op.markRestoreFailedOnHost(podUID)
 		return errors.Join(restoreErr, err)
 	}
 	if err := op.endRestoreDestination(pid); err != nil {

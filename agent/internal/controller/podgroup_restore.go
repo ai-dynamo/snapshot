@@ -532,15 +532,12 @@ func (w *NodeController) matchPin(pod *corev1.Pod, m *restoreMember, pinned stri
 		return "", &groupCheckError{reason: snapshotv1alpha1.PodGroupReasonPodIPChanged, err: err}
 	}
 	current := restoreContainerIDFromStatus(pod, destination)
-	if started, ok := w.startedRestoreContainers.Load(restoreContainerKey(pod.UID, destination)); ok {
-		id := started.(string)
-		if id != pinned {
-			return "", groupCheckFailed(snapshotv1alpha1.PodGroupReasonPodIPChanged,
-				"%w: NRI saw container %q with ID %s, expected %s", targetstatus.ErrContainerChanged, destination, id, pinned)
-		}
-		if current == "" {
-			current = id
-		}
+	started, err := w.nriContainerForPin(pod, destination, pinned)
+	if err != nil {
+		return "", &groupCheckError{reason: snapshotv1alpha1.PodGroupReasonPodIPChanged, err: err}
+	}
+	if current == "" {
+		current = started
 	}
 	switch {
 	case current == "":
@@ -550,6 +547,20 @@ func (w *NodeController) matchPin(pod *corev1.Pod, m *restoreMember, pinned stri
 			"container %q is %s, not the pinned %s", destination, current, pinned)
 	}
 	return current, nil
+}
+
+// nriContainerForPin rejects an observed replacement even when kubelet still
+// reports the pinned container.
+func (w *NodeController) nriContainerForPin(pod *corev1.Pod, destination, pinned string) (string, error) {
+	if started, ok := w.startedRestoreContainers.Load(restoreContainerKey(pod.UID, destination)); ok {
+		id := started.(string)
+		if pinned != "" && id != pinned {
+			return "", fmt.Errorf("%w: NRI saw container %q with ID %s, expected %s",
+				targetstatus.ErrContainerChanged, destination, id, pinned)
+		}
+		return id, nil
+	}
+	return "", nil
 }
 
 // confirmPinMismatch reads the Pod from the API server, once, for a target
@@ -841,6 +852,19 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 	pod = live
 	destination := m.mapping.Destination
 	pinned := pinnedContainerID(m)
+	checkNRI := func() error {
+		_, err := w.nriContainerForPin(pod, destination, pinned)
+		return err
+	}
+	replaced := func(err error) bool {
+		cause := fmt.Errorf("the agent restarted after the member started, and its container was replaced: %w; "+
+			"a restore-complete left in its control volume proves nothing, and a member that started is never restored again", err)
+		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonRestoreInterrupted, cause.Error())
+		return w.finishGroupRestore(ctx, log, pod, replacedContainerOutcome(m, pod, cause)) != nil
+	}
+	if err := checkNRI(); err != nil {
+		return replaced(err)
+	}
 	var containerID string
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == destination {
@@ -849,11 +873,7 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 		}
 	}
 	if containerID != "" && pinned != "" && containerID != pinned {
-		cause := fmt.Errorf("the agent restarted after the member started, and container %q was replaced since (%s, not the pinned %s); "+
-			"a restore-complete left in its control volume proves nothing, and a member that started is never restored again",
-			destination, containerID, pinned)
-		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonRestoreInterrupted, cause.Error())
-		return w.finishGroupRestore(ctx, log, pod, replacedContainerOutcome(m, pod, cause)) != nil
+		return replaced(fmt.Errorf("container %q has ID %s, expected %s", destination, containerID, pinned))
 	}
 
 	if containerID == "" {
@@ -876,11 +896,14 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 	if exited {
 		pid = 0
 		released, err = w.groupDestinationReleasedOnHost(op.hostPodUID(ctx), destination, m.attempt())
-		if errors.Is(err, fs.ErrNotExist) {
-			outcome := failedOutcome(m, pod, "", errors.New(groupControlVolumeMissing))
-			outcome.skipDestinationCleanup = true
-			return w.finishGroupRestore(ctx, log, pod, outcome) != nil
-		}
+	}
+	if pinErr := checkNRI(); pinErr != nil {
+		return replaced(pinErr)
+	}
+	if exited && errors.Is(err, fs.ErrNotExist) {
+		outcome := failedOutcome(m, pod, "", errors.New(groupControlVolumeMissing))
+		outcome.skipDestinationCleanup = true
+		return w.finishGroupRestore(ctx, log, pod, outcome) != nil
 	}
 	if err != nil {
 		log.Error(err, "Cannot tell whether the interrupted member was released; checking again")
@@ -888,18 +911,25 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 	}
 	if !released {
 		cause := errors.New("the agent restarted after the member started, before its release; a member that started is never restored again")
-		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonRestoreInterrupted, cause.Error())
 		if pid != 0 {
-			cause = op.failRestore(ctx, cause)
+			cause = op.failRestoreWithCheck(ctx, cause, checkNRI)
+			if errors.Is(cause, targetstatus.ErrContainerChanged) {
+				return replaced(cause)
+			}
 		}
+		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonRestoreInterrupted, cause.Error())
 		return w.finishGroupRestore(ctx, log, pod, failedOutcome(m, pod, "", cause)) != nil
 	}
 
-	if err := w.planRecoveredPostRestore(ctx, log, pod, m, op); err != nil {
-		if errors.As(err, new(*restorePendingError)) {
+	planErr := w.planRecoveredPostRestore(ctx, log, pod, m, op)
+	if err := checkNRI(); err != nil {
+		return replaced(err)
+	}
+	if planErr != nil {
+		if errors.As(planErr, new(*restorePendingError)) {
 			return true
 		}
-		err = op.failGroupPostRestore(ctx, err)
+		err := op.failGroupPostRestore(ctx, planErr)
 		if errors.Is(err, errRestoreInterrupted) {
 			return false
 		}
@@ -910,6 +940,9 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 			return false
 		}
 		return w.finishGroupRestore(ctx, log, pod, groupPostRestoreFailure(m, pod, err)) != nil
+	}
+	if err := checkNRI(); err != nil {
+		return replaced(err)
 	}
 	return w.finishGroupRestore(ctx, log, pod, succeededOutcome(m, pod,
 		fmt.Sprintf("Restored member %s of PodGroupRestore %s into destination container %s", m.id, m.restore.Name, destination))) != nil

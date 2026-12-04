@@ -20,6 +20,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -647,6 +648,142 @@ func TestFailedAttemptEndsOnlyUnreleasedClaimedDestinations(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanupAndRecoveryCheckNRIForAReplacement(t *testing.T) {
+	for _, failedAttempt := range []bool{true, false} {
+		path := "restart recovery"
+		if failedAttempt {
+			path = "failed attempt cleanup"
+		}
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name              string
+				replaceBefore     bool
+				replaceOnRead     bool
+				replaceOnClaim    bool
+				replaceOnLookup   bool
+				replaceOnHostRead bool
+				replaceOnPlan     bool
+				replaceOnAction   bool
+				releaseProof      bool
+			}{
+				{name: "replacement already known", replaceBefore: true, releaseProof: true},
+				{name: "replacement observed during release read", replaceOnRead: true, releaseProof: true},
+				{name: "replacement observed during unreleased read", replaceOnRead: true},
+				{name: "replacement observed during the live claim read", replaceOnClaim: true},
+				{name: "replacement observed during the last runtime lookup", replaceOnLookup: true},
+				{name: "replacement observed during host volume read", replaceOnHostRead: true},
+				{name: "replacement observed while planning post-restore", replaceOnPlan: true, releaseProof: true},
+				{name: "replacement observed before the success report", replaceOnAction: true, releaseProof: true},
+				{name: "NRI reports the pin"},
+			} {
+				if (tc.replaceOnClaim && !failedAttempt) || ((tc.replaceOnLookup || tc.replaceOnPlan || tc.replaceOnAction) && failedAttempt) {
+					continue
+				}
+				t.Run(tc.name, func(t *testing.T) {
+					rg := newRestoreGroup(t)
+					pod := rg.pods[0]
+					markStarted(pod)
+					if failedAttempt {
+						failRestoreAttempt(rg)
+					}
+					if tc.replaceOnAction {
+						withPostRestore(rg, intstr.FromInt32(8000))
+					}
+					w, k, s := groupRestoreController(t, nil, rg, nil)
+					key := restoreContainerKey(pod.UID, "engine")
+					pinned := snapshotruntime.StripCRIScheme(pod.Status.ContainerStatuses[0].ContainerID)
+					w.startedRestoreContainers.Store(key, pinned)
+					replacement := func() { w.startedRestoreContainers.Store(key, "new-engine") }
+					if tc.replaceBefore {
+						replacement()
+					}
+					s.complete = tc.releaseProof
+					readVolume := false
+					w.readControlSentinelFn = func(pid int, name string) ([]byte, error) {
+						readVolume = true
+						if tc.replaceOnRead {
+							replacement()
+						}
+						return s.read(pid, name)
+					}
+					if tc.replaceOnClaim {
+						w.clientset.(*fake.Clientset).PrependReactor("get", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
+							if readVolume {
+								replacement()
+							}
+							return false, nil, nil
+						})
+					}
+					if tc.replaceOnLookup {
+						w.runtime = &runtimeBeforeLookup{Runtime: w.runtime, before: func() {
+							if readVolume {
+								replacement()
+							}
+						}}
+					}
+					if tc.replaceOnHostRead {
+						rt := w.runtime.(*fakeRuntime)
+						rt.resolveContainerPID = 0
+						rt.containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
+							return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+						}
+						w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) {
+							replacement()
+							return nil, nil
+						}
+					}
+					if tc.replaceOnPlan {
+						failReads(w, func(obj client.Object) error {
+							if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
+								replacement()
+							}
+							return nil
+						})
+					}
+					if tc.replaceOnAction {
+						w.hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+							replacement()
+							return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+						})}
+					}
+					hostWrites := 0
+					w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+						hostWrites++
+						return nil
+					}
+
+					assert.False(t, serveTarget(t, w, pod))
+
+					got := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+					require.NotNil(t, got)
+					assert.Equal(t, podcontract.RestoreReasonFailed, got.Reason)
+					assert.Zero(t, hostWrites)
+					if tc.name != "NRI reports the pin" {
+						assert.Contains(t, got.Message, "NRI saw")
+						assert.Empty(t, k.list())
+						assert.Empty(t, s.written)
+					} else {
+						assert.Equal(t, []int{7}, k.list())
+						assert.NotEmpty(t, s.get("7/"+podcontract.RestoreFailedFile))
+					}
+				})
+			}
+		})
+	}
+}
+
+// runtimeBeforeLookup runs before just the process lookup, with the other
+// runtime calls handled by the embedded runtime.
+type runtimeBeforeLookup struct {
+	snapshotruntime.Runtime
+	before func()
+}
+
+func (r *runtimeBeforeLookup) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
+	r.before()
+	return r.Runtime.ResolveContainer(ctx, id)
 }
 
 func TestFormedAttemptEndsClaimedPodOutsideMembership(t *testing.T) {

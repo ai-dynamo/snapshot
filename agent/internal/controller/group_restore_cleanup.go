@@ -66,8 +66,7 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		outcome.message += "; cannot identify a single restore destination"
 		return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
-	containerID := w.groupDestinationContainerID(live, destination)
-	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
+	replaced := func(live *corev1.Pod, err error) (*corev1.Pod, bool) {
 		if outcome.panicPod != nil {
 			return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 		}
@@ -77,6 +76,13 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		return nil, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
 	}
 	pinned := pinnedContainerID(member)
+	if _, err := w.nriContainerForPin(live, destination, pinned); err != nil {
+		return replaced(live, err)
+	}
+	containerID := w.groupDestinationContainerID(live, destination)
+	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
+		return replaced(live, err)
+	}
 	terminated := groupDestinationExited(live, destination, pinned)
 	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: containerID, log: log}
 	var pid int
@@ -107,10 +113,16 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if pid == 0 {
 		podUID = op.hostPodUID(ctx)
 		released, err = w.groupDestinationReleasedOnHost(podUID, destination, claim)
-		if errors.Is(err, fs.ErrNotExist) && (terminated || w.pinnedContainerExited(ctx, pinned)) {
-			outcome.message += "; " + groupControlVolumeMissing
-			return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
+		if errors.Is(err, fs.ErrNotExist) && !terminated {
+			terminated = w.pinnedContainerExited(ctx, pinned)
 		}
+	}
+	if _, err := w.nriContainerForPin(live, destination, pinned); err != nil {
+		return replaced(live, err)
+	}
+	if pid == 0 && terminated && errors.Is(err, fs.ErrNotExist) {
+		outcome.message += "; " + groupControlVolumeMissing
+		return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
 	if err != nil {
 		log.Error(err, "Cannot tell whether the restore destination was released; checking again")
@@ -132,6 +144,9 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	}
 	if isRestoreSucceeded(live) {
 		return live, false
+	}
+	if _, err := w.nriContainerForPin(live, destination, pinned); err != nil {
+		return replaced(live, err)
 	}
 	currentID := w.groupDestinationContainerID(live, destination)
 	if currentID != containerID || checkGroupCleanupContainer(live, member, currentID) != nil {
