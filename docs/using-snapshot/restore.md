@@ -117,6 +117,39 @@ kubectl get pods --namespace "$WORKLOAD_NAMESPACE" \
 It prints `True`. If the restore does not complete, see
 [Troubleshoot Restores](../troubleshooting/restores.md).
 
+## Restore More Replicas
+
+Every pod of the restored Deployment restores from the same snapshot. To start
+more replicas, scale the Deployment. Each new replica needs as many free GPUs
+as your recipe uses.
+
+1. Scale the Deployment to two replicas:
+
+   ```bash
+   kubectl scale deployment "$RESTORED_NAME" \
+     --namespace "$WORKLOAD_NAMESPACE" \
+     --replicas=2
+   ```
+
+2. Wait for the rollout to finish:
+
+   ```bash
+   kubectl rollout status \
+     --namespace "$WORKLOAD_NAMESPACE" \
+     deployment/"$RESTORED_NAME" \
+     --timeout="$WAIT"
+   ```
+
+3. Check the `nvidia.com/Restored` condition of each pod:
+
+   ```bash
+   kubectl get pods --namespace "$WORKLOAD_NAMESPACE" \
+     --selector app="$RESTORED_NAME" \
+     --output jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="nvidia.com/Restored")].status}{"\n"}{end}'
+   ```
+
+   Each line ends with `True`.
+
 ## One Restore per Pod
 
 A pod gets one restore. The supported frameworks use a Deployment, which restarts
