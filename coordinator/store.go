@@ -33,6 +33,8 @@ type Store interface {
 	// as it is inserted, or reports session.ErrNotYet when the wait expires. The
 	// wait starts once the coordinator has answered that key is absent, so
 	// however short it is, Get returns the value of a key that exists.
+	// Before returning a value or reporting absence, including after the wait
+	// expires, Get verifies the session within ctx.
 	// It returns early, with how the session ended, if the session ends first,
 	// and with ctx's error if ctx is done first. A wait whose bucket holds its
 	// most consumers waits for one to free, within the wait.
