@@ -5,21 +5,23 @@ the snapshot. A restored replica reloads the weights through
 [ModelExpress](https://github.com/ai-dynamo/modelexpress): from a running
 replica over RDMA, or from the model cache when no replica is running.
 
-With an 80B model on one B200, the snapshot is 12.1 GiB instead of 160.6 GiB,
-and a replica after the first is ready in 11.3 s instead of 18.3 s. The first
-replica takes 21.5 s instead of 18.3 s, because it reads the weights from the
-model cache. See
+With the Qwen3-Next 80B recipe on one B200, the snapshot is 12.1 GiB instead
+of 160.6 GiB, and a replica after the first is ready in 11.3 s instead of
+18.3 s. The first replica takes 21.5 s instead of 18.3 s, because it reads the
+weights from the model cache. See
 [Restore with ModelExpress](../../overview/performance.md#restore-with-modelexpress).
 
-The recipe is the vLLM Qwen3 0.6B recipe with the changes that this page lists.
-Read [Prepare a vLLM Workload](vllm.md) first.
+The recipe runs Qwen3-Next 80B on one GPU. It follows the vLLM recipes, with
+the changes that this page lists. Read [Prepare a vLLM Workload](vllm.md)
+first.
 
 Before you start, complete [Before You Start](../README.md#before-you-start) and
 [Choose Your Recipe](../README.md#choose-your-recipe) with the
 `vllm-modelexpress` row. Run the commands from `docs/using-snapshot`.
 
-The recipe needs GPU nodes with RDMA devices that Pods can request. Without
-RDMA, ModelExpress cannot copy the weights between replicas. See
+The recipe needs a GPU with at least 180 GB of memory, such as a B200 or B300,
+on nodes with RDMA devices that Pods can request. Without RDMA, ModelExpress
+cannot copy the weights between replicas. See
 [Check the RDMA Resource](#check-the-rdma-resource).
 
 > [!NOTE]
@@ -39,7 +41,7 @@ the files in `vllm/`.
 |------|--------|
 | `Dockerfile` | Adds the ModelExpress client to a vLLM nightly image. |
 | `app.py` | Before the checkpoint, calls `sleep(level=2)`. After the restore, reloads the weights. See the next two sections. |
-| `capture/qwen3-0.6b.yaml`, `capture/qwen3-0.6b-snapshotjob.yaml` | Set `load_format` to `modelexpress`, and set `MX_SERVER_ADDRESS` and `UCX_TLS`. |
+| `capture/qwen3-next-80b.yaml`, `capture/qwen3-next-80b-snapshotjob.yaml` | Set `load_format` to `modelexpress`, and set `MX_SERVER_ADDRESS` and `UCX_TLS`. |
 | `restore/1-gpu.yaml` | Requests the RDMA devices. |
 
 ### Before the Checkpoint
@@ -118,8 +120,8 @@ nodes, add `--platform` with the platform of the nodes to the build command,
 for example `--platform linux/amd64`.
 
 Replace every `${VLLM_MODELEXPRESS_IMAGE}` with your image in the three
-manifests: `vllm-modelexpress/capture/qwen3-0.6b.yaml`,
-`vllm-modelexpress/capture/qwen3-0.6b-snapshotjob.yaml`, and
+manifests: `vllm-modelexpress/capture/qwen3-next-80b.yaml`,
+`vllm-modelexpress/capture/qwen3-next-80b-snapshotjob.yaml`, and
 `vllm-modelexpress/restore/1-gpu.yaml`.
 
 ## Create the app.py ConfigMap
@@ -147,16 +149,17 @@ source replica itself. Continue with
    ```bash
    kubectl apply \
      --namespace "$WORKLOAD_NAMESPACE" \
-     --filename vllm-modelexpress/capture/qwen3-0.6b.yaml
+     --filename vllm-modelexpress/capture/qwen3-next-80b.yaml
    ```
 
-2. Wait until the replica is safe to checkpoint:
+2. Wait until the replica is safe to checkpoint. The first run downloads the
+   model, so allow up to an hour:
 
    ```bash
    kubectl rollout status \
      --namespace "$WORKLOAD_NAMESPACE" \
-     deployment/vllm-modelexpress-qwen3-0-6b-source \
-     --timeout=30m
+     deployment/vllm-modelexpress-qwen3-next-80b-source \
+     --timeout=60m
    ```
 
 3. List the generated pod. Use its name in the `PodSnapshot` that you create in
@@ -165,7 +168,7 @@ source replica itself. Continue with
    ```bash
    kubectl get pods \
      --namespace "$WORKLOAD_NAMESPACE" \
-     --selector app=vllm-modelexpress-qwen3-0-6b-source
+     --selector app=vllm-modelexpress-qwen3-next-80b-source
    ```
 
 ## Confirm the RDMA Transfer
@@ -185,7 +188,7 @@ It prints one line for each replica that copied the weights. Each line ends
 with the size and speed of the copy, such as:
 
 ```text
-[TIMING] RDMA transfer complete: 340 tensors, 1.20 GB, 0.068s, 141.3 Gbps
+[TIMING] RDMA transfer complete: 737 tensors, 159.38 GB, 8.491s, 150.2 Gbps
 ```
 
 ## Next Steps

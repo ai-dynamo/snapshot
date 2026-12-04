@@ -1,29 +1,19 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotJob
 metadata:
-  name: vllm-modelexpress-qwen3-0-6b-source
+  name: vllm-modelexpress-qwen3-next-80b-snapshot
 spec:
-  replicas: 1
-  progressDeadlineSeconds: 1800
-  strategy:
-    type: Recreate
-  selector:
-    matchLabels:
-      app: vllm-modelexpress-qwen3-0-6b-source
-  template:
-    metadata:
-      labels:
-        app: vllm-modelexpress-qwen3-0-6b-source
+  activeDeadlineSeconds: 7200
+  podSnapshotTemplate:
+    targetContainers:
+      - main
+  podTemplate:
     spec:
       terminationGracePeriodSeconds: 1
       runtimeClassName: nvidia
-      securityContext:
-        seccompProfile:
-          type: Localhost
-          localhostProfile: profiles/block-iouring.json
       nodeSelector:
         nvidia.com/gpu.present: "true"
       initContainers:
@@ -37,8 +27,9 @@ spec:
             - |
               import sys
               from huggingface_hub import snapshot_download
-              snapshot_download(repo_id=sys.argv[1])
-            - Qwen/Qwen3-0.6B
+              snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2])
+            - Qwen/Qwen3-Next-80B-A3B-Instruct
+            - 9c7f2fbe84465e40164a94cc16cd30b6999b0cc7
           env:
             - name: HF_HOME
               value: /hf-cache
@@ -55,7 +46,12 @@ spec:
             - python3
             - /snapshot-app/app.py
           args:
-            - '{"model": "Qwen/Qwen3-0.6B", "load_format": "modelexpress"}'
+            - |-
+              {
+                "model": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+                "revision": "9c7f2fbe84465e40164a94cc16cd30b6999b0cc7",
+                "load_format": "modelexpress"
+              }
           env:
             - name: HF_HUB_DISABLE_XET
               value: "1"
@@ -66,7 +62,7 @@ spec:
             - name: VLLM_MAX_MODEL_LEN
               value: "2048"
             - name: VLLM_GPU_MEMORY_UTILIZATION
-              value: "0.30"
+              value: "0.95"
             # A restored process keeps this Pod's environment, so the
             # ModelExpress settings go here and not in the restore profile.
             - name: MX_SERVER_ADDRESS
@@ -81,19 +77,9 @@ spec:
           resources:
             limits:
               nvidia.com/gpu: "1"
-          readinessProbe:
-            exec:
-              command:
-                - cat
-                - /snapshot-control/ready-for-snapshot
-            periodSeconds: 1
-            failureThreshold: 1800
           volumeMounts:
             - name: model-cache
               mountPath: /hf-cache
-            - name: snapshot-control
-              mountPath: /snapshot-control
-              subPath: main
             - name: shm
               mountPath: /dev/shm
             - name: app
@@ -103,8 +89,6 @@ spec:
         - name: model-cache
           persistentVolumeClaim:
             claimName: model-cache
-        - name: snapshot-control
-          emptyDir: {}
         - name: shm
           emptyDir:
             medium: Memory

@@ -101,7 +101,7 @@ Choose one row from the table. The commands on the other pages use it.
 | vLLM, Qwen3 0.6B | `vllm` | `qwen3-0.6b` | `1` |
 | vLLM, GLM 5.3 NVFP4 | `vllm` | `glm-5.3` | `8` |
 | vLLM, DeepSeek V4.1 Flash | `vllm` | `deepseek-v4.1-flash` | `8` |
-| vLLM with ModelExpress, Qwen3 0.6B | `vllm-modelexpress` | `qwen3-0.6b` | `1` |
+| vLLM with ModelExpress, Qwen3-Next 80B | `vllm-modelexpress` | `qwen3-next-80b` | `1` |
 | SGLang, Qwen3 0.6B | `sglang` | `qwen3-0.6b` | `1` |
 | SGLang, GLM 5.3 NVFP4 | `sglang` | `glm-5.3` | `8` |
 | SGLang, DeepSeek V4.1 Flash | `sglang` | `deepseek-v4.1-flash` | `8` |
