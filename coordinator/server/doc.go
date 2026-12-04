@@ -3,7 +3,7 @@
 
 // Package server serves Snapshot coordination sessions from an embedded NATS
 // server with JetStream. The host supplies an Authorizer and calls
-// [Server.MarkReady] after it has ensured sessions for existing attempts.
+// [Server.MarkReady] after it has tried to ensure a session for each unfinished attempt.
 //
 // [Server.Ensure] reserves space for a session's buckets. A full server
 // returns session.ErrTooMany so the host can retry. If the data cannot ever

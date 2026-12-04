@@ -130,13 +130,10 @@ type Config struct {
 	// MaxBytes defaults to DefaultMaxBytes. It must hold the data reservation
 	// of a one-member session and the control bucket of session.MaxMembers.
 	//
-	// MaxBytes is not the coordinator's whole memory. The process also holds,
-	// for each connection, up to session.MaxPending(MaxValue) bytes. This
-	// covers both a socket write in progress and newly queued replies.
-	// The process also holds,
-	// for each bucket, an ingest queue of up to 128 MiB, which nats-server
-	// fills with the writes it has not stored yet. Size the container's memory
-	// limit for MaxBytes plus those.
+	// In addition to MaxBytes, the process holds up to
+	// session.MaxPending(MaxValue) bytes per connection for the socket write
+	// in progress and queued replies, and up to 128 MiB per bucket for writes
+	// nats-server has not stored yet. Include both in the container memory limit.
 	MaxBytes int64
 
 	// MaxValue and MaxLibraryValue are the largest values of the Snapshot and

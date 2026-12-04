@@ -47,6 +47,50 @@ func TestValidateName(t *testing.T) {
 	}
 }
 
+// TestParseBarrierKey accepts a barrier arrival and rejects malformed keys.
+func TestParseBarrierKey(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		key  string
+		ok   bool
+	}{
+		{name: "arrival", key: BarrierKey("admitted", "worker-1"), ok: true},
+		{name: "wrong prefix", key: "left.admitted.worker-1"},
+		{name: "invalid barrier", key: BarrierKey("not allowed", "worker-1")},
+		{name: "dotted member", key: BarrierKey("admitted", "worker.1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name, member, ok := ParseBarrierKey(tc.key)
+			require.Equal(t, tc.ok, ok)
+			if tc.ok {
+				assert.Equal(t, "admitted", name)
+				assert.Equal(t, "worker-1", member)
+			}
+		})
+	}
+}
+
+// TestParseLeftKey accepts a departure key and rejects other prefixes.
+func TestParseLeftKey(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		key    string
+		member string
+		ok     bool
+	}{
+		{name: "departure", key: LeftKey("worker-1"), member: "worker-1", ok: true},
+		{name: "wrong prefix", key: "barrier.admitted.worker-1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, ok := ParseLeftKey(tc.key)
+			require.Equal(t, tc.ok, ok)
+			if tc.ok {
+				assert.Equal(t, tc.member, member)
+			}
+		})
+	}
+}
+
 // TestNamespaceBucket checks the one mapping from a namespace to its bucket,
 // which refuses any other namespace, and that every bucket name fits a stream
 // name.
