@@ -4,17 +4,18 @@
 # Dockerfile for the snapshot-agent image.
 #
 # Build targets. Three named build contexts are required for the agent: `api`
-# (the agent and coordinator modules depend on it via `replace => ../api`),
-# `coordinator` (snapshot-coordinator's module), and `compliance` (attribution
-# helpers shared with the operator image):
+# and `coordinator` (local Go modules), and `compliance` (attribution helpers
+# shared with the operator image):
 #   docker build --platform linux/amd64 --target agent \   (or linux/arm64)
 #     --build-context api=../api --build-context coordinator=../coordinator \
 #     --build-context compliance=../hack/compliance \
 #     -t snapshot-agent:latest .
 #
 # Optional targets for CI:
-#   docker build --target linter --build-context api=../api --build-context coordinator=../coordinator .
-#   docker build --target tester --build-context api=../api --build-context coordinator=../coordinator .
+#   docker build --target linter --build-context api=../api \
+#     --build-context coordinator=../coordinator .   # Run linting
+#   docker build --target tester --build-context api=../api \
+#     --build-context coordinator=../coordinator .   # Run tests
 
 # =============================================================================
 # Build Arguments

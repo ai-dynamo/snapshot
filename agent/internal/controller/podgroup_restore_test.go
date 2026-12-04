@@ -318,7 +318,7 @@ func (m *memberRestore) fn(ctx context.Context, rt snapshotruntime.Runtime, _ lo
 		return executor.RestoreResult{}, err
 	}
 	m.record(fmt.Sprintf("%s admitted: %s", g.ID(), m.report(req.PodName)))
-	if err := req.Committed(ctx); err != nil {
+	if err := req.RecordMemberStarted(ctx); err != nil {
 		return executor.RestoreResult{}, err
 	}
 	m.record(fmt.Sprintf("%s committed: %s", g.ID(), m.report(req.PodName)))
@@ -1479,7 +1479,7 @@ func TestGroupRestoreStopsWhenTheContainerChangesBetweenStartReports(t *testing.
 	restoring := false
 	w, k, s := groupRestoreController(t, srv, rg,
 		func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
-			if err := req.Committed(ctx); err != nil {
+			if err := req.RecordMemberStarted(ctx); err != nil {
 				return executor.RestoreResult{}, err
 			}
 			restoring = true
@@ -1588,7 +1588,7 @@ func TestGroupRestoreDoesNotReleaseAfterItsDeadline(t *testing.T) {
 	var w *NodeController
 	w, k, s := groupRestoreController(t, srv, rg,
 		func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
-			require.NoError(t, req.Committed(ctx))
+			require.NoError(t, req.RecordMemberStarted(ctx))
 			w.nowFn = func() time.Time { return deadline }
 			return executor.RestoreResult{PlaceholderHostPID: 7, RestoredPID: 42}, nil
 		})

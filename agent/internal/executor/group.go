@@ -85,6 +85,23 @@ func checkGroupArtifact(captured *types.PodGroupManifest, rank, members int) err
 	return nil
 }
 
+// failGroupOnFailure is what a capture and a restore defer, with their named
+// error result, to fail g's attempt once they fail. A panic fails the attempt
+// too, and then goes on, or the other members would wait for this one until
+// the deadline. It does nothing for a Pod on its own, whose g is nil.
+func failGroupOnFailure(ctx context.Context, log logr.Logger, g *group.Member, retErr *error) {
+	if g == nil {
+		return
+	}
+	if r := recover(); r != nil {
+		failGroup(ctx, log, g)
+		panic(r)
+	}
+	if *retErr != nil {
+		failGroup(ctx, log, g)
+	}
+}
+
 // failGroup ends g's attempt for every member, after this member's capture or
 // restore failed.
 func failGroup(ctx context.Context, log logr.Logger, g *group.Member) {
@@ -95,13 +112,13 @@ func failGroup(ctx context.Context, log logr.Logger, g *group.Member) {
 	}
 }
 
-// recordCommit calls committed, the caller's record that the member started,
-// once the attempt has committed. This member has changed nothing yet, so a
-// record that cannot be written leaves it as Snapshot found it, and fails the
-// attempt for the members that already started.
-func recordCommit(ctx context.Context, committed func(context.Context) error) error {
-	if committed == nil {
+// recordMemberStarted calls record, the caller's record that the member
+// started, once the attempt has committed. This member has changed nothing
+// yet, so a record that cannot be written leaves it as Snapshot found it, and
+// fails the attempt for the members that already started.
+func recordMemberStarted(ctx context.Context, record func(context.Context) error) error {
+	if record == nil {
 		return nil
 	}
-	return committed(ctx)
+	return record(ctx)
 }

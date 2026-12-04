@@ -332,7 +332,7 @@ func (w *NodeController) runGroupCheckpoint(
 		CuInterposeRequested: cuInterposeRequested,
 		StoreID:              storeID,
 		Group:                g,
-		Committed: func(ctx context.Context) error {
+		RecordMemberStarted: func(ctx context.Context) error {
 			if err := w.recordCaptureStarted(ctx, content, runtimeContainerID); err != nil {
 				return err
 			}

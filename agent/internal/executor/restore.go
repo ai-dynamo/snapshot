@@ -138,12 +138,12 @@ type RestoreRequest struct {
 	// fails the attempt for every member.
 	Group *group.Member
 
-	// Committed, for a member of a pod group, is called once the attempt has
-	// committed, right after the admitted barrier and before the member's
-	// first irreversible step, so the caller can record that the member
-	// started. An error fails the attempt: the barrier has passed, so with
-	// session.ReasonMemberFailed. Nil records nothing.
-	Committed func(context.Context) error
+	// RecordMemberStarted, for a member of a pod group, is called once the
+	// attempt has committed, right after the admitted barrier and before the
+	// member's first irreversible step, so the caller can record that the
+	// member started. An error fails the attempt: the barrier has passed, so
+	// with session.ReasonMemberFailed. Nil records nothing.
+	RecordMemberStarted func(context.Context) error
 
 	// PublishedArtifact, when set, switches restore to the artifact-addressed
 	// RPCs; read from the content's recorded status, never reconstructed here.
@@ -200,20 +200,6 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if mounts == nil {
 		return RestoreResult{}, fmt.Errorf("restore mounter is required")
 	}
-	if req.Group != nil {
-		defer func() {
-			// A panic fails the attempt too, or the other members would wait
-			// for this one until the deadline.
-			if r := recover(); r != nil {
-				failGroup(ctx, log, req.Group)
-				panic(r)
-			}
-			// A restore that only failed its cleanup has released its member.
-			if retErr != nil && !errors.As(retErr, new(*RestoreCleanupError)) {
-				failGroup(ctx, log, req.Group)
-			}
-		}()
-	}
 
 	transactionID := ""
 	broker := pagebroker.Client{ControlSocketPath: req.PageBrokerControlSocketPath}
@@ -266,6 +252,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 		retErr = errors.Join(retErr, cleanupErr)
 	}()
+	// Deferred after the cleanup, so it runs first: the other members learn of
+	// the failure without waiting for this member's cleanup, whose PageBroker
+	// abort alone can take pageBrokerAbortTimeout. A restore that only fails
+	// its cleanup has released its member, and its cleanup's errors join
+	// retErr only after this has run.
+	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
 
 	restoreStart := time.Now()
 	log.Info("=== Starting external restore ===",
@@ -334,7 +326,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
 		groupDuration = time.Since(admitStart)
-		if err := recordCommit(ctx, req.Committed); err != nil {
+		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart, err)
 		}
 	}

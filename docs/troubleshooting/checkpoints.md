@@ -331,6 +331,7 @@ re-taking the checkpoint from a fresh replica.
 - The final destination ran out of space or became unavailable
 - PageBroker restarted (`TRANSACTION_NOT_FOUND`)
 - The transaction expired
+- The checkpoint's timeout, or its pod group attempt's deadline, passed during the CRIU dump, which runs to the end
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c pagebroker

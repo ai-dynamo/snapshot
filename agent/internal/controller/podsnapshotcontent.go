@@ -62,10 +62,10 @@ type CheckpointParams struct {
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
 	// Group, for a member of a pod group, is the member's part in the group's
-	// attempt, and Committed records that the member started once the
+	// attempt, and RecordMemberStarted records that the member started once the
 	// attempt commits. Both are nil for a Pod checkpointed on its own.
-	Group     *group.Member
-	Committed func(context.Context) error
+	Group               *group.Member
+	RecordMemberStarted func(context.Context) error
 }
 
 // singleTargetContainer returns the one capture-target container a source podRef names, from a
@@ -906,7 +906,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,
 		Group:                params.Group,
-		Committed:            params.Committed,
+		RecordMemberStarted:  params.RecordMemberStarted,
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.

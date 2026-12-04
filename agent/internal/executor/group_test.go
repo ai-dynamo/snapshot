@@ -25,6 +25,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -237,7 +238,7 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	}
 }
 
-func TestGroupCheckpointRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T) {
+func TestGroupCheckpointRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		recordErr error
@@ -272,7 +273,7 @@ func TestGroupCheckpointRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testin
 			}
 			req := CheckpointRequest{
 				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
-				Committed: func(context.Context) error {
+				RecordMemberStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
 				},
@@ -288,7 +289,7 @@ func TestGroupCheckpointRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testin
 	}
 }
 
-func TestGroupRestoreRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T) {
+func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		recordErr error
@@ -321,7 +322,7 @@ func TestGroupRestoreRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T
 			req := RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
-				Committed: func(context.Context) error {
+				RecordMemberStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
 				},
@@ -333,6 +334,340 @@ func TestGroupRestoreRecordsTheCommitBeforeItsFirstIrreversibleStep(t *testing.T
 			outcome := <-peerEnded
 			assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
 			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed})
+		})
+	}
+}
+
+func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		peerFails bool
+		wantSteps []string
+		wantStep  Step
+	}{
+		{
+			name:      "the peer arrives late",
+			wantSteps: []string{"record", "the peer arrives at net-freeze", "dump"},
+		},
+		{
+			name:      "the peer fails instead of arriving",
+			peerFails: true,
+			wantSteps: []string{"record", "the peer fails"},
+			wantStep:  StepGroupBarrier,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			steps := make(chan string, 4)
+			letGo := make(chan struct{})
+			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
+				group.NetFreeze, tc.peerFails, letGo, steps)
+			socket := serveCheckpointStaging(t, t.TempDir())
+			// Only the dump is replaced. The GPU checkpoint before net-freeze
+			// runs, with no CUDA process to checkpoint.
+			originalDump := dumpCheckpointFunc
+			t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+			dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+				*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+			) error {
+				steps <- "dump"
+				return nil
+			}
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+			}
+			started := make(chan struct{})
+			req := CheckpointRequest{
+				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+				RecordMemberStarted: func(context.Context) error {
+					steps <- "record"
+					close(started)
+					return nil
+				},
+			}
+			var err error
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+			}()
+
+			holdPeer(t, started, returned, letGo)
+			<-returned
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.peerFails {
+				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			} else {
+				require.NoError(t, err)
+				// As the member's caller does once its part succeeded.
+				require.NoError(t, member.Leave(groupTestContext(t)))
+			}
+			assert.Equal(t, tc.wantSteps, received(steps))
+			require.NoError(t, (<-peerEnded).err)
+		})
+	}
+}
+
+// TestGroupCheckpointDoesNotRepeatAFailedDump checks that a member of a pod
+// group fails the attempt when its dump fails, whatever its retry budget.
+func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
+	member, peer := joinMembers(t)
+	steps := make(chan string, 8)
+	letGo := make(chan struct{})
+	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
+		group.NetFreeze, false, letGo, steps)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	originalDump := dumpCheckpointFunc
+	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+	dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+		*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+	) error {
+		steps <- "dump"
+		return errors.New("the dump failed")
+	}
+	// A capture that may repeat records the process tree first.
+	originalSnapshot := snapshotTreeFunc
+	t.Cleanup(func() { snapshotTreeFunc = originalSnapshot })
+	snapshotTreeFunc = func(string, []int) (snapshotruntime.TreeSnapshot, error) {
+		steps <- "record the tree"
+		return snapshotruntime.TreeSnapshot{1: 1}, nil
+	}
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	started := make(chan struct{})
+	req := CheckpointRequest{
+		ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+		DumpRetriesRemaining: 3,
+		DumpWorthRepeating:   func(error) (bool, string) { return true, "" },
+		RecordMemberStarted: func(context.Context) error {
+			steps <- "record"
+			close(started)
+			return nil
+		},
+	}
+	var err error
+	returned := make(chan struct{})
+	go func() {
+		defer close(returned)
+		_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+	}()
+
+	holdPeer(t, started, returned, letGo)
+	<-returned
+
+	require.ErrorContains(t, err, "the dump failed")
+	<-peerEnded
+	assert.Equal(t, []string{"record", "the peer arrives at net-freeze", "dump"}, received(steps))
+}
+
+// CRIU finishes a dump that outlasts the attempt's deadline, and the capture
+// then fails at its commit. The attempt has ended, and never runs again, so
+// the dump is released rather than kept for a commit that cannot come.
+func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
+	deadline := time.Now().Add(2 * time.Second)
+	member, peer := joinMembersUntil(t, deadline)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	requests := make(chan string, 8)
+	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	// The capture's context ends at the attempt's deadline, as its caller's does.
+	ctx, cancel := context.WithDeadline(groupTestContext(t), deadline)
+	defer cancel()
+	originalDump := dumpCheckpointFunc
+	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+	dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+		*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+	) error {
+		// CRIU takes no context, so the dump goes on past the deadline.
+		<-ctx.Done()
+		return nil
+	}
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(ctx, nil, testr.New(t), req, cfg, inspectNothing(t))
+
+	assert.Equal(t, StepCommitCheckpoint, StepOf(err), "%v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonDeadlineExceeded})
+}
+
+// A session reports a barrier's release that it has recorded even to a capture
+// whose context has ended since. CRIU takes no context, so a member whose
+// capture ended as net-freeze released stops there, before its dump.
+func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
+	ctx, endCapture := context.WithCancel(groupTestContext(t))
+	defer endCapture()
+	member, peer := joinMembersOver(t, time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
+		return endsAtBarrier{Session: s, barrier: group.NetFreeze, end: endCapture}
+	})
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	requests := make(chan string, 8)
+	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	originalDump := dumpCheckpointFunc
+	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+	dumped := false
+	dumpCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+		*types.CheckpointContainerSnapshot, string, *checkpointPhaseTimings, logr.Logger,
+	) error {
+		dumped = true
+		return nil
+	}
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(ctx, nil, testr.New(t), req, cfg, inspectNothing(t))
+
+	assert.False(t, dumped, "whether the member started its dump")
+	assert.Equal(t, StepGroupBarrier, StepOf(err), "%v", err)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+	// The peer passed net-freeze, which had released, and learns of the
+	// member's failure as it leaves.
+	outcome := <-peerEnded
+	assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed})
+}
+
+// The other members learn of a member's failure before its PageBroker abort,
+// which can take pageBrokerAbortTimeout.
+func TestGroupCheckpointFailsTheAttemptBeforeItReleasesTheDump(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	// PageBroker answers a request only once the test has read it.
+	requests := make(chan string)
+	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+		return nil, failStep(StepDumpCRIU, errors.New("the dump failed"))
+	})
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	returned := make(chan error, 1)
+	go func() {
+		_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+		returned <- err
+	}()
+
+	require.Equal(t, "prepare", <-requests)
+	assertPeerStoppedByTheFailure(t, peerEnded)
+	assert.Equal(t, "abort", <-requests)
+	err := <-returned
+	assert.Equal(t, StepDumpCRIU, StepOf(err), "%v", err)
+}
+
+// The other members learn of a member's failure before its cleanup, which
+// unmounts from the placeholder and then aborts its PageBroker restore.
+func TestGroupRestoreFailsTheAttemptBeforeItsCleanup(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer,
+		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+	// PageBroker answers a request, and the mounter unmounts, only once the
+	// test has read the step.
+	steps := make(chan string)
+	socket := recordCheckpointStaging(t, t.TempDir(), steps)
+	req := RestoreRequest{
+		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+	}
+	returned := make(chan error, 1)
+	go func() {
+		_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req,
+			&stagingFailsMounter{cleanupMounter{events: steps}})
+		returned <- err
+	}()
+
+	require.Equal(t, "staged restore", <-steps)
+	assertPeerStoppedByTheFailure(t, peerEnded)
+	assert.Equal(t, []string{"unmount bundle", "abort"}, []string{<-steps, <-steps})
+	err := <-returned
+	assert.Equal(t, StepMountRestoreSource, StepOf(err), "%v", err)
+}
+
+func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		peerFails bool
+		wantSteps []string
+		wantStep  Step
+		want      RestoreResult
+	}{
+		{
+			name:      "the peer arrives late",
+			wantSteps: []string{"unmount staging", "validate", "the peer arrives at release", "unmount bundle"},
+			want:      RestoreResult{PlaceholderHostPID: 123, RestoredPID: 4242},
+		},
+		{
+			name:      "the peer fails instead of arriving",
+			peerFails: true,
+			// A failed restore unmounts the bundle too, in its cleanup.
+			wantSteps: []string{"unmount staging", "validate", "the peer fails", "unmount bundle"},
+			wantStep:  StepGroupBarrier,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member, peer := joinMembers(t)
+			steps := make(chan string, 8)
+			letGo := make(chan struct{})
+			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
+				group.Release, tc.peerFails, letGo, steps)
+			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
+			socket := serveCheckpointStaging(t, t.TempDir())
+			// nsrestore, which runs CRIU in the placeholder, and the check of
+			// the process it restored are replaced.
+			originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+			t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
+				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			) (*RestoreInNamespaceResult, error) {
+				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
+			}
+			validated := make(chan struct{})
+			validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+				steps <- "validate"
+				close(validated)
+				return nil
+			}
+			req := RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
+			}
+			var restored RestoreResult
+			var err error
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				restored, err = Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req,
+					&cleanupMounter{events: steps})
+			}()
+
+			holdPeer(t, validated, returned, letGo)
+			<-returned
+
+			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.peerFails {
+				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			} else {
+				require.NoError(t, err)
+				// As the member's caller does once its part succeeded.
+				require.NoError(t, member.Leave(groupTestContext(t)))
+			}
+			assert.Equal(t, tc.want, restored)
+			assert.Equal(t, tc.wantSteps, received(steps))
+			require.NoError(t, (<-peerEnded).err)
 		})
 	}
 }
@@ -394,19 +729,56 @@ func TestGroupRestoreThatPanicsFailsTheAttempt(t *testing.T) {
 // members, member-0 and member-1, and joins both.
 func joinMembers(t *testing.T) (*group.Member, *group.Member) {
 	t.Helper()
+	return joinMembersUntil(t, time.Now().Add(time.Hour))
+}
+
+// joinMembersUntil is joinMembers for an attempt with deadline.
+func joinMembersUntil(t *testing.T, deadline time.Time) (*group.Member, *group.Member) {
+	t.Helper()
+	return joinMembersOver(t, deadline, func(s coordinator.Session) coordinator.Session { return s })
+}
+
+// joinMembersOver is joinMembersUntil, with member-0 over what wrap returns
+// for its session.
+func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Session) coordinator.Session,
+) (*group.Member, *group.Member) {
+	t.Helper()
 	srv := coordinatortest.Start(t)
-	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: time.Now().Add(time.Hour),
+	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline,
 		Members: []session.Member{{ID: "member-0", Rank: 0}, {ID: "member-1", Rank: 1}}}
 	require.NoError(t, srv.Ensure(groupTestContext(t), spec))
 	members := make([]*group.Member, 2)
 	for rank := range members {
-		m, err := group.Join(groupTestContext(t), srv.Config(spec.UID, fmt.Sprintf("member-%d", rank)))
+		id := fmt.Sprintf("member-%d", rank)
+		s, err := coordinator.Connect(groupTestContext(t), srv.Config(spec.UID, id))
 		require.NoError(t, err)
+		if rank == 0 {
+			s = wrap(s)
+		}
+		m := group.NewMember(s, string(spec.UID), id)
 		// Closes the connection, if the test has not.
 		t.Cleanup(func() { _ = m.Fail(context.Background()) })
 		members[rank] = m
 	}
 	return members[0], members[1]
+}
+
+// endsAtBarrier is a member's session that ends the member's capture, as its
+// deadline would, once barrier has released and before the wait at it
+// returns. A session returns nil from such a wait, since the release was
+// recorded.
+type endsAtBarrier struct {
+	coordinator.Session
+	barrier string
+	end     func()
+}
+
+func (s endsAtBarrier) Barrier(ctx context.Context, name string) error {
+	err := s.Session.Barrier(ctx, name)
+	if err == nil && name == s.barrier {
+		s.end()
+	}
+	return err
 }
 
 // peerOutcome is how a peer's part ended: whether it passed the admitted
@@ -417,8 +789,10 @@ type peerOutcome struct {
 }
 
 // runPeer runs a peer's admission with own, then waits at the admitted barrier
-// and at next, as a peer whose own steps all succeed would, and closes its
-// connection once the session ends.
+// and at next, as a peer whose own steps all succeed would. A peer that passes
+// next leaves the attempt then, and its outcome is how Leave returned, which
+// waits for the member to leave too. A peer stopped by the attempt's end
+// closes its connection.
 func runPeer(t *testing.T, peer *group.Member, own group.Admission, next string) <-chan peerOutcome {
 	t.Helper()
 	ctx := groupTestContext(t)
@@ -432,15 +806,120 @@ func runPeer(t *testing.T, peer *group.Member, own group.Admission, next string)
 			outcome.committed = true
 			outcome.err = peer.Barrier(ctx, next)
 		}
-		_ = peer.Fail(ctx)
+		if outcome.err == nil {
+			outcome.err = peer.Leave(ctx)
+		} else {
+			// The attempt has ended, so this only closes the connection.
+			_ = peer.Fail(ctx)
+		}
 		ended <- outcome
 	}()
 	return ended
 }
 
-// serveCheckpointStaging answers a capture's PageBroker requests until the test
-// ends: its preparation with staging, and its abort.
+// peerDelay is how long holdPeer holds a late peer back, which gives a member
+// that does not wait for it the time to go on without it.
+const peerDelay = 50 * time.Millisecond
+
+// runLatePeer runs a peer as runPeer does, but holds it after the admitted
+// barrier until letGo is closed. The peer then arrives at next or, if fails
+// is set, fails the attempt instead, as a peer whose own step before next
+// failed would. It records which on steps, before it does it. A peer that
+// passes next leaves the attempt, as runPeer's does.
+func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, next string, fails bool,
+	letGo <-chan struct{}, steps chan<- string,
+) <-chan peerOutcome {
+	t.Helper()
+	ctx := groupTestContext(t)
+	ended := make(chan peerOutcome, 1)
+	go func() {
+		outcome := peerOutcome{err: peer.Admit(ctx, own)}
+		if outcome.err == nil {
+			outcome.err = peer.Barrier(ctx, group.Admitted)
+		}
+		if outcome.err == nil {
+			outcome.committed = true
+			select {
+			case <-letGo:
+				if fails {
+					steps <- "the peer fails"
+				} else {
+					steps <- "the peer arrives at " + next
+					outcome.err = peer.Barrier(ctx, next)
+				}
+			case <-ctx.Done():
+				outcome.err = ctx.Err()
+			}
+		}
+		if outcome.err == nil && !fails {
+			outcome.err = peer.Leave(ctx)
+		} else {
+			// The peer's own failure, which ends the attempt as
+			// session.ReasonMemberFailed, unless the attempt has ended already
+			// and this only closes the connection.
+			_ = peer.Fail(ctx)
+		}
+		ended <- outcome
+	}()
+	return ended
+}
+
+// holdPeer waits until the member has reached its last step before a barrier,
+// then holds the late peer back for peerDelay before it closes letGo. It fails
+// the test if the member returns before then.
+func holdPeer(t *testing.T, reached, returned <-chan struct{}, letGo chan<- struct{}) {
+	t.Helper()
+	select {
+	case <-reached:
+	case <-returned:
+		t.Fatal("the member returned before it reached the barrier")
+	}
+	select {
+	case <-time.After(peerDelay):
+	case <-returned:
+		t.Fatal("the member returned while its peer was held back")
+	}
+	close(letGo)
+}
+
+// assertPeerStoppedByTheFailure checks that the peer's part ends, stopped by
+// the member's failure, while the member's next cleanup step waits for the
+// test. It does not stop the test, which then lets that step go.
+func assertPeerStoppedByTheFailure(t *testing.T, peerEnded <-chan peerOutcome) {
+	t.Helper()
+	select {
+	case outcome := <-peerEnded:
+		assert.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed})
+	// Well inside the deadlines of the test's PageBroker.
+	case <-time.After(2 * time.Second):
+		t.Error("the member's failure did not reach the peer before its cleanup")
+	}
+}
+
+// received closes steps, once nothing sends on it any more, and returns what
+// it holds.
+func received(steps chan string) []string {
+	close(steps)
+	var all []string
+	for step := range steps {
+		all = append(all, step)
+	}
+	return all
+}
+
+// serveCheckpointStaging answers the PageBroker requests of a capture or a
+// staged restore until the test ends: its preparation with staging, its
+// commit, and its abort.
 func serveCheckpointStaging(t *testing.T, staging string) string {
+	t.Helper()
+	return recordCheckpointStaging(t, staging, nil)
+}
+
+// recordCheckpointStaging is serveCheckpointStaging, which also sends on
+// requests, unless it is nil, what each request asks for, before it answers
+// it: prepare, staged restore, commit or abort. Any other request fails the
+// test.
+func recordCheckpointStaging(t *testing.T, staging string, requests chan<- string) string {
 	t.Helper()
 	listener := listenPageBroker(t)
 	served := make(chan error, 1)
@@ -454,12 +933,31 @@ func serveCheckpointStaging(t *testing.T, staging string) string {
 			request, err := readPageBrokerTestRequest(connection)
 			if err == nil {
 				response := &pagebroker.Response{}
-				if request.GetPrepareStagedCheckpoint() != nil {
+				var asked string
+				switch {
+				case request.GetPrepareStagedCheckpoint() != nil:
+					asked = "prepare"
 					response.Result = &pagebroker.Response_StagedCheckpointDirectory{
 						StagedCheckpointDirectory: &pagebroker.StagedCheckpointDirectory{ImageDirectory: &staging},
 					}
-				} else {
+				case request.GetStagedRestore() != nil:
+					asked = "staged restore"
+					response.Result = &pagebroker.Response_StagedRestoreDirectory{
+						StagedRestoreDirectory: &pagebroker.StagedRestoreDirectory{ImageDirectory: &staging},
+					}
+				case request.GetCommit() != nil:
+					asked = "commit"
+					response.Result = &pagebroker.Response_CommitComplete{CommitComplete: &pagebroker.CommitComplete{}}
+				case request.GetAbort() != nil:
+					asked = "abort"
 					response.Result = &pagebroker.Response_AbortComplete{AbortComplete: &pagebroker.AbortComplete{}}
+				default:
+					// Answered with no result, which the client refuses.
+					asked = fmt.Sprintf("unexpected %T", request.GetCommand())
+					t.Errorf("PageBroker received a request that no step of the test sends: %T", request.GetCommand())
+				}
+				if requests != nil {
+					requests <- asked
 				}
 				err = replyPageBrokerTest(connection, request, response)
 			}
@@ -533,6 +1031,14 @@ func (stoppingMounter) MountArtifact(context.Context, nsmount.MountPoint, string
 
 func (stoppingMounter) MountPageBroker(context.Context, nsmount.MountPoint, string) (nsmount.MountPoint, error) {
 	return nil, errors.New("not reached")
+}
+
+// stagingFailsMounter mounts the bundle as cleanupMounter does, then fails to
+// mount the staging that PageBroker prepared.
+type stagingFailsMounter struct{ cleanupMounter }
+
+func (*stagingFailsMounter) MountPageBroker(context.Context, nsmount.MountPoint, string) (nsmount.MountPoint, error) {
+	return nil, errors.New("the staging mount failed")
 }
 
 func groupTestContext(t *testing.T) context.Context {

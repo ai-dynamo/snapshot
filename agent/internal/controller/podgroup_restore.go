@@ -652,10 +652,10 @@ type groupRestoreRun struct {
 	member      *group.Member
 	attempt     ktypes.UID
 	targetPodIP string
-	// committed records that the member started, once the attempt commits;
+	// recordMemberStarted records that the member started, once the attempt commits;
 	// recorded is set once the record is written.
-	committed func(context.Context) error
-	recorded  atomic.Bool
+	recordMemberStarted func(context.Context) error
+	recorded            atomic.Bool
 }
 
 // runGroupRestore restores a pinned target as its member's part in the
@@ -696,7 +696,7 @@ func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, p
 	op := w.newRestoreOperation(pod, plan, destination, containerID, time.Now())
 	run := &groupRestoreRun{member: g, attempt: m.attempt(), targetPodIP: m.pin.TargetPodIP}
 	container := pinnedContainer(m)
-	run.committed = func(ctx context.Context) error {
+	run.recordMemberStarted = func(ctx context.Context) error {
 		started, err := targetstatus.ApplyWithPodIP(ctx, w.clientset, current, fence(m, pod), m.attempt(), targetstatus.StartedFieldManager, container, m.pin.TargetPodIP, corev1.PodCondition{
 			Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, Reason: "RestoreStarted",
 			Message: "Every member of the pod group passed admission; restoring this member",

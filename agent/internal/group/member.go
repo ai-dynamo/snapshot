@@ -63,11 +63,11 @@ type Member struct {
 	id      string
 	// admissions holds every member's admission, by rank, once Admit returns.
 	admissions []Admission
-	// committed is set once the member calls the Admitted barrier, after which
-	// the attempt may have committed: an arrival that was recorded stays
+	// enteredAdmitted is set once the member calls the Admitted barrier, after
+	// which the attempt may have committed: an arrival that was recorded stays
 	// recorded even when the call fails, and the other members may then pass
 	// the barrier.
-	committed atomic.Bool
+	enteredAdmitted atomic.Bool
 }
 
 // Join connects to the session of the attempt cfg names, as cfg.Member.
@@ -76,7 +76,13 @@ func Join(ctx context.Context, cfg coordinator.Config) (*Member, error) {
 	if err != nil {
 		return nil, fmt.Errorf("join the session of attempt %s: %w", cfg.Attempt, err)
 	}
-	return &Member{session: s, agent: s.Snapshot(), attempt: cfg.Attempt, id: cfg.Member}, nil
+	return NewMember(s, cfg.Attempt, cfg.Member), nil
+}
+
+// NewMember returns the part of member id in attempt, over a session that the
+// caller connected, as Join does over the one it connects.
+func NewMember(s coordinator.Session, attempt, id string) *Member {
+	return &Member{session: s, agent: s.Snapshot(), attempt: attempt, id: id}
 }
 
 // Attempt returns the UID of the attempt's group resource.
@@ -172,7 +178,7 @@ func (m *Member) PeerIPs(captured []types.PodGroupManifestMember) (map[netip.Add
 // Barrier returns once every member has arrived at the barrier name.
 func (m *Member) Barrier(ctx context.Context, name string) error {
 	if name == Admitted {
-		m.committed.Store(true)
+		m.enteredAdmitted.Store(true)
 	}
 	if err := m.session.Barrier(ctx, name); err != nil {
 		return fmt.Errorf("barrier %s: %w", name, err)
@@ -185,18 +191,42 @@ func (m *Member) Barrier(ctx context.Context, name string) error {
 // every member as Snapshot found it, until the member calls the Admitted
 // barrier, and session.ReasonMemberFailed after, since the attempt may then
 // have committed.
+//
+// From the session's deadline on, Fail waits for the session to end instead.
+// The coordinator ends it then with session.ReasonDeadlineExceeded, by its own
+// clock, which may run behind this member's, so a reason of the member's own
+// would replace the deadline's only because of how the clocks differ.
 func (m *Member) Fail(ctx context.Context) error {
 	reason := session.ReasonRefused
-	if m.committed.Load() {
+	if m.enteredAdmitted.Load() {
 		reason = session.ReasonMemberFailed
 	}
-	err := m.session.Fail(ctx, reason)
+	var err error
+	if deadline := m.session.Meta().Deadline; time.Now().Before(deadline) {
+		err = m.session.Fail(ctx, reason)
+	} else {
+		err = m.awaitEnd(ctx, deadline)
+	}
 	var abort *session.AbortError
 	if errors.As(err, &abort) || errors.Is(err, session.ErrClosed) {
 		// The attempt had ended already.
 		err = nil
 	}
 	return errors.Join(err, m.session.Close())
+}
+
+// awaitEnd returns how the session ended. The member learns that at the latest
+// DeadlineSlack past deadline, unless its connection was closed first, so the
+// wait gives up a second past that.
+func (m *Member) awaitEnd(ctx context.Context, deadline time.Time) error {
+	ctx, cancel := context.WithDeadline(ctx, deadline.Add(coordinator.DeadlineSlack+time.Second))
+	defer cancel()
+	select {
+	case <-m.session.Done():
+		return m.session.Err()
+	case <-ctx.Done():
+		return fmt.Errorf("wait for the session to end: %w", ctx.Err())
+	}
 }
 
 // Leave records that this member is done, then keeps the connection until the

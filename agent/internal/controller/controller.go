@@ -1408,7 +1408,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		PublishedArtifact:           op.artifact.PublishedArtifact,
 	}
 	if op.group != nil {
-		req.Group, req.Committed = op.group.member, op.group.committed
+		req.Group, req.RecordMemberStarted = op.group.member, op.group.recordMemberStarted
 		req.TargetPodIP = op.group.targetPodIP
 	}
 	return w.restoreFn(ctx, w.runtime, op.log, req, w.injector)

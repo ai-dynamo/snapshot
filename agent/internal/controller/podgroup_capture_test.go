@@ -248,7 +248,7 @@ func (m *memberCheckpoint) fn(ctx context.Context, params CheckpointParams) (_ *
 		return nil, err
 	}
 	m.record(fmt.Sprintf("%s admitted, started recorded: %t", id, started))
-	if err := params.Committed(ctx); err != nil {
+	if err := params.RecordMemberStarted(ctx); err != nil {
 		return nil, err
 	}
 	started, err = m.started(ctx, params.ContentUID)
