@@ -371,6 +371,18 @@ func TestInvalidReason(t *testing.T) {
 	}
 }
 
+// TestOldConnectionDoesNotStartGrace covers a reconnect admitted before its
+// session was recreated. The server never counted that connection.
+func TestOldConnectionDoesNotStartGrace(t *testing.T) {
+	h := newHarness(t)
+	spec := h.spec(1)
+	conn := natsserver.ClientInfo{ID: 1, User: session.UserName(string(spec.UID), spec.Members[0].ID)}
+	h.srv.connected(conn)
+	require.NoError(t, h.srv.Ensure(within(t), spec))
+	h.srv.disconnected(conn)
+	require.Zero(t, h.clock.Armed(DefaultGrace))
+}
+
 // TestRemove covers removing a session: one still open fails with Cancelled,
 // and its buckets go. What a member makes of that is sessiontest's to test: a
 // member may find the buckets gone before it receives the end.
@@ -390,6 +402,22 @@ func TestRemove(t *testing.T) {
 		}
 		require.Nil(t, h.srv.lookup(spec.UID))
 		require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
+	})
+
+	t.Run("buckets left without a session", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.spec(1)
+		buckets, _ := h.srv.bucketSpecs(spec)
+		for _, b := range buckets[:2] {
+			_, err := h.srv.createBucket(ctx, b)
+			require.NoError(t, err)
+		}
+		require.Nil(t, h.srv.lookup(spec.UID))
+		require.NoError(t, h.srv.Remove(ctx, spec.UID))
+		for _, b := range buckets {
+			_, err := h.srv.js.KeyValue(ctx, b.name)
+			require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
+		}
 	})
 
 	t.Run("an unknown attempt", func(t *testing.T) {

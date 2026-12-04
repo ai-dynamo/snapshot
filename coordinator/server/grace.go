@@ -77,7 +77,7 @@ func (s *Server) connected(c natsserver.ClientInfo) {
 	// out, and its timer stays until the session's end is recorded.
 	if timer := a.grace[member]; timer != nil && timer.Stop() {
 		delete(a.grace, member)
-		s.log.Info("Member reconnected within its grace period", "attempt", a.spec.UID, "member", member)
+		s.cfg.Log.Info("Member reconnected within its grace period", "attempt", a.spec.UID, "member", member)
 	}
 }
 
@@ -92,6 +92,9 @@ func (s *Server) disconnected(c natsserver.ClientInfo) {
 	if !ok {
 		return
 	}
+	if _, counted := a.conns[member][c.ID]; !counted {
+		return
+	}
 	delete(a.conns[member], c.ID)
 	if len(a.conns[member]) > 0 || a.grace[member] != nil {
 		return
@@ -102,11 +105,11 @@ func (s *Server) disconnected(c natsserver.ClientInfo) {
 			if a.grace[member] != timer {
 				return false
 			}
-			s.log.Info("Member did not reconnect within its grace period", "attempt", a.spec.UID, "member", member)
+			s.cfg.Log.Info("Member did not reconnect within its grace period", "attempt", a.spec.UID, "member", member)
 			return true
 		})
 	})
 	a.grace[member] = timer
-	s.log.Info("Member lost its connection; its grace period started", "attempt", a.spec.UID, "member", member,
+	s.cfg.Log.Info("Member lost its connection; its grace period started", "attempt", a.spec.UID, "member", member,
 		"grace", s.cfg.Grace)
 }
