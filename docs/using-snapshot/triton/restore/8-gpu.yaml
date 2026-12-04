@@ -7,7 +7,7 @@ metadata:
   name: triton-8gpu-restored
 spec:
   replicas: 1
-  progressDeadlineSeconds: 1800
+  progressDeadlineSeconds: 3600
   strategy:
     type: Recreate
   selector:
@@ -52,7 +52,7 @@ spec:
                 - cat
                 - /snapshot-control/restore-complete
             periodSeconds: 1
-            failureThreshold: 1800
+            failureThreshold: 3600
           readinessProbe:
             httpGet:
               path: /v2/health/ready

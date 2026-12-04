@@ -10,7 +10,7 @@ metadata:
   name: triton-densenet-onnx-8-gpu-source
 spec:
   replicas: 1
-  progressDeadlineSeconds: 1800
+  progressDeadlineSeconds: 3600
   strategy:
     type: Recreate
   selector:

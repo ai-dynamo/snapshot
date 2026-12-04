@@ -132,7 +132,7 @@ working snapshot, just a larger or colder one.
 | Resume | MUST | `resume_generation()` + `check_health()` | next `generate` | `continue_generation()` | none: the restored server serves the next request |
 
 For Triton, the last three rows do not apply. Triton parks no GPU memory, so it
-has nothing to restore, and the restored server needs no call to resume.
+has nothing to wake up, and the restored server needs no call to resume.
 
 The four are the engines the guides document, not the limit of what the
 contract admits. Any inference server that fills in its own column of the table

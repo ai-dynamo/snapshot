@@ -17,6 +17,17 @@ checkpointed state into the container.
 - Run the commands from [Choose Your Recipe](README.md#choose-your-recipe) in the
   same terminal. The commands on this page use the values they set.
 
+- If you checkpointed with a `PodSnapshot`, the source Deployment still holds its
+  GPUs. On a cluster with no other free GPUs, such as a cluster with one GPU, or
+  one eight-GPU node for an eight-GPU recipe, the restored pod stays `Pending`.
+  Delete the source Deployment first:
+
+  ```bash
+  kubectl delete deployment \
+    --namespace "$WORKLOAD_NAMESPACE" \
+    "$SOURCE_NAME"
+  ```
+
 ## How the Restore Works
 
 Snapshot replaces the container's command with its restore proxy, as the

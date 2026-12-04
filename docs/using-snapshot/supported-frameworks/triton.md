@@ -128,6 +128,10 @@ manifest. The `model_warmup` entry is specific to DenseNet-121: its input key is
 `data_0` and its dims are `[ 1, 3, 224, 224 ]`. Change them to the input name
 and dims of your model.
 
+Give the new model its own directory. The init container skips the download
+when the directory already has a `1/model.onnx` file, so a new URL with the old
+directory still serves DenseNet-121.
+
 ### Engine Sizing
 
 The recipe sets no memory or batch size settings. In validation on B200 GPUs,
@@ -203,17 +207,6 @@ source replica itself. Continue with
      --namespace "$WORKLOAD_NAMESPACE" \
      --selector app=triton-densenet-onnx-source
    ```
-
-After the checkpoint, the source Deployment starts its container again and keeps
-its GPUs. On a cluster with no other free GPUs, the restore Pod stays `Pending`.
-Examples are a cluster with one GPU, or a cluster with one eight-GPU node for
-the eight-GPU recipe. Delete the source Deployment before you restore:
-
-```bash
-kubectl delete deployment \
-  --namespace "$WORKLOAD_NAMESPACE" \
-  "$SOURCE_NAME"
-```
 
 ## Next Steps
 
