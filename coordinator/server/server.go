@@ -246,7 +246,6 @@ func setDefault[T comparable](v *T, def T) {
 // A Server is safe for concurrent use.
 type Server struct {
 	cfg Config
-	log logr.Logger
 	ns  *natsserver.Server
 	// storeDir is the directory of the embedded server's file store.
 	storeDir string
@@ -291,7 +290,6 @@ func New(cfg Config) (*Server, error) {
 	}
 	s := &Server{
 		cfg:        cfg,
-		log:        cfg.Log,
 		storeDir:   storeDir,
 		token:      hex.EncodeToString(token),
 		connClosed: make(chan struct{}),
@@ -301,7 +299,7 @@ func New(cfg Config) (*Server, error) {
 		s.stop()
 		return nil, err
 	}
-	s.log.Info("Coordinator started; refusing clients until ready", "address", s.ns.Addr().String())
+	s.cfg.Log.Info("Coordinator started; refusing clients until ready", "address", s.ns.Addr().String())
 	return s, nil
 }
 
@@ -342,7 +340,7 @@ func (s *Server) start() error {
 	if err != nil {
 		return fmt.Errorf("configure the embedded server: %w", err)
 	}
-	ns.SetLoggerV2(natsLogger{s.log.WithName("nats")}, false, false, false)
+	ns.SetLoggerV2(natsLogger{s.cfg.Log.WithName("nats")}, false, false, false)
 	s.ns = ns
 	ns.Start()
 	if !ns.ReadyForConnections(startTimeout) {
@@ -384,10 +382,10 @@ func (s *Server) connect(user string, opts ...nats.Option) (*nats.Conn, error) {
 // logged.
 func (s *Server) natsError(_ *nats.Conn, _ *nats.Subscription, err error) {
 	if errors.Is(err, nats.ErrPermissionViolation) {
-		s.log.Info("The embedded server refused a publish or a subscription of the coordinator's")
+		s.cfg.Log.Info("The embedded server refused a publish or a subscription of the coordinator's")
 		return
 	}
-	s.log.Error(err, "A connection of the coordinator's reported an error")
+	s.cfg.Log.Error(err, "A connection of the coordinator's reported an error")
 }
 
 // MarkReady starts admitting clients. The host calls it once it has tried to
@@ -397,7 +395,7 @@ func (s *Server) MarkReady() {
 	becameReady := !s.shutdown && !s.ready.Swap(true)
 	s.mu.Unlock()
 	if becameReady {
-		s.log.Info("Coordinator ready; admitting clients")
+		s.cfg.Log.Info("Coordinator ready; admitting clients")
 	}
 }
 
@@ -443,7 +441,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		s.discard(a)
 	}
 	s.stop()
-	s.log.Info("Coordinator shut down")
+	s.cfg.Log.Info("Coordinator shut down")
 	return errors.Join(errs...)
 }
 
@@ -479,6 +477,6 @@ func (s *Server) stop() {
 	}
 	s.wg.Wait()
 	if err := os.RemoveAll(s.storeDir); err != nil {
-		s.log.Error(err, "Removing the store directory failed", "directory", s.storeDir)
+		s.cfg.Log.Error(err, "Removing the store directory failed", "directory", s.storeDir)
 	}
 }

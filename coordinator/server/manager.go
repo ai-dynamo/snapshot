@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
@@ -171,7 +170,7 @@ func (s *Server) Ensure(ctx context.Context, spec Spec) error {
 	s.mu.Lock()
 	s.attempts[spec.UID] = a
 	s.mu.Unlock()
-	s.log.Info("Session opened", "attempt", spec.UID, "members", len(a.members))
+	s.cfg.Log.Info("Session opened", "attempt", spec.UID, "members", len(a.members))
 	if reason != "" {
 		s.end(a, []byte(reason))
 		a.cancel()
@@ -185,7 +184,7 @@ func (s *Server) Ensure(ctx context.Context, spec Spec) error {
 			return nil
 		}
 		// The deadline timer, due at once, tries again.
-		s.log.Error(err, "Failing a session past its deadline failed", "attempt", spec.UID)
+		s.cfg.Log.Error(err, "Failing a session past its deadline failed", "attempt", spec.UID)
 		remaining = 0
 	}
 	s.mu.Lock()
@@ -233,7 +232,7 @@ func (s *Server) create(ctx context.Context, spec Spec, buckets []bucketSpec, re
 		}
 		cancel()
 		if err := s.deleteBuckets(context.WithoutCancel(ctx), spec.UID); err != nil {
-			s.log.Error(err, "Deleting the buckets of a session that failed to open failed", "attempt", spec.UID)
+			s.cfg.Log.Error(err, "Deleting the buckets of a session that failed to open failed", "attempt", spec.UID)
 		}
 	}()
 	a.control, err = s.createBucket(ctx, buckets[0])
@@ -457,7 +456,7 @@ func (s *Server) trackControlKey(
 ) bool {
 	key := entry.Key()
 	present := entry.Operation() == jetstream.KeyValuePut
-	member, departure := strings.CutPrefix(key, session.LeftKey(""))
+	member, departure := session.ParseLeftKey(key)
 	switch {
 	case key == session.KeyEnded && present:
 		s.end(a, entry.Value())
@@ -465,7 +464,7 @@ func (s *Server) trackControlKey(
 	case departure && present && a.has(member) && !left[member]:
 		left[member] = true
 		if len(left) == len(a.members) {
-			s.recordEnd(a, nil, always)
+			s.recordEnd(a, nil, func() bool { return true })
 		}
 	case !departure && key != session.KeyEnded:
 		arrivals.record(a, key, present)
@@ -522,7 +521,7 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 		return nil, nil
 	default:
 	}
-	s.log.Info("The session's watch stopped; watching again", "attempt", a.spec.UID)
+	s.cfg.Log.Info("The session's watch stopped; watching again", "attempt", a.spec.UID)
 	waits := backoff.New()
 	for try := 1; ; try++ {
 		select {
@@ -541,7 +540,7 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 		case a.life.Err() != nil:
 			return nil, nil
 		case try == 1:
-			s.log.Error(err, "Watching the session again failed; retrying", "attempt", a.spec.UID)
+			s.cfg.Log.Error(err, "Watching the session again failed; retrying", "attempt", a.spec.UID)
 		}
 	}
 }
@@ -575,7 +574,7 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	a := s.lookup(uid)
 	if a != nil {
 		if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
-			s.log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
+			s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
 		}
 		a.cancel()
 	}
@@ -589,17 +588,13 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	s.mu.Lock()
 	delete(s.attempts, uid)
 	s.mu.Unlock()
-	s.log.Info("Session removed", "attempt", uid)
+	s.cfg.Log.Info("Session removed", "attempt", uid)
 	return nil
 }
 
 // tryTimeout bounds each try to record a session's end, and each try to watch
 // a session again.
 const tryTimeout = 5 * time.Second
-
-// always arms recordEnd whatever calls it: closing a session every member has
-// left.
-func always() bool { return true }
 
 // recordEnd ends a session with value, which becomes its ended key: a reason,
 // such as when the deadline or a member's grace period runs out, or nothing,
@@ -645,7 +640,7 @@ func (s *Server) recordEnd(a *attempt, value []byte, armed func() bool) {
 				return
 			}
 			if try == 1 {
-				s.log.Error(err, "Ending a session failed; retrying until its end is recorded", "attempt", a.spec.UID,
+				s.cfg.Log.Error(err, "Ending a session failed; retrying until its end is recorded", "attempt", a.spec.UID,
 					"outcome", outcome)
 			}
 			select {
@@ -679,8 +674,8 @@ func (s *Server) endWith(ctx context.Context, a *attempt, value []byte) error {
 
 // ended reports whether err says how a session ended.
 func ended(err error) bool {
-	var abort *session.AbortError
-	return errors.As(err, &abort) || errors.Is(err, session.ErrClosed)
+	_, aborted := errors.AsType[*session.AbortError](err)
+	return aborted || errors.Is(err, session.ErrClosed)
 }
 
 // end records once how a session ended, from the value of its ended key: it
@@ -698,10 +693,10 @@ func (s *Server) end(a *attempt, value []byte) {
 	s.mu.Unlock()
 	var abort *session.AbortError
 	if !errors.As(session.EndedError(value), &abort) {
-		s.log.Info("Session closed", "attempt", a.spec.UID)
+		s.cfg.Log.Info("Session closed", "attempt", a.spec.UID)
 		return
 	}
-	log := s.log.WithValues("attempt", a.spec.UID, "reason", abort.Reason)
+	log := s.cfg.Log.WithValues("attempt", a.spec.UID, "reason", abort.Reason)
 	if abort.Reason == session.ReasonInvalid {
 		log = log.WithValues("bytes", len(value))
 	}
