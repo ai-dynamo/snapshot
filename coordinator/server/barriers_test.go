@@ -32,7 +32,7 @@ func (e barrierEntry) Operation() jetstream.KeyValueOp { return e.op }
 func TestWaitingBarrierLogs(t *testing.T) {
 	clock := testclock.New(time.Now())
 	logs := &logLines{}
-	srv := &Server{cfg: Config{Clock: clock}, log: logs.logger()}
+	srv := &Server{cfg: Config{Clock: clock, Log: logs.logger()}}
 	a := &attempt{spec: Spec{UID: "attempt-1"}}
 	for i := range 12 {
 		a.members = append(a.members, session.Member{ID: fmt.Sprintf("member-%d", i), Rank: i})

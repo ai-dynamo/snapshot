@@ -27,5 +27,5 @@ func TestSetupRequires(t *testing.T) {
 			require.ErrorIs(t, Setup(nil, tt.attempts, tt.cfg), session.ErrInvalid)
 		})
 	}
-	require.NoError(t, Config{Server: srv, Node: "node"}.validate(), "Clock defaults to the real clock")
+	require.NoError(t, Config{Server: srv, Node: "node"}.validate())
 }

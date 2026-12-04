@@ -23,10 +23,6 @@ type attempt struct {
 	// for a restore. The membership is empty until the ranks are known.
 	spec server.Spec
 
-	// ensurable reports whether the attempt knows the ranked membership
-	// needed to create its session.
-	ensurable bool
-
 	// groupContentRef is a formed restore's record, used to resolve its ranks
 	// when creating a session. An existing session needs only the restore.
 	groupContentRef *v1alpha1.ObjectIdentity
@@ -67,7 +63,6 @@ func captureAttempt(group *v1alpha1.PodGroupSnapshot) attempt {
 	}
 	deadline := group.CreationTimestamp.Add(time.Duration(group.Spec.DeadlineSeconds) * time.Second)
 	a := newAttempt(&group.ObjectMeta, deadline, group.Status.Conditions, len(group.Spec.Members))
-	a.ensurable = true
 	a.spec.Members = make([]session.Member, 0, len(group.Spec.Members))
 	everyFinal := true
 	for rank, m := range group.Spec.Members {
@@ -130,7 +125,6 @@ func (a *attempt) rankRestore(content *v1alpha1.PodGroupSnapshotContent) {
 	}
 	a.spec.Members = members
 	a.sessionNode = a.nodes[members[0].ID]
-	a.ensurable = true
 }
 
 // recordFailure keeps the first attempt-wide reason, falling back to Refused

@@ -80,21 +80,6 @@
                   "type": "string",
                   "minLength": 1
                 }
-              },
-              "if": {
-                "required": ["configMapName"],
-                "properties": {
-                  "configMapName": {
-                    "minLength": 1
-                  }
-                }
-              },
-              "then": {
-                "properties": {
-                  "secretName": {
-                    "maxLength": 0
-                  }
-                }
               }
             },
             "serverName": {

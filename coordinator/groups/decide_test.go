@@ -19,7 +19,7 @@ func TestDecide(t *testing.T) {
 	// served returns an unfinished attempt this node serves, whose member work
 	// exists, changed by change.
 	served := func(change func(*attempt)) *attempt {
-		a := &attempt{spec: server.Spec{UID: "uid", Deadline: deadline}, ensurable: true, sessionNode: node,
+		a := &attempt{spec: server.Spec{UID: "uid", Deadline: deadline}, sessionNode: node,
 			memberWork: true}
 		if change != nil {
 			change(a)
@@ -30,7 +30,7 @@ func TestDecide(t *testing.T) {
 	deleting := func(a *attempt) { a.deleting = true }
 	failed := func(a *attempt) { a.failureReason = session.ReasonRefused }
 	// unranked is a restore whose group content is unavailable.
-	unranked := func(a *attempt) { a.ensurable = false }
+	unranked := func(a *attempt) { a.sessionNode = "" }
 	both := func(changes ...func(*attempt)) func(*attempt) {
 		return func(a *attempt) {
 			for _, change := range changes {
@@ -53,7 +53,7 @@ func TestDecide(t *testing.T) {
 	}{
 		{"gone, its session open", nil, open, now, remove, 0},
 		{"gone, its session ended", nil, ended, now, remove, 0},
-		{"gone, no session", nil, notHeld, now, none, 0},
+		{"gone, no session", nil, notHeld, now, remove, 0},
 
 		{"unfinished, served here, member work", served(nil), notHeld, now, ensure, 0},
 		{"unfinished past its deadline, served here, member work", served(nil), notHeld, deadline.Add(time.Second),
@@ -66,7 +66,7 @@ func TestDecide(t *testing.T) {
 			notHeld, now, none, 0},
 		{"unfinished, no member work", served(func(a *attempt) { a.memberWork = false }), notHeld, now, none, 0},
 
-		{"final, no session", served(final), notHeld, now, none, 0},
+		{"final, no session", served(final), notHeld, now, remove, 0},
 		{"final, its session ended", served(final), ended, now, remove, 0},
 		{"final, its session open", served(final), open, now, none, recheck},
 		{"final, its session open, its deadline sooner than a recheck", served(final), open,
@@ -89,14 +89,14 @@ func TestDecide(t *testing.T) {
 		{"a member failed and final, its session ended", served(both(failed, final)), ended, now, remove, 0},
 		{"a member failed and deleting, its session open", served(both(failed, deleting)), open, now, cancel, 0},
 
-		{"not ensurable, served here, member work", served(unranked), notHeld, now, none, 0},
-		{"not ensurable, its session open", served(unranked), open, now, none, 0},
-		{"not ensurable and final, its session open", served(both(unranked, final)), open, now, none, recheck},
-		{"not ensurable and final, its session ended", served(both(unranked, final)), ended, now, remove, 0},
-		{"not ensurable and final, its session open past its deadline", served(both(unranked, final)), open,
+		{"ranks unknown, member work", served(unranked), notHeld, now, none, 0},
+		{"ranks unknown, its session open", served(unranked), open, now, none, 0},
+		{"ranks unknown and final, its session open", served(both(unranked, final)), open, now, none, recheck},
+		{"ranks unknown and final, its session ended", served(both(unranked, final)), ended, now, remove, 0},
+		{"ranks unknown and final, its session open past its deadline", served(both(unranked, final)), open,
 			deadline.Add(time.Second), remove, 0},
-		{"not ensurable and deleting, its session open", served(both(unranked, deleting)), open, now, cancel, 0},
-		{"not ensurable, a member failed, its session open", served(both(unranked, failed)), open, now, fail, 0},
+		{"ranks unknown and deleting, its session open", served(both(unranked, deleting)), open, now, cancel, 0},
+		{"ranks unknown, a member failed, its session open", served(both(unranked, failed)), open, now, fail, 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
