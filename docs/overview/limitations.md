@@ -24,8 +24,9 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   agent restores without the proxy: restore Pods need an inert command there,
   and the container does not follow the restored workload. See
   [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
-- Restore Pods cannot set `hostUsers: false`. The node agent refuses to
-  restore into a container that has its own user namespace.
+- Restore Pods cannot set `hostUsers: false`. The node agent refuses a restore
+  into a container that has its own user namespace, with reason
+  `RestoreIncompatible` (check `user-namespace`).
 - A Pod gets one restore. If a restored container starts again, for example
   under `restartPolicy: Always` after the restored process exits, it ends in
   `CrashLoopBackOff`. Delete the Pod to restore again. Retrying a restore in

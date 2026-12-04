@@ -39,7 +39,8 @@ commit-level history for each release is on its
   directory, readable only by the user the container's process starts as. A
   restored process keeps the source Pod's environment, and reads this file for
   values that must follow the restore Pod, such as its name. A restore into a
-  container with `hostUsers: false` now fails. See
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive. See
   [The Restore Pod's Environment](docs/reference/workload-contract.md#the-restore-pods-environment).
 
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint

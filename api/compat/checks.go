@@ -290,6 +290,13 @@ const CheckMIGSlice Check = "mig-slice"
 // not accept a riskier restore.
 const CheckLSMLabels Check = "lsm-labels"
 
+// CheckUserNamespace refuses a restore into a container with a user namespace
+// of its own, as with hostUsers: false. Snapshot supports the node's user
+// namespace only: the agent takes the users in the runtime spec for the node's,
+// as when it gives the restore environment to the container's user. It sits
+// outside the policy table, and the compatibility bypass does not waive it.
+const CheckUserNamespace Check = "user-namespace"
+
 // CheckDriverVersion refuses a restore on a driver build other than the captured
 // one. Build granularity is not caution for its own sake: upstream reproduces a
 // restore failure between 560.35.03 and 560.35.05.

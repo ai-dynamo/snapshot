@@ -185,7 +185,8 @@ func writeFileInDir(dir *os.File, name string, perm os.FileMode, uid, gid int, w
 // snapshot-control volume of the container that hostPID runs in. It holds
 // process's environment, and only process's user can read it: the environment
 // can hold Secret values. process is the container's process in its runtime
-// spec.
+// spec. The container must run in the node's user namespace, where the spec's
+// user is the node's: the restore's inspect gate refuses any other.
 func WriteRestoreEnvironment(hostPID int, process *specs.Process) error {
 	return writeRestoreEnvironment(HostProcPath, hostPID, process)
 }
@@ -193,9 +194,6 @@ func WriteRestoreEnvironment(hostPID int, process *specs.Process) error {
 func writeRestoreEnvironment(procRoot string, hostPID int, process *specs.Process) error {
 	if process == nil {
 		return errors.New("the container's runtime spec has no process")
-	}
-	if err := requireNodeUserNamespace(procRoot, hostPID); err != nil {
-		return err
 	}
 	dir, err := openContainerControlDir(procRoot, hostPID)
 	if err != nil {
@@ -212,24 +210,6 @@ func writeRestoreEnvironment(procRoot string, hostPID int, process *specs.Proces
 			_, err := w.Write(environ)
 			return err
 		})
-}
-
-// requireNodeUserNamespace fails when hostPID has a user namespace of its own,
-// as with hostUsers: false. The runtime spec names users inside that
-// namespace, which are not the node's users with the same IDs.
-func requireNodeUserNamespace(procRoot string, hostPID int) error {
-	node, err := os.Stat(filepath.Join(procRoot, "1", "ns", "user"))
-	if err != nil {
-		return fmt.Errorf("stat the node's user namespace: %w", err)
-	}
-	container, err := os.Stat(filepath.Join(procRoot, strconv.Itoa(hostPID), "ns", "user"))
-	if err != nil {
-		return fmt.Errorf("stat the user namespace of process %d: %w", hostPID, err)
-	}
-	if !os.SameFile(node, container) {
-		return errors.New("the container has its own user namespace (hostUsers: false), which Snapshot does not support")
-	}
-	return nil
 }
 
 // WritePodControlSentinel writes a sentinel into OpenPodControlDir.

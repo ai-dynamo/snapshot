@@ -272,13 +272,14 @@ type restoreFakeRuntime struct {
 	apparmorProfile        string
 	selinuxLabel           string
 	mountLabel             string
+	namespaces             []specs.LinuxNamespace
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
 	r.resolvedID = id
 	return 123, &specs.Spec{
 		Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile, SelinuxLabel: r.selinuxLabel},
-		Linux:   &specs.Linux{MountLabel: r.mountLabel},
+		Linux:   &specs.Linux{MountLabel: r.mountLabel, Namespaces: r.namespaces},
 	}, nil
 }
 
@@ -503,6 +504,36 @@ func TestInspectRestoreTakesThePlaceholdersLSMProfile(t *testing.T) {
 	var incompatible *compat.IncompatibleError
 	if !errors.As(err, &incompatible) || incompatible.Mismatches[0].Check != compat.CheckLSMLabels {
 		t.Fatalf("inspectRestore(unlabeled) = %v, want an lsm-labels refusal", err)
+	}
+}
+
+// The agent takes the spec's users for the node's, so the compatibility bypass
+// does not admit a container with a user namespace of its own.
+func TestInspectRestoreRefusesAUserNamespace(t *testing.T) {
+	manifest := types.NewCheckpointManifest(
+		"content-uid-123",
+		"main",
+		types.CRIUDumpManifest{},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.11", nil),
+		types.OverlayManifest{},
+		types.HostManifest{},
+	)
+	rt := &restoreFakeRuntime{namespaces: []specs.LinuxNamespace{{Type: specs.UserNamespace, Path: "/proc/42/ns/user"}}}
+	req := RestoreRequest{
+		ContentUID:               "content-uid-123",
+		ContainerID:              "placeholder-id",
+		PodName:                  "restore-pod",
+		PodNamespace:             "default",
+		ArtifactContainerName:    "main",
+		DestinationContainerName: "main",
+		SkipCompatCheck:          true,
+	}
+
+	_, _, err := inspectRestore(context.Background(), rt, testr.New(t), req, manifest)
+
+	var incompatible *compat.IncompatibleError
+	if !errors.As(err, &incompatible) || incompatible.Mismatches[0].Check != compat.CheckUserNamespace {
+		t.Fatalf("inspectRestore(user namespace) = %v, want a user-namespace refusal", err)
 	}
 }
 

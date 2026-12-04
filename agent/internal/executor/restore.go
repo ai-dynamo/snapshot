@@ -291,10 +291,6 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if err != nil {
 		return RestoreResult{}, failStep(StepInspectPlaceholder, err)
 	}
-	// Before CRIU, so the file is there before the restored process runs.
-	if err := writeRestoreEnvironmentFunc(snap.PlaceholderPID, snap.Process); err != nil {
-		return RestoreResult{}, failStep(StepWriteRestoreEnv, err)
-	}
 
 	var gpuContext *pagebroker.GpuContext
 	if usePageBrokerGPU {
@@ -302,6 +298,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if err != nil {
 			return RestoreResult{}, failStep(StepBuildGPUContext, err)
 		}
+	}
+
+	// The first change to the destination, and before CRIU, so the file is
+	// there before the restored process runs.
+	if err := writeRestoreEnvironmentFunc(snap.PlaceholderPID, snap.Process); err != nil {
+		return RestoreResult{}, failStep(StepWriteRestoreEnv, err)
 	}
 
 	bundleMount, err := mounts.MountBundle(ctx, snap.PlaceholderPID)
@@ -640,6 +642,9 @@ func inspectRestore(
 	targetRoot := fmt.Sprintf("%s/%d/root", snapshotruntime.HostProcPath, placeholderPID)
 	lsmProfile := lsmProfileFromSpec(ociSpec)
 	if err := refuseUnlabeledRestore(manifest, lsmProfile); err != nil {
+		return nil, 0, err
+	}
+	if err := refuseUserNamespaceRestore(ociSpec); err != nil {
 		return nil, 0, err
 	}
 
