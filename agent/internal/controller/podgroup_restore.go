@@ -286,10 +286,9 @@ func failedOutcome(m *restoreMember, pod *corev1.Pod, groupReason string, cause 
 }
 
 func groupPostRestoreFailure(m *restoreMember, pod *corev1.Pod, err error) *restoreOutcome {
-	if postRestoreDestinationChanged(err) {
-		return replacedContainerOutcome(m, pod, err)
-	}
-	return failedOutcome(m, pod, "", err)
+	outcome := failedOutcome(m, pod, "", err)
+	outcome.skipDestinationCleanup = true
+	return outcome
 }
 
 func replacedContainerOutcome(m *restoreMember, pod *corev1.Pod, cause error) *restoreOutcome {

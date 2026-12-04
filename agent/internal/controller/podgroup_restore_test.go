@@ -2184,6 +2184,7 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 			w, k, s := groupRestoreController(t, nil, rg, (&memberRestore{}).fn)
 			s.complete = true
 			calls := notifications(w)
+			stopped := recordContainerStops(w, 0)
 			if tc.reads != nil {
 				failReads(w, tc.reads)
 			}
@@ -2197,9 +2198,9 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 			assert.Contains(t, restored.Message, "post-restore action")
 			assert.Nil(t, podCondition(t, w, "target-0", podcontract.GroupRestoreFailedCondition))
 			assert.Zero(t, calls.Load())
-			// As a post-restore action that failed: the workload ends.
 			assert.Empty(t, s.get("7/"+podcontract.RestoreFailedFile), "the destination was already released")
-			assert.Equal(t, []int{7}, k.list())
+			assert.Empty(t, k.list())
+			assert.Equal(t, []string{"target-0-engine"}, stopped())
 		})
 	}
 
@@ -2218,6 +2219,19 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 	})
 }
 
+// recordContainerStops records the IDs sent to CRI and fails the first attempts.
+func recordContainerStops(w *NodeController, failAttempts int) func() []string {
+	var ids []string
+	w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+		ids = append(ids, id)
+		if len(ids) <= failAttempts {
+			return errors.New("CRI stop failed")
+		}
+		return nil
+	}
+	return func() []string { return ids }
+}
+
 func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
@@ -2227,13 +2241,16 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 		deadline     bool
 		unresolved   bool
 		wantRequests int32
-		wantKills    []int
+		stopFailures int
+		wantStops    int
 	}{
 		{name: "replaced between requests", replaced: true, wantRequests: 1},
 		{name: "failed read waits", firstReadErr: true, wantRequests: 1},
 		{name: "empty container ID waits", empty: true, wantRequests: 1},
-		{name: "deadline with the pin unresolved", deadline: true, unresolved: true, wantRequests: 1},
-		{name: "deadline with the pin resolved", deadline: true, wantRequests: 1, wantKills: []int{7}},
+		{name: "deadline with the pin already gone", deadline: true, unresolved: true, wantRequests: 1, wantStops: 1},
+		{name: "deadline stops the pin", deadline: true, wantRequests: 1, wantStops: 1},
+		{name: "failed stop is retried", deadline: true, stopFailures: 1, wantRequests: 1, wantStops: 2},
+		{name: "failed stops exhaust retries", deadline: true, stopFailures: containerStopAttempts, wantRequests: 1, wantStops: containerStopAttempts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rg := newRestoreGroup(t)
@@ -2246,6 +2263,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 			}
 			w, k, sentinels := groupRestoreController(t, nil, rg, nil)
 			sentinels.complete = true
+			stopped := recordContainerStops(w, tc.stopFailures)
 			var requests atomic.Int32
 			w.hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 				requests.Add(1)
@@ -2306,7 +2324,11 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 			assert.False(t, serveTarget(t, w, pod))
 
 			assert.Equal(t, tc.wantRequests, requests.Load())
-			assert.Equal(t, tc.wantKills, k.list())
+			assert.Empty(t, k.list())
+			assert.Len(t, stopped(), tc.wantStops)
+			for _, id := range stopped() {
+				assert.Equal(t, "target-0-engine", id)
+			}
 			assert.Zero(t, hostWrites, "cleanup cannot write into a replacement's shared control directory")
 			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
 			require.NotNil(t, restored)
@@ -2316,6 +2338,9 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 				assert.Contains(t, restored.Message, "containerd://replacement")
 				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile))
 			case tc.deadline:
+				if tc.stopFailures == containerStopAttempts {
+					assert.Contains(t, restored.Message, "the pinned destination may still be running")
+				}
 				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
 				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile), "a released member does not need a failure marker")
 			default:
@@ -2325,17 +2350,54 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 	}
 }
 
+func TestGroupPostRestoreFailureRetriesOnlyItsFinalReport(t *testing.T) {
+	for _, subresource := range []string{"status", ""} {
+		name := "status write"
+		if subresource == "" {
+			name = "finalizer removal"
+		}
+		t.Run(name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			pod.Finalizers = append(pod.Finalizers, restorePodFinalizer)
+			failRestoreAttempt(rg)
+			w, k, _ := groupRestoreController(t, nil, rg, nil)
+			failPatch := true
+			w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if failPatch && action.GetSubresource() == subresource {
+					failPatch = false
+					return true, nil, errors.New("final report write failed")
+				}
+				return false, nil, nil
+			})
+			w.readControlSentinelFn = func(int, string) ([]byte, error) {
+				t.Error("a saved post-restore outcome must not run group cleanup")
+				return nil, nil
+			}
+			outcome := groupPostRestoreFailure(restoreMemberOf(rg.restore, pod.UID), pod, errors.New("the pinned destination may still be running"))
+			require.ErrorContains(t, w.finishGroupRestore(t.Context(), w.log, pod, outcome), "final report write failed")
+
+			assert.False(t, serveTarget(t, w, pod))
+			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			assert.Contains(t, restored.Message, "the pinned destination may still be running")
+			assert.Empty(t, k.list())
+		})
+	}
+}
+
 func TestGroupRestoreRecoveryKeepsTheAttemptsDeadline(t *testing.T) {
 	for name, tc := range map[string]struct {
 		created    time.Duration
 		wantCalls  int32
 		wantReason string
-		wantKills  []int
+		wantStops  []string
 	}{
 		"past the deadline": {
 			created: -20 * time.Minute, wantReason: podcontract.RestoreReasonFailed,
 			// As without the restart: the action failed, so the member does.
-			wantKills: []int{7},
+			wantStops: []string{"target-0-engine"},
 		},
 		"within the deadline": {created: -time.Minute, wantCalls: 1, wantReason: podcontract.RestoreReasonSucceeded},
 	} {
@@ -2348,6 +2410,7 @@ func TestGroupRestoreRecoveryKeepsTheAttemptsDeadline(t *testing.T) {
 			w, k, s := groupRestoreController(t, nil, rg, (&memberRestore{}).fn)
 			s.complete = true
 			calls := notifications(w)
+			stopped := recordContainerStops(w, 0)
 
 			assert.False(t, serveTarget(t, w, rg.pods[0]))
 
@@ -2355,7 +2418,8 @@ func TestGroupRestoreRecoveryKeepsTheAttemptsDeadline(t *testing.T) {
 			restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
 			require.NotNil(t, restored)
 			assert.Equal(t, tc.wantReason, restored.Reason)
-			assert.Equal(t, tc.wantKills, k.list())
+			assert.Empty(t, k.list())
+			assert.Equal(t, tc.wantStops, stopped())
 		})
 	}
 }
@@ -2398,13 +2462,13 @@ func TestGroupRestoreRecoveryStopsWaitingForItsSnapshotAtTheDeadline(t *testing.
 		created    time.Duration
 		requeue    bool
 		wantReason string
-		wantKills  []int
+		wantStops  []string
 	}{
 		"before the deadline": {created: -time.Minute, requeue: true, wantReason: podcontract.RestoreReasonInProgress},
 		"past the deadline": {
 			created: -20 * time.Minute, wantReason: podcontract.RestoreReasonFailed,
 			// As a post-restore action that failed: the workload ends.
-			wantKills: []int{7},
+			wantStops: []string{"target-0-engine"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -2416,6 +2480,7 @@ func TestGroupRestoreRecoveryStopsWaitingForItsSnapshotAtTheDeadline(t *testing.
 			w, k, s := groupRestoreController(t, nil, rg, (&memberRestore{}).fn)
 			s.complete = true
 			calls := notifications(w)
+			stopped := recordContainerStops(w, 0)
 			reads := throttleSnapshotReads(w)
 
 			assert.Equal(t, tc.requeue, serveTarget(t, w, rg.pods[0]))
@@ -2425,7 +2490,8 @@ func TestGroupRestoreRecoveryStopsWaitingForItsSnapshotAtTheDeadline(t *testing.
 			require.NotNil(t, restored)
 			assert.Equal(t, tc.wantReason, restored.Reason)
 			assert.Zero(t, calls.Load())
-			assert.Equal(t, tc.wantKills, k.list())
+			assert.Empty(t, k.list())
+			assert.Equal(t, tc.wantStops, stopped())
 			if !tc.requeue {
 				assert.Contains(t, restored.Message, "deadline")
 			}

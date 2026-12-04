@@ -205,11 +205,13 @@ func (op *restoreOperation) failGroupPostRestore(ctx context.Context, err error)
 	if postRestoreDestinationChanged(err) {
 		return err
 	}
-	pid, resolveErr := op.resolveRestorePID(ctx)
-	if resolveErr != nil {
-		return errors.Join(err, resolveErr)
+	if stopErr := op.controller.stopContainer(ctx, op.containerID); stopErr != nil {
+		if ctx.Err() != nil {
+			return op.failPostRestore(ctx, err)
+		}
+		return errors.Join(err, fmt.Errorf("the pinned destination may still be running: %w", stopErr))
 	}
-	return errors.Join(err, op.killPlaceholder(pid, "post-restore action failed"))
+	return err
 }
 
 func postRestoreStepError(step executor.Step, err error) error {
