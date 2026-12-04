@@ -29,6 +29,7 @@ is Ready when the workload writes the `ready-for-snapshot` file. The restored po
 Ready when the framework writes its post-restore file, such as `vllm-restore-ready`
 for vLLM. Each framework page lists its own under After the Restore:
 [vLLM](supported-frameworks/vllm.md#after-the-restore),
+[vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md#after-the-restore),
 [SGLang](supported-frameworks/sglang.md#after-the-restore) and
 [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#after-the-restore).
 
@@ -48,6 +49,7 @@ lists all of them:
 | Framework | 1 GPU | 8 GPUs |
 |-----------|-------|--------|
 | vLLM | [1-gpu.yaml](vllm/restore/1-gpu.yaml) | [8-gpu.yaml](vllm/restore/8-gpu.yaml) |
+| vLLM with ModelExpress | [1-gpu.yaml](vllm-modelexpress/restore/1-gpu.yaml) | |
 | SGLang | [1-gpu.yaml](sglang/restore/1-gpu.yaml) | [8-gpu.yaml](sglang/restore/8-gpu.yaml) |
 | TensorRT-LLM | [1-gpu.yaml](tensorrt-llm/restore/1-gpu.yaml) | [8-gpu.yaml](tensorrt-llm/restore/8-gpu.yaml) |
 
@@ -149,6 +151,10 @@ as your recipe uses.
    ```
 
    Each line ends with `True`.
+
+With the vLLM with ModelExpress recipe, a new replica copies the weights from a
+running replica. To check it, see
+[Confirm the RDMA Transfer](supported-frameworks/vllm-modelexpress.md#confirm-the-rdma-transfer).
 
 ## One Restore per Pod
 

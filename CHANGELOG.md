@@ -34,10 +34,10 @@ commit-level history for each release is on its
 
 ### Added
 
-- vLLM weight reload with ModelExpress: a guide that checkpoints vLLM without
-  its model weights and reloads them through ModelExpress, from a running
-  replica over RDMA or from the model cache. See
-  [Reload vLLM Weights with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
+- vLLM with ModelExpress recipe: checkpoints vLLM without its model weights.
+  A restored replica reloads them through ModelExpress, from a running replica
+  over RDMA or from the model cache. See
+  [Prepare a vLLM Workload with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
 
 - Restore More Replicas: a section of Restore a Pod that scales the restored
   Deployment, so each new pod restores from the same snapshot. See

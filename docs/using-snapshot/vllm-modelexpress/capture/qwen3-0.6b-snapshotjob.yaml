@@ -1,0 +1,94 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotJob
+metadata:
+  name: vllm-modelexpress-qwen3-0-6b-snapshot
+spec:
+  activeDeadlineSeconds: 3600
+  podSnapshotTemplate:
+    targetContainers:
+      - main
+  podTemplate:
+    spec:
+      terminationGracePeriodSeconds: 1
+      runtimeClassName: nvidia
+      nodeSelector:
+        nvidia.com/gpu.present: "true"
+      initContainers:
+        - name: model-cache
+          image: ${VLLM_MODELEXPRESS_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+          args:
+            - |
+              import sys
+              from huggingface_hub import snapshot_download
+              snapshot_download(repo_id=sys.argv[1])
+            - Qwen/Qwen3-0.6B
+          env:
+            - name: HF_HOME
+              value: /hf-cache
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /hf-cache
+      containers:
+        - name: main
+          image: ${VLLM_MODELEXPRESS_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - /snapshot-app/app.py
+          args:
+            - '{"model": "Qwen/Qwen3-0.6B", "load_format": "modelexpress"}'
+          env:
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
+            - name: HF_HOME
+              value: /hf-cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: VLLM_MAX_MODEL_LEN
+              value: "2048"
+            - name: VLLM_GPU_MEMORY_UTILIZATION
+              value: "0.30"
+            # A restored process keeps this Pod's environment, so the
+            # ModelExpress settings go here and not in the restore profile.
+            - name: MX_SERVER_ADDRESS
+              value: modelexpress.modelexpress:8001
+            # Leaves out a UCX transport that stops the second and later
+            # copies from one replica (openucx/ucx#11968).
+            - name: UCX_TLS
+              value: "^rc_gda"
+          ports:
+            - name: api
+              containerPort: 8000
+          resources:
+            limits:
+              nvidia.com/gpu: "1"
+              # The RDMA devices. Use your cluster's RDMA resource name.
+              rdma/shared_ib: "1"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /hf-cache
+            - name: shm
+              mountPath: /dev/shm
+            - name: app
+              mountPath: /snapshot-app
+              readOnly: true
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Gi
+        - name: app
+          configMap:
+            name: vllm-modelexpress-app
