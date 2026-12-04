@@ -43,6 +43,7 @@ func TestRunValidatesConfig(t *testing.T) {
 		"every IPv6 interface":        func(c *Config) { c.Host = "::" },
 		"no port":                     func(c *Config) { c.Port = 0 },
 		"a port too large":            func(c *Config) { c.Port = 65536 },
+		"equal ports":                 func(c *Config) { c.HealthPort = c.Port },
 		"no health port":              func(c *Config) { c.HealthPort = 0 },
 		"a negative health port":      func(c *Config) { c.HealthPort = -1 },
 	} {

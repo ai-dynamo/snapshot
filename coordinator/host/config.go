@@ -77,5 +77,8 @@ func (cfg Config) validate() error {
 			return fmt.Errorf("%d is not a port: %w", port, session.ErrInvalid)
 		}
 	}
+	if cfg.Port == cfg.HealthPort {
+		return fmt.Errorf("the coordinator's client port and health port must be different: %w", session.ErrInvalid)
+	}
 	return nil
 }
