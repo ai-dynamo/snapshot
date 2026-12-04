@@ -18,6 +18,7 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -250,7 +251,7 @@ func (w *NodeController) stopRecordedSource(ctx context.Context, content *snapsh
 	}
 	key := client.ObjectKeyFromObject(pod)
 	var stopped bool
-	err = retryContainerOperation(ctx, func(ctx context.Context) error {
+	err = snapshotruntime.RetryContainerOperation(ctx, func(ctx context.Context) error {
 		live := &corev1.Pod{}
 		if err := w.client.Get(ctx, key, live); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -380,7 +381,7 @@ func (w *NodeController) endFailedMember(
 	g.FailAttempt(ctx, logger)
 	if !contentStarted(content) {
 		w.leaveSourceAsFound(ctx, pod)
-	} else if content.Status.StartedContainerID != "" {
+	} else if _, ended := executor.SourceEndedOf(cause); content.Status.StartedContainerID != "" && !ended {
 		// Finish recovering a suspended source even if the agent is stopping.
 		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceRecoveryTimeout)
 		defer cancel()

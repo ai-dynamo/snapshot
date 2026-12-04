@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr/testr"
@@ -32,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -389,7 +391,7 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 		cancelAfterStart bool
 	}{
 		{name: "stopped", wantEvent: reasonSourcePodTerminated},
-		{name: "stop fails", failStops: containerStopAttempts, wantEvent: reasonSourcePodTerminationFailed},
+		{name: "stop fails", failStops: wantContainerOperationAttempts, wantEvent: reasonSourcePodTerminationFailed},
 		{name: "agent stopping", cancelAfterStart: true, wantEvent: reasonSourcePodTerminated},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -436,7 +438,7 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 // of the bounded stop. A failed read has the same budget as a failed CRI call.
 func TestGroupCheckpointRetriesAStopWhenReadingTheSourceFails(t *testing.T) {
 	for _, interrupted := range []bool{false, true} {
-		for _, readFailures := range []int{1, containerStopAttempts} {
+		for _, readFailures := range []int{1, wantContainerOperationAttempts} {
 			t.Run(fmt.Sprintf("interrupted=%t/readFailures=%d", interrupted, readFailures), func(t *testing.T) {
 				g := newCaptureGroup()
 				content, pod := g.contents[0], g.pods[0]
@@ -488,9 +490,9 @@ func TestGroupCheckpointRetriesAStopWhenReadingTheSourceFails(t *testing.T) {
 				require.NotNil(t, failed)
 				assert.Equal(t, wantReason, failed.Reason)
 				wantEvent := reasonSourcePodTerminated
-				if readFailures == containerStopAttempts {
+				if readFailures == wantContainerOperationAttempts {
 					assert.Empty(t, stopped())
-					assert.Equal(t, containerStopAttempts, reads)
+					assert.Equal(t, wantContainerOperationAttempts, reads)
 					wantEvent = reasonSourcePodTerminationFailed
 					if interrupted {
 						wantMessage = "may still be suspended"
@@ -749,56 +751,58 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 		{name: "the recorded ID cannot be verified", recorded: "containerd://worker-0", replacement: true},
 		{name: "CRI error then success", recorded: "containerd://worker-0", errorsBefore: 1, wantAttempts: 2, wantEvent: reasonSourcePodTerminated},
 		{name: "CRI errors exhaust retries", recorded: "containerd://worker-0",
-			errorsBefore: containerStopAttempts, wantAttempts: containerStopAttempts, wantEvent: reasonSourcePodTerminationFailed},
+			errorsBefore: wantContainerOperationAttempts, wantAttempts: wantContainerOperationAttempts, wantEvent: reasonSourcePodTerminationFailed},
 		{name: "no recorded ID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			g := newCaptureGroup()
-			content := g.contents[0]
-			content.Status.StartedContainerID = tc.recorded
-			now := metav1.Now()
-			meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
-				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue,
-				Reason: "CheckpointStarted", LastTransitionTime: now,
+			synctest.Test(t, func(t *testing.T) {
+				g := newCaptureGroup()
+				content := g.contents[0]
+				content.Status.StartedContainerID = tc.recorded
+				now := metav1.Now()
+				meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+					Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue,
+					Reason: "CheckpointStarted", LastTransitionTime: now,
+				})
+				if tc.lastID != "" {
+					g.pods[0].Status.ContainerStatuses[0].LastTerminationState.Terminated =
+						&corev1.ContainerStateTerminated{ContainerID: tc.lastID}
+				}
+				if tc.replacement {
+					g.pods[0].Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+					g.pods[0].Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{
+						StartedAt: metav1.NewTime(now.Add(-time.Minute)),
+					}
+				}
+				fc := &fakeCheckpointer{}
+				w := groupCaptureController(t, nil, g, fc.fn, nil)
+				var stopped []string
+				w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+					stopped = append(stopped, id)
+					if len(stopped) <= tc.errorsBefore {
+						return errors.New("CRI temporarily unavailable")
+					}
+					return nil
+				}
+
+				require.NoError(t, w.reconcileCapture(within(t), content.Name))
+
+				assert.False(t, fc.wasCalled())
+
+				assert.Len(t, stopped, tc.wantAttempts)
+				for _, got := range stopped {
+					assert.Equal(t, tc.recorded, got)
+				}
+				failed := condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+				if tc.wantEvent != "" {
+					assert.Len(t, eventsForReason(w.clientset.(*k8sfake.Clientset), tc.wantEvent), 1)
+				}
+				if tc.wantEvent == reasonSourcePodTerminationFailed {
+					assert.Contains(t, failed.Message, "may still be suspended")
+				}
 			})
-			if tc.lastID != "" {
-				g.pods[0].Status.ContainerStatuses[0].LastTerminationState.Terminated =
-					&corev1.ContainerStateTerminated{ContainerID: tc.lastID}
-			}
-			if tc.replacement {
-				g.pods[0].Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
-				g.pods[0].Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{
-					StartedAt: metav1.NewTime(now.Add(-time.Minute)),
-				}
-			}
-			fc := &fakeCheckpointer{}
-			w := groupCaptureController(t, nil, g, fc.fn, nil)
-			var stopped []string
-			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
-				stopped = append(stopped, id)
-				if len(stopped) <= tc.errorsBefore {
-					return errors.New("CRI temporarily unavailable")
-				}
-				return nil
-			}
-
-			require.NoError(t, w.reconcileCapture(within(t), content.Name))
-
-			assert.False(t, fc.wasCalled())
-
-			assert.Len(t, stopped, tc.wantAttempts)
-			for _, got := range stopped {
-				assert.Equal(t, tc.recorded, got)
-			}
-			failed := condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
-			require.NotNil(t, failed)
-			assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
-			if tc.wantEvent != "" {
-				assert.Len(t, eventsForReason(w.clientset.(*k8sfake.Clientset), tc.wantEvent), 1)
-			}
-			if tc.wantEvent == reasonSourcePodTerminationFailed {
-				assert.Contains(t, failed.Message, "may still be suspended")
-			}
 		})
 	}
 
@@ -1355,6 +1359,37 @@ func TestUnstartedMemberCleanupDoesNotNeedItsGroup(t *testing.T) {
 			w.leaveUnstartedMemberSource(t.Context(), g.contents[0])
 			_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]
 			assert.Equal(t, !samePod, labeled, "cleanup only changes the pinned source Pod")
+		})
+	}
+}
+
+// TestGroupCaptureDoesNotStopAnEndedSource checks how the controller applies
+// the executor's evidence for failures after a successful dump.
+func TestGroupCaptureDoesNotStopAnEndedSource(t *testing.T) {
+	for _, cause := range []error{
+		&executor.StepError{Step: executor.StepCommitCheckpoint, Err: errors.New("commit failed")},
+		errors.New("failed to write checkpoint manifest"),
+		&executor.StepError{Step: executor.StepCaptureOverlay, Err: errors.New("overlay capture failed")},
+	} {
+		t.Run(cause.Error(), func(t *testing.T) {
+			g := newCaptureGroup()
+			srv := ensureSession(t, captureGroupUID, captureMemberIDs)
+			w := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				if err := params.RecordMemberStarted(ctx); err != nil {
+					return nil, err
+				}
+				return nil, executor.SourceEndedFailure(cause, 0)
+			}, nil)
+			stopped := recordContainerStops(w, 0)
+
+			require.NoError(t, w.reconcileCapture(within(t), g.contents[0].Name))
+			failed := getContent(t, w, g.contents[0].Name)
+			require.True(t, isContentFailed(failed))
+			require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, failed)))
+			require.NoError(t, w.reconcileCapture(within(t), g.contents[0].Name))
+			assert.Equal(t, failed.Status.Conditions, getContent(t, w, g.contents[0].Name).Status.Conditions)
+			assert.Empty(t, stopped())
+			assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminated))
 		})
 	}
 }

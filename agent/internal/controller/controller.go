@@ -77,7 +77,7 @@ type NodeController struct {
 	fetchManifestFn     func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
 	restoreFn           func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
 
-	writePodControlSentinelFn func(string, string, string, []byte) error
+	writePodControlSentinelFn func(context.Context, string, string, string, []byte) error
 
 	readPodControlSentinelFn func(string, string, string) ([]byte, error)
 
@@ -458,27 +458,47 @@ func (w *NodeController) Run(ctx context.Context) error {
 		}
 	}
 
-	// Close stopCh on cancellation so a stalled cache sync (below) is unblocked by ctx, not only on
-	// the happy path.
-	var stopOnce sync.Once
+	// Publication can finish after its worker is cancelled. Every worker
+	// shares the cutoff started by the shutdown watcher.
+	publicationCtx, cancelPublication := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelPublication()
+	restoresDone := make(chan struct{})
+	shutdownDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(shutdownDone)
+		select {
+		case <-ctx.Done():
+		case <-publicationCtx.Done():
+			return
+		}
+		cutoff := time.AfterFunc(restoreShutdownDrainBudget, cancelPublication)
+		defer cutoff.Stop()
+		close(w.stopCh)
 		w.restoreQueue.ShutDown()
 		w.captureQueue.ShutDown()
-		stopOnce.Do(func() { close(w.stopCh) })
+		select {
+		case <-restoresDone:
+		case <-publicationCtx.Done():
+		}
 	}()
 
 	if !cache.WaitForCacheSync(w.stopCh, syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
 	}
 
-	go w.runRestoreQueue(ctx)
+	go func() {
+		defer close(restoresDone)
+		w.runRestoreQueue(ctx, publicationCtx)
+	}()
 	go w.runCaptureQueue(ctx)
 	w.log.Info("PodSnapshot node controller started and caches synced")
-	<-ctx.Done()
-	stopOnce.Do(func() { close(w.stopCh) })
+	<-shutdownDone
 	return nil
 }
+
+// restoreShutdownDrainBudget leaves time for process exit within the default
+// 30-second Pod termination grace period.
+const restoreShutdownDrainBudget = 10 * time.Second
 
 func tweakNodePodListOptions(nodeName string) func(*metav1.ListOptions) {
 	return func(opts *metav1.ListOptions) {
@@ -557,17 +577,23 @@ func (w *NodeController) restorePodRelevant(pod *corev1.Pod) bool {
 // GPUs and pod capacity already cap how many restores can exist, and a count low enough to matter
 // would instead leave deleted pods Terminating behind the queue, since the restore finalizer comes
 // off in processRestoreQueueItem.
-func (w *NodeController) runRestoreQueue(ctx context.Context) {
-	for {
+func (w *NodeController) runRestoreQueue(ctx, publicationCtx context.Context) {
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	for ctx.Err() == nil {
 		key, shutdown := w.restoreQueue.Get()
 		if shutdown {
 			return
 		}
-		go w.processRestoreQueueItem(ctx, key)
+		if ctx.Err() != nil {
+			w.restoreQueue.Done(key)
+			return
+		}
+		workers.Go(func() { w.processRestoreQueueItem(ctx, publicationCtx, key) })
 	}
 }
 
-func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client.ObjectKey) {
+func (w *NodeController) processRestoreQueueItem(ctx, publicationCtx context.Context, key client.ObjectKey) {
 	requeue := false
 	defer func() {
 		w.restoreQueue.Done(key)
@@ -575,6 +601,9 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 			w.restoreQueue.AddAfter(key, restoreSafetyRequeueInterval)
 		}
 	}()
+	if ctx.Err() != nil {
+		return
+	}
 	// Run panic recovery before the queue decides whether to requeue.
 	var panicked *corev1.Pod
 	defer recoverPanic(w.log, "restore work order", func(err error) {
@@ -596,7 +625,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	pod = pod.DeepCopy()
 	panicked = pod
 	if w.groupTargetRelevant(pod) {
-		requeue = w.processGroupRestorePod(ctx, pod)
+		requeue = w.processGroupRestorePod(ctx, publicationCtx, pod)
 		return
 	}
 	if !w.restorePodRequested(pod) {
@@ -622,7 +651,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		requeue = w.failRestorePod(ctx, pod, fmt.Errorf("Pod %s/%s is not eligible for restore in phase %s; expected Pending or Running", pod.Namespace, pod.Name, pod.Status.Phase))
 		return
 	}
-	requeue = w.reconcileRestorePod(ctx, pod)
+	requeue = w.reconcileRestorePod(ctx, publicationCtx, pod)
 }
 
 // handleTerminalRestorePod reports the previously recorded terminal outcome
@@ -655,7 +684,7 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	return w.removeRestoreFinalizerWithEvent(ctx, pod)
 }
 
-func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Pod) bool {
+func (w *NodeController) reconcileRestorePod(ctx, publicationCtx context.Context, pod *corev1.Pod) bool {
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	plan, err := w.preflightRestore(ctx, pod)
 	if err != nil {
@@ -666,7 +695,7 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
 		return true
 	}
-	return w.restorePodContainers(ctx, pod, plan, podKey)
+	return w.restorePodContainers(ctx, publicationCtx, pod, plan, podKey)
 }
 
 // preflightRestore validates the restore Pod, its referenced PodSnapshot and
@@ -993,7 +1022,7 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 // restorePodContainers owns one restore pass for the Pod. Workers never write
 // Pod status; they report one result each and this coordinator publishes the
 // aggregate outcome.
-func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.Pod, plan *restorePlan, podKey string) bool {
+func (w *NodeController) restorePodContainers(ctx, publicationCtx context.Context, pod *corev1.Pod, plan *restorePlan, podKey string) bool {
 	// Read the incoming state before persisting this pass. On agent restart,
 	// RestoreInProgress makes each worker check its completion sentinel before
 	// considering a CRIU replay.
@@ -1014,7 +1043,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 			results[i] = restoreResult{destination: destination, state: restoreResultFailed,
 				reason: "agent panicked restoring this container"}
 			defer recoverPanic(w.log, "restore destination", nil, "pod", podKey, "destination", destination)
-			results[i] = w.restoreDestination(ctx, pod, plan, destination, podKey, recovering)
+			results[i] = w.restoreDestination(ctx, publicationCtx, pod, plan, destination, podKey, recovering)
 		})
 	}
 	workers.Wait()
@@ -1159,7 +1188,7 @@ func (t restoreTally) progressMessage(snapshotName string) string {
 // restoreDestination resolves and restores one destination independently of
 // its siblings, returning only its worker-local outcome to the coordinator.
 func (w *NodeController) restoreDestination(
-	ctx context.Context,
+	ctx, publicationCtx context.Context,
 	pod *corev1.Pod,
 	plan *restorePlan,
 	destination, podKey string,
@@ -1181,9 +1210,8 @@ func (w *NodeController) restoreDestination(
 	)
 	emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRequestedReason, fmt.Sprintf("Restore requested from PodSnapshot %s for destination %s", artifact.SnapshotName, destination))
 
-	if err := w.runRestore(ctx, pod, plan, destination, containerID, startedAt, recovering); err != nil {
-		if errors.Is(err, errRestoreInterrupted) {
-			// Not an outcome: the next agent resumes the post-restore action.
+	if err := w.runRestore(ctx, publicationCtx, pod, plan, destination, containerID, startedAt, recovering); err != nil {
+		if errors.Is(err, errRestoreInterrupted) || errors.As(err, new(*restorePendingError)) {
 			return result
 		}
 		var incompatible *compat.IncompatibleError
@@ -1271,7 +1299,7 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 //     same deadline. The restore preflight already checked its settings;
 //     nothing checks its file before step 2, so the release is not delayed.
 //     A failure here also fails the restore and kills the container.
-func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID string, startedAt time.Time, recovering bool) (retErr error) {
+func (w *NodeController) runRestore(ctx, publicationCtx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID string, startedAt time.Time, recovering bool) (retErr error) {
 	op := w.newRestoreOperation(pod, plan, destination, containerID, startedAt)
 	// Without this the placeholder keeps waiting for a restore that panicked.
 	defer recoverPanic(op.log, "restore", func(err error) {
@@ -1319,7 +1347,11 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	}
 	// The standalone executor can finish cleanup after its deadline.
 	// A successful reconstruction still needs its completion marker.
-	if err := op.completeRestore(ctx, ctx, restored, nil); err != nil {
+	checkIdentity := func(ctx context.Context) error {
+		_, err := op.verifyStandaloneDestination(ctx)
+		return err
+	}
+	if err := op.completeRestore(ctx, publicationCtx, restored, checkIdentity, allowPublication); err != nil {
 		return err
 	}
 	if err := op.notifyPostRestore(restoreCtx); err != nil {
@@ -1356,15 +1388,35 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	}
 
 	podUID, err := op.hostPodUID(ctx)
-	if err != nil {
+	if status.Code(err) == codes.NotFound {
 		return false, err
+	}
+	if err != nil {
+		return false, newRestorePendingError(podcontract.RestoreReasonInProgress, err.Error())
 	}
 	data, err := op.controller.readPodControlSentinelFn(podUID, op.destination, podcontract.RestoreCompleteFile)
 	if err != nil {
-		return false, fmt.Errorf("check restore completion sentinel: %w", err)
+		return false, newRestorePendingError(podcontract.RestoreReasonInProgress, fmt.Sprintf("check restore completion sentinel: %v", err))
 	}
-	if err := op.checkRestoreDestination(ctx, nil); err != nil {
-		return false, err
+	if err := retryRestoreVerification(ctx, func(ctx context.Context) error {
+		// The runtime can remove the original while we read the volume. An
+		// exited container still has a record, but an absent one does not.
+		liveUID, err := op.controller.runtime.ResolveContainerPodUID(ctx, op.containerID)
+		if status.Code(err) == codes.NotFound || (err == nil && liveUID != podUID) {
+			return fmt.Errorf("%w: the original destination container %q is gone", targetstatus.ErrContainerChanged, op.containerID)
+		}
+		reportedID, identityErr := op.verifyStandaloneDestination(ctx)
+		if identityErr == nil && reportedID != "" && reportedID != op.containerID {
+			// Only CRI can distinguish a still-running destination from a
+			// replacement when kubelet reports another, non-running ID.
+			identityErr = op.checkRunningDestination(ctx)
+		}
+		return errors.Join(err, identityErr)
+	}); err != nil {
+		if restoreDestinationChanged(err) {
+			return false, err
+		}
+		return false, newRestorePendingError(podcontract.RestoreReasonInProgress, err.Error())
 	}
 	return data != nil, nil
 }
@@ -1426,6 +1478,9 @@ func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) e
 // failRestoreWithCheck checks the destination before marking the Pod's volume
 // and stopping the exact container.
 func (op *restoreOperation) failRestoreWithCheck(ctx context.Context, restoreErr error, check func() error) error {
+	if ctx.Err() != nil {
+		return errRestoreInterrupted
+	}
 	logWithStep(op.log, restoreErr).Error(restoreErr, "External restore failed")
 	podUID, resolveErr := op.controlVolumePodUID(ctx)
 	if check != nil {
@@ -1436,24 +1491,9 @@ func (op *restoreOperation) failRestoreWithCheck(ctx context.Context, restoreErr
 	return errors.Join(restoreErr, resolveErr, op.endRestoreDestination(ctx, podUID))
 }
 
-// hostPodUID verifies the node's Pod UID using this operation's exact container
-// ID. A transient runtime error is retried before giving up the volume handle.
+// hostPodUID verifies the node's Pod UID using the exact container ID.
 func (op *restoreOperation) hostPodUID(ctx context.Context) (string, error) {
-	var uid string
-	var missing error
-	err := retryContainerOperation(ctx, func(ctx context.Context) error {
-		var err error
-		uid, err = op.controller.runtime.ResolveContainerPodUID(ctx, op.containerID)
-		if status.Code(err) == codes.NotFound {
-			missing = err
-			return nil
-		}
-		return err
-	})
-	if err != nil {
-		return "", fmt.Errorf("resolve the node Pod UID for container %q: %w", op.containerID, err)
-	}
-	return uid, missing
+	return snapshotruntime.ResolveContainerPodUIDWithRetry(ctx, op.controller.runtime, op.containerID)
 }
 
 // controlVolumePodUID also supports a Pod with no runtime container record.
@@ -1470,16 +1510,13 @@ func (op *restoreOperation) controlVolumePodUID(ctx context.Context) (string, er
 	return uid, err
 }
 
-func (op *restoreOperation) markRestoreFailedOnHost(podUID string) {
+func (op *restoreOperation) markRestoreFailedOnHost(ctx context.Context, podUID string) {
 	if podUID == "" {
 		// A failed restore is spent for this Pod. When CRI cannot give us
 		// its node UID, the known API UID still locates a native Pod.
 		podUID = string(op.pod.UID)
 	}
-	if podUID == "" {
-		return
-	}
-	if err := op.controller.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+	if err := op.controller.writePodControlSentinelFn(ctx, podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
 		op.log.Error(err, "Failed to write restore-failed sentinel through the host path")
 	}
 }
@@ -1487,86 +1524,117 @@ func (op *restoreOperation) markRestoreFailedOnHost(podUID string) {
 // endRestoreDestination marks the Pod before stopping the exact container.
 // A proxy that starts again in the same Pod can still read the marker.
 func (op *restoreOperation) endRestoreDestination(ctx context.Context, podUID string) error {
-	op.markRestoreFailedOnHost(podUID)
+	op.markRestoreFailedOnHost(ctx, podUID)
 	if err := op.controller.stopContainer(ctx, op.containerID); err != nil {
 		return fmt.Errorf("could not stop destination container: %w", err)
 	}
 	return nil
 }
 
-// completeRestore publishes restore-complete only if it observes no replacement
-// during the destination check. The container can change after the check.
-func (op *restoreOperation) completeRestore(ctx, releaseCtx context.Context, restored executor.RestoreResult, member *restoreMember) error {
-	if member != nil {
-		if err := member.releaseDeadline(op.controller.nowFn()); err != nil {
-			return err
-		}
+// completeRestore publishes only to a verified original, running destination.
+// The container can change after the check.
+func (op *restoreOperation) completeRestore(ctx, publicationCtx context.Context, restored executor.RestoreResult,
+	checkIdentity func(context.Context) error, checkDeadline func() error,
+) error {
+	if err := errors.Join(context.Cause(publicationCtx), checkDeadline()); err != nil {
+		return op.failPublication(ctx, "", err)
 	}
-	podUID, resolveErr := op.hostPodUID(releaseCtx)
-	verificationErr := op.checkRestoreDestination(releaseCtx, member)
-	releaseErr := releaseCtx.Err()
-	if member != nil {
-		if err := member.releaseDeadline(op.controller.nowFn()); err != nil {
-			return err
-		}
-	}
-	if restoreDestinationChanged(verificationErr) {
-		return verificationErr
-	}
+
+	podUID, resolveErr := op.hostPodUID(publicationCtx)
+	var verificationErr error
 	if status.Code(resolveErr) == codes.NotFound {
-		return fmt.Errorf("%w: the original destination container no longer exists", targetstatus.ErrContainerChanged)
+		verificationErr = fmt.Errorf("%w: the original destination container no longer exists", targetstatus.ErrContainerChanged)
+	} else {
+		verificationErr = retryRestoreVerification(publicationCtx, func(ctx context.Context) error {
+			runtimeErr := op.checkRunningDestination(ctx)
+			return errors.Join(runtimeErr, checkIdentity(ctx))
+		})
 	}
-	if err := errors.Join(resolveErr, verificationErr, releaseErr); err != nil {
-		return errors.Join(err, op.endRestoreDestination(ctx, podUID))
+	publicationErr := context.Cause(publicationCtx)
+	if err := errors.Join(checkDeadline(), publicationErr, verificationErr, resolveErr); err != nil {
+		return op.failPublication(ctx, podUID, err)
 	}
+
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID, Attempt: op.groupAttempt()})
-	if err := op.controller.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreCompleteFile, contents); err != nil {
+	if err := op.controller.writePodControlSentinelFn(publicationCtx, podUID, op.destination, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
-		return errors.Join(fmt.Errorf("failed to write restore-complete sentinel: %w", err), op.endRestoreDestination(ctx, podUID))
+		return op.failPublication(ctx, podUID, errors.Join(context.Cause(publicationCtx), checkDeadline(),
+			fmt.Errorf("failed to write restore-complete sentinel: %w", err)))
 	}
 	return nil
 }
 
-// checkRestoreDestination checks the live Pod and the destination ID before
-// publication or accepting a completion marker after restart.
-func (op *restoreOperation) checkRestoreDestination(ctx context.Context, member *restoreMember) error {
-	w := op.controller
-	if member != nil {
-		live, err := w.readClaimedGroupPod(ctx, op.pod, member.attempt())
-		if err != nil {
-			return fmt.Errorf("read the claimed restore Pod: %w", err)
-		}
-		if live == nil {
-			return fmt.Errorf("%w: the original claimed restore Pod is gone or its claim changed", targetstatus.ErrReplaced)
-		}
-		return w.checkGroupDestination(live, pinnedContainer(member), op.containerID)
+// failPublication leaves recovery to the next agent on shutdown. For a live
+// worker it leaves an observed replacement alone and fails the original
+// destination if its release cannot be published.
+func (op *restoreOperation) failPublication(ctx context.Context, podUID string, err error) error {
+	if ctx.Err() != nil {
+		return errRestoreInterrupted
 	}
+	if errors.Is(err, errGroupReleaseDeadline) || restoreDestinationChanged(err) {
+		return err
+	}
+	return errors.Join(err, op.endRestoreDestination(ctx, podUID))
+}
+
+// allowPublication is the deadline check for a standalone restore.
+func allowPublication() error { return nil }
+
+// retryRestoreVerification retries lookup failures but stops on a confirmed
+// identity change.
+func retryRestoreVerification(ctx context.Context, check func(context.Context) error) error {
+	var observed error
+	err := snapshotruntime.RetryContainerOperation(ctx, func(ctx context.Context) error {
+		observed = check(ctx)
+		if restoreDestinationChanged(observed) {
+			return nil
+		}
+		return observed
+	})
+	if err != nil {
+		return err
+	}
+	return observed
+}
+
+// verifyStandaloneDestination checks the live Pod and any running destination
+// observation. It also returns kubelet's current ID regardless of state, so
+// recovery can resolve a conflict with a non-running ID using CRI.
+func (op *restoreOperation) verifyStandaloneDestination(ctx context.Context) (string, error) {
+	w := op.controller
 	live, err := w.clientset.CoreV1().Pods(op.pod.Namespace).Get(ctx, op.pod.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
-		return fmt.Errorf("%w: the original restore Pod no longer exists", targetstatus.ErrReplaced)
+		return "", fmt.Errorf("%w: the original restore Pod no longer exists", targetstatus.ErrReplaced)
 	}
 	if err != nil {
-		return fmt.Errorf("read the restore Pod: %w", err)
+		_, observedErr := w.checkRestoreContainerObservation(op.pod.UID, op.destination, op.containerID, "")
+		return "", errors.Join(fmt.Errorf("read the restore Pod: %w", err), observedErr)
 	}
-	if live.UID != op.pod.UID || live.Spec.NodeName != op.pod.Spec.NodeName {
-		return fmt.Errorf("%w: the original restore Pod is gone", targetstatus.ErrReplaced)
+	var reportedID, runningID string
+	if current := containerStatus(live, op.destination); current != nil {
+		reportedID = snapshotruntime.StripCRIScheme(current.ContainerID)
+		if current.State.Running != nil {
+			runningID = reportedID
+		}
 	}
-	if current := restoreContainerIDFromStatus(live, op.destination); current != "" && current != op.containerID {
-		return fmt.Errorf("%w: container %q has ID %s, expected %s", targetstatus.ErrContainerChanged,
-			op.destination, current, op.containerID)
-	}
-	// NRI or CRI can see a new start before kubelet updates status. Confirm
-	// the exact container so an old status ID cannot veto that restore or
-	// authorize recovery after the runtime has lost the original.
-	state, err := w.runtime.ContainerState(ctx, op.containerID)
+	_, err = w.checkRestoreIdentity(live, op.pod.UID, op.pod.Spec.NodeName, op.destination, op.containerID, runningID)
+	return reportedID, err
+}
+
+// checkRunningDestination is required before publication. Recovery and cleanup
+// can also examine a marker on a destination that has already exited.
+func (op *restoreOperation) checkRunningDestination(ctx context.Context) error {
+	state, err := op.controller.runtime.ContainerState(ctx, op.containerID)
 	if err != nil {
 		return fmt.Errorf("confirm the original restore container is running: %w", err)
 	}
-	if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
-		return fmt.Errorf("%w: the original destination container %q is no longer running", targetstatus.ErrContainerChanged, op.containerID)
+	if state == runtimeapi.ContainerState_CONTAINER_EXITED {
+		return fmt.Errorf("%w: the original destination container %q exited", targetstatus.ErrContainerChanged, op.containerID)
 	}
-	_, err = w.nriContainerForPin(live, op.destination, op.containerID)
-	return err
+	if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
+		return fmt.Errorf("the runtime does not report container %q as running", op.containerID)
+	}
+	return nil
 }
 
 // applyRestoredCondition uses server-side apply against the status subresource.
@@ -1577,7 +1645,7 @@ func (w *NodeController) applyRestoredCondition(ctx context.Context, pod *corev1
 		Type:    corev1.PodConditionType(podcontract.RestoredCondition),
 		Status:  status,
 		Reason:  reason,
-		Message: message,
+		Message: strings.ReplaceAll(message, "\n", " "),
 	})
 	restored := findRestoredCondition(pod)
 	condition := corev1apply.PodCondition().
@@ -1587,6 +1655,7 @@ func (w *NodeController) applyRestoredCondition(ctx context.Context, pod *corev1
 		WithMessage(restored.Message).
 		WithLastTransitionTime(restored.LastTransitionTime)
 	configuration := corev1apply.Pod(pod.Name, pod.Namespace).
+		WithUID(pod.UID).
 		WithStatus(corev1apply.PodStatus().WithConditions(condition))
 	_, err := w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, configuration, metav1.ApplyOptions{
 		FieldManager: restoreStatusFieldManager,

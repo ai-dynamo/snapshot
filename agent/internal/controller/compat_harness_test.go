@@ -112,8 +112,7 @@ func (r *gatedRestore) reconcile(t *testing.T) {
 // reports from.
 func (r *gatedRestore) runRestore(t *testing.T) bool {
 	t.Helper()
-	return r.controller.restorePodContainers(
-		context.Background(),
+	return r.controller.restorePodContainers(context.Background(), context.WithoutCancel(context.Background()),
 		r.pod,
 		&restorePlan{artifact: r.artifact, mappings: gatedRestoreMappings()},
 		fmt.Sprintf("%s/%s", r.pod.Namespace, r.pod.Name),

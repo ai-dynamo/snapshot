@@ -18,7 +18,6 @@ import (
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
-	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -131,7 +130,7 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		if containerID == "" {
 			// An existing proxy can see the marker before kubelet publishes
 			// the container ID. Retry until there is an exact ID to stop.
-			op.markRestoreFailedOnHost(podUID)
+			op.markRestoreFailedOnHost(ctx, podUID)
 			return nil, true
 		}
 		if err := op.endRestoreDestination(ctx, podUID); err != nil {
@@ -149,17 +148,13 @@ func (w *NodeController) checkGroupDestination(pod *corev1.Pod, pin *snapshotv1a
 	if pin == nil {
 		return nil
 	}
-	if err := targetstatus.CheckContainer(pod, pin); err != nil {
-		return err
-	}
 	pinned := snapshotruntime.StripCRIScheme(pin.ContainerID)
-	if _, err := w.nriContainerForPin(pod, pin.Name, pinned); err != nil {
-		return err
+	observed := containerID
+	if status := containerStatus(pod, pin.Name); (observed == "" || observed == pinned) && status != nil && status.ContainerID != "" {
+		observed = status.ContainerID
 	}
-	if containerID != "" && containerID != pinned {
-		return fmt.Errorf("destination %q has ID %s, expected %s: %w", pin.Name, containerID, pin.ContainerID, targetstatus.ErrContainerChanged)
-	}
-	return nil
+	_, err := w.checkRestoreIdentity(pod, pod.UID, w.config.NodeName, pin.Name, pinned, observed)
+	return err
 }
 
 // readClaimedGroupPod verifies that the same Pod on this node still

@@ -560,10 +560,10 @@ func TestRunCheckpointDoesNotRetryAfterTheCommitFailed(t *testing.T) {
 	attempts := 0
 	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 		attempts++
-		return nil, &executor.StepError{
+		return nil, executor.SourceEndedFailure(&executor.StepError{
 			Step: executor.StepCommitCheckpoint,
 			Err:  pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting"),
-		}
+		}, 0)
 	}
 
 	require.NoError(t, w.runCheckpoint(context.Background(), content, makeSourcePod(),
@@ -642,8 +642,12 @@ func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
 		message   string
 	}{
 		{name: "artifact verification fails", message: "verify checkpoint path"},
-		{name: "commit fails", commitErr: &executor.StepError{Step: executor.StepCommitCheckpoint, Err: errors.New("commit failed")},
+		{name: "commit fails", commitErr: executor.SourceEndedFailure(&executor.StepError{Step: executor.StepCommitCheckpoint, Err: errors.New("commit failed")}, 0),
 			message: "commit failed"},
+		{name: "manifest fails", commitErr: executor.SourceEndedFailure(errors.New("failed to write checkpoint manifest"), 0),
+			message: "failed to write checkpoint manifest"},
+		{name: "overlay fails", commitErr: executor.SourceEndedFailure(&executor.StepError{Step: executor.StepCaptureOverlay, Err: errors.New("overlay capture failed")}, 0),
+			message: "overlay capture failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := makeWorkOrder("content-a", "node-a", "a")
@@ -670,9 +674,15 @@ func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
 			assert.True(t, sawEventReason(cs, reasonSourcePodResumed))
 			assert.False(t, sawEventReason(cs, reasonSourcePodTerminated))
 			assert.Empty(t, stopped(), "the ended source needs no CRI stop")
-			failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+			live := getContent(t, w, content.Name)
+			failed := meta.FindStatusCondition(live.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 			require.NotNil(t, failed)
 			assert.Contains(t, failed.Message, tc.message)
+			require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, live)))
+			require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
+			assert.Equal(t, failed, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+			assert.Equal(t, 2, attempts)
+			assert.Empty(t, stopped())
 		})
 	}
 }

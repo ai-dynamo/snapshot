@@ -320,7 +320,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 		// Retain the verified UID before the restore changes the container.
 		// The failure marker must reach this Pod even if the container exits.
-		destinationPodUID, err = rt.ResolveContainerPodUID(ctx, req.ContainerID)
+		destinationPodUID, err = snapshotruntime.ResolveContainerPodUIDWithRetry(ctx, rt, req.ContainerID)
 		if err != nil {
 			return RestoreResult{}, failStep(StepInspectPlaceholder,
 				fmt.Errorf("resolve the destination's node Pod UID: %w", err))
@@ -413,13 +413,21 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 
 	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
 	if err != nil {
-		if usePageBrokerGPU {
+		if usePageBrokerGPU && !errors.Is(ctx.Err(), context.Canceled) {
 			// Abort may stop the placeholder before the controller can write its
 			// failure marker. Preserve the one-restore-per-pod contract first.
-			if markerErr := writeRestoreFailureMarker(destinationPodUID, req.DestinationContainerName, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
+			// A restore that already timed out still needs this cleanup.
+			markerCtx := ctx
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				markerCtx = context.WithoutCancel(ctx)
+			}
+			if markerErr := writeRestoreFailureMarker(markerCtx, destinationPodUID, req.DestinationContainerName, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
 				log.Error(markerErr, "Failed to write restore-failed sentinel")
 			}
 			terminateFailedRestore = func(stopCtx context.Context) error {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return nil
+				}
 				return rt.TerminateContainer(stopCtx, req.ContainerID)
 			}
 		}

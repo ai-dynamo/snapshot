@@ -10,7 +10,6 @@ import (
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/util/wait"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
@@ -21,36 +20,12 @@ import (
 // has already failed, so this cannot wait on it indefinitely.
 const sourceRecoveryTimeout = 2 * time.Minute
 
-const (
-	containerStopTimeout  = 30 * time.Second
-	containerStopAttempts = 4
-)
-
 // stopContainer retries a CRI stop of the recorded container within one
 // budget. The runtime treats a container already gone as stopped.
 func (w *NodeController) stopContainer(ctx context.Context, id string) error {
-	return retryContainerOperation(ctx, func(ctx context.Context) error {
+	return snapshotruntime.RetryContainerOperation(ctx, func(ctx context.Context) error {
 		return w.runtime.TerminateContainer(ctx, id)
 	})
-}
-
-// retryContainerOperation bounds runtime work and its verification in one retry budget.
-func retryContainerOperation(ctx context.Context, stop func(context.Context) error) error {
-	ctx, cancel := context.WithTimeout(ctx, containerStopTimeout)
-	defer cancel()
-	var lastErr error
-	err := wait.ExponentialBackoffWithContext(ctx, wait.Backoff{
-		Duration: 100 * time.Millisecond,
-		Factor:   2,
-		Steps:    containerStopAttempts,
-	}, func(ctx context.Context) (bool, error) {
-		lastErr = stop(ctx)
-		return lastErr == nil, nil
-	})
-	if lastErr != nil {
-		return lastErr
-	}
-	return err
 }
 
 // Event reasons for what became of a source Pod whose checkpoint failed.

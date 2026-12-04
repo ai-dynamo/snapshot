@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -72,7 +73,11 @@ func openPodControlDir(podsDir, podUID, containerName string) (*os.File, error) 
 // WriteFileInDir writes name in dir: write fills a new file under a random
 // name, which is then renamed over name. Readers never see a partial file, and
 // the rename replaces whatever name was, without following it.
-func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) (retErr error) {
+func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) error {
+	return writeFileInDir(context.Background(), dir, name, perm, write)
+}
+
+func writeFileInDir(ctx context.Context, dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) (retErr error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
 		return fmt.Errorf("invalid file name %q", name)
 	}
@@ -108,6 +113,9 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
 		return fmt.Errorf("rename %s to %s in %s: %w", tmp, name, dir.Name(), err)
 	}
@@ -115,13 +123,16 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 }
 
 // WritePodControlSentinel writes a sentinel into OpenPodControlDir.
-func WritePodControlSentinel(podUID, containerName, name string, contents []byte) error {
+func WritePodControlSentinel(ctx context.Context, podUID, containerName, name string, contents []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir, err := OpenPodControlDir(podUID, containerName)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
+	return writeFileInDir(ctx, dir, name, 0o644, func(w io.Writer) error {
 		_, err := w.Write(contents)
 		return err
 	})

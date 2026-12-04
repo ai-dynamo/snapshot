@@ -1821,8 +1821,11 @@ func TestRestoreCommitFailureAfterSuccessfulUnmountReturnsCleanupError(t *testin
 
 func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 	const gpuUUID = "GPU-11111111-1111-1111-1111-111111111111"
-	for _, mode := range []string{"cpu", "invalid-context", "custom-storage"} {
+	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "shutdown"} {
 		t.Run(mode, func(t *testing.T) {
+			customStorage := mode == "custom-storage" || mode == "shutdown"
+			ctx, cancel := context.WithTimeout(t.Context(), pageBrokerTestTimeout)
+			defer cancel()
 			base := t.TempDir()
 			directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
 			if err != nil {
@@ -1835,7 +1838,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 			manifest.CUDA.CustomStorage = mode != "cpu"
 			runtime := &restoreFakeRuntime{}
-			if mode == "custom-storage" {
+			if customStorage {
 				manifest.CUDA.PIDs = []int{12}
 				manifest.CUDA.SourceGPUUUIDs = []string{gpuUUID}
 				runtime.env = []string{"NVIDIA_VISIBLE_DEVICES=" + gpuUUID}
@@ -1869,7 +1872,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			events := make(chan string, 8)
 			liveContainer := "placeholder"
 			nodeUIDLookups := 0
-			if mode == "custom-storage" {
+			if customStorage {
 				runtime.podUIDFn = func(_ context.Context, id string) (string, error) {
 					nodeUIDLookups++
 					if id != "placeholder" || liveContainer != id {
@@ -1887,10 +1890,14 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				originalExec, originalWrite := execNSRestoreFunc, writeRestoreFailureMarker
 				t.Cleanup(func() { execNSRestoreFunc, writeRestoreFailureMarker = originalExec, originalWrite })
 				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+					if mode == "shutdown" {
+						cancel()
+						return nil, fmt.Errorf("while running nsrestore: %w", ctx.Err())
+					}
 					liveContainer = "replacement"
 					return nil, errors.New("while running nsrestore: original container disappeared")
 				}
-				writeRestoreFailureMarker = func(uid, container, name string, data []byte) error {
+				writeRestoreFailureMarker = func(_ context.Context, uid, container, name string, data []byte) error {
 					events <- uid + "/" + container + "/" + name
 					if string(data) != "restore failed\n" {
 						return fmt.Errorf("wrong failure marker: %q", data)
@@ -1941,8 +1948,6 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				server <- nil
 			}()
 			mounts := &cleanupMounter{events: events}
-			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
-			defer cancel()
 			_, err = Restore(ctx, runtime, testr.New(t), RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", DestinationContainerName: "engine", ContainerID: "placeholder",
 				PageBrokerControlSocketPath: listener.Addr().String(),
@@ -1958,7 +1963,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			if mode == "invalid-context" && !strings.Contains(err.Error(), "GPU context requires captured PIDs") {
 				t.Fatalf("expected GPU context failure before staging: %v", err)
 			}
-			if mode == "custom-storage" && !strings.Contains(err.Error(), "while running nsrestore") {
+			if customStorage && !strings.Contains(err.Error(), "while running nsrestore") {
 				t.Fatalf("expected failure after staging mount: %v", err)
 			}
 			if mounts.mounted != 2*wantCleanup || mounts.bundle != wantCleanup || mounts.staging != wantCleanup {
@@ -1974,6 +1979,11 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			switch mode {
 			case "cpu":
 				want = []string{"unmount staging", "unmount bundle", "abort"}
+			case "shutdown":
+				want = []string{"abort", "unmount staging", "unmount bundle"}
+				if liveContainer != "placeholder" {
+					t.Fatalf("shutdown stopped the original destination: %q", liveContainer)
+				}
 			case "custom-storage":
 				if nodeUIDLookups != 1 || liveContainer != "replacement" {
 					t.Fatalf("lookup count = %d, live container = %q", nodeUIDLookups, liveContainer)

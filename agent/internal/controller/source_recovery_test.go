@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -165,17 +166,19 @@ func TestReviveSourceRefusesACustomStorageCapture(t *testing.T) {
 // A kill that failed leaves the workload suspended. Saying it was terminated
 // would make the only thing its owner can see contradict the node.
 func TestRecoverSourceDoesNotClaimATerminationThatFailed(t *testing.T) {
-	w, _, _ := recoveryController(nil)
-	w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error {
-		return errors.New("operation not permitted")
-	}
-	pod := makeSourcePod()
-	w.clientset = k8sfake.NewClientset()
+	synctest.Test(t, func(t *testing.T) {
+		w, _, _ := recoveryController(nil)
+		w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error {
+			return errors.New("operation not permitted")
+		}
+		pod := makeSourcePod()
+		w.clientset = k8sfake.NewClientset()
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), pod, "original-container", os.Getpid(),
-		executor.SuspendedSource{GPUPIDs: []int{4242}}, false)
+		w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), pod, "original-container", os.Getpid(),
+			executor.SuspendedSource{GPUPIDs: []int{4242}}, false)
 
-	assert.True(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminationFailed),
-		"a failed kill must not be reported as a termination")
-	assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminated))
+		assert.True(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminationFailed),
+			"a failed kill must not be reported as a termination")
+		assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminated))
+	})
 }

@@ -4,6 +4,8 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -206,5 +208,36 @@ func TestReadPodControlSentinel(t *testing.T) {
 	}
 	if _, err := readSentinelInDir(dir, name); err == nil {
 		t.Fatal("followed a symbolic link")
+	}
+}
+
+func TestWriteFileInDirLeavesMarkerAloneOnCancellation(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "restore-complete"
+	if err := writeString(dir, name, "original", 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = writeFileInDir(ctx, dir, name, 0o644, func(w io.Writer) error {
+		_, err := io.WriteString(w, "unpublished")
+		cancel()
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("write during shutdown: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir.Name(), name))
+	if err != nil || string(data) != "original" {
+		t.Fatalf("marker = %q, read error = %v", data, err)
+	}
+	entries, err := os.ReadDir(dir.Name())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries = %v, read error = %v", entries, err)
 	}
 }

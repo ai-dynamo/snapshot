@@ -81,7 +81,7 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 		}
 		return executor.RestoreResult{RestoredPID: 77}, nil
 	}
-	w.writePodControlSentinelFn = func(_, _, name string, _ []byte) error { h.record("sentinel " + name); return nil }
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error { h.record("sentinel " + name); return nil }
 	w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error { h.record("kill"); return nil }
 	w.hookExec = h
 	w.hookHTTP = &http.Client{Transport: h}
@@ -174,7 +174,7 @@ func (h *postRestoreHarness) record(event string) {
 }
 
 func (h *postRestoreHarness) run(recovering bool) error {
-	return h.w.runRestore(context.Background(), h.pod, h.plan, "main", testContainerID, time.Now(), recovering)
+	return h.w.runRestore(context.Background(), context.WithoutCancel(context.Background()), h.pod, h.plan, "main", testContainerID, time.Now(), recovering)
 }
 
 func (h *postRestoreHarness) recordedEvents() []string {
@@ -444,7 +444,7 @@ func TestPostRestoreLeftForTheNextAgentWhenTheAgentStops(t *testing.T) {
 				return waitCtx.Err()
 			}
 
-			err := h.w.runRestore(ctx, h.pod, h.plan, "main", testContainerID, time.Now(), recovering)
+			err := h.w.runRestore(ctx, context.WithoutCancel(ctx), h.pod, h.plan, "main", testContainerID, time.Now(), recovering)
 
 			require.ErrorIs(t, err, errRestoreInterrupted)
 			events := h.recordedEvents()

@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package targetstatus applies group restore conditions and standalone restore
-// refusals to the Pod's status. The API server checks the expected Pod UID
+// Package targetstatus writes restore Pod conditions through [Apply] and
+// [ApplyWithPodIP], including standalone restore refusals. The API server checks the expected Pod UID
 // and the resourceVersion read by the agent. After a conflict, the package
 // reads the Pod again and checks its UID and, for groups, its attempt claim.
 // Each apply changes only the conditions its field manager owns.

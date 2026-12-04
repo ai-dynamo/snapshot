@@ -162,8 +162,6 @@ func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Objec
 		runtime:      &fakeRuntime{},
 		log:          logr.Discard(),
 		captureQueue: newTestCaptureQueue(t),
-		// The capture path recovers the source on failure, which signals it.
-
 		hostProcPath: "/proc",
 	}
 	// Set the clock and requeue as newDefaultController does.
@@ -468,12 +466,12 @@ func TestCheckpointSweepUsesTheInspectedSiblingID(t *testing.T) {
 	pod := podWithFailedSibling()
 	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
 	var attempts []string
-	running := pod.Status.ContainerStatuses[0].ContainerID
+	replacementRunning := false
 	w.runtime = &fakeRuntime{terminateContainerFn: func(_ context.Context, id string) error {
-		running = "containerd://replacement"
+		replacementRunning = true
 		attempts = append(attempts, id)
-		if id == running {
-			running = ""
+		if id == "containerd://replacement" {
+			replacementRunning = false
 		}
 		// Stopping the disappeared container is a successful no-op.
 		return nil
@@ -481,7 +479,7 @@ func TestCheckpointSweepUsesTheInspectedSiblingID(t *testing.T) {
 
 	require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
 	require.Equal(t, []string{"containerd://main-id"}, attempts)
-	require.Equal(t, "containerd://replacement", running)
+	require.True(t, replacementRunning)
 	failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, failed)
 	require.Equal(t, "CheckpointContainerFailed", failed.Reason)
@@ -608,7 +606,7 @@ func TestReconcileCapture_ArtifactRecoveryPrecedesLivenessFailures(t *testing.T)
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	assert.False(t, fc.wasCalled())
-	assert.Empty(t, rt.resolvedContainerIDs, "recovery must not resolve or signal the dead container")
+	assert.Empty(t, rt.resolvedContainerIDs, "recovery must not resolve the ended container")
 	got := getContent(t, w, content.Name)
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -201,7 +202,9 @@ func groupRestoreController(t *testing.T, srv *coordinatortest.Coordinator, rg *
 	w.runtime.(*fakeRuntime).terminateContainerFn = k.stop
 	s := &sentinels{}
 	w.readPodControlSentinelFn = s.readHost
-	w.writePodControlSentinelFn = s.writeHost
+	w.writePodControlSentinelFn = func(_ context.Context, uid, destination, name string, data []byte) error {
+		return s.writeHost(uid, destination, name, data)
+	}
 	restores := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{uidIndex: func(obj any) ([]string, error) {
 		accessor, err := meta.Accessor(obj)
 		if err != nil {
@@ -376,7 +379,7 @@ func restoreBoth(t *testing.T, w *NodeController, rg *restoreGroup) []bool {
 	var wg sync.WaitGroup
 	for i, pod := range rg.pods {
 		current := readTarget(t, w, pod)
-		wg.Go(func() { requeued[i] = w.processGroupRestorePod(ctx, current) })
+		wg.Go(func() { requeued[i] = w.processGroupRestorePod(ctx, context.WithoutCancel(ctx), current) })
 	}
 	wg.Wait()
 	return requeued
@@ -384,7 +387,7 @@ func restoreBoth(t *testing.T, w *NodeController, rg *restoreGroup) []bool {
 
 func serveTarget(t *testing.T, w *NodeController, pod *corev1.Pod) bool {
 	t.Helper()
-	return w.processGroupRestorePod(within(t), readTarget(t, w, pod))
+	return w.processGroupRestorePod(within(t), context.WithoutCancel(within(t)), readTarget(t, w, pod))
 }
 
 func readTarget(t *testing.T, w *NodeController, pod *corev1.Pod) *corev1.Pod {
@@ -564,7 +567,7 @@ func TestDeclaredGroupRestoreWaitsForClaim(t *testing.T) {
 			require.Equal(t, 1, w.restoreQueue.Len())
 			key, shutdown := w.restoreQueue.Get()
 			require.False(t, shutdown)
-			w.processRestoreQueueItem(t.Context(), key)
+			w.processRestoreQueueItem(t.Context(), context.WithoutCancel(t.Context()), key)
 			condition := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
 			require.NotNil(t, condition)
 			assert.Equal(t, corev1.ConditionFalse, condition.Status)
@@ -642,7 +645,7 @@ func TestFailedAttemptEndsOnlyUnreleasedClaimedDestinations(t *testing.T) {
 			s.complete = tc.released
 
 			require.True(t, w.groupTargetRelevant(cached))
-			assert.False(t, w.processGroupRestorePod(t.Context(), cached))
+			assert.False(t, w.processGroupRestorePod(t.Context(), context.WithoutCancel(t.Context()), cached))
 			if tc.wantEnd {
 				assert.Equal(t, []string{"target-0-engine"}, k.list())
 				assert.Equal(t, string(restoreFailedSentinelContents), s.get("target-0-uid/engine/"+podcontract.RestoreFailedFile))
@@ -797,7 +800,7 @@ func TestFailedUnpinnedGroupRestoreRecognizesAStoppedProxy(t *testing.T) {
 			if released {
 				sentinels.releaseOnHost(string(pod.UID), status.Name)
 			}
-			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+			w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
 				t.Error("the stopped proxy already saw the outcome")
 				return nil
 			}
@@ -910,7 +913,7 @@ func TestCleanupAndRecoveryCheckNRIForAReplacement(t *testing.T) {
 						})}
 					}
 					hostWrites := 0
-					w.writePodControlSentinelFn = func(podUID, container, name string, data []byte) error {
+					w.writePodControlSentinelFn = func(_ context.Context, podUID, container, name string, data []byte) error {
 						hostWrites++
 						return s.writeHost(podUID, container, name, data)
 					}
@@ -1083,7 +1086,7 @@ func TestReleasedGroupDestinationWithNoMember(t *testing.T) {
 				})
 			}
 
-			assert.False(t, w.processGroupRestorePod(within(t), cached))
+			assert.False(t, w.processGroupRestorePod(within(t), context.WithoutCancel(within(t)), cached))
 			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
 			require.NotNil(t, restored)
 			assert.Equal(t, tc.wantReason, restored.Reason)
@@ -1108,7 +1111,7 @@ func TestReleasedGroupDestinationSurvivesRuntimeLookupFailure(t *testing.T) {
 	w.runtime.(*fakeRuntime).podUID = "host-pod-uid"
 	s.releaseOnHost("host-pod-uid", "engine")
 
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+	w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
 		t.Fatal("a released destination must not get a failure marker")
 		return nil
 	}
@@ -1137,7 +1140,7 @@ func TestTerminatedReleasedDestinationKeepsItsOutcome(t *testing.T) {
 			w.runtime.(*fakeRuntime).resolveContainerPID = 0
 			sentinels.releaseOnHost(string(pod.UID), "engine")
 
-			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+			w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
 				t.Fatal("a released destination must not get a failure marker")
 				return nil
 			}
@@ -1151,36 +1154,43 @@ func TestTerminatedReleasedDestinationKeepsItsOutcome(t *testing.T) {
 }
 
 func TestEndingGroupDestinationRetriesRuntimeAndReleaseReads(t *testing.T) {
-	rg := newRestoreGroup(t)
-	rg.unform()
-	failRestoreAttempt(rg)
-	w, k, s := groupRestoreController(t, nil, rg, nil)
-	pod := rg.pods[0]
-	nodeRuntime := w.runtime.(*fakeRuntime)
-	nodeRuntime.terminateContainerFn = func(context.Context, string) error { return errors.New("CRI stop unavailable") }
-	hostMarkers := 0
-	w.writePodControlSentinelFn = func(_, _, name string, _ []byte) error {
-		assert.Equal(t, podcontract.RestoreFailedFile, name)
-		hostMarkers++
-		return nil
-	}
-	assert.True(t, serveTarget(t, w, pod))
-	assert.Equal(t, 1, hostMarkers)
-	assert.Empty(t, k.list())
-	assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+	synctest.Test(t, func(t *testing.T) {
+		rg := newRestoreGroup(t)
+		rg.unform()
+		failRestoreAttempt(rg)
+		w, k, s := groupRestoreController(t, nil, rg, nil)
+		pod := rg.pods[0]
+		nodeRuntime := w.runtime.(*fakeRuntime)
+		var failedStops []string
+		nodeRuntime.terminateContainerFn = func(_ context.Context, id string) error {
+			failedStops = append(failedStops, id)
+			return errors.New("CRI stop unavailable")
+		}
+		hostMarkers := 0
+		w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
+			assert.Equal(t, podcontract.RestoreFailedFile, name)
+			hostMarkers++
+			return nil
+		}
+		assert.True(t, serveTarget(t, w, pod))
+		assert.Equal(t, 1, hostMarkers)
+		assert.Equal(t, []string{"target-0-engine", "target-0-engine", "target-0-engine", "target-0-engine"}, failedStops)
+		assert.Empty(t, k.list())
+		assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
 
-	nodeRuntime.terminateContainerFn = k.stop
-	w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) { return nil, errors.New("control mount unavailable") }
-	assert.True(t, serveTarget(t, w, pod))
-	assert.Empty(t, k.list())
-	assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+		nodeRuntime.terminateContainerFn = k.stop
+		w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) { return nil, errors.New("control mount unavailable") }
+		assert.True(t, serveTarget(t, w, pod))
+		assert.Empty(t, k.list())
+		assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
 
-	w.readPodControlSentinelFn = s.readHost
-	assert.False(t, serveTarget(t, w, pod))
-	assert.Equal(t, []string{"target-0-engine"}, k.list())
-	assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
-	assert.False(t, serveTarget(t, w, pod))
-	assert.Equal(t, []string{"target-0-engine"}, k.list(), "the recorded outcome does not replay process termination")
+		w.readPodControlSentinelFn = s.readHost
+		assert.False(t, serveTarget(t, w, pod))
+		assert.Equal(t, []string{"target-0-engine"}, k.list())
+		assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+		assert.False(t, serveTarget(t, w, pod))
+		assert.Equal(t, []string{"target-0-engine"}, k.list(), "the recorded outcome does not replay process termination")
+	})
 }
 
 func TestGroupRestoreWithoutItsControlVolume(t *testing.T) {
@@ -1232,7 +1242,7 @@ func TestGroupRestoreWithoutItsControlVolume(t *testing.T) {
 					} else {
 						w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) { return nil, missing }
 					}
-					w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+					w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
 						t.Error("must not write a host marker when release is unknown")
 						return nil
 					}
@@ -1354,7 +1364,7 @@ func TestPinnedGroupRestoreStopsOnlyItsOriginalContainer(t *testing.T) {
 				assert.Equal(t, podcontract.RestoreCompleteFile, name)
 				return nil, nil
 			}
-			w.writePodControlSentinelFn = func(uid, destination, name string, data []byte) error {
+			w.writePodControlSentinelFn = func(_ context.Context, uid, destination, name string, data []byte) error {
 				live := pod.DeepCopy()
 				live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
 				if _, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(t.Context(), live, metav1.UpdateOptions{}); err != nil {
@@ -1713,7 +1723,7 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 			w.restoreQueue.Add(key)
 			item, shutdown := w.restoreQueue.Get()
 			require.False(t, shutdown)
-			w.processRestoreQueueItem(t.Context(), item)
+			w.processRestoreQueueItem(t.Context(), context.WithoutCancel(t.Context()), item)
 
 			assert.Equal(t, panicStatusRetries, failedWrites)
 			assert.False(t, w.restoreHandled(pod))
@@ -1727,7 +1737,7 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 			require.Eventually(t, func() bool { return w.restoreQueue.Len() == 1 }, time.Second, time.Millisecond)
 			item, shutdown = w.restoreQueue.Get()
 			require.False(t, shutdown)
-			w.processRestoreQueueItem(t.Context(), item)
+			w.processRestoreQueueItem(t.Context(), context.WithoutCancel(t.Context()), item)
 			if tc.outage {
 				assert.Equal(t, []string{"target-0-engine"}, k.list(), "cleanup does not wait for a status write")
 				assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
@@ -1736,7 +1746,7 @@ func TestGroupRestoreRetriesThePanicReport(t *testing.T) {
 				require.Eventually(t, func() bool { return w.restoreQueue.Len() == 1 }, time.Second, time.Millisecond)
 				item, shutdown = w.restoreQueue.Get()
 				require.False(t, shutdown)
-				w.processRestoreQueueItem(t.Context(), item)
+				w.processRestoreQueueItem(t.Context(), context.WithoutCancel(t.Context()), item)
 			}
 
 			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
@@ -1946,7 +1956,7 @@ func TestGroupRestoreIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 	w.config.Restore.TimeoutSeconds = 60
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	w.processGroupRestorePod(ctx, rg.pods[0])
+	w.processGroupRestorePod(ctx, context.WithoutCancel(ctx), rg.pods[0])
 	assert.WithinDuration(t, rg.restore.Status.FormedTime.Add(600*time.Second), deadline, time.Second,
 		"restore.timeoutSeconds does not bound a member, so it fails as the group does")
 }
@@ -2173,7 +2183,7 @@ func TestGroupRestoreExecutorFailureChecksNRI(t *testing.T) {
 				})
 			w.startedRestoreContainers.Store(key, snapshotruntime.StripCRIScheme(pod.Status.ContainerStatuses[0].ContainerID))
 			hostWrites := 0
-			w.writePodControlSentinelFn = func(podUID, container, name string, data []byte) error {
+			w.writePodControlSentinelFn = func(_ context.Context, podUID, container, name string, data []byte) error {
 				hostWrites++
 				return s.writeHost(podUID, container, name, data)
 			}
@@ -2736,7 +2746,7 @@ func TestRestoreAttemptWakeupSkipsAnUndeclaredUnclaimedPod(t *testing.T) {
 	require.Equal(t, 1, w.restoreQueue.Len())
 	key, shutdown := w.restoreQueue.Get()
 	require.False(t, shutdown)
-	w.processRestoreQueueItem(t.Context(), key)
+	w.processRestoreQueueItem(t.Context(), context.WithoutCancel(t.Context()), key)
 	assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
 	assert.Empty(t, k.list())
 }
@@ -2803,7 +2813,7 @@ func TestGroupRestoreRecoveryReadsReleaseProofAfterTheContainerExits(t *testing.
 	w.runtime.(*fakeRuntime).resolveContainerPID = 0
 	sentinels.releaseOnHost(string(pod.UID), "engine")
 
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+	w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
 		t.Fatal("a released destination must not get a failure marker")
 		return nil
 	}
@@ -2824,7 +2834,7 @@ func TestGroupRestoreRecoveryTrustsOnlyThePinnedContainer(t *testing.T) {
 	w, k, s := groupRestoreController(t, nil, rg, restoreFn.fn)
 	s.complete = true
 
-	assert.False(t, w.processGroupRestorePod(within(t), cached))
+	assert.False(t, w.processGroupRestorePod(within(t), context.WithoutCancel(within(t)), cached))
 
 	restored := podCondition(t, w, "target-0", podcontract.RestoredCondition)
 	require.NotNil(t, restored)
@@ -2961,7 +2971,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 		{name: "deadline with the pin already gone", deadline: true, unresolved: true, wantRequests: 1, wantStops: 1},
 		{name: "deadline stops the pin", deadline: true, wantRequests: 1, wantStops: 1},
 		{name: "failed stop is retried", deadline: true, stopFailures: 1, wantRequests: 1, wantStops: 2},
-		{name: "failed stops exhaust retries", deadline: true, stopFailures: containerStopAttempts, wantRequests: 1, wantStops: containerStopAttempts},
+		{name: "failed stops exhaust retries", deadline: true, stopFailures: wantContainerOperationAttempts, wantRequests: 1, wantStops: wantContainerOperationAttempts},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rg := newRestoreGroup(t)
@@ -3041,7 +3051,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 				return err
 			}
 			hostWrites := 0
-			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+			w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
 				hostWrites++
 				return nil
 			}
@@ -3071,7 +3081,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 				assert.Contains(t, restored.Message, "the pinned restore Pod IP changed")
 				assert.Empty(t, sentinels.get("target-0-uid/engine/"+podcontract.RestoreFailedFile))
 			case tc.deadline:
-				if tc.stopFailures == containerStopAttempts {
+				if tc.stopFailures == wantContainerOperationAttempts {
 					assert.Contains(t, restored.Message, "the pinned destination may still be running")
 				}
 				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
@@ -3228,6 +3238,162 @@ func TestGroupRestoreRecoveryStopsWaitingForItsSnapshotAtTheDeadline(t *testing.
 			if !tc.requeue {
 				assert.Contains(t, restored.Message, "deadline")
 			}
+		})
+	}
+}
+
+// TestGroupRestorePublicationRequiresTheOriginalContainer checks the
+// identity and liveness gates after reconstruction and before publishing.
+func TestGroupRestorePublicationRequiresTheOriginalContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		state     runtimeapi.ContainerState
+		failReads int
+	}{
+		{name: "running", state: runtimeapi.ContainerState_CONTAINER_RUNNING},
+		{name: "exited", state: runtimeapi.ContainerState_CONTAINER_EXITED},
+		{name: "transient state read", state: runtimeapi.ContainerState_CONTAINER_RUNNING, failReads: 1},
+		{name: "persistent state read", state: runtimeapi.ContainerState_CONTAINER_UNKNOWN, failReads: wantContainerOperationAttempts},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			w, stops, markers := groupRestoreController(t, srv, rg,
+				func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					if err := req.RecordMemberStarted(ctx); err != nil {
+						return executor.RestoreResult{}, err
+					}
+					return executor.RestoreResult{RestoredPID: 42}, nil
+				})
+			reads := 0
+			w.runtime.(*fakeRuntime).containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+				assert.Equal(t, "target-0-engine", id)
+				reads++
+				if reads <= tc.failReads {
+					return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("CRI state read unavailable")
+				}
+				return tc.state, nil
+			}
+
+			ctx, cancel := context.WithCancel(within(t))
+			assert.False(t, w.processGroupRestorePod(ctx, context.WithoutCancel(ctx), pod))
+			cancel()
+			waitForLeaving(t, w)
+
+			completion := markers.get("target-0-uid/engine/" + podcontract.RestoreCompleteFile)
+			failure := markers.get("target-0-uid/engine/" + podcontract.RestoreFailedFile)
+			switch tc.state {
+			case runtimeapi.ContainerState_CONTAINER_EXITED:
+				assert.Empty(t, completion)
+				assert.Empty(t, failure)
+				assert.Empty(t, stops.list())
+				assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+			case runtimeapi.ContainerState_CONTAINER_UNKNOWN:
+				assert.Empty(t, completion)
+				assert.NotEmpty(t, failure)
+				assert.Equal(t, []string{"target-0-engine"}, stops.list())
+				assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+			default:
+				assert.NotEmpty(t, completion)
+				assert.Empty(t, failure)
+				assert.Empty(t, stops.list())
+				assert.Equal(t, podcontract.RestoreReasonSucceeded, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+			}
+			condition := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			stopped := stops.list()
+			assert.False(t, serveTarget(t, w, pod))
+			assert.Equal(t, condition, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+			assert.Equal(t, stopped, stops.list())
+		})
+	}
+}
+
+// TestGroupRecoveryLookupFailurePreservesRelease keeps a started member
+// pending until CRI makes its host control volume readable again.
+func TestGroupRecoveryLookupFailurePreservesRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rg := newRestoreGroup(t)
+		pod := rg.pods[0]
+		markStarted(pod)
+		restore := &memberRestore{}
+		w, stops, markers := groupRestoreController(t, nil, rg, restore.fn)
+		markers.releaseOnHost("node-pod-uid", "engine")
+		unavailable := true
+		w.runtime.(*fakeRuntime).podUIDFn = func(context.Context, string) (string, error) {
+			if unavailable {
+				return "", status.Error(codes.Unavailable, "CRI status unavailable")
+			}
+			return "node-pod-uid", nil
+		}
+
+		assert.True(t, serveTarget(t, w, pod))
+		assert.Equal(t, podcontract.RestoreReasonInProgress, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+		unavailable = false
+		assert.False(t, serveTarget(t, w, pod))
+		assert.Equal(t, podcontract.RestoreReasonSucceeded, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+		assert.False(t, serveTarget(t, w, pod))
+		assert.Equal(t, podcontract.RestoreReasonSucceeded, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
+		assert.Empty(t, stops.list())
+		assert.Empty(t, restore.steps())
+		assert.Empty(t, markers.written)
+	})
+}
+
+// TestGroupPublicationLeavesObservedReplacementAlone makes sure a second
+// failure cannot hide the new destination from cleanup.
+func TestGroupPublicationLeavesObservedReplacementAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deadline bool
+		apiFails bool
+	}{
+		{name: "runtime unavailable"},
+		{name: "deadline passed", deadline: true},
+		{name: "API unavailable with NRI replacement", apiFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			var w *NodeController
+			w, stops, markers := groupRestoreController(t, srv, rg,
+				func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					if err := req.RecordMemberStarted(ctx); err != nil {
+						return executor.RestoreResult{}, err
+					}
+					if tc.apiFails {
+						w.startedRestoreContainers.Store(restoreContainerKey(pod.UID, "engine"), "replacement")
+						w.clientset.(*fake.Clientset).PrependReactor("get", "pods",
+							func(clientgotesting.Action) (bool, runtime.Object, error) {
+								return true, nil, errors.New("Pod lookup unavailable")
+							})
+						return executor.RestoreResult{RestoredPID: 42}, nil
+					}
+					pods := w.clientset.CoreV1().Pods(pod.Namespace)
+					live, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+					if err != nil {
+						return executor.RestoreResult{}, err
+					}
+					live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+					if _, err := pods.UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+						return executor.RestoreResult{}, err
+					}
+					return executor.RestoreResult{RestoredPID: 42}, nil
+				})
+			w.runtime.(*fakeRuntime).containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
+				if tc.deadline {
+					w.nowFn = func() time.Time { return rg.restore.Status.FormedTime.Add(10 * time.Minute) }
+					return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
+				}
+				return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("CRI state read unavailable")
+			}
+
+			ctx, cancel := context.WithCancel(within(t))
+			defer cancel()
+			w.processGroupRestorePod(ctx, context.WithoutCancel(ctx), pod)
+			assert.Empty(t, stops.list())
+			assert.Empty(t, markers.written)
 		})
 	}
 }

@@ -67,6 +67,29 @@ func IsCleanupFailure(err error) bool {
 	return errors.As(err, &cleanup)
 }
 
+// sourceEndedError carries evidence that CRIU completed the dump, so no
+// retry or source recovery can run even when a later step fails.
+type sourceEndedError struct {
+	error
+	retries int
+}
+
+func (e *sourceEndedError) Unwrap() error { return e.error }
+
+// SourceEndedFailure attaches that evidence to a post-dump failure.
+func SourceEndedFailure(err error, retries int) error {
+	return &sourceEndedError{error: err, retries: retries}
+}
+
+// SourceEndedOf reports how many dump retries ran and whether the dump
+// ended the source before the error.
+func SourceEndedOf(err error) (retries int, ended bool) {
+	if ended, ok := errors.AsType[*sourceEndedError](err); ok {
+		return ended.retries, true
+	}
+	return 0, false
+}
+
 // sourceNeedsRecoveryError reports a failure after CUDA or CRIU had already touched the source,
 // which leaves it suspended rather than running. What becomes of it is the caller's decision.
 //
@@ -316,6 +339,9 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	retries := dumpRetryOptions{remaining: req.DumpRetriesRemaining, worthRepeating: req.DumpWorthRepeating, onRepeat: req.OnDumpRepeat}
 	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, retries, req.Group)
 	if err != nil {
+		if _, ended := SourceEndedOf(err); ended {
+			return nil, err
+		}
 		repeats := 0
 		if captureTimings != nil {
 			repeats = captureTimings.DumpRetries
@@ -328,7 +354,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	switchStart := time.Now()
 	artifact, err = commitCheckpointArtifact(ctx, broker, transactionID, bound, req.StoreID)
 	if err != nil {
-		return nil, failStep(StepCommitCheckpoint, err)
+		return nil, SourceEndedFailure(failStep(StepCommitCheckpoint, err), captureTimings.DumpRetries)
 	}
 	committed = true
 	switchDuration := time.Since(switchStart)
@@ -659,7 +685,7 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		if err == nil {
 			return timings, nil
 		}
-		if recordedTree == nil {
+		if _, ended := SourceEndedOf(err); ended || recordedTree == nil {
 			return timings, err
 		}
 		if attempt >= retries.remaining {
@@ -747,13 +773,26 @@ func dumpCheckpoint(
 		return failStep(StepDumpCRIU, err)
 	}
 	timings.CRIUDumpDuration = criuDumpDuration
+	return collectDumpMetadata(data, state, checkpointDir, timings, log)
+}
 
+// collectDumpMetadata runs after CRIU has ended the source. A failure here
+// keeps that evidence even if an outer step adds cleanup errors.
+func collectDumpMetadata(data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir string,
+	timings *checkpointPhaseTimings, log logr.Logger,
+) (retErr error) {
+	defer func() {
+		if retErr != nil {
+			retErr = SourceEndedFailure(retErr, timings.DumpRetries)
+		}
+	}()
 	// Recorded from the images CRIU wrote, so the manifest states what the
 	// dump did rather than what the node was expected to allow.
-	data.CRIUDump.LSMLabels, err = criu.RecordedLSMLabels(checkpointDir)
+	labels, err := criu.RecordedLSMLabels(checkpointDir)
 	if err != nil {
 		return fmt.Errorf("read the dump's security labels: %w", err)
 	}
+	data.CRIUDump.LSMLabels = labels
 	if err := types.WriteManifest(checkpointDir, data); err != nil {
 		return fmt.Errorf("failed to write checkpoint manifest: %w", err)
 	}

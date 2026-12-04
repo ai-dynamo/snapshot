@@ -374,7 +374,7 @@ func (w *NodeController) runCheckpoint(
 		attempt := settleAttempt(failure, err)
 		// Repeats of the dump come out of the same budget as fresh attempts, so a
 		// caller asking for two retries gets two, however they were spent.
-		spent += attempt.suspended.DumpRetriesUsed
+		spent += attempt.dumpRetries
 		wantRetry := attempt.failure.retryable && spent < budget && captureCtx.Err() == nil &&
 			w.workOrderStillCapturable(ctx, content)
 
@@ -417,6 +417,7 @@ type failedAttempt struct {
 	failure captureFailure
 	// sourceEnded means the dump completed before the capture failed.
 	sourceEnded bool
+	dumpRetries int
 	// suspended describes the workload the attempt left suspended, and
 	// suspendedSource reports whether it left one at all.
 	suspended       executor.SuspendedSource
@@ -428,7 +429,7 @@ type failedAttempt struct {
 // classifying one, so it runs last and a refinement cannot undo its verdicts.
 func settleAttempt(failure captureFailure, err error) failedAttempt {
 	// A completed dump ends the source before artifact commit and verification.
-	sourceEnded := executor.StepOf(err) == executor.StepCommitCheckpoint || errors.Is(err, errCheckpointArtifactVerification)
+	dumpRetries, sourceEnded := executor.SourceEndedOf(err)
 	if sourceEnded {
 		failure.retryable = false
 	}
@@ -439,7 +440,13 @@ func settleAttempt(failure captureFailure, err error) failedAttempt {
 		failure.retryable = false
 	}
 	suspended, suspendedSource := executor.SuspendedSourceOf(err)
-	return failedAttempt{failure: failure, sourceEnded: sourceEnded, suspended: suspended, suspendedSource: suspendedSource}
+	if !sourceEnded {
+		dumpRetries = suspended.DumpRetriesUsed
+	}
+	return failedAttempt{
+		failure: failure, sourceEnded: sourceEnded, dumpRetries: dumpRetries,
+		suspended: suspended, suspendedSource: suspendedSource,
+	}
 }
 
 // endSource terminates a workload an earlier attempt revived, once no further
@@ -880,8 +887,6 @@ func (w *NodeController) setSnapshotContentFailed(ctx context.Context, content *
 	return w.client.Status().Patch(ctx, content, patch)
 }
 
-var errCheckpointArtifactVerification = errors.New("cannot verify the completed checkpoint")
-
 // executorCheckpoint runs the checkpoint and verifies its artifact directory.
 // A completed dump already ended the source. The caller handles any recovery
 // for a failed checkpoint.
@@ -930,7 +935,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		} else {
 			verifyErr = fmt.Errorf("verify checkpoint path %s: not a directory", params.HostPath)
 		}
-		return nil, fmt.Errorf("%w: %w", errCheckpointArtifactVerification, verifyErr)
+		return nil, executor.SourceEndedFailure(fmt.Errorf("cannot verify the completed checkpoint: %w", verifyErr), 0)
 	}
 
 	return nil, nil

@@ -629,6 +629,8 @@ func TestCheckpointCommitFailureReleasesOnlySettledFailures(t *testing.T) {
 					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
 				})
 			require.Equal(t, StepCommitCheckpoint, StepOf(err), "the failure must name the commit step")
+			_, ended := SourceEndedOf(err)
+			require.True(t, ended, "the controller must know the dump completed")
 			_ = listener.Close()
 			waitPageBrokerTest(t, served)
 			close(seen)
@@ -1022,6 +1024,39 @@ func TestCaptureCheckpointReportsEachRepeat(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Equal(t, tc.wantReports, got)
+		})
+	}
+}
+
+// TestCollectDumpMetadataKeepsSourceEndEvidence injects filesystem failures
+// after a successful dump, through each operation that collects its metadata.
+func TestCollectDumpMetadataKeepsSourceEndEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name, message string
+	}{
+		{name: "labels", message: "security labels"},
+		{name: "manifest", message: "failed to write checkpoint manifest"},
+		{name: "overlay", message: "read the files the dump references"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := &types.CheckpointContainerSnapshot{}
+			switch test.name {
+			case "labels":
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "core-1.img"), []byte("invalid core image"), 0o600))
+			case "manifest":
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "manifest.yaml"), 0o700))
+			case "overlay":
+				state.UpperDir = t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "files.img"), []byte("invalid files image"), 0o600))
+			}
+			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+			err := collectDumpMetadata(manifest, state, dir, &checkpointPhaseTimings{DumpRetries: 2}, logr.Discard())
+			require.ErrorContains(t, err, test.message)
+			retries, ended := SourceEndedOf(err)
+			assert.True(t, ended)
+			assert.Equal(t, 2, retries)
 		})
 	}
 }

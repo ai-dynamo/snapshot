@@ -158,7 +158,7 @@ func TestRunRestorePanicFailsTheDestination(t *testing.T) {
 		panic("boom")
 	}
 	var sentinels []string
-	w.writePodControlSentinelFn = func(_, _, name string, _ []byte) error {
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
 		sentinels = append(sentinels, name)
 		return nil
 	}
@@ -172,7 +172,7 @@ func TestRunRestorePanicFailsTheDestination(t *testing.T) {
 		mappings: []podcontract.ContainerMapping{{Source: "main", Destination: "main"}},
 	}
 
-	err := w.runRestore(context.Background(), pod, plan, "main", testContainerID, time.Now(), false)
+	err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, plan, "main", testContainerID, time.Now(), false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "panic: boom")

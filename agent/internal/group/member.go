@@ -56,7 +56,7 @@ type Admission struct {
 
 // Member is one member's part in one attempt. The caller joins, hands the
 // member to its capture or restore, and leaves once that has succeeded. A
-// capture or restore that fails calls Fail, which also closes the connection.
+// capture or restore that fails calls FailAttempt to report the failure.
 type Member struct {
 	session coordinator.Session
 	agent   coordinator.Store
