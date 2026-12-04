@@ -131,6 +131,9 @@ working snapshot, just a larger or colder one.
 | Restore GPU memory | MUST | `wake_up()` | `_collective_rpc("wakeup", (["kv_cache"],))` | `resume_memory_occupation(tags=["kv_cache"])` | nothing parked, so nothing to call |
 | Resume | MUST | `resume_generation()` + `check_health()` | next `generate` | `continue_generation()` | none: the restored server serves the next request |
 
+For Triton, the last three rows do not apply. Triton parks no GPU memory, so it
+has nothing to restore, and the restored server needs no call to resume.
+
 The four are the engines the guides document, not the limit of what the
 contract admits. Any inference server that fills in its own column of the table
 and meets the pod and runtime requirements below is snapshot-ready. See
@@ -296,6 +299,10 @@ custom image still has to meet these:
   small entrypoint that implements the checkpoint and restore steps, and set it as
   the command. The framework pages in [Using Snapshot](../using-snapshot/README.md) walk through this for
   vLLM, SGLang, and TensorRT-LLM.
+- **Stock image without an entrypoint.** A server whose own command, readiness
+  endpoint and settings meet this contract needs no entrypoint program. The
+  [Triton Inference Server](../using-snapshot/supported-frameworks/triton.md)
+  page walks through this.
 - **Any equivalent.** Mounting the entrypoint into a stock image and overriding
   the command, or a framework that implements these steps natively, is equally
   valid, provided the running container satisfies this contract and the runtime
