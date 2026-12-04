@@ -112,12 +112,17 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if outcome := w.pendingCaptureOutcome(content); outcome != nil {
 		return w.recordCaptureOutcome(ctx, content, outcome)
 	}
-	member, err := w.captureMemberOf(ctx, content)
-	if err != nil {
-		if errors.As(err, new(*invalidMemberError)) {
-			return w.setSnapshotContentFailed(ctx, content, reasonInvalidPodGroupMember, err)
+	// A started member has only recovery left, even if its group is gone.
+	started := content.Spec.PodGroup != nil && contentStarted(content)
+	var member *captureMember
+	if !started {
+		member, err = w.captureMemberOf(ctx, content)
+		if err != nil {
+			if errors.As(err, new(*invalidMemberError)) {
+				return w.setSnapshotContentFailed(ctx, content, reasonInvalidPodGroupMember, err)
+			}
+			return err
 		}
-		return err
 	}
 
 	if member != nil && !member.pinned {
@@ -175,7 +180,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if recovered, err := w.recoverCommittedArtifact(ctx, content, contentUID, containerName, artifactPath); recovered || err != nil {
 		return err
 	}
-	if member != nil && contentStarted(content) {
+	if started {
 		return w.failInterruptedCapture(ctx, content, pod)
 	}
 

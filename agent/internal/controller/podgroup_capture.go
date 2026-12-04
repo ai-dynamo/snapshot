@@ -237,9 +237,7 @@ func (w *NodeController) failInterruptedCapture(ctx context.Context, content *sn
 	}
 	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonCheckpointInterrupted,
 		"Checkpoint interrupted: "+cause.Error())
-	return w.recordCaptureOutcome(ctx, content, &captureOutcome{
-		uid: content.UID, reason: reasonCheckpointInterrupted, cause: cause,
-	})
+	return w.markCheckpointFailed(ctx, content, reasonCheckpointInterrupted, cause)
 }
 
 // contentStarted reports whether a member's PodSnapshotContent records that

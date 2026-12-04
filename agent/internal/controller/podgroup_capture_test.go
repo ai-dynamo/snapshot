@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -33,7 +34,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshottypes "github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -706,6 +709,83 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 		assert.Equal(t, session.ReasonMemberFailed,
 			condition(getContent(t, w, "content-leader"), snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
 	})
+}
+
+func TestStartedGroupCaptureRecoversWithoutMembership(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		disabled   bool
+		artifact   bool
+		patchFails bool
+	}{
+		{name: "the member snapshot is gone"},
+		{name: "pod groups are off", disabled: true},
+		{name: "the failure report is retried", disabled: true, patchFails: true},
+		{name: "a committed artifact wins", artifact: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newCaptureGroup()
+			content := g.contents[0]
+			recordedID := g.pods[0].Status.ContainerStatuses[0].ContainerID
+			content.Status.StartedContainerID = recordedID
+			meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+			})
+			failPatch := tc.patchFails
+			fc := &fakeCheckpointer{}
+			w, k := groupCaptureController(t, nil, g, fc.fn, &interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch,
+					opts ...client.SubResourcePatchOption,
+				) error {
+					if failPatch {
+						failPatch = false
+						return errors.New("status write failed")
+					}
+					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+				},
+			})
+			require.NoError(t, w.client.Delete(t.Context(), g.snaps[0]))
+			if tc.disabled {
+				w.podGroups = nil
+			}
+			var stopped []string
+			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+				stopped = append(stopped, id)
+				return nil
+			}
+			if tc.artifact {
+				dir, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+				require.NoError(t, err)
+				require.NoError(t, os.MkdirAll(dir, 0o750))
+				require.NoError(t, snapshottypes.WriteManifest(dir, &snapshottypes.CheckpointManifest{
+					Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"},
+				}))
+			}
+			if tc.patchFails {
+				require.ErrorContains(t, w.reconcileCapture(t.Context(), content.Name), "status write failed")
+				assert.Equal(t, []string{recordedID}, stopped)
+				assert.False(t, isContentTerminal(getContent(t, w, content.Name)))
+			}
+
+			require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
+			got := getContent(t, w, content.Name)
+			assert.False(t, fc.wasCalled())
+			assert.Empty(t, k.list(), "recovery does not signal by PID")
+			if tc.artifact {
+				assert.True(t, isContentReady(got))
+				assert.Empty(t, stopped)
+				return
+			}
+			failed := condition(got, snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+			expectedStops := []string{recordedID}
+			if tc.patchFails {
+				expectedStops = append(expectedStops, recordedID)
+			}
+			assert.Equal(t, expectedStops, stopped)
+		})
+	}
 }
 
 func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
