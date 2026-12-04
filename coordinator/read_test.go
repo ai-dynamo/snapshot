@@ -123,7 +123,7 @@ func TestSlowReadIsNotSentAgain(t *testing.T) {
 func TestReadKeepsItsBytesUntilItsReplyArrives(t *testing.T) {
 	s := testClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	all := session.MaxPending(session.MaxValue)
+	all := session.ReadBudget(int64(session.MaxPayload(session.MaxValue)))
 	started, reply := make(chan struct{}), make(chan struct{})
 	answer := sync.OnceFunc(func() { close(reply) })
 	done := reader(t, s, answer)(ctx, readCost{bytes: all}, func(context.Context) error {

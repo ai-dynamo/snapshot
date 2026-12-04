@@ -174,7 +174,7 @@ func MaxMetaBytes(members int) int {
 const MaxConsumersPerMember = 8
 
 // What the coordinator buffers for a connection, and how a client reads
-// within it: see MaxPending.
+// within it: see ReadBudget and MaxPending.
 const (
 	// MaxConcurrentGets is how many of the Snapshot bucket's largest values a
 	// client reads at once over its connection.
@@ -202,14 +202,15 @@ func MaxPayload(maxValue int) int {
 	return max(maxValue, ControlValueBytes(MaxMembers)) + PayloadHeadroom
 }
 
-// MaxPending is how many bytes the coordinator buffers for a connection, of
-// what it has sent and the connection has not taken yet, before it drops the
-// connection as a slow consumer: MaxConcurrentGets of its largest messages,
-// MaxPayload, for a Snapshot bucket whose largest value is maxValue. A client
-// budgets its reads within it, in bytes, each the largest value of its bucket
-// and ReplyHeadroom, so concurrent Gets never cost a reconnect, and a small
-// read goes on beside the largest ones.
-func MaxPending(maxValue int) int64 { return MaxConcurrentGets * int64(MaxPayload(maxValue)) }
+// ReadBudget bounds the client's outstanding read replies. maxPayload is the
+// server's announced maximum message size, up to MaxPayload(MaxValue).
+func ReadBudget(maxPayload int64) int64 { return MaxConcurrentGets * maxPayload }
+
+// MaxPending bounds the bytes buffered for a connection on the server. NATS
+// subtracts bytes after a socket write returns and it retakes the connection
+// lock. A client that already read those bytes can have its next replies
+// queued while the previous batch still counts against the limit.
+func MaxPending(maxValue int) int64 { return 2 * ReadBudget(int64(MaxPayload(maxValue))) }
 
 // MaxNameLength bounds a member ID and a barrier name.
 const MaxNameLength = 253
