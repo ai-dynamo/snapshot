@@ -16,7 +16,7 @@ import (
 // Config configures Run. The limits are optional and default as server.Config
 // says; every other field is required.
 type Config struct {
-	// RESTConfig reaches the API server, as the agents' ServiceAccount.
+	// RESTConfig reaches the API server as the coordinator's ServiceAccount.
 	RESTConfig *rest.Config
 
 	// Node is the name of the node the coordinator runs on. It serves the
@@ -30,9 +30,9 @@ type Config struct {
 	// Audience is the audience the agents' tokens are issued for.
 	Audience string
 
-	// Host is the IP address the coordinator listens on, the node's: neither
-	// 0.0.0.0 nor ::, so it never listens on every interface. Port is the
-	// client listener's port, and HealthPort the health endpoint's.
+	// Host is the specific IP address the coordinator listens on, normally
+	// its Pod's IP. Port is the client listener's port and HealthPort is the
+	// health endpoint's port.
 	Host             string
 	Port, HealthPort int
 
@@ -76,6 +76,9 @@ func (cfg Config) validate() error {
 		if port < 1 || port > 65535 {
 			return fmt.Errorf("%d is not a port: %w", port, session.ErrInvalid)
 		}
+	}
+	if cfg.Port == cfg.HealthPort {
+		return fmt.Errorf("the coordinator's client port and health port must be different: %w", session.ErrInvalid)
 	}
 	return nil
 }

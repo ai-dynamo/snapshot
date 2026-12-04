@@ -87,7 +87,7 @@ func Setup(mgr manager.Manager, attempts *Attempts, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("set up the %s controller: %w", controllerName, err)
 	}
-	if err := mgr.Add(&startup{cache: cache, reconciler: r, server: cfg.Server, log: log}); err != nil {
+	if err := mgr.Add(&startup{cache: cache, reconciler: r, log: log}); err != nil {
 		return fmt.Errorf("add the startup: %w", err)
 	}
 	return nil

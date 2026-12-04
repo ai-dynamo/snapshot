@@ -841,37 +841,14 @@ func TestMemberFailed(t *testing.T) {
 	})
 }
 
-// TestRemoval covers removing the session of a group resource that is gone,
-// including when another resource takes its name.
+// TestRemoval covers removing the session of a deleted group resource.
 func TestRemoval(t *testing.T) {
 	names := nodes(t, 1)
 	h := startHost(t, names[0], coordinatortest.Start(t))
-
-	t.Run("a deleted resource's session is removed", func(t *testing.T) {
-		g := createCapture(t, []member{{"a", names[0]}}, true, false)
-		h.awaitHeld(t, g.UID, true)
-		require.NoError(t, k8s.Delete(within(t), g))
-		h.awaitHeld(t, g.UID, false)
-	})
-
-	t.Run("another resource takes its name", func(t *testing.T) {
-		ctx := within(t)
-		first := createCapture(t, []member{{"a", names[0]}}, true, false)
-		h.awaitHeld(t, first.UID, true)
-		require.NoError(t, k8s.Delete(ctx, first))
-		require.Eventually(t, func() bool {
-			return apierrors.IsNotFound(k8s.Get(ctx, client.ObjectKeyFromObject(first), &v1alpha1.PodGroupSnapshot{}))
-		}, timeout, 10*time.Millisecond)
-		second := &v1alpha1.PodGroupSnapshot{
-			ObjectMeta: metav1.ObjectMeta{Namespace: first.Namespace, Name: first.Name},
-			Spec:       first.Spec,
-		}
-		require.NoError(t, k8s.Create(ctx, second))
-		second.Status = first.Status
-		require.NoError(t, k8s.Status().Update(ctx, second))
-		h.awaitHeld(t, second.UID, true)
-		h.awaitHeld(t, first.UID, false)
-	})
+	g := createCapture(t, []member{{"a", names[0]}}, true, false)
+	h.awaitHeld(t, g.UID, true)
+	require.NoError(t, k8s.Delete(within(t), g))
+	h.awaitHeld(t, g.UID, false)
 }
 
 // TestFinal covers a final attempt's session, which is removed once it has

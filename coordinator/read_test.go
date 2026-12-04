@@ -49,13 +49,9 @@ func reader(t *testing.T, s *client, release func()) startRead {
 	}
 }
 
-// TestReadsShareABudgetInBytes checks that the reads of a connection share a
-// budget, in bytes, of what the coordinator buffers for it: while
-// session.MaxConcurrentGets reads of the Snapshot bucket's largest values are
-// in flight, one more waits, and a read of the library bucket goes on beside
-// them, however long the waiting one waits; the waiting one runs once one of
-// them has ended.
-func TestReadsShareABudgetInBytes(t *testing.T) {
+// TestSnapshotReadsShareSlots checks that an extra Snapshot read waits for a
+// slot while a library read can use the connection.
+func TestSnapshotReadsShareSlots(t *testing.T) {
 	s := testClient(t)
 	ctx := context.Background()
 	// started holds a signal of every large read, so none blocks on it once
@@ -76,7 +72,7 @@ func TestReadsShareABudgetInBytes(t *testing.T) {
 	reads = append(reads, read(ctx, largeRead, hold))
 	select {
 	case <-started:
-		t.Fatal("a read past the budget must wait")
+		t.Fatal("a Snapshot read must wait for a slot")
 	case <-time.After(pending):
 	}
 	small := read(ctx, smallRead, func(context.Context) error { return nil })
@@ -123,7 +119,7 @@ func TestSlowReadIsNotSentAgain(t *testing.T) {
 func TestReadKeepsItsBytesUntilItsReplyArrives(t *testing.T) {
 	s := testClient(t)
 	ctx, cancel := context.WithCancel(context.Background())
-	all := session.MaxPending(session.MaxValue)
+	all := session.ReadBudget(int64(session.MaxPayload(session.MaxValue)))
 	started, reply := make(chan struct{}), make(chan struct{})
 	answer := sync.OnceFunc(func() { close(reply) })
 	done := reader(t, s, answer)(ctx, readCost{bytes: all}, func(context.Context) error {
@@ -162,4 +158,16 @@ func TestReadIsSentAgainOnceItsConnectionBreaks(t *testing.T) {
 	s.disconnected(s.nc)
 	require.NoError(t, <-done)
 	assert.EqualValues(t, 2, tries.Load())
+}
+
+// TestGetVerifiesAnExpiredWait leaves epoch verification pending after a
+// missing key's wait expires. Get must still honor the caller's context.
+func TestGetVerifiesAnExpiredWait(t *testing.T) {
+	st := testStore(t, testBucket(t))
+	st.s.requested = 1
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, err := st.Get(ctx, "missing", time.Nanosecond)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }

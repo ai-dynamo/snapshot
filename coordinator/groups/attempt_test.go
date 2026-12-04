@@ -107,7 +107,6 @@ func TestCaptureAttempt(t *testing.T) {
 		assert.Equal(t, map[string]string{"a": "node-a", "b": "node-b", "c": ""}, a.nodes,
 			"a member with no source pin yet has no node")
 		assert.Equal(t, "node-b", a.sessionNode)
-		assert.True(t, a.ensurable)
 		assert.False(t, a.memberWork)
 		assert.False(t, a.final)
 		assert.False(t, a.deleting)
@@ -201,14 +200,12 @@ func TestRestoreAttempt(t *testing.T) {
 		assert.Equal(t, map[string]string{"a": "node-a", "b": "node-b", "c": ""}, a.nodes,
 			"a member without runtime pins has no node")
 		assert.True(t, a.memberWork)
-		assert.False(t, a.ensurable)
 		assert.Empty(t, a.spec.Members)
 		assert.Empty(t, a.sessionNode)
 		assert.False(t, a.final)
 		assert.False(t, a.deleting)
 
 		a.rankRestore(content)
-		assert.True(t, a.ensurable)
 		assert.Equal(t, "node-b", a.sessionNode)
 		assert.Equal(t, []session.Member{{ID: "b", Rank: 0}, {ID: "a", Rank: 1}, {ID: "c", Rank: 2}},
 			a.spec.Members)
@@ -217,7 +214,6 @@ func TestRestoreAttempt(t *testing.T) {
 	t.Run("formation alone creates no member work", func(t *testing.T) {
 		a := restoreAttempt(newRestore(content, "a", "b", "c"))
 		a.rankRestore(content)
-		assert.True(t, a.ensurable)
 		assert.False(t, a.memberWork)
 		assert.Empty(t, a.sessionNode)
 	})
@@ -235,7 +231,7 @@ func TestRestoreAttempt(t *testing.T) {
 		assert.True(t, a.final)
 		assert.True(t, a.deleting)
 		assert.Equal(t, session.ReasonRefused, a.failureReason)
-		assert.False(t, a.ensurable)
+		assert.Empty(t, a.spec.Members)
 	})
 
 	for _, tt := range []struct {

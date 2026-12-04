@@ -77,8 +77,8 @@ type discovery struct {
 // cfg's audience. Within ctx, it reads the issuer from the API server's
 // discovery document, and then the issuer's keys. Both come from the API
 // server itself, through the client cfg.RESTConfig configures, rather than
-// from the document's jwks_uri, which may name a public endpoint the agents
-// cannot reach.
+// from the document's jwks_uri, which may name a public endpoint the
+// coordinator cannot reach.
 func newVerifier(ctx context.Context, cfg Config) (*oidc.IDTokenVerifier, error) {
 	client, err := rest.HTTPClientFor(cfg.RESTConfig)
 	if err != nil {

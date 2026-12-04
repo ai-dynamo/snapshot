@@ -50,7 +50,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req request) (reconcile.Resu
 	}
 	var h held
 	h.ended, h.session = r.server.Ended(req.uid)
-	if !h.session && a != nil && a.groupContentRef != nil {
+	if !h.session && a != nil && !a.final && a.groupContentRef != nil {
 		if err := r.attempts.resolveRestoreRanks(ctx, a); err != nil {
 			return reconcile.Result{}, err
 		}

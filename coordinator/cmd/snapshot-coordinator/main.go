@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Command snapshot-coordinator runs the Snapshot coordinator in a container of
-// the agent's Pod; package host says what it needs.
+// Command snapshot-coordinator runs the Snapshot coordinator in its own Pod.
+// Package host describes its requirements.
 package main
 
 import (
@@ -17,8 +17,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
-// The default ports, on the node's network: the agents' is not NATS's 4222,
-// and the health endpoint's is not the operator's 8080 or 8081.
+// The default agent and health ports on the coordinator Pod's IP.
 const (
 	defaultPort       = 4224
 	defaultHealthPort = 4225
@@ -36,6 +35,10 @@ func main() {
 	}
 	cfg.RESTConfig = restConfig
 	cfg.Log = ctrl.Log
+	if err := setMemoryLimit(); err != nil {
+		ctrl.Log.Error(err, "the coordinator failed")
+		os.Exit(1)
+	}
 	if err := host.Run(ctrl.SetupSignalHandler(), *cfg); err != nil {
 		ctrl.Log.Error(err, "the coordinator failed")
 		os.Exit(1)
@@ -54,15 +57,15 @@ func newLogger(opts *zap.Options) logr.Logger { return zap.New(zap.UseFlagOption
 func bindFlags(fs *flag.FlagSet) (*host.Config, *zap.Options) {
 	cfg := &host.Config{}
 	fs.StringVar(&cfg.Node, "node-name", "",
-		"The name of the node the coordinator runs on, the agent Pod's spec.nodeName. Required.")
+		"The node the coordinator Pod runs on, from spec.nodeName. Required.")
 	fs.StringVar(&cfg.ServiceAccount.Namespace, "agent-namespace", "",
-		"The namespace of the agents' ServiceAccount, the agent Pod's namespace. Required.")
+		"The namespace of the ServiceAccount whose agent tokens the coordinator admits. Required.")
 	fs.StringVar(&cfg.ServiceAccount.Name, "agent-service-account", "",
-		"The agents' ServiceAccount, the agent Pod's spec.serviceAccountName. Required.")
+		"The name of the ServiceAccount whose agent tokens the coordinator admits. Required.")
 	fs.StringVar(&cfg.Audience, "token-audience", "",
 		"The audience of the agents' ServiceAccount tokens. Required.")
 	fs.StringVar(&cfg.Host, "listen-address", "",
-		"The IP address to listen on for agents and for health probes, the node's: not 0.0.0.0 or ::. Required.")
+		"The coordinator Pod IP for agent connections and health probes. A specific address is required.")
 	fs.IntVar(&cfg.Port, "port", defaultPort, "The port agents connect to, over TLS.")
 	fs.IntVar(&cfg.HealthPort, "health-port", defaultHealthPort,
 		"The port of the health endpoint, which serves /healthz and /readyz.")

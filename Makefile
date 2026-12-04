@@ -51,9 +51,7 @@ test:
 	$(MAKE) -C agent test
 	$(MAKE) -C operator test
 
-# The envtest-backed tests, which the integration build tag keeps out of make
-# test: the operator's admission tests, and the coordinator's tests of its
-# authorizer, its sessions and its host against an API server.
+# Run the operator and coordinator integration tests with envtest.
 test-integration:
 	$(MAKE) -C operator test-integration
 	$(MAKE) -C coordinator test-integration
