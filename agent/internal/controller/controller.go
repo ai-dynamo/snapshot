@@ -1632,7 +1632,18 @@ func (w *NodeController) finishRestore(
 	status corev1.ConditionStatus,
 	reason, message string,
 ) error {
-	if err := w.applyRestoredCondition(ctx, pod, status, reason, message); err != nil {
+	err := w.applyRestoredCondition(ctx, pod, status, reason, message)
+	return w.finishRestoreReport(ctx, pod, status, reason, message, err)
+}
+
+func (w *NodeController) finishRestoreReport(
+	ctx context.Context,
+	pod *corev1.Pod,
+	status corev1.ConditionStatus,
+	reason, message string,
+	err error,
+) error {
+	if err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record %s restore status: %v", reason, err))
 		return err
 	}
@@ -1681,7 +1692,16 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		if condition := findRestoredCondition(pod); restoreRefused(pod) && condition.Message == message {
 			return w.removeRestoreFinalizerWithEvent(ctx, pod)
 		}
-		return w.finishRestore(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, message) != nil
+		const reason = podcontract.RestoreReasonIncompatible
+		written, err := targetstatus.Apply(ctx, w.clientset, pod, pod.UID, "", targetstatus.RestoreFieldManager, nil,
+			corev1.PodCondition{Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: reason, Message: message})
+		if apierrors.IsNotFound(err) || errors.Is(err, targetstatus.ErrReplaced) || errors.Is(err, targetstatus.ErrClaimChanged) {
+			return false
+		}
+		if err == nil && isRestoreSucceeded(written) {
+			return w.removeRestoreFinalizerWithEvent(ctx, written)
+		}
+		return w.finishRestoreReport(ctx, pod, corev1.ConditionFalse, reason, message, err) != nil
 	}
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {

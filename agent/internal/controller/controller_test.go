@@ -559,6 +559,49 @@ func TestStandaloneRestoreRefusesGroupMembership(t *testing.T) {
 	}
 }
 
+func TestStandaloneGroupMemberRefusalDoesNotReachAReplacementPod(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, _ := readySnapshotObjects()
+	snapshot.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
+		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+		MemberID:       "leader",
+	}
+	snapshot.Status = snapshotv1alpha1.PodSnapshotStatus{}
+	w := makeTestController(t, pod, snapshot)
+	clientset := w.clientset.(*fake.Clientset)
+	pods := clientset.CoreV1().Pods(pod.Namespace)
+	replacement := pod.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.Annotations = map[string]string{podcontract.RestoreFromGroupAnnotation: "another-snapshot"}
+	failReads(w, func(obj client.Object) error {
+		if _, reading := obj.(*snapshotv1alpha1.PodSnapshot); reading {
+			require.NoError(t, pods.Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+			_, err := pods.Create(t.Context(), replacement, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+		return nil
+	})
+	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		var patch corev1.Pod
+		require.NoError(t, json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch))
+		if patch.UID != "" && patch.UID != replacement.UID {
+			return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), pod.Name, errors.New("stale Pod UID"))
+		}
+		return false, nil, nil
+	})
+
+	assert.False(t, w.reconcileRestorePod(t.Context(), pod))
+
+	live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, replacement.UID, live.UID)
+	assert.Nil(t, findRestoredCondition(live), "the stale preflight must not report on the replacement")
+	assert.Empty(t, eventsForReason(clientset, podcontract.RestoreReasonIncompatible))
+}
+
 func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
 	pod := multiRestorePod()
 	snapshot, content := readySnapshotObjects()
