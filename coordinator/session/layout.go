@@ -227,7 +227,7 @@ type Permissions struct {
 // where replies and watched entries arrive.
 //
 // The permissions guard against an agent's mistakes, not a compromised agent:
-// every agent is equally trusted, as package server states. They do not bound
+// every agent is equally trusted. The permissions do not bound
 // a request's reply subject, through which an agent could write any key in the
 // shared account. Nor do they bound where a consumer the member creates
 // delivers (nats-server#8274), so a member can add messages to another

@@ -207,9 +207,11 @@ func MaxPayload(maxValue int) int {
 func ReadBudget(maxPayload int64) int64 { return MaxConcurrentGets * maxPayload }
 
 // MaxPending bounds the bytes buffered for a connection on the server. NATS
-// subtracts bytes after a socket write returns and it retakes the connection
-// lock. A client that already read those bytes can have its next replies
-// queued while the previous batch still counts against the limit.
+// subtracts bytes after its socket write returns and it retakes the
+// connection lock. Each connection has one write in flight, so its previous
+// batch and the next reads can both count against the limit.
+// TestMaxPendingAllowsInFlightWrite checks the bound because holding the
+// socket write open at that point requires a patched NATS server.
 func MaxPending(maxValue int) int64 { return 2 * ReadBudget(int64(MaxPayload(maxValue))) }
 
 // MaxNameLength bounds a member ID and a barrier name.
