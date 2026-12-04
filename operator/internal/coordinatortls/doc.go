@@ -27,8 +27,7 @@
 // labels. A valid resource that lacks those labels gets them by an update
 // that changes only its labels, leaving its data as it is. The resources have
 // no owner reference, so that deleting the operator's Deployment never deletes
-// the CA, and they outlive the operator: after an uninstall, delete them by the
-// managed-by label.
+// the CA, and they outlive the operator. After an uninstall, delete them by name.
 //
 // The Issuer runs on the leader. It checks the resources when it starts and
 // then every minute, and replaces each one that is missing or not valid, so a

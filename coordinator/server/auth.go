@@ -98,11 +98,11 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 	}
 	attempt, member, ok := session.ParseUserName(opts.Username)
 	if !ok {
-		s.log.V(1).Info("Refused a client that does not name a member")
+		s.cfg.Log.V(1).Info("Refused a client that does not name a member")
 		return false
 	}
 	uid := types.UID(attempt)
-	log := s.log.WithValues("attempt", attempt, "member", member)
+	log := s.cfg.Log.WithValues("attempt", attempt, "member", member)
 	epoch, err := parseEpoch(opts.Password)
 	if err != nil {
 		log.V(1).Info("Refused a member that presented a malformed epoch")

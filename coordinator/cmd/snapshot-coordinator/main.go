@@ -35,6 +35,10 @@ func main() {
 	}
 	cfg.RESTConfig = restConfig
 	cfg.Log = ctrl.Log
+	if err := setMemoryLimit(); err != nil {
+		ctrl.Log.Error(err, "the coordinator failed")
+		os.Exit(1)
+	}
 	if err := host.Run(ctrl.SetupSignalHandler(), *cfg); err != nil {
 		ctrl.Log.Error(err, "the coordinator failed")
 		os.Exit(1)

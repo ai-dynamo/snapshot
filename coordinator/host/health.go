@@ -31,9 +31,8 @@ var errNotReady = errors.New("the coordinator does not admit clients yet")
 
 // healthEndpoint is the health endpoint the Pod's probes read. /healthz is ok
 // while it serves, and /readyz once the coordinator it reports admits clients.
-// The operator holds new groups on a node whose agent is not ready, so the Pod
-// reports ready only then. A failed probe logs nothing, since the kubelet
-// probes every few seconds for as long as the coordinator is not ready.
+// A failed probe logs nothing, since the kubelet probes every few seconds
+// for as long as the coordinator is not ready.
 type healthEndpoint struct {
 	srv         *http.Server
 	served      chan error

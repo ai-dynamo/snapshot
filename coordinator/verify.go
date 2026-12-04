@@ -40,19 +40,37 @@ func (s *client) wakeVerifier() {
 	}
 }
 
-// verifier verifies the session whenever asked, one verification at a time.
+// verifier checks the epoch on request and reconnect. A periodic status
+// check detects removal when the control watch misses the end.
 func (s *client) verifier() {
 	defer s.wg.Done()
+	ticker := time.NewTicker(ClientPingInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-s.verify:
 			s.check()
+		case <-ticker.C:
+			if bucketGone(s.controlBucketStatus()) {
+				s.lose()
+			}
 		case <-s.closing:
 			return
 		case <-s.done:
 			return
 		}
 	}
+}
+
+func (s *client) controlBucketStatus() error {
+	return s.try(s.life, func(ctx context.Context) error {
+		_, err := s.control.kv.Status(ctx)
+		return err
+	})
+}
+
+func bucketGone(err error) bool {
+	return errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrBucketNotFound)
 }
 
 // check verifies the session by reading Meta again. The same epoch means the
@@ -69,9 +87,7 @@ func (s *client) check() {
 		s.mu.Lock()
 		target := s.target()
 		s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.Background(), attemptTimeout)
-		_, err := s.control.kv.Status(ctx)
-		cancel()
+		err := s.controlBucketStatus()
 		var meta session.Meta
 		if err == nil {
 			// Once, as any read, and outside retry, which would wait for
@@ -82,8 +98,7 @@ func (s *client) check() {
 		case err == nil && meta.Epoch == s.meta.Epoch:
 			s.settled(target)
 			return
-		case err == nil, errors.Is(err, session.ErrNotFound), errors.Is(err, jetstream.ErrStreamNotFound),
-			errors.Is(err, jetstream.ErrBucketNotFound):
+		case err == nil, errors.Is(err, session.ErrNotFound), bucketGone(err):
 			s.lose()
 			return
 		}

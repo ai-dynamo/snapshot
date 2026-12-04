@@ -122,9 +122,8 @@ type client struct {
 	// verify holds a pending request to verify the session, so requests made
 	// while one is pending coalesce.
 	verify chan struct{}
-	// budget holds, in bytes, what the coordinator buffers for the connection:
-	// each value being read takes the largest its bucket holds, so no more are
-	// in flight than the coordinator holds. slots holds
+	// budget limits the bytes requested by reads in flight. Each read reserves
+	// its bucket's largest value and reply overhead. slots holds
 	// session.MaxConcurrentGets slots, which each read of the Snapshot bucket
 	// takes first: see readCost. Set by join.
 	budget  *semaphore.Weighted
