@@ -121,8 +121,9 @@ file:
 - belongs to the user and group that the container's process starts as. Only
   that user can read it (mode `0600`), because the environment can hold Secret
   values. A restored process that runs as a different user cannot read it.
-- stays in the control volume, an `emptyDir` on the node's disk, until the Pod
-  is deleted.
+- stays in the control volume until the Pod is deleted. A control volume with
+  `medium: Memory` keeps it off the node's disk. See
+  [Restore Pod Contract](restore-pod-contract.md).
 
 The restored process runs in its own PID namespace, so it cannot read this
 environment from the container's other processes through `/proc`.
