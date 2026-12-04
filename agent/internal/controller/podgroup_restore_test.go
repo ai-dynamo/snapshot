@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -34,6 +35,7 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -880,6 +882,80 @@ func TestEndingGroupDestinationRetriesRuntimeAndReleaseReads(t *testing.T) {
 	assert.Equal(t, podcontract.RestoreReasonFailed, podCondition(t, w, pod.Name, podcontract.RestoredCondition).Reason)
 	assert.False(t, serveTarget(t, w, pod))
 	assert.Equal(t, []int{7}, k.list(), "the recorded outcome does not replay process termination")
+}
+
+func TestGroupRestoreWithoutItsControlVolume(t *testing.T) {
+	for _, attemptFailed := range []bool{false, true} {
+		path := "recover the started member"
+		if attemptFailed {
+			path = "clean up the failed attempt"
+		}
+		t.Run(path, func(t *testing.T) {
+			for _, tc := range []struct {
+				name          string
+				terminal      bool
+				pinExited     bool
+				runtimeExited bool
+				hostRelease   bool
+				wantFailed    bool
+			}{
+				{name: "the terminal Pod lost its volume", terminal: true, wantFailed: true},
+				{name: "the pinned container has exited", pinExited: true, wantFailed: true},
+				{name: "the runtime confirms the pin exited", runtimeExited: true, wantFailed: true},
+				{name: "the host still has the release marker", terminal: true, hostRelease: true},
+				{name: "the container may still run"},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					rg := newRestoreGroup(t)
+					pod := rg.pods[0]
+					markStarted(pod)
+					if attemptFailed {
+						failRestoreAttempt(rg)
+					}
+					if tc.terminal {
+						pod.Status.Phase = corev1.PodFailed
+					}
+					if tc.pinExited {
+						pod.Status.ContainerStatuses[0].State = corev1.ContainerState{
+							Terminated: &corev1.ContainerStateTerminated{},
+						}
+					}
+					w, k, s := groupRestoreController(t, nil, rg, nil)
+					if tc.runtimeExited {
+						w.runtime.(*fakeRuntime).containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+							assert.Equal(t, "target-0-engine", id)
+							return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+						}
+					}
+					missing := fmt.Errorf("open control directory: %w", fs.ErrNotExist)
+					if tc.hostRelease {
+						s.releaseOnHost(string(pod.UID), "engine")
+					} else {
+						w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) { return nil, missing }
+					}
+					w.readControlSentinelFn = func(int, string) ([]byte, error) { return nil, missing }
+					w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+						t.Error("must not write a host marker when release is unknown")
+						return nil
+					}
+
+					assert.Equal(t, !tc.wantFailed && !tc.hostRelease, serveTarget(t, w, pod))
+					restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+					require.NotNil(t, restored)
+					if tc.wantFailed {
+						assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+						assert.Contains(t, restored.Message, "cannot determine whether the restore destination was released")
+					} else if tc.hostRelease {
+						assert.Equal(t, podcontract.RestoreReasonSucceeded, restored.Reason)
+					} else {
+						assert.Equal(t, podcontract.RestoreReasonInProgress, restored.Reason)
+					}
+					assert.Empty(t, k.list())
+					assert.Empty(t, s.get("7/"+podcontract.RestoreFailedFile))
+				})
+			}
+		})
+	}
 }
 
 func TestEndingGroupDestinationRechecksClaimAfterReadingReleaseProof(t *testing.T) {

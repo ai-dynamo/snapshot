@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"slices"
 	"strings"
@@ -832,11 +833,9 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 	destination := m.mapping.Destination
 	pinned := pinnedContainerID(m)
 	var containerID string
-	var terminated bool
 	for _, status := range pod.Status.ContainerStatuses {
 		if status.Name == destination {
 			containerID = snapshotruntime.StripCRIScheme(status.ContainerID)
-			terminated = status.State.Terminated != nil && containerID == pinned && pinned != ""
 			break
 		}
 	}
@@ -853,12 +852,26 @@ func (w *NodeController) recoverStartedGroupRestore(ctx context.Context, log log
 	}
 	plan := &restorePlan{artifact: &restoreArtifact{}, mappings: []podcontract.ContainerMapping{m.mapping}}
 	op := w.newRestoreOperation(pod, plan, destination, containerID, time.Now())
+	var pid int
 	var released bool
-	pid, err := op.resolveRestorePID(ctx)
-	if err == nil {
-		released, err = w.groupDestinationReleased(pid, m.attempt())
-	} else if terminated {
+	exited := groupDestinationExited(pod, destination, pinned)
+	if !exited {
+		pid, err = op.resolveRestorePID(ctx)
+		if err == nil {
+			released, err = w.groupDestinationReleased(pid, m.attempt())
+		}
+		if err != nil && (pid == 0 || errors.Is(err, fs.ErrNotExist)) {
+			exited = w.pinnedContainerExited(ctx, pinned)
+		}
+	}
+	if exited {
+		pid = 0
 		released, err = w.groupDestinationReleasedOnHost(op.hostPodUID(ctx), destination, m.attempt())
+		if errors.Is(err, fs.ErrNotExist) {
+			outcome := failedOutcome(m, pod, "", errors.New(groupControlVolumeMissing))
+			outcome.skipDestinationCleanup = true
+			return w.finishGroupRestore(ctx, log, pod, outcome) != nil
+		}
 	}
 	if err != nil {
 		log.Error(err, "Cannot tell whether the interrupted member was released; checking again")

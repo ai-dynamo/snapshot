@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
@@ -74,7 +76,8 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		}
 		return nil, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
 	}
-	terminated := containerID == "" && groupDestinationTerminated(live, destination)
+	pinned := pinnedContainerID(member)
+	terminated := groupDestinationExited(live, destination, pinned)
 	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: containerID, log: log}
 	var pid int
 	if terminated {
@@ -94,11 +97,20 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	}
 	var podUID string
 	var released bool
+	if pid != 0 {
+		released, err = w.groupDestinationReleased(pid, claim)
+		if errors.Is(err, fs.ErrNotExist) && w.pinnedContainerExited(ctx, pinned) {
+			terminated = true
+			pid = 0
+		}
+	}
 	if pid == 0 {
 		podUID = op.hostPodUID(ctx)
 		released, err = w.groupDestinationReleasedOnHost(podUID, destination, claim)
-	} else {
-		released, err = w.groupDestinationReleased(pid, claim)
+		if errors.Is(err, fs.ErrNotExist) && (terminated || w.pinnedContainerExited(ctx, pinned)) {
+			outcome.message += "; " + groupControlVolumeMissing
+			return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
+		}
 	}
 	if err != nil {
 		log.Error(err, "Cannot tell whether the restore destination was released; checking again")
@@ -122,11 +134,10 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		return live, false
 	}
 	currentID := w.groupDestinationContainerID(live, destination)
-	if currentID != containerID || (currentID == "" && groupDestinationTerminated(live, destination)) != terminated ||
-		checkGroupCleanupContainer(live, member, currentID) != nil {
+	if currentID != containerID || checkGroupCleanupContainer(live, member, currentID) != nil {
 		return nil, true
 	}
-	if !terminated {
+	if !terminated && !groupDestinationExited(live, destination, pinned) {
 		if pid == 0 {
 			// A proxy can see the marker, but cleanup waits for exit.
 			op.markRestoreFailedOnHost(podUID)
@@ -227,6 +238,31 @@ func groupDestinationTerminated(pod *corev1.Pod, destination string) bool {
 		}
 	}
 	return false
+}
+
+const groupControlVolumeMissing = "cannot determine whether the restore destination was released because its control volume is gone"
+
+// groupDestinationExited recognizes a terminal Pod or a reported exit of
+// its pinned container.
+func groupDestinationExited(pod *corev1.Pod, destination, pinned string) bool {
+	if groupDestinationTerminated(pod, destination) {
+		return true
+	}
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == destination && status.State.Terminated != nil && pinned != "" &&
+			snapshotruntime.StripCRIScheme(status.ContainerID) == pinned {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *NodeController) pinnedContainerExited(ctx context.Context, id string) bool {
+	if id == "" {
+		return false
+	}
+	state, err := w.runtime.ContainerState(ctx, id)
+	return err == nil && state == runtimeapi.ContainerState_CONTAINER_EXITED
 }
 
 func (w *NodeController) groupDestinationReleased(pid int, claim ktypes.UID) (bool, error) {

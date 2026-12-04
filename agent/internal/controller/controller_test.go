@@ -32,6 +32,7 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -59,6 +60,7 @@ type fakeRuntime struct {
 	resolveContainerPID  int
 	resolveContainerPIDs map[string]int
 	terminateContainerFn func(context.Context, string) error
+	containerStateFn     func(context.Context, string) (runtimeapi.ContainerState, error)
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID string
 }
@@ -103,6 +105,13 @@ func (r *fakeRuntime) ResolveContainerPodUID(_ context.Context, _ string) (strin
 		return r.podUID, nil
 	}
 	return "", errors.New("not implemented")
+}
+
+func (r *fakeRuntime) ContainerState(ctx context.Context, id string) (runtimeapi.ContainerState, error) {
+	if r.containerStateFn != nil {
+		return r.containerStateFn(ctx, id)
+	}
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
 }
 
 func (r *fakeRuntime) TerminateContainer(ctx context.Context, id string) error {

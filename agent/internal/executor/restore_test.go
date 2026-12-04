@@ -26,6 +26,7 @@ import (
 	"github.com/go-logr/logr/testr"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -297,6 +298,10 @@ func (r *restoreFakeRuntime) ResolveContainerImageID(_ context.Context, _ string
 
 func (r *restoreFakeRuntime) ResolveContainerPodUID(context.Context, string) (string, error) {
 	return "", errors.New("not implemented")
+}
+
+func (r *restoreFakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
 }
 
 func (r *restoreFakeRuntime) TerminateContainer(context.Context, string) error {

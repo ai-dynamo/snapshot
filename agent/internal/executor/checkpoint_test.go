@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/proto"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -54,6 +55,10 @@ func (checkpointPathRuntime) ResolveContainerImageID(context.Context, string) (s
 
 func (checkpointPathRuntime) ResolveContainerPodUID(context.Context, string) (string, error) {
 	return "", errors.New("not implemented")
+}
+
+func (checkpointPathRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
 }
 
 func (checkpointPathRuntime) TerminateContainer(context.Context, string) error {
