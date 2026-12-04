@@ -29,7 +29,13 @@ tests:
           path: rules
           content:
             apiGroups: ["nvidia.com"]
-            resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+            resources: ["podgroupsnapshots", "podgroupsnapshotcontents"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores"]
             verbs: ["get", "list", "watch"]
 
   - it: omits group read access by default
@@ -41,7 +47,13 @@ tests:
           path: rules
           content:
             apiGroups: ["nvidia.com"]
-            resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+            resources: ["podgroupsnapshots", "podgroupsnapshotcontents"]
+            verbs: ["get"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores"]
             verbs: ["get", "list", "watch"]
 
   - it: omits the agent roles when creating RBAC is disabled

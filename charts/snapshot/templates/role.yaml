@@ -28,7 +28,10 @@ rules:
     verbs: ["get"]
   {{- if (.Values.podGroups).enabled }}
   - apiGroups: ["nvidia.com"]
-    resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+    resources: ["podgroupsnapshots", "podgroupsnapshotcontents"]
+    verbs: ["get"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["podgrouprestores"]
     verbs: ["get", "list", "watch"]
   {{- end }}
   - apiGroups: [""]

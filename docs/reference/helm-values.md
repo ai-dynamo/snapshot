@@ -190,8 +190,8 @@ The chart also deploys these resources:
   `nvidia.com/snapshot-podgroup-protocols: v1` annotation on the agent pod,
   which the operator reads to place groups. `daemonset.podAnnotations` cannot
   override it. With `rbac.create`, the agent's ClusterRole gains
-  `get`, `list`, and `watch` on `PodGroupSnapshot`, `PodGroupSnapshotContent`,
-  and `PodGroupRestore` resources.
+  `get` on `PodGroupSnapshot` and `PodGroupSnapshotContent`, and
+  `get`, `list`, and `watch` on `PodGroupRestore`.
 
 The coordinator's `/tmp` is an `emptyDir` in memory, sized to
 `coordinator.maxMemoryBytes` plus 64 MiB. It holds the control buckets' file
