@@ -84,7 +84,8 @@ limits are 1 CPU and 2Gi of memory. See
 
 When pod groups use the built-in issuer, the operator generates ECDSA P-256
 keys. The CA is valid for 10 years and the serving certificate for one year.
-The operator replaces each 90 days before expiry.
+The operator replaces each 90 days before expiry. It also replaces the CA if
+the CA Secret is missing or damaged.
 
 When the operator replaces a CA, it keeps the old certificate as
 `previous.crt` in the CA Secret and includes it in the trust bundle until
