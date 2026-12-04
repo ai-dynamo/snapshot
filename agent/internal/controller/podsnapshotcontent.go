@@ -387,7 +387,8 @@ func (w *NodeController) runCheckpoint(
 			sourceLive = retryWillFollow
 		}
 		if !retryWillFollow {
-			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			// A retry can have ended the revived source before artifact verification failed.
+			w.endSource(ctx, logger, pod, containerPID, sourceLive && !errors.Is(err, errCheckpointArtifactVerification))
 			return w.failCheckpoint(ctx, logger, content, pod,
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
@@ -883,14 +884,17 @@ func (w *NodeController) setSnapshotContentFailed(ctx context.Context, content *
 	return w.client.Status().Patch(ctx, content, patch)
 }
 
-// executorCheckpoint is the production checkpointFn. The reconciler has already resolved the
-// container ID and host PID. It runs executor.Checkpoint to the destination and verifies the
-// artifact directory. On dump or verification failure it SIGKILLs the CUDA-locked process before
-// returning the error; on success the dump itself has already terminated the source process.
+var errCheckpointArtifactVerification = errors.New("cannot verify the completed checkpoint")
+
+// executorCheckpoint runs the checkpoint and verifies its artifact directory.
+// A completed dump already ended the source. The caller handles any recovery
+// for a failed checkpoint.
 //
 // When params.StoreID is set, PageBroker's descriptor is the proof of
 // success, so the filesystem verification below does not run.
-func (w *NodeController) executorCheckpoint(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+func (w *NodeController) executorCheckpoint(ctx context.Context, params CheckpointParams,
+	execute func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error),
+) (*pagebroker.PublishedArtifact, error) {
 	log := logr.FromContextOrDiscard(ctx)
 
 	req := executor.CheckpointRequest{
@@ -915,7 +919,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.
-	artifact, err := executor.Checkpoint(ctx, w.runtime, log, req, w.config)
+	artifact, err := execute(ctx, w.runtime, log, req, w.config)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: %w", err)
 	}
@@ -932,10 +936,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		} else {
 			verifyErr = fmt.Errorf("verify checkpoint path %s: not a directory", params.HostPath)
 		}
-		if killErr := w.killCheckpointProcess(log, params.ContainerPID, "checkpoint verification failed"); killErr != nil {
-			log.Error(killErr, "Failed to kill target after checkpoint verification failure")
-		}
-		return nil, verifyErr
+		return nil, fmt.Errorf("%w: %w", errCheckpointArtifactVerification, verifyErr)
 	}
 
 	return nil, nil

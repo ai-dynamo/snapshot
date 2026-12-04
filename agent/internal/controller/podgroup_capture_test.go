@@ -613,6 +613,8 @@ func TestGroupCheckpointWhenTheStartWriteConflicts(t *testing.T) {
 			var w *NodeController
 			executor := &memberCheckpoint{w: func() *NodeController { return w }}
 			const earlierID = "containerd://earlier"
+			g.pods[0].Status.ContainerStatuses[0].LastTerminationState.Terminated =
+				&corev1.ContainerStateTerminated{ContainerID: earlierID}
 			var writes []string
 			conflicts := 1
 			if recorded {
@@ -685,15 +687,19 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 		name         string
 		recorded     string
 		replacement  bool
+		lastID       string
 		errorsBefore int
 		wantAttempts int
 		wantEvent    string
 	}{
-		{"the recorded container still runs", "containerd://worker-0", false, 0, 1, reasonSourcePodTerminated},
-		{"a replacement started before the record", "containerd://worker-0", true, 0, 1, reasonSourcePodTerminated},
-		{"CRI error then success", "containerd://worker-0", false, 1, 2, reasonSourcePodTerminated},
-		{"CRI errors exhaust retries", "containerd://worker-0", false, containerStopAttempts, containerStopAttempts, reasonSourcePodTerminationFailed},
-		{"no recorded ID", "", false, 0, 0, ""},
+		{name: "the recorded container still runs", recorded: "containerd://worker-0", wantAttempts: 1, wantEvent: reasonSourcePodTerminated},
+		{name: "the recorded ID is the target's last termination", recorded: "containerd://worker-0", replacement: true,
+			lastID: "containerd://worker-0", wantAttempts: 1, wantEvent: reasonSourcePodTerminated},
+		{name: "the recorded ID cannot be verified", recorded: "containerd://worker-0", replacement: true},
+		{name: "CRI error then success", recorded: "containerd://worker-0", errorsBefore: 1, wantAttempts: 2, wantEvent: reasonSourcePodTerminated},
+		{name: "CRI errors exhaust retries", recorded: "containerd://worker-0",
+			errorsBefore: containerStopAttempts, wantAttempts: containerStopAttempts, wantEvent: reasonSourcePodTerminationFailed},
+		{name: "no recorded ID"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			g := newCaptureGroup()
@@ -704,6 +710,10 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue,
 				Reason: "CheckpointStarted", LastTransitionTime: now,
 			})
+			if tc.lastID != "" {
+				g.pods[0].Status.ContainerStatuses[0].LastTerminationState.Terminated =
+					&corev1.ContainerStateTerminated{ContainerID: tc.lastID}
+			}
 			if tc.replacement {
 				g.pods[0].Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
 				g.pods[0].Status.ContainerStatuses[0].State.Running = &corev1.ContainerStateRunning{

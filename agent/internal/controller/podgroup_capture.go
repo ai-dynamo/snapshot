@@ -221,21 +221,56 @@ func (w *NodeController) pendingCaptureOutcome(content *snapshotv1alpha1.PodSnap
 func (w *NodeController) failInterruptedCapture(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod) error {
 	logger := logr.FromContextOrDiscard(ctx)
 	cause := errors.New("the member already recorded Started; a member that started is never checkpointed again")
-	if id := content.Status.StartedContainerID; id != "" {
-		if err := w.stopContainer(ctx, id); err != nil {
-			if ctx.Err() != nil {
-				return fmt.Errorf("end the interrupted checkpoint's source: %w", err)
-			}
-			cause = fmt.Errorf("the source could not be ended and may still be suspended: %w", err)
-			w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminationFailed, cause.Error())
-		} else {
-			w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminated,
-				"The recorded source container stopped after the checkpoint was interrupted")
+	stopped, err := w.stopRecordedSource(ctx, content, pod)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fmt.Errorf("end the interrupted checkpoint's source: %w", err)
 		}
+		cause = fmt.Errorf("the source could not be ended and may still be suspended: %w", err)
+		w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminationFailed, cause.Error())
+	} else if stopped {
+		w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminated,
+			"The recorded source container stopped after the checkpoint was interrupted")
 	}
 	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, reasonCheckpointInterrupted,
 		"Checkpoint interrupted: "+cause.Error())
 	return w.markCheckpointFailed(ctx, content, reasonCheckpointInterrupted, cause)
+}
+
+// stopRecordedSource stops the recorded ID only if the live source Pod
+// identifies it as the target container's current or last container.
+func (w *NodeController) stopRecordedSource(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod) (bool, error) {
+	id := content.Status.StartedContainerID
+	if id == "" {
+		return false, nil
+	}
+	name, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	if err != nil {
+		return false, err
+	}
+	live := &corev1.Pod{}
+	key := client.ObjectKeyFromObject(pod)
+	if err := w.client.Get(ctx, key, live); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read source Pod %s before stopping its container: %w", key, err)
+	}
+	if live.UID != pod.UID || live.Spec.NodeName != w.config.NodeName {
+		return false, nil
+	}
+	target := containerStatus(live, name)
+	if target == nil {
+		return false, nil
+	}
+	last := target.LastTerminationState.Terminated
+	if id != target.ContainerID && (last == nil || id != last.ContainerID) {
+		return false, nil
+	}
+	if err := w.stopContainer(ctx, id); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // contentStarted reports whether a member's PodSnapshotContent records that
@@ -340,15 +375,16 @@ func (w *NodeController) endFailedMember(
 	failAttempt(ctx, logger, g)
 	if !contentStarted(content) {
 		w.leaveSourceAsFound(ctx, pod)
-	} else if id := content.Status.StartedContainerID; id != "" {
+	} else if content.Status.StartedContainerID != "" {
 		// Finish recovering a suspended source even if the agent is stopping.
 		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceRecoveryTimeout)
 		defer cancel()
-		if err := w.stopContainer(recoveryCtx, id); err != nil {
+		stopped, err := w.stopRecordedSource(recoveryCtx, content, pod)
+		if err != nil {
 			logger.Error(err, "Failed to stop the source container after a failed checkpoint")
 			w.emitRecoveryEvent(recoveryCtx, logger, pod, reasonSourcePodTerminationFailed,
 				fmt.Sprintf("Could not terminate the source Pod after a failed checkpoint, so it may still be suspended: %v", err))
-		} else {
+		} else if stopped {
 			w.emitRecoveryEvent(recoveryCtx, logger, pod, reasonSourcePodTerminated,
 				"Terminated the source Pod after a failed checkpoint: no further attempt will be made")
 		}

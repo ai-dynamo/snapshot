@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -621,6 +623,42 @@ func TestRunCheckpointEndsASourceRevivedForARetryThatDidNotCome(t *testing.T) {
 	assert.True(t, sawEventReason(cs, reasonSourcePodResumed), "the first failure revived the source")
 	assert.True(t, sawEventReason(cs, reasonSourcePodTerminated),
 		"the revived source must not be left running once no attempt is coming")
+}
+
+// The retry's successful dump ended the source before the artifact check.
+func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
+	originalDelay := attemptRetryInitialDelay
+	t.Cleanup(func() { attemptRetryInitialDelay = originalDelay })
+	attemptRetryInitialDelay = time.Millisecond
+
+	content := makeWorkOrder("content-a", "node-a", "a")
+	w := makeNodeController(t, &fakeCheckpointer{}, content)
+	w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
+	attempts := 0
+	retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
+	w.checkpointFn = func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		return w.executorCheckpoint(ctx, params, func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error) {
+			attempts++
+			if attempts == 1 {
+				return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
+			}
+			return nil, nil
+		})
+	}
+	w.sendSignalFn = func(_ logr.Logger, _ int, signal syscall.Signal, _ string) error {
+		assert.NotEqual(t, syscall.SIGKILL, signal, "the artifact check must never signal the ended source's PID")
+		return nil
+	}
+	path := filepath.Join(t.TempDir(), "missing-artifact")
+
+	require.NoError(t, w.runCheckpoint(t.Context(), content, makeSourcePod(),
+		"main", "cid", os.Getpid(), false, string(content.UID), path))
+
+	require.Equal(t, 2, attempts)
+	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), reasonSourcePodResumed))
+	failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Contains(t, failed.Message, "verify checkpoint path")
 }
 
 // The refinement that names a storage shortage must not undo the veto a failed

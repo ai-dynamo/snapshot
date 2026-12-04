@@ -329,7 +329,9 @@ func newDefaultController(
 		w.nodeCacheBasePath = types.NodeCacheBasePath
 	}
 	w.requeueCaptureFn = w.captureQueue.AddAfter
-	w.checkpointFn = w.executorCheckpoint
+	w.checkpointFn = func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		return w.executorCheckpoint(ctx, params, executor.Checkpoint)
+	}
 	w.fetchManifestFn = func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		return executor.FetchArtifactManifest(ctx, cfg.PageBroker.ControlSocketPath, artifact)
 	}

@@ -31,7 +31,9 @@ import (
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	snapshottypes "github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -1188,13 +1190,28 @@ func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
 		ContainerID:   "abc123",
 		ContainerPID:  target.Process.Pid,
 		ContentUID:    "content-uid",
-	})
+	}, executor.Checkpoint)
 	require.ErrorContains(t, err, "failed to resolve container")
 	var status syscall.WaitStatus
 	waitedPID, waitErr := syscall.Wait4(target.Process.Pid, &status, syscall.WNOHANG, nil)
 	require.NoError(t, waitErr)
 	require.Zero(t, waitedPID, "preflight failure must not kill the source")
 	require.NoError(t, ctx.Err())
+}
+
+func TestExecutorCheckpointArtifactCheckDoesNotSignalSource(t *testing.T) {
+	w := makeNodeController(t, &fakeCheckpointer{})
+	signals := &kills{}
+	w.sendSignalFn = signals.signal
+	_, err := w.executorCheckpoint(t.Context(), CheckpointParams{
+		Pod:          &corev1.Pod{},
+		ContainerPID: 7,
+		HostPath:     filepath.Join(t.TempDir(), "missing"),
+	}, func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *snapshottypes.AgentConfig) (*pagebroker.PublishedArtifact, error) {
+		return nil, nil
+	})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	assert.Empty(t, signals.list(), "the dump already ended the source")
 }
 
 // TestReconcileCapture_TerminalPodWithArtifactRecoversReady: the agent died before recording a
