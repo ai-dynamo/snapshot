@@ -231,7 +231,7 @@ func (s *Server) create(ctx context.Context, spec Spec, buckets []bucketSpec, re
 			return
 		}
 		cancel()
-		if err := s.deleteBuckets(context.WithoutCancel(ctx), spec.UID); err != nil {
+		if err := s.deleteBuckets(context.WithoutCancel(ctx), session.Buckets(string(spec.UID))...); err != nil {
 			s.cfg.Log.Error(err, "Deleting the buckets of a session that failed to open failed", "attempt", spec.UID)
 		}
 	}()
@@ -348,10 +348,10 @@ func (s *Server) createBucket(ctx context.Context, b bucketSpec) (jetstream.KeyV
 	return kv, nil
 }
 
-// deleteBuckets deletes all buckets for the attempt identified by uid.
-func (s *Server) deleteBuckets(ctx context.Context, uid types.UID) error {
+// deleteBuckets deletes the named buckets. A missing bucket is already gone.
+func (s *Server) deleteBuckets(ctx context.Context, names ...string) error {
 	var errs []error
-	for _, name := range session.Buckets(string(uid)) {
+	for _, name := range names {
 		if err := s.js.DeleteKeyValue(ctx, name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) &&
 			!errors.Is(err, jetstream.ErrStreamNotFound) {
 			errs = append(errs, fmt.Errorf("delete bucket %s: %w", name, err))
@@ -561,35 +561,72 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 // control bucket leaves no room for its ended key, and is removed once its
 // deadline has passed.
 //
-// A session that cannot be failed first, such as when its control bucket has no
-// room for the ended key, is removed all the same. A session whose buckets
-// cannot be deleted is kept, so a retry finds it again. If no session exists,
-// Remove deletes any buckets left by a failed Ensure.
+// If the end cannot be recorded, the members learn that the session is gone
+// when they reconnect after the control bucket is deleted. Once that bucket
+// is gone, any remaining buckets are cleaned up by UID, including on a retry.
 func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	s.control.Lock()
 	defer s.control.Unlock()
 	if s.isShutdown() {
 		return errShutdown
 	}
-	a := s.lookup(uid)
-	if a != nil {
-		if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
-			s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
+	buckets := session.Buckets(string(uid))
+	if a := s.lookup(uid); a != nil {
+		s.endBeforeRemoval(ctx, a)
+		if err := s.deleteBuckets(ctx, buckets[0]); err != nil {
+			return fmt.Errorf("remove attempt %s: %w", uid, err)
 		}
-		a.cancel()
+		ids, err := s.attemptConnections(uid)
+		if err != nil {
+			return fmt.Errorf("list connections of attempt %s: %w", uid, err)
+		}
+		s.forgetAttempt(a)
+		for _, id := range ids {
+			// A member can close its connection after the inventory was read.
+			_ = s.ns.DisconnectClientByID(id)
+		}
+		buckets = buckets[1:]
 	}
-	if err := s.deleteBuckets(ctx, uid); err != nil {
+	if err := s.deleteBuckets(ctx, buckets...); err != nil {
 		return fmt.Errorf("remove attempt %s: %w", uid, err)
 	}
-	if a == nil {
-		return nil
-	}
-	s.discard(a)
-	s.mu.Lock()
-	delete(s.attempts, uid)
-	s.mu.Unlock()
-	s.cfg.Log.Info("Session removed", "attempt", uid)
 	return nil
+}
+
+// endBeforeRemoval records a terminal outcome before deleting the buckets.
+func (s *Server) endBeforeRemoval(ctx context.Context, a *attempt) {
+	if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
+		s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", a.spec.UID)
+	}
+	a.cancel()
+}
+
+// attemptConnections lists the authenticated members of uid. A connection
+// can already be in use when its CONNECT event is still pending.
+func (s *Server) attemptConnections(uid types.UID) ([]uint64, error) {
+	conns, err := s.ns.Connz(&natsserver.ConnzOptions{
+		Account: appAccount, Username: true, Limit: natsserver.DEFAULT_MAX_CONNECTIONS,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var ids []uint64
+	for _, conn := range conns.Conns {
+		if attempt, _, ok := session.ParseUserName(conn.AuthorizedUser); ok && attempt == string(uid) {
+			ids = append(ids, conn.Cid)
+		}
+	}
+	return ids, nil
+}
+
+// forgetAttempt removes the session before closing its connections, so a
+// reconnect skips placement and a disconnect cannot start a grace period.
+func (s *Server) forgetAttempt(a *attempt) {
+	s.mu.Lock()
+	delete(s.attempts, a.spec.UID)
+	s.mu.Unlock()
+	s.discard(a)
+	s.cfg.Log.Info("Session removed", "attempt", a.spec.UID)
 }
 
 // tryTimeout bounds each try to record a session's end, and each try to watch
@@ -691,8 +728,8 @@ func (s *Server) end(a *attempt, value []byte) {
 	a.ended = true
 	a.stopTimers()
 	s.mu.Unlock()
-	var abort *session.AbortError
-	if !errors.As(session.EndedError(value), &abort) {
+	abort, ok := errors.AsType[*session.AbortError](session.EndedError(value))
+	if !ok {
 		s.cfg.Log.Info("Session closed", "attempt", a.spec.UID)
 		return
 	}

@@ -165,7 +165,7 @@ func TestReadIsSentAgainOnceItsConnectionBreaks(t *testing.T) {
 func TestGetVerifiesAnExpiredWait(t *testing.T) {
 	st := testStore(t, testBucket(t))
 	st.s.requested = 1
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
 
 	_, err := st.Get(ctx, "missing", time.Nanosecond)
