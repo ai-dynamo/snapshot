@@ -261,7 +261,7 @@ func (s *Server) create(ctx context.Context, spec Spec, buckets []bucketSpec, re
 }
 
 // coordinatorConsumers is how many consumers the coordinator holds on each
-// control bucket: the watch of the departures and the end that follow starts.
+// control bucket: one watch for departures, barrier arrivals, and the end.
 // Its connection is in-process and never reconnects.
 const coordinatorConsumers = 1
 

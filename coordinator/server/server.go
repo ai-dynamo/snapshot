@@ -40,8 +40,8 @@ const DefaultMaxBytes = 1 << 30
 // restores a connection that breaks while the agent and the coordinator keep
 // running. How long the coordinator takes to notice a dead connection changes
 // only how late a member that never comes back fails the attempt. It does not
-// cover an agent restart, and is not meant to: a restarted agent never rejoins
-// an attempt in flight.
+// guarantee recovery from an agent restart. A restarted capture agent can
+// rejoin before it records Started, if it returns within the grace period.
 const DefaultGrace = 20 * time.Second
 
 // The coordinator's side of a member's keepalive. The coordinator gives up on
@@ -393,7 +393,10 @@ func (s *Server) natsError(_ *nats.Conn, _ *nats.Subscription, err error) {
 // MarkReady starts admitting clients. The host calls it once it has tried to
 // ensure the session of every unfinished attempt; see Server.
 func (s *Server) MarkReady() {
-	if !s.ready.Swap(true) {
+	s.mu.Lock()
+	becameReady := !s.shutdown && !s.ready.Swap(true)
+	s.mu.Unlock()
+	if becameReady {
 		s.log.Info("Coordinator ready; admitting clients")
 	}
 }
