@@ -71,8 +71,7 @@ func apiError(err error) (int, string) {
 
 // ours reports whether err is, or wraps, an error of package session.
 func ours(err error) bool {
-	var abort *session.AbortError
-	if errors.As(err, &abort) {
+	if _, ok := errors.AsType[*session.AbortError](err); ok {
 		return true
 	}
 	for _, target := range []error{session.ErrExists, session.ErrNotFound, session.ErrNotYet, session.ErrClosed,

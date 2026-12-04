@@ -484,6 +484,9 @@ true
 {{- if and $maxLibraryValueBytes $maxValueBytes (gt $maxLibraryValueBytes $maxValueBytes) -}}
 {{- fail (printf "coordinator.maxLibraryValueBytes (%d) must not exceed coordinator.maxValueBytes (%d)" $maxLibraryValueBytes $maxValueBytes) -}}
 {{- end -}}
+{{- if and $tls.trust.configMapName $tls.trust.secretName -}}
+{{- fail "coordinator.tls.trust: set configMapName or secretName, not both" -}}
+{{- end -}}
 {{- $trust := or $tls.trust.configMapName $tls.trust.secretName -}}
 {{- if and $tls.serving.secretName (not $trust) -}}
 {{- fail "coordinator.tls.serving.secretName needs the CA bundle agents trust: set coordinator.tls.trust.configMapName or coordinator.tls.trust.secretName" -}}
