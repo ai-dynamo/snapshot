@@ -2,8 +2,9 @@
 
 This guide makes a Triton Inference Server workload snapshot-ready. You do not
 add a program to the container. Triton runs from its stock image with its own
-command. Snapshot reads the readiness endpoint of Triton to know when to
-checkpoint.
+command. With a `SnapshotJob`, Snapshot reads the readiness endpoint of Triton
+to know when to checkpoint. With a `PodSnapshot`, you wait for the rollout and
+then start the checkpoint yourself.
 
 Before you start, complete [Before You Start](../README.md#before-you-start) and
 [Choose Your Recipe](../README.md#choose-your-recipe). Run the commands from
@@ -12,7 +13,20 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 > [!NOTE]
 > This example is validated on Triton Inference Server 2.75.0 (the pinned
 > `nvcr.io/nvidia/tritonserver:26.11-py3` image). It serves one ONNX model on
-> one GPU, and on eight B200 GPUs.
+> one GPU, and on eight B200 GPUs with one model instance on each GPU. The
+> recipe turns off the GPU metrics of Triton, so Triton does not report GPU use
+> or GPU memory.
+>
+> These are not validated:
+>
+> - A restore on a different node
+> - arm64 nodes
+> - Nodes without the restore proxy
+> - An S3 snapshot store
+> - TensorRT engines
+> - The Python, vLLM and TensorRT-LLM backends of Triton
+> - gRPC clients
+> - A source Pod that receives requests during the checkpoint
 
 ## How the Example Works
 
@@ -29,8 +43,9 @@ Triton does not write. See
 Before Triton reports the model as ready, it runs one inference from the
 `model_warmup` entry in the `config.pbtxt` file of the model.
 
-Triton has no call that pauses inference. Do not send requests to the source
-Pod, so that no inference is in flight at the checkpoint.
+Triton has no call that pauses inference. The readiness probe does not run an
+inference, so it is safe. Do not route a Service or a client to the source Pod,
+so that no inference is in flight at the checkpoint.
 
 ### After the Restore
 
@@ -83,11 +98,12 @@ adds it to its source Pod. If you write your own manifest, see
 
 ## Choose the Model
 
-The recipe already selects its model, in
-[`capture/densenet-onnx.yaml`](../triton/capture/densenet-onnx.yaml). The
-`model-cache` init container takes three arguments after its download script.
-They are the model URL, the model directory in the model repository, and the
-`config.pbtxt` content:
+The recipes already select their model, in
+[`capture/densenet-onnx.yaml`](../triton/capture/densenet-onnx.yaml) and
+[`capture/densenet-onnx-8-gpu.yaml`](../triton/capture/densenet-onnx-8-gpu.yaml).
+The `model-cache` init container takes three arguments after its download
+script. They are the model URL, the model directory in the model repository,
+and the `config.pbtxt` content:
 
 ```yaml
 initContainers:
@@ -102,16 +118,34 @@ initContainers:
         ]
 ```
 
-Triton fills in the rest of the model configuration from the ONNX file. To
-serve a different ONNX model, change the three arguments in a copy of the
-manifest.
+Triton fills in the rest of the model configuration from the ONNX file.
+
+### Run Another Model
+
+To serve a different ONNX model, change the three arguments in a copy of the
+manifest. The `model_warmup` entry is specific to DenseNet-121: its input key is
+`data_0` and its dims are `[ 1, 3, 224, 224 ]`. Change them to the input name
+and dims of your model.
+
+### Engine Sizing
+
+The recipe sets no memory or batch size settings. In validation on B200 GPUs,
+Triton used about 2.2 GiB of GPU memory on each GPU.
+
+### Engine Arguments
+
+`tritonserver` gets two arguments: `--model-repository=/models/triton` and
+`--allow-gpu-metrics=false`. To add other `tritonserver` arguments, add them to
+`args` in a copy of the manifest. Keep `--allow-gpu-metrics=false`.
 
 ### Eight-GPU Recipes
 
-The eight-GPU recipe serves the same model. The `config.pbtxt` file sets no
-`instance_group`, so Triton loads one instance of the model on each GPU of the
-Pod. The recipe has no parallelism setting. For other GPUs, change only the
-`nodeSelector`.
+The eight-GPU recipe serves the same model, with the default instance group of
+Triton. The `config.pbtxt` file sets no `instance_group`, so Triton puts one
+instance of the model on each GPU of the Pod. Triton itself does not split one
+model across GPUs. The vLLM and TensorRT-LLM backends of Triton do that, and
+this guide does not cover them. The recipe has no parallelism setting. For other
+GPUs, change only the `nodeSelector`.
 
 In the source Deployment, the multi-GPU launcher of Snapshot starts
 `tritonserver`. A `SnapshotJob` adds the launcher itself. See
@@ -150,7 +184,8 @@ source replica itself. Continue with
    ```
 
 2. Wait until Triton loads the model and is safe to checkpoint. The readiness
-   probe succeeds when Triton answers `/v2/health/ready`:
+   probe succeeds when Triton answers `/v2/health/ready`. Allow
+   `--timeout=60m` for the eight-GPU recipe:
 
    ```bash
    kubectl rollout status \
@@ -167,6 +202,17 @@ source replica itself. Continue with
      --namespace "$WORKLOAD_NAMESPACE" \
      --selector app=triton-densenet-onnx-source
    ```
+
+After the checkpoint, the source Deployment starts its container again and keeps
+its GPUs. On a cluster with no other free GPUs, the restore Pod stays `Pending`.
+Examples are a cluster with one GPU, or a cluster with one eight-GPU node for
+the eight-GPU recipe. Delete the source Deployment before you restore:
+
+```bash
+kubectl delete deployment \
+  --namespace "$WORKLOAD_NAMESPACE" \
+  "$SOURCE_NAME"
+```
 
 ## Next Steps
 

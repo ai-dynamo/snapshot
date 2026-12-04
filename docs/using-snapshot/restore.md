@@ -53,7 +53,7 @@ lists all of them:
 | vLLM | [1-gpu.yaml](vllm/restore/1-gpu.yaml) | [8-gpu.yaml](vllm/restore/8-gpu.yaml) |
 | SGLang | [1-gpu.yaml](sglang/restore/1-gpu.yaml) | [8-gpu.yaml](sglang/restore/8-gpu.yaml) |
 | TensorRT-LLM | [1-gpu.yaml](tensorrt-llm/restore/1-gpu.yaml) | [8-gpu.yaml](tensorrt-llm/restore/8-gpu.yaml) |
-| Triton | [1-gpu.yaml](triton/restore/1-gpu.yaml) | None |
+| Triton | [1-gpu.yaml](triton/restore/1-gpu.yaml) | [8-gpu.yaml](triton/restore/8-gpu.yaml) |
 
 A profile works for every model of its framework and GPU count, because the
 model configuration comes from the snapshot. It also works after either

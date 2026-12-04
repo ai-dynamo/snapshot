@@ -72,10 +72,11 @@ values they use.
 
 ### Model Cache
 
-Every recipe reads its model from a model cache: a PVC named `model-cache`,
-mounted at `/hf-cache`, so that the source and the restored Pods read the same
-files. An init container downloads the model from Hugging Face into it on first
-use, so the pods need network access to `huggingface.co`. The first run downloads
+Every recipe reads its model from a model cache: a PVC named `model-cache`, so
+that the source and the restored Pods read the same files. The vLLM, SGLang and
+TensorRT-LLM recipes mount it at `/hf-cache`. An init container downloads the
+model from Hugging Face into it on first use, so the pods need network access to
+`huggingface.co`. The first run downloads
 about 1.5 GB for Qwen3 0.6B, 465 GB for GLM 5.3 NVFP4 and 510 GB for DeepSeek
 V4.1 Flash, and later runs reuse the files. The model cache is a plain Kubernetes
 volume, separate from the [snapshot volume](../get-started/installation.md#snapshot-volume) that
@@ -141,7 +142,8 @@ export WAIT=$([ "$GPUS" = 1 ] && echo 30m || echo 120m)
 
 ### Eight-GPU Recipes
 
-A multi-GPU recipe runs one model across the GPUs of a single node.
+A multi-GPU recipe runs one model across the GPUs of a single node. The Triton
+recipe is different: it runs one instance of the model on each GPU.
 
 > [!NOTE]
 > Multi-node is not supported yet.
