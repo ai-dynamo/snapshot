@@ -1,3 +1,8 @@
+{{- with (((.Values.coordinator).tls).trust) }}
+{{- if and .configMapName .secretName }}
+{{- fail "coordinator.tls.trust: set configMapName or secretName, not both" }}
+{{- end }}
+{{- end }}
 {{- if (.Values.podGroups).enabled }}
 {{- include "snapshot.validateCoordinator" . }}
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.

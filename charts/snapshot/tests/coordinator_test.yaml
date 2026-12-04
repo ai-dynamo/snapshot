@@ -942,7 +942,16 @@ tests:
       coordinator.tls.trust.secretName: coordinator-ca
     asserts:
       - failedTemplate:
-          errorPattern: "at '/coordinator/tls/trust/secretName': maxLength:"
+          errorMessage: "coordinator.tls.trust: set configMapName or secretName, not both"
+
+  - it: refuses both trust sources when pod groups are disabled
+    template: templates/coordinator-daemonset.yaml
+    set:
+      coordinator.tls.trust.configMapName: coordinator-trust
+      coordinator.tls.trust.secretName: coordinator-ca
+    asserts:
+      - failedTemplate:
+          errorMessage: "coordinator.tls.trust: set configMapName or secretName, not both"
 
   - it: refuses a server name without your own serving Secret
     template: templates/coordinator-daemonset.yaml
