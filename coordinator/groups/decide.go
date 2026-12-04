@@ -50,8 +50,8 @@ const recheck = 5 * time.Second
 // group resource is gone or another UID holds its name. The first row that
 // matches wins:
 //
-//	remove  a is nil, and the coordinator holds the session
-//	remove  a is final, and its session has ended or its deadline has passed
+//	remove  a is nil
+//	remove  a is final, and its session is absent, has ended, or has passed its deadline
 //	cancel  a's deletion has started, and its session is still open
 //	fail    a has a Failed member, and its session is still open
 //	ensure  node runs a's rank-0 member, member work exists, a is not final,
@@ -70,13 +70,7 @@ const recheck = 5 * time.Second
 // removed session: a resource is final or gone before its
 // session is removed, and stays so, since a UID names one attempt.
 func decide(a *attempt, node string, h held, now time.Time) (action, time.Duration) {
-	if a == nil {
-		if h.session {
-			return remove, 0
-		}
-		return none, 0
-	}
-	if a.final && h.session && (h.ended || !now.Before(a.spec.Deadline)) {
+	if a == nil || (a.final && (!h.session || h.ended || !now.Before(a.spec.Deadline))) {
 		return remove, 0
 	}
 	open := h.session && !h.ended

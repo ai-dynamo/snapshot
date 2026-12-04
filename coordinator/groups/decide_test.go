@@ -53,7 +53,7 @@ func TestDecide(t *testing.T) {
 	}{
 		{"gone, its session open", nil, open, now, remove, 0},
 		{"gone, its session ended", nil, ended, now, remove, 0},
-		{"gone, no session", nil, notHeld, now, none, 0},
+		{"gone, no session", nil, notHeld, now, remove, 0},
 
 		{"unfinished, served here, member work", served(nil), notHeld, now, ensure, 0},
 		{"unfinished past its deadline, served here, member work", served(nil), notHeld, deadline.Add(time.Second),
@@ -66,7 +66,7 @@ func TestDecide(t *testing.T) {
 			notHeld, now, none, 0},
 		{"unfinished, no member work", served(func(a *attempt) { a.memberWork = false }), notHeld, now, none, 0},
 
-		{"final, no session", served(final), notHeld, now, none, 0},
+		{"final, no session", served(final), notHeld, now, remove, 0},
 		{"final, its session ended", served(final), ended, now, remove, 0},
 		{"final, its session open", served(final), open, now, none, recheck},
 		{"final, its session open, its deadline sooner than a recheck", served(final), open,

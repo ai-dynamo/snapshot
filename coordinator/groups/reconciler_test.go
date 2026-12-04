@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -46,6 +47,34 @@ func TestReconcileFailsWhatItEnsures(t *testing.T) {
 	ended, held := coord.Ended(g.UID)
 	assert.True(t, held, "the session must be ensured")
 	assert.True(t, ended, "the session must fail in the same reconcile")
+}
+
+// TestReconcileCancelsWhatItEnsures checks that deletion cancels a new
+// session in the same reconcile instead of waiting for a member to join.
+func TestReconcileCancelsWhatItEnsures(t *testing.T) {
+	const node = "node-0"
+	now := metav1.Now()
+	g := newSnapshot("deleting-uid", "a")
+	g.CreationTimestamp = now
+	g.DeletionTimestamp = &now
+	g.Finalizers = []string{v1alpha1.PodGroupInUseFinalizer}
+	g.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{
+		ID: "a", SourcePod: newSourcePod("a", node),
+		PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-a", UID: "podsnapshot-a"},
+	}}
+	coord := coordinatortest.Start(t)
+	r := &reconciler{attempts: fakeAttempts(t, g), server: coord.Server, node: node, clock: clock.RealClock{}}
+
+	result, err := r.Reconcile(t.Context(), requestFor(snapshotKind, g))
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	ended, held := coord.Ended(g.UID)
+	require.True(t, held)
+	require.True(t, ended)
+	s, err := coordinator.Connect(t.Context(), coord.Config(g.UID, "a"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, s.Close()) })
+	require.ErrorIs(t, s.Err(), &session.AbortError{Reason: session.ReasonCancelled})
 }
 
 // TestReconcileRemovesReplacedAttempt checks that reusing a resource name
@@ -165,18 +194,20 @@ func TestReconcileWaitsForRestorePrerequisites(t *testing.T) {
 }
 
 // TestReconcileRestoreWhenContentReadFails checks that a content read error
-// blocks creation while member-node lookup and held-session cleanup work.
+// blocks creation while member-node lookup and final-attempt cleanup work.
 func TestReconcileRestoreWhenContentReadFails(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		act   action
-		ended bool
-		held  bool
+		name       string
+		act        action
+		startsHeld bool
+		ended      bool
+		held       bool
 	}{
-		{"creation returns the read error", ensure, false, false},
-		{"cancel a held session", cancel, true, true},
-		{"fail a held session", fail, true, true},
-		{"remove a final held session at its deadline", remove, false, false},
+		{"creation returns the read error", ensure, false, false, false},
+		{"cancel a held session", cancel, true, true, true},
+		{"fail a held session", fail, true, true, true},
+		{"remove a final held session at its deadline", remove, true, false, false},
+		{"remove a final restore without a session", remove, false, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			const node = "node"
@@ -190,13 +221,14 @@ func TestReconcileRestoreWhenContentReadFails(t *testing.T) {
 			a := restoreAttempt(restore)
 			a.rankRestore(content)
 			coord := coordinatortest.Start(t)
-			if tt.act != ensure {
+			if tt.startsHeld {
 				require.NoError(t, coord.Ensure(t.Context(), a.spec))
 				ended, held := coord.Ended(restore.UID)
 				require.True(t, held)
 				require.False(t, ended)
 			}
 			clock := clocktesting.NewFakePassiveClock(now.Time)
+			var removeErr error
 			switch tt.act {
 			case cancel:
 				restore.DeletionTimestamp = &now
@@ -206,7 +238,14 @@ func TestReconcileRestoreWhenContentReadFails(t *testing.T) {
 				restore.Status.Members[0].Reason = v1alpha1.PodGroupReasonTargetPodDeleted
 			case remove:
 				restore.Status.Conditions = failed
-				clock.SetTime(a.spec.Deadline)
+				if tt.startsHeld {
+					clock.SetTime(a.spec.Deadline)
+				} else {
+					// Make Remove observable even though there is no held session.
+					require.NoError(t, coord.Shutdown(t.Context()))
+					removeErr = coord.Remove(t.Context(), restore.UID)
+					require.Error(t, removeErr)
+				}
 			}
 			readErr := errors.New("content read failed")
 			reads := 0
@@ -232,8 +271,11 @@ func TestReconcileRestoreWhenContentReadFails(t *testing.T) {
 				require.ErrorIs(t, err, readErr)
 				assert.Equal(t, 1, reads)
 			} else {
-				require.NoError(t, err)
-				assert.Zero(t, reads, "a held session does not read the content")
+				require.ErrorIs(t, err, removeErr)
+				if removeErr != nil {
+					require.ErrorContains(t, err, "remove the session")
+				}
+				assert.Zero(t, reads, "this action does not need the content")
 			}
 			ended, held := coord.Ended(restore.UID)
 			assert.Equal(t, tt.held, held)
