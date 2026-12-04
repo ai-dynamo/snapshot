@@ -471,7 +471,11 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 	if err != nil {
 		return fmt.Errorf("failed to resolve target root %s: %w", targetRoot, err)
 	}
-	targetRootPrefix := targetRootAbs + string(os.PathSeparator)
+	// "/" already ends in a separator, and "//" would match no entry at all.
+	targetRootPrefix := targetRootAbs
+	if !strings.HasSuffix(targetRootPrefix, string(os.PathSeparator)) {
+		targetRootPrefix += string(os.PathSeparator)
+	}
 	for _, f := range deletedFiles {
 		if f == "" {
 			continue
@@ -482,7 +486,8 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 			log.V(1).Info("Skipping out-of-root deleted file entry", "entry", f)
 			continue
 		}
-		if _, err := os.Stat(target); os.IsNotExist(err) {
+		// Lstat, so a listed symlink whose target is also gone is still removed.
+		if _, err := os.Lstat(target); os.IsNotExist(err) {
 			continue
 		} else if err != nil {
 			log.V(1).Info("Could not stat deleted file target", "path", target, "error", err)
@@ -499,30 +504,12 @@ func ApplyDeletedFiles(checkpointPath, targetRoot string, log logr.Logger) error
 }
 
 // findWhiteoutFiles finds overlay whiteout files in the upperdir.
+//
+// Kernel overlayfs records a deletion in the upperdir as a 0/0 character
+// device under the deleted name, never as a ".wh."-prefixed file, so a ".wh."
+// name there is an ordinary file the workload created and must not turn into
+// a deletion on restore. Detecting the device is tracked in #676; until then
+// no deletions are reported.
 func findWhiteoutFiles(upperDir string) ([]string, error) {
-	var whiteouts []string
-
-	err := filepath.Walk(upperDir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-
-		name := info.Name()
-		if strings.HasPrefix(name, ".wh.") {
-			relPath, err := filepath.Rel(upperDir, path)
-			if err != nil {
-				return fmt.Errorf("failed to compute relative path for %s: %w", path, err)
-			}
-			dir := filepath.Dir(relPath)
-			deletedFile := strings.TrimPrefix(name, ".wh.")
-			deletedPath := deletedFile
-			if dir != "." {
-				deletedPath = filepath.Join(dir, deletedFile)
-			}
-			whiteouts = append(whiteouts, deletedPath)
-		}
-		return nil
-	})
-
-	return whiteouts, err
+	return nil, nil
 }
