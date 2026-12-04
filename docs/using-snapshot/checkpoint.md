@@ -9,7 +9,9 @@ you have a Ready `PodSnapshot` with a name. You use that name in
 - Run the commands from [Choose Your Recipe](README.md#choose-your-recipe) in the
   same terminal. The commands on this page use the values they set.
 - Prepare the workload on the page for your framework
-  ([vLLM](supported-frameworks/vllm.md), [SGLang](supported-frameworks/sglang.md) or
+  ([vLLM](supported-frameworks/vllm.md),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md),
+  [SGLang](supported-frameworks/sglang.md) or
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md)). What you need from it
   depends on the method you choose.
 - The examples on this page use the vLLM Qwen3 0.6B recipe. For another recipe,

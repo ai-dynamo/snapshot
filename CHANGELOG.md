@@ -34,6 +34,15 @@ commit-level history for each release is on its
 
 ### Added
 
+- vLLM with ModelExpress recipe: checkpoints vLLM without its model weights.
+  A restored replica reloads them through ModelExpress, from a running replica
+  over RDMA or from the model cache. See
+  [Prepare a vLLM Workload with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
+
+- Restore More Replicas: a section of Restore a Pod that scales the restored
+  Deployment, so each new pod restores from the same snapshot. See
+  [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.

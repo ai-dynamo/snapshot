@@ -9,7 +9,7 @@ and ready without cold-starting.
 
 | Phase | What you do | Page |
 |-------|-------------|------|
-| Prepare the workload | Create the ConfigMap with the framework's `app.py` and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md) |
+| Prepare the workload | Create the ConfigMap with the framework's `app.py` and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md) |
 | Checkpoint a running pod | Create a snapshot of the source replica, with a `PodSnapshot` or a `SnapshotJob` | [Checkpoint a Pod](checkpoint.md) |
 | Restore a new pod from the snapshot | Start a new replica from the snapshot | [Restore a Pod](restore.md) |
 
@@ -101,6 +101,7 @@ Choose one row from the table. The commands on the other pages use it.
 | vLLM, Qwen3 0.6B | `vllm` | `qwen3-0.6b` | `1` |
 | vLLM, GLM 5.3 NVFP4 | `vllm` | `glm-5.3` | `8` |
 | vLLM, DeepSeek V4.1 Flash | `vllm` | `deepseek-v4.1-flash` | `8` |
+| vLLM with ModelExpress, Qwen3-Next 80B | `vllm-modelexpress` | `qwen3-next-80b` | `1` |
 | SGLang, Qwen3 0.6B | `sglang` | `qwen3-0.6b` | `1` |
 | SGLang, GLM 5.3 NVFP4 | `sglang` | `glm-5.3` | `8` |
 | SGLang, DeepSeek V4.1 Flash | `sglang` | `deepseek-v4.1-flash` | `8` |
@@ -172,7 +173,9 @@ export SNAPSHOT_AGENT_IMAGE=$(kubectl get daemonset snapshot-agent \
 
 ## Next Steps
 
-- [vLLM](supported-frameworks/vllm.md), [SGLang](supported-frameworks/sglang.md) or
+- [vLLM](supported-frameworks/vllm.md),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md),
+  [SGLang](supported-frameworks/sglang.md) or
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md) - Prepare the workload for
   your framework
 - [Checkpoint a Pod](checkpoint.md) - Create a snapshot of the source replica

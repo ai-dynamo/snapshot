@@ -29,6 +29,7 @@ is Ready when the workload writes the `ready-for-snapshot` file. The restored po
 Ready when the framework writes its post-restore file, such as `vllm-restore-ready`
 for vLLM. Each framework page lists its own under After the Restore:
 [vLLM](supported-frameworks/vllm.md#after-the-restore),
+[vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md#after-the-restore),
 [SGLang](supported-frameworks/sglang.md#after-the-restore) and
 [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#after-the-restore).
 
@@ -48,6 +49,7 @@ lists all of them:
 | Framework | 1 GPU | 8 GPUs |
 |-----------|-------|--------|
 | vLLM | [1-gpu.yaml](vllm/restore/1-gpu.yaml) | [8-gpu.yaml](vllm/restore/8-gpu.yaml) |
+| vLLM with ModelExpress | [1-gpu.yaml](vllm-modelexpress/restore/1-gpu.yaml) | |
 | SGLang | [1-gpu.yaml](sglang/restore/1-gpu.yaml) | [8-gpu.yaml](sglang/restore/8-gpu.yaml) |
 | TensorRT-LLM | [1-gpu.yaml](tensorrt-llm/restore/1-gpu.yaml) | [8-gpu.yaml](tensorrt-llm/restore/8-gpu.yaml) |
 
@@ -116,6 +118,43 @@ kubectl get pods --namespace "$WORKLOAD_NAMESPACE" \
 
 It prints `True`. If the restore does not complete, see
 [Troubleshoot Restores](../troubleshooting/restores.md).
+
+## Restore More Replicas
+
+Every pod of the restored Deployment restores from the same snapshot. To start
+more replicas, scale the Deployment. Each new replica needs as many free GPUs
+as your recipe uses.
+
+1. Scale the Deployment to two replicas:
+
+   ```bash
+   kubectl scale deployment "$RESTORED_NAME" \
+     --namespace "$WORKLOAD_NAMESPACE" \
+     --replicas=2
+   ```
+
+2. Wait for the rollout to finish:
+
+   ```bash
+   kubectl rollout status \
+     --namespace "$WORKLOAD_NAMESPACE" \
+     deployment/"$RESTORED_NAME" \
+     --timeout="$WAIT"
+   ```
+
+3. Check the `nvidia.com/Restored` condition of each pod:
+
+   ```bash
+   kubectl get pods --namespace "$WORKLOAD_NAMESPACE" \
+     --selector app="$RESTORED_NAME" \
+     --output jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.status.conditions[?(@.type=="nvidia.com/Restored")].status}{"\n"}{end}'
+   ```
+
+   Each line ends with `True`.
+
+With the vLLM with ModelExpress recipe, a new replica copies the weights from a
+running replica. To check it, see
+[Confirm the RDMA Transfer](supported-frameworks/vllm-modelexpress.md#confirm-the-rdma-transfer).
 
 ## One Restore per Pod
 
