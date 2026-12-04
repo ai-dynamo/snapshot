@@ -548,49 +548,32 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 	}
 }
 
-// Remove discards the session of an attempt the host is done with: it fails
-// the session first if it is still open, with DeadlineExceeded at or past its
-// deadline and Cancelled before it. It deletes the control bucket, forgets
-// the session, closes its members' connections, and deletes the data buckets.
-// The host removes a session once its group
-// resource is deleted, or once the resource is final and the session has
-// ended or its deadline has passed.
+// Remove ends an open session with DeadlineExceeded at or past its deadline,
+// or Cancelled before it. It deletes the control bucket and forgets the
+// session before disconnecting its members. A joined member that missed the
+// outcome learns on reconnect that the session is gone, with
+// session.ErrCoordinatorLost. If control deletion fails, the session stays
+// registered and the caller can retry. After that, a retry removes any
+// remaining buckets by UID.
 //
-// A final state alone is not enough. A PodGroupRestore is final once every
-// member is released, yet its session stays open until the members leave,
-// because NCCL may still be rebuilding its communicators through it, and
-// removing it then would abort that. The rule never leaves a session behind,
-// even one whose end cannot be recorded: a session whose members fill its
-// control bucket leaves no room for its ended key, and is removed once its
-// deadline has passed.
-//
-// If the end cannot be recorded, the members learn that the session is gone
-// when they reconnect after the control bucket is deleted. Once that bucket
-// is gone, any remaining buckets are cleaned up by UID, including on a retry.
+// The host removes a session once its group resource is gone, or once the
+// resource is final and the session has ended or its deadline has passed.
+// A final restore can still need the session to rebuild its communicators.
 func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	s.control.Lock()
 	defer s.control.Unlock()
 	if s.isShutdown() {
 		return errShutdown
 	}
-	buckets := session.Buckets(string(uid))
 	if a := s.lookup(uid); a != nil {
 		s.endBeforeRemoval(ctx, a)
-		if err := s.deleteBuckets(ctx, buckets[0]); err != nil {
+		if err := s.deleteBuckets(ctx, session.ControlBucket(string(uid))); err != nil {
 			return fmt.Errorf("remove attempt %s: %w", uid, err)
 		}
-		ids, err := s.attemptConnections(uid)
-		if err != nil {
-			return fmt.Errorf("list connections of attempt %s: %w", uid, err)
-		}
 		s.forgetAttempt(a)
-		for _, id := range ids {
-			// A member can close its connection after the inventory was read.
-			_ = s.ns.DisconnectClientByID(id)
-		}
-		buckets = buckets[1:]
+		s.disconnectAttemptMembers(uid)
 	}
-	if err := s.deleteBuckets(ctx, buckets...); err != nil {
+	if err := s.deleteBuckets(ctx, session.Buckets(string(uid))...); err != nil {
 		return fmt.Errorf("remove attempt %s: %w", uid, err)
 	}
 	return nil
@@ -608,22 +591,22 @@ func (s *Server) endBeforeRemoval(ctx context.Context, a *attempt) {
 	a.cancel()
 }
 
-// attemptConnections lists the authenticated members of uid. A connection
-// can already be in use when its CONNECT event is still pending.
-func (s *Server) attemptConnections(uid types.UID) ([]uint64, error) {
+// disconnectAttemptMembers closes the authenticated members' connections.
+// A connection can already be in use when its CONNECT event is still pending.
+func (s *Server) disconnectAttemptMembers(uid types.UID) {
 	conns, err := s.ns.Connz(&natsserver.ConnzOptions{
-		Account: appAccount, Username: true, Limit: natsserver.DEFAULT_MAX_CONNECTIONS,
+		Account: appAccount, Username: true, Limit: serverConnectionLimit,
 	})
 	if err != nil {
-		return nil, err
+		s.cfg.Log.Error(err, "Failed to list the removed session's connections", "attempt", uid)
+		return
 	}
-	var ids []uint64
 	for _, conn := range conns.Conns {
 		if attempt, _, ok := session.ParseUserName(conn.AuthorizedUser); ok && attempt == string(uid) {
-			ids = append(ids, conn.Cid)
+			// The member may have disconnected since the snapshot.
+			_ = s.ns.DisconnectClientByID(conn.Cid)
 		}
 	}
-	return ids, nil
 }
 
 // forgetAttempt removes the session before closing its connections, so a

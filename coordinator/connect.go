@@ -105,10 +105,11 @@ const (
 // hosts. It waits while the coordinator refuses the connection, which it does
 // until it holds the session and has checked the token, and reports
 // session.ErrForbidden, together with ctx's error, if ctx is done before it is
-// admitted. Since the coordinator admits a joining member only once the
-// session exists, it reports session.ErrNotFound only if the session is
-// removed while the member joins. If the session has ended, Connect returns
-// it with Done already closed and Err giving its outcome.
+// admitted. Removing a session during the join can return session.ErrNotFound.
+// If the connection closes before the member reads Meta, the coordinator
+// refuses its join until ctx ends and Connect returns the context error.
+// If the session has ended, Connect returns it with Done already closed
+// and Err giving its outcome.
 //
 // Connect reads cfg.RootCAs once before it first connects, and returns at once
 // if that fails: a CA that cannot be read when the agent starts is not waited
