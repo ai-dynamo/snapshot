@@ -103,6 +103,9 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- Triton Inference Server recipe: checkpoint and restore the stock Triton image,
+  with no entrypoint program, on one GPU or on eight B200 GPUs. See
+  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
 - `seccomp.applyToSourcePods=false` stops the operator from adding the
   block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
   `podTemplate` sets itself stays. The default, `true`, is unchanged. On
