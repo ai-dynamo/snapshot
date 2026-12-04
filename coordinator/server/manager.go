@@ -586,6 +586,8 @@ func (s *Server) endBeforeRemoval(ctx context.Context, a *attempt) {
 // disconnectAttemptMembers closes the authenticated members' connections.
 // A connection can already be in use when its CONNECT event is still pending.
 func (s *Server) disconnectAttemptMembers(uid types.UID) {
+	// List after forgetting the attempt so a reconnect cannot join it. With
+	// these fixed options the pinned server returns no error, so log it only.
 	conns, err := s.ns.Connz(&natsserver.ConnzOptions{
 		Account: appAccount, Username: true, Limit: serverConnectionLimit,
 	})
