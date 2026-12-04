@@ -230,6 +230,26 @@ func TestCoordinatorLost(t *testing.T) {
 		}
 	})
 
+	t.Run("a member cannot report an absent key from a recreated session", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			run  func(context.Context, coordinator.Session) error
+		}{
+			{"get", func(ctx context.Context, s coordinator.Session) error {
+				_, err := s.Snapshot().Get(ctx, "missing", 0)
+				return err
+			}},
+			{"delete", func(ctx context.Context, s coordinator.Session) error {
+				return s.Snapshot().Delete(ctx, "missing")
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, _, err := writeBeforeRecreated(t, tc.run)
+				require.ErrorIs(t, err, session.ErrCoordinatorLost)
+			})
+		}
+	})
+
 	t.Run("a session that ended stays ended", func(t *testing.T) {
 		h := newHarness(t)
 		ctx := within(t)

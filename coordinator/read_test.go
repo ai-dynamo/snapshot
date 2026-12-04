@@ -163,3 +163,15 @@ func TestReadIsSentAgainOnceItsConnectionBreaks(t *testing.T) {
 	require.NoError(t, <-done)
 	assert.EqualValues(t, 2, tries.Load())
 }
+
+// TestGetVerifiesAnExpiredWait leaves epoch verification pending after a
+// missing key's wait expires. Get must still honor the caller's context.
+func TestGetVerifiesAnExpiredWait(t *testing.T) {
+	st := testStore(t, testBucket(t))
+	st.s.requested = 1
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	_, err := st.Get(ctx, "missing", time.Nanosecond)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

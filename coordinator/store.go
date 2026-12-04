@@ -153,13 +153,13 @@ func (st *store) Get(ctx context.Context, key string, wait time.Duration) ([]byt
 	if errors.Is(err, session.ErrNotFound) && wait > 0 {
 		value, err = st.readWhenPresent(ctx, k, wait)
 	}
-	if err != nil {
+	if err != nil && !errors.Is(err, session.ErrNotFound) && !errors.Is(err, session.ErrNotYet) {
 		return nil, err
 	}
 	if err := st.s.settle(ctx); err != nil {
 		return nil, err
 	}
-	return value, nil
+	return value, err
 }
 
 // read reads the value of k, or reports session.ErrNotFound, within the
@@ -219,7 +219,7 @@ func (st *store) Delete(ctx context.Context, key string) error {
 	}
 	found, err := st.lookup(ctx, k)
 	if errors.Is(err, session.ErrNotFound) {
-		return nil
+		return st.s.settle(ctx)
 	}
 	if err != nil {
 		return err
