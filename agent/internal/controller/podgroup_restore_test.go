@@ -2358,21 +2358,27 @@ func recordContainerStops(w *NodeController, failAttempts int) func() []string {
 	return func() []string { return ids }
 }
 
-func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
+func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		firstReadErr bool
-		empty        bool
-		replaced     bool
-		deadline     bool
-		unresolved   bool
-		wantRequests int32
-		stopFailures int
-		wantStops    int
+		name                   string
+		firstReadErr           bool
+		empty                  bool
+		replaced               bool
+		emptyIP                bool
+		changedIP              bool
+		missingContainerStatus bool
+		deadline               bool
+		unresolved             bool
+		wantRequests           int32
+		stopFailures           int
+		wantStops              int
 	}{
 		{name: "replaced between requests", replaced: true, wantRequests: 1},
 		{name: "failed read waits", firstReadErr: true, wantRequests: 1},
 		{name: "empty container ID waits", empty: true, wantRequests: 1},
+		{name: "empty IP waits", emptyIP: true, wantRequests: 1},
+		{name: "IP changed between requests", changedIP: true, wantRequests: 1},
+		{name: "IP changed and container status is missing", changedIP: true, missingContainerStatus: true, wantRequests: 1},
 		{name: "deadline with the pin already gone", deadline: true, unresolved: true, wantRequests: 1, wantStops: 1},
 		{name: "deadline stops the pin", deadline: true, wantRequests: 1, wantStops: 1},
 		{name: "failed stop is retried", deadline: true, stopFailures: 1, wantRequests: 1, wantStops: 2},
@@ -2384,6 +2390,10 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 			markStarted(pod)
 			withPostRestore(rg, intstr.FromInt32(8000))
 			pin := pod.Status.ContainerStatuses[0].ContainerID
+			pinnedIP := pod.Status.PodIP
+			if tc.emptyIP {
+				pod.Status.PodIP = ""
+			}
 			if tc.empty {
 				pod.Status.ContainerStatuses[0].ContainerID = ""
 			}
@@ -2394,7 +2404,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 			w.hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 				requests.Add(1)
 				code := http.StatusOK
-				if tc.deadline || tc.replaced {
+				if tc.deadline || tc.replaced || tc.changedIP {
 					code = http.StatusServiceUnavailable
 				}
 				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(""))}, nil
@@ -2421,7 +2431,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 				if waits > 1 {
 					return context.DeadlineExceeded
 				}
-				if tc.empty || tc.firstReadErr {
+				if tc.empty || tc.firstReadErr || tc.emptyIP {
 					assert.Zero(t, requests.Load(), "an unconfirmed destination gets no request")
 				}
 				if tc.deadline {
@@ -2435,8 +2445,15 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 					return err
 				}
 				live.Status.ContainerStatuses[0].ContainerID = pin
+				live.Status.PodIP = pinnedIP
+				if tc.changedIP {
+					live.Status.PodIP = "10.0.0.99"
+				}
 				if tc.replaced {
 					live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+				}
+				if tc.missingContainerStatus {
+					live.Status.ContainerStatuses = nil
 				}
 				_, err = w.clientset.CoreV1().Pods(pod.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{})
 				return err
@@ -2462,6 +2479,10 @@ func TestRecoveredGroupHTTPActionChecksThePinnedContainer(t *testing.T) {
 			case tc.replaced:
 				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
 				assert.Contains(t, restored.Message, "containerd://replacement")
+				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile))
+			case tc.changedIP:
+				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+				assert.Contains(t, restored.Message, "the pinned restore Pod IP changed")
 				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile))
 			case tc.deadline:
 				if tc.stopFailures == containerStopAttempts {

@@ -106,9 +106,9 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 	return op.notifyPostRestoreTarget(ctx, op.postRestoreTarget())
 }
 
-// notifyGroupPostRestore checks the claimed container at each HTTP attempt.
+// notifyGroupPostRestore checks the claimed container and its pinned IP at each HTTP attempt.
 // HTTP addresses a Pod IP, so it still cannot bind delivery to a container.
-func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, claim types.UID) error {
+func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, claim types.UID, podIP string) error {
 	target := op.postRestoreTarget()
 	target.PodIP = func(ctx context.Context) (string, error) {
 		if err := ctx.Err(); err != nil {
@@ -125,6 +125,11 @@ func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, claim ty
 		if status != nil && status.ContainerID != "" &&
 			snapshotruntime.StripCRIScheme(status.ContainerID) != op.containerID {
 			return "", fmt.Errorf("%w: container %q has ID %s", targetstatus.ErrContainerChanged, op.destination, status.ContainerID)
+		}
+		if live.Status.PodIP != "" {
+			if err := targetstatus.CheckPodIP(live, podIP); err != nil {
+				return "", err
+			}
 		}
 		if status == nil || status.ContainerID == "" || status.State.Running == nil {
 			return "", fmt.Errorf("waiting to confirm the pinned container %q is running", op.destination)
@@ -193,7 +198,8 @@ func (op *restoreOperation) failPostRestore(ctx context.Context, err error) erro
 }
 
 func postRestoreDestinationChanged(err error) bool {
-	return errors.Is(err, targetstatus.ErrReplaced) || errors.Is(err, targetstatus.ErrContainerChanged)
+	return errors.Is(err, targetstatus.ErrReplaced) || errors.Is(err, targetstatus.ErrContainerChanged) ||
+		errors.Is(err, targetstatus.ErrPodIPChanged)
 }
 
 // failGroupPostRestore can end only the pinned container. A host marker

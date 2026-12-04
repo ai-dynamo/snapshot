@@ -799,7 +799,7 @@ func (w *NodeController) restoreGroupMember(
 		return failedOutcome(m, pod, "", err)
 	}
 	w.leaveAttempt(ctx, log, run.member)
-	if err := op.notifyGroupPostRestore(restoreCtx, m.attempt()); err != nil {
+	if err := op.notifyGroupPostRestore(restoreCtx, m.attempt(), m.pin.TargetPodIP); err != nil {
 		err = op.failGroupPostRestore(ctx, err)
 		if errors.Is(err, errRestoreInterrupted) {
 			return nil
@@ -959,7 +959,7 @@ func (w *NodeController) recoverGroupPostRestore(ctx context.Context, op *restor
 		return op.failGroupPostRestore(ctx, postRestoreStepError(executor.StepPostRestore,
 			fmt.Errorf("the deadline of PodGroupRestore %s passed before the post-restore action could run again", m.restore.Name)))
 	}
-	if err := op.notifyGroupPostRestore(postCtx, m.attempt()); err != nil {
+	if err := op.notifyGroupPostRestore(postCtx, m.attempt(), m.pin.TargetPodIP); err != nil {
 		return op.failGroupPostRestore(ctx, err)
 	}
 	return nil
