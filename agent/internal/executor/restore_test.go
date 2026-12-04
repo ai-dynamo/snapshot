@@ -263,6 +263,8 @@ func TestMain(m *testing.M) {
 type restoreFakeRuntime struct {
 	resolvedID               string
 	resolveContainerAgainPID int
+	resolveContainerAgainErr error
+	containerStateErr        error
 	containerExited          bool
 	resolvedByPodContainer   string
 	resolveByPodHit          bool
@@ -277,8 +279,13 @@ type restoreFakeRuntime struct {
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
 	pid := 123
-	if r.resolvedID == id && r.resolveContainerAgainPID != 0 {
-		pid = r.resolveContainerAgainPID
+	if r.resolvedID == id {
+		if r.resolveContainerAgainErr != nil {
+			return 0, nil, r.resolveContainerAgainErr
+		}
+		if r.resolveContainerAgainPID != 0 {
+			pid = r.resolveContainerAgainPID
+		}
 	}
 	r.resolvedID = id
 	return pid, &specs.Spec{
@@ -307,6 +314,9 @@ func (r *restoreFakeRuntime) ResolveContainerPodUID(context.Context, string) (st
 }
 
 func (r *restoreFakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	if r.containerStateErr != nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, r.containerStateErr
+	}
 	if r.containerExited {
 		return runtimeapi.ContainerState_CONTAINER_EXITED, nil
 	}

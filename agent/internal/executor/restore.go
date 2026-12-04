@@ -334,20 +334,26 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		pid, _, err := rt.ResolveContainer(ctx, req.ContainerID)
 		if err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart,
-				fmt.Errorf("%w: resolve the pinned container %q again: %w", ErrRestoreContainerChanged, req.ContainerID, err))
+				fmt.Errorf("resolve the pinned container %q again: %w", req.ContainerID, err))
 		}
-		if pid <= 0 || pid != snap.PlaceholderPID {
+		if pid <= 0 {
+			return RestoreResult{}, failStep(StepRecordGroupStart, fmt.Errorf("the runtime reported no PID for container %q", req.ContainerID))
+		}
+		if pid != snap.PlaceholderPID {
 			return RestoreResult{}, failStep(StepRecordGroupStart,
 				fmt.Errorf("%w: container %q has PID %d, expected %d", ErrRestoreContainerChanged, req.ContainerID, pid, snap.PlaceholderPID))
 		}
 		state, err := rt.ContainerState(ctx, req.ContainerID)
 		if err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart,
-				fmt.Errorf("%w: check the state of container %q: %w", ErrRestoreContainerChanged, req.ContainerID, err))
+				fmt.Errorf("check the state of container %q: %w", req.ContainerID, err))
 		}
-		if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
+		if state == runtimeapi.ContainerState_CONTAINER_EXITED {
 			return RestoreResult{}, failStep(StepRecordGroupStart,
 				fmt.Errorf("%w: container %q is %s", ErrRestoreContainerChanged, req.ContainerID, state))
+		}
+		if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
+			return RestoreResult{}, failStep(StepRecordGroupStart, fmt.Errorf("container %q is %s", req.ContainerID, state))
 		}
 		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart, err)

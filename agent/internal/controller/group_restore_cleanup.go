@@ -75,12 +75,10 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		}
 		return nil, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
 	}
+	pin := pinnedContainer(member)
 	pinned := pinnedContainerID(member)
-	if _, err := w.nriContainerForPin(live, destination, pinned); err != nil {
-		return replaced(live, err)
-	}
 	containerID := w.groupDestinationContainerID(live, destination)
-	if err := checkGroupCleanupContainer(live, member, containerID); err != nil {
+	if err := w.checkGroupDestination(live, pin, containerID); err != nil {
 		return replaced(live, err)
 	}
 	terminated := groupDestinationExited(live, destination, pinned)
@@ -117,7 +115,7 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 			terminated = w.pinnedContainerExited(ctx, pinned)
 		}
 	}
-	if _, err := w.nriContainerForPin(live, destination, pinned); err != nil {
+	if err := w.checkGroupDestination(live, pin, containerID); err != nil {
 		return replaced(live, err)
 	}
 	if pid == 0 && terminated && errors.Is(err, fs.ErrNotExist) {
@@ -145,11 +143,11 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if isRestoreSucceeded(live) {
 		return live, false
 	}
-	if _, err := w.nriContainerForPin(live, destination, pinned); err != nil {
+	currentID := w.groupDestinationContainerID(live, destination)
+	if err := w.checkGroupDestination(live, pin, currentID); err != nil {
 		return replaced(live, err)
 	}
-	currentID := w.groupDestinationContainerID(live, destination)
-	if currentID != containerID || checkGroupCleanupContainer(live, member, currentID) != nil {
+	if currentID != containerID {
 		return nil, true
 	}
 	if !terminated && !groupDestinationExited(live, destination, pinned) {
@@ -166,14 +164,21 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 }
 
-// checkGroupCleanupContainer checks both the Pod status and the container
-// chosen for cleanup, which can also come from NRI.
-func checkGroupCleanupContainer(pod *corev1.Pod, member *restoreMember, containerID string) error {
-	pin := pinnedContainer(member)
+// checkGroupDestination rejects a replacement reported by kubelet or NRI,
+// or selected by the caller. The caller has already verified the Pod and its
+// claim with readClaimedGroupPod.
+func (w *NodeController) checkGroupDestination(pod *corev1.Pod, pin *snapshotv1alpha1.PodGroupRestoreContainerStatus, containerID string) error {
+	if pin == nil {
+		return nil
+	}
 	if err := targetstatus.CheckContainer(pod, pin); err != nil {
 		return err
 	}
-	if pin != nil && containerID != "" && containerID != snapshotruntime.StripCRIScheme(pin.ContainerID) {
+	pinned := snapshotruntime.StripCRIScheme(pin.ContainerID)
+	if _, err := w.nriContainerForPin(pod, pin.Name, pinned); err != nil {
+		return err
+	}
+	if containerID != "" && containerID != pinned {
 		return fmt.Errorf("destination %q has ID %s, expected %s: %w", pin.Name, containerID, pin.ContainerID, targetstatus.ErrContainerChanged)
 	}
 	return nil
@@ -257,19 +262,21 @@ func groupDestinationTerminated(pod *corev1.Pod, destination string) bool {
 
 const groupControlVolumeMissing = "cannot determine whether the restore destination was released because its control volume is gone"
 
-// groupDestinationExited recognizes a terminal Pod or a reported exit of
-// its pinned container.
+// groupDestinationExited recognizes a reported exit. Before pinning, a
+// proxy that reports the restore is spent has already stopped waiting.
 func groupDestinationExited(pod *corev1.Pod, destination, pinned string) bool {
 	if groupDestinationTerminated(pod, destination) {
 		return true
 	}
-	for _, status := range pod.Status.ContainerStatuses {
-		if status.Name == destination && status.State.Terminated != nil && pinned != "" &&
-			snapshotruntime.StripCRIScheme(status.ContainerID) == pinned {
-			return true
-		}
+	status := containerStatus(pod, destination)
+	if status == nil {
+		return false
 	}
-	return false
+	if pinned == "" {
+		last := status.LastTerminationState.Terminated
+		return last != nil && last.ExitCode == podcontract.RestoreNotRepeatableExitCode
+	}
+	return status.State.Terminated != nil && snapshotruntime.StripCRIScheme(status.ContainerID) == pinned
 }
 
 func (w *NodeController) pinnedContainerExited(ctx context.Context, id string) bool {

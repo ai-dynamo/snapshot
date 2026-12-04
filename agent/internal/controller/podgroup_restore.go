@@ -771,9 +771,19 @@ func (w *NodeController) restoreGroupMember(
 		failed.skipDestinationCleanup = errors.Is(err, targetstatus.ErrContainerChanged)
 		return failed
 	}
-	// As runRestore does: without this a started member's placeholder keeps
-	// waiting for a restore that panicked.
+	postRestoreFailed := func(err error) *restoreOutcome {
+		err = op.failGroupPostRestore(ctx, err)
+		if errors.Is(err, errRestoreInterrupted) {
+			return nil
+		}
+		return groupPostRestoreFailure(m, pod, err)
+	}
+	released := false
 	defer recoverPanic(op.log, "group restore", func(err error) {
+		if released {
+			outcome = postRestoreFailed(err)
+			return
+		}
 		failAttempt(ctx, log, run.member)
 		if run.recorded.Load() {
 			outcome = failStarted(err, "")
@@ -828,13 +838,10 @@ func (w *NodeController) restoreGroupMember(
 		failAttempt(ctx, log, run.member)
 		return failedOutcome(m, pod, "", err)
 	}
+	released = true
 	w.leaveAttempt(ctx, log, run.member)
-	if err := op.notifyGroupPostRestore(restoreCtx, m.attempt(), m.pin.TargetPodIP); err != nil {
-		err = op.failGroupPostRestore(ctx, err)
-		if errors.Is(err, errRestoreInterrupted) {
-			return nil
-		}
-		return groupPostRestoreFailure(m, pod, err)
+	if err := op.notifyGroupPostRestore(restoreCtx, m); err != nil {
+		return postRestoreFailed(err)
 	}
 	return succeededOutcome(m, pod, fmt.Sprintf("Restored member %s of PodGroupRestore %s into destination container %s",
 		m.id, m.restore.Name, m.mapping.Destination))
@@ -1008,7 +1015,7 @@ func (w *NodeController) recoverGroupPostRestore(ctx context.Context, op *restor
 		return op.failGroupPostRestore(ctx, postRestoreStepError(executor.StepPostRestore,
 			fmt.Errorf("the deadline of PodGroupRestore %s passed before the post-restore action could run again", m.restore.Name)))
 	}
-	if err := op.notifyGroupPostRestore(postCtx, m.attempt(), m.pin.TargetPodIP); err != nil {
+	if err := op.notifyGroupPostRestore(postCtx, m); err != nil {
 		return op.failGroupPostRestore(ctx, err)
 	}
 	return nil

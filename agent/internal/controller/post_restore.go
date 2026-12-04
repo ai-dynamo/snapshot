@@ -13,11 +13,9 @@ import (
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
-	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -108,7 +106,9 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 
 // notifyGroupPostRestore checks the claimed container and its pinned IP at each HTTP attempt.
 // HTTP addresses a Pod IP, so it still cannot bind delivery to a container.
-func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, claim types.UID, podIP string) error {
+func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, member *restoreMember) error {
+	claim, podIP := member.attempt(), member.pin.TargetPodIP
+	pin := pinnedContainer(member)
 	target := op.postRestoreTarget()
 	target.PodIP = func(ctx context.Context) (string, error) {
 		if err := ctx.Err(); err != nil {
@@ -121,11 +121,13 @@ func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, claim ty
 		if live == nil {
 			return "", fmt.Errorf("%w: the original claimed restore Pod is gone or its claim changed", targetstatus.ErrReplaced)
 		}
-		status := containerStatus(live, op.destination)
-		if status != nil && status.ContainerID != "" &&
-			snapshotruntime.StripCRIScheme(status.ContainerID) != op.containerID {
-			return "", fmt.Errorf("%w: container %q has ID %s", targetstatus.ErrContainerChanged, op.destination, status.ContainerID)
+		if pin == nil {
+			return "", fmt.Errorf("%w: the restore attempt pins no container %q", targetstatus.ErrContainerChanged, op.destination)
 		}
+		if err := op.controller.checkGroupDestination(live, pin, op.containerID); err != nil {
+			return "", err
+		}
+		status := containerStatus(live, op.destination)
 		if live.Status.PodIP != "" {
 			if err := targetstatus.CheckPodIP(live, podIP); err != nil {
 				return "", err

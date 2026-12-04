@@ -654,6 +654,46 @@ func TestFailedAttemptEndsOnlyUnreleasedClaimedDestinations(t *testing.T) {
 	}
 }
 
+func TestFailedUnpinnedGroupRestoreRecognizesAStoppedProxy(t *testing.T) {
+	for _, released := range []bool{false, true} {
+		name := "unreleased"
+		if released {
+			name = "released"
+		}
+		t.Run(name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			rg.unform()
+			failRestoreAttempt(rg)
+			pod := rg.pods[0]
+			pod.Spec.RestartPolicy = corev1.RestartPolicyAlways
+			status := &pod.Status.ContainerStatuses[0]
+			status.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+			status.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ExitCode: podcontract.RestoreNotRepeatableExitCode}
+			w, k, sentinels := groupRestoreController(t, nil, rg, nil)
+			rt := w.runtime.(*fakeRuntime)
+			rt.resolveContainerPIDs = nil
+			rt.resolveContainerPID = 0
+			if released {
+				sentinels.releaseOnHost(string(pod.UID), status.Name)
+			}
+			w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+				t.Error("the stopped proxy already saw the outcome")
+				return nil
+			}
+
+			assert.False(t, serveTarget(t, w, pod))
+			assert.Empty(t, k.list())
+			groupFailure := podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition)
+			if released {
+				assert.Nil(t, groupFailure, "the release proof wins over the proxy's exit")
+			} else {
+				require.NotNil(t, groupFailure)
+				assert.Equal(t, session.ReasonCancelled, groupFailure.Reason)
+			}
+		})
+	}
+}
+
 func TestCleanupAndRecoveryCheckNRIForAReplacement(t *testing.T) {
 	for _, failedAttempt := range []bool{true, false} {
 		path := "restart recovery"
@@ -1659,6 +1699,30 @@ func TestGroupRestoreThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 	}
 }
 
+func TestGroupPostRestorePanicDoesNotRunPreReleaseCleanup(t *testing.T) {
+	rg := newRestoreGroup(t)
+	withPostRestore(rg, intstr.FromInt32(8000))
+	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+	var w *NodeController
+	restore := &memberRestore{w: func() *NodeController { return w }}
+	w, k, sentinels := groupRestoreController(t, srv, rg, restore.fn)
+	stopped := recordContainerStops(w, 0)
+	w.hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
+		panic("post-restore action panicked")
+	})}
+
+	restoreBoth(t, w, rg)
+
+	assert.NotEmpty(t, sentinels.get("7/"+podcontract.RestoreCompleteFile))
+	assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile))
+	assert.Empty(t, k.list())
+	assert.Equal(t, []string{"target-0-engine"}, stopped())
+	restored := podCondition(t, w, rg.pods[0].Name, podcontract.RestoredCondition)
+	require.NotNil(t, restored)
+	assert.Contains(t, restored.Message, "post-restore action panicked")
+	assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+}
+
 func TestGroupRestoreIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 	rg := newRestoreGroup(t)
 	srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
@@ -2625,6 +2689,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 		firstReadErr           bool
 		empty                  bool
 		replaced               bool
+		replacedInNRI          bool
 		emptyIP                bool
 		changedIP              bool
 		missingContainerStatus bool
@@ -2635,6 +2700,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 		wantStops              int
 	}{
 		{name: "replaced between requests", replaced: true, wantRequests: 1},
+		{name: "NRI saw the replacement before kubelet", replacedInNRI: true, wantRequests: 1},
 		{name: "failed read waits", firstReadErr: true, wantRequests: 1},
 		{name: "empty container ID waits", empty: true, wantRequests: 1},
 		{name: "empty IP waits", emptyIP: true, wantRequests: 1},
@@ -2665,7 +2731,7 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 			w.hookHTTP = &http.Client{Transport: roundTrip(func(*http.Request) (*http.Response, error) {
 				requests.Add(1)
 				code := http.StatusOK
-				if tc.deadline || tc.replaced || tc.changedIP {
+				if tc.deadline || tc.replaced || tc.replacedInNRI || tc.changedIP {
 					code = http.StatusServiceUnavailable
 				}
 				return &http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader(""))}, nil
@@ -2707,6 +2773,9 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 				}
 				live.Status.ContainerStatuses[0].ContainerID = pin
 				live.Status.PodIP = pinnedIP
+				if tc.replacedInNRI {
+					w.startedRestoreContainers.Store(restoreContainerKey(pod.UID, "engine"), "replacement")
+				}
 				if tc.changedIP {
 					live.Status.PodIP = "10.0.0.99"
 				}
@@ -2737,6 +2806,10 @@ func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {
 			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
 			require.NotNil(t, restored)
 			switch {
+			case tc.replacedInNRI:
+				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+				assert.Contains(t, restored.Message, "NRI saw")
+				assert.Empty(t, sentinels.get("7/"+podcontract.RestoreFailedFile))
 			case tc.replaced:
 				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
 				assert.Contains(t, restored.Message, "containerd://replacement")

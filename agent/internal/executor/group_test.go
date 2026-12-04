@@ -295,6 +295,8 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 		recordErr  error
 		changedPID int
 		exited     bool
+		resolveErr error
+		stateErr   error
 		wantSteps  []string
 		wantStep   Step
 	}{
@@ -319,6 +321,14 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 			exited:   true,
 			wantStep: StepRecordGroupStart,
 		},
+		{
+			name: "resolving the pin again fails", resolveErr: errors.New("CRI lookup failed"),
+			wantStep: StepRecordGroupStart,
+		},
+		{
+			name: "reading the pin's state fails", stateErr: errors.New("CRI state read failed"),
+			wantStep: StepRecordGroupStart,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			member, peer := joinMembers(t)
@@ -339,8 +349,19 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 					return tc.recordErr
 				},
 			}
-			rt := &restoreFakeRuntime{resolveContainerAgainPID: tc.changedPID, containerExited: tc.exited}
+			rt := &restoreFakeRuntime{
+				resolveContainerAgainPID: tc.changedPID, containerExited: tc.exited,
+				resolveContainerAgainErr: tc.resolveErr, containerStateErr: tc.stateErr,
+			}
 			_, err := Restore(groupTestContext(t), rt, testr.New(t), req, mounter)
+			lookupErr := tc.resolveErr
+			if lookupErr == nil {
+				lookupErr = tc.stateErr
+			}
+			if lookupErr != nil {
+				assert.ErrorIs(t, err, lookupErr)
+				assert.NotErrorIs(t, err, ErrRestoreContainerChanged)
+			}
 			if tc.changedPID != 0 || tc.exited {
 				assert.ErrorIs(t, err, ErrRestoreContainerChanged)
 			}
