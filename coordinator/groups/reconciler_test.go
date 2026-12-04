@@ -48,6 +48,29 @@ func TestReconcileFailsWhatItEnsures(t *testing.T) {
 	assert.True(t, ended, "the session must fail in the same reconcile")
 }
 
+// TestReconcileRemovesReplacedAttempt checks that reusing a resource name
+// with another UID does not keep the old resource's session open.
+func TestReconcileRemovesReplacedAttempt(t *testing.T) {
+	const node = "node-0"
+	first := newSnapshot("snapshot-uid", "a")
+	first.CreationTimestamp = metav1.Now()
+	first.Status.Members = []v1alpha1.PodGroupSnapshotMemberStatus{{
+		ID: "a", SourcePod: newSourcePod("a", node),
+		PodSnapshot: &v1alpha1.ObjectIdentity{Name: "group-a", UID: "podsnapshot-a"},
+	}}
+	replacement := first.DeepCopy()
+	replacement.UID = "replacement-uid"
+	coord := coordinatortest.Start(t)
+	require.NoError(t, coord.Ensure(t.Context(), captureAttempt(first).spec))
+	r := &reconciler{
+		attempts: fakeAttempts(t, replacement), server: coord.Server, node: node, clock: clock.RealClock{},
+	}
+	_, err := r.Reconcile(t.Context(), requestFor(snapshotKind, first))
+	require.NoError(t, err)
+	_, held := coord.Ended(first.UID)
+	assert.False(t, held, "the replacement does not keep the old session")
+}
+
 // TestReconcileEnsureErrors checks that only a reservation failure uses the
 // fixed recheck and that the log identifies the attempt that is waiting.
 func TestReconcileEnsureErrors(t *testing.T) {
