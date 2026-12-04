@@ -150,7 +150,7 @@ func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// The coordinator's clock runs behind the members', so it ends the
 			// session a moment past the deadline the members see.
-			members := joinUntil(t, 2, time.Now().Add(time.Second), 500*time.Millisecond)
+			members := joinFor(t, 2, time.Second, 500*time.Millisecond)
 			if tc.committed {
 				each(t, members, func(ctx context.Context, m *Member) error { return m.Barrier(ctx, Admitted) })
 			}
@@ -169,15 +169,15 @@ func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 // and joins each of them.
 func joinAll(t *testing.T, n int) []*Member {
 	t.Helper()
-	return joinUntil(t, n, time.Now().Add(time.Hour), 0)
+	return joinFor(t, n, time.Hour, 0)
 }
 
-// joinUntil is joinAll for an attempt with deadline, whose coordinator's clock
-// runs lag behind the members'.
-func joinUntil(t *testing.T, n int, deadline time.Time, lag time.Duration) []*Member {
+// joinFor starts a coordinator whose clock runs lag behind the members'.
+// The attempt gets its full duration after the coordinator is ready.
+func joinFor(t *testing.T, n int, duration, lag time.Duration) []*Member {
 	t.Helper()
 	srv := coordinatortest.Start(t, func(cfg *server.Config) { cfg.Clock = laggingClock{lag: lag} })
-	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline}
+	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: time.Now().Add(duration)}
 	// Listed out of rank order: a member takes its rank from the session.
 	for rank := n - 1; rank >= 0; rank-- {
 		spec.Members = append(spec.Members, session.Member{ID: fmt.Sprintf("member-%d", rank), Rank: rank})

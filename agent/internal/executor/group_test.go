@@ -505,11 +505,12 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 // then fails at its commit. The attempt has ended, and never runs again, so
 // the dump is released rather than kept for a commit that cannot come.
 func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
-	deadline := time.Now().Add(2 * time.Second)
-	member, peer := joinMembersUntil(t, deadline)
-	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
 	requests := make(chan string, 8)
 	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	srv := coordinatortest.Start(t)
+	deadline := time.Now().Add(2 * time.Second)
+	member, peer := joinMembersOver(t, srv, deadline, nil)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
 	// The capture's context ends at the attempt's deadline, as its caller's does.
 	ctx, cancel := context.WithDeadline(groupTestContext(t), deadline)
 	defer cancel()
@@ -541,7 +542,7 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
 	ctx, endCapture := context.WithCancel(groupTestContext(t))
 	defer endCapture()
-	member, peer := joinMembersOver(t, time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
+	member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
 		return endsAtBarrier{Session: s, barrier: group.NetFreeze, end: endCapture}
 	})
 	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
@@ -766,21 +767,14 @@ func TestGroupRestoreThatPanicsFailsTheAttempt(t *testing.T) {
 // members, member-0 and member-1, and joins both.
 func joinMembers(t *testing.T) (*group.Member, *group.Member) {
 	t.Helper()
-	return joinMembersUntil(t, time.Now().Add(time.Hour))
+	return joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Hour), nil)
 }
 
-// joinMembersUntil is joinMembers for an attempt with deadline.
-func joinMembersUntil(t *testing.T, deadline time.Time) (*group.Member, *group.Member) {
-	t.Helper()
-	return joinMembersOver(t, deadline, func(s coordinator.Session) coordinator.Session { return s })
-}
-
-// joinMembersOver is joinMembersUntil, with member-0 over what wrap returns
-// for its session.
-func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Session) coordinator.Session,
+// joinMembersOver creates a session on srv and joins both test members. When
+// wrap is set, it wraps member-0's session.
+func joinMembersOver(t *testing.T, srv *coordinatortest.Coordinator, deadline time.Time, wrap func(coordinator.Session) coordinator.Session,
 ) (*group.Member, *group.Member) {
 	t.Helper()
-	srv := coordinatortest.Start(t)
 	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline,
 		Members: []session.Member{{ID: "member-0", Rank: 0}, {ID: "member-1", Rank: 1}}}
 	require.NoError(t, srv.Ensure(groupTestContext(t), spec))
@@ -789,7 +783,7 @@ func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Ses
 		id := fmt.Sprintf("member-%d", rank)
 		s, err := coordinator.Connect(groupTestContext(t), srv.Config(spec.UID, id))
 		require.NoError(t, err)
-		if rank == 0 {
+		if rank == 0 && wrap != nil {
 			s = wrap(s)
 		}
 		m := group.NewMember(s, string(spec.UID), id)
