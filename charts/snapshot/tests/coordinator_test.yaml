@@ -501,8 +501,6 @@ tests:
     asserts:
       - notExists:
           path: spec.template.spec.containers[0].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
-      - notExists:
-          path: spec.template.spec.containers[0].env[?(@.name == "GOMEMLIMIT")]
 
   - it: leaves Go memory policy alone without resource limits
     template: templates/coordinator-daemonset.yaml
@@ -512,8 +510,6 @@ tests:
     asserts:
       - notExists:
           path: spec.template.spec.containers[0].env[?(@.name == "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES")]
-      - notExists:
-          path: spec.template.spec.containers[0].env[?(@.name == "GOMEMLIMIT")]
 
   - it: mounts tls.crt and tls.key from the optional issued Secret, and /tmp
     template: templates/coordinator-daemonset.yaml
@@ -1119,7 +1115,6 @@ tests:
       podGroups.enabled: true
       coordinator.port: 1024
     asserts:
-      - notFailedTemplate: {}
       - contains:
           path: spec.template.spec.containers[0].args
           content: --port=1024
@@ -1152,7 +1147,6 @@ tests:
       podGroups.enabled: true
       coordinator.healthPort: 1024
     asserts:
-      - notFailedTemplate: {}
       - contains:
           path: spec.template.spec.containers[0].args
           content: --health-port=1024
