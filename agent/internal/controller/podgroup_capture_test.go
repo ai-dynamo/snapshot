@@ -626,7 +626,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 		{"the recorded container still runs", "containerd://worker-0", false, 0, 1, reasonSourcePodTerminated},
 		{"a replacement started before the record", "containerd://worker-0", true, 0, 1, reasonSourcePodTerminated},
 		{"CRI error then success", "containerd://worker-0", false, 1, 2, reasonSourcePodTerminated},
-		{"CRI errors exhaust retries", "containerd://worker-0", false, interruptedCaptureRetries + 1, interruptedCaptureRetries + 1, reasonSourcePodTerminationFailed},
+		{"CRI errors exhaust retries", "containerd://worker-0", false, containerStopAttempts, containerStopAttempts, reasonSourcePodTerminationFailed},
 		{"no recorded ID", "", false, 0, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -655,14 +655,6 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 				return nil
 			}
 
-			for range interruptedCaptureRetries {
-				w.captureQueue.AddRateLimited(content.Name)
-			}
-			for retry := range min(tc.errorsBefore, interruptedCaptureRetries) {
-				require.ErrorContains(t, w.reconcileCapture(within(t), content.Name), "CRI temporarily unavailable", retry)
-				assert.Nil(t, condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionFailed))
-				w.captureQueue.AddRateLimited(content.Name)
-			}
 			require.NoError(t, w.reconcileCapture(within(t), content.Name))
 
 			assert.False(t, fc.wasCalled())
