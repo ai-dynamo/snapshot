@@ -49,13 +49,9 @@ func reader(t *testing.T, s *client, release func()) startRead {
 	}
 }
 
-// TestReadsShareABudgetInBytes checks that the reads of a connection share a
-// budget, in bytes, of what the coordinator buffers for it: while
-// session.MaxConcurrentGets reads of the Snapshot bucket's largest values are
-// in flight, one more waits, and a read of the library bucket goes on beside
-// them, however long the waiting one waits; the waiting one runs once one of
-// them has ended.
-func TestReadsShareABudgetInBytes(t *testing.T) {
+// TestSnapshotReadsShareSlots checks that an extra Snapshot read waits for a
+// slot while a library read can use the connection.
+func TestSnapshotReadsShareSlots(t *testing.T) {
 	s := testClient(t)
 	ctx := context.Background()
 	// started holds a signal of every large read, so none blocks on it once
@@ -76,7 +72,7 @@ func TestReadsShareABudgetInBytes(t *testing.T) {
 	reads = append(reads, read(ctx, largeRead, hold))
 	select {
 	case <-started:
-		t.Fatal("a read past the budget must wait")
+		t.Fatal("a Snapshot read must wait for a slot")
 	case <-time.After(pending):
 	}
 	small := read(ctx, smallRead, func(context.Context) error { return nil })
