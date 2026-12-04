@@ -3,9 +3,9 @@
 This guide makes a Triton Inference Server workload snapshot-ready. You do not
 change the image or add an entrypoint program. Triton runs from its stock image
 with its own command. The eight-GPU recipe also runs the multi-GPU launcher of
-Snapshot, from a shared volume. With a `SnapshotJob`, Snapshot reads the readiness endpoint of Triton
-to know when to checkpoint. With a `PodSnapshot`, you wait for the rollout and
-then start the checkpoint yourself.
+Snapshot, from a shared volume. With a `SnapshotJob`, Snapshot reads the
+readiness endpoint of Triton to know when to checkpoint. With a `PodSnapshot`,
+you wait for the rollout and then start the checkpoint yourself.
 
 Before you start, complete [Before You Start](../README.md#before-you-start) and
 [Choose Your Recipe](../README.md#choose-your-recipe). Run the commands from
@@ -14,9 +14,7 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 > [!NOTE]
 > This example is validated on Triton Inference Server 2.75.0 (the pinned
 > `nvcr.io/nvidia/tritonserver:26.11-py3` image). It serves one ONNX model on
-> one GPU, and on eight B200 GPUs with one model instance on each GPU. The
-> recipe turns off the GPU metrics of Triton, so Triton does not report GPU use
-> or GPU memory.
+> one GPU, and on eight B200 GPUs with one model instance on each GPU.
 >
 > These are not validated:
 >
@@ -25,7 +23,7 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 > - Nodes without the restore proxy
 > - An S3 snapshot store
 > - TensorRT engines
-> - The Python, vLLM and TensorRT-LLM backends of Triton
+> - The Python, vLLM, and TensorRT-LLM backends of Triton
 > - gRPC clients
 > - A source Pod that receives requests during the checkpoint
 
@@ -44,9 +42,9 @@ Triton does not write. See
 Before Triton reports the model as ready, it runs one inference from the
 `model_warmup` entry in the `config.pbtxt` file of the model.
 
-Triton has no call that pauses inference. The readiness probe does not run an
-inference, so it is safe. Do not route a Service or a client to the source Pod,
-so that no inference is in flight at the checkpoint.
+Triton has no call that pauses inference. The readiness probe sends no
+inference, so it is safe during the checkpoint. Do not route a Service or a
+client to the source Pod, so that no inference is in flight at the checkpoint.
 
 ### After the Restore
 
@@ -67,7 +65,8 @@ that the restore worked, see
 The manifests run the Triton `26.11-py3` image without changes, and pin it by
 digest. Triton starts with its own command, `tritonserver`. Its
 `--allow-gpu-metrics=false` argument turns off the GPU metrics of Triton, which
-are on by default. With GPU metrics on, the checkpoint fails at
+are on by default. Triton then does not report GPU use or GPU memory. With GPU
+metrics on, the checkpoint fails at
 [dumping with CRIU](../../troubleshooting/checkpoints.md#dumping-with-criu).
 
 The image has a CUDA forward-compatibility copy of `libcuda` for NVIDIA driver
