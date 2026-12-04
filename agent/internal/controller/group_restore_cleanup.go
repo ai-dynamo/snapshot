@@ -73,40 +73,30 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		return replaced(live, err)
 	}
 	terminated := groupDestinationExited(live, destination, pinned)
-	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: containerID, log: log}
-	var pid int
-	if terminated {
-		// The container ID can still locate the host Pod's control volume
-		// even after its process has exited.
-		if status := containerStatus(live, destination); status != nil {
-			op.containerID = snapshotruntime.StripCRIScheme(status.ContainerID)
-		}
-	} else {
-		pid, err = op.resolveRestorePID(ctx)
-		if err != nil {
-			log.Error(err, "Cannot resolve the restore destination; checking again")
+	volumeContainer := containerID
+	if volumeContainer == "" {
+		volumeContainer = pinned
+		if status := containerStatus(live, destination); volumeContainer == "" && status != nil {
+			volumeContainer = snapshotruntime.StripCRIScheme(status.ContainerID)
+			if volumeContainer == "" && status.LastTerminationState.Terminated != nil {
+				volumeContainer = snapshotruntime.StripCRIScheme(status.LastTerminationState.Terminated.ContainerID)
+			}
 		}
 	}
-	var podUID string
-	var released bool
-	if pid != 0 {
-		released, err = w.groupDestinationReleased(pid, claim)
-		if errors.Is(err, fs.ErrNotExist) && w.pinnedContainerExited(ctx, pinned) {
-			terminated = true
-			pid = 0
-		}
+	op := &restoreOperation{controller: w, pod: live, destination: destination, containerID: volumeContainer, log: log}
+	podUID, err := op.controlVolumePodUID(ctx)
+	if err != nil {
+		log.Error(err, "Cannot identify the destination's control volume; checking again")
+		return nil, true
 	}
-	if pid == 0 {
-		podUID = op.hostPodUID(ctx)
-		released, err = w.groupDestinationReleasedOnHost(podUID, destination, claim)
-		if errors.Is(err, fs.ErrNotExist) && !terminated {
-			terminated = w.pinnedContainerExited(ctx, pinned)
-		}
+	released, err := w.groupDestinationReleasedOnHost(podUID, destination, claim)
+	if errors.Is(err, fs.ErrNotExist) && !terminated {
+		terminated = w.pinnedContainerExited(ctx, pinned)
 	}
 	if err := w.checkGroupDestination(live, pin, containerID); err != nil {
 		return replaced(live, err)
 	}
-	if pid == 0 && terminated && errors.Is(err, fs.ErrNotExist) {
+	if terminated && errors.Is(err, fs.ErrNotExist) {
 		outcome.message += "; " + groupControlVolumeMissing
 		return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
@@ -114,10 +104,6 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		log.Error(err, "Cannot tell whether the restore destination was released; checking again")
 		return nil, true
 	}
-	if released {
-		return live, false
-	}
-
 	// Runtime and control-volume reads can take time. Confirm the claim
 	// again before changing the destination or its status.
 	live, err = w.readClaimedGroupPod(ctx, live, claim)
@@ -138,13 +124,17 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	if currentID != containerID {
 		return nil, true
 	}
+	if released {
+		return live, false
+	}
 	if !terminated && !groupDestinationExited(live, destination, pinned) {
-		if pid == 0 {
-			// A proxy can see the marker, but cleanup waits for exit.
+		if containerID == "" {
+			// An existing proxy can see the marker before kubelet publishes
+			// the container ID. Retry until there is an exact ID to stop.
 			op.markRestoreFailedOnHost(podUID)
 			return nil, true
 		}
-		if err := op.endRestoreDestination(pid); err != nil {
+		if err := op.endRestoreDestination(ctx, podUID); err != nil {
 			log.Error(err, "Cannot end the restore destination; checking again")
 			return nil, true
 		}
@@ -173,7 +163,7 @@ func (w *NodeController) checkGroupDestination(pod *corev1.Pod, pin *snapshotv1a
 }
 
 // readClaimedGroupPod verifies that the same Pod on this node still
-// carries the claim that authorizes cleanup.
+// carries the claim that authorizes its group restore.
 func (w *NodeController) readClaimedGroupPod(ctx context.Context, pod *corev1.Pod, claim ktypes.UID) (*corev1.Pod, error) {
 	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) {
@@ -269,11 +259,6 @@ func (w *NodeController) pinnedContainerExited(ctx context.Context, id string) b
 	}
 	state, err := w.runtime.ContainerState(ctx, id)
 	return err == nil && state == runtimeapi.ContainerState_CONTAINER_EXITED
-}
-
-func (w *NodeController) groupDestinationReleased(pid int, claim ktypes.UID) (bool, error) {
-	data, err := w.readControlSentinelFn(pid, podcontract.RestoreCompleteFile)
-	return releasedByAttempt(data, err, claim)
 }
 
 func (w *NodeController) groupDestinationReleasedOnHost(podUID, destination string, claim ktypes.UID) (bool, error) {

@@ -1,20 +1,11 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package targetstatus writes the node agent's conditions on a group restore
-// target, the restore Pod of one member of a PodGroupRestore.
-//
-// The Pod is single-use: its binding names the only attempt that may report on
-// it, and the operator reads the reports from the Pod it pinned, by UID. So
-// every write is fenced. It lands only on the Pod with the member's pinned
-// UID, and only if the Pod's resourceVersion is still the one the agent read.
-// After a conflict, Apply reads the Pod again and checks its UID and the
-// attempt's claim before retrying.
-//
-// A write is a server-side apply of the Pod's status subresource that sets
-// metadata.uid and metadata.resourceVersion, which the API server checks. It
-// needs patch on pods/status and get on pods for the retry. It changes only
-// the conditions its field manager owns, so the kubelet's conditions are kept.
+// Package targetstatus applies group restore conditions and standalone restore
+// refusals to the Pod's status. The API server checks the expected Pod UID
+// and the resourceVersion read by the agent. After a conflict, the package
+// reads the Pod again and checks its UID and, for groups, its attempt claim.
+// Each apply changes only the conditions its field manager owns.
 package targetstatus
 
 import (

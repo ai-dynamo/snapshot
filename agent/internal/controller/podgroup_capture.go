@@ -250,7 +250,7 @@ func (w *NodeController) stopRecordedSource(ctx context.Context, content *snapsh
 	}
 	key := client.ObjectKeyFromObject(pod)
 	var stopped bool
-	err = retryContainerStop(ctx, func(ctx context.Context) error {
+	err = retryContainerOperation(ctx, func(ctx context.Context) error {
 		live := &corev1.Pod{}
 		if err := w.client.Get(ctx, key, live); err != nil {
 			if apierrors.IsNotFound(err) {

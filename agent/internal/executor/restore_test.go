@@ -275,6 +275,8 @@ type restoreFakeRuntime struct {
 	apparmorProfile          string
 	selinuxLabel             string
 	mountLabel               string
+	podUIDFn                 func(context.Context, string) (string, error)
+	stopFn                   func(context.Context, string) error
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
@@ -309,7 +311,10 @@ func (r *restoreFakeRuntime) ResolveContainerImageID(_ context.Context, _ string
 	return r.imageID, r.imageIDError
 }
 
-func (r *restoreFakeRuntime) ResolveContainerPodUID(context.Context, string) (string, error) {
+func (r *restoreFakeRuntime) ResolveContainerPodUID(ctx context.Context, id string) (string, error) {
+	if r.podUIDFn != nil {
+		return r.podUIDFn(ctx, id)
+	}
 	return "", errors.New("not implemented")
 }
 
@@ -323,7 +328,10 @@ func (r *restoreFakeRuntime) ContainerState(context.Context, string) (runtimeapi
 	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
 }
 
-func (r *restoreFakeRuntime) TerminateContainer(context.Context, string) error {
+func (r *restoreFakeRuntime) TerminateContainer(ctx context.Context, id string) error {
+	if r.stopFn != nil {
+		return r.stopFn(ctx, id)
+	}
 	return errors.New("not implemented")
 }
 
@@ -1859,6 +1867,37 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			server := make(chan error, 1)
 			// Leave room for duplicate cleanup events so the order assertion reports them.
 			events := make(chan string, 8)
+			liveContainer := "placeholder"
+			nodeUIDLookups := 0
+			if mode == "custom-storage" {
+				runtime.podUIDFn = func(_ context.Context, id string) (string, error) {
+					nodeUIDLookups++
+					if id != "placeholder" || liveContainer != id {
+						return "", fmt.Errorf("container %q is no longer present", id)
+					}
+					return "verified-host-pod", nil
+				}
+				runtime.stopFn = func(_ context.Context, id string) error {
+					if id == liveContainer {
+						liveContainer = ""
+					}
+					events <- "stop " + id
+					return nil
+				}
+				originalExec, originalWrite := execNSRestoreFunc, writeRestoreFailureMarker
+				t.Cleanup(func() { execNSRestoreFunc, writeRestoreFailureMarker = originalExec, originalWrite })
+				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+					liveContainer = "replacement"
+					return nil, errors.New("while running nsrestore: original container disappeared")
+				}
+				writeRestoreFailureMarker = func(uid, container, name string, data []byte) error {
+					events <- uid + "/" + container + "/" + name
+					if string(data) != "restore failed\n" {
+						return fmt.Errorf("wrong failure marker: %q", data)
+					}
+					return nil
+				}
+			}
 			go func() {
 				steps := []string{"stage", "abort"}
 				if mode == "invalid-context" {
@@ -1905,7 +1944,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
 			defer cancel()
 			_, err = Restore(ctx, runtime, testr.New(t), RestoreRequest{
-				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", DestinationContainerName: "engine", ContainerID: "placeholder",
 				PageBrokerControlSocketPath: listener.Addr().String(),
 				PageBrokerRestoreMode:       "staged", CustomStorageAvailable: true, SkipCompatCheck: true,
 			}, mounts)
@@ -1936,7 +1975,10 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			case "cpu":
 				want = []string{"unmount staging", "unmount bundle", "abort"}
 			case "custom-storage":
-				want = []string{"abort", "unmount staging", "unmount bundle"}
+				if nodeUIDLookups != 1 || liveContainer != "replacement" {
+					t.Fatalf("lookup count = %d, live container = %q", nodeUIDLookups, liveContainer)
+				}
+				want = []string{"verified-host-pod/engine/restore-failed", "abort", "stop placeholder", "unmount staging", "unmount bundle"}
 			}
 			if !reflect.DeepEqual(observed, want) {
 				t.Fatalf("cleanup order = %v, want %v", observed, want)

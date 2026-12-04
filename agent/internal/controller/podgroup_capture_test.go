@@ -11,11 +11,10 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
-	"syscall"
+
 	"testing"
 	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -117,30 +116,11 @@ func (g *captureGroup) objects() []client.Object {
 	return objs
 }
 
-// kills records the processes a test's controller signals.
-type kills struct {
-	mu   sync.Mutex
-	pids []int
-}
-
-func (k *kills) signal(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.pids = append(k.pids, pid)
-	return nil
-}
-
-func (k *kills) list() []int {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	return append([]int(nil), k.pids...)
-}
-
 // groupCaptureController is a controller with pod groups on, whose members
 // join srv, and whose dumps checkpointFn runs.
 func groupCaptureController(t *testing.T, srv *coordinatortest.Coordinator, g *captureGroup,
 	checkpointFn func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error), funcs *interceptor.Funcs,
-) (*NodeController, *kills) {
+) *NodeController {
 	t.Helper()
 	w := makeNodeController(t, &fakeCheckpointer{}, g.objects()...)
 	if funcs != nil {
@@ -149,8 +129,6 @@ func groupCaptureController(t *testing.T, srv *coordinatortest.Coordinator, g *c
 	w.checkpointFn = checkpointFn
 	w.runtime = &fakeRuntime{resolveContainerPID: 7, resolveContainerPIDs: map[string]int{"worker-0": 7, "worker-1": 8}}
 	w.log = testr.New(t)
-	k := &kills{}
-	w.sendSignalFn = k.signal
 	w.podGroups = &podGroups{
 		configFn: func(ctx context.Context, attempt, member string, sessionNode group.SessionNode) (coordinator.Config, error) {
 			node, err := sessionNode(ctx)
@@ -167,7 +145,7 @@ func groupCaptureController(t *testing.T, srv *coordinatortest.Coordinator, g *c
 		},
 		joinFn: group.Join,
 	}
-	return w, k
+	return w
 }
 
 // ensureSession starts a coordinator holding the session of an attempt of the
@@ -320,7 +298,7 @@ func TestGroupCheckpointOfTwoMembersThroughTheirSession(t *testing.T) {
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
 	executor := &memberCheckpoint{w: func() *NodeController { return w }}
-	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+	w = groupCaptureController(t, srv, g, executor.fn, nil)
 
 	captureBoth(t, w, g)
 	waitForLeaving(t, w)
@@ -338,7 +316,7 @@ func TestGroupCheckpointOfTwoMembersThroughTheirSession(t *testing.T) {
 		"leader admitted, started recorded: false", "leader committed, started recorded: true", "leader dumped",
 		"worker admitted, started recorded: false", "worker committed, started recorded: true", "worker dumped",
 	}, executor.steps(), "Started is written between the admitted barrier and the member's next step")
-	assert.Empty(t, k.list())
+
 }
 
 func TestGroupCheckpointPassesTheDumpRetryBudget(t *testing.T) {
@@ -346,7 +324,7 @@ func TestGroupCheckpointPassesTheDumpRetryBudget(t *testing.T) {
 	g.contents[0].Spec.CheckpointRetryLimit = ptr.To(int32(3))
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	calls := 0
-	w, _ := groupCaptureController(t, srv, g, func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+	w := groupCaptureController(t, srv, g, func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 		calls++
 		assert.Equal(t, 3, params.DumpRetriesRemaining)
 		assert.NotNil(t, params.DumpWorthRepeating)
@@ -373,7 +351,7 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 		}
 		return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 	}}
-	w, k := groupCaptureController(t, srv, g, executor.fn, funcs)
+	w = groupCaptureController(t, srv, g, executor.fn, funcs)
 
 	stopped := recordContainerStops(w, 0)
 
@@ -390,7 +368,7 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	assert.Equal(t, session.ReasonMemberFailed, condition(leader, snapshotv1alpha1.PodSnapshotConditionFailed).Reason,
 		"the leader reports the attempt's reason")
 	assert.NotContains(t, executor.steps(), "leader dumped")
-	assert.Empty(t, k.list())
+
 	// The leader may learn that the attempt failed before its admitted barrier
 	// returns, and then never start. Both outcomes are legitimate; only a
 	// member that started has its source terminated.
@@ -419,7 +397,7 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 			defer cancel()
 			g := newCaptureGroup()
 			srv := ensureSession(t, captureGroupUID, captureMemberIDs)
-			w, k := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			w := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 				if err := params.RecordMemberStarted(ctx); err != nil {
 					return nil, err
 				}
@@ -444,7 +422,7 @@ func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
 			for _, id := range stopped() {
 				assert.Equal(t, content.Status.StartedContainerID, id)
 			}
-			assert.Empty(t, k.list())
+
 			events := eventsForReason(w.clientset.(*k8sfake.Clientset), tc.wantEvent)
 			require.Len(t, events, 1)
 			if tc.failStops > 0 {
@@ -495,7 +473,7 @@ func TestGroupCheckpointRetriesAStopWhenReadingTheSourceFails(t *testing.T) {
 					wantReason = classifyCaptureFailure(errors.New("dump failed")).reason
 					wantMessage = "dump failed"
 				}
-				w, _ := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				w := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 					if err := params.RecordMemberStarted(ctx); err != nil {
 						return nil, err
 					}
@@ -533,7 +511,7 @@ func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
 	executor := &memberCheckpoint{w: func() *NodeController { return w }, panics: map[string]bool{"leader": true}}
-	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+	w = groupCaptureController(t, srv, g, executor.fn, nil)
 
 	stopped := recordContainerStops(w, 0)
 
@@ -556,7 +534,7 @@ func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 		terminated = append(terminated, worker.Status.StartedContainerID)
 	}
 	assert.ElementsMatch(t, terminated, stopped())
-	assert.Empty(t, k.list())
+
 }
 
 func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testing.T) {
@@ -564,7 +542,7 @@ func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testin
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
 	executor := &memberCheckpoint{w: func() *NodeController { return w }, panicsBeforeStart: map[string]bool{"leader": true}}
-	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+	w = groupCaptureController(t, srv, g, executor.fn, nil)
 
 	stopped := recordContainerStops(w, 0)
 
@@ -580,7 +558,7 @@ func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testin
 		assert.NotContains(t, getPod(t, w, "inference", g.pods[i].Name).Labels, snapshotv1alpha1.CaptureEligibleLabel)
 	}
 	assert.Empty(t, stopped())
-	assert.Empty(t, k.list(), "a member that never started has its source left as found")
+
 }
 
 func TestGroupCheckpointThatPanicsAfterItConcludedKeepsItsOutcome(t *testing.T) {
@@ -597,7 +575,7 @@ func TestGroupCheckpointThatPanicsAfterItConcludedKeepsItsOutcome(t *testing.T) 
 		}
 		return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 	}}
-	w, k := groupCaptureController(t, srv, g, executor.fn, funcs)
+	w = groupCaptureController(t, srv, g, executor.fn, funcs)
 
 	errs := make([]error, len(g.contents))
 	var wg sync.WaitGroup
@@ -611,7 +589,6 @@ func TestGroupCheckpointThatPanicsAfterItConcludedKeepsItsOutcome(t *testing.T) 
 	require.NoError(t, errs[1])
 	leader := getContent(t, w, "content-leader")
 	assert.Nil(t, condition(leader, snapshotv1alpha1.PodSnapshotConditionFailed), "a capture that concluded is not failed")
-	assert.Empty(t, k.list(), "no source is terminated")
 
 	panicking.Store(false)
 	require.NoError(t, w.reconcileCapture(within(t), "content-leader"))
@@ -632,7 +609,7 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var w *NodeController
 	executor := &memberCheckpoint{w: func() *NodeController { return w }, refuse: map[string]bool{"worker": true}}
-	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+	w = groupCaptureController(t, srv, g, executor.fn, nil)
 
 	stopped := recordContainerStops(w, 0)
 
@@ -647,7 +624,7 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 		assert.NotContains(t, getPod(t, w, "inference", g.pods[i].Name).Labels, snapshotv1alpha1.CaptureEligibleLabel)
 	}
 	assert.Empty(t, stopped())
-	assert.Empty(t, k.list(), "no source is touched")
+
 }
 
 // TestGroupCheckpointWhenCoordinatorRefusedSession covers admission to a
@@ -656,7 +633,7 @@ func TestGroupCheckpointWhenCoordinatorRefusedSession(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs, refuseTwoMemberSession)
 	executor := &memberCheckpoint{}
-	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+	w := groupCaptureController(t, srv, g, executor.fn, nil)
 	executor.w = func() *NodeController { return w }
 
 	require.NoError(t, w.reconcileCapture(within(t), g.contents[0].Name))
@@ -669,7 +646,7 @@ func TestGroupCheckpointWhenCoordinatorRefusedSession(t *testing.T) {
 	assert.Equal(t, session.ReasonRefused, failed.Reason)
 	assert.Contains(t, failed.Message, "publish the admission")
 	assert.Nil(t, condition(got, snapshotv1alpha1.PodSnapshotConditionStarted))
-	assert.Empty(t, k.list())
+
 }
 
 func TestGroupCheckpointWhenTheStartWriteConflicts(t *testing.T) {
@@ -723,7 +700,7 @@ func TestGroupCheckpointWhenTheStartWriteConflicts(t *testing.T) {
 				}
 				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 			}}
-			w, _ = groupCaptureController(t, srv, g, executor.fn, funcs)
+			w = groupCaptureController(t, srv, g, executor.fn, funcs)
 			var stopped []string
 			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
 				stopped = append(stopped, id)
@@ -795,7 +772,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 				}
 			}
 			fc := &fakeCheckpointer{}
-			w, k := groupCaptureController(t, nil, g, fc.fn, nil)
+			w := groupCaptureController(t, nil, g, fc.fn, nil)
 			var stopped []string
 			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
 				stopped = append(stopped, id)
@@ -808,7 +785,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 			require.NoError(t, w.reconcileCapture(within(t), content.Name))
 
 			assert.False(t, fc.wasCalled())
-			assert.Empty(t, k.list(), "interruption recovery uses CRI, not a PID")
+
 			assert.Len(t, stopped, tc.wantAttempts)
 			for _, got := range stopped {
 				assert.Equal(t, tc.recorded, got)
@@ -828,7 +805,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 	t.Run("a member without the record joins the attempt", func(t *testing.T) {
 		g := newCaptureGroup()
 		fc := &fakeCheckpointer{}
-		w, _ := groupCaptureController(t, nil, g, fc.fn, nil)
+		w := groupCaptureController(t, nil, g, fc.fn, nil)
 		joined := false
 		w.podGroups.joinFn = func(context.Context, coordinator.Config) (*group.Member, error) {
 			joined = true
@@ -847,7 +824,7 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 	t.Run("an outcome this agent holds is recorded again", func(t *testing.T) {
 		g := newCaptureGroup()
 		fc := &fakeCheckpointer{}
-		w, _ := groupCaptureController(t, nil, g, fc.fn, nil)
+		w := groupCaptureController(t, nil, g, fc.fn, nil)
 		w.podGroups.captureOutcomes.Store("content-leader", &captureOutcome{
 			uid: g.contents[0].UID, reason: session.ReasonMemberFailed, cause: errors.New("a peer failed")})
 
@@ -880,7 +857,7 @@ func TestStartedGroupCaptureRecoversWithoutMembership(t *testing.T) {
 			})
 			failPatch := tc.patchFails
 			fc := &fakeCheckpointer{}
-			w, k := groupCaptureController(t, nil, g, fc.fn, &interceptor.Funcs{
+			w := groupCaptureController(t, nil, g, fc.fn, &interceptor.Funcs{
 				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch,
 					opts ...client.SubResourcePatchOption,
 				) error {
@@ -917,7 +894,7 @@ func TestStartedGroupCaptureRecoversWithoutMembership(t *testing.T) {
 			require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
 			got := getContent(t, w, content.Name)
 			assert.False(t, fc.wasCalled())
-			assert.Empty(t, k.list(), "recovery does not signal by PID")
+
 			if tc.artifact {
 				assert.True(t, isContentReady(got))
 				assert.Empty(t, stopped)
@@ -1006,7 +983,7 @@ func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
 				tc.modify(g)
 			}
 			fc := &fakeCheckpointer{}
-			w, k := groupCaptureController(t, nil, g, fc.fn, nil)
+			w := groupCaptureController(t, nil, g, fc.fn, nil)
 			if tc.fail != nil {
 				tc.fail(w)
 			}
@@ -1025,7 +1002,7 @@ func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
 			assert.False(t, fc.wasCalled())
 			assert.NotContains(t, getPod(t, w, "inference", "worker-0").Labels, snapshotv1alpha1.CaptureEligibleLabel,
 				"the source is left as found")
-			assert.Empty(t, k.list())
+
 		})
 	}
 }
@@ -1039,9 +1016,8 @@ func TestGroupCheckpointWhoseContainerFailedLeavesTheOtherContainersRunning(t *t
 		Name: "sidecar", ContainerID: "containerd://sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 	})
 	fc := &fakeCheckpointer{}
-	w, k := groupCaptureController(t, nil, g, fc.fn, nil)
-	rt := &fakeRuntime{resolveContainerPID: 7}
-	w.runtime = rt
+	w := groupCaptureController(t, nil, g, fc.fn, nil)
+	stopped := recordContainerStops(w, 0)
 	joined := false
 	w.podGroups.configFn = func(context.Context, string, string, group.SessionNode) (coordinator.Config, error) {
 		joined = true
@@ -1052,8 +1028,8 @@ func TestGroupCheckpointWhoseContainerFailedLeavesTheOtherContainersRunning(t *t
 
 	assert.Equal(t, "CheckpointContainerFailed",
 		condition(getContent(t, w, "content-leader"), snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
-	assert.Empty(t, rt.resolvedContainerIDs, "a member's other containers are not swept: its source belongs to its owner")
-	assert.Empty(t, k.list())
+	assert.Empty(t, stopped(), "Snapshot leaves the group source and its siblings to the workload owner")
+
 	assert.NotContains(t, getPod(t, w, "inference", "worker-0").Labels, snapshotv1alpha1.CaptureEligibleLabel,
 		"the source is left as found")
 	assert.False(t, joined, "a member that fails before it joins does not join to fail the attempt")
@@ -1073,13 +1049,13 @@ func TestGroupCheckpointThatCannotJoin(t *testing.T) {
 			g.group.Spec.DeadlineSeconds = tc.deadlineSeconds
 			g.group.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
 			fc := &fakeCheckpointer{}
-			w, k := groupCaptureController(t, nil, g, fc.fn, nil)
+			w := groupCaptureController(t, nil, g, fc.fn, nil)
 
 			require.NoError(t, w.reconcileCapture(within(t), "content-leader"))
 			assert.False(t, fc.wasCalled())
 			assert.Equal(t, tc.want, condition(getContent(t, w, "content-leader"), snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
 			assert.NotContains(t, getPod(t, w, "inference", "worker-0").Labels, snapshotv1alpha1.CaptureEligibleLabel)
-			assert.Empty(t, k.list())
+
 		})
 	}
 }
@@ -1088,7 +1064,7 @@ func TestGroupCheckpointIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 	g := newCaptureGroup()
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	var deadline time.Time
-	w, _ := groupCaptureController(t, srv, g, func(ctx context.Context, _ CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+	w := groupCaptureController(t, srv, g, func(ctx context.Context, _ CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 		deadline, _ = ctx.Deadline()
 		return nil, errors.New("stop once the deadline is read")
 	}, nil)
@@ -1105,7 +1081,7 @@ func TestGroupCheckpointIsBoundByTheGroupsDeadlineOnly(t *testing.T) {
 func TestCaptureMemberOf(t *testing.T) {
 	t.Run("a registered member", func(t *testing.T) {
 		g := newCaptureGroup()
-		w, _ := groupCaptureController(t, nil, g, nil, nil)
+		w := groupCaptureController(t, nil, g, nil, nil)
 		member, err := w.captureMemberOf(within(t), g.contents[1])
 		require.NoError(t, err)
 		require.NotNil(t, member)
@@ -1123,7 +1099,7 @@ func TestCaptureMemberOf(t *testing.T) {
 		g := newCaptureGroup()
 		g.contents[0].Spec.PodGroup = nil
 		var reads int
-		w, _ := groupCaptureController(t, nil, g, nil, &interceptor.Funcs{
+		w := groupCaptureController(t, nil, g, nil, &interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				reads++
 				return c.Get(ctx, key, obj, opts...)
@@ -1138,7 +1114,7 @@ func TestCaptureMemberOf(t *testing.T) {
 	t.Run("rank zero has no recorded source", func(t *testing.T) {
 		g := newCaptureGroup()
 		g.group.Status.Members[0].SourcePod = nil
-		w, _ := groupCaptureController(t, nil, g, nil, nil)
+		w := groupCaptureController(t, nil, g, nil, nil)
 		member, err := w.captureMemberOf(within(t), g.contents[1])
 		require.NoError(t, err)
 		require.NotNil(t, member)
@@ -1172,7 +1148,7 @@ func TestCaptureMemberOf(t *testing.T) {
 				tc.modify(g)
 			}
 			fc := &fakeCheckpointer{}
-			w, _ := groupCaptureController(t, nil, g, fc.fn, nil)
+			w := groupCaptureController(t, nil, g, fc.fn, nil)
 			if tc.off {
 				w.podGroups = nil
 			}
@@ -1192,7 +1168,7 @@ func TestCaptureWaitsForItsPinWithoutAnotherObjectEvent(t *testing.T) {
 	pin := g.group.Status.Members[0].PodSnapshot
 	g.group.Status.Members[0].PodSnapshot = nil
 	g.pods[0].Status.ContainerStatuses[0].Ready = false
-	w, _ := groupCaptureController(t, nil, g, nil, nil)
+	w := groupCaptureController(t, nil, g, nil, nil)
 	var delays []time.Duration
 	w.requeueCaptureFn = func(name string, after time.Duration) {
 		delays = append(delays, after)
@@ -1223,7 +1199,7 @@ func TestCapturePinWaitIsBoundByDeadline(t *testing.T) {
 			g := newCaptureGroup()
 			g.group.CreationTimestamp = metav1.NewTime(time.Now().Truncate(time.Second))
 			g.group.Status.Members[0].PodSnapshot = nil
-			w, _ := groupCaptureController(t, nil, g, nil, nil)
+			w := groupCaptureController(t, nil, g, nil, nil)
 			deadline := g.group.CreationTimestamp.Add(time.Duration(g.group.Spec.DeadlineSeconds) * time.Second)
 			w.nowFn = func() time.Time { return deadline.Add(-remaining) }
 			var delays []time.Duration
@@ -1314,7 +1290,7 @@ func TestGroupReadinessWaitRequeuesAtDeadline(t *testing.T) {
 	g := newCaptureGroup()
 	g.pods[0].Status.ContainerStatuses[0].Ready = false
 	fc := &fakeCheckpointer{}
-	w, _ := groupCaptureController(t, nil, g, fc.fn, nil)
+	w := groupCaptureController(t, nil, g, fc.fn, nil)
 	now := g.group.CreationTimestamp.Time.Truncate(time.Second)
 	w.nowFn = func() time.Time { return now }
 	var delay time.Duration
@@ -1338,7 +1314,7 @@ func TestCaptureDeleteAfterCacheEviction(t *testing.T) {
 					Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "Started",
 				})
 			}
-			w, _ := groupCaptureController(t, nil, g, nil, nil)
+			w := groupCaptureController(t, nil, g, nil, nil)
 			content := mustUnstructured(t, g.contents[0])
 			require.NoError(t, w.contentIndexer.Delete(content))
 			require.NoError(t, w.client.Delete(t.Context(), g.snaps[0]))
@@ -1355,7 +1331,7 @@ func TestCaptureDeleteAfterCacheEviction(t *testing.T) {
 
 func TestCaptureWithoutContentForgetsItsOutcome(t *testing.T) {
 	g := newCaptureGroup()
-	w, _ := groupCaptureController(t, nil, g, nil, nil)
+	w := groupCaptureController(t, nil, g, nil, nil)
 	content := g.contents[0]
 	outcome := &captureOutcome{uid: content.UID, ready: true}
 	w.podGroups.captureOutcomes.Store(content.Name, outcome)
@@ -1374,7 +1350,7 @@ func TestUnstartedMemberCleanupDoesNotNeedItsGroup(t *testing.T) {
 			if !samePod {
 				g.pods[0].UID = "replacement"
 			}
-			w, _ := groupCaptureController(t, nil, g, nil, nil)
+			w := groupCaptureController(t, nil, g, nil, nil)
 			require.NoError(t, w.client.Delete(t.Context(), g.group))
 			w.leaveUnstartedMemberSource(t.Context(), g.contents[0])
 			_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]

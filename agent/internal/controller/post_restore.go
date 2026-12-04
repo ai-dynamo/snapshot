@@ -104,6 +104,31 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 	return op.notifyPostRestoreTarget(ctx, op.postRestoreTarget())
 }
 
+// runGroupPostRestore runs the released member's action within the attempt's
+// deadline. On agent shutdown, the next agent resumes the action.
+func (op *restoreOperation) runGroupPostRestore(ctx, postCtx context.Context, member *restoreMember) error {
+	if op.postRestore == nil {
+		return nil
+	}
+	if err := op.groupPostRestoreAction(postCtx, member); err != nil {
+		return op.failGroupPostRestore(ctx, err)
+	}
+	return nil
+}
+
+// groupPostRestoreAction converts an action panic to the same error as an
+// action failure. Cleanup runs outside this recovery boundary.
+func (op *restoreOperation) groupPostRestoreAction(ctx context.Context, member *restoreMember) (err error) {
+	defer recoverPanic(op.log, "group post-restore action", func(cause error) {
+		err = postRestoreStepError(executor.StepPostRestore, cause)
+	}, "destination", op.destination)
+	if err := ctx.Err(); err != nil {
+		return postRestoreStepError(executor.StepPostRestore,
+			fmt.Errorf("the post-restore action for PodGroupRestore %s could not start: %w", member.restore.Name, err))
+	}
+	return op.notifyGroupPostRestore(ctx, member)
+}
+
 // notifyGroupPostRestore checks the claimed container and its pinned IP at each HTTP attempt.
 // HTTP addresses a Pod IP, so it still cannot bind delivery to a container.
 func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, member *restoreMember) error {
@@ -175,7 +200,7 @@ func retryNotify(
 			log.Info("Post-restore action succeeded", "attempts", n)
 			return nil
 		}
-		if postRestoreDestinationChanged(err) {
+		if restoreDestinationChanged(err) {
 			return err
 		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
@@ -199,7 +224,7 @@ func (op *restoreOperation) failPostRestore(ctx context.Context, err error) erro
 	return op.failRestore(ctx, err)
 }
 
-func postRestoreDestinationChanged(err error) bool {
+func restoreDestinationChanged(err error) bool {
 	return errors.Is(err, targetstatus.ErrReplaced) || errors.Is(err, targetstatus.ErrContainerChanged) ||
 		errors.Is(err, targetstatus.ErrPodIPChanged)
 }
@@ -210,7 +235,7 @@ func (op *restoreOperation) failGroupPostRestore(ctx context.Context, err error)
 	if ctx.Err() != nil {
 		return op.failPostRestore(ctx, err)
 	}
-	if postRestoreDestinationChanged(err) {
+	if restoreDestinationChanged(err) {
 		return err
 	}
 	if stopErr := op.controller.stopContainer(ctx, op.containerID); stopErr != nil {

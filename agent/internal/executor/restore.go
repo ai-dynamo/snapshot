@@ -44,6 +44,9 @@ var ErrRestoreContainerChanged = errors.New("the pinned restore container change
 // placeholder process and is not something a unit test can satisfy.
 var execNSRestoreFunc = execNSRestore
 
+// writeRestoreFailureMarker writes into the verified Pod's control volume.
+var writeRestoreFailureMarker = snapshotruntime.WritePodControlSentinel
+
 // validateRestoredProcessFunc is overridden in tests: validateRestoredProcess
 // stats the restored process through /host/proc, which only exists on a real node.
 var validateRestoredProcessFunc = validateRestoredProcess
@@ -161,14 +164,9 @@ type RestoreRequest struct {
 	WithoutProxy bool
 }
 
-// RestoreResult identifies the processes a successful restore leaves behind.
+// RestoreResult identifies the restored process.
 type RestoreResult struct {
-	// PlaceholderHostPID is the placeholder container's host PID, so callers
-	// can reach into the container's mount namespace (e.g. to write sentinels
-	// under /snapshot-control) without re-resolving via the runtime.
-	PlaceholderHostPID int
-	// RestoredPID is the restored process, relative to the container's PID
-	// namespace.
+	// RestoredPID is relative to the destination container's PID namespace.
 	RestoredPID int
 }
 
@@ -314,10 +312,18 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	}
 
 	var gpuContext *pagebroker.GpuContext
+	var destinationPodUID string
 	if usePageBrokerGPU {
 		gpuContext, err = pagebroker.NewGPUContext(manifest.CUDA.PIDs, snap.TargetGPUUUIDs, snap.CUDADeviceMap)
 		if err != nil {
 			return RestoreResult{}, failStep(StepBuildGPUContext, err)
+		}
+		// Retain the verified UID before the restore changes the container.
+		// The failure marker must reach this Pod even if the container exits.
+		destinationPodUID, err = rt.ResolveContainerPodUID(ctx, req.ContainerID)
+		if err != nil {
+			return RestoreResult{}, failStep(StepInspectPlaceholder,
+				fmt.Errorf("resolve the destination's node Pod UID: %w", err))
 		}
 	}
 	// groupDuration is the time spent in the pod group's admission and
@@ -410,7 +416,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if usePageBrokerGPU {
 			// Abort may stop the placeholder before the controller can write its
 			// failure marker. Preserve the one-restore-per-pod contract first.
-			if markerErr := snapshotruntime.WriteControlSentinel(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
+			if markerErr := writeRestoreFailureMarker(destinationPodUID, req.DestinationContainerName, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
 				log.Error(markerErr, "Failed to write restore-failed sentinel")
 			}
 			terminateFailedRestore = func(stopCtx context.Context) error {
@@ -509,7 +515,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		"placeholder_host_pid", snap.PlaceholderPID,
 	)
 
-	return RestoreResult{PlaceholderHostPID: snap.PlaceholderPID, RestoredPID: result.RestoredPID}, nil
+	return RestoreResult{RestoredPID: result.RestoredPID}, nil
 }
 
 // prepareRestoreSource starts the PageBroker transaction that stages (or, for legacy

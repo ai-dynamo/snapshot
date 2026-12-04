@@ -12,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/go-logr/logr"
 	"github.com/prometheus/procfs"
 	"golang.org/x/sys/unix"
 
@@ -492,17 +491,4 @@ func ParseProcExitCode(statLine string) (syscall.WaitStatus, error) {
 		return 0, err
 	}
 	return syscall.WaitStatus(raw), nil
-}
-
-// SendSignalToPID sends a signal to a host-visible PID via syscall.Kill.
-func SendSignalToPID(log logr.Logger, pid int, sig syscall.Signal, reason string) error {
-	signalID := int(sig)
-	if pid <= 0 {
-		return fmt.Errorf("invalid PID %d for signal %d", pid, signalID)
-	}
-	if err := syscall.Kill(pid, sig); err != nil {
-		return fmt.Errorf("failed to signal PID %d with signal %d (%s): %w", pid, signalID, reason, err)
-	}
-	log.Info("Signaled runtime process", "pid", pid, "signal", signalID, "reason", reason)
-	return nil
 }

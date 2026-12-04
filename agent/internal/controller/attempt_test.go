@@ -8,7 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"syscall"
+
 	"testing"
 	"time"
 
@@ -321,7 +321,7 @@ func TestRunCheckpointLeavesASourceItNeverSuspendedAlone(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	w.config.Checkpoint.DefaultRetryLimit = ptr.To(0)
 	signalled := 0
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+	w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error {
 		signalled++
 		return nil
 	}
@@ -602,6 +602,8 @@ func TestRunCheckpointEndsASourceRevivedForARetryThatDidNotCome(t *testing.T) {
 	content := makeWorkOrder("content-a", "node-a", "a")
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
+	pod := makeSourcePod()
+	stopped := recordContainerStops(w, 0)
 	retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
 
 	attempts := 0
@@ -611,14 +613,17 @@ func TestRunCheckpointEndsASourceRevivedForARetryThatDidNotCome(t *testing.T) {
 			// Suspended the workload, so recovery revives it for the retry.
 			return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
 		}
-		// Refused before anything was suspended, with the budget now spent.
+		// The retry fails before it suspends anything. The Pod reports a
+		// new container by the time recovery ends the original capture.
+		pod.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
 		return nil, retryable
 	}
 
-	require.NoError(t, w.runCheckpoint(context.Background(), content, makeSourcePod(),
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod,
 		"main", "cid", os.Getpid(), false, string(content.UID), t.TempDir()))
 
 	require.Equal(t, 2, attempts)
+	require.Equal(t, []string{"cid"}, stopped())
 	cs := w.clientset.(*fake.Clientset)
 	assert.True(t, sawEventReason(cs, reasonSourcePodResumed), "the first failure revived the source")
 	assert.True(t, sawEventReason(cs, reasonSourcePodTerminated),
@@ -646,19 +651,15 @@ func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
 			w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
 			attempts := 0
 			retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
-			w.checkpointFn = func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
-				return w.executorCheckpoint(ctx, params, func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error) {
-					attempts++
-					if attempts == 1 {
-						return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
-					}
-					return nil, tc.commitErr
-				})
+			w.checkpointFn = w.executorCheckpoint
+			w.executeCheckpointFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error) {
+				attempts++
+				if attempts == 1 {
+					return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
+				}
+				return nil, tc.commitErr
 			}
-			w.sendSignalFn = func(_ logr.Logger, _ int, signal syscall.Signal, _ string) error {
-				assert.NotEqual(t, syscall.SIGKILL, signal, "never signal the ended source's PID")
-				return nil
-			}
+			stopped := recordContainerStops(w, 0)
 			path := filepath.Join(t.TempDir(), "missing-artifact")
 
 			require.NoError(t, w.runCheckpoint(t.Context(), content, makeSourcePod(),
@@ -668,6 +669,7 @@ func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
 			cs := w.clientset.(*fake.Clientset)
 			assert.True(t, sawEventReason(cs, reasonSourcePodResumed))
 			assert.False(t, sawEventReason(cs, reasonSourcePodTerminated))
+			assert.Empty(t, stopped(), "the ended source needs no CRI stop")
 			failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 			require.NotNil(t, failed)
 			assert.Contains(t, failed.Message, tc.message)

@@ -11,7 +11,6 @@ import (
 	"maps"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -385,11 +384,11 @@ func (w *NodeController) runCheckpoint(
 		if attempt.sourceEnded {
 			sourceLive = false
 		} else if attempt.suspendedSource {
-			retryWillFollow = w.recoverSourceAfterFailedDump(ctx, logger, pod, containerPID, attempt.suspended, wantRetry)
+			retryWillFollow = w.recoverSourceAfterFailedDump(ctx, logger, pod, containerID, containerPID, attempt.suspended, wantRetry)
 			sourceLive = retryWillFollow
 		}
 		if !retryWillFollow {
-			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			w.endSource(ctx, logger, pod, containerID, sourceLive)
 			return w.failCheckpoint(ctx, logger, content, pod,
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
@@ -403,7 +402,7 @@ func (w *NodeController) runCheckpoint(
 		// cases are ready, select picks at random. Time ran out, so that is the
 		// reason. The last attempt's would point at the wrong cause.
 		if captureCtx.Err() != nil {
-			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			w.endSource(ctx, logger, pod, containerID, sourceLive)
 			return w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointTimeout,
 				fmt.Errorf("deadline passed before retry %d of %d could start; last attempt: %w",
 					spent+1, budget, err))
@@ -447,12 +446,14 @@ func settleAttempt(failure captureFailure, err error) failedAttempt {
 // attempt is coming. It is the call recovery itself makes when it decides not to
 // revive, so an owner sees the same SourcePodTerminated whichever path got here.
 func (w *NodeController) endSource(
-	ctx context.Context, logger logr.Logger, pod *corev1.Pod, containerPID int, live bool,
+	ctx context.Context, logger logr.Logger, pod *corev1.Pod, containerID string, live bool,
 ) {
 	if !live {
 		return
 	}
-	w.recoverSourceAfterFailedDump(ctx, logger, pod, containerPID, executor.SuspendedSource{}, false)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceRecoveryTimeout)
+	defer cancel()
+	w.stopFailedSource(ctx, logger, pod, containerID, "no further attempt will be made")
 }
 
 // recordedCause names the retries a failure outlived, so the recorded message
@@ -646,7 +647,7 @@ func (w *NodeController) failCheckpointOnContainerExit(
 	if member != nil {
 		err = w.failBeforeJoin(ctx, content, pod, member, "CheckpointContainerFailed", errors.New(message))
 	} else {
-		w.killRunningContainers(ctx, logger, pod, fmt.Sprintf("checkpoint container %s failed", failed.Name))
+		w.stopRunningContainers(ctx, logger, pod)
 		err = w.setSnapshotContentFailed(ctx, content, "CheckpointContainerFailed", errors.New(message))
 	}
 	if err != nil {
@@ -682,24 +683,16 @@ func preflightCuInterpose(pod *corev1.Pod, target string) (bool, error) {
 	return false, fmt.Errorf("cuinterpose target container %q not found", target)
 }
 
-// killRunningContainers SIGKILLs every still-running container in the pod, resolving each
-// container's host PID through the node runtime. Best-effort: resolution and signal errors are
-// logged and skipped so one stuck container does not block terminating the rest.
-func (w *NodeController) killRunningContainers(ctx context.Context, logger logr.Logger, pod *corev1.Pod, reason string) {
+// stopRunningContainers stops the running container IDs observed for the
+// source Pod. A replacement has a different ID. A failed stop is logged so
+// the sweep can still stop the other siblings.
+func (w *NodeController) stopRunningContainers(ctx context.Context, logger logr.Logger, pod *corev1.Pod) {
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Running == nil || cs.ContainerID == "" {
 			continue
 		}
-		containerID := snapshotruntime.StripCRIScheme(cs.ContainerID)
-		resolveCtx, cancel := context.WithTimeout(ctx, containerResolveAttemptTimeout)
-		pid, _, err := w.runtime.ResolveContainer(resolveCtx, containerID)
-		cancel()
-		if err != nil {
-			logger.Error(err, "Failed to resolve running checkpoint container", "container", cs.Name)
-			continue
-		}
-		if err := snapshotruntime.SendSignalToPID(logger, pid, syscall.SIGKILL, reason); err != nil {
-			logger.Error(err, "Failed to signal running checkpoint container", "container", cs.Name)
+		if err := w.stopContainer(ctx, cs.ContainerID); err != nil {
+			logger.Error(err, "Failed to stop running checkpoint container", "container", cs.Name)
 		}
 	}
 }
@@ -895,9 +888,7 @@ var errCheckpointArtifactVerification = errors.New("cannot verify the completed 
 //
 // When params.StoreID is set, PageBroker's descriptor is the proof of
 // success, so the filesystem verification below does not run.
-func (w *NodeController) executorCheckpoint(ctx context.Context, params CheckpointParams,
-	execute func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error),
-) (*pagebroker.PublishedArtifact, error) {
+func (w *NodeController) executorCheckpoint(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 	log := logr.FromContextOrDiscard(ctx)
 
 	req := executor.CheckpointRequest{
@@ -922,7 +913,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.
-	artifact, err := execute(ctx, w.runtime, log, req, w.config)
+	artifact, err := w.executeCheckpointFn(ctx, w.runtime, log, req, w.config)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: %w", err)
 	}
@@ -943,19 +934,6 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 	}
 
 	return nil, nil
-}
-
-// killCheckpointProcess SIGKILLs the CUDA-locked process so it does not hang after a failed dump.
-// ESRCH (already exited) is success. Any other signal error is returned so callers can fail closed.
-func (w *NodeController) killCheckpointProcess(log logr.Logger, pid int, reason string) error {
-	if err := w.sendSignalFn(log, pid, syscall.SIGKILL, reason); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		log.Error(err, "Failed to signal checkpoint process", "reason", reason)
-		return err
-	}
-	return nil
 }
 
 // isContentTerminal reports whether the work order already has a terminal condition.

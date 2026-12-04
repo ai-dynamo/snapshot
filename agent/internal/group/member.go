@@ -187,11 +187,14 @@ func (m *Member) Barrier(ctx context.Context, name string) error {
 	return nil
 }
 
+// failureReportTimeout bounds reporting a member's failure to the coordinator.
+const failureReportTimeout = 30 * time.Second
+
 // FailAttempt fails the attempt and closes its connection, even when the
 // member's own context was cancelled. The coordinator has up to 30 seconds
 // to accept this member's report or publish the attempt's end.
 func (m *Member) FailAttempt(ctx context.Context, log logr.Logger) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureReportTimeout)
 	defer cancel()
 	if err := m.Fail(ctx); err != nil {
 		log.Error(err, "Failed to fail the pod group's attempt", "attempt", m.Attempt())

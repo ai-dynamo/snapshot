@@ -645,7 +645,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 		{
 			name:      "the peer arrives late",
 			wantSteps: []string{"unmount staging", "validate", "the peer arrives at release", "unmount bundle"},
-			want:      RestoreResult{PlaceholderHostPID: 123, RestoredPID: 4242},
+			want:      RestoreResult{RestoredPID: 4242},
 		},
 		{
 			name:      "the peer fails instead of arriving",

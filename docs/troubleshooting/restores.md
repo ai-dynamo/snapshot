@@ -57,7 +57,7 @@ message of `nvidia.com/Restored` for a reason of the member's own:
 | Reason | Cause | What to do |
 | --- | --- | --- |
 | `PodIPChanged` | The Pod, its destination container, or its IP is not the one the operator pinned, for example after a container restart | Retire the replica and create new restore Pods |
-| `CoordinatorUnreachable` | The join ended early. The group resource may have been deleted or replaced, its configuration may be invalid, or the session may not contain the member | Check the group resource and the agent log for the member's join error |
+| `CoordinatorUnreachable` | The join ended early. The coordinator configuration may be invalid, or the session may not accept the member | Check the group resource and the agent log for the member's join error |
 | `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
 
 The agent ends the failed attempt's claimed destinations that have yet to
