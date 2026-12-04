@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -126,7 +127,13 @@ func openPodControlDir(podsDir, podUID, containerName string) (*os.File, error) 
 // WriteFileInDir writes name in dir: write fills a new file under a random
 // name, which is then renamed over name. Readers never see a partial file, and
 // the rename replaces whatever name was, without following it.
-func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) (retErr error) {
+func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) error {
+	return writeFileInDir(dir, name, perm, -1, -1, write)
+}
+
+// writeFileInDir is WriteFileInDir, and gives the file to uid and gid before
+// it gets its name. -1 keeps the agent's own.
+func writeFileInDir(dir *os.File, name string, perm os.FileMode, uid, gid int, write func(io.Writer) error) (retErr error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
 		return fmt.Errorf("invalid file name %q", name)
 	}
@@ -159,6 +166,12 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 		_ = f.Close()
 		return err
 	}
+	if uid >= 0 || gid >= 0 {
+		if err := f.Chown(uid, gid); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -166,6 +179,37 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 		return fmt.Errorf("rename %s to %s in %s: %w", tmp, name, dir.Name(), err)
 	}
 	return nil
+}
+
+// WriteRestoreEnvironment writes podcontract.RestoreEnvironmentFile into the
+// snapshot-control volume of the container that hostPID runs in. It holds
+// process's environment, and only process's user can read it: the environment
+// can hold Secret values. process is the container's process in its runtime
+// spec. The container must run in the node's user namespace, where the spec's
+// user is the node's: the restore's inspect gate refuses any other.
+func WriteRestoreEnvironment(hostPID int, process *specs.Process) error {
+	return writeRestoreEnvironment(HostProcPath, hostPID, process)
+}
+
+func writeRestoreEnvironment(procRoot string, hostPID int, process *specs.Process) error {
+	if process == nil {
+		return errors.New("the container's runtime spec has no process")
+	}
+	dir, err := openContainerControlDir(procRoot, hostPID)
+	if err != nil {
+		return fmt.Errorf("%s: %w", podcontract.RestoreEnvironmentFile, err)
+	}
+	defer dir.Close()
+	// The format of /proc/<pid>/environ.
+	var environ []byte
+	for _, entry := range process.Env {
+		environ = append(append(environ, entry...), 0)
+	}
+	return writeFileInDir(dir, podcontract.RestoreEnvironmentFile, 0o600,
+		int(process.User.UID), int(process.User.GID), func(w io.Writer) error {
+			_, err := w.Write(environ)
+			return err
+		})
 }
 
 // WritePodControlSentinel writes a sentinel into OpenPodControlDir.

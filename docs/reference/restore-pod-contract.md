@@ -69,7 +69,8 @@ metadata:
 spec:
   volumes:
     - name: snapshot-control
-      emptyDir: {}
+      emptyDir:
+        medium: Memory
   containers:
     - name: engine-0
       image: worker:latest
@@ -124,6 +125,16 @@ required part of the minimum contract so every Snapshot-managed workload and
 tool can discover the control directory without hard-coding its location. The
 builder also injects the deprecated `DYN_SNAPSHOT_CONTROL_DIR` alias during
 the migration window; hand-authored Pods may omit the alias.
+
+The builder creates the control volume with `medium: Memory`, because
+[`restore-environment`](workload-contract.md#the-restore-pods-environment) can
+hold Secret values. Set it on a control volume that you write yourself. Without
+it, the agent emits a `ControlVolumeOnDisk` warning event on the Pod. On a node
+with swap, a memory-backed volume stays out of swap only on kernels that
+support it, as described in
+[Security For Linux Nodes](https://kubernetes.io/docs/concepts/security/linux-security/).
+The restore proxy binary in the volume, about 10 MB per destination container,
+counts against the agent's memory limit.
 
 The `restore-complete` startup probe shown above is optional workload lifecycle
 policy, except on a group target (see

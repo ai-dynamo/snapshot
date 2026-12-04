@@ -42,6 +42,10 @@ var execNSRestoreFunc = execNSRestore
 // stats the restored process through /host/proc, which only exists on a real node.
 var validateRestoredProcessFunc = validateRestoredProcess
 
+// writeRestoreEnvironmentFunc is overridden in tests: it writes through
+// /host/proc, which only exists on a real node.
+var writeRestoreEnvironmentFunc = snapshotruntime.WriteRestoreEnvironment
+
 // hostProcPath is overridden in tests: GPU listing reads the host's driver
 // procfs, which only exists on a real node.
 var hostProcPath = snapshotruntime.HostProcPath
@@ -294,6 +298,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if err != nil {
 			return RestoreResult{}, failStep(StepBuildGPUContext, err)
 		}
+	}
+
+	// The first change to the destination, and before CRIU, so the file is
+	// there before the restored process runs.
+	if err := writeRestoreEnvironmentFunc(snap.PlaceholderPID, snap.Process); err != nil {
+		return RestoreResult{}, failStep(StepWriteRestoreEnv, err)
 	}
 
 	bundleMount, err := mounts.MountBundle(ctx, snap.PlaceholderPID)
@@ -634,6 +644,9 @@ func inspectRestore(
 	if err := refuseUnlabeledRestore(manifest, lsmProfile); err != nil {
 		return nil, 0, err
 	}
+	if err := refuseUserNamespaceRestore(ociSpec); err != nil {
+		return nil, 0, err
+	}
 
 	var (
 		targetGPUs       compat.GPUInfo
@@ -683,6 +696,10 @@ func inspectRestore(
 		return nil, 0, fmt.Errorf("source and target GPU counts differ")
 	}
 
+	var process *specs.Process
+	if ociSpec != nil {
+		process = ociSpec.Process
+	}
 	return &types.RestoreContainerSnapshot{
 		TargetGPUUUIDs:  targetGPUUUIDs,
 		PlaceholderPID:  placeholderPID,
@@ -692,6 +709,7 @@ func inspectRestore(
 		LSMMountContext: mountLabelFromSpec(ociSpec),
 		CUDADeviceMap:   cudaDeviceMap,
 		GPUMountAliases: gpuMountAliases,
+		Process:         process,
 	}, discoverDuration + deviceMapDuration, nil
 }
 

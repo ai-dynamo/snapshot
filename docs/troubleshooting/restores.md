@@ -103,6 +103,11 @@ labels. Re-checkpoint with an agent that records them. On an SELinux node, an
 agent that logged `Failed to make SELinux visible to CRIU` at startup records
 no labels either. Fix that error before you re-checkpoint.
 
+A placeholder with a user namespace of its own, as with `hostUsers: false`, is
+also refused (check `user-namespace`). Snapshot supports the node's user
+namespace only. Remove `hostUsers: false` from the restore Pod and create it
+again.
+
 **Likely causes:**
 
 - The placeholder container exited or restarted before the agent reached it
@@ -147,6 +152,27 @@ A checkpoint reports the same step when the agent builds the context from the
 source container's CUDA processes and GPUs. Check that the source pod still
 holds its GPU allocation and that its CUDA processes are running; a process
 that exited between the checkpoint request and the dump leaves nothing to map.
+
+### writing the restore environment
+
+Before it changes the destination container, the agent writes the container's
+environment, from the container's runtime spec, to `restore-environment` in the
+container's control directory. It gives the file to the user the container's
+process starts as.
+
+**Likely causes:**
+
+- The placeholder container exited or restarted before the agent reached it
+- The destination container does not mount the `snapshot-control` volume at
+  `/snapshot-control`
+
+Check the container's mounts and the agent's error, then fix the restore Pod
+and create it again:
+
+```bash
+kubectl describe pod <restore-pod> -n <ns>
+kubectl logs $agent -n <snapshot-ns> -c agent | grep "writing the restore environment"
+```
 
 ### mounting agent bundle into placeholder
 

@@ -12,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
@@ -137,6 +138,54 @@ func TestRefuseUnlabeledRestore(t *testing.T) {
 			}
 			if err.Error() != tc.want {
 				t.Fatalf("refuseUnlabeledRestore() = %q, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefuseUserNamespaceRestore(t *testing.T) {
+	const want = "restore refused as incompatible: user-namespace: source node user namespace, target own user namespace"
+	tests := []struct {
+		name  string
+		linux *specs.Linux
+		want  string
+	}{
+		{
+			name: "the node's user namespace is admitted",
+			linux: &specs.Linux{Namespaces: []specs.LinuxNamespace{
+				{Type: specs.PIDNamespace}, {Type: specs.MountNamespace},
+			}},
+		},
+		{name: "a spec without a Linux section is admitted"},
+		{
+			// A container joins its Pod's user namespace by path.
+			name: "a user namespace is refused",
+			linux: &specs.Linux{Namespaces: []specs.LinuxNamespace{
+				{Type: specs.PIDNamespace}, {Type: specs.UserNamespace, Path: "/proc/42/ns/user"},
+			}},
+			want: want,
+		},
+		{
+			name:  "ID mappings are refused",
+			linux: &specs.Linux{UIDMappings: []specs.LinuxIDMapping{{ContainerID: 0, HostID: 65536, Size: 65536}}},
+			want:  want,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := refuseUserNamespaceRestore(&specs.Spec{Linux: tc.linux})
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("refuseUserNamespaceRestore() = %v, want nil", err)
+				}
+				return
+			}
+			var incompatible *compat.IncompatibleError
+			if !errors.As(err, &incompatible) || incompatible.Gate != compat.GateInspect {
+				t.Fatalf("refuseUserNamespaceRestore() = %v, want an inspect gate refusal", err)
+			}
+			if err.Error() != tc.want {
+				t.Fatalf("refuseUserNamespaceRestore() = %q, want %q", err, tc.want)
 			}
 		})
 	}
