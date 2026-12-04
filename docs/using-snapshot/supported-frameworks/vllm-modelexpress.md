@@ -18,6 +18,10 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 [Choose Your Recipe](../README.md#choose-your-recipe) with the
 `vllm-modelexpress` row. Run the commands from `docs/using-snapshot`.
 
+The recipe needs GPU nodes with RDMA devices that Pods can request. Without
+RDMA, ModelExpress cannot copy the weights between replicas. See
+[Check the RDMA Resource](#check-the-rdma-resource).
+
 > [!NOTE]
 > This example is validated on Snapshot v0.3.0, ModelExpress 0.8.0, and the vLLM
 > nightly image of commit `94e09ea`. vLLM 0.34.0 and older releases do not have
@@ -35,7 +39,7 @@ the files in `vllm/`.
 |------|--------|
 | `Dockerfile` | Adds the ModelExpress client to a vLLM nightly image. |
 | `app.py` | Before the checkpoint, calls `sleep(level=2)`. After the restore, reloads the weights. See the next two sections. |
-| `capture/qwen3-0.6b.yaml`, `capture/qwen3-0.6b-snapshotjob.yaml` | Set `load_format` to `modelexpress`, set `MX_SERVER_ADDRESS` and `UCX_TLS`, and request the RDMA devices. |
+| `capture/qwen3-0.6b.yaml`, `capture/qwen3-0.6b-snapshotjob.yaml` | Set `load_format` to `modelexpress`, and set `MX_SERVER_ADDRESS` and `UCX_TLS`. |
 | `restore/1-gpu.yaml` | Requests the RDMA devices. |
 
 ### Before the Checkpoint
@@ -64,11 +68,20 @@ client:
 A restored process keeps the environment of the source Pod. The capture
 manifests set these variables, and the restore profile does not.
 
-### Pod Requirements
+## Check the RDMA Resource
 
-The capture manifests and the restore profile request the RDMA devices of the
-node as `rdma/shared_ib`. If your cluster uses another resource name, change it
-in the three manifests.
+The restore profile requests the RDMA devices of the node as `rdma/shared_ib`.
+The capture manifests do not need them. List the resources of a GPU node to
+find the name on your cluster:
+
+```bash
+kubectl get nodes --selector nvidia.com/gpu.present=true \
+  --output jsonpath='{.items[0].status.allocatable}'
+```
+
+Look for a resource with `rdma` in its name. If it is not `rdma/shared_ib`,
+change it in `vllm-modelexpress/restore/1-gpu.yaml`. If there are several, ask
+your cluster administrator which one to use.
 
 ## Install the ModelExpress Server
 

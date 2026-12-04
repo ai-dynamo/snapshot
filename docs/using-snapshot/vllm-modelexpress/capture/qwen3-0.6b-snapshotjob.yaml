@@ -71,8 +71,6 @@ spec:
           resources:
             limits:
               nvidia.com/gpu: "1"
-              # The RDMA devices. Use your cluster's RDMA resource name.
-              rdma/shared_ib: "1"
           volumeMounts:
             - name: model-cache
               mountPath: /hf-cache

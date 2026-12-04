@@ -81,8 +81,6 @@ spec:
           resources:
             limits:
               nvidia.com/gpu: "1"
-              # The RDMA devices. Use your cluster's RDMA resource name.
-              rdma/shared_ib: "1"
           readinessProbe:
             exec:
               command:
