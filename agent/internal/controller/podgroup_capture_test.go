@@ -375,6 +375,8 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, funcs)
 
+	stopped := recordContainerStops(w, 0)
+
 	captureBoth(t, w, g)
 
 	worker := getContent(t, w, "content-worker")
@@ -388,15 +390,67 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	assert.Equal(t, session.ReasonMemberFailed, condition(leader, snapshotv1alpha1.PodSnapshotConditionFailed).Reason,
 		"the leader reports the attempt's reason")
 	assert.NotContains(t, executor.steps(), "leader dumped")
+	assert.Empty(t, k.list())
 	// The leader may learn that the attempt failed before its admitted barrier
 	// returns, and then never start. Both outcomes are legitimate; only a
 	// member that started has its source terminated.
 	if condition(leader, snapshotv1alpha1.PodSnapshotConditionStarted) != nil {
-		assert.Equal(t, []int{7}, k.list(), "only the member that started has its source terminated")
+		assert.Equal(t, []string{leader.Status.StartedContainerID}, stopped(), "only the member that started has its source terminated")
 	} else {
-		assert.Empty(t, k.list(), "no member started, so no source is touched")
+		assert.Empty(t, stopped(), "no member started, so no source is touched")
 		assert.NotContains(t, getPod(t, w, "inference", "worker-0").Labels, snapshotv1alpha1.CaptureEligibleLabel,
 			"a leader that never started is left as found")
+	}
+}
+
+func TestGroupCheckpointFailureStopsTheRecordedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		failStops        int
+		wantEvent        string
+		cancelAfterStart bool
+	}{
+		{name: "stopped", wantEvent: reasonSourcePodTerminated},
+		{name: "stop fails", failStops: containerStopAttempts, wantEvent: reasonSourcePodTerminationFailed},
+		{name: "agent stopping", cancelAfterStart: true, wantEvent: reasonSourcePodTerminated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(within(t))
+			defer cancel()
+			g := newCaptureGroup()
+			srv := ensureSession(t, captureGroupUID, captureMemberIDs)
+			w, k := groupCaptureController(t, srv, g, func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				if err := params.RecordMemberStarted(ctx); err != nil {
+					return nil, err
+				}
+				if tc.cancelAfterStart {
+					cancel()
+				}
+				return nil, errors.New("dump failed")
+			}, nil)
+			stopped := recordContainerStops(w, tc.failStops)
+
+			err := w.reconcileCapture(ctx, g.contents[0].Name)
+
+			content := getContent(t, w, g.contents[0].Name)
+			if tc.cancelAfterStart && err != nil {
+				assert.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NoError(t, err)
+				assert.True(t, isContentFailed(content))
+			}
+			require.NotEmpty(t, content.Status.StartedContainerID)
+			require.Len(t, stopped(), max(1, tc.failStops))
+			for _, id := range stopped() {
+				assert.Equal(t, content.Status.StartedContainerID, id)
+			}
+			assert.Empty(t, k.list())
+			events := eventsForReason(w.clientset.(*k8sfake.Clientset), tc.wantEvent)
+			require.Len(t, events, 1)
+			if tc.failStops > 0 {
+				assert.Contains(t, events[0].Message, "may still be suspended")
+			}
+		})
 	}
 }
 
@@ -406,6 +460,8 @@ func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 	var w *NodeController
 	executor := &memberCheckpoint{w: func() *NodeController { return w }, panics: map[string]bool{"leader": true}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+
+	stopped := recordContainerStops(w, 0)
 
 	captureBoth(t, w, g)
 
@@ -421,11 +477,12 @@ func TestGroupCheckpointThatPanicsAfterItStartedFailsTheMember(t *testing.T) {
 		"the attempt fails for the peer")
 	// The worker may learn that the attempt failed before its admitted
 	// barrier returns. Each member that started has its source terminated.
-	terminated := []int{7}
+	terminated := []string{leader.Status.StartedContainerID}
 	if condition(worker, snapshotv1alpha1.PodSnapshotConditionStarted) != nil {
-		terminated = append(terminated, 8)
+		terminated = append(terminated, worker.Status.StartedContainerID)
 	}
-	assert.ElementsMatch(t, terminated, k.list())
+	assert.ElementsMatch(t, terminated, stopped())
+	assert.Empty(t, k.list())
 }
 
 func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testing.T) {
@@ -434,6 +491,8 @@ func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testin
 	var w *NodeController
 	executor := &memberCheckpoint{w: func() *NodeController { return w }, panicsBeforeStart: map[string]bool{"leader": true}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
+
+	stopped := recordContainerStops(w, 0)
 
 	captureBoth(t, w, g)
 
@@ -446,6 +505,7 @@ func TestGroupCheckpointThatPanicsBeforeItStartedLeavesEveryPodAsFound(t *testin
 		assert.Nil(t, condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionStarted))
 		assert.NotContains(t, getPod(t, w, "inference", g.pods[i].Name).Labels, snapshotv1alpha1.CaptureEligibleLabel)
 	}
+	assert.Empty(t, stopped())
 	assert.Empty(t, k.list(), "a member that never started has its source left as found")
 }
 
@@ -500,6 +560,8 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 	executor := &memberCheckpoint{w: func() *NodeController { return w }, refuse: map[string]bool{"worker": true}}
 	w, k := groupCaptureController(t, srv, g, executor.fn, nil)
 
+	stopped := recordContainerStops(w, 0)
+
 	captureBoth(t, w, g)
 
 	assert.Equal(t, reasonCheckpointFailed,
@@ -510,6 +572,7 @@ func TestGroupCheckpointRefusedBeforeItCommitsLeavesEveryPodAsFound(t *testing.T
 		assert.Nil(t, condition(getContent(t, w, content.Name), snapshotv1alpha1.PodSnapshotConditionStarted))
 		assert.NotContains(t, getPod(t, w, "inference", g.pods[i].Name).Labels, snapshotv1alpha1.CaptureEligibleLabel)
 	}
+	assert.Empty(t, stopped())
 	assert.Empty(t, k.list(), "no source is touched")
 }
 

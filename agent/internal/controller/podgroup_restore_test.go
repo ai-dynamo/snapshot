@@ -2347,15 +2347,22 @@ func TestGroupRestoreRecoveryNeverSkipsARequiredNotification(t *testing.T) {
 
 // recordContainerStops records the IDs sent to CRI and fails the first attempts.
 func recordContainerStops(w *NodeController, failAttempts int) func() []string {
+	var mu sync.Mutex
 	var ids []string
 	w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+		mu.Lock()
+		defer mu.Unlock()
 		ids = append(ids, id)
 		if len(ids) <= failAttempts {
 			return errors.New("CRI stop failed")
 		}
 		return nil
 	}
-	return func() []string { return ids }
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), ids...)
+	}
 }
 
 func TestRecoveredGroupHTTPActionChecksThePinnedDestination(t *testing.T) {

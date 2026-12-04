@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -19,7 +18,6 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -283,11 +281,10 @@ func (w *NodeController) runGroupCheckpoint(
 	}
 	logger.Info("Joined the pod group's attempt", "rank", g.Rank())
 
-	var recorded atomic.Bool
 	// As restoreGroupMember does: without this, a member that panicked keeps
 	// its session open and a source that started suspended.
 	defer recoverPanic(logger, "group checkpoint", func(cause error) {
-		retErr = w.failGroupCheckpointAfterPanic(ctx, logger, content, pod, g, recorded.Load(), containerPID, cause)
+		retErr = w.failGroupCheckpointAfterPanic(ctx, logger, content, pod, g, cause)
 	})
 	storeID := ""
 	if content.Spec.Storage != nil {
@@ -312,11 +309,7 @@ func (w *NodeController) runGroupCheckpoint(
 		},
 		Group: g,
 		RecordMemberStarted: func(ctx context.Context) error {
-			if err := w.recordCaptureStarted(ctx, content, runtimeContainerID); err != nil {
-				return err
-			}
-			recorded.Store(true)
-			return nil
+			return w.recordCaptureStarted(ctx, content, runtimeContainerID)
 		},
 	})
 	if err == nil {
@@ -329,29 +322,36 @@ func (w *NodeController) runGroupCheckpoint(
 		return w.failInterruptedCapture(ctx, content, pod)
 	}
 	failure, err := w.refineFullStaging(ctx, classifyCaptureFailure(err), err, containerPID)
-	attempt := settleAttempt(failure, err)
-	reason := attempt.failure.reason
+	reason := failure.reason
 	if ended := attemptEndReason(err, member.deadline, w.nowFn()); ended != "" {
 		reason = ended
 	}
-	return w.endFailedMember(ctx, logger, content, pod, g, containerPID,
-		recorded.Load() || attempt.suspendedSource, attempt.suspended, reason, err)
+	return w.endFailedMember(ctx, logger, content, pod, g, reason, err)
 }
 
 // endFailedMember ends a member whose capture failed after it joined its
 // attempt. It fails the attempt, which closes the session. It terminates the
-// source of a member that started, or that the failure left suspended, and
-// leaves any other source as found. Then it records the failure, with reason,
-// on the content.
+// container recorded when the member started and leaves any other source
+// as found. Then it records the failure on the content.
 func (w *NodeController) endFailedMember(
 	ctx context.Context, logger logr.Logger, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod,
-	g *group.Member, containerPID int, terminate bool, suspended executor.SuspendedSource, reason string, cause error,
+	g *group.Member, reason string, cause error,
 ) error {
 	failAttempt(ctx, logger, g)
-	if terminate {
-		w.recoverSourceAfterFailedDump(ctx, logger, pod, containerPID, suspended, false)
-	} else {
+	if !contentStarted(content) {
 		w.leaveSourceAsFound(ctx, pod)
+	} else if id := content.Status.StartedContainerID; id != "" {
+		// Finish recovering a suspended source even if the agent is stopping.
+		recoveryCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceRecoveryTimeout)
+		defer cancel()
+		if err := w.stopContainer(recoveryCtx, id); err != nil {
+			logger.Error(err, "Failed to stop the source container after a failed checkpoint")
+			w.emitRecoveryEvent(recoveryCtx, logger, pod, reasonSourcePodTerminationFailed,
+				fmt.Sprintf("Could not terminate the source Pod after a failed checkpoint, so it may still be suspended: %v", err))
+		} else {
+			w.emitRecoveryEvent(recoveryCtx, logger, pod, reasonSourcePodTerminated,
+				"Terminated the source Pod after a failed checkpoint: no further attempt will be made")
+		}
 	}
 	return w.failGroupCheckpoint(ctx, logger, content, pod, reason, cause)
 }
@@ -425,12 +425,12 @@ func (w *NodeController) failGroupCheckpoint(
 // which the next reconcile records.
 func (w *NodeController) failGroupCheckpointAfterPanic(
 	ctx context.Context, logger logr.Logger, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod,
-	g *group.Member, started bool, containerPID int, cause error,
+	g *group.Member, cause error,
 ) error {
 	if w.pendingCaptureOutcome(content) != nil {
 		return cause
 	}
-	return w.endFailedMember(ctx, logger, content, pod, g, containerPID, started, executor.SuspendedSource{}, reasonAgentPanic, cause)
+	return w.endFailedMember(ctx, logger, content, pod, g, reasonAgentPanic, cause)
 }
 
 var errCaptureAlreadyStarted = errors.New("the member already recorded Started")
