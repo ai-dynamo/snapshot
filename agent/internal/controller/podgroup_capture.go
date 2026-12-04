@@ -279,10 +279,8 @@ func contentStarted(content *snapshotv1alpha1.PodSnapshotContent) bool {
 // The attempt's deadline alone bounds the member, not checkpoint.timeoutSeconds,
 // so a member that runs out of time fails as the group does.
 //
-// There is no second attempt: the session is single-use, and a member that
-// fails fails the attempt for every member. A failed dump can leave
-// peer connections inconsistent, so the dump gets one attempt regardless of
-// the configured retry limit. On success the member leaves off the queue worker.
+// The session is single-use, and a member that fails fails the attempt for
+// every member. On success the member leaves off the queue worker.
 //
 // A failed member reports its own reason, or the attempt's when it failed
 // because the attempt ended. A member that never started is left as Snapshot
@@ -321,6 +319,7 @@ func (w *NodeController) runGroupCheckpoint(
 	if content.Spec.Storage != nil {
 		storeID = content.Spec.Storage.StoreID
 	}
+	budget := w.config.Checkpoint.ResolveRetryLimit(content.Spec.CheckpointRetryLimit)
 	artifact, err := w.checkpointFn(captureCtx, CheckpointParams{
 		Pod:                  pod,
 		ContainerName:        containerName,
@@ -331,7 +330,13 @@ func (w *NodeController) runGroupCheckpoint(
 		StartedAt:            time.Now(),
 		CuInterposeRequested: cuInterposeRequested,
 		StoreID:              storeID,
-		Group:                g,
+		DumpRetriesRemaining: budget,
+		DumpWorthRepeating:   w.dumpWorthRepeating(ctx, containerPID),
+		OnDumpRepeat: func(repeat int, dumpErr error) {
+			failure, _ := w.refineFullStaging(ctx, classifyCaptureFailure(dumpErr), dumpErr, containerPID)
+			w.reportAttemptFailed(ctx, logger, pod, failure.reason, repeat, budget, dumpErr)
+		},
+		Group: g,
 		RecordMemberStarted: func(ctx context.Context) error {
 			if err := w.recordCaptureStarted(ctx, content, runtimeContainerID); err != nil {
 				return err

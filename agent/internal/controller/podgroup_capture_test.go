@@ -338,14 +338,16 @@ func TestGroupCheckpointOfTwoMembersThroughTheirSession(t *testing.T) {
 	assert.Empty(t, k.list())
 }
 
-func TestGroupCheckpointDoesNotRetryAFailedDump(t *testing.T) {
+func TestGroupCheckpointPassesTheDumpRetryBudget(t *testing.T) {
 	g := newCaptureGroup()
 	g.contents[0].Spec.CheckpointRetryLimit = ptr.To(int32(3))
 	srv := ensureSession(t, captureGroupUID, captureMemberIDs)
 	calls := 0
 	w, _ := groupCaptureController(t, srv, g, func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 		calls++
-		assert.Zero(t, params.DumpRetriesRemaining)
+		assert.Equal(t, 3, params.DumpRetriesRemaining)
+		assert.NotNil(t, params.DumpWorthRepeating)
+		assert.NotNil(t, params.OnDumpRepeat)
 		return nil, errors.New("dump failed")
 	}, nil)
 	w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
