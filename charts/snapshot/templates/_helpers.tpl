@@ -458,6 +458,9 @@ true
 {{- end -}}
 {{- $c := .Values.coordinator -}}
 {{- $tls := $c.tls -}}
+{{- if not (int64 $c.maxMemoryBytes) -}}
+{{- fail "coordinator.maxMemoryBytes must be set and nonzero because it sizes /tmp" -}}
+{{- end -}}
 {{- if eq (int64 $c.port) (int64 $c.healthPort) -}}
 {{- fail (printf "coordinator.port and coordinator.healthPort are both %d: the coordinator needs two ports" (int64 $c.port)) -}}
 {{- end -}}

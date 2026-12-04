@@ -81,6 +81,15 @@ tests:
       - hasDocuments:
           count: 0
 
+  - it: refuses a null memory cap when pod groups are enabled
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.maxMemoryBytes: null
+    asserts:
+      - failedTemplate:
+          errorMessage: "coordinator.maxMemoryBytes must be set and nonzero because it sizes /tmp"
+
   # /tmp holds the control buckets' file store, which maxMemoryBytes bounds, so
   # the volume follows it, with a 64 MiB margin for JetStream's own files.
   - it: sizes /tmp from maxMemoryBytes
