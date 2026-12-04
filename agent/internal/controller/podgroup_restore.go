@@ -532,9 +532,14 @@ func (w *NodeController) matchPin(pod *corev1.Pod, m *restoreMember, pinned stri
 		return "", &groupCheckError{reason: snapshotv1alpha1.PodGroupReasonPodIPChanged, err: err}
 	}
 	current := restoreContainerIDFromStatus(pod, destination)
-	if current == "" {
-		if started, ok := w.startedRestoreContainers.Load(restoreContainerKey(pod.UID, destination)); ok {
-			current = started.(string)
+	if started, ok := w.startedRestoreContainers.Load(restoreContainerKey(pod.UID, destination)); ok {
+		id := started.(string)
+		if id != pinned {
+			return "", groupCheckFailed(snapshotv1alpha1.PodGroupReasonPodIPChanged,
+				"%w: NRI saw container %q with ID %s, expected %s", targetstatus.ErrContainerChanged, destination, id, pinned)
+		}
+		if current == "" {
+			current = id
 		}
 	}
 	switch {
@@ -696,8 +701,12 @@ func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, p
 	op := w.newRestoreOperation(pod, plan, destination, containerID, time.Now())
 	run := &groupRestoreRun{member: g, attempt: m.attempt(), targetPodIP: m.pin.TargetPodIP}
 	container := pinnedContainer(m)
+	checkPin := func(current *corev1.Pod) error {
+		_, err := w.matchPin(current, m, containerID)
+		return err
+	}
 	run.recordMemberStarted = func(ctx context.Context) error {
-		started, err := targetstatus.ApplyWithPodIP(ctx, w.clientset, current, fence(m, pod), m.attempt(), targetstatus.StartedFieldManager, container, m.pin.TargetPodIP, corev1.PodCondition{
+		started, err := targetstatus.ApplyWithPodIP(ctx, w.clientset, current, fence(m, pod), m.attempt(), targetstatus.StartedFieldManager, container, m.pin.TargetPodIP, checkPin, corev1.PodCondition{
 			Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, Reason: "RestoreStarted",
 			Message: "Every member of the pod group passed admission; restoring this member",
 		})
@@ -706,7 +715,7 @@ func (w *NodeController) runGroupRestore(ctx context.Context, log logr.Logger, p
 		}
 		run.recorded.Store(true)
 		current = started
-		inProgress, err := targetstatus.ApplyWithPodIP(ctx, w.clientset, current, fence(m, pod), m.attempt(), targetstatus.RestoreFieldManager, container, m.pin.TargetPodIP, corev1.PodCondition{
+		inProgress, err := targetstatus.ApplyWithPodIP(ctx, w.clientset, current, fence(m, pod), m.attempt(), targetstatus.RestoreFieldManager, container, m.pin.TargetPodIP, checkPin, corev1.PodCondition{
 			Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonInProgress,
 			Message: fmt.Sprintf("Restoring member %s of PodGroupRestore %s from PodSnapshot %s", m.id, m.restore.Name, plan.artifact.SnapshotName),
 		})
@@ -759,7 +768,7 @@ func (w *NodeController) restoreGroupMember(
 			if errors.Is(err, targetstatus.ErrClaimChanged) {
 				return failedOutcome(m, pod, "", err)
 			}
-			if errors.Is(err, targetstatus.ErrContainerChanged) {
+			if errors.Is(err, targetstatus.ErrContainerChanged) || errors.Is(err, executor.ErrRestoreContainerChanged) {
 				return replacedContainerOutcome(m, pod, err)
 			}
 			if errors.Is(err, targetstatus.ErrPodIPChanged) {

@@ -261,21 +261,27 @@ func TestMain(m *testing.M) {
 }
 
 type restoreFakeRuntime struct {
-	resolvedID             string
-	resolvedByPodContainer string
-	resolveByPodHit        bool
-	imageID                string
-	imageIDError           error
-	imageIDHit             bool
-	env                    []string
-	apparmorProfile        string
-	selinuxLabel           string
-	mountLabel             string
+	resolvedID               string
+	resolveContainerAgainPID int
+	containerExited          bool
+	resolvedByPodContainer   string
+	resolveByPodHit          bool
+	imageID                  string
+	imageIDError             error
+	imageIDHit               bool
+	env                      []string
+	apparmorProfile          string
+	selinuxLabel             string
+	mountLabel               string
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
+	pid := 123
+	if r.resolvedID == id && r.resolveContainerAgainPID != 0 {
+		pid = r.resolveContainerAgainPID
+	}
 	r.resolvedID = id
-	return 123, &specs.Spec{
+	return pid, &specs.Spec{
 		Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile, SelinuxLabel: r.selinuxLabel},
 		Linux:   &specs.Linux{MountLabel: r.mountLabel},
 	}, nil
@@ -301,6 +307,9 @@ func (r *restoreFakeRuntime) ResolveContainerPodUID(context.Context, string) (st
 }
 
 func (r *restoreFakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	if r.containerExited {
+		return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+	}
 	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
 }
 

@@ -87,19 +87,20 @@ var ErrPodIPChanged = errors.New("the pinned restore Pod IP changed")
 func Apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
 	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, conditions ...corev1.PodCondition,
 ) (*corev1.Pod, error) {
-	return apply(ctx, client, pod, uid, attempt, manager, expected, "", conditions...)
+	return apply(ctx, client, pod, uid, attempt, manager, expected, "", nil, conditions...)
 }
 
 // ApplyWithPodIP fences a commit write on the pinned address as well as the
-// Pod, its claim and its container. Each retry checks the new status.
+// Pod, its claim and its container. Each retry checks the new status and runs
+// check, if supplied, before writing.
 func ApplyWithPodIP(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
-	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, podIP string, conditions ...corev1.PodCondition,
+	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, podIP string, check func(*corev1.Pod) error, conditions ...corev1.PodCondition,
 ) (*corev1.Pod, error) {
-	return apply(ctx, client, pod, uid, attempt, manager, expected, podIP, conditions...)
+	return apply(ctx, client, pod, uid, attempt, manager, expected, podIP, check, conditions...)
 }
 
 func apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, uid, attempt types.UID, manager string,
-	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, podIP string, conditions ...corev1.PodCondition,
+	expected *snapshotv1alpha1.PodGroupRestoreContainerStatus, podIP string, check func(*corev1.Pod) error, conditions ...corev1.PodCondition,
 ) (*corev1.Pod, error) {
 	if err := validate(manager, conditions); err != nil {
 		return nil, err
@@ -120,6 +121,11 @@ func apply(ctx context.Context, client kubernetes.Interface, pod *corev1.Pod, ui
 		}
 		if err := CheckContainer(current, expected); err != nil {
 			return nil, err
+		}
+		if check != nil {
+			if err := check(current); err != nil {
+				return nil, err
+			}
 		}
 		if manager == RestoreFieldManager {
 			if completed := find(current, podcontract.RestoredCondition); completed != nil && completed.Status == corev1.ConditionTrue {

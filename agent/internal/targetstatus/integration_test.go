@@ -193,7 +193,7 @@ func TestApplyAgainstAnAPIServer(t *testing.T) {
 							reads = 1
 						}
 						counting := &countingClient{Interface: client}
-						_, err = ApplyWithPodIP(t.Context(), counting, observed, pod.UID, "", tc.manager, nil, pinned, tc.cond)
+						_, err = ApplyWithPodIP(t.Context(), counting, observed, pod.UID, "", tc.manager, nil, pinned, nil, tc.cond)
 						require.ErrorIs(t, err, ErrPodIPChanged)
 						assert.Contains(t, err.Error(), live.Status.PodIP)
 						assert.Equal(t, reads, counting.gets.Load())

@@ -291,10 +291,12 @@ func TestGroupCheckpointRecordsThatTheMemberStartedBeforeItsFirstIrreversibleSte
 
 func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		recordErr error
-		wantSteps []string
-		wantStep  Step
+		name       string
+		recordErr  error
+		changedPID int
+		exited     bool
+		wantSteps  []string
+		wantStep   Step
 	}{
 		{
 			name:      "the record is written",
@@ -306,6 +308,16 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 			recordErr: errors.New("the API server refused the write"),
 			wantSteps: []string{"record"},
 			wantStep:  StepRecordGroupStart,
+		},
+		{
+			name:       "the pinned container's process changed",
+			changedPID: 456,
+			wantStep:   StepRecordGroupStart,
+		},
+		{
+			name:     "the runtime still reports a PID for an exited container",
+			exited:   true,
+			wantStep: StepRecordGroupStart,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -327,7 +339,11 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 					return tc.recordErr
 				},
 			}
-			_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
+			rt := &restoreFakeRuntime{resolveContainerAgainPID: tc.changedPID, containerExited: tc.exited}
+			_, err := Restore(groupTestContext(t), rt, testr.New(t), req, mounter)
+			if tc.changedPID != 0 || tc.exited {
+				assert.ErrorIs(t, err, ErrRestoreContainerChanged)
+			}
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			assert.Equal(t, tc.wantSteps, steps)

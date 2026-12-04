@@ -1548,6 +1548,56 @@ func TestRestoreSessionNodeUsesTheCurrentAttempt(t *testing.T) {
 	assert.Equal(t, rg.restore.Status.Members[0].NodeName, node)
 }
 
+func TestGroupRestoreRefusesAnNRIReplacementBeforeRecordingStart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		conflict bool
+	}{
+		{name: "before the first write"},
+		{name: "after a write conflict", conflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			srv := ensureSession(t, restoreGroupUID, captureMemberIDs)
+			mounted := false
+			var w *NodeController
+			w, k, s := groupRestoreController(t, srv, rg,
+				func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					if !tc.conflict {
+						w.startedRestoreContainers.Store(restoreContainerKey(pod.UID, "engine"), "replacement")
+					}
+					if err := req.RecordMemberStarted(ctx); err != nil {
+						return executor.RestoreResult{}, err
+					}
+					mounted = true
+					return executor.RestoreResult{PlaceholderHostPID: 7, RestoredPID: 42}, nil
+				})
+
+			if tc.conflict {
+				w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+					patch := action.(clientgotesting.PatchAction)
+					if !strings.Contains(string(patch.GetPatch()), string(podcontract.RestoreStartedCondition)) {
+						return false, nil, nil
+					}
+					w.startedRestoreContainers.Store(restoreContainerKey(pod.UID, "engine"), "replacement")
+					return true, nil, apierrors.NewConflict(corev1.Resource("pods"), pod.Name, errors.New("status changed"))
+				})
+			}
+
+			assert.False(t, serveTarget(t, w, pod))
+			assert.False(t, mounted)
+			assert.Nil(t, podCondition(t, w, pod.Name, podcontract.RestoreStartedCondition))
+			failed := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, failed)
+			assert.Equal(t, podcontract.RestoreReasonFailed, failed.Reason)
+			assert.Contains(t, failed.Message, "NRI saw")
+			assert.Empty(t, k.list())
+			assert.Empty(t, s.get("7/"+podcontract.RestoreFailedFile))
+		})
+	}
+}
+
 func TestGroupRestoreStopsWhenTheContainerChangesBetweenStartReports(t *testing.T) {
 	rg := newRestoreGroup(t)
 	pod := rg.pods[0]

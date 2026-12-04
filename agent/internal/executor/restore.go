@@ -19,6 +19,7 @@ import (
 	"github.com/google/uuid"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"k8s.io/client-go/kubernetes"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
@@ -33,6 +34,10 @@ import (
 )
 
 const failedRestoreTerminationTimeout = 30 * time.Second
+
+// ErrRestoreContainerChanged reports that the pinned container's inspected
+// process could not be confirmed after group admission.
+var ErrRestoreContainerChanged = errors.New("the pinned restore container changed")
 
 // execNSRestoreFunc is overridden in tests: execNSRestore execs the real
 // nsrestore binary inside the placeholder's namespaces, which needs a live
@@ -326,6 +331,24 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
 		groupDuration = time.Since(admitStart)
+		pid, _, err := rt.ResolveContainer(ctx, req.ContainerID)
+		if err != nil {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("%w: resolve the pinned container %q again: %w", ErrRestoreContainerChanged, req.ContainerID, err))
+		}
+		if pid <= 0 || pid != snap.PlaceholderPID {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("%w: container %q has PID %d, expected %d", ErrRestoreContainerChanged, req.ContainerID, pid, snap.PlaceholderPID))
+		}
+		state, err := rt.ContainerState(ctx, req.ContainerID)
+		if err != nil {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("%w: check the state of container %q: %w", ErrRestoreContainerChanged, req.ContainerID, err))
+		}
+		if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("%w: container %q is %s", ErrRestoreContainerChanged, req.ContainerID, state))
+		}
 		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart, err)
 		}
