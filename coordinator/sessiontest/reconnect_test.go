@@ -356,6 +356,7 @@ func TestRemoved(t *testing.T) {
 			_, err := sessions[1].Library().Get(ctx, "comm", time.Minute)
 			got <- err
 		}()
+		ses.awaitWait(t, session.NamespaceLibrary)
 		require.NoError(t, h.srv.Remove(ctx, ses.spec.UID))
 
 		for _, wait := range []<-chan error{arrived, got} {
@@ -375,8 +376,13 @@ func TestRemoved(t *testing.T) {
 	t.Run("a session that ended keeps its outcome", func(t *testing.T) {
 		h := newHarness(t)
 		ses := h.session(t, 1)
-		require.NoError(t, ses.connect(t, 0).Fail(within(t), session.ReasonRefused))
+		member := ses.connect(t, 0)
+		refused := &session.AbortError{Reason: session.ReasonRefused}
+		require.NoError(t, member.Fail(within(t), session.ReasonRefused))
+		awaitDone(t, member)
+		require.ErrorIs(t, member.Err(), refused)
 		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
+		require.ErrorIs(t, member.Err(), refused)
 		assert.Equal(t, []string{"opened", "failed Refused"}, h.events(ses.spec))
 	})
 
@@ -387,6 +393,12 @@ func TestRemoved(t *testing.T) {
 		sessions := ses.connectAll(t)
 		arrived := barrier(ctx, sessions[0], "admitted")
 		awaitKey(t, ses.raw(t, 1), session.BarrierKey("admitted", ses.spec.Members[0].ID))
+		waiting := make(chan error, 1)
+		go func() {
+			_, err := sessions[1].Library().Get(ctx, "pending", time.Minute)
+			waiting <- err
+		}()
+		ses.awaitWait(t, session.NamespaceLibrary)
 		// Arrivals, which only a member writes, until the bucket refuses one:
 		// the ended key is no smaller.
 		control := ses.raw(t, 0)
@@ -406,19 +418,19 @@ func TestRemoved(t *testing.T) {
 		start := time.Now()
 		require.NoError(t, h.srv.Remove(ctx, ses.spec.UID))
 		assert.Equal(t, []string{"opened"}, h.events(ses.spec), "the end must not have been recorded")
-		removed, cancel := context.WithTimeout(ctx, 2*coordinator.ClientPingInterval)
-		defer cancel()
-		select {
-		case err := <-arrived:
-			require.ErrorIs(t, err, session.ErrCoordinatorLost)
-		case <-removed.Done():
-			t.Fatal("the barrier still waits after the coordinator removed its session")
+		for _, wait := range []<-chan error{arrived, waiting} {
+			select {
+			case err := <-wait:
+				require.ErrorIs(t, err, session.ErrCoordinatorLost)
+			case <-ctx.Done():
+				t.Fatal("the operation still waits after the coordinator removed its session")
+			}
 		}
 		for _, s := range sessions {
 			select {
 			case <-s.Done():
 				require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
-			case <-removed.Done():
+			case <-ctx.Done():
 				t.Fatal("the member still waits after the coordinator removed its session")
 			}
 		}

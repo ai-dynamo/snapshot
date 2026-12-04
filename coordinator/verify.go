@@ -40,20 +40,13 @@ func (s *client) wakeVerifier() {
 	}
 }
 
-// verifier checks the epoch on request and reconnect. A periodic status
-// check detects removal when the control watch misses the end.
+// verifier checks the epoch on request and reconnect.
 func (s *client) verifier() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(ClientPingInterval)
-	defer ticker.Stop()
 	for {
 		select {
 		case <-s.verify:
 			s.check()
-		case <-ticker.C:
-			if bucketGone(s.controlBucketStatus()) {
-				s.lose()
-			}
 		case <-s.closing:
 			return
 		case <-s.done:
@@ -62,6 +55,7 @@ func (s *client) verifier() {
 	}
 }
 
+// controlBucketStatus reads the control stream, retrying transient errors.
 func (s *client) controlBucketStatus() error {
 	return s.try(s.life, func(ctx context.Context) error {
 		_, err := s.control.kv.Status(ctx)
@@ -69,6 +63,7 @@ func (s *client) controlBucketStatus() error {
 	})
 }
 
+// bucketGone reports that the server no longer has the bucket's stream.
 func bucketGone(err error) bool {
 	return errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrBucketNotFound)
 }
