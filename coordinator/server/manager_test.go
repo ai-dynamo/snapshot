@@ -5,7 +5,9 @@ package server
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -14,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
@@ -21,6 +24,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -576,6 +580,199 @@ func TestEnded(t *testing.T) {
 			ended, _ := h.srv.Ended(spec.UID)
 			return ended
 		}, 5*time.Second, 5*time.Millisecond)
+	})
+}
+
+// TestMemberConnectionsBeyondConnzLimitAreClosed checks that removal sees
+// authenticated members before their CONNECT advisories are processed.
+func TestMemberConnectionsBeyondConnzLimitAreClosed(t *testing.T) {
+	h := newHarness(t)
+	other := h.ensure(1)
+	spec := h.ensure(2)
+	filler := make([]*nats.Conn, natsserver.DefaultConnListSize)
+	t.Cleanup(func() {
+		for _, nc := range filler {
+			if nc != nil {
+				nc.Close()
+			}
+		}
+	})
+	var opening errgroup.Group
+	opening.SetLimit(16)
+	for i := range filler {
+		opening.Go(func() error {
+			nc, err := nats.Connect("", nats.InProcessServer(h.srv.ns), nats.NoReconnect(), nats.Token(agentToken),
+				nats.UserInfo(session.UserName(string(other.UID), other.Members[0].ID), ""))
+			filler[i] = nc
+			return err
+		})
+	}
+	require.NoError(t, opening.Wait())
+	ctx := within(t)
+	// Pause the advisory subscriber before the attempt's members connect.
+	paused, resume := make(chan struct{}), make(chan struct{})
+	require.NoError(t, h.srv.events.Barrier(func() {
+		close(paused)
+		<-resume
+	}))
+	unpaused := false
+	defer func() {
+		if !unpaused {
+			close(resume)
+		}
+	}()
+	select {
+	case <-paused:
+	case <-ctx.Done():
+		t.Fatal("the advisory handler did not pause")
+	}
+
+	for i := range spec.Members {
+		nc, _ := h.raw(spec, i)
+		require.NoError(t, nc.FlushWithContext(ctx))
+	}
+	a := h.srv.lookup(spec.UID)
+	h.srv.mu.Lock()
+	counted := len(a.conns)
+	h.srv.mu.Unlock()
+	require.Zero(t, counted, "the CONNECT events have not run")
+
+	require.NoError(t, h.srv.Remove(ctx, spec.UID))
+	conns, err := h.srv.ns.Connz(&natsserver.ConnzOptions{
+		Account: appAccount, Username: true, Limit: natsserver.DEFAULT_MAX_CONNECTIONS,
+	})
+	require.NoError(t, err)
+	var otherConnections int
+	for _, conn := range conns.Conns {
+		uid, _, ok := session.ParseUserName(conn.AuthorizedUser)
+		if ok && uid == string(other.UID) {
+			otherConnections++
+		}
+		require.False(t, ok && uid == string(spec.UID), "attempt member is still connected")
+	}
+	require.Equal(t, natsserver.DefaultConnListSize, otherConnections)
+
+	close(resume)
+	unpaused = true
+	require.Nil(t, h.srv.lookup(spec.UID))
+}
+
+type bucketDeletionFailure struct {
+	jetstream.JetStream
+	name string
+	err  error
+}
+
+func (f *bucketDeletionFailure) DeleteKeyValue(ctx context.Context, name string) error {
+	if name == f.name {
+		return f.err
+	}
+	return f.JetStream.DeleteKeyValue(ctx, name)
+}
+
+// TestRemoveRetriesBucketDeletion keeps a session while the control bucket
+// may exist. Once it is gone, the members learn of removal even if a data
+// bucket must be deleted on a later pass.
+func TestRemoveRetriesBucketDeletion(t *testing.T) {
+	t.Run("control bucket", func(t *testing.T) {
+		h := newHarness(t)
+		spec := h.ensure(1)
+		a := h.srv.lookup(spec.UID)
+		nc, _ := h.raw(spec, 0)
+		ctx := within(t)
+		injected := errors.New("control delete failed")
+		h.srv.js = &bucketDeletionFailure{
+			JetStream: h.srv.js, name: session.ControlBucket(string(spec.UID)), err: injected,
+		}
+		require.ErrorIs(t, h.srv.Remove(ctx, spec.UID), injected)
+		require.Same(t, a, h.srv.lookup(spec.UID))
+		require.NoError(t, nc.FlushWithContext(ctx))
+		for _, name := range session.Buckets(string(spec.UID)) {
+			_, err := h.srv.js.KeyValue(ctx, name)
+			require.NoError(t, err, "the bucket %s must stay until the control bucket is gone", name)
+		}
+	})
+
+	t.Run("data bucket", func(t *testing.T) {
+		h := newHarness(t)
+		spec := h.ensure(2)
+		ctx := within(t)
+		uid := string(spec.UID)
+		member, err := coordinator.Connect(ctx, coordinator.Config{
+			URLs: []string{"tls://" + h.srv.Addr().String()}, ServerName: "localhost",
+			RootCAs: func() (*x509.CertPool, error) { return h.ca, nil },
+			Attempt: uid, Member: spec.Members[0].ID, Clock: h.clock,
+			Token: func() (string, error) { return agentToken, nil },
+		})
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, member.Close()) })
+
+		dataBucket := session.LibraryBucket(uid)
+		created, err := h.srv.conn.SubscribeSync(natsserver.JSAdvisoryConsumerCreatedPre + ".KV_" + dataBucket + ".*")
+		require.NoError(t, err)
+		require.NoError(t, h.srv.conn.FlushWithContext(ctx))
+		t.Cleanup(func() { require.NoError(t, created.Unsubscribe()) })
+		waiting := make(chan error, 1)
+		go func() {
+			_, err := member.Library().Get(ctx, "pending", time.Hour)
+			waiting <- err
+		}()
+		_, err = created.NextMsgWithContext(ctx)
+		require.NoError(t, err)
+
+		// Count this connection before removal, independent of when its
+		// asynchronous CONNECT advisory runs.
+		inventory, err := h.srv.ns.Connz(&natsserver.ConnzOptions{Account: appAccount, Username: true})
+		require.NoError(t, err)
+		user := session.UserName(uid, spec.Members[0].ID)
+		var counted natsserver.ClientInfo
+		for _, conn := range inventory.Conns {
+			if conn.AuthorizedUser == user {
+				counted = natsserver.ClientInfo{ID: conn.Cid, User: user}
+			}
+		}
+		require.NotZero(t, counted.ID)
+		h.srv.connected(counted)
+		disconnected, err := h.srv.events.SubscribeSync("$SYS.ACCOUNT." + appAccount + ".DISCONNECT")
+		require.NoError(t, err)
+		require.NoError(t, h.srv.events.FlushWithContext(ctx))
+		t.Cleanup(func() { require.NoError(t, disconnected.Unsubscribe()) })
+
+		// Fill the bucket with records shorter than the ended record so
+		// the member has to learn the outcome through its reconnect.
+		control := h.srv.lookup(spec.UID).control
+		for i := 0; ; i++ {
+			_, err := control.Put(ctx, fmt.Sprintf("f%d", i), nil)
+			if err != nil {
+				apiErr, ok := errors.AsType[*jetstream.APIError](err)
+				require.True(t, ok, "fill the control bucket: %v", err)
+				require.EqualValues(t, 10077, apiErr.ErrorCode)
+				break
+			}
+		}
+		h.auth.unplace(true)
+		base := h.srv.js
+		injected := errors.New("data delete failed")
+		h.srv.js = &bucketDeletionFailure{JetStream: base, name: dataBucket, err: injected}
+		require.ErrorIs(t, h.srv.Remove(ctx, spec.UID), injected)
+		require.Nil(t, h.srv.lookup(spec.UID))
+		msg, err := disconnected.NextMsgWithContext(ctx)
+		require.NoError(t, err)
+		// Handle the real advisory here as well, so the timer assertion
+		// can run after the handler without depending on its scheduling.
+		h.srv.event(msg)
+		require.Zero(t, h.clock.Armed(DefaultGrace))
+		select {
+		case err := <-waiting:
+			require.ErrorIs(t, err, session.ErrCoordinatorLost)
+		case <-ctx.Done():
+			t.Fatal("the member did not learn its session was removed")
+		}
+		require.False(t, h.auth.held.Load(), "reconnect uses authorization without placement")
+		h.srv.js = base
+		require.NoError(t, h.srv.Remove(ctx, spec.UID))
+		_, err = base.KeyValue(ctx, dataBucket)
+		require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
 	})
 }
 

@@ -74,9 +74,24 @@ other options.
 See [PageBroker Staging](../operate/configure-storage.md#pagebroker-staging) for how to
 size it.
 
+### Coordinator Resources
+
 Each coordinator Pod requests 100m CPU and 128Mi of memory by default. Its
 limits are 1 CPU and 2Gi of memory. See
 [Pod Groups](../reference/helm-values.md#pod-groups).
+
+### Built-in Coordinator TLS
+
+When pod groups use the built-in issuer, the operator generates ECDSA P-256
+keys. The CA is valid for 10 years and the serving certificate for one year.
+The operator replaces each 90 days before expiry.
+
+When the operator replaces a CA, it keeps the old certificate as
+`previous.crt` in the CA Secret and includes it in the trust bundle until
+that certificate expires. A lost or damaged CA Secret can prevent this overlap.
+Replacing the CA can disrupt group attempts that reconnect before the
+coordinator and agents have reloaded their mounted certificate and trust
+bundle. The kubelet refreshes those files on each node's schedule.
 
 ## Install on OpenShift
 

@@ -53,17 +53,17 @@ const (
 	storeDirName = "snapshot-coordinator"
 )
 
-// Run runs the coordinator that cfg configures until ctx is done, then shuts it
-// down within a bounded time, failing every open session with
-// session.ReasonCoordinatorLost. It builds the parts in the order package groups
-// gives, and returns an error, having shut down what it started, if any of them
-// fails. It serves the health endpoint first, before anything that can wait,
-// such as the read of the API server's ServiceAccount issuer: the endpoint
-// reports the process live from its start, and ready once the coordinator
-// admits clients. Before server.New, it waits for the serving certificate's
-// files if they are missing. It returns nil once ctx is done, also while it
-// waits for those files, unless the manager, the certificate watcher, the health
-// endpoint, or the shutdown fails.
+// Run serves the coordinator until ctx is done and fails its open sessions
+// with session.ReasonCoordinatorLost during shutdown. It opens only the
+// client and health listeners. The /healthz
+// probe is available while Run waits for the serving certificate; /readyz
+// succeeds once the coordinator has ensured its node's sessions and admits
+// clients.
+//
+// Run needs a writable temporary directory ($TMPDIR or /tmp). It clears its
+// snapshot-coordinator subdirectory at startup and removes it on shutdown.
+// Config.MaxBytes bounds the store. Run shuts down any started components
+// before returning an error.
 func Run(ctx context.Context, cfg Config) (err error) {
 	if err := cfg.validate(); err != nil {
 		return err

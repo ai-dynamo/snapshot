@@ -145,6 +145,8 @@ func (i *Issuer) ensure(ctx context.Context) error {
 		}
 
 		if p.bundle != nil {
+			// Rebuild the bundle from the CA Secret alone so a check repairs
+			// edits to the ConfigMap.
 			bundle.Data = map[string]string{bundleKey: string(buildBundle(current.cert, previous))}
 			bundle.BinaryData = nil
 			if err := i.write(ctx, bundle); err != nil {
