@@ -6,7 +6,6 @@ package coordinator
 import (
 	"context"
 	"net"
-	"strings"
 	"sync"
 	"time"
 
@@ -63,11 +62,10 @@ func (c *controlWatcher) record(key string, value []byte, present bool) bool {
 		}
 		return false
 	}
-	parts := strings.Split(key, ".")
-	if len(parts) != 3 || session.ValidateName(parts[1]) != nil {
+	name, member, ok := session.ParseBarrierKey(key)
+	if !ok {
 		return false
 	}
-	name, member := parts[1], parts[2]
 	if _, ok := c.s.ranks[member]; !ok {
 		return false
 	}

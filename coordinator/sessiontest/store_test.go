@@ -358,10 +358,9 @@ func TestStoreLimits(t *testing.T) {
 }
 
 // TestConcurrentLargeGets reads several of the largest values at once over one
-// connection, and library values beside them. The coordinator drops a
-// connection as a slow consumer once it holds more unsent data than
-// session.MaxPending, so the client reads within it, in bytes: every Get
-// returns its value, and the connection is never dropped.
+// connection, and library values beside them. The client bounds outstanding
+// reads and the server reserves room for a batch still being flushed. Every
+// Get returns its value and the connection stays open.
 func TestConcurrentLargeGets(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
 	ctx := within(t)

@@ -26,8 +26,8 @@ import (
 
 // Config is what a member needs to connect to its session.
 type Config struct {
-	// URLs are the coordinator's client URLs, such as tls://10.0.0.12:4224, a
-	// node's IP. The client connects to any of them, and reconnects to any of
+	// URLs are the coordinator's client URLs, such as tls://10.0.0.12:4224
+	// on the Pod network. The client connects to any of them, and reconnects to any of
 	// them.
 	URLs []string
 
@@ -239,8 +239,8 @@ func (s *client) disconnected(nc *nats.Conn) {
 }
 
 // join waits until the coordinator admits the connection, binds the buckets,
-// reads Meta, makes the Store of each namespace, and starts verifying the
-// session when asked, watching its control keys, and timing its deadline.
+// reads Meta, makes the Store of each namespace, and starts the session
+// verifier, the control watch, and the deadline timer.
 func (s *client) join(ctx context.Context) error {
 	select {
 	case <-s.connected:
@@ -258,12 +258,10 @@ func (s *client) join(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// What the coordinator buffers for the connection, session.MaxPending, is
-	// MaxConcurrentGets of the largest messages it takes, session.MaxPayload,
-	// which it announced as the connection began. The client's shared reply
-	// subscription also bounds the budget before Meta is read.
+	// Budget what the shared reply subscription can hold before Meta is read.
+	// NATS announced its maximum message size when the connection began.
 	maxPayload := min(s.nc.MaxPayload(), int64(session.MaxPayload(session.MaxValue)))
-	s.budget = semaphore.NewWeighted(session.MaxConcurrentGets * maxPayload)
+	s.budget = semaphore.NewWeighted(session.ReadBudget(maxPayload))
 	s.slots = semaphore.NewWeighted(session.MaxConcurrentGets)
 	s.mu.Lock()
 	target := s.target()

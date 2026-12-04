@@ -90,9 +90,24 @@ func BarrierKey(name, member string) string { return barrierPrefix + name + "." 
 // members fails; after that, the attempt runs to its end.
 const BarrierAdmitted = "admitted"
 
+// ParseBarrierKey reads the name and member from a barrier arrival key.
+func ParseBarrierKey(key string) (name, member string, ok bool) {
+	rest, ok := strings.CutPrefix(key, barrierPrefix)
+	if !ok {
+		return "", "", false
+	}
+	name, member, ok = strings.Cut(rest, ".")
+	return name, member, ok && ValidateName(name) == nil && !strings.Contains(member, ".")
+}
+
 // LeftKey is the key a member writes when it leaves. A "*" matches every
 // member.
 func LeftKey(member string) string { return leftPrefix + member }
+
+// ParseLeftKey reads the member from a departure key.
+func ParseLeftKey(key string) (member string, ok bool) {
+	return strings.CutPrefix(key, leftPrefix)
+}
 
 // Namespace is one client's part of a session. The agent reaches all three, and
 // hands the relay only the cuInterpose namespace, and a workload's libraries

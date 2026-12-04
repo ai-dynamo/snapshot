@@ -164,13 +164,21 @@ func TestMaxMetaBytes(t *testing.T) {
 	}
 }
 
-// TestMaxPending checks that what the coordinator buffers for a connection
-// holds the replies of session.MaxConcurrentGets reads of the Snapshot
-// bucket's largest values, and of a library read beside them.
-func TestMaxPending(t *testing.T) {
+// TestReadBudget checks that the shared reply subscription can hold the
+// largest reads and a library read beside them.
+func TestReadBudget(t *testing.T) {
 	assert.LessOrEqual(t, ReplyHeadroom, PayloadHeadroom)
 	replies := int64(MaxConcurrentGets*(MaxValue+ReplyHeadroom) + MaxLibraryValue + ReplyHeadroom)
-	assert.LessOrEqual(t, replies, MaxPending(MaxValue))
-	assert.LessOrEqual(t, MaxPending(MaxValue), int64(nats.DefaultSubPendingBytesLimit),
+	budget := ReadBudget(int64(MaxPayload(MaxValue)))
+	assert.LessOrEqual(t, replies, budget)
+	assert.LessOrEqual(t, budget, int64(nats.DefaultSubPendingBytesLimit),
 		"the reads must fit the client's shared reply subscription")
+}
+
+// TestMaxPendingAllowsInFlightWrite covers the socket writer still accounting
+// for a batch the client received before queueing the client's next replies.
+func TestMaxPendingAllowsInFlightWrite(t *testing.T) {
+	const maxValue = 1 << 20
+	replies := int64(MaxConcurrentGets * (maxValue + ReplyHeadroom))
+	assert.LessOrEqual(t, 2*replies, MaxPending(maxValue))
 }
