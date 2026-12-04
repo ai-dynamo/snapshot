@@ -942,7 +942,7 @@ tests:
       coordinator.tls.trust.secretName: coordinator-ca
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.tls.trust.secretName: String length must be less than or equal to 0"
+          errorPattern: "at '/coordinator/tls/trust/secretName': maxLength:"
 
   - it: refuses a server name without your own serving Secret
     template: templates/coordinator-daemonset.yaml
@@ -1094,7 +1094,7 @@ tests:
       coordinator.port: 65536
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.port: Must be less than or equal to 65535"
+          errorPattern: "(?m)at '/coordinator/port': maximum:.*want 65,535$"
 
   - it: refuses port 1023
     template: templates/coordinator-daemonset.yaml
@@ -1102,7 +1102,7 @@ tests:
       coordinator.port: 1023
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.port: Must be greater than or equal to 1024"
+          errorPattern: "(?m)at '/coordinator/port': minimum:.*want 1,024$"
 
   - it: accepts port 1024
     template: templates/coordinator-daemonset.yaml
@@ -1127,7 +1127,7 @@ tests:
       coordinator.healthPort: 70000
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.healthPort: Must be less than or equal to 65535"
+          errorPattern: "(?m)at '/coordinator/healthPort': maximum:.*want 65,535$"
 
   - it: refuses health port 1023
     template: templates/coordinator-daemonset.yaml
@@ -1135,7 +1135,7 @@ tests:
       coordinator.healthPort: 1023
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.healthPort: Must be greater than or equal to 1024"
+          errorPattern: "(?m)at '/coordinator/healthPort': minimum:.*want 1,024$"
 
   - it: accepts health port 1024
     template: templates/coordinator-daemonset.yaml
@@ -1160,7 +1160,7 @@ tests:
       coordinator.maxMemoryBytes: 0
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.maxMemoryBytes: Must be greater than or equal to 1"
+          errorPattern: "(?m)at '/coordinator/maxMemoryBytes': minimum:.*want 1$"
 
   - it: refuses a zero member reservation
     template: templates/coordinator-daemonset.yaml
@@ -1168,7 +1168,7 @@ tests:
       coordinator.memberBytes: 0
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.memberBytes: Must be greater than or equal to 1"
+          errorPattern: "(?m)at '/coordinator/memberBytes': minimum:.*want 1$"
 
   - it: refuses a member reservation above the safe integer range
     template: templates/coordinator-daemonset.yaml
@@ -1176,7 +1176,7 @@ tests:
       coordinator.memberBytes: 9007199254740992
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.memberBytes: Must be less than or equal to"
+          errorPattern: "at '/coordinator/memberBytes': maximum:"
 
   - it: refuses no largest value
     template: templates/coordinator-daemonset.yaml
@@ -1184,7 +1184,7 @@ tests:
       coordinator.maxValueBytes: 0
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.maxValueBytes: Must be greater than or equal to 1"
+          errorPattern: "(?m)at '/coordinator/maxValueBytes': minimum:.*want 1$"
 
   - it: refuses a largest value above the coordinator limit
     template: templates/coordinator-daemonset.yaml
@@ -1192,7 +1192,7 @@ tests:
       coordinator.maxValueBytes: 33488897
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.maxValueBytes: Must be less than or equal to"
+          errorPattern: "at '/coordinator/maxValueBytes': maximum:"
 
   - it: refuses no largest library value
     template: templates/coordinator-daemonset.yaml
@@ -1200,7 +1200,7 @@ tests:
       coordinator.maxLibraryValueBytes: 0
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.maxLibraryValueBytes: Must be greater than or equal to 1"
+          errorPattern: "(?m)at '/coordinator/maxLibraryValueBytes': minimum:.*want 1$"
 
   - it: refuses no library keys
     template: templates/coordinator-daemonset.yaml
@@ -1208,7 +1208,7 @@ tests:
       coordinator.maxLibraryKeys: 0
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.maxLibraryKeys: Must be greater than or equal to 1"
+          errorPattern: "(?m)at '/coordinator/maxLibraryKeys': minimum:.*want 1$"
 
   - it: refuses an empty trust key
     template: templates/coordinator-daemonset.yaml
@@ -1216,4 +1216,4 @@ tests:
       coordinator.tls.trust.key: ""
     asserts:
       - failedTemplate:
-          errorPattern: "coordinator.tls.trust.key: String length must be greater than or equal to 1"
+          errorPattern: "(?m)at '/coordinator/tls/trust/key': minLength:.*want 1$"
