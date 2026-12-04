@@ -30,14 +30,17 @@ type Config struct {
 	// Audience is the audience the agents' tokens are issued for.
 	Audience string
 
-	// Host is the specific IP address the coordinator listens on, normally
-	// its Pod's IP. Port is the client listener's port and HealthPort is the
-	// health endpoint's port.
-	Host             string
-	Port, HealthPort int
+	// Host is the IP address for both listeners, normally the coordinator Pod's IP.
+	Host string
 
-	// TLSDir is the directory that holds the client listener's serving
-	// certificate, tls.crt, and its key, tls.key.
+	// Port serves agents over TLS and requires an authorized token.
+	Port int
+
+	// HealthPort serves /healthz and /readyz separately from the agent listener.
+	HealthPort int
+
+	// TLSDir holds tls.crt and tls.key, as mounted from a kubernetes.io/tls
+	// Secret. The coordinator reloads these files for new connections.
 	TLSDir string
 
 	// MaxBytes, MemberBytes, MaxValue, MaxLibraryValue and MaxLibraryKeys are
