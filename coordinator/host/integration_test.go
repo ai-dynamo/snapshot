@@ -47,7 +47,7 @@ import (
 
 // The test runs Run against an envtest API server, which no operator runs
 // against: it writes the group resources' status itself. The coordinator acts
-// as the agents' ServiceAccount, by impersonation, with the RBAC the package
+// as its own ServiceAccount, by impersonation, with the RBAC the package
 // doc gives and Kubernetes's defaults.
 
 const (
@@ -60,7 +60,10 @@ const (
 	timeout = 30 * time.Second
 )
 
-var agents = types.NamespacedName{Namespace: "snapshot-system", Name: "snapshot-agent"}
+var (
+	agents             = types.NamespacedName{Namespace: "snapshot-system", Name: "snapshot-agent"}
+	coordinatorAccount = types.NamespacedName{Namespace: agents.Namespace, Name: "snapshot-coordinator"}
+)
 
 // TestRun runs a coordinator on node-0 from its start to its end: readiness,
 // the sessions' store in the temporary directory, a client limited to TLS 1.2
@@ -83,7 +86,7 @@ func TestRun(t *testing.T) {
 	holdMetricsPort(t)
 	logs := &logLines{}
 	r := start(t, Config{
-		RESTConfig:     k.agentConfig(),
+		RESTConfig:     k.coordinatorConfig(),
 		Node:           node,
 		ServiceAccount: agents,
 		Audience:       audience,
@@ -250,7 +253,7 @@ func TestRunWaitsForTheCertificate(t *testing.T) {
 			logs:   &logLines{},
 		}
 		w.running = start(t, Config{
-			RESTConfig:     k.agentConfig(),
+			RESTConfig:     k.coordinatorConfig(),
 			Node:           node,
 			ServiceAccount: agents,
 			Audience:       audience,
@@ -311,7 +314,7 @@ func TestRunFailureStopsCertificateWatcher(t *testing.T) {
 	_, cert := testcert.New(t)
 	writeCert(t, dir, cert)
 	err = Run(t.Context(), Config{
-		RESTConfig:     k.cfg,
+		RESTConfig:     k.coordinatorConfig(),
 		Node:           node,
 		ServiceAccount: agents,
 		Audience:       audience,
@@ -411,15 +414,23 @@ func startCluster(t *testing.T) *cluster {
 	require.NoError(t, err)
 	k.k8s, err = client.New(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
+
+	ctx := t.Context()
+	_, err = k.admin.CoreV1().Namespaces().Create(ctx,
+		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: coordinatorAccount.Namespace}}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = k.admin.CoreV1().ServiceAccounts(coordinatorAccount.Namespace).Create(ctx,
+		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: coordinatorAccount.Name}}, metav1.CreateOptions{})
+	require.NoError(t, err)
 	return k
 }
 
-// agentConfig returns a REST config that acts as the agents' ServiceAccount.
-func (k *cluster) agentConfig() *rest.Config {
+// coordinatorConfig returns a REST config that acts as the coordinator's ServiceAccount.
+func (k *cluster) coordinatorConfig() *rest.Config {
 	cfg := rest.CopyConfig(k.cfg)
 	cfg.Impersonate = rest.ImpersonationConfig{
-		UserName: "system:serviceaccount:" + agents.Namespace + ":" + agents.Name,
-		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + agents.Namespace, "system:authenticated"},
+		UserName: "system:serviceaccount:" + coordinatorAccount.Namespace + ":" + coordinatorAccount.Name,
+		Groups:   []string{"system:serviceaccounts", "system:serviceaccounts:" + coordinatorAccount.Namespace, "system:authenticated"},
 	}
 	return cfg
 }
@@ -430,10 +441,7 @@ func (k *cluster) agentConfig() *rest.Config {
 func (k *cluster) agentToken(t *testing.T) string {
 	t.Helper()
 	ctx := t.Context()
-	_, err := k.admin.CoreV1().Namespaces().Create(ctx,
-		&corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: agents.Namespace}}, metav1.CreateOptions{})
-	require.NoError(t, err)
-	_, err = k.admin.CoreV1().ServiceAccounts(agents.Namespace).Create(ctx,
+	_, err := k.admin.CoreV1().ServiceAccounts(agents.Namespace).Create(ctx,
 		&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: agents.Name}}, metav1.CreateOptions{})
 	require.NoError(t, err)
 	pod, err := k.admin.CoreV1().Pods(agents.Namespace).Create(ctx, &corev1.Pod{
@@ -454,7 +462,7 @@ func (k *cluster) agentToken(t *testing.T) string {
 	return r.Status.Token
 }
 
-// grantRBAC binds the ClusterRole the package doc gives to the agents'
+// grantRBAC binds the ClusterRole the package doc gives to the coordinator's
 // ServiceAccount.
 func (k *cluster) grantRBAC(t *testing.T) {
 	t.Helper()
@@ -475,7 +483,7 @@ func (k *cluster) grantRBAC(t *testing.T) {
 	_, err = k.admin.RbacV1().ClusterRoleBindings().Create(ctx, &rbacv1.ClusterRoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: "snapshot-coordinator"},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "snapshot-coordinator"},
-		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: agents.Namespace, Name: agents.Name}},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Namespace: coordinatorAccount.Namespace, Name: coordinatorAccount.Name}},
 	}, metav1.CreateOptions{})
 	require.NoError(t, err)
 }
@@ -484,7 +492,7 @@ func (k *cluster) grantRBAC(t *testing.T) {
 // the ServiceAccount issuer's discovery document until fail, and then answers
 // it with 503 Service Unavailable.
 type heldIssuer struct {
-	// config acts as the agents' ServiceAccount through the proxy.
+	// config acts as the coordinator's ServiceAccount through the proxy.
 	config *rest.Config
 	// requested is closed once the proxy holds a read of the issuer.
 	requested chan struct{}
@@ -522,7 +530,7 @@ func (k *cluster) holdIssuer(t *testing.T) *heldIssuer {
 		h.fail()
 		srv.Close()
 	})
-	h.config = &rest.Config{Host: srv.URL, Impersonate: k.agentConfig().Impersonate}
+	h.config = &rest.Config{Host: srv.URL, Impersonate: k.coordinatorConfig().Impersonate}
 	return h
 }
 
