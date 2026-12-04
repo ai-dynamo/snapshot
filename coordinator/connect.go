@@ -239,8 +239,8 @@ func (s *client) disconnected(nc *nats.Conn) {
 }
 
 // join waits until the coordinator admits the connection, binds the buckets,
-// reads Meta, makes the Store of each namespace, and starts verifying the
-// session when asked, watching its control keys, and timing its deadline.
+// reads Meta, makes the Store of each namespace, and starts the session
+// verifier, the control watch, and the deadline timer.
 func (s *client) join(ctx context.Context) error {
 	select {
 	case <-s.connected:

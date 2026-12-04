@@ -364,6 +364,8 @@ func TestRemoved(t *testing.T) {
 		ctx := within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
+		arrived := barrier(ctx, sessions[0], "admitted")
+		awaitKey(t, ses.raw(t, 1), session.BarrierKey("admitted", ses.spec.Members[0].ID))
 		// Arrivals, which only a member writes, until the bucket refuses one:
 		// the ended key is no smaller.
 		control := ses.raw(t, 0)
@@ -383,9 +385,21 @@ func TestRemoved(t *testing.T) {
 		start := time.Now()
 		require.NoError(t, h.srv.Remove(ctx, ses.spec.UID))
 		assert.Equal(t, []string{"opened"}, h.events(ses.spec), "the end must not have been recorded")
+		removed, cancel := context.WithTimeout(ctx, 2*coordinator.ClientPingInterval)
+		defer cancel()
+		select {
+		case err := <-arrived:
+			require.ErrorIs(t, err, session.ErrCoordinatorLost)
+		case <-removed.Done():
+			t.Fatal("the barrier still waits after the coordinator removed its session")
+		}
 		for _, s := range sessions {
-			awaitDone(t, s)
-			require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+			select {
+			case <-s.Done():
+				require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+			case <-removed.Done():
+				t.Fatal("the member still waits after the coordinator removed its session")
+			}
 		}
 		t.Logf("every member found its session gone %s after Remove", time.Since(start).Round(time.Millisecond))
 	})
