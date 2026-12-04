@@ -404,6 +404,22 @@ func TestRemove(t *testing.T) {
 		require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
 	})
 
+	t.Run("buckets left without a session", func(t *testing.T) {
+		h := h.sub(t)
+		spec := h.spec(1)
+		buckets, _ := h.srv.bucketSpecs(spec)
+		for _, b := range buckets[:2] {
+			_, err := h.srv.createBucket(ctx, b)
+			require.NoError(t, err)
+		}
+		require.Nil(t, h.srv.lookup(spec.UID))
+		require.NoError(t, h.srv.Remove(ctx, spec.UID))
+		for _, b := range buckets {
+			_, err := h.srv.js.KeyValue(ctx, b.name)
+			require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
+		}
+	})
+
 	t.Run("an unknown attempt", func(t *testing.T) {
 		require.NoError(t, h.srv.Remove(ctx, "unknown"))
 	})

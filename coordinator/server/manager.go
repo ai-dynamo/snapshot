@@ -232,7 +232,7 @@ func (s *Server) create(ctx context.Context, spec Spec, buckets []bucketSpec, re
 			return
 		}
 		cancel()
-		if err := s.deleteBuckets(context.WithoutCancel(ctx), spec); err != nil {
+		if err := s.deleteBuckets(context.WithoutCancel(ctx), spec.UID); err != nil {
 			s.log.Error(err, "Deleting the buckets of a session that failed to open failed", "attempt", spec.UID)
 		}
 	}()
@@ -349,11 +349,10 @@ func (s *Server) createBucket(ctx context.Context, b bucketSpec) (jetstream.KeyV
 	return kv, nil
 }
 
-// deleteBuckets deletes all of the buckets of spec's attempt, whether or not
-// they exist.
-func (s *Server) deleteBuckets(ctx context.Context, spec Spec) error {
+// deleteBuckets deletes all buckets for the attempt identified by uid.
+func (s *Server) deleteBuckets(ctx context.Context, uid types.UID) error {
 	var errs []error
-	for _, name := range session.Buckets(string(spec.UID)) {
+	for _, name := range session.Buckets(string(uid)) {
 		if err := s.js.DeleteKeyValue(ctx, name); err != nil && !errors.Is(err, jetstream.ErrBucketNotFound) &&
 			!errors.Is(err, jetstream.ErrStreamNotFound) {
 			errs = append(errs, fmt.Errorf("delete bucket %s: %w", name, err))
@@ -565,8 +564,8 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 //
 // A session that cannot be failed first, such as when its control bucket has no
 // room for the ended key, is removed all the same. A session whose buckets
-// cannot be deleted is kept, so a retry finds it again. Removing an attempt
-// with no session does nothing.
+// cannot be deleted is kept, so a retry finds it again. If no session exists,
+// Remove deletes any buckets left by a failed Ensure.
 func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	s.control.Lock()
 	defer s.control.Unlock()
@@ -574,15 +573,17 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 		return errShutdown
 	}
 	a := s.lookup(uid)
+	if a != nil {
+		if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
+			s.log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
+		}
+		a.cancel()
+	}
+	if err := s.deleteBuckets(ctx, uid); err != nil {
+		return fmt.Errorf("remove attempt %s: %w", uid, err)
+	}
 	if a == nil {
 		return nil
-	}
-	if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
-		s.log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
-	}
-	a.cancel()
-	if err := s.deleteBuckets(ctx, a.spec); err != nil {
-		return fmt.Errorf("remove attempt %s: %w", uid, err)
 	}
 	s.discard(a)
 	s.mu.Lock()
