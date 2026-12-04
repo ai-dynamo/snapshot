@@ -371,6 +371,18 @@ func TestInvalidReason(t *testing.T) {
 	}
 }
 
+// TestOldConnectionDoesNotStartGrace covers a reconnect admitted before its
+// session was recreated. The server never counted that connection.
+func TestOldConnectionDoesNotStartGrace(t *testing.T) {
+	h := newHarness(t)
+	spec := h.spec(1)
+	conn := natsserver.ClientInfo{ID: 1, User: session.UserName(string(spec.UID), spec.Members[0].ID)}
+	h.srv.connected(conn)
+	require.NoError(t, h.srv.Ensure(within(t), spec))
+	h.srv.disconnected(conn)
+	require.Zero(t, h.clock.Armed(DefaultGrace))
+}
+
 // TestRemove covers removing a session: one still open fails with Cancelled,
 // and its buckets go. What a member makes of that is sessiontest's to test: a
 // member may find the buckets gone before it receives the end.

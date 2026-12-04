@@ -222,6 +222,7 @@ func TestCoordinatorLost(t *testing.T) {
 				h, ses, err := writeBeforeRecreated(t, tt.write)
 				_, got := ses.rawBucket(t, 1, tt.bucket(string(ses.spec.UID))).Get(within(t), tt.key)
 				require.ErrorIs(t, got, jetstream.ErrKeyNotFound, "the write reached the recreated session")
+				h.clock.Step(server.DefaultGrace)
 				assert.Equal(t, []string{"opened"}, h.events(ses.spec),
 					"the recreated session must stay open: the member reconnected before it existed")
 				require.ErrorIs(t, err, session.ErrCoordinatorLost)

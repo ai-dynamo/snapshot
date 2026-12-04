@@ -92,6 +92,9 @@ func (s *Server) disconnected(c natsserver.ClientInfo) {
 	if !ok {
 		return
 	}
+	if _, counted := a.conns[member][c.ID]; !counted {
+		return
+	}
 	delete(a.conns[member], c.ID)
 	if len(a.conns[member]) > 0 || a.grace[member] != nil {
 		return
