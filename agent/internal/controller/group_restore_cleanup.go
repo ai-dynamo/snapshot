@@ -55,11 +55,6 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 	}
 
 	outcome := failedOutcome(nil, live, reason, errors.New(message))
-	if held := w.pendingRestoreOutcome(live); held != nil && held.panicPod != nil {
-		saved := *held
-		saved.groupReason = reason
-		outcome = &saved
-	}
 	outcome.skipDestinationCleanup = true
 	destination := groupDestinationToEnd(live, restore)
 	if destination == "" {
@@ -67,13 +62,9 @@ func (w *NodeController) endGroupDestination(ctx context.Context, log logr.Logge
 		return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
 	}
 	replaced := func(live *corev1.Pod, err error) (*corev1.Pod, bool) {
-		if outcome.panicPod != nil {
-			return nil, w.finishGroupRestore(ctx, log, live, outcome) != nil
-		}
-		if isRestoreTerminal(live) {
-			return nil, w.handleTerminalRestorePod(ctx, live)
-		}
-		return nil, w.finishGroupRestore(ctx, log, live, replacedContainerOutcome(member, live, err)) != nil
+		report := replacedContainerOutcome(member, live, err)
+		report.groupReason = reason
+		return nil, w.finishGroupRestore(ctx, log, live, report) != nil
 	}
 	pin := pinnedContainer(member)
 	pinned := pinnedContainerID(member)

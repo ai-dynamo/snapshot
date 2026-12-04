@@ -325,10 +325,18 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 		}
 	}
 	log := w.log.WithValues("pod", client.ObjectKeyFromObject(pod).String(), "attempt", claim)
+	refuse := func(cause error) bool {
+		outcome := failedOutcome(nil, pod, "", cause)
+		outcome.reason = podcontract.RestoreReasonIncompatible
+		return w.finishGroupRestore(ctx, log, pod, outcome) != nil
+	}
 	if pod.DeletionTimestamp != nil {
 		return w.removeRestoreFinalizerWithEvent(ctx, pod)
 	}
 	if claim == "" {
+		if isRestoreTerminal(pod) {
+			return w.removeRestoreFinalizerWithEvent(ctx, pod)
+		}
 		if outcome := w.pendingRestoreOutcome(pod); outcome != nil && outcome.panicPod != nil {
 			if maps.Equal(pod.Annotations, outcome.panicPod.Annotations) &&
 				maps.Equal(pod.Labels, outcome.panicPod.Labels) {
@@ -342,7 +350,7 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 			_, claimErr = podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
 		}
 		if claimErr != nil {
-			return w.reportGroupRestoreWait(ctx, log, pod, podcontract.RestoreReasonIncompatible, claimErr.Error())
+			return refuse(claimErr)
 		}
 		return w.reportGroupRestoreWait(ctx, log, pod, reasonGroupPending, "Waiting for the operator to claim this Pod")
 	}
@@ -394,7 +402,7 @@ func (w *NodeController) processGroupRestorePod(ctx context.Context, pod *corev1
 		return w.handleTerminalRestorePod(ctx, pod)
 	}
 	if claimErr != nil && reason == "" {
-		return w.reportGroupRestoreWait(ctx, log, pod, podcontract.RestoreReasonIncompatible, claimErr.Error())
+		return refuse(claimErr)
 	}
 	if member == nil {
 		if reason != "" {
@@ -439,11 +447,18 @@ func (w *NodeController) reportGroupRestoreWait(ctx context.Context, log logr.Lo
 	if c := findRestoredCondition(pod); c != nil && c.Status == corev1.ConditionFalse && c.Reason == reason && c.Message == message {
 		return false
 	}
+	return w.writeGroupRestoreCondition(ctx, log, pod, reason, message)
+}
+
+func (w *NodeController) writeGroupRestoreCondition(ctx context.Context, log logr.Logger, pod *corev1.Pod, reason, message string) bool {
 	claim := ktypes.UID(pod.Annotations[podcontract.RestoreGroupUIDAnnotation])
 	_, err := targetstatus.Apply(ctx, w.clientset, pod, pod.UID, claim, targetstatus.RestoreFieldManager, nil, corev1.PodCondition{
 		Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: reason, Message: message,
 	})
-	if err != nil && !errors.Is(err, targetstatus.ErrReplaced) && !errors.Is(err, targetstatus.ErrClaimChanged) && !apierrors.IsNotFound(err) {
+	switch {
+	case errors.Is(err, targetstatus.ErrReplaced) || apierrors.IsNotFound(err):
+		w.forgetGroupTarget(pod.UID)
+	case err != nil && !errors.Is(err, targetstatus.ErrClaimChanged):
 		log.Error(err, "Failed to report the group restore state")
 		return true
 	}
@@ -1056,6 +1071,22 @@ func (w *NodeController) recordGroupRestoreOutcome(ctx context.Context, pod *cor
 // marks the Pod handled, tells its owner, and lifts the restore finalizer.
 // A Pod that is gone or was replaced has nothing to report on.
 func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger, pod *corev1.Pod, outcome *restoreOutcome) error {
+	alreadyReported := w.restoreHandled(pod)
+	if outcome.groupReason != "" && outcome.status == corev1.ConditionFalse {
+		if held := w.pendingRestoreOutcome(pod); held != nil && held.status == corev1.ConditionFalse {
+			memberReport := *held
+			memberReport.groupReason = outcome.groupReason
+			memberReport.skipDestinationCleanup = memberReport.skipDestinationCleanup || outcome.skipDestinationCleanup
+			outcome = &memberReport
+		} else if isRestoreTerminal(pod) && !isRestoreSucceeded(pod) {
+			// After restart, the live condition holds the member's report.
+			previous := findRestoredCondition(pod)
+			memberReport := *outcome
+			memberReport.status, memberReport.reason, memberReport.message = previous.Status, previous.Reason, previous.Message
+			outcome = &memberReport
+			alreadyReported = true
+		}
+	}
 	written, err := w.recordGroupRestoreOutcome(ctx, pod, outcome)
 	if errors.Is(err, targetstatus.ErrContainerChanged) {
 		live, readErr := w.readClaimedGroupPod(ctx, pod, outcome.attempt)
@@ -1080,8 +1111,8 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 		log.Info("The restore Pod's claim changed; abandoning the report")
 		return nil
 	case errors.Is(err, targetstatus.ErrReplaced) || apierrors.IsNotFound(err):
+		w.forgetGroupTarget(pod.UID)
 		log.Info("The restore Pod is gone or was replaced; nothing to report on", "reason", outcome.reason)
-		w.markRestoreHandled(pod)
 		return nil
 	case err != nil:
 		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
@@ -1096,7 +1127,7 @@ func (w *NodeController) finishGroupRestore(ctx context.Context, log logr.Logger
 	if outcome.groupReason != "" {
 		reason = outcome.groupReason
 	}
-	if outcome.status == corev1.ConditionTrue || written == nil || !isRestoreSucceeded(written) {
+	if outcome.status == corev1.ConditionTrue || (!alreadyReported && (written == nil || !isRestoreSucceeded(written))) {
 		emitPodEvent(ctx, w.clientset, log, pod, snapshotEventComponent, eventType, reason, outcome.message)
 	}
 	if err := w.removeRestoreFinalizer(ctx, pod); err != nil {
@@ -1116,8 +1147,10 @@ func (w *NodeController) failGroupRestoreAfterPanic(ctx context.Context, pod *co
 		outcome.reason = reasonGroupPending
 	}
 	w.podGroups.restoreOutcomes.Store(pod.UID, outcome)
+	// Apply even if the cached condition matches. A Pod deleted while its
+	// worker was running has no later event to discard the saved outcome.
 	for range panicStatusRetries {
-		if !w.reportGroupRestoreWait(ctx, w.log, pod, outcome.reason, outcome.message) {
+		if !w.writeGroupRestoreCondition(ctx, w.log, pod, outcome.reason, outcome.message) {
 			return false
 		}
 	}

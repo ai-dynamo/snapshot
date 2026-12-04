@@ -654,6 +654,120 @@ func TestFailedAttemptEndsOnlyUnreleasedClaimedDestinations(t *testing.T) {
 	}
 }
 
+func TestFailedAttemptKeepsARefusedMembersReport(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		restarted bool
+		invalid   bool
+	}{
+		{name: "saved report"},
+		{name: "report from the live Pod after restart", restarted: true},
+		{name: "invalid declaration on a claimed Pod", invalid: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			if tc.invalid {
+				pod.Annotations[podcontract.RestoreFromAnnotation] = "snapshot-a"
+			}
+			w, k, _ := groupRestoreController(t, nil, rg, nil)
+			message := "the destination GPU type cannot restore the snapshot"
+			if tc.invalid {
+				assert.False(t, serveTarget(t, w, pod))
+				message = "a claimed group restore Pod must not carry " + podcontract.RestoreFromAnnotation
+			} else {
+				outcome := failedOutcome(restoreMemberOf(rg.restore, pod.UID), pod, "", errors.New(message))
+				outcome.reason = podcontract.RestoreReasonIncompatible
+				require.NoError(t, w.finishGroupRestore(t.Context(), w.log, pod, outcome))
+			}
+			if tc.restarted {
+				w.forgetGroupTarget(pod.UID)
+				w.handledRestores.Delete(string(pod.UID))
+			}
+			failRestoreAttempt(rg)
+			require.NoError(t, w.podGroups.restores.Update(mustUnstructured(t, rg.restore)))
+
+			assert.False(t, serveTarget(t, w, pod))
+			restored := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+			require.NotNil(t, restored)
+			assert.Equal(t, podcontract.RestoreReasonIncompatible, restored.Reason)
+			assert.Equal(t, message, restored.Message)
+			groupFailed := podCondition(t, w, pod.Name, podcontract.GroupRestoreFailedCondition)
+			require.NotNil(t, groupFailed)
+			assert.Equal(t, session.ReasonCancelled, groupFailed.Reason)
+			assert.Equal(t, []int{7}, k.list(), "the unreleased destination still needs cleanup")
+			clientset := w.clientset.(*fake.Clientset)
+			assert.Len(t, eventsForReason(clientset, podcontract.RestoreReasonIncompatible), 1)
+			assert.Empty(t, eventsForReason(clientset, session.ReasonCancelled), "the member already got its final event")
+		})
+	}
+}
+
+func TestUnclaimedGroupRestoreKeepsATerminalRefusal(t *testing.T) {
+	rg := newRestoreGroup(t)
+	pod := rg.pods[0]
+	delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	delete(pod.Labels, "member")
+	w, _, _ := groupRestoreController(t, nil, rg, nil)
+
+	assert.False(t, serveTarget(t, w, pod))
+	refused := podCondition(t, w, pod.Name, podcontract.RestoredCondition)
+	require.NotNil(t, refused)
+	require.Equal(t, podcontract.RestoreReasonIncompatible, refused.Reason)
+
+	live := readTarget(t, w, pod)
+	live.Labels["member"] = "leader"
+	_, err := w.clientset.CoreV1().Pods(pod.Namespace).Update(t.Context(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assert.False(t, serveTarget(t, w, pod))
+	assert.Equal(t, refused, podCondition(t, w, pod.Name, podcontract.RestoredCondition))
+}
+
+func TestGroupRestoreDropsASavedReportForADeletedPod(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		panicked, repeated bool
+	}{
+		{name: "final report"},
+		{name: "panic report", panicked: true},
+		{name: "repeated panic report", panicked: true, repeated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			cause := errors.New("restore failed")
+			if tc.repeated {
+				setPodCondition(&pod.Status, corev1.PodCondition{
+					Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse,
+					Reason: podcontract.RestoreReasonFailed, Message: cause.Error(),
+				})
+			}
+			w, _, _ := groupRestoreController(t, nil, rg, nil)
+			clientset := w.clientset.(*fake.Clientset)
+			resource := corev1.SchemeGroupVersion.WithResource("pods")
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "status" {
+					return false, nil, nil
+				}
+				// ApplyStatus to a deleted Pod cannot create it again.
+				_, err := clientset.Tracker().Get(resource, action.GetNamespace(), action.(clientgotesting.PatchAction).GetName())
+				return err != nil, nil, err
+			})
+			require.NoError(t, clientset.CoreV1().Pods(pod.Namespace).Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+			w.forgetRestorePod(pod)
+
+			if tc.panicked {
+				assert.False(t, w.failRestoreAfterPanic(t.Context(), client.ObjectKeyFromObject(pod), pod, cause))
+			} else {
+				outcome := failedOutcome(restoreMemberOf(rg.restore, pod.UID), pod, "", cause)
+				require.NoError(t, w.finishGroupRestore(t.Context(), w.log, pod, outcome))
+			}
+			assert.Nil(t, w.pendingRestoreOutcome(pod))
+			assert.False(t, w.restoreHandled(pod))
+		})
+	}
+}
+
 func TestFailedUnpinnedGroupRestoreRecognizesAStoppedProxy(t *testing.T) {
 	for _, released := range []bool{false, true} {
 		name := "unreleased"
