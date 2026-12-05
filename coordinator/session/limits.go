@@ -65,6 +65,7 @@ func MaxMetaBytes(members int) int {
 		Members: make([]Member, members),
 		// The latest time JSON holds, at the widest UTC offset.
 		Deadline:        time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.FixedZone("", -(23*60*60+59*60))),
+		Epoch:           math.MaxUint64,
 		MaxValue:        math.MaxInt,
 		MaxLibraryValue: math.MaxInt,
 	}

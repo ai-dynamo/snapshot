@@ -179,10 +179,6 @@ func ValidateAttempt(s string) error {
 	return ValidateName(s)
 }
 
-// JoinedPassword marks reconnects of a member that has read its session's
-// metadata. A member joining for the first time sends an empty password.
-const JoinedPassword = "joined"
-
 // UserName identifies a member's connection by attempt and member.
 func UserName(attempt, member string) string { return attempt + "/" + member }
 
@@ -210,11 +206,14 @@ type Member struct {
 	Rank int `json:"rank"`
 }
 
-// Meta carries the attempt's membership, deadline, and value limits.
+// Meta carries the session's epoch and the attempt's membership, deadline and value limits.
 type Meta struct {
 	// Members is the whole membership, ordered by rank, so Members[i].Rank is
 	// i.
 	Members []Member `json:"members"`
+
+	// Epoch identifies the session. It is nonzero and stays fixed for its life.
+	Epoch uint64 `json:"epoch"`
 
 	// Deadline bounds the whole attempt.
 	Deadline time.Time `json:"deadline"`

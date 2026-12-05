@@ -5,7 +5,9 @@ package server
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -13,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
@@ -97,6 +100,45 @@ type switchingDialer struct {
 
 func (d *switchingDialer) Dial(network, _ string) (net.Conn, error) {
 	return d.dialer.Dial(network, d.address.Load().(string))
+}
+
+// Locate supplies the same address to the production client's dialer.
+func (d *switchingDialer) Locate(context.Context) (string, error) {
+	return d.address.Load().(string), nil
+}
+
+// TestReplayWithoutMeta reconnects into a control bucket that exists before
+// its Meta write, while the replacement has no registered session.
+func TestReplayWithoutMeta(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+	spec := h.ensure(1)
+	locator := &switchingDialer{}
+	locator.address.Store(h.srv.Addr().String())
+	client, err := coordinator.Connect(ctx, coordinator.Config{
+		Locator: locator, ServerName: "localhost", Clock: h.clock,
+		RootCAs: func() (*x509.CertPool, error) { return h.ca, nil },
+		Token:   func() (string, error) { return agentToken, nil },
+		Attempt: string(spec.UID), Member: spec.Members[0].ID,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, client.Close()) })
+
+	replacement, err := New(h.cfg)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, replacement.Shutdown(testclock.Within(t))) })
+	buckets, _ := replacement.bucketSpecs(spec)
+	_, err = replacement.createBucket(ctx, buckets[0])
+	require.NoError(t, err)
+	replacement.MarkReady()
+	locator.address.Store(replacement.Addr().String())
+	h.srv.disconnectAttemptMembers(spec.UID)
+	select {
+	case <-client.Done():
+		require.ErrorIs(t, client.Err(), session.ErrCoordinatorLost)
+	case <-ctx.Done():
+		t.Fatal("replay without Meta did not end the session")
+	}
 }
 
 // TestTLSFirstReconnectUsesCustomDialer checks that an admitted member

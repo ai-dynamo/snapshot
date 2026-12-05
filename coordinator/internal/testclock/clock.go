@@ -17,9 +17,7 @@ import (
 
 // Within returns a context that bounds a test's waits in real time.
 func Within(t testing.TB) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancel)
-	return ctx
+	return Deadline(t, 20*time.Second)
 }
 
 // Clock is a fake clock that behaves as the real one does: it runs an

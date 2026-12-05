@@ -23,6 +23,7 @@ type hostedSession struct {
 	host    *Server
 	spec    Spec
 	members []session.Member
+	epoch   uint64
 	control jetstream.KeyValue
 	buckets []string
 	life    context.Context
@@ -30,6 +31,8 @@ type hostedSession struct {
 
 	deadline clock.Timer
 	conns    map[string]map[uint64]struct{}
+	// admitted holds member connections until their CONNECT event arrives.
+	admitted map[uint64]struct{}
 	grace    map[string]clock.Timer
 	// outcome is nil until the ended record has been written or observed.
 	outcome error
@@ -37,10 +40,10 @@ type hostedSession struct {
 	ending bool
 }
 
-func newHostedSession(host *Server, spec Spec) *hostedSession {
+func newHostedSession(host *Server, spec Spec, epoch uint64) *hostedSession {
 	life, cancel := context.WithCancel(context.Background())
 	return &hostedSession{
-		host: host, spec: spec, members: spec.byRank(), life: life, cancel: cancel,
+		host: host, spec: spec, members: spec.byRank(), epoch: epoch, life: life, cancel: cancel,
 		conns: make(map[string]map[uint64]struct{}), grace: make(map[string]clock.Timer),
 	}
 }
@@ -281,25 +284,56 @@ func (a *hostedSession) endEventually(value []byte) {
 	}()
 }
 
-// end writes the first outcome. If another writer won, it returns that
-// outcome instead.
+// end records an outcome only while this session owns the bucket.
 func (a *hostedSession) end(ctx context.Context, value []byte) error {
 	s := a.host
+	s.control.Lock()
+	defer s.control.Unlock()
+	if s.isShutdown() {
+		return errShutdown
+	}
+	return a.endLocked(ctx, value)
+}
+
+// endLocked writes the first outcome. If another writer won, it returns that
+// outcome instead. The caller holds Server.control.
+func (a *hostedSession) endLocked(ctx context.Context, value []byte) error {
+	s := a.host
+	if s.lookup(a.spec.UID) != a {
+		return session.ErrNotFound
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	outcome := a.outcome
 	s.mu.Unlock()
 	if outcome != nil {
 		return outcome
 	}
-	_, err := a.control.Create(ctx, session.KeyEnded, value)
+	err := a.publishEnd(ctx, value)
 	if err == nil {
 		a.recordOutcome(value)
 		return nil
 	}
-	if !errors.Is(err, jetstream.ErrKeyExists) {
+	if !sequenceConflict(err) {
 		return err
 	}
 	return a.readOutcome(ctx)
+}
+
+// publishEnd writes ended once. The caller holds Server.control and has
+// checked ownership of the bucket, including when creating a terminal session.
+func (a *hostedSession) publishEnd(ctx context.Context, value []byte, opts ...jetstream.PublishOpt) error {
+	_, err := a.host.js.Publish(ctx, session.Subject(a.control.Bucket(), session.KeyEnded), value,
+		append(opts, jetstream.WithExpectLastSequencePerSubject(0))...)
+	return err
+}
+
+func sequenceConflict(err error) bool {
+	api, ok := errors.AsType[*jetstream.APIError](err)
+	return ok && (api.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequence ||
+		api.ErrorCode == jetstream.JSErrCodeStreamWrongLastSequenceConstant)
 }
 
 // readOutcome observes the durable outcome before deciding permissions or
@@ -355,4 +389,5 @@ func (a *hostedSession) stop() {
 	}
 	clear(a.grace)
 	clear(a.conns)
+	clear(a.admitted)
 }

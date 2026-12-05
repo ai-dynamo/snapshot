@@ -129,7 +129,7 @@ func (h *harness) restart(specs ...server.Spec) {
 	h.t.Helper()
 	h.replace()
 	for _, spec := range specs {
-		require.NoError(h.t, h.srv.EnsureEnded(testclock.Within(h.t), spec, session.ReasonCoordinatorLost))
+		require.NoError(h.t, h.srv.Ensure(testclock.Within(h.t), spec))
 	}
 	h.srv.MarkReady()
 }

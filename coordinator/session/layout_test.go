@@ -126,6 +126,7 @@ func TestMaxControlValue(t *testing.T) {
 func TestMaxMetaBytes(t *testing.T) {
 	for _, members := range []int{1, 10, MaxMembers} {
 		meta := Meta{
+			Epoch:           math.MaxUint64,
 			Deadline:        time.Date(2026, 10, 30, 12, 0, 0, 123456789, time.FixedZone("", 5*60*60+30*60)),
 			MaxValue:        math.MaxInt,
 			MaxLibraryValue: math.MaxInt,

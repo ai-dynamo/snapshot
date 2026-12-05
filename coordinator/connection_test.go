@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testcert"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
@@ -78,17 +79,18 @@ func transportServer(t *testing.T, cert tls.Certificate) *server.Server {
 type transportFixture struct {
 	spec    server.Spec
 	cert    tls.Certificate
+	roots   *x509.CertPool
 	client  *client
 	locator *transportLocator
 }
 
-func transportClient(t *testing.T, ctx context.Context) transportFixture {
+func transportClient(t *testing.T, ctx context.Context, peers ...session.Member) transportFixture {
 	t.Helper()
 	roots, cert := testcert.New(t)
 	srv := transportServer(t, cert)
 	spec := server.Spec{
 		UID: "test-attempt", Deadline: time.Now().Add(time.Hour),
-		Members: []session.Member{{ID: "member", Rank: 0}},
+		Members: append([]session.Member{{ID: "member", Rank: 0}}, peers...),
 	}
 	require.NoError(t, srv.Ensure(ctx, spec))
 	locator := &transportLocator{stalled: make(chan struct{}, 1), stopped: make(chan error, 1)}
@@ -100,7 +102,7 @@ func transportClient(t *testing.T, ctx context.Context) transportFixture {
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
-	return transportFixture{spec: spec, cert: cert, client: s, locator: locator}
+	return transportFixture{spec: spec, cert: cert, roots: roots, client: s, locator: locator}
 }
 
 // receive waits for a synchronization event, using the test context only as a
@@ -154,11 +156,23 @@ func (b *heldControl) WatchFiltered(ctx context.Context, keys []string, opts ...
 	return b.KeyValue.WatchFiltered(ctx, keys, opts...)
 }
 
-// TestLeaveCrossingReconnectToEndedSession proves an older write can reach
+// TestLeaveCrossingReconnectToReplacement proves an older write can reach
 // the replacement connection during replay, and the server rejects it.
-func TestLeaveCrossingReconnectToEndedSession(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+func TestLeaveCrossingReconnectToReplacement(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason string
+		ended        bool
+	}{
+		{name: "live", reason: session.ReasonCoordinatorLost},
+		{name: "ended", reason: session.ReasonDeadlineExceeded, ended: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) { leaveCrossingReconnect(t, tt.ended, tt.reason) })
+	}
+}
+
+func leaveCrossingReconnect(t *testing.T, ended bool, reason string) {
+	t.Helper()
+	ctx := testclock.Deadline(t, 15*time.Second)
 	f := transportClient(t, ctx)
 	s := f.client
 	control := &heldControl{
@@ -182,16 +196,95 @@ func TestLeaveCrossingReconnectToEndedSession(t *testing.T) {
 	receive(t, ctx, control.write)
 
 	replacement := transportServer(t, f.cert)
-	require.NoError(t, replacement.EnsureEnded(ctx, f.spec, session.ReasonCoordinatorLost))
+	if ended {
+		require.NoError(t, replacement.EnsureEnded(ctx, f.spec, reason))
+	} else {
+		require.NoError(t, replacement.Ensure(ctx, f.spec))
+	}
 	f.locator.pointTo(replacement)
 	require.NoError(t, s.nc.ForceReconnect())
 	receive(t, ctx, control.replay)
 	close(control.send)
 	require.ErrorContains(t, receive(t, ctx, rejected), "left.member")
 	close(control.deliver)
-	require.ErrorIs(t, receive(t, ctx, done), session.ErrCoordinatorLost)
-	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+	want := &session.AbortError{Reason: reason}
+	require.ErrorIs(t, receive(t, ctx, done), want)
+	require.ErrorIs(t, s.Err(), want)
 	require.EqualValues(t, 1, control.puts.Load())
+	kv := f.rawControl(t, ctx, replacement, f.spec.Members[0].ID)
+	_, err := kv.Get(ctx, session.LeftKey(f.spec.Members[0].ID))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
+// rawControl accesses another coordinator's control bucket through a new
+// member connection, so assertions inspect the stored records.
+func (f transportFixture) rawControl(
+	t *testing.T, ctx context.Context, srv *server.Server, member string,
+) jetstream.KeyValue {
+	t.Helper()
+	nc, err := nats.Connect("tls://"+srv.Addr().String(),
+		nats.Secure(&tls.Config{RootCAs: f.roots, ServerName: "localhost", MinVersion: tls.VersionTLS13}),
+		nats.TLSHandshakeFirst(), nats.NoReconnect(), nats.Token("test-token"),
+		nats.UserInfo(session.UserName(string(f.spec.UID), member), ""),
+		nats.CustomInboxPrefix(session.InboxPrefix(string(f.spec.UID), member)))
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	kv, err := js.KeyValue(ctx, session.ControlBucket(string(f.spec.UID)))
+	require.NoError(t, err)
+	return kv
+}
+
+// TestReplayAfterReadOnlyAdmission checks the absent-to-live race. The old
+// connection has read-only permissions before the replacement exists.
+func TestReplayAfterReadOnlyAdmission(t *testing.T) {
+	ctx := testclock.Deadline(t, 15*time.Second)
+	f := transportClient(t, ctx, session.Member{ID: "peer", Rank: 1})
+	s := f.client
+	control := &heldControl{
+		KeyValue: s.control.kv, ctx: ctx,
+		write: make(chan struct{}), send: make(chan struct{}),
+		replay: make(chan struct{}), deliver: make(chan struct{}),
+	}
+	s.control.kv = control
+	s.start()
+	barrier := make(chan error, 1)
+	go func() { barrier <- s.Barrier(ctx, "ready") }()
+	require.Eventually(t, func() bool {
+		_, err := control.KeyValue.Get(ctx, session.BarrierKey("ready", s.member))
+		return err == nil
+	}, 5*time.Second, 5*time.Millisecond)
+	leave := make(chan error, 1)
+	go func() { leave <- s.Leave(ctx) }()
+	receive(t, ctx, control.write)
+
+	replacement := transportServer(t, f.cert)
+	f.locator.pointTo(replacement)
+	require.NoError(t, s.nc.ForceReconnect())
+	receive(t, ctx, control.replay)
+	require.NoError(t, replacement.Ensure(ctx, f.spec))
+	var kv jetstream.KeyValue
+	for _, m := range f.spec.Members {
+		kv = f.rawControl(t, ctx, replacement, m.ID)
+		_, err := kv.Create(ctx, session.BarrierKey("ready", m.ID), nil)
+		require.NoError(t, err)
+	}
+	rejected := make(chan error, 1)
+	s.nc.SetErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+		select {
+		case rejected <- err:
+		default:
+		}
+	})
+	close(control.send)
+	require.ErrorIs(t, receive(t, ctx, rejected), nats.ErrPermissionViolation)
+	close(control.deliver)
+	require.ErrorIs(t, receive(t, ctx, barrier), session.ErrCoordinatorLost)
+	require.ErrorIs(t, receive(t, ctx, leave), session.ErrCoordinatorLost)
+	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+	_, err := kv.Get(ctx, session.LeftKey(s.member))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
 }
 
 type heldGet struct {
@@ -213,8 +306,7 @@ func (b *heldGet) GetLastMsgForSubject(ctx context.Context, subject string) (*je
 // TestGetDiscardsReplyAcrossReconnect holds a successful reply from the old
 // connection until the new connection has replayed, then checks Get retries.
 func TestGetDiscardsReplyAcrossReconnect(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	ctx := testclock.Deadline(t, 15*time.Second)
 	f := transportClient(t, ctx)
 	s := f.client
 	st := s.Snapshot().(*store)
@@ -256,8 +348,7 @@ func TestGetDiscardsReplyAcrossReconnect(t *testing.T) {
 // TestCloseCancelsLocator checks Close while NATS holds its connection lock
 // waiting on a reconnect address.
 func TestCloseCancelsLocator(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	ctx := testclock.Deadline(t, 15*time.Second)
 	f := transportClient(t, ctx)
 	s := f.client
 	s.start()
@@ -294,14 +385,13 @@ func (b *delayedDataBind) KeyValue(ctx context.Context, name string) (jetstream.
 	return b.JetStream.KeyValue(ctx, name)
 }
 
-// TestJoinAcrossCoordinatorRestart checks that a join reads the replacement
-// outcome even when the old coordinator's Meta looked live.
+// TestJoinAcrossCoordinatorRestart interrupts the initial join after Meta
+// arrives. The reconnect presents that epoch even while a data bind is pending.
 func TestJoinAcrossCoordinatorRestart(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	ctx := testclock.Deadline(t, 15*time.Second)
 	f := transportClient(t, ctx)
 	s := f.client
-	s.rejoining.Store(false)
+	s.epoch.Store(0)
 	js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
 	require.NoError(t, err)
 	bind := &delayedDataBind{
@@ -311,9 +401,10 @@ func TestJoinAcrossCoordinatorRestart(t *testing.T) {
 	result := make(chan error, 1)
 	go func() { result <- s.joinBuckets(ctx, bind) }()
 	receive(t, ctx, bind.started)
+	require.NotZero(t, s.epoch.Load(), "the join must pin Meta before the connection changes")
 
 	replacement := transportServer(t, f.cert)
-	require.NoError(t, replacement.EnsureEnded(ctx, f.spec, session.ReasonCoordinatorLost))
+	require.NoError(t, replacement.Ensure(ctx, f.spec))
 	reconnected := s.nc.StatusChanged(nats.CONNECTED)
 	f.locator.pointTo(replacement)
 	require.NoError(t, s.nc.ForceReconnect())
@@ -342,8 +433,7 @@ func (kv endBeforeLeaveReply) Put(ctx context.Context, key string, value []byte)
 // TestLeaveThatClosesTheSession checks that the last Leave succeeds even if
 // the session's outcome reaches the member before its write's reply.
 func TestLeaveThatClosesTheSession(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	ctx := testclock.Deadline(t, 15*time.Second)
 	s := transportClient(t, ctx).client
 	s.control.kv = endBeforeLeaveReply{KeyValue: s.control.kv, ended: s.Done()}
 	s.start()

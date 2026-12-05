@@ -109,8 +109,8 @@ type client struct {
 	joined  bool
 	events  *controlWatcher
 
-	// rejoining is set once the member has read its session's metadata.
-	rejoining atomic.Bool
+	// epoch is pinned by the first valid Meta read and sent on reconnect.
+	epoch atomic.Uint64
 
 	inflight inflight
 

@@ -5,6 +5,8 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,9 +114,6 @@ func (s *Server) ensure(ctx context.Context, spec Spec, reason string) error {
 		}
 		return nil
 	}
-	if _, removed := s.removed[spec.UID]; removed {
-		return fmt.Errorf("attempt %s lost its session: %w", spec.UID, session.ErrInvalid)
-	}
 	if err := s.cleanBuckets(ctx, spec.UID, s.removing[spec.UID]); err != nil {
 		return fmt.Errorf("clean up attempt %s before opening its session: %w", spec.UID, err)
 	}
@@ -157,9 +156,14 @@ func (s *Server) ensure(ctx context.Context, spec Spec, reason string) error {
 func (s *Server) create(
 	ctx context.Context, spec Spec, buckets []bucketSpec, reason string,
 ) (_ *hostedSession, err error) {
-	a := newHostedSession(s, spec)
+	epoch, err := newEpoch()
+	if err != nil {
+		return nil, err
+	}
+	a := newHostedSession(s, spec, epoch)
 	meta, err := json.Marshal(session.Meta{
 		Members:         a.members,
+		Epoch:           epoch,
 		Deadline:        spec.Deadline,
 		MaxValue:        s.cfg.MaxValue,
 		MaxLibraryValue: s.cfg.MaxLibraryValue,
@@ -187,7 +191,7 @@ func (s *Server) create(
 		return nil, fmt.Errorf("write meta: %w", err)
 	}
 	if reason != "" {
-		if _, err = a.control.Create(ctx, session.KeyEnded, []byte(reason)); err != nil {
+		if err = a.publishEnd(ctx, []byte(reason)); err != nil {
 			return nil, fmt.Errorf("write ended: %w", err)
 		}
 		return a, nil
@@ -202,6 +206,19 @@ func (s *Server) create(
 		return nil, err
 	}
 	return a, nil
+}
+
+// newEpoch draws a nonzero epoch for a new session.
+func newEpoch() (uint64, error) {
+	var buf [8]byte
+	for {
+		if _, err := rand.Read(buf[:]); err != nil {
+			return 0, fmt.Errorf("draw an epoch: %w", err)
+		}
+		if epoch := binary.BigEndian.Uint64(buf[:]); epoch != 0 {
+			return epoch, nil
+		}
+	}
 }
 
 // coordinatorConsumers is how many consumers the coordinator holds on each
@@ -331,7 +348,7 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 		return errShutdown
 	}
 	if a := s.lookup(uid); a != nil {
-		if err := a.end(ctx, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
+		if err := a.endLocked(ctx, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
 			s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
 		}
 		if err := s.deleteBucket(ctx, session.ControlBucket(string(uid))); err != nil {
@@ -341,7 +358,6 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 		delete(s.attempts, uid)
 		a.stop()
 		s.mu.Unlock()
-		s.removed[uid] = struct{}{}
 		s.cfg.Log.Info("Session removed", "attempt", uid)
 		s.disconnectAttemptMembers(uid)
 		s.removing[uid] = a.buckets[1:]

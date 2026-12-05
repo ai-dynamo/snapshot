@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -116,13 +117,17 @@ func (h *harness) ensure(n int) Spec {
 }
 
 // dial opens a plain NATS connection as member of spec, the way package session
-// defines it: under the member's user name, with token, with the joined bit on
+// defines it: under the member's user name, with token and its epoch on
 // reconnect, and with the member's own inbox. It never
 // reconnects, so a test reconnects a member by dialing again.
 func (h *harness) dial(spec Spec, member, token string, joined bool, opts ...nats.Option) (*nats.Conn, error) {
 	password := ""
 	if joined {
-		password = session.JoinedPassword
+		epoch := uint64(1)
+		if a := h.srv.lookup(spec.UID); a != nil {
+			epoch = a.epoch
+		}
+		password = strconv.FormatUint(epoch, 10)
 	}
 	uid := string(spec.UID)
 	return nats.Connect("tls://"+h.srv.Addr().String(), append([]nats.Option{

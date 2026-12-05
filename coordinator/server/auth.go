@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
+	"strconv"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -85,10 +86,14 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 	}
 	uid := types.UID(attempt)
 	log := s.cfg.Log.WithValues("attempt", attempt, "member", member)
-	joined := opts.Password == session.JoinedPassword
-	if !joined && opts.Password != "" {
-		log.V(1).Info("Refused a member with an invalid join state")
-		return false
+	var epoch uint64
+	if opts.Password != "" {
+		var err error
+		epoch, err = strconv.ParseUint(opts.Password, 10, 64)
+		if err != nil || epoch == 0 {
+			log.V(1).Info("Refused a member that presented a malformed epoch")
+			return false
+		}
 	}
 
 	s.mu.Lock()
@@ -96,7 +101,7 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 	readOnly := a == nil || a.outcome != nil
 	s.mu.Unlock()
 	switch {
-	case a == nil && !joined:
+	case a == nil && epoch == 0:
 		log.V(1).Info("Refused a member of an attempt with no session yet")
 		return false
 	case a != nil && !a.has(member):
@@ -109,9 +114,18 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 		return false
 	}
 
-	// A member can write ended before the server's watch observes it.
-	// Read it before granting live permissions, outside the registry lock.
-	if !readOnly {
+	switch {
+	case readOnly:
+	case epoch != 0 && epoch != a.epoch:
+		if err := a.end(ctx, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
+			log.V(1).Info("Refused a member until its replacement session ends")
+			return false
+		}
+		readOnly = true
+	default:
+		// A member can write ended before the server's watch observes it.
+		// Read it before granting live permissions.
+
 		err := a.readOutcome(ctx)
 		if !ended(err) && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			log.V(1).Info("Refused a member until its session outcome can be read")
@@ -131,6 +145,10 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 		p = readOnlyPermissions(attempt, member)
 	} else {
 		p = memberPermissions(attempt, member)
+		if a.admitted == nil {
+			a.admitted = make(map[uint64]struct{})
+		}
+		a.admitted[c.GetID()] = struct{}{}
 	}
 	c.RegisterUser(&natsserver.User{
 		Username: opts.Username,

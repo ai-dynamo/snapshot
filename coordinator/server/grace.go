@@ -69,6 +69,10 @@ func (s *Server) connected(c natsserver.ClientInfo) {
 	if !ok {
 		return
 	}
+	if _, admitted := a.admitted[c.ID]; !admitted {
+		return
+	}
+	delete(a.admitted, c.ID)
 	a.connected(member, c.ID)
 }
 
@@ -99,6 +103,7 @@ func (s *Server) disconnected(c natsserver.ClientInfo) {
 	if !ok {
 		return
 	}
+	delete(a.admitted, c.ID)
 	a.disconnected(member, c.ID)
 }
 

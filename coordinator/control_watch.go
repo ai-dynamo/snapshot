@@ -75,7 +75,7 @@ func (c *controlWatcher) follow(connection uint64, changed <-chan struct{}) erro
 	var w watcher
 	err := s.try(s.life, connection, func(ctx context.Context) error {
 		var err error
-		w, err = s.startWatch(ctx, s.control.kv, []string{session.BarrierKey("*", "*"), session.KeyEnded})
+		w, err = s.startWatch(ctx, s.control.kv, []string{session.KeyMeta, session.BarrierKey("*", "*"), session.KeyEnded})
 		return err
 	})
 	if w.KeyWatcher != nil {
@@ -84,6 +84,7 @@ func (c *controlWatcher) follow(connection uint64, changed <-chan struct{}) erro
 	if err != nil {
 		return err
 	}
+	var epoch uint64
 	for {
 		select {
 		case <-changed:
@@ -98,8 +99,25 @@ func (c *controlWatcher) follow(connection uint64, changed <-chan struct{}) erro
 				return errRetry
 			}
 			if entry == nil {
+				if epoch == 0 || epoch != s.epoch.Load() {
+					s.finish(session.ErrCoordinatorLost)
+					return nil
+				}
 				s.replayedControl(connection, changed)
-			} else if c.record(entry.Key(), entry.Value(), entry.Operation() == jetstream.KeyValuePut) {
+				continue
+			}
+			key, present := entry.Key(), entry.Operation() == jetstream.KeyValuePut
+			if key == session.KeyMeta {
+				var meta session.Meta
+				if present && decodeMeta(entry.Value(), &meta) == nil {
+					epoch = meta.Epoch
+				}
+				continue
+			}
+			// An old waiter can use only arrivals from its own session.
+			// A replacement's terminal record can still report its outcome.
+			if epoch != 0 && (epoch == s.epoch.Load() || key == session.KeyEnded) &&
+				c.record(key, entry.Value(), present) {
 				return nil
 			}
 		}

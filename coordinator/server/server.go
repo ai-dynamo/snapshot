@@ -249,10 +249,8 @@ type Server struct {
 	events     *nats.Conn
 	ready      atomic.Bool
 
-	// control serializes Ensure, Remove, and Shutdown, which create and
-	// delete buckets.
+	// control serializes session creation, removal and terminal writes.
 	control  sync.Mutex
-	removed  map[types.UID]struct{}
 	removing map[types.UID][]string
 
 	// mu guards the fields below and every attempt's mutable state.
@@ -284,7 +282,6 @@ func New(cfg Config) (*Server, error) {
 		token:      hex.EncodeToString(token),
 		connClosed: make(chan struct{}),
 		attempts:   make(map[types.UID]*hostedSession),
-		removed:    make(map[types.UID]struct{}),
 		removing:   make(map[types.UID][]string),
 	}
 	if err := s.start(); err != nil {
@@ -411,10 +408,10 @@ func (s *Server) Addr() net.Addr { return s.ns.Addr() }
 // Remove fail afterwards, and shutting down again does nothing.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.control.Lock()
-	defer s.control.Unlock()
 	s.mu.Lock()
 	if s.shutdown {
 		s.mu.Unlock()
+		s.control.Unlock()
 		return nil
 	}
 	s.shutdown = true
@@ -424,10 +421,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	var errs []error
 	for _, a := range attempts {
-		if err := a.end(ctx, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
+		if err := a.endLocked(ctx, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
 			errs = append(errs, fmt.Errorf("fail attempt %s: %w", a.spec.UID, err))
 		}
 	}
+	s.control.Unlock()
 	s.awaitMembers(ctx)
 	s.mu.Lock()
 	for _, a := range attempts {

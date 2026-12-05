@@ -304,9 +304,16 @@ func TestInvalidReason(t *testing.T) {
 func TestOldConnectionDoesNotStartGrace(t *testing.T) {
 	h := newHarness(t)
 	spec := h.spec(1)
-	conn := natsserver.ClientInfo{ID: 1, User: session.UserName(string(spec.UID), spec.Members[0].ID)}
-	h.srv.connected(conn)
+	user := session.UserName(string(spec.UID), spec.Members[0].ID)
+	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true)
+	require.NoError(t, err)
+	t.Cleanup(nc.Close)
+	id, err := nc.GetClientID()
+	require.NoError(t, err)
+	conn := natsserver.ClientInfo{ID: id, User: user}
+	// Hold the CONNECT until a new session exists, then deliver it.
 	require.NoError(t, h.srv.Ensure(testclock.Within(t), spec))
+	h.srv.connected(conn)
 	h.srv.disconnected(conn)
 	require.Zero(t, h.clock.Armed(DefaultGrace))
 }
@@ -358,14 +365,67 @@ func failedRollback(h *harness) Spec {
 	return spec
 }
 
-// TestRemovedAttemptCannotReopen checks that a UID cannot get a second session.
-func TestRemovedAttemptCannotReopen(t *testing.T) {
+// TestRemovedAttemptReopensWithANewEpoch exercises same-coordinator reuse.
+func TestRemovedAttemptReopensWithANewEpoch(t *testing.T) {
 	h := newHarness(t)
 	ctx := testclock.Within(t)
 	spec := h.ensure(1)
+	old := h.srv.lookup(spec.UID)
+	js := h.srv.js
+	h.srv.js = failTerminalPublish{JetStream: js, subject: session.Subject(old.control.Bucket(), session.KeyEnded)}
 	require.NoError(t, h.srv.Remove(ctx, spec.UID))
-	require.ErrorIs(t, h.srv.Ensure(ctx, spec), session.ErrInvalid)
-	require.Nil(t, h.srv.lookup(spec.UID))
+	h.srv.js = js
+	require.Nil(t, old.outcome, "the old writer cannot rely on a saved outcome")
+	require.NoError(t, h.srv.Ensure(ctx, spec))
+	current := h.srv.lookup(spec.UID)
+	require.NotEqual(t, old.epoch, current.epoch)
+	require.ErrorIs(t, old.end(ctx, []byte(session.ReasonRefused)), session.ErrNotFound)
+	_, err := current.control.Get(ctx, session.KeyEnded)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
+// failTerminalPublish leaves a session without a cached outcome when it is
+// removed, as a full control bucket would.
+type failTerminalPublish struct {
+	jetstream.JetStream
+	subject string
+}
+
+func (js failTerminalPublish) Publish(
+	ctx context.Context, subject string, body []byte, opts ...jetstream.PublishOpt,
+) (*jetstream.PubAck, error) {
+	if subject == js.subject {
+		return nil, errors.New("recording ended failed")
+	}
+	return js.JetStream.Publish(ctx, subject, body, opts...)
+}
+
+// TestShutdownWithQueuedEnd checks that Shutdown releases the lifecycle
+// lock before it joins a background end queued on that lock.
+func TestShutdownWithQueuedEnd(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+	a := h.srv.lookup(h.ensure(1).UID)
+	done := make(chan error, 1)
+	func() {
+		h.srv.mu.Lock()
+		defer h.srv.mu.Unlock()
+		go func() { done <- h.srv.Shutdown(ctx) }()
+		require.Eventually(t, func() bool {
+			if !h.srv.control.TryLock() {
+				return true
+			}
+			h.srv.control.Unlock()
+			return false
+		}, 5*time.Second, 5*time.Millisecond)
+		a.endEventually([]byte(session.ReasonMemberFailed))
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("Shutdown did not join the end worker")
+	}
 }
 
 // TestMemberConnectionsBeyondConnzLimitAreClosed checks that removal sees

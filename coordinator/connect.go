@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -205,8 +206,8 @@ func (s *client) options(cfg Config) []nats.Option {
 			return pool, err
 		}),
 		nats.UserInfoHandler(func() (string, string) {
-			if s.rejoining.Load() {
-				return session.UserName(s.attempt, s.member), session.JoinedPassword
+			if epoch := s.epoch.Load(); epoch != 0 {
+				return session.UserName(s.attempt, s.member), strconv.FormatUint(epoch, 10)
 			}
 			return session.UserName(s.attempt, s.member), ""
 		}),
@@ -312,8 +313,6 @@ func (s *client) joinBuckets(ctx context.Context, js jetstream.JetStream) error 
 		}
 		if ended.revision != 0 && !ended.deleted {
 			s.finish(session.EndedError(ended.value))
-		} else {
-			s.rejoining.Store(true)
 		}
 		return nil
 	}
@@ -340,6 +339,11 @@ func (s *client) loadBuckets(ctx context.Context, js jetstream.JetStream) (recor
 		return nil
 	}); err != nil {
 		return record{}, err
+	}
+	if epoch := s.epoch.Load(); epoch == 0 {
+		s.epoch.Store(meta.Epoch)
+	} else if epoch != meta.Epoch && (ended.revision == 0 || ended.deleted) {
+		return record{}, session.ErrCoordinatorLost
 	}
 	s.meta = meta
 	s.ranks = make(map[string]int, len(s.meta.Members))
@@ -412,11 +416,18 @@ func (s *client) readMeta(meta *session.Meta) func(context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := json.Unmarshal(r.value, meta); err != nil {
-			return fmt.Errorf("decode the session's meta: %w", err)
-		}
-		return nil
+		return decodeMeta(r.value, meta)
 	}
+}
+
+func decodeMeta(value []byte, meta *session.Meta) error {
+	if err := json.Unmarshal(value, meta); err != nil {
+		return fmt.Errorf("decode the session's meta: %w", err)
+	}
+	if meta.Epoch == 0 {
+		return fmt.Errorf("the session's meta is missing an epoch: %w", session.ErrInvalid)
+	}
+	return nil
 }
 
 // controlRead is what a read of the control bucket of a session of members
