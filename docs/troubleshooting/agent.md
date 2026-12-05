@@ -5,8 +5,8 @@ SPDX-License-Identifier: Apache-2.0
 
 # Troubleshoot the Agent
 
-Use this page when the node agent or a component it runs fails. It covers an
-agent or restore pod that will not start, a GPU that fails with
+Use this page when the node agent, a component it runs, or the pod group
+coordinator fails. It covers an agent or restore Pod that will not start, a GPU that fails with
 `target GPU is unavailable`, PageBroker that does not start after an S3 settings
 change, CRIU reporting `Unable to create tun`, and a coordinator Pod that
 stays unready with pod groups enabled.

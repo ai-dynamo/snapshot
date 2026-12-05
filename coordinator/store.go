@@ -43,9 +43,10 @@ type Store interface {
 	// Delete removes the value key holds, if any. It reads key's revision and
 	// deletes that revision only, so a value inserted after the read stays,
 	// even when Delete is sent again after a lost reply. A later Insert of key
-	// starts afresh. Deleting an absent key writes nothing, so it succeeds
-	// even in a full library bucket, which limits its number of keys, deleted
-	// ones included. Deleting a value writes a delete marker, which takes
+	// starts afresh. Delete verifies the session within ctx before reporting
+	// that an absent key was deleted. It writes nothing in that case, so it
+	// succeeds even in a full library bucket, which limits its number of keys,
+	// deleted ones included. Deleting a value writes a delete marker, which takes
 	// memory and can fail with session.ErrTooMany if the session's bucket
 	// is full. The host releases the reservation when it removes the session.
 	Delete(ctx context.Context, key string) error

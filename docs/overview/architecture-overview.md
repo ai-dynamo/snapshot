@@ -305,7 +305,8 @@ filesystem. It uses the Pod network and its own process and IPC namespaces.
 Its ServiceAccount can read the three pod group kinds and create TokenReviews.
 
 The operator replaces its CA, which can disrupt group attempts while the
-replacement propagates. See [Pod Groups](../reference/helm-values.md#pod-groups).
+replacement propagates. See
+[Built-in Coordinator TLS](../get-started/installation.md#built-in-coordinator-tls).
 
 ## Multi-GPU
 

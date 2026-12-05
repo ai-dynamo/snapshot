@@ -57,8 +57,8 @@ const (
 // with session.ReasonCoordinatorLost during shutdown. It opens only the
 // client and health listeners. The /healthz
 // probe is available while Run waits for the serving certificate; /readyz
-// succeeds once the coordinator has ensured its node's sessions and admits
-// clients.
+// succeeds once the coordinator has tried to ensure its node's sessions
+// and admits clients.
 //
 // Run needs a writable temporary directory ($TMPDIR or /tmp). It clears its
 // snapshot-coordinator subdirectory at startup and removes it on shutdown.
