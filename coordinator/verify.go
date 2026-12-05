@@ -55,7 +55,8 @@ func (s *client) verifier() {
 	}
 }
 
-// controlBucketStatus reads the control stream, retrying transient errors.
+// controlBucketStatus reads the control stream once, bounded by attemptTimeout
+// and by the life of the connection. The caller, check, retries transient errors.
 func (s *client) controlBucketStatus() error {
 	return s.try(s.life, func(ctx context.Context) error {
 		_, err := s.control.kv.Status(ctx)

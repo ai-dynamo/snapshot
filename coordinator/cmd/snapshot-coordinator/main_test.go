@@ -29,8 +29,7 @@ func parse(t *testing.T, args ...string) (host.Config, zap.Options, error) {
 	return *cfg, *logOpts, err
 }
 
-// required are the flags without a default. The chart sets them from the
-// release settings and coordinator Pod.
+// required supplies values for the flags without a default.
 var required = []string{
 	"--node-name=node-0",
 	"--agent-namespace=snapshot-system",

@@ -11,6 +11,6 @@
 // Authorizer to server.New, then call [Setup] with the attempts, the server,
 // and the host's node.
 //
-// At startup, the controller tries to ensure each unfinished session that
-// the node serves before it marks the server ready.
+// At startup, the controller tries to ensure a session for each unfinished
+// attempt the node serves before it marks the server ready.
 package groups

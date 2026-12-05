@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Command snapshot-coordinator runs the Snapshot coordinator in its own Pod.
-// Package host describes its requirements.
+// See [host.Run] and [host.Config] for its lifecycle and requirements.
 package main
 
 import (
