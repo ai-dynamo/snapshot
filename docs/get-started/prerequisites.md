@@ -78,8 +78,8 @@ follow the restored workload. See
 Pod groups are alpha and off by default. See
 [Pod Groups](../reference/helm-values.md#pod-groups). They require:
 
-- Kubernetes 1.32 or newer. The coordinator needs the node name in
-  Pod-bound ServiceAccount tokens. See
+- Kubernetes 1.32 or newer. On older clusters, the coordinator refuses agent
+  tokens that lack the node name in their Pod binding. See
   [Managing Service Accounts](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#additional-metadata-in-pod-bound-tokens).
 - An API server whose `--service-account-issuer` is an `https` URL. Only then
   does the API server serve its ServiceAccount issuer discovery endpoints,

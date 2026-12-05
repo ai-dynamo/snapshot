@@ -76,8 +76,8 @@ size it.
 
 ### Coordinator Resources
 
-Each coordinator Pod requests 100m CPU and 128Mi of memory by default. Its
-limits are 1 CPU and 2Gi of memory. See
+With `podGroups.enabled`, each coordinator Pod requests 100m CPU and 128Mi of
+memory by default. Its limits are 1 CPU and 2Gi of memory. See
 [Pod Groups](../reference/helm-values.md#pod-groups).
 
 ## Built-in Coordinator TLS

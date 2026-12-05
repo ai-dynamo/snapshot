@@ -165,7 +165,7 @@ that the operator and agents support pod groups. See
 | `coordinator.healthPort`              | `4225`                                      | Port for health probes on the coordinator Pod's IP. 1024 to 65535. |
 | `coordinator.maxMemoryBytes`          | `1073741824`                                | Caps total data and control reservations separately. To start, the coordinator needs room for one member's data and a 256-member session's control bucket. Use at least 58 MiB with the other defaults. |
 | `coordinator.memberBytes`             | `2097152`                                   | Bytes each member reserves in its session's Snapshot bucket. |
-| `coordinator.maxValueBytes`           | `32505856`                                  | Largest value an agent may write, in bytes, up to 33488896. At this default, the coordinator can buffer about 124 MiB per reading connection. See sizing below. |
+| `coordinator.maxValueBytes`           | `32505856`                                  | Largest value an agent may write, in bytes, up to 33488896. See sizing below. |
 | `coordinator.maxLibraryValueBytes`    | `4096`                                      | Largest value a communication library may write to a session, in bytes. Must be at most `coordinator.maxValueBytes`. |
 | `coordinator.maxLibraryKeys`          | `4096`                                      | How many keys communication libraries may write to a session, deleted ones included.                                               |
 | `coordinator.resources`               | 100m CPU / 128Mi request, 1 CPU / 2Gi limit | Coordinator resources. Go's soft limit is 90% of the memory limit, when set; see sizing below.             |
@@ -197,13 +197,7 @@ Size `coordinator.resources.limits.memory` for all of these:
 - The control store in memory, also capped by `coordinator.maxMemoryBytes`,
   with the volume's 64 MiB margin.
 - About 124 MiB of reply buffer per reading connection at the default.
-  For large values, the server limit is four times the sum of the largest
-  value and 64 KiB of framing. The server can still count replies from a
-  completed socket write while it queues the next batch.
 - Runtime and ingest-queue overhead, with headroom for garbage collection.
-
-Each member's client allows about 62 MiB of outstanding replies at the
-default. This budget is separate from the coordinator's reply buffers.
 
 The default 2 GiB limit is not a worst-case guarantee. Go's 90% soft limit helps
 with garbage collection but cannot prevent an out-of-memory kill.
