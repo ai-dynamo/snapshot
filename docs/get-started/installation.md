@@ -80,16 +80,18 @@ Each coordinator Pod requests 100m CPU and 128Mi of memory by default. Its
 limits are 1 CPU and 2Gi of memory. See
 [Pod Groups](../reference/helm-values.md#pod-groups).
 
-### Built-in Coordinator TLS
+## Built-in Coordinator TLS
 
-When pod groups use the built-in issuer, the operator generates ECDSA P-256
-keys. The CA is valid for 10 years and the serving certificate for one year.
+By default, the operator issues the coordinator's TLS certificate. This is the
+built-in issuer. It generates ECDSA P-256 keys. The CA is valid for 10 years
+and the serving certificate for one year.
 The operator replaces each 90 days before expiry. It also replaces the CA if
 the CA Secret is missing or damaged.
 
 When the operator replaces a CA, it keeps the old certificate as
 `previous.crt` in the CA Secret and includes it in the trust bundle until
-that certificate expires. A lost or damaged CA Secret can prevent this overlap.
+that certificate expires. A lost or damaged CA Secret leaves no previous CA,
+so there is no overlap.
 Replacing the CA can disrupt group attempts that reconnect before the
 coordinator and agents have reloaded their mounted certificate and trust
 bundle. The kubelet refreshes those files on each node's schedule.

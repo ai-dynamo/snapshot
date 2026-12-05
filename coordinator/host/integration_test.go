@@ -47,8 +47,9 @@ import (
 
 // The test runs Run against an envtest API server, which no operator runs
 // against: it writes the group resources' status itself. The coordinator acts
-// as its own ServiceAccount, by impersonation, with the RBAC the package
-// doc gives and Kubernetes's defaults.
+// as its own ServiceAccount, by impersonation. The test grants read access
+// to pod group resources and permission to create TokenReviews, as in the
+// chart's coordinator-rbac.yaml.
 
 const (
 	node      = "node-0"
@@ -462,8 +463,8 @@ func (k *cluster) agentToken(t *testing.T) string {
 	return r.Status.Token
 }
 
-// grantRBAC binds the ClusterRole the package doc gives to the coordinator's
-// ServiceAccount.
+// grantRBAC binds the chart's coordinator-rbac.yaml ClusterRole rules to the
+// test coordinator's ServiceAccount.
 func (k *cluster) grantRBAC(t *testing.T) {
 	t.Helper()
 	ctx := t.Context()
