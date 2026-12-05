@@ -102,10 +102,15 @@ class BrokerTransferTest : public ::testing::Test, public test::RequestBuilder {
     std::ofstream(source_ / "image") << "image";
   }
 
-  void Intercept(Broker& broker, test::InterruptingEngine::Callback callback)
+  void SetEngine(Broker& broker, std::unique_ptr<TransferEngine> engine)
   {
     broker.io_engines_.clear();
-    broker.io_engines_.push_back(std::make_unique<test::InterruptingEngine>(storage_, std::move(callback)));
+    broker.io_engines_.push_back(std::move(engine));
+  }
+
+  void Intercept(Broker& broker, test::InterruptingEngine::Callback callback)
+  {
+    SetEngine(broker, std::make_unique<test::InterruptingEngine>(storage_, std::move(callback)));
   }
 
   Request Restore()

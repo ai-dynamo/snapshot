@@ -21,6 +21,7 @@
 #include "transfer/engine/posix/posix_copy_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
 #include "transfer/checkpoint_inventory.hpp"
+#include "transfer/s3/s3_store_request.hpp"
 
 namespace snapshot::pagebroker {
 namespace fs = std::filesystem;
@@ -113,7 +114,7 @@ CommitSucceeded(const Request& request, const CheckpointPublication* publication
   auto response = Reply(request);
   auto* complete = response.mutable_commit_complete();
   if (publication && publication->published)
-    *complete->mutable_published_artifact() = publication->artifact;
+    *complete->mutable_published_artifact() = ArtifactDescriptor(publication->artifact);
   return response;
 }
 
@@ -130,6 +131,8 @@ ValidateStagedRestore(const StagedRestoreRequest& request)
 {
   if (!request.has_source() || request.source().kind_case() == StorageBackend::KIND_NOT_SET)
     throw std::invalid_argument("restore source is required");
+  if (!request.source().has_filesystem())
+    throw std::invalid_argument("restore source must be filesystem storage");
   return request.source();
 }
 
@@ -145,6 +148,8 @@ ValidateStagedCheckpoint(const PrepareStagedCheckpointRequest& request)
 {
   if (!request.has_destination() || request.destination().kind_case() == StorageBackend::KIND_NOT_SET)
     throw std::invalid_argument("checkpoint destination is required");
+  if (!request.destination().has_filesystem())
+    throw std::invalid_argument("checkpoint destination must be filesystem storage");
   return request.destination();
 }
 
@@ -635,6 +640,9 @@ Broker::DirectRestore(const Request& request)
       return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
     return StageRestore(request, source, engine, &input.artifact());
   }
+  if (!input.source().has_filesystem())
+    throw std::invalid_argument(input.source().kind_case() == StorageBackend::KIND_NOT_SET
+        ? "restore source is required" : "restore source must be filesystem storage");
   const auto& engine = Engine(input.io_engine());
   return StageRestore(request, input.source(), engine);
 }
@@ -732,7 +740,7 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
   else if (request.has_get_artifact_metadata()) {
     auto* complete = response.mutable_get_artifact_metadata_complete();
     complete->set_manifest_directory(access.image_directory.string());
-    *complete->mutable_artifact() = *artifact;
+    *complete->mutable_artifact() = ArtifactDescriptor(*artifact);
   } else
     response.mutable_staged_restore_directory()->set_image_directory(access.image_directory.string());
   return response;
@@ -947,6 +955,9 @@ Response
 Broker::PrepareDirectCheckpoint(const Request& request)
 {
   const auto& input = request.prepare_direct_checkpoint();
+  if (!input.destination().has_filesystem())
+    throw std::invalid_argument(input.destination().kind_case() == StorageBackend::KIND_NOT_SET
+        ? "checkpoint destination is required" : "checkpoint destination must be filesystem storage");
   const auto& engine = Engine(input.io_engine());
   return StageCheckpoint(request, input.destination(), engine);
 }

@@ -25,6 +25,18 @@
       "wire_hex": "0a09726571756573742d31120474782d311a7d1a7b0a4973746f72652d76312d61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161122e6172746966616374732f636f6e74656e742d312f636f6e7461696e6572732f6d61696e2f696e6465782e6a736f6e"
     },
     {
+      "name": "checkpoint-target-with-s3-store",
+      "type": "Request",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" prepare_staged_checkpoint { target { store_id: \"store-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" artifact { artifact_uid: \"content-1\" container_name: \"main\" } storage { s3 { endpoint: \"https://s3.example.invalid\" region: \"us-east-1\" bucket: \"snapshot-test\" prefix: \"checkpoints\" addressing: \"path\" } } } }",
+      "wire_hex": "0a09726571756573742d31120474782d3122ae011aab010a4973746f72652d76312d6161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616112110a09636f6e74656e742d3112046d61696e1a4b12490a1a68747470733a2f2f73332e6578616d706c652e696e76616c6964120975732d656173742d311a0d736e617073686f742d74657374220b636865636b706f696e7473320470617468"
+    },
+    {
+      "name": "artifact-restore-with-s3-store",
+      "type": "Request",
+      "text": "request_id: \"request-1\" transaction_id: \"tx-1\" staged_restore { artifact { store_id: \"store-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" artifact_handle: \"artifacts/content-1/containers/main/index.json\" storage { s3 { endpoint: \"https://s3.example.invalid\" region: \"us-east-1\" bucket: \"snapshot-test\" prefix: \"checkpoints\" addressing: \"path\" } } } }",
+      "wire_hex": "0a09726571756573742d31120474782d311acb011ac8010a4973746f72652d76312d61616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161122e6172746966616374732f636f6e74656e742d312f636f6e7461696e6572732f6d61696e2f696e6465782e6a736f6e1a4b12490a1a68747470733a2f2f73332e6578616d706c652e696e76616c6964120975732d656173742d311a0d736e617073686f742d74657374220b636865636b706f696e7473320470617468"
+    },
+    {
       "name": "metadata-request",
       "type": "Request",
       "text": "request_id: \"request-1\" transaction_id: \"tx-1\" get_artifact_metadata { artifact { store_id: \"store-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" artifact_handle: \"artifacts/content-1/containers/main/index.json\" } }",

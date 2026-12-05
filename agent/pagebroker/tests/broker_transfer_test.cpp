@@ -25,6 +25,124 @@ using test::BoundaryName;
 using test::Configure;
 using test::ScopedMkdirHook;
 
+namespace {
+constexpr char kTestStoreId[] = "test-store";
+constexpr char kTestArtifactHandle[] = "artifacts/content-1/containers/main";
+constexpr char kFakeCredentials[] = "[default]\naws_access_key_id=fake-access\naws_secret_access_key=fake-secret\n";
+
+class ArtifactReplyEngine : public TransferEngine {
+ public:
+  IoEngine type() const override { return IoEngine::MODEL_STREAMER; }
+
+  PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const override
+  {
+    PublishedArtifact artifact;
+    artifact.set_store_id(target.store_id());
+    artifact.set_artifact_handle(kTestArtifactHandle);
+    *artifact.mutable_storage() = target.storage();
+    return artifact;
+  }
+
+  void ValidateArtifact(const PublishedArtifact&) const override {}
+
+  PreparedRestore PrepareRestore(const StorageBackend&, Cancellation, const PublishedArtifact* artifact,
+      bool metadata_only, TransferMode) const override
+  {
+    EXPECT_TRUE(metadata_only);
+    EXPECT_TRUE(artifact && artifact->has_storage());
+    return {};
+  }
+
+  RestoreAccess StageRestore(PreparedRestore, const Path& destination, Cancellation) const override
+  {
+    return {destination, destination};
+  }
+
+  Path PrepareCheckpoint(const StorageBackend&, const Path& staging_directory, const std::string&,
+      TransferMode, const PublishedArtifact*, Cancellation) const override
+  {
+    return staging_directory;
+  }
+
+  CheckpointInventory InspectCheckpoint(const Path&, const PublishedArtifact*, Cancellation) const override
+  {
+    return {};
+  }
+
+  void PublishCheckpoint(const Path&, const StorageBackend&, CheckpointInventory, CheckpointPublication* publication,
+      Cancellation, TransferMode) const override
+  {
+    ASSERT_NE(publication, nullptr);
+    EXPECT_TRUE(publication->artifact.has_storage());
+    publication->published = true;
+  }
+};
+}  // namespace
+
+TEST_F(BrokerTransferTest, MetadataReplyExcludesRequestStorage)
+{
+  Broker broker(staging_, storage_);
+  SetEngine(broker, std::make_unique<ArtifactReplyEngine>());
+  auto request = RequestFor("metadata");
+  auto* artifact = request.mutable_get_artifact_metadata()->mutable_artifact();
+  artifact->set_store_id(kTestStoreId);
+  artifact->set_artifact_handle(kTestArtifactHandle);
+  artifact->mutable_storage()->mutable_s3()->set_credentials(kFakeCredentials);
+
+  const auto response = broker.HandleRequest(request);
+  ASSERT_TRUE(response.has_get_artifact_metadata_complete());
+  const auto& result = response.get_artifact_metadata_complete().artifact();
+  EXPECT_EQ(result.store_id(), kTestStoreId);
+  EXPECT_EQ(result.artifact_handle(), kTestArtifactHandle);
+  EXPECT_FALSE(result.has_storage());
+}
+
+TEST_F(BrokerTransferTest, CommitRepliesExcludeRequestStorage)
+{
+  Broker broker(staging_, storage_);
+  Limit(broker);
+  SetEngine(broker, std::make_unique<ArtifactReplyEngine>());
+  auto request = RequestFor("checkpoint");
+  auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+  target->set_store_id(kTestStoreId);
+  target->mutable_storage()->mutable_s3()->set_credentials(kFakeCredentials);
+  ASSERT_TRUE(broker.HandleRequest(request).has_staged_checkpoint_directory());
+
+  auto commit = RequestFor("checkpoint");
+  commit.mutable_commit();
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    SCOPED_TRACE(attempt);
+    const auto response = broker.HandleRequest(commit);
+    ASSERT_TRUE(response.has_commit_complete());
+    const auto& artifact = response.commit_complete().published_artifact();
+    EXPECT_EQ(artifact.store_id(), kTestStoreId);
+    EXPECT_EQ(artifact.artifact_handle(), kTestArtifactHandle);
+    EXPECT_FALSE(artifact.has_storage());
+  }
+}
+
+TEST_F(BrokerTransferTest, LegacySelectorsRejectS3Storage)
+{
+  Broker broker(staging_, storage_);
+  auto staged_restore = Restore();
+  staged_restore.mutable_staged_restore()->mutable_source()->mutable_s3();
+  auto direct_restore = RequestFor("direct-restore");
+  direct_restore.mutable_direct_restore()->mutable_source()->mutable_s3();
+  direct_restore.mutable_direct_restore()->mutable_io_engine()->mutable_posix_copy();
+  auto staged_checkpoint = Checkpoint(false);
+  staged_checkpoint.mutable_prepare_staged_checkpoint()->mutable_destination()->mutable_s3();
+  auto direct_checkpoint = Checkpoint(true);
+  direct_checkpoint.mutable_prepare_direct_checkpoint()->mutable_destination()->mutable_s3();
+
+  for (const Request* request : {&staged_restore, &direct_restore, &staged_checkpoint, &direct_checkpoint}) {
+    SCOPED_TRACE(request->command_case());
+    const auto response = broker.HandleRequest(*request);
+    ASSERT_TRUE(response.has_failure());
+    EXPECT_EQ(response.failure().code(), Failure::INVALID_REQUEST);
+    EXPECT_EQ(Find(broker, request->transaction_id()), nullptr);
+  }
+}
+
 TEST_F(BrokerTransferTest, SymlinkSourcesAreRejectedBeforeOwnershipAndAllowSameIdRetry)
 {
   for (bool root_link : {false, true}) {

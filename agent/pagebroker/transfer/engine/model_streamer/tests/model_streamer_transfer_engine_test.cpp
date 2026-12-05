@@ -128,6 +128,21 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     return config;
   }
 
+  ArtifactTarget StoreTarget() const
+  {
+    const auto config = Config();
+    ArtifactTarget target;
+    target.set_store_id(config.store_id);
+    target.mutable_artifact()->set_artifact_uid("content-1");
+    target.mutable_artifact()->set_container_name("main");
+    auto* storage = target.mutable_storage()->mutable_s3();
+    storage->set_endpoint(config.transfer.connection.endpoint);
+    storage->set_region(config.transfer.connection.region);
+    storage->set_bucket(config.bucket);
+    storage->set_allow_http(true);
+    return target;
+  }
+
   PreparedRestore Prepared() const
   {
     PreparedRestore result;
@@ -391,6 +406,63 @@ TEST_F(ModelStreamerTransferEngineTest, ConfiguredPreparationCapacitySurvivesCoo
   EXPECT_NO_THROW(restored.get());
   EXPECT_TRUE(fs::exists(destination / "3"));
   EXPECT_EQ(starts, 2U);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, AcceptsValidStorageOfTheConfiguredStore)
+{
+  ModelStreamerTransferEngine engine(Config());
+  const auto target = StoreTarget();
+  auto artifact = engine.ResolveArtifactTarget(target);
+  EXPECT_EQ(artifact.store_id(), target.store_id());
+  *artifact.mutable_storage() = target.storage();
+  EXPECT_NO_THROW(engine.ValidateArtifact(artifact));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RejectsInvalidStorageOnTargetsAndArtifacts)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto target = StoreTarget();
+  auto artifact = engine.ResolveArtifactTarget(target);
+  target.mutable_storage()->mutable_s3()->clear_region();
+  *artifact.mutable_storage() = target.storage();
+  EXPECT_THROW(engine.ResolveArtifactTarget(target), std::invalid_argument);
+  EXPECT_THROW(engine.ValidateArtifact(artifact), std::invalid_argument);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, ValidStorageOfAnotherStoreStillFailsWithStoreMismatch)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto target = StoreTarget();
+  auto artifact = engine.ResolveArtifactTarget(target);
+  target.set_store_id("different-store");
+  artifact.set_store_id(target.store_id());
+  *artifact.mutable_storage() = target.storage();
+
+  try {
+    (void)engine.ResolveArtifactTarget(target);
+    ADD_FAILURE() << "expected the target store to be refused";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::STORE_MISMATCH);
+  }
+  try {
+    engine.ValidateArtifact(artifact);
+    ADD_FAILURE() << "expected the artifact store to be refused";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::STORE_MISMATCH);
+  }
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RejectsFilesystemStorageOnTargetsAndArtifacts)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto target = StoreTarget();
+  auto artifact = engine.ResolveArtifactTarget(target);
+  target.mutable_storage()->mutable_filesystem();
+  *artifact.mutable_storage() = target.storage();
+  EXPECT_THROW(engine.ResolveArtifactTarget(target), std::invalid_argument);
+  EXPECT_THROW(engine.ValidateArtifact(artifact), std::invalid_argument);
 }
 
 TEST_F(ModelStreamerTransferEngineTest, S3DirectModeIsRejectedThroughGenericInterface)

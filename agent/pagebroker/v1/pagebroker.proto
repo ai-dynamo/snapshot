@@ -9,12 +9,25 @@ message FilesystemStorage
 {
   optional string directory = 1;
 }
+// One S3 store, as resolved by the caller for this request.
+message S3Storage
+{
+  string endpoint = 1;
+  string region = 2;
+  string bucket = 3;
+  string prefix = 4;
+  bytes credentials = 5;  // Shared-credentials file content. Empty: default credential chain.
+  string addressing = 6;  // "path" or "virtual". Empty: virtual.
+  bool allow_http = 7;    // Required for an http:// endpoint.
+  bytes ca_bundle = 8;    // PEM. Empty: the CA settings PageBroker started with.
+}
 message StorageBackend
 {
   // Requests require exactly one storage kind.
   oneof kind
   {
     FilesystemStorage filesystem = 1;
+    S3Storage s3 = 2;
   }
 }
 message PosixCopyIOEngine {}

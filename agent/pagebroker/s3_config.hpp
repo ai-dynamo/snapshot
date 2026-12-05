@@ -13,6 +13,8 @@ namespace snapshot::pagebroker {
 inline constexpr char kS3VirtualAddressingEnv[] = "RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING";
 inline constexpr char kS3VirtualAddressingEnabled[] = "1";
 inline constexpr char kS3VirtualAddressingDisabled[] = "0";
+inline constexpr char kPathAddressing[] = "path";
+inline constexpr char kVirtualAddressing[] = "virtual";
 
 // Shares connection settings between SDK uploads and native Model Streamer
 // restores while keeping their resource limits and timeouts separate.
@@ -44,6 +46,13 @@ struct S3Config {
   std::uint64_t staging_bytes = 1ULL << 40;
   unsigned active_transactions = 8;
 };
+
+// Parses the default profile of bounded shared-credentials file content.
+S3Connection ParseS3Credentials(std::string_view text, S3Connection connection);
+// Checks the length and permitted characters of the logical store ID.
+bool IsValidStoreID(const std::string& id);
+// Validates the supported bucket and canonical key prefix.
+void ValidateStorageLocation(const std::string& bucket, const std::string& prefix);
 
 // Parses bounded startup JSON and validates fields, locations and limits.
 // Credential fields are rejected; external credential resolution is separate.
