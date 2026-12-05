@@ -54,6 +54,15 @@ func (a *hostedSession) has(member string) bool {
 	return slices.ContainsFunc(a.members, func(m session.Member) bool { return m.ID == member })
 }
 
+// hasOutcomeLocked reports whether the session has recorded its end.
+func (a *hostedSession) hasOutcomeLocked() bool { return a.outcome != nil }
+
+// stopped reports whether the session's work has been cancelled.
+func (a *hostedSession) stopped() bool { return a.life.Err() != nil }
+
+// admitLocked records a connection until its CONNECT or DISCONNECT arrives.
+func (a *hostedSession) admitLocked(id uint64) { a.admitted[id] = struct{}{} }
+
 // follow watches an attempt's departures, barriers and end for as long as the
 // session's life lasts, while ctx bounds only starting the first watch. Once
 // every member has left, it closes the session; once the session has ended,
@@ -99,7 +108,7 @@ func (a *hostedSession) track(updates <-chan jetstream.KeyValueEntry, left map[s
 		select {
 		case <-a.life.Done():
 			s.mu.Lock()
-			ended := a.outcome != nil
+			ended := a.hasOutcomeLocked()
 			s.mu.Unlock()
 			return ended
 		case <-tick:
@@ -111,12 +120,12 @@ func (a *hostedSession) track(updates <-chan jetstream.KeyValueEntry, left map[s
 				}
 			}
 			s.mu.Lock()
-			ended := a.outcome != nil
+			ended := a.hasOutcomeLocked()
 			s.mu.Unlock()
 			if ended {
 				return true
 			}
-			if a.life.Err() != nil {
+			if a.stopped() {
 				return false
 			}
 			s.logWaitingBarriers(a, arrivals)
@@ -163,7 +172,7 @@ func (a *hostedSession) trackControlKey(
 		left[member] = true
 		if len(left) == len(a.members) {
 			s.mu.Lock()
-			a.endEventually(nil)
+			a.endEventuallyLocked(nil)
 			s.mu.Unlock()
 		}
 	case !departure && key != session.KeyEnded:
@@ -233,7 +242,7 @@ func (a *hostedSession) rewatch() (jetstream.KeyWatcher, func()) {
 		switch {
 		case err == nil:
 			return w, stop
-		case a.life.Err() != nil:
+		case a.stopped():
 			return nil, nil
 		case try == 1:
 			s.cfg.Log.Error(err, "Watching the session again failed; retrying", "attempt", a.spec.UID)
@@ -244,21 +253,21 @@ func (a *hostedSession) rewatch() (jetstream.KeyWatcher, func()) {
 // tryTimeout bounds an attempt to end or watch a session.
 const tryTimeout = 5 * time.Second
 
-// armDeadline starts the session deadline. The caller holds the host's mu.
-func (a *hostedSession) armDeadline() {
+// armDeadlineLocked starts the session deadline. The caller holds the host's mu.
+func (a *hostedSession) armDeadlineLocked() {
 	s := a.host
 	a.deadline = s.cfg.Clock.AfterFunc(a.spec.Deadline.Sub(s.cfg.Clock.Now()), func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		a.endEventually([]byte(session.ReasonDeadlineExceeded))
+		a.endEventuallyLocked([]byte(session.ReasonDeadlineExceeded))
 	})
 }
 
-// endEventually retries writing the first requested end until the session
+// endEventuallyLocked retries writing the first requested end until the session
 // ends. The caller holds the host's mu.
-func (a *hostedSession) endEventually(value []byte) {
+func (a *hostedSession) endEventuallyLocked(value []byte) {
 	s := a.host
-	if a.life.Err() != nil || s.shutdown || a.ending {
+	if a.stopped() || s.shutdown || a.ending {
 		return
 	}
 	a.ending = true
@@ -266,11 +275,11 @@ func (a *hostedSession) endEventually(value []byte) {
 	go func() {
 		defer s.wg.Done()
 		waits := backoff.New()
-		for try := 1; a.life.Err() == nil; try++ {
+		for try := 1; !a.stopped(); try++ {
 			ctx, cancel := context.WithTimeout(a.life, tryTimeout)
 			err := a.end(ctx, value)
 			cancel()
-			if err == nil || ended(err) || a.life.Err() != nil {
+			if err == nil || ended(err) || a.stopped() {
 				return
 			}
 			if try == 1 {
@@ -343,12 +352,12 @@ func (a *hostedSession) recordOutcome(value []byte) {
 	s := a.host
 	outcome := session.EndedError(value)
 	s.mu.Lock()
-	if a.outcome != nil {
+	if a.hasOutcomeLocked() {
 		s.mu.Unlock()
 		return
 	}
 	a.outcome = outcome
-	a.stop()
+	a.stopLocked()
 	s.mu.Unlock()
 	abort, ok := errors.AsType[*session.AbortError](outcome)
 	if !ok {
@@ -362,8 +371,8 @@ func (a *hostedSession) recordOutcome(value []byte) {
 	log.Info("Session failed")
 }
 
-// stop stops the session's watches and timers. The caller holds the host's mu.
-func (a *hostedSession) stop() {
+// stopLocked stops the session's watches and timers. The caller holds the host's mu.
+func (a *hostedSession) stopLocked() {
 	a.cancel()
 	if a.deadline != nil {
 		a.deadline.Stop()

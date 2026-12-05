@@ -98,7 +98,7 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 
 	s.mu.Lock()
 	a := s.attempts[uid]
-	readOnly := a == nil || a.outcome != nil
+	readOnly := a == nil || a.hasOutcomeLocked()
 	s.mu.Unlock()
 	switch {
 	case a == nil && epoch == 0:
@@ -136,7 +136,7 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	current := s.attempts[uid]
-	if s.shutdown || current != a || readOnly != (current == nil || current.outcome != nil) {
+	if s.shutdown || current != a || readOnly != (current == nil || current.hasOutcomeLocked()) {
 		log.V(1).Info("Refused a member whose session changed during authorization")
 		return false
 	}
@@ -145,7 +145,7 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 		p = readOnlyPermissions(attempt, member)
 	} else {
 		p = memberPermissions(attempt, member)
-		a.admitted[c.GetID()] = struct{}{}
+		a.admitLocked(c.GetID())
 	}
 	c.RegisterUser(&natsserver.User{
 		Username: opts.Username,

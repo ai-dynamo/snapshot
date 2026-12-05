@@ -146,8 +146,8 @@ func (s *Server) ensure(ctx context.Context, spec Spec, reason string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.attempts[spec.UID] = a
-	if a.outcome == nil {
-		a.armDeadline()
+	if !a.hasOutcomeLocked() {
+		a.armDeadlineLocked()
 	}
 	return nil
 }
@@ -358,7 +358,7 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 		}
 		s.mu.Lock()
 		delete(s.attempts, uid)
-		a.stop()
+		a.stopLocked()
 		s.mu.Unlock()
 		s.cfg.Log.Info("Session removed", "attempt", uid)
 		s.disconnectAttemptMembers(uid)

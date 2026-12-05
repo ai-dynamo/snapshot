@@ -47,15 +47,15 @@ func (s *Server) event(m *nats.Msg) {
 	}
 }
 
-// member returns the session and member of a client, and false for a client
+// memberLocked returns the session and member of a client, and false for a client
 // that is not a member of an open session. The caller holds Server.mu.
-func (s *Server) member(c natsserver.ClientInfo) (*hostedSession, string, bool) {
+func (s *Server) memberLocked(c natsserver.ClientInfo) (*hostedSession, string, bool) {
 	uid, member, ok := session.ParseUserName(c.User)
 	if !ok {
 		return nil, "", false
 	}
 	a := s.attempts[types.UID(uid)]
-	if a == nil || a.life.Err() != nil || !a.has(member) {
+	if a == nil || a.stopped() || !a.has(member) {
 		return nil, "", false
 	}
 	return a, member, true
@@ -65,20 +65,20 @@ func (s *Server) member(c natsserver.ClientInfo) (*hostedSession, string, bool) 
 func (s *Server) connected(c natsserver.ClientInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, member, ok := s.member(c)
+	a, member, ok := s.memberLocked(c)
 	if !ok {
 		return
 	}
-	if _, admitted := a.admitted[c.ID]; !admitted {
-		return
-	}
-	delete(a.admitted, c.ID)
-	a.connected(member, c.ID)
+	a.connectedLocked(member, c.ID)
 }
 
-// connected counts a CID from the application account's CONNECT event.
+// connectedLocked counts a CID from the application account's CONNECT event.
 // The caller holds the host's mu.
-func (a *hostedSession) connected(member string, id uint64) {
+func (a *hostedSession) connectedLocked(member string, id uint64) {
+	if _, admitted := a.admitted[id]; !admitted {
+		return
+	}
+	delete(a.admitted, id)
 	s := a.host
 	if a.conns[member] == nil {
 		a.conns[member] = make(map[uint64]struct{})
@@ -99,17 +99,17 @@ func (a *hostedSession) connected(member string, id uint64) {
 func (s *Server) disconnected(c natsserver.ClientInfo) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	a, member, ok := s.member(c)
+	a, member, ok := s.memberLocked(c)
 	if !ok {
 		return
 	}
-	delete(a.admitted, c.ID)
-	a.disconnected(member, c.ID)
+	a.disconnectedLocked(member, c.ID)
 }
 
-// disconnected uncounts a CID and starts grace when it was the last one.
+// disconnectedLocked uncounts a CID and starts grace when it was the last one.
 // The caller holds the host's mu.
-func (a *hostedSession) disconnected(member string, id uint64) {
+func (a *hostedSession) disconnectedLocked(member string, id uint64) {
+	delete(a.admitted, id)
 	s := a.host
 	if _, counted := a.conns[member][id]; !counted {
 		return
@@ -126,7 +126,7 @@ func (a *hostedSession) disconnected(member string, id uint64) {
 			return
 		}
 		s.cfg.Log.Info("Member did not reconnect within its grace period", "attempt", a.spec.UID, "member", member)
-		a.endEventually([]byte(session.ReasonMemberFailed))
+		a.endEventuallyLocked([]byte(session.ReasonMemberFailed))
 	})
 	a.grace[member] = timer
 	s.cfg.Log.Info("Member lost its connection; its grace period started", "attempt", a.spec.UID, "member", member,

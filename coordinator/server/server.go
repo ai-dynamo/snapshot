@@ -426,7 +426,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.awaitMembers(ctx)
 	s.mu.Lock()
 	for _, a := range attempts {
-		a.stop()
+		a.stopLocked()
 	}
 	s.mu.Unlock()
 	s.stop()
