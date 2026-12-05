@@ -4,13 +4,16 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 func TestColdStartableReadsChangedAndCleanupOnly(t *testing.T) {
@@ -102,4 +105,102 @@ func TestColdStartableReadsTheErrorTheControllerHolds(t *testing.T) {
 func TestColdStartableRefusesAStoppedContainer(t *testing.T) {
 	failure := stoppedDuringAttempt(untouched(errors.New("restore failed")))
 	assert.False(t, coldStartable(failure))
+}
+
+func TestColdStartTargetNeedsARunningRestoreProxy(t *testing.T) {
+	cases := []struct {
+		name         string
+		runtime      *fakeRuntime
+		checkErr     error
+		wantPID      int
+		wantChecked  bool
+		wantErrAbout string
+	}{
+		{
+			name:        "the container runs and PID 1 is the proxy",
+			runtime:     &fakeRuntime{resolveContainerPID: 4242},
+			wantPID:     4242,
+			wantChecked: true,
+		},
+		{
+			name:         "PID 1 is not the proxy",
+			runtime:      &fakeRuntime{resolveContainerPID: 4242},
+			checkErr:     errors.New("the container's PID 1 is \"sleep infinity\""),
+			wantChecked:  true,
+			wantErrAbout: "sleep infinity",
+		},
+		{
+			// A fakeRuntime with no PID fails ResolveContainer, as the real
+			// runtime does for a container with no running task.
+			name:         "the container does not run",
+			runtime:      &fakeRuntime{},
+			wantErrAbout: "find the PID 1 of container c1",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var checkedPID int
+			checked := false
+			original := checkRestoreProxyFn
+			checkRestoreProxyFn = func(pid int) error {
+				checked, checkedPID = true, pid
+				return tc.checkErr
+			}
+			t.Cleanup(func() { checkRestoreProxyFn = original })
+
+			w := makeTestController(t, nil)
+			w.runtime = tc.runtime
+			op := &restoreOperation{controller: w, containerID: "c1"}
+
+			pid, err := op.coldStartTarget(context.Background())
+
+			assert.Equal(t, tc.wantChecked, checked, "it checks PID 1 only for a container that runs")
+			if tc.wantErrAbout != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErrAbout)
+				assert.Zero(t, pid, "it returns no PID with an error")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantPID, pid)
+			assert.Equal(t, tc.wantPID, checkedPID, "it checks the PID it returns")
+			assert.Equal(t, []string{"c1"}, tc.runtime.resolvedContainerIDs)
+		})
+	}
+}
+
+func TestWriteColdStartWritesAnEmptyFileToTheProxy(t *testing.T) {
+	var gotPID int
+	var gotName string
+	var gotContents []byte
+	calls := 0
+	w := makeTestController(t, nil)
+	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
+		calls++
+		gotPID, gotName, gotContents = pid, name, contents
+		return nil
+	}
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Error("a cold start must not write through the node's Pod directory")
+		return nil
+	}
+
+	require.NoError(t, w.writeColdStart(4242))
+
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 4242, gotPID)
+	assert.Equal(t, podcontract.ColdStartFile, gotName)
+	assert.Empty(t, gotContents)
+}
+
+func TestWriteColdStartReturnsTheWriteError(t *testing.T) {
+	writeErr := errors.New("write control file: no space left on device")
+	w := makeTestController(t, nil)
+	w.writeControlSentinelFn = func(int, string, []byte) error { return writeErr }
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Error("a cold start must not fall back to the node's Pod directory")
+		return nil
+	}
+
+	assert.ErrorIs(t, w.writeColdStart(4242), writeErr)
 }
