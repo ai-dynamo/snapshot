@@ -5,11 +5,12 @@ package coordinator
 
 import (
 	"context"
-	"net"
 	"sync"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
+	"github.com/nats-io/nats.go/jetstream"
 )
 
 // controlWatcher records arrivals and the session's end from one ordered watch.
@@ -28,32 +29,84 @@ func newControlWatcher(s *client) *controlWatcher {
 	return &controlWatcher{s: s, arrivals: make(map[string]map[string]struct{}), changed: make(chan struct{})}
 }
 
-// run follows every barrier and ended together. A watch that stops or fails is
-// replaced while the session remains live; it never leaves the end unwatched.
+// run replays a fresh control watch on each connection. No normal
+// operation can use the connection until replay completes.
 func (c *controlWatcher) run() {
 	defer c.s.wg.Done()
-	keys := []string{session.BarrierKey("*", "*"), session.KeyEnded}
-	for {
-		err := c.s.await(context.Background(), c.s.control.kv, keys, c.record)
-		if err == nil || c.s.alive() != nil {
+	s := c.s
+	waits := backoff.New()
+	for s.life.Err() == nil {
+		s.mu.Lock()
+		changed := s.watchChanged
+		s.mu.Unlock()
+		connection := s.connection()
+		if !s.nc.IsConnected() {
+			select {
+			case <-changed:
+			case <-s.life.Done():
+			}
+			continue
+		}
+
+		err := c.follow(connection, changed)
+		if s.life.Err() != nil {
 			return
 		}
-		c.s.log.Error(err, "Watching the session's control keys failed; watching again")
+		if missing(err) && s.onConnection(connection) {
+			s.log.Info("The coordinator lost the session")
+			s.finish(session.ErrCoordinatorLost)
+			return
+		}
+		if err == nil {
+			waits = backoff.New()
+			continue
+		}
 		select {
-		case <-time.After(attemptTimeout):
-		case <-c.s.closing:
-			return
-		case <-c.s.done:
-			return
+		case <-changed:
+			waits = backoff.New()
+		case <-time.After(waits.Step()):
+		case <-s.life.Done():
 		}
 	}
 }
 
-// record waits for the reconnect check before accepting a control entry.
-func (c *controlWatcher) record(key string, value []byte, present bool) bool {
-	if err := c.s.settle(context.Background()); err != nil {
-		return true
+func (c *controlWatcher) follow(connection uint64, changed <-chan struct{}) error {
+	s := c.s
+	var w watcher
+	err := s.try(s.life, connection, func(ctx context.Context) error {
+		var err error
+		w, err = s.startWatch(ctx, s.control.kv, []string{session.BarrierKey("*", "*"), session.KeyEnded})
+		return err
+	})
+	if w.KeyWatcher != nil {
+		defer s.stop(w)
 	}
+	if err != nil {
+		return err
+	}
+	for {
+		select {
+		case <-changed:
+			return nil
+		case <-s.life.Done():
+			return nil
+		case entry, open := <-w.Updates():
+			if !s.onConnection(connection) {
+				return nil
+			}
+			if !open {
+				return errRetry
+			}
+			if entry == nil {
+				s.replayedControl(connection, changed)
+			} else if c.record(entry.Key(), entry.Value(), entry.Operation() == jetstream.KeyValuePut) {
+				return nil
+			}
+		}
+	}
+}
+
+func (c *controlWatcher) record(key string, value []byte, present bool) bool {
 	if key == session.KeyEnded {
 		if present {
 			c.s.finish(session.EndedError(value))
@@ -126,8 +179,10 @@ func (c *controlWatcher) wait(ctx context.Context, name string) error {
 		case <-changed:
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-c.s.closing:
-			return net.ErrClosed
+		case <-c.s.life.Done():
+			if c.s.Err() == nil {
+				return c.s.alive()
+			}
 		}
 	}
 }

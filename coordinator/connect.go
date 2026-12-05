@@ -11,8 +11,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -23,12 +23,15 @@ import (
 	"k8s.io/utils/clock"
 )
 
+// Locator finds the current coordinator address on each connection attempt.
+type Locator interface {
+	Locate(context.Context) (string, error)
+}
+
 // Config is what a member needs to connect to its session.
 type Config struct {
-	// URLs are the coordinator's client URLs, such as tls://10.0.0.12:4224
-	// on the Pod network. The client connects to any of them, and reconnects to any of
-	// them.
-	URLs []string
+	// Locator returns the coordinator's host and port.
+	Locator Locator
 
 	// RootCAs returns the CAs that verify the coordinator's serving
 	// certificate; the connection always uses TLS 1.3. It is called on every
@@ -37,8 +40,7 @@ type Config struct {
 	// and the client retries it as any other failed connect.
 	RootCAs func() (*x509.CertPool, error)
 
-	// ServerName is the name the coordinator's certificate must carry. It
-	// defaults to each URL's host.
+	// ServerName is the name the coordinator's certificate must carry.
 	ServerName string
 
 	// Attempt is the UID of the group resource, a PodGroupSnapshot or a
@@ -53,9 +55,8 @@ type Config struct {
 	// is picked up when the client reconnects.
 	Token func() (string, error)
 
-	// Log receives the connection's life: connects, reconnects, and the
-	// coordinator being lost. It is never given a key, a value, a barrier
-	// name, or a token. The zero Logger discards everything.
+	// Log may include a waiting barrier's name and the condition reason of a
+	// failed session. It receives no other key, value, or token.
 	Log logr.Logger
 
 	// Clock times the session's deadline. It defaults to the real clock.
@@ -65,8 +66,10 @@ type Config struct {
 // validate reports session.ErrInvalid for a Config that cannot connect.
 func (c Config) validate() error {
 	switch {
-	case len(c.URLs) == 0:
-		return fmt.Errorf("no coordinator URL: %w", session.ErrInvalid)
+	case c.Locator == nil:
+		return fmt.Errorf("no coordinator locator: %w", session.ErrInvalid)
+	case c.ServerName == "":
+		return fmt.Errorf("no coordinator TLS server name: %w", session.ErrInvalid)
 	case c.RootCAs == nil:
 		return fmt.Errorf("no CA source for the coordinator's certificate: %w", session.ErrInvalid)
 	case c.Token == nil:
@@ -115,6 +118,15 @@ const (
 // for. Once Connect has read it, a failed read fails only the handshake that
 // needed it, which the client retries.
 func Connect(ctx context.Context, cfg Config) (Session, error) {
+	s, err := connect(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	s.start()
+	return s, nil
+}
+
+func connect(ctx context.Context, cfg Config) (*client, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -122,20 +134,23 @@ func Connect(ctx context.Context, cfg Config) (Session, error) {
 		cfg.Clock = clock.RealClock{}
 	}
 	s := &client{
-		attempt:    cfg.Attempt,
-		member:     cfg.Member,
-		log:        cfg.Log.WithValues("attempt", cfg.Attempt, "member", cfg.Member),
-		clock:      cfg.Clock,
-		connected:  make(chan struct{}),
-		verify:     make(chan struct{}, 1),
-		closing:    make(chan struct{}),
-		connClosed: make(chan struct{}),
-		done:       make(chan struct{}),
-		wake:       make(chan struct{}),
+		attempt:      cfg.Attempt,
+		member:       cfg.Member,
+		log:          cfg.Log.WithValues("attempt", cfg.Attempt, "member", cfg.Member),
+		clock:        cfg.Clock,
+		connected:    make(chan struct{}),
+		watchChanged: make(chan struct{}),
+		connClosed:   make(chan struct{}),
+		done:         make(chan struct{}),
+		wake:         make(chan struct{}),
 	}
 	s.life, s.endLife = context.WithCancel(context.Background())
-	nc, err := nats.Connect(strings.Join(cfg.URLs, ","), s.options(cfg)...)
+	stop := context.AfterFunc(ctx, s.endLife)
+	defer stop()
+	// Only the dialer uses the address. NATS retains the stable TLS name.
+	nc, err := nats.Connect("tls://"+net.JoinHostPort(cfg.ServerName, "4222"), s.options(cfg)...)
 	if err != nil {
+		s.endLife()
 		return nil, fmt.Errorf("connect to the coordinator: %w", mapError(err))
 	}
 	s.nc = nc
@@ -143,8 +158,28 @@ func Connect(ctx context.Context, cfg Config) (Session, error) {
 		_ = s.Close()
 		return nil, err
 	}
+	if !stop() {
+		_ = s.Close()
+		return nil, ctx.Err()
+	}
 	s.log.Info("Joined the session")
 	return s, nil
+}
+
+type coordinatorDialer struct {
+	life    context.Context
+	locator Locator
+	dialer  net.Dialer
+}
+
+func (d *coordinatorDialer) Dial(network, _ string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(d.life, ClientConnectTimeout)
+	defer cancel()
+	address, err := d.locator.Locate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return d.dialer.DialContext(ctx, network, address)
 }
 
 // options returns the connection's options, which carry the session's identity
@@ -155,6 +190,8 @@ func (s *client) options(cfg Config) []nats.Option {
 		nats.Secure(&tls.Config{ServerName: cfg.ServerName, MinVersion: tls.VersionTLS13}),
 		// The coordinator expects the handshake before it sends anything.
 		nats.TLSHandshakeFirst(),
+		nats.SkipHostLookup(),
+		nats.SetCustomDialer(&coordinatorDialer{life: s.life, locator: cfg.Locator}),
 		// nats.go retries a handshake that fails here without reporting why, so
 		// the client logs it. A nil pool would trust the host's CAs instead.
 		nats.ClientTLSConfig(nil, func() (*x509.CertPool, error) {
@@ -198,10 +235,11 @@ func (s *client) options(cfg Config) []nats.Option {
 		nats.ConnectHandler(func(*nats.Conn) { s.connect.Do(func() { close(s.connected) }) }),
 		nats.ReconnectHandler(func(*nats.Conn) {
 			s.log.Info("Reconnected to the coordinator")
-			s.wakeVerifier()
+			s.reconnect()
 		}),
 		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
 			s.disconnected(nc)
+			s.reconnect()
 			if err != nil {
 				s.log.Info("Lost the connection to the coordinator; reconnecting", "error", err.Error())
 			}
@@ -239,8 +277,7 @@ func (s *client) disconnected(nc *nats.Conn) {
 }
 
 // join waits until the coordinator admits the connection, binds the buckets,
-// reads Meta, makes the Store of each namespace, and starts the session
-// verifier, the control watch, and the deadline timer.
+// reads Meta, and starts the control watch and the deadline timer.
 func (s *client) join(ctx context.Context) error {
 	select {
 	case <-s.connected:
@@ -263,26 +300,18 @@ func (s *client) join(ctx context.Context) error {
 	maxPayload := min(s.nc.MaxPayload(), int64(session.MaxPayload(session.MaxValue)))
 	s.budget = semaphore.NewWeighted(session.ReadBudget(maxPayload))
 	s.slots = semaphore.NewWeighted(session.MaxConcurrentGets)
-	s.mu.Lock()
-	target := s.target()
-	s.mu.Unlock()
 	// The membership, which bounds Meta, is Meta's to tell.
 	var meta session.Meta
 	var ended record
 	readMeta := s.readMeta(&meta)
 	readEnded := latest(s.control, session.KeyEnded, &ended)
 	if err := s.read(ctx, controlRead(session.MaxMembers), func(ctx context.Context) error {
-		connection := s.connection()
 		if err := readMeta(ctx); err != nil {
 			return err
 		}
 		ended = record{}
 		if err := readEnded(ctx); err != nil && !errors.Is(err, session.ErrNotFound) {
 			return err
-		}
-		// Read both again if the connection changed.
-		if s.connection() != connection {
-			return errRetry
 		}
 		return nil
 	}); err != nil {
@@ -316,16 +345,20 @@ func (s *client) join(ctx context.Context) error {
 		return nil
 	}
 	s.rejoining.Store(true)
-	// Reading Meta verified every reconnect before it.
-	s.settled(target)
+	return nil
+}
+
+// start follows the control records and deadline once the client has bound
+// all its buckets.
+func (s *client) start() {
+	if s.Err() != nil {
+		return
+	}
 	s.events = newControlWatcher(s)
 	s.joined = true
-
-	s.wg.Add(3)
-	go s.verifier()
+	s.wg.Add(2)
 	go s.events.run()
 	go s.expire()
-	return nil
 }
 
 // bind binds one of the attempt's buckets, as a key-value bucket and as the

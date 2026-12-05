@@ -64,7 +64,7 @@ func (s *client) create(ctx context.Context, b bucket, key string, value []byte,
 	cost readCost) (bool, []byte, error) {
 	var revision uint64
 	for {
-		err := s.write(ctx, func(ctx context.Context) error {
+		err := s.do(ctx, func(ctx context.Context) error {
 			_, err := b.kv.Update(ctx, key, value, revision)
 			if errors.Is(err, jetstream.ErrKeyExists) {
 				return session.ErrExists
@@ -78,8 +78,7 @@ func (s *client) create(ctx context.Context, b bucket, key string, value []byte,
 		err = s.read(ctx, cost, latest(b, key, &r))
 		switch {
 		case errors.Is(err, session.ErrNotFound):
-			// The bucket can change across a reconnect. The next write
-			// waits for session verification before retrying.
+			// The key disappeared before the read. Retry the insert.
 			revision = 0
 		case err != nil:
 			return false, nil, err

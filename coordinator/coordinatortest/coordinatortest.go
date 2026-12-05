@@ -95,11 +95,16 @@ func Start(t testing.TB, modify ...func(*server.Config)) *Coordinator {
 // coordinator, presenting Token.
 func (c *Coordinator) Config(uid types.UID, member string) coordinator.Config {
 	return coordinator.Config{
-		URLs:       []string{"tls://" + c.Addr().String()},
+		Locator:    c,
 		RootCAs:    func() (*x509.CertPool, error) { return c.RootCAs, nil },
 		ServerName: "localhost",
 		Attempt:    string(uid),
 		Member:     member,
 		Token:      func() (string, error) { return Token, nil },
 	}
+}
+
+// Locate returns the test coordinator's listening address.
+func (c *Coordinator) Locate(context.Context) (string, error) {
+	return c.Addr().String(), nil
 }

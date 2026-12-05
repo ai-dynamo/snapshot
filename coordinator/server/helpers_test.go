@@ -443,3 +443,7 @@ func (l *logLines) dumpIfFailed(t *testing.T) {
 		t.Logf("coordinator: %s", line)
 	}
 }
+
+func (h *harness) Locate(context.Context) (string, error) {
+	return h.srv.Addr().String(), nil
+}

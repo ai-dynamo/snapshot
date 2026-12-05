@@ -573,7 +573,7 @@ func TestRemoveRetriesBucketDeletion(t *testing.T) {
 		ctx := within(t)
 		uid := string(spec.UID)
 		member, err := coordinator.Connect(ctx, coordinator.Config{
-			URLs: []string{"tls://" + h.srv.Addr().String()}, ServerName: "localhost",
+			Locator: h, ServerName: "localhost",
 			RootCAs: func() (*x509.CertPool, error) { return h.ca, nil },
 			Attempt: uid, Member: spec.Members[0].ID, Clock: h.clock,
 			Token: func() (string, error) { return agentToken, nil },

@@ -156,12 +156,6 @@ func (st *store) Get(ctx context.Context, key string, wait time.Duration) ([]byt
 	if errors.Is(err, session.ErrNotFound) && wait > 0 {
 		value, err = st.readWhenPresent(ctx, k, wait)
 	}
-	if err != nil && !errors.Is(err, session.ErrNotFound) && !errors.Is(err, session.ErrNotYet) {
-		return nil, err
-	}
-	if err := st.s.settle(ctx); err != nil {
-		return nil, err
-	}
 	return value, err
 }
 
@@ -222,12 +216,12 @@ func (st *store) Delete(ctx context.Context, key string) error {
 	}
 	found, err := st.lookup(ctx, k)
 	if errors.Is(err, session.ErrNotFound) {
-		return st.s.settle(ctx)
+		return nil
 	}
 	if err != nil {
 		return err
 	}
-	return st.s.write(ctx, func(ctx context.Context) error {
+	return st.s.do(ctx, func(ctx context.Context) error {
 		err := st.b.kv.Delete(ctx, k, jetstream.LastRevision(found.revision))
 		if errors.Is(err, jetstream.ErrKeyRevisionMismatch) {
 			// The value found is gone: an earlier try deleted it and its

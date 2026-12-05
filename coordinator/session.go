@@ -101,8 +101,7 @@ type client struct {
 	nc              *nats.Conn
 	clock           clock.Clock
 
-	// Set by join, and read-only afterwards. joined is set last, as the
-	// verifier starts.
+	// Set by join, and read-only afterwards.
 	control bucket
 	stores  map[session.Namespace]*store
 	meta    session.Meta
@@ -117,18 +116,13 @@ type client struct {
 
 	connected chan struct{}
 	connect   sync.Once
-	// verify holds a pending request to verify the session, so requests made
-	// while one is pending coalesce.
-	verify chan struct{}
 	// budget limits the bytes requested by reads in flight. Each read reserves
 	// its bucket's largest value and reply overhead. slots holds
 	// session.MaxConcurrentGets slots, which each read of the Snapshot bucket
 	// takes first: see readCost. Set by join.
-	budget  *semaphore.Weighted
-	slots   *semaphore.Weighted
-	closing chan struct{}
-	// life ends once the session has ended or is closed, as done or closing
-	// does, to end a wait that takes a context.
+	budget *semaphore.Weighted
+	slots  *semaphore.Weighted
+	// life ends once the session has ended or is closed.
 	life    context.Context
 	endLife context.CancelFunc
 	// connClosed is closed once the connection is, by Close or as the session
@@ -139,12 +133,11 @@ type client struct {
 	err        error
 
 	mu sync.Mutex
-	// requested counts the requests to verify the session, and verified is the
-	// target, which target returns, that the last verification to find the
-	// session still there reached; wake is closed and replaced when verified
-	// advances.
-	requested, verified uint64
-	wake                chan struct{}
+	// The gate records which connection replayed its control records.
+	replayed     bool
+	replayedOn   uint64
+	wake         chan struct{}
+	watchChanged chan struct{}
 	// closed is set by Close before it waits for the goroutines in wg.
 	closed bool
 	wg     sync.WaitGroup
@@ -175,8 +168,7 @@ func (s *client) expire() {
 	case <-timer.C():
 		s.log.Info("The session's deadline passed before this member learned its end; ending it")
 		s.finish(&session.AbortError{Reason: session.ReasonDeadlineExceeded})
-	case <-s.done:
-	case <-s.closing:
+	case <-s.life.Done():
 	}
 }
 
@@ -195,13 +187,13 @@ func (s *client) Err() error {
 
 // Close implements Session.
 func (s *client) Close() error {
+	// A dial can hold NATS's lock while a gate check holds s.mu.
+	s.endLife()
 	s.mu.Lock()
 	first := !s.closed
 	s.closed = true
 	s.mu.Unlock()
 	if first {
-		close(s.closing)
-		s.endLife()
 		s.nc.Close()
 	}
 	s.wg.Wait()
@@ -217,7 +209,10 @@ func (s *client) alive() error {
 	default:
 	}
 	select {
-	case <-s.closing:
+	case <-s.life.Done():
+		if err := s.Err(); err != nil {
+			return err
+		}
 		return net.ErrClosed
 	default:
 		return nil
@@ -233,7 +228,7 @@ func (s *client) Barrier(ctx context.Context, name string) error {
 		return err
 	}
 	arrival := session.BarrierKey(name, s.member)
-	err := s.write(ctx, func(ctx context.Context) error {
+	err := s.do(ctx, func(ctx context.Context) error {
 		_, err := s.control.kv.Create(ctx, arrival, nil)
 		if errors.Is(err, jetstream.ErrKeyExists) {
 			return nil
@@ -251,7 +246,7 @@ func (s *client) Barrier(ctx context.Context, name string) error {
 // Leave implements Session.
 func (s *client) Leave(ctx context.Context) error {
 	left := session.LeftKey(s.member)
-	err := s.write(ctx, func(ctx context.Context) error {
+	err := s.do(ctx, func(ctx context.Context) error {
 		_, err := s.control.kv.Put(ctx, left, nil)
 		return err
 	})
@@ -278,12 +273,13 @@ func (s *client) Fail(ctx context.Context, reason string) error {
 	// The ordered watch records the end before Fail reports it, so earlier
 	// barrier arrivals remain visible and Err already reports the outcome.
 	select {
-	case <-s.done:
-		return nil
+	case <-s.life.Done():
+		if s.Err() != nil {
+			return nil
+		}
+		return s.alive()
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-s.closing:
-		return net.ErrClosed
 	}
 }
 
@@ -292,22 +288,11 @@ func (s *client) Fail(ctx context.Context, reason string) error {
 // before each try, as backoff.New spaces them. It never sends op once ctx is
 // done. Each try is bounded by attemptTimeout and by a disconnect.
 func (s *client) do(ctx context.Context, op func(context.Context) error) error {
-	return s.retry(ctx, func(ctx context.Context) error { return s.try(ctx, op) })
-}
-
-// write runs op, which writes to the session, as do does, but sends it, the
-// first time and each retry, after the reconnect gate opens.
-func (s *client) write(ctx context.Context, op func(context.Context) error) error {
-	return s.retry(ctx, func(ctx context.Context) error {
-		if err := s.settleToWrite(ctx); err != nil {
-			return err
-		}
-		return s.try(ctx, op)
-	})
+	return s.retry(ctx, func(ctx context.Context, connection uint64) error { return s.try(ctx, connection, op) })
 }
 
 // retry sends an operation through send, which tries it once, as do describes.
-func (s *client) retry(ctx context.Context, send func(context.Context) error) error {
+func (s *client) retry(ctx context.Context, send func(context.Context, uint64) error) error {
 	waits := backoff.New()
 	for {
 		if err := s.alive(); err != nil {
@@ -316,7 +301,14 @@ func (s *client) retry(ctx context.Context, send func(context.Context) error) er
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		err := send(ctx)
+		connection, err := s.readyConnection(ctx)
+		if err != nil {
+			return err
+		}
+		err = send(ctx, connection)
+		if !s.onConnection(connection) {
+			err = errRetry
+		}
 		if err == nil {
 			return nil
 		}
@@ -332,10 +324,8 @@ func (s *client) retry(ctx context.Context, send func(context.Context) error) er
 			// joined.
 			return fmt.Errorf("attempt %s has no session: %w", s.attempt, session.ErrNotFound)
 		case missing(err):
-			// The bucket may be gone with the session.
-			if err := s.confirm(ctx); err != nil {
-				return err
-			}
+			// Replay the control bucket if an operation finds a stream gone.
+			s.reconnect()
 		case !transient(err):
 			return mapError(err)
 		}
@@ -343,23 +333,21 @@ func (s *client) retry(ctx context.Context, send func(context.Context) error) er
 		case <-time.After(waits.Step()):
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.done:
-			return s.Err()
-		case <-s.closing:
-			return net.ErrClosed
+		case <-s.life.Done():
+			return s.alive()
 		}
 	}
 }
 
 // try runs op once, bounded by attemptTimeout and by a disconnect.
-func (s *client) try(ctx context.Context, op func(context.Context) error) error {
+func (s *client) try(ctx context.Context, connection uint64, op func(context.Context) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	defer s.inflight.add(s.connection(), cancel)()
+	defer s.inflight.add(connection, cancel)()
 	attempt, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
 	defer cancelAttempt()
 	err := op(attempt)
-	if err != nil && errors.Is(context.Cause(ctx), errRetry) {
+	if errors.Is(context.Cause(ctx), errRetry) {
 		return errRetry
 	}
 	return err
@@ -390,19 +378,25 @@ type readCost struct {
 // So a read is sent again only once its connection has broken, as
 // disconnected tells.
 func (s *client) read(ctx context.Context, cost readCost, op func(context.Context) error) error {
-	return s.retry(ctx, func(ctx context.Context) error { return s.readOnce(ctx, cost, op) })
+	return s.retry(ctx, func(ctx context.Context, connection uint64) error {
+		return s.readOnce(ctx, connection, cost, op)
+	})
 }
 
 // readOnce tries a read once, as read describes. op runs on its own, bounded by
 // a disconnect only, and holds what it takes of the budget until it returns,
 // while readOnce returns op's error, or ctx's error or how the session ended if
 // either comes first.
-func (s *client) readOnce(ctx context.Context, cost readCost, op func(context.Context) error) error {
+func (s *client) readOnce(ctx context.Context, connection uint64, cost readCost, op func(context.Context) error) error {
 	if err := s.reserve(ctx, cost); err != nil {
 		return err
 	}
+	if !s.onConnection(connection) {
+		s.unreserve(cost)
+		return errRetry
+	}
 	life, cancel := context.WithCancelCause(context.Background())
-	untrack := s.inflight.add(s.connection(), cancel)
+	untrack := s.inflight.add(connection, cancel)
 	release := func() {
 		cancel(nil)
 		untrack()
@@ -411,7 +405,7 @@ func (s *client) readOnce(ctx context.Context, cost readCost, op func(context.Co
 	result := make(chan error, 1)
 	if !s.spawn(func() {
 		err := op(life)
-		if err != nil && errors.Is(context.Cause(life), errRetry) {
+		if errors.Is(context.Cause(life), errRetry) {
 			err = errRetry
 		}
 		release()
@@ -425,10 +419,8 @@ func (s *client) readOnce(ctx context.Context, cost readCost, op func(context.Co
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-s.done:
-		return s.Err()
-	case <-s.closing:
-		return net.ErrClosed
+	case <-s.life.Done():
+		return s.alive()
 	}
 }
 
@@ -491,17 +483,24 @@ func (s *client) watch(ctx context.Context, kv jetstream.KeyValue, keys []string
 	opts ...jetstream.WatchOpt) (watcher, error) {
 	var w watcher
 	err := s.do(ctx, func(attempt context.Context) error {
-		kw, cancel, err := natswatch.Start(attempt, s.life, kv, keys, opts...)
-		if err != nil {
-			if kw != nil {
-				s.stop(watcher{KeyWatcher: kw, cancel: cancel})
-			}
-			return err
+		if w.KeyWatcher != nil {
+			s.stop(w)
 		}
-		w = watcher{KeyWatcher: kw, cancel: cancel}
-		return nil
+		var err error
+		w, err = s.startWatch(attempt, kv, keys, opts...)
+		return err
 	})
+	if err != nil && w.KeyWatcher != nil {
+		s.stop(w)
+		return watcher{}, err
+	}
 	return w, err
+}
+
+func (s *client) startWatch(ctx context.Context, kv jetstream.KeyValue, keys []string,
+	opts ...jetstream.WatchOpt) (watcher, error) {
+	w, cancel, err := natswatch.Start(ctx, s.life, kv, keys, opts...)
+	return watcher{KeyWatcher: w, cancel: cancel}, err
 }
 
 // await watches keys of kv and passes visit each entry, its current value
@@ -523,9 +522,6 @@ func (s *client) await(ctx context.Context, kv jetstream.KeyValue, keys []string
 				// A watch that stops on its own may have lost its bucket with
 				// the session. While the session is still there, a new watch
 				// delivers the current entries again.
-				if err := s.confirm(ctx); err != nil {
-					return err
-				}
 				again, err := s.watch(ctx, kv, keys, opts...)
 				if err != nil {
 					return err
@@ -539,10 +535,8 @@ func (s *client) await(ctx context.Context, kv jetstream.KeyValue, keys []string
 			}
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-s.done:
-			return s.Err()
-		case <-s.closing:
-			return net.ErrClosed
+		case <-s.life.Done():
+			return s.alive()
 		}
 	}
 }

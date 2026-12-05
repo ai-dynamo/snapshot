@@ -463,20 +463,12 @@ func TestConnect(t *testing.T) {
 		require.ErrorIs(t, err, session.ErrForbidden)
 	})
 
-	t.Run("accepts several URLs", func(t *testing.T) {
-		ses := h.session(t, 1)
-		cfg := ses.config(0)
-		cfg.URLs = []string{"tls://127.0.0.1:1", cfg.URLs[0]}
-		s, err := coordinator.Connect(within(t), cfg)
-		require.NoError(t, err)
-		require.NoError(t, s.Close())
-	})
-
 	for _, tt := range []struct {
 		name   string
 		modify func(*coordinator.Config)
 	}{
-		{"no URL", func(c *coordinator.Config) { c.URLs = nil }},
+		{"no locator", func(c *coordinator.Config) { c.Locator = nil }},
+		{"no TLS server name", func(c *coordinator.Config) { c.ServerName = "" }},
 		{"no CA source", func(c *coordinator.Config) { c.RootCAs = nil }},
 		{"a CA source that returns no pool", func(c *coordinator.Config) {
 			c.RootCAs = func() (*x509.CertPool, error) { return nil, nil }

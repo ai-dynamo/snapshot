@@ -196,7 +196,7 @@ func (h *harness) open(t *testing.T, spec server.Spec) *testSession {
 // through the member's proxy.
 func (ses *testSession) config(member int) coordinator.Config {
 	return coordinator.Config{
-		URLs:       []string{"tls://" + ses.proxies[member].addr()},
+		Locator:    ses.proxies[member],
 		RootCAs:    func() (*x509.CertPool, error) { return ses.h.ca, nil },
 		ServerName: "localhost",
 		Attempt:    string(ses.spec.UID),
@@ -619,3 +619,5 @@ func (p *proxy) stop() {
 	p.cut()
 	p.wg.Wait()
 }
+
+func (p *proxy) Locate(context.Context) (string, error) { return p.addr(), nil }

@@ -22,7 +22,8 @@ import (
 // limits, over a connection never made, which retries an operation that fails
 // as the test makes it.
 func testClient(t *testing.T) *client {
-	s := &client{nc: &nats.Conn{}, closing: make(chan struct{}), done: make(chan struct{}), joined: true,
+	s := &client{nc: &nats.Conn{}, done: make(chan struct{}), joined: true,
+		replayed: true, wake: make(chan struct{}),
 		budget: semaphore.NewWeighted(session.ReadBudget(int64(session.MaxPayload(session.MaxValue)))),
 		slots:  semaphore.NewWeighted(session.MaxConcurrentGets)}
 	s.life, s.endLife = context.WithCancel(context.Background())
@@ -108,7 +109,7 @@ func TestWriteWaitsWhileReconnecting(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel()
 	sent := false
-	err = s.write(ctx, func(context.Context) error {
+	err = s.do(ctx, func(context.Context) error {
 		sent = true
 		return nil
 	})
