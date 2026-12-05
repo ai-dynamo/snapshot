@@ -37,7 +37,7 @@ type Spec struct {
 	// accepts and ranks covering 0 to len(Members)-1, in any order.
 	Members []session.Member
 
-	// Deadline bounds the whole attempt, counted from the resource's creation.
+	// Deadline is the absolute time the caller sets for the attempt to end.
 	Deadline time.Time
 }
 
@@ -110,6 +110,9 @@ type attempt struct {
 	// ending is set once recordEnd has started recording the session's end.
 	ending bool
 	ended  bool
+	// committed is set once FailUncommitted has seen every member arrive at
+	// session.BarrierAdmitted, and never cleared.
+	committed bool
 }
 
 // has reports whether member is a member of the attempt.
@@ -545,12 +548,13 @@ func (s *Server) rewatch(a *attempt) (jetstream.KeyWatcher, func()) {
 	}
 }
 
-// Remove ends an open session with session.ReasonCancelled, deletes its
-// control bucket, and forgets the session before disconnecting its members.
-// A joined member that missed the outcome learns on reconnect that its
-// session is gone, with session.ErrCoordinatorLost. If control deletion fails, the
-// session stays registered and the caller can retry. After that, a retry
-// removes any remaining buckets by UID.
+// Remove ends an open session with DeadlineExceeded at or past its deadline,
+// or Cancelled before it. It deletes the control bucket and forgets the
+// session before disconnecting its members. A joined member that missed the
+// outcome learns on reconnect that the session is gone, with
+// session.ErrCoordinatorLost. If control deletion fails, the session stays
+// registered and the caller can retry. After that, a retry removes any
+// remaining buckets by UID.
 //
 // The host removes a session once its group resource is gone, or once the
 // resource is final and the session has ended or its deadline has passed.
@@ -577,8 +581,12 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 
 // endBeforeRemoval records a terminal outcome before deleting the buckets.
 func (s *Server) endBeforeRemoval(ctx context.Context, a *attempt) {
-	if err := s.endWith(ctx, a, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
-		s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", a.spec.UID)
+	reason := session.ReasonCancelled
+	if !s.cfg.Clock.Now().Before(a.spec.Deadline) {
+		reason = session.ReasonDeadlineExceeded
+	}
+	if err := s.endWith(ctx, a, []byte(reason)); err != nil && !ended(err) {
+		s.cfg.Log.Error(err, "Ending a session before removing it failed", "attempt", a.spec.UID, "reason", reason)
 	}
 	a.cancel()
 }
@@ -611,6 +619,102 @@ func (s *Server) forgetAttempt(a *attempt) {
 	s.mu.Unlock()
 	s.discard(a)
 	s.cfg.Log.Info("Session removed", "attempt", a.spec.UID)
+}
+
+// FailUncommitted fails the session of an attempt with reason, which must be a
+// valid condition reason, unless every member has arrived at
+// session.BarrierAdmitted, which commits the attempt. The host fails a session
+// this way before the commit when its group resource's deletion has started
+// or one of its members has failed. It reads the control stream's sequence
+// before the arrivals. An intervening write makes it read again before
+// recording the end. A commit recorded first keeps the session open. Once
+// FailUncommitted has seen the commit, it leaves the session open, even if an
+// arrival is deleted. It returns nil once the session has ended, however it
+// ended, and when it leaves a committed session open. It reports
+// session.ErrNotFound for an attempt with no session.
+func (s *Server) FailUncommitted(ctx context.Context, uid types.UID, reason string) error {
+	if err := session.ValidateReason(reason); err != nil {
+		return err
+	}
+	a := s.lookup(uid)
+	if a == nil {
+		return fmt.Errorf("attempt %s: %w", uid, session.ErrNotFound)
+	}
+	bucket := a.control.Bucket()
+	for {
+		s.mu.Lock()
+		finished := a.ended || a.committed
+		s.mu.Unlock()
+		if finished {
+			return nil
+		}
+		// Stream fetches fresh info. Capture its sequence before reading any
+		// arrivals, so the conditional publish also fences a missing arrival.
+		stream, err := s.js.Stream(ctx, "KV_"+bucket)
+		if err != nil {
+			return err
+		}
+		sequence := stream.CachedInfo().State.LastSeq
+		if committed, err := s.committed(ctx, a); err != nil || committed {
+			return err
+		}
+		_, err = s.js.Publish(ctx, session.Subject(bucket, session.KeyEnded), []byte(reason),
+			jetstream.WithExpectLastSequence(sequence), jetstream.WithExpectLastSequencePerSubject(0))
+		if err == nil {
+			s.end(a, []byte(reason))
+			return nil
+		}
+		conflict, ok := errors.AsType[*jetstream.APIError](err)
+		if !ok || (conflict.ErrorCode != jetstream.JSErrCodeStreamWrongLastSequence &&
+			conflict.ErrorCode != jetstream.JSErrCodeStreamWrongLastSequenceConstant) {
+			return err
+		}
+		entry, err := a.control.Get(ctx, session.KeyEnded)
+		if err == nil {
+			s.end(a, entry.Value())
+			return nil
+		}
+		if !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return err
+		}
+	}
+}
+
+// committed reports whether every member of a session has arrived at
+// session.BarrierAdmitted. It reads the arrivals one by one, as direct reads,
+// so it takes none of the consumers the bucket's members share. It records the
+// commit the first time it sees it, and reads no arrivals from then on.
+func (s *Server) committed(ctx context.Context, a *attempt) (bool, error) {
+	s.mu.Lock()
+	seen := a.committed
+	s.mu.Unlock()
+	if seen {
+		return true, nil
+	}
+	for _, m := range a.members {
+		_, err := a.control.Get(ctx, session.BarrierKey(session.BarrierAdmitted, m.ID))
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound):
+			return false, nil
+		case err != nil:
+			return false, fmt.Errorf("read the arrivals of attempt %s: %w", a.spec.UID, err)
+		}
+	}
+	s.mu.Lock()
+	a.committed = true
+	s.mu.Unlock()
+	return true, nil
+}
+
+// Ended reports whether the session of an attempt has ended, and held whether
+// the coordinator holds it at all: it holds a session from Ensure until
+// Remove. A session has ended once the coordinator has recorded its end, or
+// seen a member's, which it does shortly after the member writes it.
+func (s *Server) Ended(uid types.UID) (ended, held bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a, held := s.attempts[uid]
+	return held && a.ended, held
 }
 
 // tryTimeout bounds each try to record a session's end, and each try to watch
