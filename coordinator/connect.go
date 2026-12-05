@@ -325,24 +325,23 @@ func (s *client) loadBuckets(ctx context.Context, js jetstream.JetStream) (recor
 		return record{}, err
 	}
 	var meta session.Meta
-	var ended record
-	readMeta := s.readMeta(&meta)
-	readEnded := latest(s.control, session.KeyEnded, &ended)
-	if err := s.read(ctx, controlRead(session.MaxMembers), func(ctx context.Context) error {
-		if err := readMeta(ctx); err != nil {
-			return err
-		}
-		ended = record{}
-		if err := readEnded(ctx); err != nil && !errors.Is(err, session.ErrNotFound) {
-			return err
-		}
-		return nil
-	}); err != nil {
+	cost := controlRead(session.MaxMembers)
+	if err := s.read(ctx, cost, s.readMeta(&meta)); err != nil {
 		return record{}, err
 	}
-	if epoch := s.epoch.Load(); epoch == 0 {
-		s.epoch.Store(meta.Epoch)
-	} else if epoch != meta.Epoch && (ended.revision == 0 || ended.deleted) {
+	// A reconnect during the outcome read must already present this epoch.
+	s.epoch.CompareAndSwap(0, meta.Epoch)
+
+	var ended record
+	readEnded := latest(s.control, session.KeyEnded, &ended)
+	err = s.read(ctx, cost, func(ctx context.Context) error {
+		ended = record{}
+		return readEnded(ctx)
+	})
+	if err != nil && !errors.Is(err, session.ErrNotFound) {
+		return record{}, err
+	}
+	if s.epoch.Load() != meta.Epoch && (ended.revision == 0 || ended.deleted) {
 		return record{}, session.ErrCoordinatorLost
 	}
 	s.meta = meta

@@ -364,44 +364,52 @@ func TestCloseCancelsLocator(t *testing.T) {
 	require.NoError(t, s.Err())
 }
 
-type delayedDataBind struct {
+type delayedJoinOutcome struct {
 	jetstream.JetStream
-	bucket  string
+	subject string
 	started chan struct{}
-	resume  chan struct{}
-	held    bool
+	held    atomic.Bool
 }
 
-func (b *delayedDataBind) KeyValue(ctx context.Context, name string) (jetstream.KeyValue, error) {
-	if name == b.bucket && !b.held {
-		b.held = true
-		close(b.started)
-		select {
-		case <-b.resume:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+func (b *delayedJoinOutcome) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := b.JetStream.Stream(ctx, name)
+	if err != nil {
+		return nil, err
 	}
-	return b.JetStream.KeyValue(ctx, name)
+	return &delayedOutcomeStream{Stream: stream, gate: b}, nil
+}
+
+type delayedOutcomeStream struct {
+	jetstream.Stream
+	gate *delayedJoinOutcome
+}
+
+func (s *delayedOutcomeStream) GetLastMsgForSubject(ctx context.Context, subject string) (*jetstream.RawStreamMsg, error) {
+	if subject == s.gate.subject && s.gate.held.CompareAndSwap(false, true) {
+		close(s.gate.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return s.Stream.GetLastMsgForSubject(ctx, subject)
 }
 
 // TestJoinAcrossCoordinatorRestart interrupts the initial join after Meta
-// arrives. The reconnect presents that epoch even while a data bind is pending.
+// arrives and while the outcome read is still pending.
 func TestJoinAcrossCoordinatorRestart(t *testing.T) {
 	ctx := testclock.Deadline(t, 15*time.Second)
 	f := transportClient(t, ctx)
 	s := f.client
-	s.epoch.Store(0)
+	oldEpoch := s.epoch.Swap(0)
 	js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
 	require.NoError(t, err)
-	bind := &delayedDataBind{
-		JetStream: js, bucket: session.SnapshotBucket(s.attempt),
-		started: make(chan struct{}), resume: make(chan struct{}),
+	read := &delayedJoinOutcome{
+		JetStream: js,
+		subject:   session.Subject(session.ControlBucket(s.attempt), session.KeyEnded),
+		started:   make(chan struct{}),
 	}
 	result := make(chan error, 1)
-	go func() { result <- s.joinBuckets(ctx, bind) }()
-	receive(t, ctx, bind.started)
-	require.NotZero(t, s.epoch.Load(), "the join must pin Meta before the connection changes")
+	go func() { result <- s.joinBuckets(ctx, read) }()
+	receive(t, ctx, read.started)
 
 	replacement := transportServer(t, f.cert)
 	require.NoError(t, replacement.Ensure(ctx, f.spec))
@@ -409,9 +417,13 @@ func TestJoinAcrossCoordinatorRestart(t *testing.T) {
 	f.locator.pointTo(replacement)
 	require.NoError(t, s.nc.ForceReconnect())
 	receive(t, ctx, reconnected)
-	close(bind.resume)
 	require.NoError(t, receive(t, ctx, result))
 	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+	require.Equal(t, oldEpoch, s.epoch.Load())
+	kv := f.rawControl(t, ctx, replacement, s.member)
+	ended, err := kv.Get(ctx, session.KeyEnded)
+	require.NoError(t, err)
+	require.Equal(t, session.ReasonCoordinatorLost, string(ended.Value()))
 }
 
 type endBeforeLeaveReply struct {
