@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
@@ -22,7 +23,7 @@ func TestReconnect(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
 
 	t.Run("a waiting Get completes after reconnecting", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		type result struct {
@@ -45,7 +46,7 @@ func TestReconnect(t *testing.T) {
 	})
 
 	t.Run("a waiting Barrier completes after reconnecting", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		wait := barrier(ctx, sessions[0], "admitted")
@@ -56,7 +57,7 @@ func TestReconnect(t *testing.T) {
 	})
 
 	t.Run("a write sent while reconnecting is delivered", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		ses.cut(0)
@@ -69,7 +70,7 @@ func TestReconnect(t *testing.T) {
 
 	t.Run("the largest write sent while the coordinator refuses the member completes once it is admitted",
 		func(t *testing.T) {
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			ses := h.session(t, 2)
 			sessions := ses.connectAll(t)
 			h.auth.Unavailable.Store(true)
@@ -95,7 +96,7 @@ func TestReconnect(t *testing.T) {
 		})
 
 	t.Run("the session survives repeated breaks", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		for i := range 3 {
@@ -113,7 +114,7 @@ func TestReconnect(t *testing.T) {
 
 	t.Run("the most a member waits on at once stays within its buckets' consumer limits across breaks",
 		func(t *testing.T) {
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			ses := h.session(t, 2)
 			sessions := ses.connectAll(t)
 			get := func(ns session.Namespace, key string) <-chan error {
@@ -167,7 +168,7 @@ func TestBarrierReleasedBeforeSessionEnd(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			ses := h.session(t, 2)
 			members := ses.connectAll(t)
 			wait := barrier(ctx, members[0], "admitted")
@@ -200,7 +201,7 @@ func TestBarrierReleasedBeforeSessionEnd(t *testing.T) {
 func TestCoordinatorLost(t *testing.T) {
 	t.Run("a restarted coordinator gives every member the terminal outcome", func(t *testing.T) {
 		h := newHarness(t)
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 3)
 		sessions := []coordinator.Session{ses.connect(t, 0), ses.connect(t, 1)}
 		got := make(chan error, 1)
@@ -234,7 +235,7 @@ func TestCoordinatorLost(t *testing.T) {
 
 	t.Run("a session that ended stays ended", func(t *testing.T) {
 		h := newHarness(t)
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		s := h.session(t, 1).connect(t, 0)
 		require.NoError(t, s.Fail(ctx, session.ReasonRefused))
 		h.restart()
@@ -250,7 +251,7 @@ func TestCoordinatorLost(t *testing.T) {
 func TestRemoved(t *testing.T) {
 	t.Run("while members wait", func(t *testing.T) {
 		h := newHarness(t)
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 3)
 		sessions := ses.connectAll(t)
 		arrived := barrier(ctx, sessions[0], "admitted")
@@ -282,17 +283,17 @@ func TestRemoved(t *testing.T) {
 		ses := h.session(t, 1)
 		member := ses.connect(t, 0)
 		refused := &session.AbortError{Reason: session.ReasonRefused}
-		require.NoError(t, member.Fail(within(t), session.ReasonRefused))
+		require.NoError(t, member.Fail(testclock.Within(t), session.ReasonRefused))
 		awaitDone(t, member)
 		require.ErrorIs(t, member.Err(), refused)
-		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
+		require.NoError(t, h.srv.Remove(testclock.Within(t), ses.spec.UID))
 		require.ErrorIs(t, member.Err(), refused)
 		assert.Equal(t, []string{"opened", "failed Refused"}, h.events(ses.spec))
 	})
 
 	t.Run("with no room left in its control bucket to record its end", func(t *testing.T) {
 		h := newHarness(t)
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		arrived := barrier(ctx, sessions[0], "admitted")

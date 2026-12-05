@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -25,7 +26,7 @@ func TestDisconnectAfterAuthentication(t *testing.T) {
 	h := newHarness(t)
 	events, err := h.srv.events.SubscribeSync("$SYS.ACCOUNT." + appAccount + ".DISCONNECT")
 	require.NoError(t, err)
-	require.NoError(t, h.srv.events.FlushWithContext(within(t)))
+	require.NoError(t, h.srv.events.FlushWithContext(testclock.Within(t)))
 
 	t.Run("connected member closes", func(t *testing.T) {
 		spec := h.sub(t).ensure(1)
@@ -41,7 +42,7 @@ func TestDisconnectAfterAuthentication(t *testing.T) {
 	})
 
 	t.Run("protocol rejected after authentication", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		deadline, _ := ctx.Deadline()
 		spec := h.sub(t).ensure(1)
 		user := session.UserName(string(spec.UID), spec.Members[0].ID)
@@ -80,7 +81,7 @@ func TestDisconnectAfterAuthentication(t *testing.T) {
 
 func requireDisconnect(t *testing.T, events *nats.Subscription, id uint64, user string) {
 	t.Helper()
-	msg, err := events.NextMsgWithContext(within(t))
+	msg, err := events.NextMsgWithContext(testclock.Within(t))
 	require.NoError(t, err, "client %d must emit DISCONNECT after authentication", id)
 	var event natsserver.DisconnectEventMsg
 	require.NoError(t, json.Unmarshal(msg.Data, &event))
@@ -105,9 +106,9 @@ func TestTLSFirstReconnectUsesCustomDialer(t *testing.T) {
 	spec := h.ensure(1)
 	replacement, err := New(h.cfg)
 	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, replacement.Shutdown(within(t))) })
+	t.Cleanup(func() { require.NoError(t, replacement.Shutdown(testclock.Within(t))) })
 	require.NotEqual(t, h.srv.Addr().String(), replacement.Addr().String())
-	require.NoError(t, replacement.Ensure(within(t), spec))
+	require.NoError(t, replacement.Ensure(testclock.Within(t), spec))
 	replacement.MarkReady()
 
 	dialer := &switchingDialer{dialer: net.Dialer{Timeout: AuthorizeTimeout}}
@@ -132,8 +133,8 @@ func TestTLSFirstReconnectUsesCustomDialer(t *testing.T) {
 	select {
 	case serverID := <-reconnected:
 		require.Equal(t, replacement.ns.ID(), serverID)
-	case <-within(t).Done():
+	case <-testclock.Within(t).Done():
 		t.Fatal("member did not reconnect to the replacement coordinator")
 	}
-	require.NoError(t, nc.FlushWithContext(within(t)))
+	require.NoError(t, nc.FlushWithContext(testclock.Within(t)))
 }

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -81,9 +82,9 @@ func TestPermissionsRefuse(t *testing.T) {
 			require.NoError(t, err)
 			rollup := nats.NewMsg(subject)
 			rollup.Header.Set(jetstream.MsgRollup, jetstream.MsgRollupAll)
-			_, err = js.PublishMsg(within(t), rollup)
+			_, err = js.PublishMsg(testclock.Within(t), rollup)
 			requireCode(t, err, codeRollupFailed)
-			_, err = h.srv.lookup(spec.UID).control.Get(within(t), session.KeyMeta)
+			_, err = h.srv.lookup(spec.UID).control.Get(testclock.Within(t), session.KeyMeta)
 			require.NoError(t, err, "meta must stay")
 		})
 	}
@@ -118,7 +119,7 @@ func TestFlowControlReplies(t *testing.T) {
 	m := h.wireMember(h.ensure(1), 0)
 	for _, ns := range []session.Namespace{session.NamespaceSnapshot, session.NamespaceLibrary} {
 		t.Run(string(ns), func(t *testing.T) {
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			key := string(ns) + ".big"
 			w, err := m.bucket(ns).Watch(ctx, key, jetstream.UpdatesOnly())
 			require.NoError(t, err)
@@ -167,9 +168,9 @@ func TestPermissionsConfineAllowedRequests(t *testing.T) {
 			[]byte(`{"stream_name":"KV_`+own+`","config":{"name":"c","deliver_subject":"`+deliver+
 				`","ack_policy":"none","filter_subject":"$KV.`+theirs+`.>"}}`), 2*time.Second)
 		require.NoError(t, err)
-		kv, err := h.srv.js.KeyValue(within(t), theirs)
+		kv, err := h.srv.js.KeyValue(testclock.Within(t), theirs)
 		require.NoError(t, err)
-		_, err = kv.Create(within(t), "snapshot.secret", []byte("v"))
+		_, err = kv.Create(testclock.Within(t), "snapshot.secret", []byte("v"))
 		require.NoError(t, err)
 		_, err = sub.NextMsg(pending)
 		require.ErrorIs(t, err, nats.ErrTimeout, "another attempt's key must not reach this member")
@@ -186,7 +187,7 @@ func TestPermissionsConfineAllowedRequests(t *testing.T) {
 // could write any key through a request's reply subject.
 func TestDeliveriesCannotChangeAnotherAttemptsKeys(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec, other := h.ensure(1), h.ensure(1)
 	own, theirs := session.SnapshotBucket(string(spec.UID)), session.ControlBucket(string(other.UID))
 	b := h.srv.lookup(other.UID).control
@@ -244,7 +245,7 @@ func TestDeliveriesCannotChangeAnotherAttemptsKeys(t *testing.T) {
 // attempt's streams, meta, consumers, or member change.
 func TestDeliveriesCannotReachTheJetStreamAPI(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec, other := h.ensure(1), h.ensure(1)
 	own := session.SnapshotBucket(string(spec.UID))
 	m, theirs := h.wireMember(spec, 0), h.wireMember(other, 0)
@@ -336,7 +337,7 @@ type streamState struct {
 // state returns the state of an attempt, which must have its three streams.
 func (h *harness) state(t *testing.T, spec Spec) attemptState {
 	t.Helper()
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	state := attemptState{Streams: make(map[string]streamState)}
 	for _, bucket := range session.Buckets(string(spec.UID)) {
 		stream, err := h.srv.js.Stream(ctx, "KV_"+bucket)
@@ -362,7 +363,7 @@ func (h *harness) state(t *testing.T, spec Spec) attemptState {
 // inbox under prefix.
 func (h *harness) consumerOf(t *testing.T, stream, prefix string) string {
 	t.Helper()
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	s, err := h.srv.js.Stream(ctx, stream)
 	require.NoError(t, err)
 	list := s.ListConsumers(ctx)
@@ -384,7 +385,7 @@ func (h *harness) consumerOf(t *testing.T, stream, prefix string) string {
 // since it shares the members' account, and deletes the consumer.
 func (m wireMember) deliver(t *testing.T, h *harness, key string, payload []byte, subject, ack string) *nats.Msg {
 	t.Helper()
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	own := "KV_" + m.snapshot.Bucket()
 	delivered, err := h.srv.conn.SubscribeSync(subject)
 	require.NoError(t, err)
@@ -456,23 +457,23 @@ func TestMemberPermissionsFollowTheBuckets(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, publish, "$KV."+bucket+"."+string(ns)+".>")
 	}
-	for _, subject := range []string{
-		"$KV." + session.ControlBucket("a") + ".ended",
-		"$KV." + session.ControlBucket("a") + ".barrier.*.m",
-		"$KV." + session.ControlBucket("a") + ".left.m",
+	control, snapshot, library := session.ControlBucket("a"), session.SnapshotBucket("a"), session.LibraryBucket("a")
+	subjects := strings.Join(publish, "\n")
+	for subject, allowed := range map[string]bool{
+		"$KV." + control + ".ended":       true,
+		"$KV." + control + ".barrier.*.m": true,
+		"$KV." + control + ".left.m":      true,
+		control + ".snapshot":             false,
+		snapshot + ".ended":               false,
+		snapshot + ".library":             false,
+		library + ".snapshot":             false,
+		".meta":                           false,
 	} {
-		assert.Contains(t, publish, subject)
-	}
-	for _, subject := range publish {
-		assert.NotContains(t, subject, session.ControlBucket("a")+".snapshot",
-			"an agent's key must not reach the control bucket")
-		assert.NotContains(t, subject, session.SnapshotBucket("a")+".ended",
-			"a control key must not reach the Snapshot bucket")
-		assert.NotContains(t, subject, session.SnapshotBucket("a")+".library",
-			"a library key must not reach the Snapshot bucket")
-		assert.NotContains(t, subject, session.LibraryBucket("a")+".snapshot",
-			"an agent's key must not reach the library bucket")
-		assert.NotContains(t, subject, ".meta", "no member writes meta")
+		if allowed {
+			assert.Contains(t, publish, subject)
+		} else {
+			assert.NotContains(t, subjects, subject)
+		}
 	}
 	assert.Len(t, publish, cap(publish), "the subjects must fill what was allocated for them")
 	assert.Equal(t, []string{"_INBOX.a.m.>"}, permissions.Subscribe)

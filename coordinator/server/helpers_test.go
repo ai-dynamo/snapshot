@@ -17,8 +17,6 @@ import (
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testlog"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
-	"github.com/go-logr/logr"
-	"github.com/go-logr/logr/funcr"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -37,7 +35,7 @@ type harness struct {
 	srv   *Server
 	clock *testclock.Clock
 	auth  *testAuthorizer
-	logs  *logLines
+	logs  *testlog.Recorder
 	ca    *x509.CertPool
 	cfg   Config
 }
@@ -61,17 +59,17 @@ func startHarness(t *testing.T, modify ...func(*Config)) *harness {
 		t:     t,
 		clock: testclock.New(time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)),
 		auth:  &testAuthorizer{},
-		logs:  &logLines{},
+		logs:  &testlog.Recorder{},
 		ca:    ca,
 	}
-	t.Cleanup(func() { h.logs.dumpIfFailed(t) })
+	t.Cleanup(func() { h.logs.DumpIfFailed(t, "coordinator") })
 	h.cfg = Config{
 		Host:       "127.0.0.1",
 		Port:       natsserver.RANDOM_PORT,
 		TLS:        &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
 		Authorizer: h.auth,
 		Clock:      h.clock,
-		Log:        h.logs.logger(),
+		Log:        h.logs.Logger(2),
 	}
 	for _, m := range modify {
 		m(&h.cfg)
@@ -100,11 +98,20 @@ func (h *harness) spec(n int) Spec {
 	return spec
 }
 
+// requireNoBuckets checks that none of the attempt's buckets remains.
+func (h *harness) requireNoBuckets(ctx context.Context, spec Spec) {
+	h.t.Helper()
+	for _, bucket := range session.Buckets(string(spec.UID)) {
+		_, err := h.srv.js.KeyValue(ctx, bucket)
+		require.ErrorIs(h.t, err, jetstream.ErrBucketNotFound, bucket)
+	}
+}
+
 // ensure ensures a new attempt with n members.
 func (h *harness) ensure(n int) Spec {
 	h.t.Helper()
 	spec := h.spec(n)
-	require.NoError(h.t, h.srv.Ensure(within(h.t), spec))
+	require.NoError(h.t, h.srv.Ensure(testclock.Within(h.t), spec))
 	return spec
 }
 
@@ -141,7 +148,7 @@ func (h *harness) wireMember(spec Spec, i int) wireMember {
 	nc, _ := h.raw(spec, i)
 	js, err := jetstream.New(nc)
 	require.NoError(h.t, err)
-	ctx := within(h.t)
+	ctx := testclock.Within(h.t)
 	uid := string(spec.UID)
 	control, err := js.KeyValue(ctx, session.ControlBucket(uid))
 	require.NoError(h.t, err)
@@ -205,7 +212,7 @@ func (h *harness) ended(spec Spec) (string, bool) {
 	h.t.Helper()
 	a := h.srv.lookup(spec.UID)
 	require.NotNil(h.t, a)
-	entry, err := a.control.Get(within(h.t), session.KeyEnded)
+	entry, err := a.control.Get(testclock.Within(h.t), session.KeyEnded)
 	if err != nil {
 		return "", false
 	}
@@ -243,13 +250,6 @@ func watchUntil(t *testing.T, kv jetstream.KeyValue, key string, done func(prese
 			t.Fatalf("the watch of %s did not see what it waited for", key)
 		}
 	}
-}
-
-// within returns a context the test bounds its waits with.
-func within(t *testing.T) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancel)
-	return ctx
 }
 
 // testAuthorizer admits agentToken, and returns err for any other, or for
@@ -308,38 +308,7 @@ func (a *testAuthorizer) fail(err error) {
 }
 
 // events returns what the coordinator logged of the life of spec's session.
-func (h *harness) events(spec Spec) []string { return testlog.SessionEvents(h.logs.all(), spec.UID) }
-
-// logLines records every log line.
-type logLines struct {
-	mu    sync.Mutex
-	lines []string
-}
-
-func (l *logLines) logger() logr.Logger {
-	return funcr.New(func(prefix, args string) {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		l.lines = append(l.lines, prefix+" "+args)
-	}, funcr.Options{Verbosity: 2})
-}
-
-func (l *logLines) all() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return append([]string(nil), l.lines...)
-}
-
-// dumpIfFailed logs every line to t if t has failed, so a failure shows what
-// the coordinator did before it.
-func (l *logLines) dumpIfFailed(t *testing.T) {
-	if !t.Failed() {
-		return
-	}
-	for _, line := range l.all() {
-		t.Logf("coordinator: %s", line)
-	}
-}
+func (h *harness) events(spec Spec) []string { return testlog.SessionEvents(h.logs.All(), spec.UID) }
 
 func (h *harness) Locate(context.Context) (string, error) {
 	return h.srv.Addr().String(), nil

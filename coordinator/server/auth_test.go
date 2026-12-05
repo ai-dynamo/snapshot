@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -31,7 +32,7 @@ const redialWait = 50 * time.Millisecond
 // while the coordinator refuses it, until the coordinator admits it. It
 // reports the last refusal if the test's wait ends first.
 func connectLater(h *harness, spec Spec, member int) <-chan error {
-	ctx := within(h.t)
+	ctx := testclock.Within(h.t)
 	out := make(chan error, 1)
 	go func() {
 		for {
@@ -147,7 +148,7 @@ func TestAuthentication(t *testing.T) {
 		js, err := jetstream.New(nc)
 		require.NoError(t, err)
 		bucket := session.ControlBucket(string(spec.UID))
-		_, err = js.KeyValue(within(t), bucket)
+		_, err = js.KeyValue(testclock.Within(t), bucket)
 		require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
 		subject := session.Subject(bucket, session.LeftKey(spec.Members[0].ID))
 		require.NoError(t, nc.Publish(subject, nil))
@@ -171,7 +172,7 @@ func TestAuthentication(t *testing.T) {
 			h := h.sub(t)
 			spec := h.ensure(1)
 			h.raw(spec, 0)
-			require.NoError(t, h.srv.Remove(within(t), spec.UID))
+			require.NoError(t, h.srv.Remove(testclock.Within(t), spec.UID))
 			// The group resource is gone, so the Authorizer does not place the
 			// member. A held session still needs its placement, which a lagging
 			// cache may not show yet.
@@ -182,7 +183,7 @@ func TestAuthentication(t *testing.T) {
 			defer nc.Close()
 			js, err := jetstream.New(nc)
 			require.NoError(t, err)
-			_, err = js.KeyValue(within(t), session.ControlBucket(string(spec.UID)))
+			_, err = js.KeyValue(testclock.Within(t), session.ControlBucket(string(spec.UID)))
 			require.ErrorIs(t, err, jetstream.ErrBucketNotFound, "the member must reach the coordinator to learn that")
 		})
 
@@ -211,7 +212,7 @@ func TestAuthentication(t *testing.T) {
 		spec := h.spec(1)
 		connected := connectLater(h, spec, 0)
 		requirePending(t, connected)
-		require.NoError(t, h.srv.Ensure(within(t), spec))
+		require.NoError(t, h.srv.Ensure(testclock.Within(t), spec))
 		require.NoError(t, <-connected)
 	})
 }
@@ -282,7 +283,7 @@ func (a *endingSessionAuthorizer) AuthorizeMember(ctx context.Context, _ types.U
 // new member can get write permissions.
 func TestAdmissionObservesEndBeforeWatch(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.spec(2)
 	updates := make(chan jetstream.KeyValueEntry)
 	h.srv.js = &controlledWatchStartup{
@@ -323,7 +324,7 @@ func TestReadiness(t *testing.T) {
 	h.srv.MarkReady()
 	require.NoError(t, <-connected)
 	assert.True(t, h.srv.Ready())
-	require.NoError(t, h.srv.Shutdown(within(t)))
+	require.NoError(t, h.srv.Shutdown(testclock.Within(t)))
 	assert.False(t, h.srv.Ready(), "a coordinator that shut down is not ready")
 }
 

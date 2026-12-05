@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go"
@@ -47,15 +48,10 @@ func TestInsert(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			sessions := h.session(t, 2).connectAll(t)
 			require.NoError(t, in(sessions[0], tt.ns).Insert(ctx, tt.key, tt.first))
-			err := in(sessions[1], tt.ns).Insert(ctx, tt.key, tt.second)
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
-			} else {
-				require.NoError(t, err)
-			}
+			require.ErrorIs(t, in(sessions[1], tt.ns).Insert(ctx, tt.key, tt.second), tt.wantErr)
 			got, err := in(sessions[1], tt.ns).Get(ctx, tt.key, 0)
 			require.NoError(t, err)
 			assert.Equal(t, string(tt.first), string(got), "the first value must stay")
@@ -67,7 +63,7 @@ func TestInsert(t *testing.T) {
 // two members at once: exactly one wins each key, and both read its value.
 func TestInsertRaceHasOneWinner(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	sessions := h.session(t, 2).connectAll(t)
 	for i := range 20 {
 		key := fmt.Sprintf("race.%d", i)
@@ -99,7 +95,7 @@ func TestInsertRaceHasOneWinner(t *testing.T) {
 // TestNamespacesAreSeparate stores the same key in every namespace.
 func TestNamespacesAreSeparate(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	s := h.session(t, 1).connect(t, 0)
 	namespaces := []session.Namespace{session.NamespaceSnapshot, session.NamespaceCuInterpose, session.NamespaceLibrary}
 	for _, ns := range namespaces {
@@ -117,7 +113,7 @@ func TestNamespacesAreSeparate(t *testing.T) {
 // write that finds the key taken reads nothing.
 func TestInsertReceivesTheHeldValueOnce(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	value := bytes.Repeat([]byte{'v'}, testMaxValue)
@@ -155,7 +151,7 @@ func TestKeys(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			err := in(s, tt.ns).Insert(ctx, tt.key, []byte("v"))
 			if tt.wantErr == nil {
 				require.NoError(t, err)
@@ -174,6 +170,9 @@ func TestKeys(t *testing.T) {
 // context's error when either comes first.
 func TestGet(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
+	failPeer := func(t *testing.T, sessions []coordinator.Session) {
+		require.NoError(t, sessions[1].Fail(testclock.Within(t), "PeerFailed"))
+	}
 	tests := []struct {
 		name string
 		ns   session.Namespace
@@ -210,21 +209,17 @@ func TestGet(t *testing.T) {
 			wait: time.Minute,
 			before: func(t *testing.T, sessions []coordinator.Session) {
 				insert(session.NamespaceCuInterpose, "old")(t, sessions)
-				require.NoError(t, sessions[1].CuInterpose().Delete(within(t), "k"))
+				require.NoError(t, sessions[1].CuInterpose().Delete(testclock.Within(t), "k"))
 			},
 			during: insert(session.NamespaceCuInterpose, "new"), want: "new"},
 		{name: "the session fails during the wait", ns: session.NamespaceSnapshot, wait: time.Minute,
-			during: func(t *testing.T, sessions []coordinator.Session) {
-				require.NoError(t, sessions[1].Fail(within(t), "PeerFailed"))
-			}, wantErr: &session.AbortError{Reason: "PeerFailed"}},
+			during: failPeer, wantErr: &session.AbortError{Reason: "PeerFailed"}},
 		{name: "the session fails during a library wait", ns: session.NamespaceLibrary, wait: time.Minute,
-			during: func(t *testing.T, sessions []coordinator.Session) {
-				require.NoError(t, sessions[1].Fail(within(t), "PeerFailed"))
-			}, wantErr: &session.AbortError{Reason: "PeerFailed"}},
+			during: failPeer, wantErr: &session.AbortError{Reason: "PeerFailed"}},
 		{name: "the session closes during the wait", ns: session.NamespaceSnapshot, wait: time.Minute,
 			during: func(t *testing.T, sessions []coordinator.Session) {
 				for _, s := range sessions {
-					require.NoError(t, s.Leave(within(t)))
+					require.NoError(t, s.Leave(testclock.Within(t)))
 				}
 			}, wantErr: session.ErrClosed},
 		{name: "the context is cancelled during the wait", ns: session.NamespaceSnapshot, wait: time.Minute,
@@ -237,7 +232,7 @@ func TestGet(t *testing.T) {
 			if tt.before != nil {
 				tt.before(t, sessions)
 			}
-			ctx, cancel := context.WithCancel(within(t))
+			ctx, cancel := context.WithCancel(testclock.Within(t))
 			defer cancel()
 			type result struct {
 				value []byte
@@ -272,7 +267,7 @@ func TestGet(t *testing.T) {
 // member.
 func insert(ns session.Namespace, value string) func(*testing.T, []coordinator.Session) {
 	return func(t *testing.T, sessions []coordinator.Session) {
-		require.NoError(t, in(sessions[1], ns).Insert(within(t), "k", []byte(value)))
+		require.NoError(t, in(sessions[1], ns).Insert(testclock.Within(t), "k", []byte(value)))
 	}
 }
 
@@ -280,7 +275,7 @@ func insert(ns session.Namespace, value string) func(*testing.T, []coordinator.S
 // delete marker in any bucket, and an Insert after a Delete starts afresh.
 func TestDelete(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 1)
 	s := ses.connect(t, 0)
 	messages := func(ns session.Namespace) uint64 {
@@ -330,7 +325,7 @@ func TestStoreLimits(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			s := newHarness(t, tt.limits).session(t, 1).connect(t, 0)
 			value := make([]byte, tt.value)
 			var err error
@@ -345,7 +340,7 @@ func TestStoreLimits(t *testing.T) {
 	}
 
 	t.Run("deleting from a full library bucket", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		h := newHarness(t, small)
 		member := h.session(t, 1).connect(t, 0)
 		store := member.Library()
@@ -367,7 +362,7 @@ func TestStoreLimits(t *testing.T) {
 // Get returns its value and the connection stays open.
 func TestConcurrentLargeGets(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	value := bytes.Repeat([]byte{'v'}, testMaxValue)
@@ -393,7 +388,7 @@ func TestConcurrentLargeGets(t *testing.T) {
 	for range 2 * keys {
 		require.NoError(t, <-got)
 	}
-	for _, line := range h.logs.all() {
+	for _, line := range h.logs.All() {
 		assert.NotContains(t, line, "Lost the connection", "a Get must not cost the connection")
 	}
 }
@@ -405,10 +400,10 @@ func TestFullSizeGetsFitTheClientBuffer(t *testing.T) {
 	sessions := ses.connectAll(t)
 	reader := sessions[0].Snapshot()
 	value := bytes.Repeat([]byte{'v'}, bound)
-	require.NoError(t, sessions[1].Snapshot().Insert(within(t), "large", value))
+	require.NoError(t, sessions[1].Snapshot().Insert(testclock.Within(t), "large", value))
 
 	for round := range 10 {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		start := make(chan struct{})
 		results := make(chan error, session.MaxConcurrentGets+1)
 		for range session.MaxConcurrentGets {
@@ -430,7 +425,7 @@ func TestFullSizeGetsFitTheClientBuffer(t *testing.T) {
 			require.NoError(t, <-results)
 		}
 	}
-	for _, line := range h.logs.all() {
+	for _, line := range h.logs.All() {
 		assert.NotContains(t, strings.ToLower(line), "slow consumer", "no reply may be dropped")
 		assert.NotContains(t, line, "Lost the connection", "reads must not cost a reconnect")
 	}
@@ -447,7 +442,7 @@ func TestSlowReadsAreNotSentAgain(t *testing.T) {
 	// sends at most two pings that go unanswered meanwhile.
 	const hold = 5500 * time.Millisecond
 	h := newHarness(t, withTestMaxValue)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	value := bytes.Repeat([]byte{'v'}, testMaxValue)
@@ -471,7 +466,7 @@ func TestSlowReadsAreNotSentAgain(t *testing.T) {
 	for range session.MaxConcurrentGets {
 		require.NoError(t, <-got)
 	}
-	for _, line := range h.logs.all() {
+	for _, line := range h.logs.All() {
 		assert.NotContains(t, line, "Lost the connection", "a slow read must not cost the connection")
 	}
 }
@@ -481,7 +476,7 @@ func TestSlowReadsAreNotSentAgain(t *testing.T) {
 // and that it reads its value, once inserted, within it.
 func TestGetWaitsHoldNoReadBudget(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	value := bytes.Repeat([]byte{'v'}, testMaxValue)
@@ -508,7 +503,7 @@ func TestGetWaitsHoldNoReadBudget(t *testing.T) {
 	for range session.MaxConcurrentGets + 1 {
 		require.NoError(t, <-got)
 	}
-	for _, line := range h.logs.all() {
+	for _, line := range h.logs.All() {
 		assert.NotContains(t, line, "Lost the connection", "a Get must not cost the connection")
 	}
 }
@@ -519,7 +514,7 @@ func TestGetWaitsHoldNoReadBudget(t *testing.T) {
 // counts each read as its bucket's largest value and that headroom.
 func TestReplyHeadroom(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	longest := func(prefix string, n int) string { return prefix + strings.Repeat("x", n-len(prefix)) }
 	ses := h.open(t, server.Spec{
 		UID:      types.UID(longest(fmt.Sprintf("attempt-%d-", time.Now().UnixNano()), session.MaxAttemptLength)),

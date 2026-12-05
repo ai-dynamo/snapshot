@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testcert"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/stretchr/testify/require"
 )
@@ -29,7 +30,7 @@ func TestStoreDir(t *testing.T) {
 		require.NoFileExists(t, filepath.Join(dir, "leftover"))
 		require.NoDirExists(t, filepath.Join(dir, "jetstream", "stale"))
 		require.DirExists(t, filepath.Join(dir, "jetstream"), "the file store must live there")
-		require.NoError(t, h.srv.Shutdown(within(t)))
+		require.NoError(t, h.srv.Shutdown(testclock.Within(t)))
 		require.NoDirExists(t, dir)
 	})
 
@@ -47,7 +48,7 @@ func TestStoreDir(t *testing.T) {
 		dir := h.srv.storeDir
 		require.True(t, strings.HasPrefix(dir, filepath.Join(os.TempDir(), storeDirPrefix)), dir)
 		require.DirExists(t, filepath.Join(dir, "jetstream"))
-		require.NoError(t, h.srv.Shutdown(within(t)))
+		require.NoError(t, h.srv.Shutdown(testclock.Within(t)))
 		require.NoDirExists(t, dir)
 	})
 

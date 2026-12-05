@@ -13,6 +13,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testcert"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/go-logr/logr"
@@ -65,7 +66,7 @@ func TestDeadline(t *testing.T) {
 		select {
 		case err := <-wait:
 			require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-		case <-within(t).Done():
+		case <-testclock.Within(t).Done():
 			t.Fatal("the Barrier did not return")
 		}
 		awaitDone(t, s)
@@ -79,7 +80,7 @@ func TestDeadline(t *testing.T) {
 		// which would order the deadline's goroutine after join.
 		cfg := ses.config(0)
 		cfg.Log = logr.Logger{}
-		s, err := coordinator.Connect(within(t), cfg)
+		s, err := coordinator.Connect(testclock.Within(t), cfg)
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, s.Close()) })
 		awaitDone(t, s)
@@ -89,7 +90,7 @@ func TestDeadline(t *testing.T) {
 	t.Run("a session that ended first keeps its end", func(t *testing.T) {
 		h := newHarness(t)
 		s := h.session(t, 1).connect(t, 0)
-		require.NoError(t, s.Fail(within(t), session.ReasonRefused))
+		require.NoError(t, s.Fail(testclock.Within(t), session.ReasonRefused))
 		h.clock.Step(time.Hour + coordinator.DeadlineSlack)
 		require.ErrorIs(t, s.Err(), &session.AbortError{Reason: session.ReasonRefused})
 	})
@@ -111,10 +112,10 @@ func TestConnectToARefusedSession(t *testing.T) {
 	refused := &session.AbortError{Reason: session.ReasonRefused}
 	require.ErrorIs(t, s.Err(), refused)
 	for _, store := range []coordinator.Store{s.Snapshot(), s.CuInterpose(), s.Library()} {
-		require.ErrorIs(t, store.Insert(within(t), "key", nil), refused)
-		_, err := store.Get(within(t), "key", 0)
+		require.ErrorIs(t, store.Insert(testclock.Within(t), "key", nil), refused)
+		_, err := store.Get(testclock.Within(t), "key", 0)
 		require.ErrorIs(t, err, refused)
-		require.ErrorIs(t, store.Delete(within(t), "key"), refused)
+		require.ErrorIs(t, store.Delete(testclock.Within(t), "key"), refused)
 	}
 	require.NoError(t, s.Close())
 }
@@ -131,7 +132,7 @@ func TestGrace(t *testing.T) {
 		h.clock.Await(t, server.DefaultGrace)
 		h.clock.AwaitStop(t, server.DefaultGrace)
 		h.clock.Step(server.DefaultGrace)
-		require.NoError(t, sessions[0].Snapshot().Insert(within(t), "k", nil))
+		require.NoError(t, sessions[0].Snapshot().Insert(testclock.Within(t), "k", nil))
 		for _, s := range sessions {
 			require.NoError(t, s.Err())
 		}
@@ -157,7 +158,7 @@ func TestGrace(t *testing.T) {
 		h := newHarness(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
-		require.NoError(t, sessions[0].Leave(within(t)))
+		require.NoError(t, sessions[0].Leave(testclock.Within(t)))
 		require.NoError(t, sessions[0].Close())
 		h.clock.Await(t, server.DefaultGrace)
 		h.clock.Step(server.DefaultGrace)
@@ -168,7 +169,7 @@ func TestGrace(t *testing.T) {
 	t.Run("a session that ended starts none", func(t *testing.T) {
 		h := newHarness(t)
 		sessions := h.session(t, 2).connectAll(t)
-		require.NoError(t, sessions[0].Fail(within(t), session.ReasonRefused))
+		require.NoError(t, sessions[0].Fail(testclock.Within(t), session.ReasonRefused))
 		for _, s := range sessions {
 			awaitDone(t, s)
 		}
@@ -209,7 +210,7 @@ func requireNoGrace(t *testing.T, h *harness) {
 // everything afterwards.
 func TestShutdown(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	open, finished := h.session(t, 2), h.session(t, 1)
 	sessions := open.connectAll(t)
 	require.NoError(t, finished.connect(t, 0).Fail(ctx, session.ReasonRefused))
@@ -253,8 +254,8 @@ func TestTLSRotation(t *testing.T) {
 	before := ses.connectTrusting(t, 0, rotated)
 	current.Store(&newCert)
 	after := ses.connectTrusting(t, 1, newTrust(newCA))
-	require.NoError(t, before.Snapshot().Insert(within(t), "k", []byte("v")))
-	got, err := after.Snapshot().Get(within(t), "k", 0)
+	require.NoError(t, before.Snapshot().Insert(testclock.Within(t), "k", []byte("v")))
+	got, err := after.Snapshot().Get(testclock.Within(t), "k", 0)
 	require.NoError(t, err)
 	assert.Equal(t, "v", string(got))
 
@@ -262,8 +263,8 @@ func TestTLSRotation(t *testing.T) {
 	// breaks, until it reads the new CA.
 	ses.cutUntilRefused(t, 0, rotated)
 	rotated.pool.Store(newCA)
-	require.NoError(t, before.Snapshot().Insert(within(t), "k2", []byte("v2")))
-	got, err = after.Snapshot().Get(within(t), "k2", 0)
+	require.NoError(t, before.Snapshot().Insert(testclock.Within(t), "k2", []byte("v2")))
+	got, err = after.Snapshot().Get(testclock.Within(t), "k2", 0)
 	require.NoError(t, err)
 	assert.Equal(t, "v2", string(got))
 	require.NoError(t, before.Err())

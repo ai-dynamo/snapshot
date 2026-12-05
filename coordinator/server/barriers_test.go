@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testlog"
+
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go/jetstream"
@@ -31,15 +33,15 @@ func (e barrierEntry) Operation() jetstream.KeyValueOp { return e.op }
 // TestLogsHoldNoSecrets.
 func TestWaitingBarrierLogs(t *testing.T) {
 	clock := testclock.New(time.Now())
-	logs := &logLines{}
-	srv := &Server{cfg: Config{Clock: clock, Log: logs.logger()}}
+	logs := &testlog.Recorder{}
+	srv := &Server{cfg: Config{Clock: clock, Log: logs.Logger(2)}}
 	a := &hostedSession{host: srv, spec: Spec{UID: "attempt-1"}}
 	for i := range 12 {
 		a.members = append(a.members, session.Member{ID: fmt.Sprintf("member-%d", i), Rank: i})
 	}
 	a.life, a.cancel = context.WithCancel(context.Background())
 	t.Cleanup(a.cancel)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	startWatch := func() (chan jetstream.KeyValueEntry, <-chan bool) {
 		updates := make(chan jetstream.KeyValueEntry)
 		done := make(chan bool, 1)
@@ -60,8 +62,8 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	}
 	waitForLog := func(count int) string {
 		t.Helper()
-		require.Eventually(t, func() bool { return len(logs.all()) == count }, time.Second, time.Millisecond)
-		return logs.all()[count-1]
+		require.Eventually(t, func() bool { return len(logs.All()) == count }, time.Second, time.Millisecond)
+		return logs.All()[count-1]
 	}
 	awaitWatch := func(ended bool) {
 		t.Helper()
@@ -77,11 +79,11 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	arrive(0, jetstream.KeyValuePut)
 	assert.Zero(t, clock.Armed(barrierLogInterval), "the replay has not caught up")
 	clock.Step(barrierLogInterval)
-	assert.Empty(t, logs.all())
+	assert.Empty(t, logs.All())
 	send(nil)
 	clock.Await(t, barrierLogInterval)
 	clock.Step(barrierLogInterval - time.Second)
-	assert.Empty(t, logs.all())
+	assert.Empty(t, logs.All())
 	clock.Step(time.Second)
 	line := waitForLog(1)
 	for _, part := range []string{
@@ -101,7 +103,7 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	}
 	clock.AwaitStop(t, barrierLogInterval)
 	clock.Step(barrierLogInterval)
-	assert.Len(t, logs.all(), 2)
+	assert.Len(t, logs.All(), 2)
 
 	arrive(1, jetstream.KeyValueDelete)
 	clock.Await(t, barrierLogInterval)
@@ -118,7 +120,7 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	arrive(11, jetstream.KeyValuePut)
 	arrive(11, jetstream.KeyValuePut)
 	clock.Step(barrierLogInterval)
-	assert.Len(t, logs.all(), 3, "the restarted watch is still replaying")
+	assert.Len(t, logs.All(), 3, "the restarted watch is still replaying")
 	send(nil)
 	clock.Await(t, barrierLogInterval)
 	clock.Step(barrierLogInterval)
@@ -131,5 +133,5 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	a.recordOutcome([]byte(session.ReasonDeadlineExceeded))
 	clock.Step(barrierLogInterval)
 	awaitWatch(true)
-	assert.Len(t, logs.all(), 5, "only the session's outcome was added")
+	assert.Len(t, logs.All(), 5, "only the session's outcome was added")
 }

@@ -20,7 +20,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -33,8 +32,6 @@ import (
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testlog"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
-	"github.com/go-logr/logr"
-	"github.com/go-logr/logr/funcr"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
@@ -55,9 +52,9 @@ type harness struct {
 	auth  *coordinatortest.Authorizer
 	clock *testclock.Clock
 	// logs records what every member's client logs.
-	logs *logLines
+	logs *testlog.Recorder
 	// serverLogs records what the current coordinator logs.
-	serverLogs *logLines
+	serverLogs *testlog.Recorder
 	proxies    []*proxy
 }
 
@@ -71,16 +68,16 @@ func newHarness(t *testing.T, modify ...func(*server.Config)) *harness {
 	h := &harness{
 		t: t, ca: ca, auth: &coordinatortest.Authorizer{},
 		clock: testclock.New(time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)),
-		logs:  &logLines{},
+		logs:  &testlog.Recorder{},
 	}
-	t.Cleanup(func() { h.logs.dumpIfFailed(t, "client") })
+	t.Cleanup(func() { h.logs.DumpIfFailed(t, "client") })
 	// Every subject a client sends must be one its permissions allow. The check
 	// is best-effort: a refusal that races a closing connection can go unseen.
 	// The deterministic tests of the subjects whose refusal changes nothing a
 	// client returns are TestWaitsFreeTheirConsumers, for the deletion of a
 	// watch's consumer, and package server's TestFlowControlReplies.
 	t.Cleanup(func() {
-		for _, line := range h.logs.all() {
+		for _, line := range h.logs.All() {
 			assert.NotContains(t, line, "refused a publish", "a client sent a subject it is not permitted")
 		}
 	})
@@ -115,10 +112,10 @@ func withTestMaxValue(cfg *server.Config) {
 // shuts it down when the test ends.
 func (h *harness) start() {
 	h.t.Helper()
-	logs := &logLines{}
-	h.t.Cleanup(func() { logs.dumpIfFailed(h.t, "coordinator") })
+	logs := &testlog.Recorder{}
+	h.t.Cleanup(func() { logs.DumpIfFailed(h.t, "coordinator") })
 	h.serverLogs = logs
-	h.cfg.Log = logs.logger()
+	h.cfg.Log = logs.Logger(0)
 	srv, err := server.New(h.cfg)
 	require.NoError(h.t, err)
 	h.t.Cleanup(func() { require.NoError(h.t, srv.Shutdown(context.Background())) })
@@ -132,7 +129,7 @@ func (h *harness) restart(specs ...server.Spec) {
 	h.t.Helper()
 	h.replace()
 	for _, spec := range specs {
-		require.NoError(h.t, h.srv.EnsureEnded(within(h.t), spec, session.ReasonCoordinatorLost))
+		require.NoError(h.t, h.srv.EnsureEnded(testclock.Within(h.t), spec, session.ReasonCoordinatorLost))
 	}
 	h.srv.MarkReady()
 }
@@ -149,7 +146,7 @@ func (h *harness) replace() {
 		p.retarget(h.srv.Addr().String())
 		p.cut()
 	}
-	require.NoError(h.t, old.Shutdown(within(h.t)))
+	require.NoError(h.t, old.Shutdown(testclock.Within(h.t)))
 }
 
 // testSession is the session of one attempt, whose members are named member-0
@@ -188,7 +185,7 @@ func (h *harness) open(t *testing.T, spec server.Spec) *testSession {
 		h.proxies = append(h.proxies, p)
 		ses.proxies = append(ses.proxies, p)
 	}
-	require.NoError(t, h.srv.Ensure(within(t), ses.spec))
+	require.NoError(t, h.srv.Ensure(testclock.Within(t), ses.spec))
 	return ses
 }
 
@@ -203,7 +200,7 @@ func (ses *testSession) config(member int) coordinator.Config {
 		Member:     ses.spec.Members[member].ID,
 		Token:      func() (string, error) { return coordinatortest.Token, nil },
 		Clock:      ses.h.clock,
-		Log:        ses.h.logs.logger(),
+		Log:        ses.h.logs.Logger(0),
 	}
 }
 
@@ -236,7 +233,7 @@ func (ses *testSession) connectTrusting(t *testing.T, member int, tr *trust) coo
 	t.Helper()
 	cfg := ses.config(member)
 	cfg.RootCAs = tr.RootCAs
-	s, err := coordinator.Connect(within(t), cfg)
+	s, err := coordinator.Connect(testclock.Within(t), cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	return s
@@ -256,7 +253,7 @@ func (ses *testSession) cutUntilRefused(t *testing.T, member int, tr *trust) {
 // connect connects one member, and closes its session when the test t ends.
 func (ses *testSession) connect(t *testing.T, member int) coordinator.Session {
 	t.Helper()
-	s, err := coordinator.Connect(within(t), ses.config(member))
+	s, err := coordinator.Connect(testclock.Within(t), ses.config(member))
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, s.Close()) })
 	return s
@@ -301,7 +298,7 @@ func (ses *testSession) rawBucket(t *testing.T, member int, bucket string) jetst
 	t.Helper()
 	js, err := jetstream.New(ses.rawConn(t, member))
 	require.NoError(t, err)
-	kv, err := js.KeyValue(within(t), bucket)
+	kv, err := js.KeyValue(testclock.Within(t), bucket)
 	require.NoError(t, err)
 	return kv
 }
@@ -362,7 +359,7 @@ func (ses *testSession) awaitConsumers(t *testing.T, bucket string, n int) {
 // it reads over a plain connection of a member, which holds none.
 func (ses *testSession) consumersWithin(t *testing.T, bucket string, d time.Duration, ok func(held, most int) bool) {
 	t.Helper()
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	kv := ses.rawBucket(t, 1, bucket)
 	require.Eventually(t, func() bool {
 		status, err := kv.Status(ctx)
@@ -378,7 +375,7 @@ func (ses *testSession) consumersWithin(t *testing.T, bucket string, d time.Dura
 // the test's bound.
 func awaitKey(t *testing.T, kv jetstream.KeyValue, key string) {
 	t.Helper()
-	ctx, cancel := context.WithCancel(within(t))
+	ctx, cancel := context.WithCancel(testclock.Within(t))
 	w, err := kv.Watch(ctx, key)
 	if err != nil {
 		cancel()
@@ -414,59 +411,21 @@ func (ses *testSession) awaitOutcome(t *testing.T) string {
 	return events[1]
 }
 
-// within returns a context the test bounds its waits with.
-func within(t *testing.T) context.Context {
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	t.Cleanup(cancel)
-	return ctx
-}
-
 // awaitDone waits until a member's session has ended, and fails the test if it
 // does not within the test's bound.
 func awaitDone(t *testing.T, s coordinator.Session) {
 	t.Helper()
 	select {
 	case <-s.Done():
-	case <-within(t).Done():
+	case <-testclock.Within(t).Done():
 		t.Fatal("the session did not end")
-	}
-}
-
-// logLines records every log line.
-type logLines struct {
-	mu    sync.Mutex
-	lines []string
-}
-
-func (l *logLines) logger() logr.Logger {
-	return funcr.New(func(prefix, args string) {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		l.lines = append(l.lines, prefix+" "+args)
-	}, funcr.Options{})
-}
-
-func (l *logLines) all() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return slices.Clone(l.lines)
-}
-
-// dumpIfFailed logs every line to t, each marked with whose it is, if t has
-// failed, so a failure shows what led to it.
-func (l *logLines) dumpIfFailed(t *testing.T, whose string) {
-	if !t.Failed() {
-		return
-	}
-	for _, line := range l.all() {
-		t.Logf("%s: %s", whose, line)
 	}
 }
 
 // events returns what the current coordinator logged of the life of the
 // session: "opened", then "closed" or "failed" and the reason.
 func (h *harness) events(spec server.Spec) []string {
-	return testlog.SessionEvents(h.serverLogs.all(), spec.UID)
+	return testlog.SessionEvents(h.serverLogs.All(), spec.UID)
 }
 
 // proxy forwards TCP connections to the coordinator, so a test can break them

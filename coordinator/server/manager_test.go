@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -92,7 +93,7 @@ func TestEnsure(t *testing.T) {
 		held := h.srv.lookup(spec.UID)
 		reordered := spec
 		reordered.Members = []session.Member{spec.Members[1], spec.Members[0]}
-		require.NoError(t, h.srv.Ensure(within(t), reordered))
+		require.NoError(t, h.srv.Ensure(testclock.Within(t), reordered))
 		assert.Same(t, held, h.srv.lookup(spec.UID))
 		assert.Len(t, h.events(spec), 1)
 	})
@@ -102,17 +103,17 @@ func TestEnsure(t *testing.T) {
 		spec := h.ensure(2)
 		later := spec
 		later.Deadline = spec.Deadline.Add(time.Minute)
-		require.ErrorIs(t, h.srv.Ensure(within(t), later), session.ErrInvalid)
+		require.ErrorIs(t, h.srv.Ensure(testclock.Within(t), later), session.ErrInvalid)
 		renamed := spec
 		renamed.Members = []session.Member{{ID: "member-0", Rank: 0}, {ID: "other", Rank: 1}}
-		require.ErrorIs(t, h.srv.Ensure(within(t), renamed), session.ErrInvalid)
+		require.ErrorIs(t, h.srv.Ensure(testclock.Within(t), renamed), session.ErrInvalid)
 	})
 
 	t.Run("the longest attempt UID", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.spec(1)
 		spec.UID = types.UID(strings.Repeat("u", session.MaxAttemptLength))
-		require.NoError(t, h.srv.Ensure(within(t), spec))
+		require.NoError(t, h.srv.Ensure(testclock.Within(t), spec))
 	})
 }
 
@@ -121,7 +122,7 @@ func TestEnsure(t *testing.T) {
 // session.MaxMembers members with the longest IDs.
 func TestEnsureTheLargestMeta(t *testing.T) {
 	h := newHarness(t, func(cfg *Config) { cfg.MaxValue, cfg.MaxLibraryValue = 1<<10, 1<<10 })
-	require.NoError(t, h.srv.Ensure(within(t), h.longestSpec(session.MaxMembers)))
+	require.NoError(t, h.srv.Ensure(testclock.Within(t), h.longestSpec(session.MaxMembers)))
 }
 
 // TestEndAtAFullControlBucket covers a session whose own members fill its
@@ -139,7 +140,7 @@ func TestEndAtAFullControlBucket(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			spec := h.ensure(1)
 			h.fillControl(h.wireMember(spec, 0))
 			h.clock.Step(time.Hour)
@@ -163,7 +164,7 @@ func TestEndAtAFullControlBucket(t *testing.T) {
 // refuses one, which leaves no room to record the session's end either.
 func (h *harness) fillControl(m wireMember) {
 	h.t.Helper()
-	ctx := within(h.t)
+	ctx := testclock.Within(h.t)
 	var err error
 	for i := 0; err == nil; i++ {
 		err = m.arrive(ctx, fmt.Sprintf("barrier-%d", i))
@@ -190,7 +191,7 @@ func (h *harness) awaitRetry(spec Spec) {
 func (h *harness) awaitLog(spec Spec, text string, wait time.Duration) {
 	h.t.Helper()
 	require.Eventually(h.t, func() bool {
-		return slices.ContainsFunc(h.logs.all(), func(line string) bool {
+		return slices.ContainsFunc(h.logs.All(), func(line string) bool {
 			return strings.Contains(line, text) && strings.Contains(line, string(spec.UID))
 		})
 	}, wait, 5*time.Millisecond, "the coordinator did not log %q", text)
@@ -209,7 +210,7 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			spec := h.spec(1)
 			updates := make(chan jetstream.KeyValueEntry)
 			h.srv.js = &controlledWatchStartup{
@@ -285,7 +286,7 @@ func (controlledWatcher) Stop() error { return nil }
 // reach the log by their size only.
 func TestInvalidReason(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.ensure(2)
 	m := h.wireMember(spec, 0)
 	_, err := m.control.Create(ctx, session.KeyEnded, []byte("not a reason: secret\x00"))
@@ -293,7 +294,7 @@ func TestInvalidReason(t *testing.T) {
 
 	require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
 	assert.Equal(t, "failed "+session.ReasonInvalid, h.events(spec)[1])
-	for _, line := range h.logs.all() {
+	for _, line := range h.logs.All() {
 		assert.NotContains(t, line, "secret")
 	}
 }
@@ -305,7 +306,7 @@ func TestOldConnectionDoesNotStartGrace(t *testing.T) {
 	spec := h.spec(1)
 	conn := natsserver.ClientInfo{ID: 1, User: session.UserName(string(spec.UID), spec.Members[0].ID)}
 	h.srv.connected(conn)
-	require.NoError(t, h.srv.Ensure(within(t), spec))
+	require.NoError(t, h.srv.Ensure(testclock.Within(t), spec))
 	h.srv.disconnected(conn)
 	require.Zero(t, h.clock.Armed(DefaultGrace))
 }
@@ -315,51 +316,52 @@ func TestOldConnectionDoesNotStartGrace(t *testing.T) {
 // member may find the buckets gone before it receives the end.
 func TestRemove(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	for _, tt := range []struct {
+		name    string
+		prepare func(*harness) Spec
+		outcome string
+	}{
+		{"an open session is cancelled, then deleted", func(h *harness) Spec { return h.ensure(2) },
+			"failed " + session.ReasonCancelled},
+		{"buckets left by a failed rollback", failedRollback, ""},
+		{"an unknown attempt", func(*harness) Spec { return Spec{UID: "unknown"} }, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := h.sub(t)
+			spec := tt.prepare(h)
+			ctx := testclock.Within(t)
+			require.NoError(t, h.srv.Remove(ctx, spec.UID))
+			if tt.outcome != "" {
+				require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
+				assert.Equal(t, tt.outcome, h.events(spec)[1])
+			}
+			h.requireNoBuckets(ctx, spec)
+			require.Nil(t, h.srv.lookup(spec.UID))
+			require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
+		})
+	}
+}
 
-	t.Run("an open session is cancelled, then deleted", func(t *testing.T) {
-		h := h.sub(t)
-		spec := h.ensure(2)
-		require.NoError(t, h.srv.Remove(ctx, spec.UID))
-		require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
-		assert.Equal(t, "failed "+session.ReasonCancelled, h.events(spec)[1])
-		for _, bucket := range session.Buckets(string(spec.UID)) {
-			_, err := h.srv.js.KeyValue(ctx, bucket)
-			require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
-		}
-		require.Nil(t, h.srv.lookup(spec.UID))
-		require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
-	})
-
-	t.Run("buckets left by a failed rollback", func(t *testing.T) {
-		h := h.sub(t)
-		spec := h.spec(1)
-		buckets, _ := h.srv.bucketSpecs(spec)
-		base := h.srv.js
-		h.srv.js = &bucketCreationFailure{bucketDeletionFailure: bucketDeletionFailure{
-			JetStream: base, name: buckets[0].name, err: errors.New("control delete failed"),
-		}, createName: buckets[1].name}
-		require.ErrorContains(t, h.srv.Ensure(ctx, spec), "create failed")
-		require.Nil(t, h.srv.lookup(spec.UID))
-		_, err := base.KeyValue(ctx, buckets[0].name)
-		require.NoError(t, err, "the failed rollback left the control bucket")
-		h.srv.js = base
-		require.NoError(t, h.srv.Remove(ctx, spec.UID))
-		for _, b := range buckets {
-			_, err := h.srv.js.KeyValue(ctx, b.name)
-			require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
-		}
-	})
-
-	t.Run("an unknown attempt", func(t *testing.T) {
-		require.NoError(t, h.srv.Remove(ctx, "unknown"))
-	})
+// failedRollback leaves a control bucket without a session.
+func failedRollback(h *harness) Spec {
+	ctx, spec := testclock.Within(h.t), h.spec(1)
+	control := session.ControlBucket(string(spec.UID))
+	base := h.srv.js
+	defer func() { h.srv.js = base }()
+	h.srv.js = &bucketCreationFailure{bucketDeletionFailure: bucketDeletionFailure{
+		JetStream: base, name: control, err: errors.New("control delete failed"),
+	}, createName: session.SnapshotBucket(string(spec.UID))}
+	require.ErrorContains(h.t, h.srv.Ensure(ctx, spec), "create failed")
+	require.Nil(h.t, h.srv.lookup(spec.UID))
+	_, err := base.KeyValue(ctx, control)
+	require.NoError(h.t, err, "the failed rollback left the control bucket")
+	return spec
 }
 
 // TestRemovedAttemptCannotReopen checks that a UID cannot get a second session.
 func TestRemovedAttemptCannotReopen(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.ensure(1)
 	require.NoError(t, h.srv.Remove(ctx, spec.UID))
 	require.ErrorIs(t, h.srv.Ensure(ctx, spec), session.ErrInvalid)
@@ -391,7 +393,7 @@ func TestMemberConnectionsBeyondConnzLimitAreClosed(t *testing.T) {
 		})
 	}
 	require.NoError(t, opening.Wait())
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	// Pause the advisory subscriber before the attempt's members connect.
 	paused, resume := make(chan struct{}), make(chan struct{})
 	require.NoError(t, h.srv.events.Barrier(func() {
@@ -484,7 +486,7 @@ func TestRemoveRetriesBucketDeletion(t *testing.T) {
 		spec := h.ensure(1)
 		a := h.srv.lookup(spec.UID)
 		nc, _ := h.raw(spec, 0)
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		injected := errors.New("control delete failed")
 		h.srv.js = &bucketDeletionFailure{
 			JetStream: h.srv.js, name: session.ControlBucket(string(spec.UID)), err: injected,
@@ -501,7 +503,7 @@ func TestRemoveRetriesBucketDeletion(t *testing.T) {
 	t.Run("data bucket", func(t *testing.T) {
 		h := newHarness(t)
 		spec := h.ensure(2)
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		uid := string(spec.UID)
 		member, err := coordinator.Connect(ctx, coordinator.Config{
 			Locator: h, ServerName: "localhost",
@@ -588,12 +590,12 @@ func TestEnsureCancelledWhileWatching(t *testing.T) {
 			require.ErrorIs(t, err, context.Canceled, "Ensure %d", i)
 		}
 		require.NoError(t, returns(t, fmt.Sprintf("Remove %d", i), func() error {
-			return h.srv.Remove(within(t), spec.UID)
+			return h.srv.Remove(testclock.Within(t), spec.UID)
 		}))
 	}
 	t.Logf("consumer-created hook cancellations: %d", cancellations.Load())
 	require.Positive(t, cancellations.Load(), "the consumer-created hook never cancelled Ensure")
-	require.NoError(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(within(t)) }))
+	require.NoError(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(testclock.Within(t)) }))
 }
 
 // returns calls call, and fails the test unless it returns within 20 seconds.
@@ -604,7 +606,7 @@ func returns(t *testing.T, what string, call func() error) error {
 	select {
 	case err := <-returned:
 		return err
-	case <-within(t).Done():
+	case <-testclock.Within(t).Done():
 		t.Fatalf("%s did not return", what)
 		return nil
 	}
@@ -629,13 +631,13 @@ func TestBucketStorage(t *testing.T) {
 			{jetstream.MemoryStorage, library},
 		}
 		for i, bucket := range session.Buckets(string(spec.UID)) {
-			stream, err := h.srv.js.Stream(within(t), "KV_"+bucket)
+			stream, err := h.srv.js.Stream(testclock.Within(t), "KV_"+bucket)
 			require.NoError(t, err)
 			cfg := stream.CachedInfo().Config
 			assert.Equal(t, want[i].storage, cfg.Storage, bucket)
 			assert.Equal(t, want[i].bytes, cfg.MaxBytes, bucket)
 		}
-		require.NoError(t, h.srv.Remove(within(t), spec.UID))
+		require.NoError(t, h.srv.Remove(testclock.Within(t), spec.UID))
 	}
 }
 
@@ -646,7 +648,7 @@ func TestDataReservationsFitTheLargestRecords(t *testing.T) {
 		smallDataReservations(cfg)
 		cfg.MemberBytes = 1
 	})
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.longestSpec(1)
 	require.NoError(t, h.srv.Ensure(ctx, spec))
 	uid := string(spec.UID)
@@ -687,16 +689,13 @@ func TestReservationRollback(t *testing.T) {
 		smallDataReservations(cfg)
 		cfg.MaxLibraryKeys = 640
 	})
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	first, retry := h.ensure(1), h.spec(1)
 	err := h.srv.Ensure(ctx, retry)
 	require.ErrorIs(t, err, session.ErrTooMany)
 	require.ErrorContains(t, err, session.LibraryBucket(string(retry.UID)))
 	require.Nil(t, h.srv.lookup(retry.UID))
-	for _, bucket := range session.Buckets(string(retry.UID)) {
-		_, err := h.srv.js.KeyValue(ctx, bucket)
-		require.ErrorIs(t, err, jetstream.ErrBucketNotFound, bucket)
-	}
+	h.requireNoBuckets(ctx, retry)
 	require.NoError(t, h.srv.Remove(ctx, first.UID))
 	require.NoError(t, h.srv.Ensure(ctx, retry))
 }
@@ -705,7 +704,7 @@ func TestReservationRollback(t *testing.T) {
 // waiting for memory, as well as attempts that could never reserve their data.
 func TestTerminalSessionsReserveOnlyControl(t *testing.T) {
 	h := newHarness(t, smallDataReservations)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	h.ensure(4)
 	waiting := h.spec(1)
 	waiting.Deadline = h.clock.Now().Add(time.Minute)
@@ -756,7 +755,7 @@ func TestDataReservationOverflow(t *testing.T) {
 // the longest reason. Meta is written by Ensure.
 func TestControlBucketFitsAnHonestSession(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.longestSpec(session.MaxMembers)
 	require.NoError(t, h.srv.Ensure(ctx, spec))
 	kv := h.srv.lookup(spec.UID).control
@@ -787,7 +786,7 @@ func TestControlBucketFitsAnHonestSession(t *testing.T) {
 func TestControlBucketHoldsItsWorstCase(t *testing.T) {
 	const members = 2
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.longestSpec(members)
 	require.NoError(t, h.srv.Ensure(ctx, spec))
 	kv := h.srv.lookup(spec.UID).control

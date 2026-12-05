@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testcert"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -57,15 +58,15 @@ func TestLimits(t *testing.T) {
 		for range capacity {
 			spec = h.ensure(1)
 		}
-		require.ErrorIs(t, h.srv.Ensure(within(t), h.spec(1)), session.ErrTooMany)
+		require.ErrorIs(t, h.srv.Ensure(testclock.Within(t), h.spec(1)), session.ErrTooMany)
 		m := h.wireMember(spec, 0)
-		require.NoError(t, m.insert(within(t), session.NamespaceSnapshot, "k", []byte("v")))
+		require.NoError(t, m.insert(testclock.Within(t), session.NamespaceSnapshot, "k", []byte("v")))
 	})
 
 	t.Run("a bucket refuses consumers past its limit, in its session only, until abandoned ones expire",
 		func(t *testing.T) {
 			h := newHarness(t)
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			spec, other := h.ensure(1), h.ensure(1)
 			m := h.wireMember(spec, 0)
 			js, err := jetstream.New(m.nc)
@@ -112,7 +113,7 @@ func TestLimits(t *testing.T) {
 
 	t.Run("a value over each cap", func(t *testing.T) {
 		h := newHarness(t, func(cfg *Config) { cfg.MaxValue = 64 << 10 })
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		m := h.wireMember(h.ensure(1), 0)
 		// A client that skips the check meets each bucket's own.
 		for _, tt := range []struct {
@@ -134,7 +135,7 @@ func TestLimits(t *testing.T) {
 			cfg.MaxBytes, cfg.MaxValue = ControlBytes(session.MaxMembers), session.MaxLibraryValue
 			cfg.MaxLibraryKeys, cfg.MemberBytes = 8, 1
 		})
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		first := h.ensure(session.MaxMembers)
 
 		spec := h.spec(1)
@@ -163,7 +164,7 @@ func TestNoMonitoringPort(t *testing.T) {
 // and that only the waiting-barrier log names a barrier.
 func TestLogsHoldNoSecrets(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	spec := h.ensure(2)
 	members := [2]wireMember{h.wireMember(spec, 0), h.wireMember(spec, 1)}
 	require.NoError(t, members[0].insert(ctx, session.NamespaceSnapshot, "secret-key", []byte("secret-value")))
@@ -183,7 +184,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	require.NoError(t, err)
 	h.awaitLog(spec, "Session failed", time.Second)
 
-	lines := h.logs.all()
+	lines := h.logs.All()
 	require.True(t, slicesContain(lines, "Publish Violation"), "the refused publish must be logged")
 	for _, line := range lines {
 		for _, secret := range []string{"secret-key", "secret-value", agentToken, h.srv.token} {
@@ -301,7 +302,7 @@ func TestTLSHandshakeFirst(t *testing.T) {
 // TestShutdownKeepsServerUnready covers a readiness call after shutdown.
 func TestShutdownKeepsServerUnready(t *testing.T) {
 	h := newHarness(t)
-	require.NoError(t, h.srv.Shutdown(within(t)))
+	require.NoError(t, h.srv.Shutdown(testclock.Within(t)))
 	h.srv.MarkReady()
 	require.False(t, h.srv.Ready())
 }

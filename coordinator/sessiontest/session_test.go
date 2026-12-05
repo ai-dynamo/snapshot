@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go/jetstream"
@@ -53,31 +54,28 @@ func requireWaitingFor(t *testing.T, wait <-chan error, d time.Duration) {
 func TestBarrier(t *testing.T) {
 	h := newHarness(t)
 
-	t.Run("releases only when every member has arrived", func(t *testing.T) {
-		ctx := within(t)
-		sessions := h.session(t, 3).connectAll(t)
-		first, second := barrier(ctx, sessions[0], "admitted"), barrier(ctx, sessions[1], "admitted")
-		requireWaiting(t, first)
-		requireWaiting(t, second)
-		require.NoError(t, sessions[2].Barrier(ctx, "admitted"))
-		require.NoError(t, <-first)
-		require.NoError(t, <-second)
-	})
-
-	t.Run("arriving twice counts once", func(t *testing.T) {
-		ctx := within(t)
-		sessions := h.session(t, 2).connectAll(t)
-		first := barrier(ctx, sessions[0], "admitted")
-		again := barrier(ctx, sessions[0], "admitted")
-		requireWaiting(t, first)
-		requireWaiting(t, again)
-		require.NoError(t, sessions[1].Barrier(ctx, "admitted"))
-		require.NoError(t, <-first)
-		require.NoError(t, <-again)
-	})
+	for _, tt := range []struct {
+		name         string
+		second, last int
+	}{
+		{"releases only when every member has arrived", 1, 2},
+		{"arriving twice counts once", 0, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testclock.Within(t)
+			sessions := h.session(t, tt.last+1).connectAll(t)
+			first := barrier(ctx, sessions[0], "admitted")
+			second := barrier(ctx, sessions[tt.second], "admitted")
+			requireWaiting(t, first)
+			requireWaiting(t, second)
+			require.NoError(t, sessions[tt.last].Barrier(ctx, "admitted"))
+			require.NoError(t, <-first)
+			require.NoError(t, <-second)
+		})
+	}
 
 	t.Run("a released barrier returns at once", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		first := barrier(ctx, sessions[0], "resume")
@@ -98,7 +96,7 @@ func TestBarrier(t *testing.T) {
 	})
 
 	t.Run("an arrival already recorded still counts after its wait is cancelled", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		sessions := ses.connectAll(t)
 		waiting, cancel := context.WithCancel(ctx)
@@ -112,15 +110,15 @@ func TestBarrier(t *testing.T) {
 	t.Run("a Barrier whose context is already done returns its error", func(t *testing.T) {
 		ses := h.session(t, 2)
 		s := ses.connect(t, 0)
-		done, cancel := context.WithCancel(within(t))
+		done, cancel := context.WithCancel(testclock.Within(t))
 		cancel()
 		require.ErrorIs(t, s.Barrier(done, "net-freeze"), context.Canceled)
-		_, err := ses.raw(t, 1).Get(within(t), session.BarrierKey("net-freeze", ses.spec.Members[0].ID))
+		_, err := ses.raw(t, 1).Get(testclock.Within(t), session.BarrierKey("net-freeze", ses.spec.Members[0].ID))
 		require.ErrorIs(t, err, jetstream.ErrKeyNotFound, "the arrival must not be recorded")
 	})
 
 	t.Run("cancelling a waiting barrier returns at once", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		sessions := h.session(t, 2).connectAll(t)
 		waiting, cancel := context.WithCancel(ctx)
 		wait := barrier(waiting, sessions[0], "release")
@@ -131,7 +129,7 @@ func TestBarrier(t *testing.T) {
 	})
 
 	t.Run("barriers are independent", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		sessions := h.session(t, 2).connectAll(t)
 		wait := barrier(ctx, sessions[0], "one")
 		second := barrier(ctx, sessions[1], "two")
@@ -144,7 +142,7 @@ func TestBarrier(t *testing.T) {
 	})
 
 	t.Run("every waiter returns when the session fails", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		sessions := h.session(t, 3).connectAll(t)
 		first, second := barrier(ctx, sessions[0], "admitted"), barrier(ctx, sessions[1], "admitted")
 		requireWaiting(t, first)
@@ -154,7 +152,7 @@ func TestBarrier(t *testing.T) {
 	})
 
 	t.Run("every waiter returns when the session closes", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		sessions := h.session(t, 2).connectAll(t)
 		first, second := barrier(ctx, sessions[0], "admitted"), barrier(ctx, sessions[1], "other")
 		requireWaiting(t, first)
@@ -167,7 +165,7 @@ func TestBarrier(t *testing.T) {
 
 	t.Run("a name must be one token", func(t *testing.T) {
 		s := h.session(t, 1).connect(t, 0)
-		require.ErrorIs(t, s.Barrier(within(t), "a.b"), session.ErrInvalid)
+		require.ErrorIs(t, s.Barrier(testclock.Within(t), "a.b"), session.ErrInvalid)
 	})
 }
 
@@ -178,7 +176,7 @@ func TestBarrier(t *testing.T) {
 // Barrier watches the control bucket, so it is not delayed.
 func TestWaitsShareTheConsumerLimit(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	snapshot := sessions[0].Snapshot()
@@ -224,7 +222,7 @@ func TestWaitsShareTheConsumerLimit(t *testing.T) {
 // connection may read.
 func TestWaitsFreeTheirConsumers(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	uid := string(ses.spec.UID)
@@ -270,7 +268,7 @@ func TestWaitsFreeTheirConsumers(t *testing.T) {
 // after which leaving still succeeds.
 func TestLeave(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	require.NoError(t, sessions[0].Leave(ctx))
@@ -293,7 +291,7 @@ func TestSessionFail(t *testing.T) {
 	h := newHarness(t)
 
 	t.Run("the first reason wins", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 3)
 		sessions := ses.connectAll(t)
 		require.NoError(t, sessions[0].Fail(ctx, "PodIPChanged"))
@@ -308,14 +306,14 @@ func TestSessionFail(t *testing.T) {
 	})
 
 	t.Run("failing again is no error", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		s := h.session(t, 1).connect(t, 0)
 		require.NoError(t, s.Fail(ctx, session.ReasonRefused))
 		require.NoError(t, s.Fail(ctx, session.ReasonRefused))
 	})
 
 	t.Run("every operation after the end reports it", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		sessions := h.session(t, 2).connectAll(t)
 		require.NoError(t, sessions[0].Fail(ctx, session.ReasonRefused))
 		awaitDone(t, sessions[1])
@@ -328,7 +326,7 @@ func TestSessionFail(t *testing.T) {
 	})
 
 	t.Run("a session that closed reports it", func(t *testing.T) {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		s := h.session(t, 1).connect(t, 0)
 		require.NoError(t, s.Leave(ctx))
 		awaitDone(t, s)
@@ -338,7 +336,7 @@ func TestSessionFail(t *testing.T) {
 
 	t.Run("a reason must be a condition reason", func(t *testing.T) {
 		s := h.session(t, 1).connect(t, 0)
-		require.ErrorIs(t, s.Fail(within(t), "has space"), session.ErrInvalid)
+		require.ErrorIs(t, s.Fail(testclock.Within(t), "has space"), session.ErrInvalid)
 		require.NoError(t, s.Err())
 	})
 }
@@ -371,7 +369,7 @@ func TestConnect(t *testing.T) {
 		defer h.auth.Unavailable.Store(false)
 		connected := make(chan error, 1)
 		go func() {
-			s, err := coordinator.Connect(within(t), ses.config(0))
+			s, err := coordinator.Connect(testclock.Within(t), ses.config(0))
 			if err == nil {
 				defer func() { _ = s.Close() }()
 			}
@@ -399,11 +397,11 @@ func TestConnect(t *testing.T) {
 		s := ses.connectTrusting(t, 0, tr)
 		tr.unreadable.Store(true)
 		ses.cutUntilRefused(t, 0, tr)
-		assert.True(t, slices.ContainsFunc(h.logs.all(), func(line string) bool {
+		assert.True(t, slices.ContainsFunc(h.logs.All(), func(line string) bool {
 			return strings.Contains(line, "Reading the coordinator's CA failed")
 		}), "the failed read must be logged")
 		tr.unreadable.Store(false)
-		require.NoError(t, s.Snapshot().Insert(within(t), "k", []byte("v")))
+		require.NoError(t, s.Snapshot().Insert(testclock.Within(t), "k", []byte("v")))
 		require.NoError(t, s.Err())
 	})
 
@@ -435,7 +433,7 @@ func TestConnect(t *testing.T) {
 		t.Run("refuses a config with "+tt.name, func(t *testing.T) {
 			cfg := h.session(t, 1).config(0)
 			tt.modify(&cfg)
-			_, err := coordinator.Connect(within(t), cfg)
+			_, err := coordinator.Connect(testclock.Within(t), cfg)
 			require.ErrorIs(t, err, session.ErrInvalid)
 		})
 	}
@@ -445,7 +443,7 @@ func TestConnect(t *testing.T) {
 // coordinator fails the session once the member's grace period runs out.
 func TestClose(t *testing.T) {
 	h := newHarness(t)
-	ctx := within(t)
+	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
 	sessions := ses.connectAll(t)
 	wait := barrier(ctx, sessions[0], "admitted")
@@ -480,7 +478,7 @@ func TestCloseWhileWatching(t *testing.T) {
 	// Keep a control stream present while this test creates and deletes streams.
 	h.session(t, 1)
 	for i := range 50 {
-		ctx := within(t)
+		ctx := testclock.Within(t)
 		ses := h.session(t, 2)
 		s, err := coordinator.Connect(ctx, ses.config(0))
 		require.NoError(t, err)
@@ -499,7 +497,7 @@ func TestCloseWhileWatching(t *testing.T) {
 		case <-ctx.Done():
 			t.Fatalf("session %d: the Barrier did not return", i)
 		}
-		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
+		require.NoError(t, h.srv.Remove(testclock.Within(t), ses.spec.UID))
 	}
 }
 
@@ -521,7 +519,7 @@ func TestSessionsEndAtTheMemoryCap(t *testing.T) {
 			h := newHarness(t, func(cfg *server.Config) {
 				cfg.MaxBytes, cfg.MaxValue, cfg.MaxLibraryKeys, cfg.MemberBytes = 9<<20, 64<<10, 8, 2<<20
 			})
-			ctx := within(t)
+			ctx := testclock.Within(t)
 			ses := h.sessionUntil(t, 2, h.clock.Now().Add(time.Minute))
 			members := ses.connectAll(t)
 			h.session(t, 2)
