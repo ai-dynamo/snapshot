@@ -95,7 +95,7 @@ func (a *hostedSession) follow(ctx context.Context) error {
 // arrivals are rebuilt on each watch before any waiting barriers are logged.
 func (a *hostedSession) track(updates <-chan jetstream.KeyValueEntry, left map[string]bool) bool {
 	s := a.host
-	arrivals := make(barrierArrivals)
+	arrivals := make(session.BarrierArrivals)
 	var caughtUp bool
 	var timer clock.Timer
 	var tick <-chan time.Time
@@ -144,7 +144,7 @@ func (a *hostedSession) track(updates <-chan jetstream.KeyValueEntry, left map[s
 		if !caughtUp {
 			continue
 		}
-		waiting := arrivals.waiting(len(a.members))
+		waiting := arrivals.Waiting(len(a.members))
 		switch {
 		case waiting && timer == nil:
 			timer = s.cfg.Clock.NewTimer(barrierLogInterval)
@@ -158,7 +158,7 @@ func (a *hostedSession) track(updates <-chan jetstream.KeyValueEntry, left map[s
 
 // trackControlKey records one watch entry and reports whether the session ended.
 func (a *hostedSession) trackControlKey(
-	entry jetstream.KeyValueEntry, left map[string]bool, arrivals barrierArrivals,
+	entry jetstream.KeyValueEntry, left map[string]bool, arrivals session.BarrierArrivals,
 ) bool {
 	s := a.host
 	key := entry.Key()
@@ -176,7 +176,9 @@ func (a *hostedSession) trackControlKey(
 			s.mu.Unlock()
 		}
 	case !departure && key != session.KeyEnded:
-		arrivals.record(a, key, present)
+		if name, member, ok := session.ParseBarrierKey(key); ok && a.has(member) {
+			arrivals.Record(name, member, present)
+		}
 	}
 	return false
 }

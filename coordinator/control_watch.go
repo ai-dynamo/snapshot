@@ -20,13 +20,13 @@ type controlWatcher struct {
 	s *client
 
 	mu       sync.Mutex
-	arrivals map[string]map[string]struct{}
+	arrivals session.BarrierArrivals
 	changed  chan struct{}
 	err      error
 }
 
 func newControlWatcher(s *client) *controlWatcher {
-	return &controlWatcher{s: s, arrivals: make(map[string]map[string]struct{}), changed: make(chan struct{})}
+	return &controlWatcher{s: s, arrivals: make(session.BarrierArrivals), changed: make(chan struct{})}
 }
 
 // run replays a fresh control watch on each connection. No normal
@@ -144,24 +144,8 @@ func (c *controlWatcher) record(key string, value []byte, present bool) bool {
 	if c.err != nil {
 		return true
 	}
-	arrived := c.arrivals[name]
-	if present {
-		if _, ok := arrived[member]; ok {
-			return false
-		}
-		if arrived == nil {
-			arrived = make(map[string]struct{})
-			c.arrivals[name] = arrived
-		}
-		arrived[member] = struct{}{}
-	} else {
-		if _, ok := arrived[member]; !ok {
-			return false
-		}
-		delete(arrived, member)
-		if len(arrived) == 0 {
-			delete(c.arrivals, name)
-		}
+	if !c.arrivals.Record(name, member, present) {
+		return false
 	}
 	close(c.changed)
 	c.changed = make(chan struct{})
@@ -184,7 +168,7 @@ func (c *controlWatcher) end(err error) {
 func (c *controlWatcher) wait(ctx context.Context, name string) error {
 	for {
 		c.mu.Lock()
-		released := len(c.arrivals[name]) == len(c.s.ranks)
+		released := c.arrivals.Released(name, len(c.s.ranks))
 		err, changed := c.err, c.changed
 		c.mu.Unlock()
 		if released {

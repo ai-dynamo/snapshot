@@ -14,48 +14,13 @@ const (
 	maxLoggedMissingMembers = 8
 )
 
-// barrierArrivals holds the current member arrivals for each barrier, including
-// completed barriers. A deletion can make a completed barrier wait again.
-type barrierArrivals map[string]map[string]struct{}
-
-// record applies a put or deletion of one valid member's arrival.
-func (arrivals barrierArrivals) record(a *hostedSession, key string, present bool) {
-	name, member, ok := session.ParseBarrierKey(key)
-	if !ok || !a.has(member) {
-		return
-	}
-	atBarrier := arrivals[name]
-	if present {
-		if atBarrier == nil {
-			atBarrier = make(map[string]struct{})
-			arrivals[name] = atBarrier
-		}
-		atBarrier[member] = struct{}{}
-		return
-	}
-	delete(atBarrier, member)
-	if len(atBarrier) == 0 {
-		delete(arrivals, name)
-	}
-}
-
-// waiting reports whether at least one barrier has arrivals and needs more.
-func (arrivals barrierArrivals) waiting(members int) bool {
-	for _, atBarrier := range arrivals {
-		if len(atBarrier) < members {
-			return true
-		}
-	}
-	return false
-}
-
 // logWaitingBarriers reports the members that have yet to reach each barrier.
-func (s *Server) logWaitingBarriers(a *hostedSession, arrivals barrierArrivals) {
+func (s *Server) logWaitingBarriers(a *hostedSession, arrivals session.BarrierArrivals) {
 	for name, atBarrier := range arrivals {
-		missingCount := len(a.members) - len(atBarrier)
-		if missingCount == 0 {
+		if arrivals.Released(name, len(a.members)) {
 			continue
 		}
+		missingCount := len(a.members) - len(atBarrier)
 		missing := make([]string, 0, min(missingCount, maxLoggedMissingMembers))
 		for _, member := range a.members {
 			if _, arrived := atBarrier[member.ID]; !arrived {
