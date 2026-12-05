@@ -125,7 +125,6 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 	default:
 		// A member can write ended before the server's watch observes it.
 		// Read it before granting live permissions.
-
 		err := a.readOutcome(ctx)
 		if !ended(err) && !errors.Is(err, jetstream.ErrKeyNotFound) {
 			log.V(1).Info("Refused a member until its session outcome can be read")
@@ -145,9 +144,6 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 		p = readOnlyPermissions(attempt, member)
 	} else {
 		p = memberPermissions(attempt, member)
-		if a.admitted == nil {
-			a.admitted = make(map[uint64]struct{})
-		}
 		a.admitted[c.GetID()] = struct{}{}
 	}
 	c.RegisterUser(&natsserver.User{

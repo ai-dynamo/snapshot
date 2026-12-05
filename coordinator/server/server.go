@@ -254,7 +254,7 @@ type Server struct {
 	events     *nats.Conn
 	ready      atomic.Bool
 
-	// control serializes session creation, removal and terminal writes.
+	// control serializes session creation, removal and the start of shutdown.
 	control  sync.Mutex
 	removing map[types.UID][]string
 
@@ -412,25 +412,17 @@ func (s *Server) Addr() net.Addr { return s.ns.Addr() }
 // missed the failure learns that it lost the session on reconnect. Ensure and
 // Remove fail afterwards, and shutting down again does nothing.
 func (s *Server) Shutdown(ctx context.Context) error {
-	s.control.Lock()
-	s.mu.Lock()
-	if s.shutdown {
-		s.mu.Unlock()
-		s.control.Unlock()
+	attempts, started := s.beginShutdown()
+	if !started {
 		return nil
 	}
-	s.shutdown = true
-	attempts := slices.Collect(maps.Values(s.attempts))
-	s.mu.Unlock()
-	s.ready.Store(false)
 
 	var errs []error
 	for _, a := range attempts {
-		if err := a.endLocked(ctx, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
+		if err := a.end(ctx, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
 			errs = append(errs, fmt.Errorf("fail attempt %s: %w", a.spec.UID, err))
 		}
 	}
-	s.control.Unlock()
 	s.awaitMembers(ctx)
 	s.mu.Lock()
 	for _, a := range attempts {
@@ -440,6 +432,20 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	s.stop()
 	s.cfg.Log.Info("Coordinator shut down")
 	return errors.Join(errs...)
+}
+
+// beginShutdown waits for bucket creation or removal and rejects new work.
+func (s *Server) beginShutdown() ([]*hostedSession, bool) {
+	s.control.Lock()
+	defer s.control.Unlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.shutdown {
+		return nil, false
+	}
+	s.shutdown = true
+	s.ready.Store(false)
+	return slices.Collect(maps.Values(s.attempts)), true
 }
 
 // awaitMembers waits until no member is connected, for at most drainTimeout.

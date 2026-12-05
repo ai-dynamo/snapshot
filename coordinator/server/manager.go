@@ -350,7 +350,7 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 		return errShutdown
 	}
 	if a := s.lookup(uid); a != nil {
-		if err := a.endLocked(ctx, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
+		if err := a.end(ctx, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
 			s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
 		}
 		if err := s.deleteBucket(ctx, session.ControlBucket(string(uid))); err != nil {

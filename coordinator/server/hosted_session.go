@@ -45,6 +45,7 @@ func newHostedSession(host *Server, spec Spec, epoch uint64) *hostedSession {
 	return &hostedSession{
 		host: host, spec: spec, members: spec.byRank(), epoch: epoch, life: life, cancel: cancel,
 		conns: make(map[string]map[uint64]struct{}), grace: make(map[string]clock.Timer),
+		admitted: make(map[uint64]struct{}),
 	}
 }
 
@@ -284,24 +285,9 @@ func (a *hostedSession) endEventually(value []byte) {
 	}()
 }
 
-// end records an outcome only while this session owns the bucket.
+// end writes the first outcome. If another writer won, it returns that outcome.
 func (a *hostedSession) end(ctx context.Context, value []byte) error {
 	s := a.host
-	s.control.Lock()
-	defer s.control.Unlock()
-	if s.isShutdown() {
-		return errShutdown
-	}
-	return a.endLocked(ctx, value)
-}
-
-// endLocked writes the first outcome. If another writer won, it returns that
-// outcome instead. The caller holds Server.control.
-func (a *hostedSession) endLocked(ctx context.Context, value []byte) error {
-	s := a.host
-	if s.lookup(a.spec.UID) != a {
-		return session.ErrNotFound
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -322,8 +308,7 @@ func (a *hostedSession) endLocked(ctx context.Context, value []byte) error {
 	return a.readOutcome(ctx)
 }
 
-// publishEnd writes ended once. The caller holds Server.control and has
-// checked ownership of the bucket, including when creating a terminal session.
+// publishEnd writes ended once in this session's control bucket.
 func (a *hostedSession) publishEnd(ctx context.Context, value []byte, opts ...jetstream.PublishOpt) error {
 	_, err := a.host.js.Publish(ctx, session.Subject(a.control.Bucket(), session.KeyEnded), value,
 		append(opts, jetstream.WithExpectLastSequencePerSubject(0))...)
