@@ -10,8 +10,7 @@ import (
 	"strconv"
 )
 
-// memoryLimitEnv holds the container's memory limit in bytes. The chart supplies
-// it through resourceFieldRef when the container has a memory limit.
+// memoryLimitEnv holds the container's memory limit in bytes.
 const memoryLimitEnv = "SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES"
 
 // setMemoryLimit leaves headroom for memory outside Go's runtime. An absent or

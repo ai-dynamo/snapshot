@@ -30,7 +30,8 @@ type Config struct {
 	// Audience is the audience the agents' tokens are issued for.
 	Audience string
 
-	// Host is the IP address for both listeners, normally the coordinator Pod's IP.
+	// Host is the specific IP address for both listeners, normally the
+	// coordinator Pod's IP. It cannot be 0.0.0.0 or ::.
 	Host string
 
 	// Port serves agents over TLS and requires an authorized token.
