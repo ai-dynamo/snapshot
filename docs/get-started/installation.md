@@ -70,6 +70,22 @@ other options.
 See [PageBroker Staging](../operate/configure-storage.md#pagebroker-staging) for how to
 size it.
 
+## Built-in Coordinator TLS
+
+By default, the operator issues the coordinator's TLS certificate. This is the
+built-in issuer. It generates ECDSA P-256 keys. The CA is valid for 10 years
+and the serving certificate for one year.
+The operator replaces each 90 days before expiry. It also replaces the CA if
+the CA Secret is missing or damaged.
+
+When the operator replaces a CA, it keeps the old certificate as
+`previous.crt` in the CA Secret and includes it in the trust bundle until
+that certificate expires. A lost or damaged CA Secret leaves no previous CA,
+so there is no overlap.
+Replacing the CA can disrupt group attempts that reconnect before the
+coordinator and agents have reloaded their mounted certificate and trust
+bundle. The kubelet refreshes those files on each node's schedule.
+
 ## Install on OpenShift
 
 OpenShift needs two settings that a standard install does not, for its
@@ -234,4 +250,19 @@ stored snapshots, delete the claim yourself:
 
 ```bash
 kubectl delete pvc <pvc-name> --namespace snapshot
+```
+
+The operator creates three resources when it issues the coordinator's TLS
+certificate: the CA Secret, the serving Secret, and the trust bundle ConfigMap.
+Uninstalling Snapshot, turning `podGroups.enabled` off, or switching to your own
+certificates leaves these resources, including the CA's private key.
+
+Once the operator is uninstalled, or runs without its coordinator TLS flags,
+delete the three resources by name. Use the namespace from
+`--coordinator-tls-namespace` and the names from `--coordinator-ca-secret`,
+`--coordinator-tls-secret`, and `--coordinator-ca-bundle`:
+
+```bash
+kubectl delete --namespace <tls-namespace> \
+  secret/<ca-secret-name> secret/<serving-secret-name> configmap/<trust-bundle-name>
 ```
