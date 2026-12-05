@@ -227,10 +227,15 @@ func setDefault[T comparable](v *T, def T) {
 // It authenticates connections and manages session membership, deadlines,
 // reconnect grace, and removal.
 //
-// Until MarkReady the server refuses every member. The host may open an
-// unfinished attempt already ended with CoordinatorLost before accepting
-// members. A joined member can also reconnect to no session to learn that it
-// was lost. Both admissions grant only read access.
+// The host removes only final or gone attempts. It must never ensure a
+// removed UID again on the same Server. Kubernetes UIDs are unique and
+// final attempts cannot resume. A coordinator restart creates a new Server
+// with an empty store.
+//
+// Until MarkReady the server refuses every member. After a restart, a member
+// of an earlier session can reconnect with read-only access to learn the
+// outcome. If a replacement session is live, admission records CoordinatorLost.
+//
 // A Server is safe for concurrent use.
 type Server struct {
 	cfg Config

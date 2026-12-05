@@ -365,8 +365,9 @@ func failedRollback(h *harness) Spec {
 	return spec
 }
 
-// TestRemovedAttemptReopensWithANewEpoch exercises same-coordinator reuse.
-func TestRemovedAttemptReopensWithANewEpoch(t *testing.T) {
+// TestTerminalWriteDoesNotCrossRecreation deliberately reuses a removed UID
+// to verify that the lifecycle guard rejects a write from the old session.
+func TestTerminalWriteDoesNotCrossRecreation(t *testing.T) {
 	h := newHarness(t)
 	ctx := testclock.Within(t)
 	spec := h.ensure(1)
@@ -378,7 +379,6 @@ func TestRemovedAttemptReopensWithANewEpoch(t *testing.T) {
 	require.Nil(t, old.outcome, "the old writer cannot rely on a saved outcome")
 	require.NoError(t, h.srv.Ensure(ctx, spec))
 	current := h.srv.lookup(spec.UID)
-	require.NotEqual(t, old.epoch, current.epoch)
 	require.ErrorIs(t, old.end(ctx, []byte(session.ReasonRefused)), session.ErrNotFound)
 	_, err := current.control.Get(ctx, session.KeyEnded)
 	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)

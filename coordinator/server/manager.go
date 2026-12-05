@@ -86,12 +86,14 @@ func (s Spec) byRank() []session.Member {
 
 // Ensure opens a session unless the coordinator already holds it. An expired
 // or oversized attempt opens already ended, with only a control bucket.
+// The host must never ensure a UID again after removing it from this Server.
 func (s *Server) Ensure(ctx context.Context, spec Spec) error {
 	return s.ensure(ctx, spec, "")
 }
 
 // EnsureEnded opens a session with only its control bucket and an outcome
 // already recorded, unless the coordinator already holds that session.
+// The same lifecycle rule applies as for [Server.Ensure].
 func (s *Server) EnsureEnded(ctx context.Context, spec Spec, reason string) error {
 	if err := session.ValidateReason(reason); err != nil {
 		return err
