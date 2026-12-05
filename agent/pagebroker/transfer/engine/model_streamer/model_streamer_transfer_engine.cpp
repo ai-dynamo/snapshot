@@ -113,7 +113,8 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
 {
   try {
     cancellation.ThrowIfCancelled();
-    AcquireRestore(store_->config().transfer.connection)->Stage(preparation.inventory, destination, cancellation);
+    const auto& connection = preparation.connection ? *preparation.connection : store_->config().transfer.connection;
+    AcquireRestore(connection)->Stage(preparation.inventory, destination, cancellation);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
@@ -157,7 +158,9 @@ ModelStreamerTransferEngine::PrepareRestore(const StorageBackend& source, Cancel
     throw std::invalid_argument("S3 restore requires an artifact source");
   try {
     const auto store = StoreOf(artifact->store_id(), artifact->has_storage() ? &artifact->storage() : nullptr);
-    return store->PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    auto preparation = store->PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    preparation.connection = std::make_shared<const S3Connection>(store->config().transfer.connection);
+    return preparation;
   }
   catch (...) {
     RethrowS3TransferError(std::current_exception(), cancellation);

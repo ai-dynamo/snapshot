@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -61,6 +62,7 @@ std::atomic<unsigned> starts = 0;
 std::atomic<unsigned> ends = 0;
 std::atomic<RunaiFileStreamerSubmissionId> next_submission_id = 0;
 std::atomic<bool> hold_responses = false;
+bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
 fs::path fake_s3_root;
@@ -70,7 +72,9 @@ std::mutex native_mutex;
 std::condition_variable native_changed;
 bool hold_end = false;
 bool end_entered = false;
+constexpr char kEndpointKey[] = "endpoint";
 std::map<std::string, std::string> configured;
+std::vector<std::string> configured_endpoints;
 
 class ScopedEnvironment {
  public:
@@ -102,10 +106,12 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
   {
     starts = ends = next_submission_id = 0;
     hold_responses = false;
+    expect_serial_starts = true;
     fail_first_session = true;
     timeout_first_session = false;
     credential_status = credential_calls = 0;
     configured.clear();
+    configured_endpoints.clear();
     fake_s3_root.clear();
     hold_end = end_entered = false;
     options_.connection.region = "test-region";
@@ -163,7 +169,9 @@ runai_file_streamer_start(void** streamer)
 {
   // Recovery may retain the old coordinator, but its native session must end
   // before a replacement starts.
-  EXPECT_EQ(starts.load(), ends.load());
+  if (expect_serial_starts) {
+    EXPECT_EQ(starts.load(), ends.load());
+  }
   const unsigned generation = ++starts;
   *streamer = new FakeStreamer{fail_first_session && generation == 1, timeout_first_session && generation == 1};
   return 0;
@@ -174,10 +182,13 @@ runai_file_streamer_set_credentials(void* value, const char** keys, const char**
 {
   EXPECT_NE(value, nullptr);
   EXPECT_TRUE(static_cast<FakeStreamer*>(value)->responses.empty());
+  std::lock_guard lock(native_mutex);
   ++credential_calls;
   configured.clear();
   for (unsigned i = 0; i < count; ++i)
     configured.emplace(keys[i], values[i]);
+  const auto endpoint = configured.find(kEndpointKey);
+  configured_endpoints.push_back(endpoint == configured.end() ? std::string{} : endpoint->second);
   return credential_status;
 }
 
@@ -360,6 +371,46 @@ TEST_F(ModelStreamerTransferEngineTest, S3RestoreReturnsOwnedLocalAccess)
   ASSERT_EQ(fstat(access.source.get(), &retained), 0);
   EXPECT_EQ(local.st_ino, retained.st_ino);
   EXPECT_TRUE(fs::exists(destination / "payload"));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, StagesConcurrentRestoresOnTheirOwnStoreConnections)
+{
+  constexpr char kFirstEndpoint[] = "https://first.example.invalid";
+  constexpr char kSecondEndpoint[] = "https://second.example.invalid";
+  expect_serial_starts = false;
+  fail_first_session = false;
+  hold_responses = true;
+  fake_s3_root = root_.path();
+  std::ofstream(root_.path() / "data") << "123456789";
+  options_.restore_timeout = std::chrono::seconds(10);
+  ModelStreamerTransferEngine engine(Config());
+  const auto first_destination = root_.path() / "first";
+  const auto second_destination = root_.path() / "second";
+  const auto stage = [&](const char* endpoint, const Path& destination) {
+    auto connection = options_.connection;
+    connection.endpoint = endpoint;
+    auto preparation = Prepared();
+    preparation.connection = std::make_shared<const S3Connection>(std::move(connection));
+    return engine.StageRestore(std::move(preparation), destination);
+  };
+
+  auto first = std::async(std::launch::async, stage, kFirstEndpoint, first_destination);
+  auto second = std::async(std::launch::async, stage, kSecondEndpoint, second_destination);
+  {
+    std::unique_lock lock(native_mutex);
+    EXPECT_TRUE(native_changed.wait_for(lock, std::chrono::seconds(5), [] { return next_submission_id >= 2; }));
+    EXPECT_EQ(starts, 2U);
+  }
+  hold_responses = false;
+
+  EXPECT_NO_THROW(first.get());
+  EXPECT_NO_THROW(second.get());
+  std::sort(configured_endpoints.begin(), configured_endpoints.end());
+  EXPECT_EQ(configured_endpoints, (std::vector<std::string>{kFirstEndpoint, kSecondEndpoint}));
+  for (const auto& destination : {first_destination, second_destination}) {
+    std::ifstream restored(destination / "data");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "123456789");
+  }
 }
 
 TEST_F(ModelStreamerTransferEngineTest, ConfiguredBatchBudgetSurvivesCoordinatorReplacement)
@@ -662,7 +713,7 @@ TEST_F(ModelStreamerTransferEngineTest, ConfiguresOnceForReusedNativeSession)
   EXPECT_EQ(ends, 0U);
   EXPECT_EQ(configured.size(), 5);
   EXPECT_EQ(configured.at("region"), "test-region");
-  EXPECT_EQ(configured.at("endpoint"), options.endpoint);
+  EXPECT_EQ(configured.at(kEndpointKey), options.endpoint);
   EXPECT_EQ(configured.at("access_key_id"), options.access_key_id);
   EXPECT_EQ(configured.at("secret_access_key"), options.secret_access_key);
   EXPECT_EQ(configured.at("session_token"), options.session_token);
