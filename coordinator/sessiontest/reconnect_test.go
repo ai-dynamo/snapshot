@@ -160,6 +160,33 @@ func TestReconnect(t *testing.T) {
 		})
 }
 
+// TestBarrierReleasedWhileDisconnected checks that replay preserves the order
+// of a release and the session's end.
+func TestBarrierReleasedWhileDisconnected(t *testing.T) {
+	h := newHarness(t)
+	ctx := within(t)
+	ses := h.session(t, 2)
+	members := ses.connectAll(t)
+	wait := barrier(ctx, members[0], "admitted")
+	awaitKey(t, ses.raw(t, 1), session.BarrierKey("admitted", ses.spec.Members[0].ID))
+
+	proxy := ses.proxies[0]
+	proxy.retarget("127.0.0.1:0")
+	proxy.cut()
+	require.NoError(t, members[1].Barrier(ctx, "admitted"))
+	require.NoError(t, members[1].Fail(ctx, session.ReasonRefused))
+	proxy.retarget(h.srv.Addr().String())
+
+	select {
+	case err := <-wait:
+		require.NoError(t, err, "the barrier released before the session ended")
+	case <-ctx.Done():
+		t.Fatal("the barrier did not return after reconnecting")
+	}
+	awaitDone(t, members[0])
+	require.ErrorIs(t, members[0].Err(), &session.AbortError{Reason: session.ReasonRefused})
+}
+
 // TestCoordinatorLost restarts the coordinator under a session: a member that
 // reconnects to a session recreated with another epoch, or to none, reports
 // ErrCoordinatorLost.
