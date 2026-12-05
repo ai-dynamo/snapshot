@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
-// Deadline bounds a test operation and captures goroutines if its real-time
+// Within bounds a test operation and captures goroutines if its real-time
 // watchdog expires. Cleanup joins the callback before the test exits.
-func Deadline(t testing.TB, timeout time.Duration) context.Context {
+func Within(t testing.TB) context.Context {
+	const timeout = 20 * time.Second
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	done := make(chan struct{})
 	dump := func() {

@@ -6,7 +6,6 @@
 package testclock
 
 import (
-	"context"
 	"sync"
 	"testing"
 	"time"
@@ -14,11 +13,6 @@ import (
 	"k8s.io/utils/clock"
 	clocktesting "k8s.io/utils/clock/testing"
 )
-
-// Within returns a context that bounds a test's waits in real time.
-func Within(t testing.TB) context.Context {
-	return Deadline(t, 20*time.Second)
-}
 
 // Clock is a fake clock that behaves as the real one does: it runs an
 // AfterFunc callback on a goroutine of its own, never inside Step under the

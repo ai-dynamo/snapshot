@@ -5,7 +5,6 @@ package sessiontest
 
 import (
 	"testing"
-	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -25,7 +24,7 @@ func TestRecreatedSessionFencesOldClient(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newHarness(t)
-			ctx := testclock.Deadline(t, 20*time.Second)
+			ctx := testclock.Within(t)
 			ses := h.session(t, 2)
 			old := ses.connect(t, 0)
 			h.replace()

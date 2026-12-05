@@ -173,7 +173,7 @@ func TestLeaveCrossingReconnectToReplacement(t *testing.T) {
 
 func leaveCrossingReconnect(t *testing.T, ended bool, reason string) {
 	t.Helper()
-	ctx := testclock.Deadline(t, 15*time.Second)
+	ctx := testclock.Within(t)
 	f := transportClient(t, ctx)
 	s := f.client
 	control := &heldControl{
@@ -259,7 +259,7 @@ func (f transportFixture) rawControl(
 // TestReplayAfterReadOnlyAdmission checks the absent-to-live race. The old
 // connection has read-only permissions before the replacement exists.
 func TestReplayAfterReadOnlyAdmission(t *testing.T) {
-	ctx := testclock.Deadline(t, 15*time.Second)
+	ctx := testclock.Within(t)
 	f := transportClient(t, ctx, session.Member{ID: "peer", Rank: 1})
 	s := f.client
 	control := &heldControl{
@@ -326,7 +326,7 @@ func (b *heldGet) GetLastMsgForSubject(ctx context.Context, subject string) (*je
 // TestGetDiscardsReplyAcrossReconnect holds a successful reply from the old
 // connection until the new connection has replayed, then checks Get retries.
 func TestGetDiscardsReplyAcrossReconnect(t *testing.T) {
-	ctx := testclock.Deadline(t, 15*time.Second)
+	ctx := testclock.Within(t)
 	f := transportClient(t, ctx)
 	s := f.client
 	st := s.Snapshot().(*store)
@@ -368,7 +368,7 @@ func TestGetDiscardsReplyAcrossReconnect(t *testing.T) {
 // TestCloseCancelsLocator checks Close while NATS holds its connection lock
 // waiting on a reconnect address.
 func TestCloseCancelsLocator(t *testing.T) {
-	ctx := testclock.Deadline(t, 15*time.Second)
+	ctx := testclock.Within(t)
 	f := transportClient(t, ctx)
 	s := f.client
 	s.start()
@@ -439,66 +439,57 @@ func (s *delayedJoinStream) GetLastMsgForSubject(
 	return s.Stream.GetLastMsgForSubject(ctx, subject)
 }
 
-// TestJoinAcrossCoordinatorRestart interrupts the initial join after Meta
-// arrives. A live replacement sees the pin, and an ended one keeps its outcome.
+// TestJoinAcrossCoordinatorRestart verifies the pinned epoch across an
+// interrupted first join, including a connection admitted before the pin.
 func TestJoinAcrossCoordinatorRestart(t *testing.T) {
 	for _, tt := range []struct {
-		name, reason string
-		ended        bool
+		name, reason   string
+		ended, latePin bool
 	}{
-		{"outcome read with a live replacement", session.ReasonCoordinatorLost, false},
-		{"data bind with an ended replacement", session.ReasonDeadlineExceeded, true},
+		{name: "outcome read with a live replacement", reason: session.ReasonCoordinatorLost},
+		{name: "data bind with an ended replacement", reason: session.ReasonDeadlineExceeded, ended: true},
+		{name: "admitted before the pin", reason: session.ReasonCoordinatorLost, latePin: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := testclock.Deadline(t, 15*time.Second)
+			ctx := testclock.Within(t)
 			f := transportClient(t, ctx)
 			s := f.client
 			oldEpoch := s.epoch.Swap(0)
 			js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
 			require.NoError(t, err)
-			read := &delayedJoinRead{JetStream: js, ctx: ctx, started: make(chan struct{})}
 			replacement := transportServer(t, f.cert)
 			if tt.ended {
-				read.bucket = session.SnapshotBucket(s.attempt)
 				require.NoError(t, replacement.EnsureEnded(ctx, f.spec, tt.reason))
 			} else {
-				read.subject = session.Subject(session.ControlBucket(s.attempt), session.KeyEnded)
 				require.NoError(t, replacement.Ensure(ctx, f.spec))
 			}
 
-			result := make(chan error, 1)
-			go func() { result <- s.joinBuckets(ctx, read) }()
-			receive(t, ctx, read.started)
-			require.Equal(t, oldEpoch, s.epoch.Load())
-			f.reconnectTo(t, ctx, replacement)
-			require.NoError(t, receive(t, ctx, result))
+			if tt.latePin {
+				f.reconnectTo(t, ctx, replacement)
+				kv := f.rawControl(t, ctx, replacement, s.member)
+				_, err := kv.Get(ctx, session.KeyEnded)
+				require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+				s.epoch.Store(oldEpoch)
+				require.NoError(t, s.joinBuckets(ctx, js))
+			} else {
+				read := &delayedJoinRead{JetStream: js, ctx: ctx, started: make(chan struct{})}
+				if tt.ended {
+					read.bucket = session.SnapshotBucket(s.attempt)
+				} else {
+					read.subject = session.Subject(session.ControlBucket(s.attempt), session.KeyEnded)
+				}
+				result := make(chan error, 1)
+				go func() { result <- s.joinBuckets(ctx, read) }()
+				receive(t, ctx, read.started)
+				require.Equal(t, oldEpoch, s.epoch.Load())
+				f.reconnectTo(t, ctx, replacement)
+				require.NoError(t, receive(t, ctx, result))
+			}
 			require.ErrorIs(t, s.Err(), &session.AbortError{Reason: tt.reason})
 			require.Equal(t, oldEpoch, s.epoch.Load())
 			f.requireEnd(t, ctx, replacement, tt.reason)
 		})
 	}
-}
-
-// TestJoinRequiresReadmissionWithPinnedEpoch covers an initial join whose
-// replacement connection was admitted just before the old epoch was pinned.
-func TestJoinRequiresReadmissionWithPinnedEpoch(t *testing.T) {
-	ctx := testclock.Deadline(t, 15*time.Second)
-	f := transportClient(t, ctx)
-	s := f.client
-	oldEpoch := s.epoch.Swap(0)
-	replacement := transportServer(t, f.cert)
-	require.NoError(t, replacement.Ensure(ctx, f.spec))
-
-	f.reconnectTo(t, ctx, replacement)
-	kv := f.rawControl(t, ctx, replacement, s.member)
-	_, err := kv.Get(ctx, session.KeyEnded)
-	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
-	s.epoch.Store(oldEpoch)
-	js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
-	require.NoError(t, err)
-	require.NoError(t, s.joinBuckets(ctx, js))
-	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
-	f.requireEnd(t, ctx, replacement, session.ReasonCoordinatorLost)
 }
 
 func (f transportFixture) reconnectTo(t *testing.T, ctx context.Context, replacement *server.Server) {
@@ -536,7 +527,7 @@ func (kv endBeforeLeaveReply) Put(ctx context.Context, key string, value []byte)
 // TestLeaveThatClosesTheSession checks that the last Leave succeeds even if
 // the session's outcome reaches the member before its write's reply.
 func TestLeaveThatClosesTheSession(t *testing.T) {
-	ctx := testclock.Deadline(t, 15*time.Second)
+	ctx := testclock.Within(t)
 	s := transportClient(t, ctx).client
 	s.control.kv = endBeforeLeaveReply{KeyValue: s.control.kv, ended: s.Done()}
 	s.start()

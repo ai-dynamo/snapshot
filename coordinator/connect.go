@@ -320,6 +320,8 @@ func (s *client) join(ctx context.Context) error {
 	return s.joinBuckets(ctx, js)
 }
 
+var errReadmission = errors.New("the connection was admitted before its epoch was pinned")
+
 // joinBuckets reads the control record again if the coordinator changes
 // before all buckets are bound. An ended session has no data buckets.
 func (s *client) joinBuckets(ctx context.Context, js jetstream.JetStream) error {
@@ -329,7 +331,7 @@ func (s *client) joinBuckets(ctx context.Context, js jetstream.JetStream) error 
 		if ctx.Err() == nil && !s.onConnection(conn) {
 			continue
 		}
-		if err == errRetry {
+		if errors.Is(err, errReadmission) {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
@@ -371,7 +373,7 @@ func (s *client) loadBuckets(ctx context.Context, js jetstream.JetStream) (recor
 		return record{}, err
 	}
 	if s.epoch.Load() != meta.Epoch && (ended.revision == 0 || ended.deleted) {
-		return record{}, errRetry
+		return record{}, errReadmission
 	}
 	s.meta = meta
 	s.ranks = make(map[string]int, len(s.meta.Members))
