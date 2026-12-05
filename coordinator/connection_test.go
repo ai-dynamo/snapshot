@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -382,6 +384,44 @@ func TestCloseCancelsLocator(t *testing.T) {
 	require.NoError(t, receive(t, ctx, done))
 	require.ErrorIs(t, receive(t, ctx, f.locator.stopped), context.Canceled)
 	require.NoError(t, s.Err())
+}
+
+// TestConnectJoinCancellation cancels a join that has obtained admission but
+// is still reading from the connection.
+func TestConnectJoinCancellation(t *testing.T) {
+	watchdog := testclock.Within(t)
+	f := transportClient(t, watchdog)
+	s := f.client
+	ctx, cancel := context.WithCancel(watchdog)
+	defer cancel()
+	stop := context.AfterFunc(ctx, s.endLife)
+	defer stop()
+
+	f.locator.address.Store(nil)
+	require.NoError(t, s.nc.ForceReconnect())
+	receive(t, watchdog, f.locator.stalled)
+	result := make(chan error, 1)
+	go func() { result <- s.join(ctx) }()
+	awaitNATSLock(t, "(*client).join", "(*Conn).MaxPayload")
+
+	cancel()
+	require.ErrorIs(t, receive(t, watchdog, result), context.Canceled)
+}
+
+// awaitNATSLock identifies a client operation already inside a NATS call.
+// The library does not expose its connection mutex.
+func awaitNATSLock(t *testing.T, clientCall, natsCall string) {
+	t.Helper()
+	stack := make([]byte, 128<<10)
+	require.Eventually(t, func() bool {
+		n := runtime.Stack(stack, true)
+		for _, goroutine := range strings.Split(string(stack[:n]), "\n\n") {
+			if strings.Contains(goroutine, clientCall) && strings.Contains(goroutine, natsCall) {
+				return true
+			}
+		}
+		return false
+	}, time.Second, time.Millisecond, "the operation must be waiting on NATS")
 }
 
 type delayedJoinRead struct {

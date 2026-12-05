@@ -317,7 +317,12 @@ func (s *client) join(ctx context.Context) error {
 	maxPayload := min(s.nc.MaxPayload(), int64(session.MaxPayload(session.MaxValue)))
 	s.budget = semaphore.NewWeighted(session.ReadBudget(maxPayload))
 	s.slots = semaphore.NewWeighted(session.MaxConcurrentGets)
-	return s.joinBuckets(ctx, js)
+	err = s.joinBuckets(ctx, js)
+	if errors.Is(err, net.ErrClosed) && ctx.Err() != nil {
+		// The caller's cancellation also closes the connection's lifetime.
+		return ctx.Err()
+	}
+	return err
 }
 
 var errReadmission = errors.New("the connection was admitted before its epoch was pinned")
