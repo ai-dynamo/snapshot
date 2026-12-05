@@ -322,3 +322,31 @@ func TestJoinAcrossCoordinatorRestart(t *testing.T) {
 	require.NoError(t, receive(t, ctx, result))
 	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
 }
+
+type endBeforeLeaveReply struct {
+	jetstream.KeyValue
+	ended <-chan struct{}
+}
+
+func (kv endBeforeLeaveReply) Put(ctx context.Context, key string, value []byte) (uint64, error) {
+	// Deliver the write but hold its reply until the watch records the end.
+	_, _ = kv.KeyValue.Put(ctx, key, value)
+	select {
+	case <-kv.ended:
+		return 0, nats.ErrConnectionClosed
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	}
+}
+
+// TestLeaveThatClosesTheSession checks that the last Leave succeeds even if
+// the session's outcome reaches the member before its write's reply.
+func TestLeaveThatClosesTheSession(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	s := transportClient(t, ctx).client
+	s.control.kv = endBeforeLeaveReply{KeyValue: s.control.kv, ended: s.Done()}
+	s.start()
+	require.NoError(t, s.Leave(ctx))
+	require.ErrorIs(t, s.Err(), session.ErrClosed)
+}
