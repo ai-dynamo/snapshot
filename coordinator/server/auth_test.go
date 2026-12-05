@@ -258,12 +258,7 @@ func TestSessionEndsDuringAuthorization(t *testing.T) {
 	auth := &endingSessionAuthorizer{}
 	h := newHarness(t, func(cfg *Config) { cfg.Authorizer = auth })
 	auth.session = h.srv.lookup(h.ensure(1).UID)
-	spec := auth.session.spec
-	_, err := h.dial(spec, spec.Members[0].ID, agentToken, false)
-	require.ErrorIs(t, err, nats.ErrAuthorization, "permissions changed while authorization ran")
-	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, false)
-	require.NoError(t, err)
-	nc.Close()
+	requireReadOnlyEnd(t, h, auth.session.spec, 0)
 }
 
 type endingSessionAuthorizer struct {
@@ -299,15 +294,32 @@ func TestAdmissionObservesEndBeforeWatch(t *testing.T) {
 	observed := a.outcome
 	h.srv.mu.Unlock()
 	require.NoError(t, observed, "the watch has not observed the terminal record")
-	nc, err := h.dial(spec, spec.Members[1].ID, agentToken, false)
-	if nc != nil {
-		defer nc.Close()
-	}
-	require.ErrorIs(t, err, nats.ErrAuthorization, "the session changed during admission")
+	requireReadOnlyEnd(t, h, spec, 1)
+}
 
-	entry, err := h.wireMember(spec, 1).control.Get(ctx, session.KeyEnded)
+// requireReadOnlyEnd checks that this handshake can read the recorded end but
+// cannot write a departure.
+func requireReadOnlyEnd(t *testing.T, h *harness, spec Spec, member int) {
+	t.Helper()
+	ctx := testclock.Within(t)
+	nc, denied := h.raw(spec, member)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	bucket := session.ControlBucket(string(spec.UID))
+	control, err := js.KeyValue(ctx, bucket)
+	require.NoError(t, err)
+	entry, err := control.Get(ctx, session.KeyEnded)
 	require.NoError(t, err)
 	assert.Equal(t, session.ReasonRefused, string(entry.Value()))
+
+	subject := session.Subject(bucket, session.LeftKey(spec.Members[member].ID))
+	require.NoError(t, nc.Publish(subject, nil))
+	select {
+	case err := <-denied:
+		require.ErrorIs(t, err, nats.ErrPermissionViolation)
+	case <-ctx.Done():
+		t.Fatal("read-only admission permitted a write")
+	}
 }
 
 // TestReadiness covers the gate: until MarkReady, every client is refused, and

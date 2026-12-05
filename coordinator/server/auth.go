@@ -130,6 +130,7 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 			log.V(1).Info("Refused a member until its session outcome can be read")
 			return false
 		}
+		readOnly = ended(err)
 	}
 
 	s.mu.Lock()
