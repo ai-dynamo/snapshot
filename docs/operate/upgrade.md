@@ -48,6 +48,20 @@ If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
 agent needs.
 
+### Pod Groups
+
+With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
+of the agent. Helm still waits for the coordinator when you use `--wait`.
+See [A Coordinator Pod Stays Unready](../troubleshooting/agent.md#a-coordinator-pod-stays-unready).
+
+Values used only by the coordinator, such as `coordinator.resources` and
+`coordinator.healthPort`, roll the coordinator Pods. Switching between
+built-in and external TLS also rolls the operator. Agents with pod group
+support use `coordinator.port` and the trust settings to connect.
+
+The coordinator listens on its Pod's IP, so other services on the node can
+use the same port numbers.
+
 ## Supported Upgrades
 
 <!--

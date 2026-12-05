@@ -72,3 +72,20 @@ On a node without NRI, or with an older runtime, the agent restores without the
 proxy. Restore pods then need an inert command, and the container does not
 follow the restored workload. See
 [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+
+### Pod Groups
+
+Pod groups are alpha and off by default. See
+[Pod Groups](../reference/helm-values.md#pod-groups). They require:
+
+- Kubernetes 1.32 or newer. On older clusters, the coordinator refuses agent
+  tokens that lack the node name in their Pod binding. See
+  [Managing Service Accounts](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#additional-metadata-in-pod-bound-tokens).
+- An API server whose `--service-account-issuer` is an `https` URL. Only then
+  does the API server serve its ServiceAccount issuer discovery endpoints,
+  which the coordinator reads to verify tokens. Otherwise the coordinator exits
+  at startup, and its log says why.
+- Every agent node reaching the coordinator Pods on TCP `coordinator.port`,
+  `4224` by default. An agent connects to the coordinator Pod on its group's
+  rank-0 node. If a NetworkPolicy selects coordinator Pods, allow ingress from
+  the host-network agents. The health probes check local Pod readiness.
