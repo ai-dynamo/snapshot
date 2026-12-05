@@ -341,12 +341,21 @@ func (s *client) retry(ctx context.Context, send func(context.Context, uint64) e
 
 // try runs op once, bounded by attemptTimeout and by a disconnect.
 func (s *client) try(ctx context.Context, connection uint64, op func(context.Context) error) error {
+	attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
+	defer cancel()
+	return s.runInFlight(attempt, connection, op)
+}
+
+// runInFlight tracks op until it returns. Register before checking the
+// connection so a disconnect before or during registration cannot be missed.
+func (s *client) runInFlight(ctx context.Context, connection uint64, op func(context.Context) error) error {
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	defer s.inflight.add(connection, cancel)()
-	attempt, cancelAttempt := context.WithTimeout(ctx, attemptTimeout)
-	defer cancelAttempt()
-	err := op(attempt)
+	if !s.onConnection(connection) {
+		return errRetry
+	}
+	err := op(ctx)
 	if errors.Is(context.Cause(ctx), errRetry) {
 		return errRetry
 	}
@@ -391,27 +400,13 @@ func (s *client) readOnce(ctx context.Context, connection uint64, cost readCost,
 	if err := s.reserve(ctx, cost); err != nil {
 		return err
 	}
-	if !s.onConnection(connection) {
-		s.unreserve(cost)
-		return errRetry
-	}
-	life, cancel := context.WithCancelCause(context.Background())
-	untrack := s.inflight.add(connection, cancel)
-	release := func() {
-		cancel(nil)
-		untrack()
-		s.unreserve(cost)
-	}
 	result := make(chan error, 1)
 	if !s.spawn(func() {
-		err := op(life)
-		if errors.Is(context.Cause(life), errRetry) {
-			err = errRetry
-		}
-		release()
+		err := s.runInFlight(context.Background(), connection, op)
+		s.unreserve(cost)
 		result <- err
 	}) {
-		release()
+		s.unreserve(cost)
 		return net.ErrClosed
 	}
 	select {
