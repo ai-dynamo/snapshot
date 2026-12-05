@@ -65,8 +65,10 @@ const (
 	// at all when it closed because every member left. It is only ever
 	// created, so the first outcome wins. Every member's connection may write
 	// it, so a misbehaving member can overwrite or delete it within its own
-	// attempt, which is no worse than failing the session through Fail. It can
-	// also fill the control bucket with arrivals, so that no end fits; the
+	// attempt. A delete marker blocks a new terminal write while it remains.
+	// A watcher that recorded the end keeps it. One that missed it may wait
+	// until its deadline. A member can also fill the control bucket with
+	// arrivals so that no end fits. In that case the
 	// coordinator keeps trying to record the end, and the host removes the
 	// session once its deadline has passed.
 	KeyEnded = "ended"

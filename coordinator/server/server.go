@@ -39,9 +39,8 @@ const DefaultMaxBytes = 1 << 30
 // the session client noticing a dead connection and connecting again, which
 // restores a connection that breaks while the agent and the coordinator keep
 // running. How long the coordinator takes to notice a dead connection changes
-// only how late a member that never comes back fails the attempt. It does not
-// guarantee recovery from an agent restart. A restarted capture agent can
-// rejoin before it records Started, if it returns within the grace period.
+// only how late a member that never comes back fails the attempt. A restarted
+// agent never rejoins an attempt in flight.
 const DefaultGrace = 20 * time.Second
 
 // The coordinator's side of a member's keepalive. The coordinator gives up on

@@ -25,6 +25,8 @@ import (
 )
 
 // Locator finds the current coordinator address on each connection attempt.
+// It must honor the context and return promptly, because NATS holds its
+// connection lock during the lookup.
 type Locator interface {
 	Locate(context.Context) (string, error)
 }
@@ -56,8 +58,8 @@ type Config struct {
 	// is picked up when the client reconnects.
 	Token func() (string, error)
 
-	// Log may include a waiting barrier's name and the condition reason of a
-	// failed session. It receives no other key, value, or token.
+	// Log receives connection events and failures. It never includes a key,
+	// a value, a barrier name or a token.
 	Log logr.Logger
 
 	// Clock times the session's deadline. It defaults to the real clock.
@@ -108,9 +110,9 @@ const (
 // hosts. It waits while the coordinator refuses the connection, which it does
 // until it holds the session and has checked the token, and reports
 // session.ErrForbidden, together with ctx's error, if ctx is done before it is
-// admitted. Removing a session during the join can return session.ErrNotFound.
-// If the connection closes before the member reads Meta, the coordinator
-// refuses its join until ctx ends and Connect returns the context error.
+// admitted. If the session is removed during the join, Connect can return
+// session.ErrNotFound. If the coordinator is no longer admitting members
+// when the connection breaks before reading Meta, the join is bounded by ctx.
 // If the session has ended, Connect returns it with Done already closed
 // and Err giving its outcome.
 //

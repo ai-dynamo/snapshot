@@ -33,8 +33,7 @@ type Store interface {
 	// as it is inserted, or reports session.ErrNotYet when the wait expires. The
 	// wait starts once the coordinator has answered that key is absent, so
 	// however short it is, Get returns the value of a key that exists.
-	// Before returning a value or reporting absence, including after the wait
-	// expires, Get verifies the session within ctx.
+	// Reads wait for the control replay on the connection they use.
 	// It returns early, with how the session ended, if the session ends first,
 	// and with ctx's error if ctx is done first. A wait whose bucket holds its
 	// most consumers waits for one to free, within the wait.
@@ -43,8 +42,8 @@ type Store interface {
 	// Delete removes the value key holds, if any. It reads key's revision and
 	// deletes that revision only, so a value inserted after the read stays,
 	// even when Delete is sent again after a lost reply. A later Insert of key
-	// starts afresh. Delete verifies the session within ctx before reporting
-	// that an absent key was deleted. It writes nothing in that case, so it
+	// starts afresh. Delete waits for the control replay on the connection.
+	// It writes nothing if the key is absent, so it
 	// succeeds even in a full library bucket, which limits its number of keys,
 	// deleted ones included. Deleting a value writes a delete marker, which takes
 	// memory and can fail with session.ErrTooMany if the session's bucket
