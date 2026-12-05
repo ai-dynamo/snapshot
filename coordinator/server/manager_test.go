@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator"
-	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
 	"github.com/nats-io/nats.go"
@@ -125,122 +124,44 @@ func TestEnsureTheLargestMeta(t *testing.T) {
 	require.NoError(t, h.srv.Ensure(within(t), h.longestSpec(session.MaxMembers)))
 }
 
-// TestEndAtTheMemoryCap covers a session that every member left, or whose
-// deadline or grace period runs out, or that the host removes, while the data
-// reservations are full. The control keys are in file storage, so the end is
-// recorded and every member learns it.
-func TestEndAtTheMemoryCap(t *testing.T) {
-	// atTheCap returns a session with n members, connected, while another
-	// session reserves enough memory to prevent admitting a new session.
-	atTheCap := func(t *testing.T, h *harness, n int) (Spec, []*member) {
-		t.Helper()
-		spec := h.ensure(n)
-		members := h.connectAll(spec)
-		filler := h.spec(4 - n)
-		filler.Deadline = spec.Deadline.Add(time.Hour)
-		require.NoError(t, h.srv.Ensure(within(t), filler))
-		require.ErrorIs(t, h.srv.Ensure(within(t), h.spec(1)), session.ErrTooMany)
-		return spec, members
-	}
-
-	t.Run("a deadline that passes fails the session", func(t *testing.T) {
-		h := newHarness(t, smallDataReservations)
-		spec, members := atTheCap(t, h, 1)
-		h.clock.Step(time.Hour)
-		endsSoon(t, members[0], &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-		reason, ok := h.ended(spec)
-		require.True(t, ok)
-		assert.Equal(t, session.ReasonDeadlineExceeded, reason)
-	})
-
-	t.Run("a grace period that runs out fails the session", func(t *testing.T) {
-		h := newHarness(t, smallDataReservations)
-		_, members := atTheCap(t, h, 2)
-		members[0].nc.Close()
-		h.clock.Await(t, DefaultGrace)
-		h.clock.Step(DefaultGrace)
-		endsSoon(t, members[1], &session.AbortError{Reason: session.ReasonMemberFailed})
-	})
-
-	t.Run("a session every member left closes", func(t *testing.T) {
-		h := newHarness(t, smallDataReservations)
-		spec, members := atTheCap(t, h, 2)
-		for _, m := range members {
-			require.NoError(t, m.leave(within(t)))
-		}
-		endsSoon(t, members[0], session.ErrClosed)
-		require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
-		assert.Equal(t, "closed", h.events(spec)[1])
-	})
-
-	t.Run("a member fails the session", func(t *testing.T) {
-		h := newHarness(t, smallDataReservations)
-		_, members := atTheCap(t, h, 2)
-		require.NoError(t, members[0].fail(within(t), session.ReasonRefused))
-		endsSoon(t, members[1], &session.AbortError{Reason: session.ReasonRefused})
-	})
-
-	t.Run("removing the session records Cancelled", func(t *testing.T) {
-		h := newHarness(t, smallDataReservations)
-		spec, members := atTheCap(t, h, 1)
-		require.NoError(t, h.srv.Remove(within(t), spec.UID))
-		endsSoon(t, members[0], &session.AbortError{Reason: session.ReasonCancelled})
-	})
-
-	t.Run("shutting down fails every session with CoordinatorLost", func(t *testing.T) {
-		h := newHarness(t, smallDataReservations)
-		_, members := atTheCap(t, h, 2)
-		require.NoError(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(within(t)) }))
-		for _, m := range members {
-			endsSoon(t, m, &session.AbortError{Reason: session.ReasonCoordinatorLost})
-		}
-	})
-}
-
 // TestEndAtAFullControlBucket covers a session whose own members fill its
 // control bucket, which only they can: no write fits, not even its end. The
 // coordinator keeps trying to record the end, stops once the session is
 // removed or the coordinator shuts down, and the host removes the session once
 // its deadline has passed.
 func TestEndAtAFullControlBucket(t *testing.T) {
-	t.Run("a session is removed past its deadline, which stops the retries", func(t *testing.T) {
-		h := newHarness(t)
-		ctx := within(t)
-		spec := h.ensure(1)
-		h.fillControl(h.connect(spec, 0))
-		h.clock.Step(time.Hour)
-		h.awaitRetry(spec)
-		_, ok := h.ended(spec)
-		require.False(t, ok, "the bucket must refuse the end")
-		require.NoError(t, h.srv.Remove(ctx, spec.UID))
-		require.NoError(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(within(t)) }))
-	})
-
-	t.Run("a full bucket does not reach another session", func(t *testing.T) {
-		h := newHarness(t)
-		spec, other := h.ensure(1), h.ensure(1)
-		h.fillControl(h.connect(spec, 0))
-		o := h.connect(other, 0)
-		require.NoError(t, o.arrive(within(t), "admitted"))
-		require.NoError(t, o.fail(within(t), session.ReasonRefused))
-		// Shutdown could not record the full session's end.
-		require.NoError(t, h.srv.Remove(within(t), spec.UID))
-	})
-
-	t.Run("shutting down stops the retries", func(t *testing.T) {
-		h := newHarness(t)
-		spec := h.ensure(1)
-		h.fillControl(h.connect(spec, 0))
-		h.clock.Step(time.Hour)
-		h.awaitRetry(spec)
-		require.Error(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(within(t)) }),
-			"the bucket refuses CoordinatorLost too")
-	})
+	for _, tt := range []struct {
+		name     string
+		shutdown bool
+	}{
+		{name: "removal stops end retries"},
+		{name: "shutdown stops end retries", shutdown: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := within(t)
+			spec := h.ensure(1)
+			h.fillControl(h.wireMember(spec, 0))
+			h.clock.Step(time.Hour)
+			h.awaitRetry(spec)
+			_, ok := h.ended(spec)
+			require.False(t, ok, "the bucket must refuse the end")
+			// The full bucket cannot stop an operation in the other session.
+			require.NoError(t, h.wireMember(h.ensure(1), 0).arrive(ctx, "admitted"))
+			if tt.shutdown {
+				require.Error(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(ctx) }),
+					"the bucket also refuses CoordinatorLost")
+			} else {
+				require.NoError(t, h.srv.Remove(ctx, spec.UID))
+				require.NoError(t, returns(t, "Shutdown", func() error { return h.srv.Shutdown(ctx) }))
+			}
+		})
+	}
 }
 
 // fillControl writes arrivals through m until its session's control bucket
 // refuses one, which leaves no room to record the session's end either.
-func (h *harness) fillControl(m *member) {
+func (h *harness) fillControl(m wireMember) {
 	h.t.Helper()
 	ctx := within(h.t)
 	var err error
@@ -283,7 +204,7 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 	ctx := within(t)
 	spec := h.ensure(1)
 	h.clock.Await(t, time.Hour)
-	m := h.connect(spec, 0)
+	m := h.wireMember(spec, 0)
 	stream := "KV_" + m.control.Bucket()
 	str, err := h.srv.js.Stream(ctx, stream)
 	require.NoError(t, err)
@@ -297,15 +218,14 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 	require.NoError(t, list.Err())
 	require.NotEmpty(t, watched, "the coordinator must watch the session")
 
-	// The member holds every consumer its share allows, its watch of the end
-	// included, then deletes the coordinator's consumer and takes its slot.
+	// The member holds every consumer its share allows, then deletes the coordinator's consumer and takes its slot.
 	life, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	hold := func(ctx context.Context) {
 		_, err := m.control.Watch(ctx, "barrier.x.*")
 		require.NoError(t, err)
 	}
-	for range session.MaxConsumersPerMember - 1 {
+	for range session.MaxConsumersPerMember {
 		hold(life)
 	}
 	reply, err := m.nc.Request("$JS.API.CONSUMER.DELETE."+stream+"."+watched, nil, 2*time.Second)
@@ -319,28 +239,14 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 	a := h.srv.lookup(spec.UID)
 	require.NoError(t, a.life.Err(), "the session's life must outlast its watch")
 	h.clock.Step(time.Hour)
-	require.ErrorIs(t, awaitEnd(t, m), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-	reason, ok := h.ended(spec)
-	require.True(t, ok)
-	assert.Equal(t, session.ReasonDeadlineExceeded, reason)
 	select {
 	case <-a.life.Done():
 	case <-ctx.Done():
 		t.Fatal("the coordinator did not end the session while its watch was unavailable")
 	}
-}
-
-// endsSoon checks that m sees its session end as want says within twice the
-// longest wait between tries to record the end.
-func endsSoon(t *testing.T, m *member, want error) {
-	t.Helper()
-	soon := 2 * backoff.New().Cap
-	select {
-	case <-m.done:
-		require.ErrorIs(t, m.err, want)
-	case <-time.After(soon):
-		t.Fatalf("the session did not end with %v within %v", want, soon)
-	}
+	reason, ok := h.ended(spec)
+	require.True(t, ok)
+	assert.Equal(t, session.ReasonDeadlineExceeded, reason)
 }
 
 // TestInvalidReason covers a member that writes the ended key with bytes that
@@ -350,16 +256,10 @@ func TestInvalidReason(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
 	spec := h.ensure(2)
-	m := h.connect(spec, 1)
-	nc, _ := h.raw(spec, 0)
-	js, err := jetstream.New(nc)
-	require.NoError(t, err)
-	kv, err := js.KeyValue(ctx, session.ControlBucket(string(spec.UID)))
-	require.NoError(t, err)
-	_, err = kv.Create(ctx, session.KeyEnded, []byte("not a reason: secret\x00"))
+	m := h.wireMember(spec, 0)
+	_, err := m.control.Create(ctx, session.KeyEnded, []byte("not a reason: secret\x00"))
 	require.NoError(t, err)
 
-	require.ErrorIs(t, awaitEnd(t, m), &session.AbortError{Reason: session.ReasonInvalid})
 	require.Eventually(t, func() bool { return len(h.events(spec)) == 2 }, 5*time.Second, 5*time.Millisecond)
 	assert.Equal(t, "failed "+session.ReasonInvalid, h.events(spec)[1])
 	for _, line := range h.logs.all() {
@@ -638,6 +538,8 @@ func TestRemoveRetriesBucketDeletion(t *testing.T) {
 // fix, the test hung in 1 of 8 concurrent runs of 100 under -race.
 func TestEnsureCancelledWhileWatching(t *testing.T) {
 	h := newHarness(t)
+	// Keep a control stream present while this test creates and deletes streams.
+	h.ensure(1)
 	var cancellations atomic.Int64
 	for i := range 100 {
 		spec := h.spec(1)

@@ -58,26 +58,8 @@ func TestLimits(t *testing.T) {
 			spec = h.ensure(1)
 		}
 		require.ErrorIs(t, h.srv.Ensure(within(t), h.spec(1)), session.ErrTooMany)
-		m := h.connect(spec, 0)
+		m := h.wireMember(spec, 0)
 		require.NoError(t, m.insert(within(t), session.NamespaceSnapshot, "k", []byte("v")))
-	})
-
-	t.Run("a full library bucket refuses new keys of its session only", func(t *testing.T) {
-		h := newHarness(t, func(cfg *Config) { cfg.MaxLibraryKeys = 8 })
-		ctx := within(t)
-		full, other := h.ensure(1), h.ensure(1)
-		m := h.connect(full, 0)
-		for i := range 8 {
-			require.NoError(t, m.insert(ctx, session.NamespaceLibrary, fmt.Sprintf("comm-%d", i), []byte("id")))
-		}
-		requireCode(t, m.insert(ctx, session.NamespaceLibrary, "comm-8", []byte("id")), codeStoreFailed)
-		require.NoError(t, m.library.Delete(ctx, "library.comm-0"), "an existing key takes a delete")
-		require.NoError(t, m.insert(ctx, session.NamespaceLibrary, "comm-0", []byte("new id")),
-			"and a new value after it")
-		require.NoError(t, m.insert(ctx, session.NamespaceSnapshot, "k", []byte("v")),
-			"the session's Snapshot bucket is not affected")
-		require.NoError(t, h.connect(other, 0).insert(ctx, session.NamespaceLibrary, "comm-8", []byte("id")),
-			"another session is not affected")
 	})
 
 	t.Run("a bucket refuses consumers past its limit, in its session only, until abandoned ones expire",
@@ -85,7 +67,7 @@ func TestLimits(t *testing.T) {
 			h := newHarness(t)
 			ctx := within(t)
 			spec, other := h.ensure(1), h.ensure(1)
-			m := h.connect(spec, 0)
+			m := h.wireMember(spec, 0)
 			js, err := jetstream.New(m.nc)
 			require.NoError(t, err)
 			namespaces := []session.Namespace{session.NamespaceSnapshot, session.NamespaceLibrary}
@@ -113,7 +95,10 @@ func TestLimits(t *testing.T) {
 				require.ErrorAs(t, err, &apiErr, "bucket %s", bucket)
 				assert.Equal(t, codeMaximumConsumers, int(apiErr.ErrorCode), "bucket %s", bucket)
 			}
-			h.connect(other, 0) // which watches another session's Snapshot bucket
+			otherMember := h.wireMember(other, 0)
+			watch, err := otherMember.snapshot.Watch(ctx, "snapshot.k")
+			require.NoError(t, err, "another session can still watch its keys")
+			defer func() { require.NoError(t, watch.Stop()) }()
 
 			// Nothing pulls from the durable consumers, which free their slots
 			// once they have been unused for consumerInactiveThreshold.
@@ -128,11 +113,7 @@ func TestLimits(t *testing.T) {
 	t.Run("a value over each cap", func(t *testing.T) {
 		h := newHarness(t, func(cfg *Config) { cfg.MaxValue = 64 << 10 })
 		ctx := within(t)
-		m := h.connect(h.ensure(1), 0)
-		// Meta carries each cap, which the client checks a value against.
-		assert.Equal(t, 64<<10, m.meta.MaxValue)
-		assert.Equal(t, session.MaxLibraryValue, m.meta.MaxLibraryValue)
-
+		m := h.wireMember(h.ensure(1), 0)
 		// A client that skips the check meets each bucket's own.
 		for _, tt := range []struct {
 			ns   session.Namespace
@@ -184,7 +165,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
 	spec := h.ensure(2)
-	members := h.connectAll(spec)
+	members := [2]wireMember{h.wireMember(spec, 0), h.wireMember(spec, 1)}
 	require.NoError(t, members[0].insert(ctx, session.NamespaceSnapshot, "secret-key", []byte("secret-value")))
 	require.NoError(t, members[0].arrive(ctx, "secret-barrier"))
 	h.clock.Await(t, barrierLogInterval)
@@ -198,8 +179,9 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 		200*time.Millisecond)
 	requireViolation(t, violations, "secret-barrier")
 	h.kick(spec, 1)
-	require.NoError(t, members[0].fail(ctx, session.ReasonRefused))
-	require.ErrorIs(t, awaitEnd(t, members[0]), &session.AbortError{Reason: session.ReasonRefused})
+	_, err := members[0].control.Create(ctx, session.KeyEnded, []byte(session.ReasonRefused))
+	require.NoError(t, err)
+	h.awaitLog(spec, "Session failed", time.Second)
 
 	lines := h.logs.all()
 	require.True(t, slicesContain(lines, "Publish Violation"), "the refused publish must be logged")

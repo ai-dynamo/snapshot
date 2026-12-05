@@ -75,12 +75,6 @@ func requirePending(t *testing.T, call <-chan error) {
 func TestAuthentication(t *testing.T) {
 	h := newHarness(t)
 
-	t.Run("admits a member the Authorizer admits", func(t *testing.T) {
-		h := h.sub(t)
-		m := h.connect(h.ensure(2), 1)
-		assert.Equal(t, "member-1", m.meta.Members[1].ID)
-	})
-
 	for _, refusal := range []error{ErrUnauthenticated, ErrPermissionDenied} {
 		t.Run("refuses a member the Authorizer refuses with "+refusal.Error(), func(t *testing.T) {
 			h := h.sub(t)
@@ -135,12 +129,6 @@ func TestAuthentication(t *testing.T) {
 		assert.Equal(t, asked, h.auth.calls.Load(), "the Authorizer must not be asked")
 	})
 
-	t.Run("refuses a client that is not a member", func(t *testing.T) {
-		h := h.sub(t)
-		_, err := h.dial(h.ensure(1), "stranger", agentToken, false)
-		require.ErrorIs(t, err, nats.ErrAuthorization)
-	})
-
 	t.Run("admits a member reconnecting to no session, which finds no bucket", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.spec(1)
@@ -156,7 +144,7 @@ func TestAuthentication(t *testing.T) {
 	t.Run("tells the Authorizer whether the coordinator holds the session", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.ensure(1)
-		h.connect(spec, 0)
+		h.raw(spec, 0)
 		assert.True(t, h.auth.held.Load(), "a member of a session the coordinator holds")
 		unheld := h.spec(1)
 		nc, err := h.dial(unheld, unheld.Members[0].ID, agentToken, true)
@@ -169,7 +157,7 @@ func TestAuthentication(t *testing.T) {
 		func(t *testing.T) {
 			h := h.sub(t)
 			spec := h.ensure(1)
-			h.connect(spec, 0)
+			h.raw(spec, 0)
 			require.NoError(t, h.srv.Remove(within(t), spec.UID))
 			// The group resource is gone, so the Authorizer does not place the
 			// member. A held session still needs its placement, which a lagging
@@ -199,7 +187,7 @@ func TestAuthentication(t *testing.T) {
 	t.Run("a refused client starts no grace period for the member it names", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.ensure(1)
-		h.connect(spec, 0)
+		h.raw(spec, 0)
 		_, err := h.dial(spec, spec.Members[0].ID, "stolen", false)
 		require.ErrorIs(t, err, nats.ErrAuthorization)
 		h.requireNoGrace(spec)

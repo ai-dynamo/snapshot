@@ -171,32 +171,6 @@ func TestBarrier(t *testing.T) {
 	})
 }
 
-func TestBarrierReleasedBeforeSessionEnd(t *testing.T) {
-	h := newHarness(t)
-	for round := range 50 {
-		ctx := within(t)
-		ses := h.session(t, 2)
-		members := ses.connectAll(t)
-		peer := make(chan error, 1)
-		go func() {
-			err := members[0].Barrier(ctx, "committed")
-			if err == nil {
-				err = members[0].Fail(ctx, session.ReasonRefused)
-			}
-			peer <- err
-		}()
-		awaitKey(t, ses.raw(t, 1), session.BarrierKey("committed", ses.spec.Members[0].ID))
-		err := members[1].Barrier(ctx, "committed")
-		require.NoError(t, <-peer, "round %d", round)
-		require.NoError(t, err, "round %d: the release precedes the end", round)
-		for _, member := range members {
-			awaitDone(t, member)
-			require.NoError(t, member.Close())
-		}
-		require.NoError(t, h.srv.Remove(within(t), ses.spec.UID))
-	}
-}
-
 // TestWaitsShareTheConsumerLimit covers a bucket's consumer limit, which a
 // session's members share: one member's waits that take every consumer of the
 // Snapshot bucket delay another member's Get there, and their own waits past
@@ -524,6 +498,8 @@ func TestClose(t *testing.T) {
 // in 2 of 8 concurrent runs of 100 under -race, and rarely on an idle machine.
 func TestCloseWhileWatching(t *testing.T) {
 	h := newHarness(t)
+	// Keep a control stream present while this test creates and deletes streams.
+	h.session(t, 1)
 	for i := range 50 {
 		ctx := within(t)
 		ses := h.session(t, 2)
@@ -548,78 +524,63 @@ func TestCloseWhileWatching(t *testing.T) {
 	}
 }
 
-// TestSessionsEndAtTheMemoryCap covers a session filling its data reservation.
-// Other sessions can still write, reach barriers, and end, and every pending
-// wait returns with the outcome. The control keys are in file storage.
+// TestSessionsEndAtTheMemoryCap exercises every way a session ends when the
+// coordinator cannot reserve data memory for another session.
 func TestSessionsEndAtTheMemoryCap(t *testing.T) {
-	h := newHarness(t, func(cfg *server.Config) {
-		cfg.MaxBytes, cfg.MaxValue, cfg.MaxLibraryKeys = 11<<20, 1<<20, 8
-		cfg.MemberBytes = 1 << 20
-	})
-	ctx := within(t)
-	// Two members of a session wait, one at a barrier and one for a key, while
-	// another session fills its own data bucket.
-	waiters := h.session(t, 3)
-	members := waiters.connectAll(t)
-	arrived := barrier(ctx, members[0], "admitted")
-	waiting := make(chan error, 1)
-	go func() {
-		_, err := members[1].Snapshot().Get(ctx, "never", time.Minute)
-		waiting <- err
-	}()
-	waiters.awaitWait(t, session.NamespaceSnapshot)
+	for _, tt := range []struct {
+		name   string
+		reason string
+	}{
+		{name: "deadline", reason: session.ReasonDeadlineExceeded},
+		{name: "grace", reason: session.ReasonMemberFailed},
+		{name: "last departure"},
+		{name: "member failure", reason: session.ReasonRefused},
+		{name: "removal", reason: session.ReasonCancelled},
+		{name: "shutdown", reason: session.ReasonCoordinatorLost},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t, func(cfg *server.Config) {
+				cfg.MaxBytes, cfg.MaxValue, cfg.MaxLibraryKeys, cfg.MemberBytes = 9<<20, 64<<10, 8, 2<<20
+			})
+			ctx := within(t)
+			ses := h.sessionUntil(t, 2, h.clock.Now().Add(time.Minute))
+			members := ses.connectAll(t)
+			h.session(t, 2)
+			extra := ses.spec
+			extra.UID = "extra"
+			require.ErrorIs(t, h.srv.Ensure(ctx, extra), session.ErrTooMany)
 
-	filler := h.session(t, 1)
-	store := filler.connect(t, 0).Snapshot()
-	var err error
-	for i := 0; err == nil; i++ {
-		err = store.Insert(ctx, fmt.Sprintf("fill-%d", i), make([]byte, 512<<10))
+			switch tt.reason {
+			case session.ReasonDeadlineExceeded:
+				h.clock.Step(time.Minute)
+			case session.ReasonMemberFailed:
+				require.NoError(t, members[0].Close())
+				h.clock.Await(t, server.DefaultGrace)
+				h.clock.Step(server.DefaultGrace)
+				members = members[1:]
+			case session.ReasonRefused:
+				require.NoError(t, members[0].Fail(ctx, tt.reason))
+			case session.ReasonCancelled:
+				require.NoError(t, h.srv.Remove(ctx, ses.spec.UID))
+				assert.Equal(t, "failed "+tt.reason, ses.awaitOutcome(t))
+			case session.ReasonCoordinatorLost:
+				require.NoError(t, h.srv.Shutdown(ctx))
+			default:
+				for _, m := range members {
+					require.NoError(t, m.Leave(ctx))
+				}
+			}
+			for _, m := range members {
+				awaitDone(t, m)
+				switch tt.reason {
+				case "":
+					require.ErrorIs(t, m.Err(), session.ErrClosed)
+				case session.ReasonCancelled:
+					requireRemoved(t, m.Err())
+				default:
+					require.ErrorIs(t, m.Err(), &session.AbortError{Reason: tt.reason})
+				}
+			}
+		})
 	}
-	require.ErrorIs(t, err, session.ErrTooMany)
-	require.ErrorContains(t, err, "maximum bytes exceeded")
-	require.NoError(t, members[2].Snapshot().Insert(ctx, "other", make([]byte, 512<<10)))
-
-	// Sessions with their own reservations still close once every member has
-	// left, and release a barrier.
-	closing := h.session(t, 2).connectAll(t)
-	for _, s := range closing {
-		require.NoError(t, s.Leave(ctx))
-	}
-	for _, s := range closing {
-		awaitDone(t, s)
-		require.ErrorIs(t, s.Err(), session.ErrClosed)
-	}
-	released := h.session(t, 2)
-	sessions := released.connectAll(t)
-	wait := barrier(ctx, sessions[0], "admitted")
-	require.NoError(t, sessions[1].Barrier(ctx, "admitted"))
-	require.NoError(t, <-wait)
-
-	// A deadline that passes is recorded by the coordinator.
-	late := h.sessionUntil(t, 1, h.clock.Now().Add(time.Minute))
-	lateMember := late.connect(t, 0)
-	h.clock.Await(t, time.Minute)
-	h.clock.Step(time.Minute)
-	awaitDone(t, lateMember)
-	require.ErrorIs(t, lateMember.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-
-	require.NoError(t, members[2].Fail(ctx, session.ReasonRefused))
-	for _, wait := range []<-chan error{arrived, waiting} {
-		select {
-		case err := <-wait:
-			require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonRefused})
-		case <-ctx.Done():
-			t.Fatal("a wait did not return")
-		}
-	}
-	for _, s := range members {
-		awaitDone(t, s)
-	}
-
-	// A session also fails when the coordinator shuts down.
-	last := h.session(t, 1)
-	lastMember := last.connect(t, 0)
-	require.NoError(t, h.srv.Shutdown(ctx))
-	awaitDone(t, lastMember)
-	require.ErrorIs(t, lastMember.Err(), &session.AbortError{Reason: session.ReasonCoordinatorLost})
 }

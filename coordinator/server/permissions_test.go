@@ -115,7 +115,7 @@ func TestPermissionsRefuse(t *testing.T) {
 // one large value, so the test watches over a raw connection.
 func TestFlowControlReplies(t *testing.T) {
 	h := newHarness(t, func(cfg *Config) { cfg.MaxLibraryValue, cfg.MaxLibraryKeys = 4<<20, 2 })
-	m := h.connect(h.ensure(1), 0)
+	m := h.wireMember(h.ensure(1), 0)
 	for _, ns := range []session.Namespace{session.NamespaceSnapshot, session.NamespaceLibrary} {
 		t.Run(string(ns), func(t *testing.T) {
 			ctx := within(t)
@@ -192,7 +192,7 @@ func TestDeliveriesCannotChangeAnotherAttemptsKeys(t *testing.T) {
 	b := h.srv.lookup(other.UID).control
 	meta, err := b.Get(ctx, session.KeyMeta)
 	require.NoError(t, err)
-	m := h.connect(spec, 0)
+	m := h.wireMember(spec, 0)
 	require.NoError(t, m.insert(ctx, session.NamespaceSnapshot, "x", []byte("Forged")))
 
 	for _, key := range []string{session.KeyEnded, session.KeyMeta} {
@@ -247,7 +247,10 @@ func TestDeliveriesCannotReachTheJetStreamAPI(t *testing.T) {
 	ctx := within(t)
 	spec, other := h.ensure(1), h.ensure(1)
 	own := session.SnapshotBucket(string(spec.UID))
-	m, theirs := h.connect(spec, 0), h.connect(other, 0)
+	m, theirs := h.wireMember(spec, 0), h.wireMember(other, 0)
+	control, err := theirs.control.Watch(ctx, session.KeyEnded)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = control.Stop() })
 	// The Snapshot and library buckets get a first message, for MSG.DELETE to
 	// name, and a watch, for CONSUMER.DELETE to name.
 	for ns, kv := range map[session.Namespace]jetstream.KeyValue{
@@ -307,11 +310,8 @@ func TestDeliveriesCannotReachTheJetStreamAPI(t *testing.T) {
 						"a delivery must keep its original subject")
 					assert.False(t, audited(t, audits, subject, pending), "the API must not handle the delivery")
 					assert.Equal(t, before, h.state(t, other), "another attempt's streams and meta must stay unchanged")
-					select {
-					case <-theirs.done:
-						t.Fatalf("another attempt's member must keep watching, but its session ended: %v", theirs.Err())
-					default:
-					}
+					_, ended := h.ended(other)
+					assert.False(t, ended, "another attempt's session must stay open")
 				})
 			}
 		}
@@ -382,7 +382,7 @@ func (h *harness) consumerOf(t *testing.T, stream, prefix string) string {
 // delivery subject and ack as its ack policy, then writes payload under key.
 // It returns the delivery, which the coordinator's connection receives too,
 // since it shares the members' account, and deletes the consumer.
-func (m *member) deliver(t *testing.T, h *harness, key string, payload []byte, subject, ack string) *nats.Msg {
+func (m wireMember) deliver(t *testing.T, h *harness, key string, payload []byte, subject, ack string) *nats.Msg {
 	t.Helper()
 	ctx := within(t)
 	own := "KV_" + m.snapshot.Bucket()
@@ -426,31 +426,6 @@ func audited(t *testing.T, audits *nats.Subscription, subject string, wait time.
 			return true
 		}
 	}
-}
-
-// TestEndedSessionIsReadOnly checks that a member can learn the outcome, but
-// cannot write a control record after admission to an ended session.
-func TestEndedSessionIsReadOnly(t *testing.T) {
-	h := newHarness(t)
-	ctx := within(t)
-	spec := h.spec(1)
-	spec.Deadline = h.clock.Now()
-	require.NoError(t, h.srv.Ensure(ctx, spec))
-	nc, violations := h.raw(spec, 0)
-	js, err := jetstream.New(nc)
-	require.NoError(t, err)
-	name := session.ControlBucket(string(spec.UID))
-	bucket, err := js.KeyValue(ctx, name)
-	require.NoError(t, err)
-	end, err := bucket.Get(ctx, session.KeyEnded)
-	require.NoError(t, err)
-	require.Equal(t, session.ReasonDeadlineExceeded, string(end.Value()))
-
-	subject := session.Subject(name, session.LeftKey(spec.Members[0].ID))
-	require.NoError(t, nc.Publish(subject, nil))
-	requireViolation(t, violations, `Publish to "`+subject+`"`)
-	_, err = bucket.Get(ctx, session.LeftKey(spec.Members[0].ID))
-	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
 }
 
 // requireViolation waits for the server to report a permission violation

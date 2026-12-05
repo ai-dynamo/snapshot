@@ -35,6 +35,7 @@ func (transportAuthorizer) AuthorizeLostSessionReconnect(context.Context, string
 type transportLocator struct {
 	address atomic.Pointer[string]
 	stalled chan struct{}
+	stopped chan error
 }
 
 func (l *transportLocator) Locate(ctx context.Context) (string, error) {
@@ -46,6 +47,10 @@ func (l *transportLocator) Locate(ctx context.Context) (string, error) {
 	default:
 	}
 	<-ctx.Done()
+	select {
+	case l.stopped <- ctx.Err():
+	default:
+	}
 	return "", ctx.Err()
 }
 
@@ -86,7 +91,7 @@ func transportClient(t *testing.T, ctx context.Context) transportFixture {
 		Members: []session.Member{{ID: "member", Rank: 0}},
 	}
 	require.NoError(t, srv.Ensure(ctx, spec))
-	locator := &transportLocator{stalled: make(chan struct{}, 1)}
+	locator := &transportLocator{stalled: make(chan struct{}, 1), stopped: make(chan error, 1)}
 	locator.pointTo(srv)
 	s, err := connect(ctx, Config{Locator: locator, ServerName: "localhost",
 		RootCAs: func() (*x509.CertPool, error) { return roots, nil },
@@ -267,5 +272,6 @@ func TestCloseCancelsLocator(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Close() }()
 	require.NoError(t, receive(t, ctx, done))
+	require.ErrorIs(t, receive(t, ctx, f.locator.stopped), context.Canceled)
 	require.NoError(t, s.Err())
 }

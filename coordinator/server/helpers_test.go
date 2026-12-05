@@ -7,8 +7,6 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -130,133 +128,44 @@ func (h *harness) dial(spec Spec, member, token string, joined bool, opts ...nat
 	}, opts...)...)
 }
 
-// member is one member's connection, which the tests drive in place of the
-// session client: it has bound the attempt's buckets and read Meta,
-// and, like the client, it follows the ended key and closes its connection
-// once the session has ended.
-type member struct {
+// wireMember uses the raw JetStream API to exercise server wire permissions
+// and limits. The sessiontest package exercises the production client.
+type wireMember struct {
 	id                         string
 	nc                         *nats.Conn
 	control, snapshot, library jetstream.KeyValue
-	// buckets holds the same buckets by name.
-	buckets map[string]jetstream.KeyValue
-	meta    session.Meta
-	uid     types.UID
-	done    chan struct{}
-	// err is how the session ended, set before done is closed.
-	err error
 }
 
-// connect connects one member of spec, and closes it when the test ends.
-func (h *harness) connect(spec Spec, i int) *member {
+func (h *harness) wireMember(spec Spec, i int) wireMember {
 	h.t.Helper()
+	nc, _ := h.raw(spec, i)
+	js, err := jetstream.New(nc)
+	require.NoError(h.t, err)
 	ctx := within(h.t)
-	m := &member{id: spec.Members[i].ID, uid: spec.UID, buckets: make(map[string]jetstream.KeyValue),
-		done: make(chan struct{})}
-	var err error
-	m.nc, err = h.dial(spec, m.id, agentToken, false)
+	uid := string(spec.UID)
+	control, err := js.KeyValue(ctx, session.ControlBucket(uid))
 	require.NoError(h.t, err)
-	h.t.Cleanup(m.nc.Close)
-	js, err := jetstream.New(m.nc)
+	snapshot, err := js.KeyValue(ctx, session.SnapshotBucket(uid))
 	require.NoError(h.t, err)
-	for _, bucket := range session.Buckets(string(spec.UID)) {
-		m.buckets[bucket], err = js.KeyValue(ctx, bucket)
-		require.NoError(h.t, err)
-	}
-	m.control = m.buckets[session.ControlBucket(string(spec.UID))]
-	m.snapshot = m.buckets[session.SnapshotBucket(string(spec.UID))]
-	m.library = m.buckets[session.LibraryBucket(string(spec.UID))]
-	entry, err := m.control.Get(ctx, session.KeyMeta)
+	library, err := js.KeyValue(ctx, session.LibraryBucket(uid))
 	require.NoError(h.t, err)
-	require.NoError(h.t, json.Unmarshal(entry.Value(), &m.meta))
-
-	// The watch lives until cancel; its channel closes once its subscription
-	// has, which closing the connection does too.
-	life, cancel := context.WithCancel(context.Background())
-	w, err := m.control.Watch(life, session.KeyEnded)
-	if err != nil {
-		cancel()
-		require.NoError(h.t, err)
-	}
-	stopped := make(chan struct{})
-	h.t.Cleanup(func() {
-		cancel()
-		<-stopped
-	})
-	go func() {
-		defer close(stopped)
-		for e := range w.Updates() {
-			if e != nil && e.Operation() == jetstream.KeyValuePut {
-				m.err = session.EndedError(e.Value())
-				close(m.done)
-				m.nc.Close()
-			}
-		}
-	}()
-	return m
+	return wireMember{id: spec.Members[i].ID, nc: nc, control: control, snapshot: snapshot, library: library}
 }
 
-// connectAll connects every member of spec.
-func (h *harness) connectAll(spec Spec) []*member {
-	members := make([]*member, len(spec.Members))
-	for i := range spec.Members {
-		members[i] = h.connect(spec, i)
+func (m wireMember) bucket(ns session.Namespace) jetstream.KeyValue {
+	if ns == session.NamespaceLibrary {
+		return m.library
 	}
-	return members
+	return m.snapshot
 }
 
-// Err returns nil until the member has seen its session end, and then how.
-func (m *member) Err() error {
-	select {
-	case <-m.done:
-		return m.err
-	default:
-		return nil
-	}
-}
-
-// bucket returns the bucket that holds a namespace, one of package session's.
-func (m *member) bucket(ns session.Namespace) jetstream.KeyValue {
-	bucket, err := ns.Bucket(string(m.uid))
-	if err != nil {
-		panic(err)
-	}
-	return m.buckets[bucket]
-}
-
-// insert creates key in a namespace.
-func (m *member) insert(ctx context.Context, ns session.Namespace, key string, value []byte) error {
+func (m wireMember) insert(ctx context.Context, ns session.Namespace, key string, value []byte) error {
 	_, err := m.bucket(ns).Create(ctx, string(ns)+"."+key, value)
 	return err
 }
 
-// arrive records the member's arrival at a barrier.
-func (m *member) arrive(ctx context.Context, barrier string) error {
+func (m wireMember) arrive(ctx context.Context, barrier string) error {
 	_, err := m.control.Put(ctx, session.BarrierKey(barrier, m.id), nil)
-	return err
-}
-
-// leave records the member's departure. Like the client's Leave, it succeeds
-// if the session closed: the last departure closes it, and the member's own
-// watch may see that, and close the connection, before the write's reply
-// arrives.
-func (m *member) leave(ctx context.Context) error {
-	_, err := m.control.Put(ctx, session.LeftKey(m.id), nil)
-	if err != nil && errors.Is(m.Err(), session.ErrClosed) {
-		return nil
-	}
-	return err
-}
-
-// fail ends the session with reason, unless it has ended. Like the client's
-// Fail, it succeeds if the session ended with reason: the member's own watch
-// may see the ended key, and close the connection, before the write's reply
-// arrives.
-func (m *member) fail(ctx context.Context, reason string) error {
-	_, err := m.control.Create(ctx, session.KeyEnded, []byte(reason))
-	if err != nil && errors.Is(m.Err(), &session.AbortError{Reason: reason}) {
-		return nil
-	}
 	return err
 }
 
@@ -301,18 +210,6 @@ func (h *harness) ended(spec Spec) (string, bool) {
 		return "", false
 	}
 	return string(entry.Value()), true
-}
-
-// awaitEnd waits until a member has seen its session end, and returns how.
-func awaitEnd(t *testing.T, m *member) error {
-	t.Helper()
-	select {
-	case <-m.done:
-		return m.err
-	case <-time.After(10 * time.Second):
-		t.Fatal("the session did not end")
-		return nil
-	}
 }
 
 // watchUntil watches key of kv, which may hold wildcards, the way a client's
