@@ -5,13 +5,15 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"reflect"
 	"sync"
-	"syscall"
+
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -20,15 +22,20 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -37,6 +44,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -53,8 +61,12 @@ type fakeRuntime struct {
 	containerIDByPod     string
 	resolvedContainerIDs []string
 	resolveContainerPID  int
+	resolveContainerPIDs map[string]int
+	terminateContainerFn func(context.Context, string) error
+	containerStateFn     func(context.Context, string) (runtimeapi.ContainerState, error)
 	// podUID is the Pod's UID on the node, as the runtime reports it.
-	podUID string
+	podUID   string
+	podUIDFn func(context.Context, string) (string, error)
 }
 
 var _ snapshotruntime.Runtime = (*fakeRuntime)(nil)
@@ -64,7 +76,11 @@ func (r *fakeRuntime) ResolveContainer(_ context.Context, id string) (int, *spec
 	defer r.mu.Unlock()
 	r.resolvedContainerIDs = append(r.resolvedContainerIDs, id)
 	if r.resolveContainerPID > 0 {
-		return r.resolveContainerPID, &specs.Spec{}, nil
+		pid := r.resolveContainerPID
+		if mapped, ok := r.resolveContainerPIDs[id]; ok {
+			pid = mapped
+		}
+		return pid, &specs.Spec{}, nil
 	}
 	return 0, nil, errors.New("not implemented")
 }
@@ -86,17 +102,28 @@ func (r *fakeRuntime) ResolveContainerImageID(_ context.Context, _ string) (stri
 	return "", errors.New("not implemented")
 }
 
-func (r *fakeRuntime) ResolveContainerPodUID(_ context.Context, _ string) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *fakeRuntime) ResolveContainerPodUID(ctx context.Context, id string) (string, error) {
+	if r.podUIDFn != nil {
+		return r.podUIDFn(ctx, id)
+	}
 	if r.podUID != "" {
 		return r.podUID, nil
 	}
-	return "", errors.New("not implemented")
+	return "restore-pod-uid", nil
 }
 
-func (r *fakeRuntime) TerminateContainer(_ context.Context, _ string) error {
-	return errors.New("not implemented")
+func (r *fakeRuntime) ContainerState(ctx context.Context, id string) (runtimeapi.ContainerState, error) {
+	if r.containerStateFn != nil {
+		return r.containerStateFn(ctx, id)
+	}
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
+}
+
+func (r *fakeRuntime) TerminateContainer(ctx context.Context, id string) error {
+	if r.terminateContainerFn != nil {
+		return r.terminateContainerFn(ctx, id)
+	}
+	return nil
 }
 
 func (r *fakeRuntime) ExecSync(context.Context, string, []string, time.Duration) ([]byte, []byte, error) {
@@ -142,7 +169,7 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		testr.New(t),
 	)
 	t.Cleanup(w.restoreQueue.ShutDown)
-	if w.checkpointFn == nil || w.restoreFn == nil || w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil || w.controlSentinelExistsFn == nil || w.sendSignalFn == nil || w.restoreQueue == nil {
+	if w.checkpointFn == nil || w.restoreFn == nil || w.writePodControlSentinelFn == nil || w.readPodControlSentinelFn == nil || w.executeCheckpointFn == nil || w.restoreQueue == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
 	if w.compareFn == nil {
@@ -182,15 +209,14 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		runtime:                   &fakeRuntime{},
 		injector:                  noopInjector{},
 		restoreFn:                 executor.Restore,
-		writeControlSentinelFn:    func(int, string, []byte) error { return nil },
-		writePodControlSentinelFn: func(string, string, string, []byte) error { return nil },
-		controlSentinelExistsFn:   func(int, string) (bool, error) { return false, nil },
-		sendSignalFn:              func(logr.Logger, int, syscall.Signal, string) error { return nil },
-		restoreQueue:              workqueue.NewTypedDelayingQueue[client.ObjectKey](),
-		compareFn:                 compat.Compare,
-		log:                       testr.New(t),
-		captureQueue:              newTestCaptureQueue(t),
-		stopCh:                    make(chan struct{}),
+		writePodControlSentinelFn: func(context.Context, string, string, string, []byte) error { return nil },
+		readPodControlSentinelFn:  func(string, string, string) ([]byte, error) { return nil, nil },
+
+		restoreQueue: workqueue.NewTypedDelayingQueue[client.ObjectKey](),
+		compareFn:    compat.Compare,
+		log:          testr.New(t),
+		captureQueue: newTestCaptureQueue(t),
+		stopCh:       make(chan struct{}),
 	}
 	// Set the clock and requeue as newDefaultController does.
 	w.nowFn = time.Now
@@ -359,7 +385,7 @@ func processQueuedRestorePod(t *testing.T, w *NodeController, pod *corev1.Pod) {
 	w.restoreQueue.Add(client.ObjectKeyFromObject(pod))
 	item, shutdown := w.restoreQueue.Get()
 	require.False(t, shutdown)
-	w.processRestoreQueueItem(context.Background(), item)
+	w.processRestoreQueueItem(context.Background(), context.WithoutCancel(context.Background()), item)
 }
 
 func restoredPodCondition(pod *corev1.Pod) *corev1.PodCondition {
@@ -473,7 +499,7 @@ func TestProcessRestoreQueueItemUsesCachedPod(t *testing.T) {
 	item, shutdown := w.restoreQueue.Get()
 	require.False(t, shutdown)
 
-	w.processRestoreQueueItem(context.Background(), item)
+	w.processRestoreQueueItem(context.Background(), context.WithoutCancel(context.Background()), item)
 
 	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"SnapshotPending"`)
 	assert.Zero(t, w.restoreQueue.Len())
@@ -502,6 +528,84 @@ func TestPreflightRestore(t *testing.T) {
 	assert.Equal(t, []podcontract.ContainerMapping{{Source: "main", Destination: "main"}}, plan.mappings)
 }
 
+func TestStandaloneRestoreRefusesGroupMembership(t *testing.T) {
+	for _, field := range []string{"PodSnapshot", "PodSnapshotContent"} {
+		t.Run(field, func(t *testing.T) {
+			pod := restorePod(map[string]string{
+				podcontract.RestoreFromAnnotation: "snapshot-a", podcontract.SkipCompatCheckAnnotation: "true",
+			})
+			snapshot, content := readySnapshotObjects()
+			membership := &snapshotv1alpha1.PodGroupSnapshotMembership{
+				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+				MemberID:       "leader",
+			}
+			if field == "PodSnapshot" {
+				snapshot.Spec.PodGroup = membership
+				// Membership can be refused even before the snapshot is Ready.
+				snapshot.Status = snapshotv1alpha1.PodSnapshotStatus{}
+			} else {
+				content.Spec.PodGroup = membership
+				content.Status = snapshotv1alpha1.PodSnapshotContentStatus{}
+			}
+			w := makeTestController(t, pod, snapshot, content)
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				t.Fatal("standalone restore must not execute for a group member")
+				return executor.RestoreResult{}, nil
+			}
+			require.Nil(t, w.podGroups)
+			require.True(t, w.skipCompatCheckRequested(pod))
+
+			assert.False(t, w.reconcileRestorePod(t.Context(), context.WithoutCancel(t.Context()), pod))
+			payload := string(lastPodStatusApply(t, w).GetPatch())
+			assert.Contains(t, payload, podcontract.RestoreReasonIncompatible)
+			assert.Contains(t, payload, "Member leader of PodGroupSnapshotContent captured-pair restores only with its group")
+		})
+	}
+}
+
+func TestStandaloneGroupMemberRefusalDoesNotReachAReplacementPod(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, _ := readySnapshotObjects()
+	snapshot.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
+		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+		MemberID:       "leader",
+	}
+	snapshot.Status = snapshotv1alpha1.PodSnapshotStatus{}
+	w := makeTestController(t, pod, snapshot)
+	clientset := w.clientset.(*fake.Clientset)
+	pods := clientset.CoreV1().Pods(pod.Namespace)
+	replacement := pod.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.Annotations = map[string]string{podcontract.RestoreFromGroupAnnotation: "another-snapshot"}
+	failReads(w, func(obj client.Object) error {
+		if _, reading := obj.(*snapshotv1alpha1.PodSnapshot); reading {
+			require.NoError(t, pods.Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+			_, err := pods.Create(t.Context(), replacement, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+		return nil
+	})
+	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		var patch corev1.Pod
+		require.NoError(t, json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch))
+		if patch.UID != "" && patch.UID != replacement.UID {
+			return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), pod.Name, errors.New("stale Pod UID"))
+		}
+		return false, nil, nil
+	})
+
+	assert.False(t, w.reconcileRestorePod(t.Context(), context.WithoutCancel(t.Context()), pod))
+
+	live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, replacement.UID, live.UID)
+	assert.Nil(t, findRestoredCondition(live), "the stale preflight must not report on the replacement")
+	assert.Empty(t, eventsForReason(clientset, podcontract.RestoreReasonIncompatible))
+}
+
 func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
 	pod := multiRestorePod()
 	snapshot, content := readySnapshotObjects()
@@ -515,20 +619,20 @@ func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 		started <- req.DestinationContainerName
 		<-release
-		if req.DestinationContainerName == "engine-0" {
-			return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
-		}
-		return executor.RestoreResult{PlaceholderHostPID: 101, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
-	sentinels := make(chan int, 2)
-	w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+	sentinels := make(chan string, 2)
+	w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, _ []byte) error {
+		assert.Equal(t, string(pod.UID), podUID)
 		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		sentinels <- pid
+		sentinels <- destination
 		return nil
 	}
 
 	done := make(chan bool, 1)
-	go func() { done <- w.reconcileRestorePod(context.Background(), pod) }()
+	go func() {
+		done <- w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
+	}()
 
 	seen := map[string]bool{}
 	for range 2 {
@@ -544,7 +648,7 @@ func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
 	close(release)
 	assert.False(t, <-done)
 
-	assert.ElementsMatch(t, []int{100, 101}, []int{<-sentinels, <-sentinels})
+	assert.ElementsMatch(t, []string{"engine-0", "engine-1"}, []string{<-sentinels, <-sentinels})
 	payload := string(lastPodStatusApply(t, w).GetPatch())
 	assert.Contains(t, payload, `"status":"True"`)
 	assert.Contains(t, payload, `"reason":"RestoreSucceeded"`)
@@ -586,10 +690,10 @@ func TestReconcileRestorePodReportsPartialSuccess(t *testing.T) {
 		if req.DestinationContainerName == "engine-1" {
 			return executor.RestoreResult{}, errors.New("restore failed")
 		}
-		return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	payload := string(lastPodStatusApply(t, w).GetPatch())
@@ -611,7 +715,7 @@ func TestReconcileRestorePodReportsAllDestinationsFailed(t *testing.T) {
 		return executor.RestoreResult{}, fmt.Errorf("%s restore failed", req.DestinationContainerName)
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	payload := string(lastPodStatusApply(t, w).GetPatch())
@@ -657,9 +761,16 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 	ctx, cancel := context.WithCancel(context.Background())
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 		assert.Equal(t, "engine-0", req.DestinationContainerName)
-		cancel()
-		return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
+	// The known destination has succeeded once publication is complete.
+	// End the pending destination's wait at that point.
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
+		assert.Equal(t, podcontract.RestoreCompleteFile, name)
+		cancel()
+		return nil
+	}
+	t.Cleanup(cancel)
 	plan := &restorePlan{
 		artifact: &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"},
 		mappings: []podcontract.ContainerMapping{
@@ -667,7 +778,7 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 			{Source: "main", Destination: "engine-1"},
 		},
 	}
-	requeue := w.restorePodContainers(ctx, pod, plan, "inference/restore-worker")
+	requeue := w.restorePodContainers(ctx, context.WithoutCancel(ctx), pod, plan, "inference/restore-worker")
 
 	assert.True(t, requeue)
 	payload := string(lastPodStatusApply(t, w).GetPatch())
@@ -807,7 +918,7 @@ func TestPreflightRestoreRejectsInvalidMappingBeforeExecution(t *testing.T) {
 		return executor.RestoreResult{}, nil
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	assert.Zero(t, restoreCalls)
@@ -925,7 +1036,7 @@ func TestReconcileRestorePodFailsWhenReadyArtifactIsMissing(t *testing.T) {
 		return executor.RestoreResult{}, nil
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	assert.Zero(t, restoreCalls)
@@ -1018,7 +1129,7 @@ func TestDeletingSnapshotDependencyFailsRestoreBeforeLaunch(t *testing.T) {
 		return executor.RestoreResult{}, nil
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	assert.Zero(t, restoreCalls)
@@ -1040,7 +1151,7 @@ func TestDeletingContentDependencyFailsRestoreBeforeLaunch(t *testing.T) {
 		return executor.RestoreResult{}, nil
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	assert.Zero(t, restoreCalls)
@@ -1068,7 +1179,7 @@ func TestReconcileRestorePodReportsPendingPreflightConditionAndEvent(t *testing.
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	w := makeTestController(t, pod)
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.True(t, requeue)
 	payload := string(lastPodStatusApply(t, w).GetPatch())
@@ -1295,7 +1406,7 @@ func TestReconcileRestorePodReportsInvalidBacklinkAsFailedCondition(t *testing.T
 	content.Spec.PodSnapshotRef.UID = "other-uid"
 	w := makeTestController(t, pod, snapshot, content)
 
-	w.reconcileRestorePod(context.Background(), pod)
+	w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	payload := string(lastPodStatusApply(t, w).GetPatch())
 	assert.Contains(t, payload, `"status":"False"`)
@@ -1403,7 +1514,7 @@ func TestReconcileRestorePodEmitsEventWhenStatusUpdateFails(t *testing.T) {
 		return true, nil, errors.New("status patch failed")
 	})
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.True(t, requeue)
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), "RestoreStatusUpdateFailed"))
@@ -1447,13 +1558,81 @@ func TestReconcileRestorePodRunsPreflightOnce(t *testing.T) {
 		}).
 		Build()
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
+	requeue := w.reconcileRestorePod(context.Background(), context.WithoutCancel(context.Background()), pod)
 
 	assert.False(t, requeue)
 	assert.Equal(t, 2, getCalls, "preflight should read PodSnapshot and PodSnapshotContent once")
+}
+
+func TestRestoreFinalizerPatchPreservesConcurrentChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		add      bool
+		replaced bool
+	}{
+		{name: "add", add: true},
+		{name: "remove"},
+		{name: "add after replacement", add: true, replaced: true},
+		{name: "remove after replacement", replaced: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+				Namespace: "inference", Name: "target", UID: "original", ResourceVersion: "1",
+			}}
+			if !tc.add {
+				pod.Finalizers = []string{restorePodFinalizer}
+			}
+			const other = "other.example.com/protect"
+			live := pod.DeepCopy()
+			live.ResourceVersion = "2"
+			live.Finalizers = append(live.Finalizers, other)
+			if tc.replaced {
+				live.UID = "replacement"
+			}
+			clientset := fake.NewClientset(live)
+			w := &NodeController{clientset: clientset}
+			var writes int
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				writes++
+				var patch corev1.Pod
+				if err := json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch); err != nil {
+					return true, nil, err
+				}
+				assert.Equal(t, pod.UID, patch.UID)
+				if writes == 1 {
+					assert.Equal(t, "1", patch.ResourceVersion)
+					return true, nil, apierrors.NewConflict(schema.GroupResource{Resource: "pods"},
+						pod.Name, errors.New("Pod changed"))
+				}
+				assert.Equal(t, "2", patch.ResourceVersion)
+				return false, nil, nil
+			})
+			if tc.add {
+				err := w.addRestoreFinalizer(t.Context(), pod)
+				if tc.replaced {
+					require.ErrorIs(t, err, targetstatus.ErrReplaced)
+				} else {
+					require.NoError(t, err)
+				}
+			} else {
+				require.NoError(t, w.removeRestoreFinalizer(t.Context(), pod))
+			}
+
+			got, err := clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.replaced {
+				assert.Equal(t, 1, writes, "the conflict must not be retried on a replacement Pod")
+				assert.Equal(t, live.Finalizers, got.Finalizers)
+				return
+			}
+			assert.Equal(t, 2, writes)
+			assert.Contains(t, got.Finalizers, other)
+			assert.Equal(t, tc.add, hasFinalizer(got, restorePodFinalizer))
+		})
+	}
 }
 
 func TestRestoreFinalizerIsNotAddedWhilePreflightIsPending(t *testing.T) {
@@ -1492,7 +1671,7 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 		live, getErr := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 		require.NoError(t, getErr)
 		assert.True(t, hasFinalizer(live, restorePodFinalizer))
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
 
 	processQueuedRestorePod(t, w, pod)
@@ -1519,19 +1698,27 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 	restoreCalls := 0
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		restoreCalls++
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
 	sentinelWritten := false
-	w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
-		assert.Equal(t, 4242, pid)
+	w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, _ []byte) error {
+		assert.Equal(t, string(pod.UID), podUID)
+		assert.Equal(t, "main", destination)
 		assert.Equal(t, podcontract.RestoreCompleteFile, name)
 		sentinelWritten = true
 		return nil
 	}
-	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
-		assert.Equal(t, 4242, pid)
+	w.readPodControlSentinelFn = func(podUID, destination, name string) ([]byte, error) {
+		assert.Equal(t, string(pod.UID), podUID)
+		assert.Equal(t, "main", destination)
+		if name == podcontract.RestoreFailedFile {
+			return nil, nil
+		}
 		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		return sentinelWritten, nil
+		if sentinelWritten {
+			return []byte("pid=1\n"), nil
+		}
+		return nil, nil
 	}
 	statusPatches := 0
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
@@ -1581,7 +1768,7 @@ func TestRestoreFinalizerRemovalRetriesWithoutReplayingRestore(t *testing.T) {
 	restoreCalls := 0
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		restoreCalls++
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+		return executor.RestoreResult{RestoredPID: 1}, nil
 	}
 	metadataPatches := 0
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
@@ -1618,6 +1805,7 @@ func TestApplyRestoredConditionUsesServerSideApply(t *testing.T) {
 	patch := lastPodStatusApply(t, w)
 	assert.Equal(t, ktypes.ApplyPatchType, patch.GetPatchType())
 	payload := string(patch.GetPatch())
+	assert.Contains(t, payload, `"uid":"`+string(pod.UID)+`"`)
 	assert.Contains(t, payload, `"type":"nvidia.com/Restored"`)
 	assert.Contains(t, payload, `"reason":"SnapshotPending"`)
 	assert.Contains(t, payload, `"message":"waiting"`)
@@ -1730,17 +1918,18 @@ func TestRunRestoreCleanupFailureStillCompletesRestore(t *testing.T) {
 	var request executor.RestoreRequest
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, got executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 		request = got
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, executor.NewRestoreCleanupError(errors.New("unmount checkpoint artifact: unmount failed"))
+		return executor.RestoreResult{RestoredPID: 77}, executor.NewRestoreCleanupError(errors.New("unmount checkpoint artifact: unmount failed"))
 	}
-	var sentinelPID int
 	var sentinelContents string
-	w.writeControlSentinelFn = func(pid int, _ string, contents []byte) error {
-		sentinelPID = pid
+	w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, contents []byte) error {
+		assert.Equal(t, string(pod.UID), podUID)
+		assert.Equal(t, "engine-0", destination)
+		assert.Equal(t, podcontract.RestoreCompleteFile, name)
 		sentinelContents = string(contents)
 		return nil
 	}
 
-	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "engine-0", "ctr-abc", time.Time{}, false)
+	err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "engine-0", "ctr-abc", time.Time{}, false)
 	require.NoError(t, err)
 	assert.Equal(t, "content-uid", request.ContentUID)
 	assert.Equal(t, "direct", request.PageBrokerRestoreMode)
@@ -1748,40 +1937,94 @@ func TestRunRestoreCleanupFailureStillCompletesRestore(t *testing.T) {
 	assert.Equal(t, w.config.Storage.BasePath, request.BasePath)
 	assert.Equal(t, "main", request.ArtifactContainerName)
 	assert.Equal(t, "engine-0", request.DestinationContainerName)
-	assert.Equal(t, 4242, sentinelPID)
 	assert.Equal(t, "pid=77\n", sentinelContents)
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), "RestoreCleanupFailed"))
 }
 
-func TestRunRestoreRetriesFullRestoreUntilFailureCleanupSucceeds(t *testing.T) {
+// TestStandaloneRestorePublishesWhenCleanupOutlivesTheDeadline ensures that
+// a cleanup error after a successful reconstruction cannot undo that restore.
+func TestStandaloneRestorePublishesWhenCleanupOutlivesTheDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+		w := makeTestController(t, pod)
+		w.config.Restore.TimeoutSeconds = 1
+		stopped := recordContainerStops(w, 0)
+		w.clientset.(*fake.Clientset).PrependReactor("create", "events", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+			event := action.(clientgotesting.CreateAction).GetObject().(*corev1.Event)
+			if event.Reason == restoreSourceSelectedReason {
+				<-time.After(2 * time.Second) // synctest advances the clock during the event write.
+			}
+			return false, nil, nil
+		})
+		w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, _ executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+			assert.NoError(t, ctx.Err(), "the source event must leave the executor its full budget")
+			<-ctx.Done()
+			assert.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+			return executor.RestoreResult{RestoredPID: 77}, executor.NewRestoreCleanupError(ctx.Err())
+		}
+		var marker string
+		w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, contents []byte) error {
+			assert.Equal(t, string(pod.UID), podUID)
+			assert.Equal(t, "engine-0", destination)
+			assert.Equal(t, podcontract.RestoreCompleteFile, name)
+			marker = string(contents)
+			return nil
+		}
+
+		plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a", NodeCache: true}}
+		err := w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, plan, "engine-0", testContainerID, time.Time{}, false)
+		require.NoError(t, err)
+		assert.Equal(t, "pid=77\n", marker)
+		assert.Empty(t, stopped(), "successful reconstruction must keep running")
+	})
+}
+
+func TestRunRestoreRetriesStoppingTheSameDestination(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+		w := makeTestController(t, pod)
+		w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+		artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+		restoreCalls := 0
+		w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+			restoreCalls++
+			return executor.RestoreResult{}, errors.New("criu restore failed")
+		}
+		stopCalls := 0
+		w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+			assert.Equal(t, testContainerID, id)
+			stopCalls++
+			if stopCalls == 1 {
+				return errors.New("placeholder still busy")
+			}
+			return nil
+		}
+
+		err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, true)
+		require.Error(t, err)
+		assert.Equal(t, 1, restoreCalls)
+
+		assert.Equal(t, 2, stopCalls, "the same container stop must retry within this pass")
+	})
+}
+
+// TestFailRestoreWithCheckPreservesTheRestoreError keeps both the original
+// restore failure and the identity failure that prevented cleanup.
+func TestFailRestoreWithCheckPreservesTheRestoreError(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	w := makeTestController(t, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
-	restoreCalls := 0
-	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-		restoreCalls++
-		return executor.RestoreResult{}, errors.New("criu restore failed")
-	}
-	signalCalls := 0
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
-		signalCalls++
-		if signalCalls == 1 {
-			return errors.New("placeholder still busy")
-		}
-		return nil
-	}
+	op := restoreOperation{controller: w, pod: pod, log: w.log}
+	restoreErr := errors.New("CRIU restore failed")
 
-	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, true)
-	require.Error(t, err)
-	assert.Equal(t, 1, restoreCalls)
-
-	err = w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
-	require.Error(t, err)
-	assert.Equal(t, 2, restoreCalls, "CRIU restore should retry when the previous cleanup did not finish")
+	err := op.failRestoreWithCheck(context.Background(), restoreErr, func() error {
+		return targetstatus.ErrContainerChanged
+	})
+	assert.ErrorIs(t, err, restoreErr)
+	assert.ErrorIs(t, err, targetstatus.ErrContainerChanged)
 }
 
-func TestRunRestoreFailureKillsPlaceholder(t *testing.T) {
+func TestRunRestoreFailureStopsPlaceholder(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	pod.Finalizers = []string{restorePodFinalizer}
 	w := makeTestController(t, pod)
@@ -1792,15 +2035,177 @@ func TestRunRestoreFailureKillsPlaceholder(t *testing.T) {
 		restoreCalls++
 		return executor.RestoreResult{}, errors.New("criu restore failed")
 	}
-	signalCalls := 0
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
-		signalCalls++
+	var calls []string
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
+		calls = append(calls, "write "+name)
 		return nil
 	}
-	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, true)
+	w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+		calls = append(calls, "stop "+id)
+		return nil
+	}
+	err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, true)
 	require.Error(t, err)
 	assert.Equal(t, 1, restoreCalls)
-	assert.Equal(t, 1, signalCalls)
+	assert.Equal(t, []string{"write " + podcontract.RestoreFailedFile, "stop " + testContainerID}, calls)
+}
+
+// TestRestorePublicationRefusesAnObservedReplacement exercises the final
+// destination check after the executor has reconstructed the workload.
+func TestRestorePublicationRefusesAnObservedReplacement(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242, podUID: "verified-host-uid"}
+	writes := 0
+	w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error { writes++; return nil }
+	w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, _ executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+		live := pod.DeepCopy()
+		live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+		if _, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+			return executor.RestoreResult{}, err
+		}
+		return executor.RestoreResult{RestoredPID: 77}, nil
+	}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+	err := w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
+
+	require.ErrorIs(t, err, targetstatus.ErrContainerChanged)
+	require.Zero(t, writes)
+}
+
+// TestStandaloneRestoreChecksTheRuntimeWhenKubeletLags covers the NRI fast
+// path when kubelet still reports the previous container as terminated.
+func TestStandaloneRestoreChecksTheRuntimeWhenKubeletLags(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		t.Run(fmt.Sprintf("original running: %t", running), func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.Status.ContainerStatuses[0].ContainerID = "containerd://previous"
+			pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+			w := makeTestController(t, pod)
+			w.startedRestoreContainers.Store(restoreContainerKey(pod.UID, "main"), testContainerID)
+			w.runtime.(*fakeRuntime).containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+				assert.Equal(t, testContainerID, id)
+				if running {
+					return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
+				}
+				return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+			}
+			w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+				assert.Equal(t, testContainerID, req.ContainerID)
+				return executor.RestoreResult{RestoredPID: 77}, nil
+			}
+			writes := 0
+			w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
+				assert.Equal(t, podcontract.RestoreCompleteFile, name)
+				writes++
+				return nil
+			}
+
+			plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}}
+			outcome := w.restoreDestination(t.Context(), context.WithoutCancel(t.Context()), pod, plan, "main", pod.Namespace+"/"+pod.Name, false)
+			if running {
+				require.Equal(t, restoreResultSucceeded, outcome.state, outcome.reason)
+				assert.Equal(t, 1, writes)
+			} else {
+				require.Equal(t, restoreResultFailed, outcome.state)
+				assert.Zero(t, writes)
+			}
+		})
+	}
+}
+
+// TestRestoreFailureUsesTheVerifiedContainerAndPodVolume checks cleanup
+// after a destination was replaced while the restore was running.
+func TestRestoreFailureUsesTheVerifiedContainerAndPodVolume(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242, podUID: "verified-host-uid"}
+	stopped := recordContainerStops(w, 0)
+	var markerPath string
+	w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, _ []byte) error {
+		markerPath = podUID + "/" + destination + "/" + name
+		return nil
+	}
+	restoreErr := errors.New("restore failed after replacement")
+	w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, _ executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+		live := pod.DeepCopy()
+		live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+		if _, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+			return executor.RestoreResult{}, err
+		}
+		return executor.RestoreResult{}, restoreErr
+	}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+	err := w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
+
+	require.ErrorIs(t, err, restoreErr)
+	require.Equal(t, "verified-host-uid/main/"+podcontract.RestoreFailedFile, markerPath)
+	require.Equal(t, []string{testContainerID}, stopped())
+}
+
+// TestRestorePublicationUsesTheNodeUIDAfterATransientLookupError checks
+// that a tenant Pod's API UID is never used as its publication path.
+func TestRestorePublicationUsesTheNodeUIDAfterATransientLookupError(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	calls := 0
+	w.runtime = &fakeRuntime{podUIDFn: func(ctx context.Context, id string) (string, error) {
+		assert.Equal(t, testContainerID, id)
+		_, bounded := ctx.Deadline()
+		assert.True(t, bounded)
+		calls++
+		if calls == 1 {
+			return "", status.Error(codes.Unavailable, "CRI read failed")
+		}
+		return "verified-host-uid", nil
+	}}
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		return executor.RestoreResult{RestoredPID: 77}, nil
+	}
+	var written []string
+	w.writePodControlSentinelFn = func(_ context.Context, uid, container, name string, _ []byte) error {
+		written = append(written, uid+"/"+container+"/"+name)
+		return nil
+	}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+	require.NoError(t, w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false))
+	require.Equal(t, 2, calls)
+	require.Equal(t, []string{"verified-host-uid/main/restore-complete"}, written)
+}
+
+// TestFailedCompletionWriteStopsTheOriginalDestination simulates a
+// replacement after publication has checked the destination.
+func TestFailedCompletionWriteStopsTheOriginalDestination(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{podUID: "verified-host-uid"}
+	stopped := recordContainerStops(w, 0)
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		return executor.RestoreResult{RestoredPID: 77}, nil
+	}
+	var writes []string
+	w.writePodControlSentinelFn = func(_ context.Context, uid, destination, name string, _ []byte) error {
+		writes = append(writes, uid+"/"+destination+"/"+name)
+		if name == podcontract.RestoreCompleteFile {
+			live := pod.DeepCopy()
+			live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+			if _, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(t.Context(), live, metav1.UpdateOptions{}); err != nil {
+				return err
+			}
+			return errors.New("completion write failed")
+		}
+		return nil
+	}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+	err := w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
+
+	require.ErrorContains(t, err, "completion write failed")
+	require.Equal(t, []string{"verified-host-uid/main/restore-complete", "verified-host-uid/main/restore-failed"}, writes)
+	require.Equal(t, []string{testContainerID}, stopped())
 }
 
 func TestRunRestoreWritesRestoredPIDToCompletionSentinel(t *testing.T) {
@@ -1808,16 +2213,17 @@ func TestRunRestoreWritesRestoredPIDToCompletionSentinel(t *testing.T) {
 	w := makeTestController(t, pod)
 	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
+		return executor.RestoreResult{RestoredPID: 77}, nil
 	}
 	written := map[string]string{}
-	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
-		assert.Equal(t, 4242, pid)
+	w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, contents []byte) error {
+		assert.Equal(t, string(pod.UID), podUID)
+		assert.Equal(t, "main", destination)
 		written[name] = string(contents)
 		return nil
 	}
 
-	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
+	err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{podcontract.RestoreCompleteFile: "pid=77\n"}, written)
 	parsed, err := podcontract.ParseRestoreComplete([]byte(written[podcontract.RestoreCompleteFile]))
@@ -1825,10 +2231,10 @@ func TestRunRestoreWritesRestoredPIDToCompletionSentinel(t *testing.T) {
 	assert.Equal(t, 77, parsed.PID)
 }
 
-// Every path that kills the placeholder first tries to leave restore-failed, so
-// a restarted container does not wait for a restore that will not come. The
-// marker is best effort: the kill happens even when it cannot be written.
-func TestRunRestoreMarksFailureBeforeKillingPlaceholder(t *testing.T) {
+// Every path that stops the placeholder first tries to leave restore-failed,
+// so a restarted container does not wait for a restore that will not come.
+// The agent still stops the placeholder if it cannot write the marker.
+func TestRunRestoreMarksFailureBeforeStoppingPlaceholder(t *testing.T) {
 	for name, tc := range map[string]struct {
 		restoreErr     error
 		failedWriteErr error
@@ -1858,25 +2264,25 @@ func TestRunRestoreMarksFailureBeforeKillingPlaceholder(t *testing.T) {
 				if tc.restoreErr != nil {
 					return executor.RestoreResult{}, tc.restoreErr
 				}
-				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
+				return executor.RestoreResult{RestoredPID: 77}, nil
 			}
 			var calls []string
-			w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
-				assert.Equal(t, 4242, pid)
+			w.writePodControlSentinelFn = func(_ context.Context, podUID, destination, name string, _ []byte) error {
+				assert.Equal(t, string(pod.UID), podUID)
+				assert.Equal(t, "main", destination)
 				calls = append(calls, "write "+name)
 				if name == podcontract.RestoreFailedFile {
 					return tc.failedWriteErr
 				}
 				return tc.completeErr
 			}
-			w.sendSignalFn = func(_ logr.Logger, pid int, sig syscall.Signal, _ string) error {
-				assert.Equal(t, 4242, pid)
-				assert.Equal(t, syscall.SIGKILL, sig)
+			w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+				assert.Equal(t, testContainerID, id)
 				calls = append(calls, "kill")
 				return nil
 			}
 
-			err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
+			err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
 			require.Error(t, err)
 			want := []string{"write " + podcontract.RestoreFailedFile, "kill"}
 			if tc.restoreErr == nil {
@@ -1904,27 +2310,23 @@ func TestRunRestoreIgnoresPlaceholderThatAlreadyExited(t *testing.T) {
 			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 			artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
 			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, tc.restoreErr
+				return executor.RestoreResult{RestoredPID: 77}, tc.restoreErr
 			}
-			w.writeControlSentinelFn = func(_ int, name string, _ []byte) error {
+			w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
 				if name == podcontract.RestoreCompleteFile {
 					return tc.completeErr
 				}
 				return nil
 			}
-			w.sendSignalFn = func(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
-				return fmt.Errorf("failed to signal PID %d: %w", pid, syscall.ESRCH)
-			}
 
-			err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
+			err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
 
 			require.EqualError(t, err, tc.want)
 		})
 	}
 }
 
-// When the container cannot be resolved, nothing can be killed, so the
-// restore-failed marker goes through the host path of the control volume.
+// Cleanup reaches the Pod's volume even when no process can be resolved.
 // kubelet names that path after the Pod's UID on the node, which in a vCluster
 // differs from the UID of the Pod the agent sees.
 func TestRunRestoreFailureMarksUnresolvedContainerThroughHostPath(t *testing.T) {
@@ -1944,25 +2346,49 @@ func TestRunRestoreFailureMarksUnresolvedContainerThroughHostPath(t *testing.T) 
 				return executor.RestoreResult{}, errors.New("criu restore failed")
 			}
 			var written []string
-			w.writePodControlSentinelFn = func(podUID, container, name string, _ []byte) error {
+			w.writePodControlSentinelFn = func(_ context.Context, podUID, container, name string, _ []byte) error {
 				written = append(written, podUID+"/"+container+"/"+name)
 				return nil
 			}
-			w.writeControlSentinelFn = func(int, string, []byte) error {
-				t.Error("no PID was resolved, so nothing may write through /host/proc")
-				return nil
-			}
-			w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
-				t.Error("no PID was resolved, so nothing may be killed")
-				return nil
-			}
+			stopped := recordContainerStops(w, 0)
 
-			err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
+			err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, false)
 
 			require.Error(t, err)
+			assert.Equal(t, []string{testContainerID}, stopped())
 			assert.Equal(t, []string{tc.want + "/main/" + podcontract.RestoreFailedFile}, written)
 		})
 	}
+}
+
+// TestRestoreFailureMarksPodWhenRuntimeUIDLookupFails covers a native Pod
+// whose exact container can be stopped even though the UID lookup failed.
+func TestRestoreFailureMarksPodWhenRuntimeUIDLookupFails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+		w := makeTestController(t, pod)
+		w.runtime.(*fakeRuntime).podUIDFn = func(context.Context, string) (string, error) {
+			return "", status.Error(codes.Unavailable, "CRI status unavailable")
+		}
+		var events []string
+		w.writePodControlSentinelFn = func(_ context.Context, uid, container, name string, _ []byte) error {
+			assert.Equal(t, string(pod.UID), uid)
+			assert.Equal(t, "main", container)
+			assert.Equal(t, podcontract.RestoreFailedFile, name)
+			events = append(events, "write")
+			return nil
+		}
+		w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
+			assert.Equal(t, testContainerID, id)
+			events = append(events, "stop")
+			return nil
+		}
+
+		op := &restoreOperation{controller: w, pod: pod, destination: "main", containerID: testContainerID, log: w.log}
+		restoreErr := errors.New("CRIU restore failed")
+		require.ErrorIs(t, op.failRestore(t.Context(), restoreErr), restoreErr)
+		assert.Equal(t, []string{"write", "stop"}, events)
+	})
 }
 
 func TestRestoreDestinations(t *testing.T) {
@@ -2009,28 +2435,215 @@ func TestRestoreDestinations(t *testing.T) {
 	})
 }
 
-func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T) {
-	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
-		Type:   corev1.PodConditionType(podcontract.RestoredCondition),
-		Status: corev1.ConditionFalse,
-		Reason: podcontract.RestoreReasonInProgress,
+func TestRestoreDestinationsForGroup(t *testing.T) {
+	pod := restorePod(map[string]string{
+		podcontract.RestoreFromGroupAnnotation:   "pair",
+		podcontract.RestoreGroupLabelsAnnotation: "replica",
+		podcontract.RestoreMemberLabelAnnotation: "member",
 	})
-	w := makeTestController(t, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
-		assert.Equal(t, 4242, pid)
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		return true, nil
-	}
-	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-		t.Fatal("restore executor must not be replayed after the completion sentinel exists")
-		return executor.RestoreResult{}, nil
-	}
-	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+	pod.Labels = map[string]string{"replica": "1", "member": "worker"}
+	t.Run("pod groups are disabled", func(t *testing.T) {
+		target := pod.DeepCopy()
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		w := makeTestController(t, target)
+		got, err := w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "pod groups are disabled on this agent")
+		assert.Empty(t, got)
 
-	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, true)
-	require.NoError(t, err)
+		got, err = w.RestoreDestinations(t.Context(), multiRestorePod())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"engine-0", "engine-1"}, got)
+	})
+
+	t.Run("explicit map before any claim or snapshot", func(t *testing.T) {
+		target := pod.DeepCopy()
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		w := makeTestController(t, target)
+		w.podGroups = &podGroups{}
+		got, err := w.RestoreDestinations(t.Context(), target)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"engine"}, got)
+
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine,main=copy"
+		_, err = w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "names 2 destinations")
+
+		delete(target.Labels, "member")
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		_, err = w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "invalid member ID")
+	})
+
+	t.Run("implicit map uses the binding for the member label", func(t *testing.T) {
+		_, content := readySnapshotObjects()
+		groupContent := &snapshotv1alpha1.PodGroupSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: "group-content", UID: "group-content-uid"},
+			Status: snapshotv1alpha1.PodGroupSnapshotContentStatus{
+				Members: []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+					ID: "worker", Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
+				}},
+			},
+		}
+		snapshot := &snapshotv1alpha1.PodGroupSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "pair", Namespace: pod.Namespace},
+			Status: snapshotv1alpha1.PodGroupSnapshotStatus{
+				BoundGroupContentRef: &snapshotv1alpha1.ObjectIdentity{Name: groupContent.Name, UID: groupContent.UID},
+			},
+		}
+		w := makeTestController(t, pod, snapshot, groupContent, content)
+		w.podGroups = &podGroups{}
+		got, err := w.RestoreDestinations(t.Context(), pod)
+		require.NoError(t, err)
+		assert.Equal(t, content.Spec.Source.PodRef.Containers, got)
+
+		snapshot.Status.BoundGroupContentRef.UID = "replaced"
+		require.NoError(t, w.client.Update(t.Context(), snapshot))
+		_, err = w.RestoreDestinations(t.Context(), pod)
+		require.ErrorContains(t, err, "not replaced")
+	})
+}
+
+func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T) {
+	for name, replaced := range map[string]bool{"original container": false, "replacement during the read": true} {
+		t.Run(name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+				Type:   corev1.PodConditionType(podcontract.RestoredCondition),
+				Status: corev1.ConditionFalse,
+				Reason: podcontract.RestoreReasonInProgress,
+			})
+			w := makeTestController(t, pod)
+			w.runtime = &fakeRuntime{podUID: "verified-host-uid"}
+			stopped := recordContainerStops(w, 0)
+			w.readPodControlSentinelFn = func(podUID, destination, name string) ([]byte, error) {
+				assert.Equal(t, "verified-host-uid", podUID)
+				assert.Equal(t, "main", destination)
+				if name == podcontract.RestoreFailedFile {
+					return nil, nil
+				}
+				assert.Equal(t, podcontract.RestoreCompleteFile, name)
+				if replaced {
+					live := pod.DeepCopy()
+					live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+					if _, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(t.Context(), live, metav1.UpdateOptions{}); err != nil {
+						return nil, err
+					}
+				}
+				return []byte("pid=77\n"), nil
+			}
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				t.Fatal("restore executor must not be replayed after the completion sentinel exists")
+				return executor.RestoreResult{}, nil
+			}
+			artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+			err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, true)
+			if replaced {
+				require.ErrorIs(t, err, targetstatus.ErrContainerChanged)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Empty(t, stopped())
+		})
+	}
+}
+
+// TestStandaloneRecoveryNeedsTheOriginalRuntimeContainer ensures kubelet's
+// stale status cannot authorize release from a retained Pod-wide marker.
+func TestStandaloneRecoveryNeedsTheOriginalRuntimeContainer(t *testing.T) {
+	for _, duringRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("vanished during marker read: %t", duringRead), func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+				Type: corev1.PodConditionType(podcontract.RestoredCondition), Status: corev1.ConditionFalse,
+				Reason: podcontract.RestoreReasonInProgress,
+			})
+			w := makeTestController(t, pod)
+			markerReads := 0
+			w.runtime.(*fakeRuntime).podUIDFn = func(context.Context, string) (string, error) {
+				if duringRead && markerReads == 0 {
+					return "host-uid", nil
+				}
+				return "", status.Error(codes.NotFound, "original container disappeared")
+			}
+			w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+				if name == podcontract.RestoreFailedFile {
+					return nil, nil
+				}
+				markerReads++
+				return []byte("pid=77\n"), nil
+			}
+			plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}}
+			err := w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, plan, "main", testContainerID, time.Time{}, true)
+			if duringRead {
+				assert.ErrorIs(t, err, targetstatus.ErrContainerChanged)
+				assert.Equal(t, 1, markerReads)
+			} else {
+				require.Equal(t, codes.NotFound, status.Code(err))
+				assert.Zero(t, markerReads)
+			}
+		})
+	}
+}
+
+// TestStandaloneRecoveryChecksTerminatedDestinationIdentity exercises stale
+// kubelet Running status against the current ID, even after that ID exited.
+func TestStandaloneRecoveryChecksTerminatedDestinationIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, reportedID string
+		state            runtimeapi.ContainerState
+		changed          bool
+	}{
+		{name: "the released container exited", reportedID: testContainerID, state: runtimeapi.ContainerState_CONTAINER_EXITED},
+		{name: "the replacement exited", reportedID: "replacement", state: runtimeapi.ContainerState_CONTAINER_EXITED, changed: true},
+		{name: "kubelet still reports the previous container", reportedID: "previous", state: runtimeapi.ContainerState_CONTAINER_RUNNING},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+				Type: corev1.PodConditionType(podcontract.RestoredCondition), Status: corev1.ConditionFalse,
+				Reason: podcontract.RestoreReasonInProgress,
+			})
+			live := pod.DeepCopy()
+			live.Status.ContainerStatuses[0].ContainerID = "containerd://" + tc.reportedID
+			live.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
+			// The destination can be terminated while the Pod is still running.
+			live.Spec.Containers = append(live.Spec.Containers, corev1.Container{Name: "sidecar"})
+			live.Status.ContainerStatuses = append(live.Status.ContainerStatuses, corev1.ContainerStatus{
+				Name: "sidecar", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			})
+			w := makeTestController(t, live)
+			rt := w.runtime.(*fakeRuntime)
+			rt.containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
+				return tc.state, nil
+			}
+			w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+				if name == podcontract.RestoreCompleteFile {
+					return []byte("pid=77\n"), nil
+				}
+				return nil, nil
+			}
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				t.Fatal("recovery must never replay CRIU after finding the release marker")
+				return executor.RestoreResult{}, nil
+			}
+			writes := 0
+			w.writePodControlSentinelFn = func(context.Context, string, string, string, []byte) error {
+				writes++
+				return nil
+			}
+			stopped := recordContainerStops(w, 0)
+			plan := &restorePlan{artifact: &restoreArtifact{SnapshotName: "snapshot-a"}}
+			err := w.runRestore(t.Context(), context.WithoutCancel(t.Context()), pod, plan, "main", testContainerID, time.Time{}, true)
+			if tc.changed {
+				require.ErrorIs(t, err, targetstatus.ErrContainerChanged)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Zero(t, writes)
+			assert.Empty(t, stopped())
+		})
+	}
 }
 
 func TestRestoreArtifactReady(t *testing.T) {
@@ -2044,3 +2657,5 @@ func TestRestoreArtifactReady(t *testing.T) {
 	_, err = w.restoreArtifactReady(testr.New(t), "inference/restore-worker", file)
 	require.Error(t, err)
 }
+
+const wantContainerOperationAttempts = 4

@@ -1,0 +1,109 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package executor
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/netip"
+
+	"github.com/go-logr/logr"
+
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
+)
+
+// admitCapture runs a capture's admission: the member publishes its Pod IP, its
+// Pod's UID and its captured container, reads every other member's, and passes
+// the admitted barrier, after which the attempt commits.
+func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string) error {
+	ip, err := netip.ParseAddr(podIP)
+	if err != nil {
+		return fmt.Errorf("the Pod's IP: %w", err)
+	}
+	if err := g.Admit(ctx, group.Admission{PodIP: ip, PodUID: podUID, Containers: []string{container}}); err != nil {
+		return err
+	}
+	return g.Barrier(ctx, group.Admitted)
+}
+
+// groupManifest records g's part in the capture, once it has been admitted.
+func groupManifest(g *group.Member) *types.PodGroupManifest {
+	ids := g.MemberIDs()
+	members := make([]types.PodGroupManifestMember, len(ids))
+	for rank, a := range g.Admissions() {
+		members[rank] = types.PodGroupManifestMember{ID: ids[rank], PodUID: a.PodUID, Containers: a.Containers, PodIP: a.PodIP}
+	}
+	return &types.PodGroupManifest{
+		Version:    types.PodGroupManifestVersion,
+		CaptureUID: g.Attempt(),
+		MemberID:   g.ID(),
+		Members:    members,
+	}
+}
+
+// admitRestore runs a restore's admission: the member checks that its artifact
+// is its own part of a group capture, publishes its new Pod IP and the capture
+// it restores, reads every other member's, and passes the admitted barrier,
+// after which the attempt commits.
+func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, captured *types.PodGroupManifest) error {
+	if err := checkGroupArtifact(captured, g.Rank(), len(g.MemberIDs())); err != nil {
+		return err
+	}
+	ip, err := netip.ParseAddr(targetPodIP)
+	if err != nil {
+		return fmt.Errorf("the restore Pod's IP: %w", err)
+	}
+	if err := g.Admit(ctx, group.Admission{PodIP: ip, CaptureID: captured.CaptureUID}); err != nil {
+		return err
+	}
+	return g.Barrier(ctx, group.Admitted)
+}
+
+// checkGroupArtifact validates the artifact at the member's rank. The
+// captured record and the restore identify their members by rank.
+func checkGroupArtifact(captured *types.PodGroupManifest, rank, members int) error {
+	switch {
+	case captured == nil:
+		return errors.New("the artifact was not captured as a member of a pod group")
+	case captured.Version != types.PodGroupManifestVersion:
+		return fmt.Errorf("the artifact's pod group section has version %d, and this agent restores version %d",
+			captured.Version, types.PodGroupManifestVersion)
+	case len(captured.Members) != members:
+		return fmt.Errorf("the capture had %d members, the restore has %d", len(captured.Members), members)
+	case captured.Rank() != rank:
+		return fmt.Errorf("the artifact is member %s at rank %d of its capture, expected rank %d",
+			captured.MemberID, captured.Rank(), rank)
+	}
+	return nil
+}
+
+// failGroupOnFailure is what a capture and a restore defer, with their named
+// error result, to fail g's attempt once they fail. A panic fails the attempt
+// too, and then goes on, or the other members would wait for this one until
+// the deadline. It does nothing for a Pod on its own, whose g is nil.
+func failGroupOnFailure(ctx context.Context, log logr.Logger, g *group.Member, retErr *error) {
+	if g == nil {
+		return
+	}
+	if r := recover(); r != nil {
+		g.FailAttempt(ctx, log)
+		panic(r)
+	}
+	if *retErr != nil {
+		g.FailAttempt(ctx, log)
+	}
+}
+
+// recordMemberStarted calls record, the caller's record that the member
+// started, once the attempt has committed. This member has changed nothing
+// yet, so a record that cannot be written leaves it as Snapshot found it, and
+// fails the attempt for the members that already started.
+func recordMemberStarted(ctx context.Context, record func(context.Context) error) error {
+	if record == nil {
+		return nil
+	}
+	return record(ctx)
+}

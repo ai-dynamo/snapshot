@@ -7,8 +7,8 @@ import (
 	"context"
 	"errors"
 	"os"
-	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -37,10 +37,13 @@ func recoveryController(reviveErr error) (*NodeController, *int, *[]int) {
 			revived = append(revived, pids...)
 			return reviveErr
 		},
-		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error {
+		runtime: &fakeRuntime{terminateContainerFn: func(_ context.Context, id string) error {
+			if id != "original-container" {
+				return errors.New("unexpected container ID: " + id)
+			}
 			kills++
 			return nil
-		},
+		}},
 	}
 	return w, &kills, &revived
 }
@@ -79,7 +82,7 @@ func TestReviveSourceRefusesWhatItCannotPutBack(t *testing.T) {
 func TestReviveSourceLeavesAReleasedTreeRunning(t *testing.T) {
 	w, kills, revived := recoveryController(nil)
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, os.Getpid(),
+	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, "original-container", os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}}, true)
 
 	assert.Equal(t, 0, *kills, "a workload that was put back must not be killed")
@@ -88,10 +91,10 @@ func TestReviveSourceLeavesAReleasedTreeRunning(t *testing.T) {
 
 // The kill is the fallback, not the default: it fires exactly when revival
 // could not put the workload back.
-func TestRecoverSourceKillsOnlyWhatCannotBeRevived(t *testing.T) {
+func TestRecoverSourceStopsOnlyWhatCannotBeRevived(t *testing.T) {
 	w, kills, _ := recoveryController(errors.New("process is failed"))
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, os.Getpid(),
+	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, "original-container", os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}}, true)
 
 	assert.Equal(t, 1, *kills, "a source that cannot be revived must not be left hanging")
@@ -116,7 +119,7 @@ func TestRecoverSourceSurvivesACancelledCapture(t *testing.T) {
 	captureCtx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	w.recoverSourceAfterFailedDump(captureCtx, logr.Discard(), nil, os.Getpid(),
+	w.recoverSourceAfterFailedDump(captureCtx, logr.Discard(), nil, "original-container", os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}}, true)
 
 	assert.Equal(t, []int{4242}, *revived, "a dead capture context must not skip the revival")
@@ -129,7 +132,7 @@ func TestRecoverSourceSurvivesACancelledCapture(t *testing.T) {
 func TestReviveSourceRefusesATreeWhoseMappingsWereRemoved(t *testing.T) {
 	w, kills, revived := recoveryController(nil)
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, os.Getpid(),
+	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, "original-container", os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}, CuInterposePrepared: true}, true)
 
 	assert.Equal(t, 1, *kills, "a tree with removed mappings must not be left running")
@@ -141,7 +144,7 @@ func TestReviveSourceRefusesATreeWhoseMappingsWereRemoved(t *testing.T) {
 func TestRecoverSourceEndsASourceNothingWillRetry(t *testing.T) {
 	w, kills, revived := recoveryController(nil)
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, os.Getpid(),
+	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, "original-container", os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}}, false)
 
 	assert.Equal(t, 1, *kills, "a source with no attempt to come must be ended")
@@ -153,7 +156,7 @@ func TestRecoverSourceEndsASourceNothingWillRetry(t *testing.T) {
 func TestReviveSourceRefusesACustomStorageCapture(t *testing.T) {
 	w, kills, revived := recoveryController(nil)
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, os.Getpid(),
+	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, "original-container", os.Getpid(),
 		executor.SuspendedSource{GPUPIDs: []int{4242}, CustomStorageUsed: true}, true)
 
 	assert.Equal(t, 1, *kills)
@@ -163,17 +166,19 @@ func TestReviveSourceRefusesACustomStorageCapture(t *testing.T) {
 // A kill that failed leaves the workload suspended. Saying it was terminated
 // would make the only thing its owner can see contradict the node.
 func TestRecoverSourceDoesNotClaimATerminationThatFailed(t *testing.T) {
-	w, _, _ := recoveryController(nil)
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
-		return errors.New("operation not permitted")
-	}
-	pod := makeSourcePod()
-	w.clientset = k8sfake.NewClientset()
+	synctest.Test(t, func(t *testing.T) {
+		w, _, _ := recoveryController(nil)
+		w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error {
+			return errors.New("operation not permitted")
+		}
+		pod := makeSourcePod()
+		w.clientset = k8sfake.NewClientset()
 
-	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), pod, os.Getpid(),
-		executor.SuspendedSource{GPUPIDs: []int{4242}}, false)
+		w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), pod, "original-container", os.Getpid(),
+			executor.SuspendedSource{GPUPIDs: []int{4242}}, false)
 
-	assert.True(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminationFailed),
-		"a failed kill must not be reported as a termination")
-	assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminated))
+		assert.True(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminationFailed),
+			"a failed kill must not be reported as a termination")
+		assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), reasonSourcePodTerminated))
+	})
 }

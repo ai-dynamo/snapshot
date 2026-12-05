@@ -7,6 +7,9 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // kubeletPodUIDLabel is set by kubelet on every container it creates. It
@@ -29,4 +32,24 @@ func resolveContainerPodUID(ctx context.Context, svc containerStatusService, con
 		return "", fmt.Errorf("container %s has no %s label", containerID, kubeletPodUIDLabel)
 	}
 	return uid, nil
+}
+
+// ResolveContainerPodUIDWithRetry retries every error within the retry budget
+// except NotFound. It returns NotFound immediately for the caller to handle.
+func ResolveContainerPodUIDWithRetry(ctx context.Context, rt Runtime, id string) (string, error) {
+	var uid string
+	var missing error
+	err := RetryContainerOperation(ctx, func(ctx context.Context) error {
+		var err error
+		uid, err = rt.ResolveContainerPodUID(ctx, id)
+		if status.Code(err) == codes.NotFound {
+			missing = err
+			return nil
+		}
+		return err
+	})
+	if err != nil {
+		return "", fmt.Errorf("resolve the node Pod UID for container %q: %w", id, err)
+	}
+	return uid, missing
 }

@@ -33,6 +33,50 @@ kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=
 Add the volume to the restore Pod at the same `mountPath`. The volume's
 backing store can differ; only the path inside the container has to match.
 
+## A Group Restore Pod Stays at `GroupPending`
+
+Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
+group and member labels that its declaration names. Once the operator creates
+a `PodGroupRestore`, its `Formed` condition says what the group is waiting for.
+
+```bash
+kubectl get podgrouprestore <name> -n <ns> -o jsonpath='{.status.conditions}'
+```
+
+A formed group can still wait for the operator to pin its destinations.
+Check the attempt's `status.members[].nodeName`, which is empty until the
+operator pins the member. The Pod's `nvidia.com/Restored` condition reports
+this wait as “Waiting for PodGroupRestore … to pin this Pod”.
+
+## A Group Restore Pod Fails Before It Restores
+
+A target of a `PodGroupRestore` can fail before the restore commits. The
+reason is in the Pod's `nvidia.com/GroupRestoreFailed` condition, or in the
+message of `nvidia.com/Restored` for a reason of the member's own:
+
+| Reason | Cause | What to do |
+| --- | --- | --- |
+| `PodIPChanged` | The Pod, its destination container, or its IP is not the one the operator pinned, for example after a container restart | Retire the replica and create new restore Pods |
+| `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
+| `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
+
+The agent ends the failed attempt's claimed destinations that have yet to
+be released. Retire the whole replica before retrying, including any
+released members that are still running.
+
+## A Group Restore Pod Fails After the Agent Restarted
+
+Check the `nvidia.com/Restored` message. If the agent restarted before it
+wrote `restore-complete`, the restore may have run partway. The agent fails the
+member without restoring into the Pod again. If the marker is present, the
+message can identify a failure in the member's own post-restore action.
+Retire the replica and create new restore Pods. The operator creates the next
+attempt.
+
+A standalone restore of a group member is refused before CRIU with
+`RestoreIncompatible`. The `nvidia.com/Restored` message identifies the group
+content and member. Restore it with its group.
+
 ## Restore Fails at a Step
 
 ### resolving checkpoint artifact
@@ -70,12 +114,13 @@ Re-take the checkpoint with the agent version that will restore it.
 The artifact's content UID and container name must match what the restore
 annotation asked for, and a GPU checkpoint taken through PageBroker
 CustomStorage can only be restored on a node whose agent has CustomStorage
-available.
+available. A checkpoint of a pod group's member restores only with its group.
 
 **Likely causes:**
 
 - The restore mapping names a container that was not the one checkpointed
 - The restore pod landed on a node without CustomStorage support
+- The checkpoint was captured as a member of a pod group, and the restore pod restores it on its own
 
 Check the container mapping on the restore pod against the `PodSnapshot`, and
 the node's agent configuration.
@@ -114,6 +159,23 @@ kubectl describe pod <restore-pod> -n <ns>
 kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 ```
 
+### building GPU context
+
+The agent builds the mapping PageBroker uses to place checkpointed GPU memory
+on the placeholder's GPUs.
+
+**Likely causes:**
+
+- The placeholder has no visible GPUs
+- The device mapping recorded at checkpoint does not match the devices allocated now
+
+Check `NVIDIA_VISIBLE_DEVICES` and the GPU resource request on the restore pod.
+
+A checkpoint reports the same step when the agent builds the context from the
+source container's CUDA processes and GPUs. Check that the source pod still
+holds its GPU allocation and that its CUDA processes are running; a process
+that exited between the checkpoint request and the dump leaves nothing to map.
+
 ### admitting the pod group
 
 For a member of a pod group, the agent checks that the checkpoint is the
@@ -131,22 +193,22 @@ gave, such as `Refused` or `MemberFailed`.
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 
-### building GPU context
+### recording that the member started
 
-The agent builds the mapping PageBroker uses to place checkpointed GPU memory
-on the placeholder's GPUs.
+Once every member of a pod group has accepted, the attempt commits, and the
+agent sets the `nvidia.com/RestoreStarted` condition on the restore Pod before
+it restores anything. If it cannot, the member fails the attempt with
+`MemberFailed`. Other members that had already started fail with it.
 
 **Likely causes:**
 
-- The placeholder has no visible GPUs
-- The device mapping recorded at checkpoint does not match the devices allocated now
+- The API server was unreachable or refused the status write
+- The restore Pod was deleted or replaced after the operator pinned it
+- The agent could not query the container runtime to verify the destination after admission
 
-Check `NVIDIA_VISIBLE_DEVICES` and the GPU resource request on the restore pod.
-
-A checkpoint reports the same step when the agent builds the context from the
-source container's CUDA processes and GPUs. Check that the source pod still
-holds its GPU allocation and that its CUDA processes are running; a process
-that exited between the checkpoint request and the dump leaves nothing to map.
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions}'
+```
 
 ### mounting agent bundle into placeholder
 

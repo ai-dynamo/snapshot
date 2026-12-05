@@ -4,71 +4,18 @@
 package runtime
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
-
-// WriteControlSentinel writes a sentinel file into the workload container's
-// snapshot-control volume at SnapshotControlMountPath/<name>, accessed through
-// the agent's /host/proc/<pid>/root view of the container's mount namespace.
-//
-// hostPID must be a PID inside the container's mount namespace (the container
-// task PID is the canonical choice). The sentinel is observed by the workload
-// via inotify on the control directory; it replaces the SIGUSR1/SIGCONT
-// agent-to-workload signals that previously required the workload to run as
-// PID 1.
-//
-// It writes through a handle on the control directory
-// (openContainerControlDir), with WriteFileInDir.
-func WriteControlSentinel(hostPID int, name string, contents []byte) error {
-	return writeControlSentinel(HostProcPath, hostPID, name, contents)
-}
-
-func writeControlSentinel(procRoot string, hostPID int, name string, contents []byte) error {
-	dir, err := openContainerControlDir(procRoot, hostPID)
-	if err != nil {
-		return fmt.Errorf("control sentinel %q: %w", name, err)
-	}
-	defer dir.Close()
-	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
-		_, err := w.Write(contents)
-		return err
-	})
-}
-
-// openContainerControlDir opens the snapshot-control directory of the
-// container that hostPID runs in, through procRoot/<pid>/root, resolving the
-// path inside the container's root (RESOLVE_IN_ROOT).
-func openContainerControlDir(procRoot string, hostPID int) (*os.File, error) {
-	if hostPID <= 0 {
-		return nil, fmt.Errorf("invalid host PID %d", hostPID)
-	}
-	rootPath := filepath.Join(procRoot, strconv.Itoa(hostPID), "root")
-	rootFD, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
-	}
-	defer unix.Close(rootFD)
-	rel := strings.TrimPrefix(podcontract.SnapshotControlMountPath, "/")
-	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
-		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("open %s in container root %s: %w", podcontract.SnapshotControlMountPath, rootPath, err)
-	}
-	return os.NewFile(uintptr(fd), filepath.Join(rootPath, rel)), nil
-}
 
 // KubeletPodsDir is kubelet's per-Pod directory, seen through the node's root
 // filesystem: the agent runs with hostPID, so /host/proc/1 is the node's init.
@@ -126,7 +73,11 @@ func openPodControlDir(podsDir, podUID, containerName string) (*os.File, error) 
 // WriteFileInDir writes name in dir: write fills a new file under a random
 // name, which is then renamed over name. Readers never see a partial file, and
 // the rename replaces whatever name was, without following it.
-func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) (retErr error) {
+func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) error {
+	return writeFileInDir(context.Background(), dir, name, perm, write)
+}
+
+func writeFileInDir(ctx context.Context, dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) (retErr error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
 		return fmt.Errorf("invalid file name %q", name)
 	}
@@ -162,6 +113,9 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
 		return fmt.Errorf("rename %s to %s in %s: %w", tmp, name, dir.Name(), err)
 	}
@@ -169,47 +123,60 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 }
 
 // WritePodControlSentinel writes a sentinel into OpenPodControlDir.
-func WritePodControlSentinel(podUID, containerName, name string, contents []byte) error {
+func WritePodControlSentinel(ctx context.Context, podUID, containerName, name string, contents []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	dir, err := OpenPodControlDir(podUID, containerName)
 	if err != nil {
 		return err
 	}
 	defer dir.Close()
-	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
+	return writeFileInDir(ctx, dir, name, 0o644, func(w io.Writer) error {
 		_, err := w.Write(contents)
 		return err
 	})
 }
 
-// ControlSentinelExists reports whether a sentinel exists in the workload
-// container's snapshot-control volume. It returns an error when the container's
-// control mount cannot be inspected, so callers do not mistake an inaccessible
-// volume for a missing sentinel. Only a regular file counts; anything else
-// under the name is an error.
-func ControlSentinelExists(hostPID int, name string) (bool, error) {
-	return controlSentinelExists(HostProcPath, hostPID, name)
-}
-
-func controlSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
-	if name == "" || name != filepath.Base(name) || name == ".." {
-		return false, fmt.Errorf("invalid control sentinel name %q", name)
-	}
-	dir, err := openContainerControlDir(procRoot, hostPID)
+// ReadPodControlSentinel reads a marker from kubelet's per-Pod control volume.
+func ReadPodControlSentinel(podUID, containerName, name string) ([]byte, error) {
+	dir, err := OpenPodControlDir(podUID, containerName)
 	if err != nil {
-		return false, fmt.Errorf("control sentinel %q: %w", name, err)
+		return nil, err
 	}
 	defer dir.Close()
-	var st unix.Stat_t
-	if err := unix.Fstatat(int(dir.Fd()), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-		if errors.Is(err, unix.ENOENT) {
-			return false, nil
-		}
-		return false, fmt.Errorf("stat control sentinel %s in %s: %w", name, dir.Name(), err)
+	return readSentinelInDir(dir, name)
+}
+
+func readSentinelInDir(dir *os.File, name string) ([]byte, error) {
+	if name == "" || name != filepath.Base(name) || name == ".." {
+		return nil, fmt.Errorf("invalid control sentinel name %q", name)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, fmt.Errorf("control sentinel %s in %s is not a regular file", name, dir.Name())
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
 	}
-	return true, nil
+	if err != nil {
+		return nil, fmt.Errorf("open control sentinel %s in %s: %w", name, dir.Name(), err)
+	}
+	file := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("control sentinel %s is not a regular file", file.Name())
+	}
+	const maxSize = 4096
+	data, err := io.ReadAll(io.LimitReader(file, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSize {
+		return nil, fmt.Errorf("control sentinel %s exceeds %d bytes", file.Name(), maxSize)
+	}
+	return data, nil
 }
 
 // RemoveControlSentinel removes a sentinel from the snapshot-control mount at

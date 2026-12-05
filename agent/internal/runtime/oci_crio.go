@@ -39,6 +39,14 @@ func (r *CRIORuntime) ResolveContainerPodUID(ctx context.Context, containerID st
 	return resolveContainerPodUID(ctx, r.svc, containerID)
 }
 
+func (r *CRIORuntime) ContainerState(ctx context.Context, containerID string) (runtimeapi.ContainerState, error) {
+	id, err := containerIDForRuntime(containerID, "cri-o://", "crio://")
+	if err != nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, err
+	}
+	return readContainerState(ctx, r.svc, id)
+}
+
 func (r *CRIORuntime) TerminateContainer(ctx context.Context, containerID string) error {
 	id, err := containerIDForRuntime(containerID, "cri-o://", "crio://")
 	if err != nil {

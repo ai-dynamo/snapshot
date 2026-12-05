@@ -213,11 +213,18 @@ func dropsArgs(nriVersion string) bool {
 // retries it: running the image's own command instead would start the
 // workload from scratch in a container the agent is about to restore into.
 func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	if _, ok := pod.GetAnnotations()[podcontract.RestoreFromAnnotation]; !ok {
+	annotations := pod.GetAnnotations()
+	_, standalone := annotations[podcontract.RestoreFromAnnotation]
+	_, group := annotations[podcontract.RestoreFromGroupAnnotation]
+	_, claimed := annotations[podcontract.RestoreGroupUIDAnnotation]
+	if !standalone && !group && !claimed {
 		return nil, nil, nil
 	}
 	if p.hostNamespace != "" && pod.GetNamespace() != p.hostNamespace {
 		return nil, nil, nil
+	}
+	if claimed && !group {
+		return nil, nil, fmt.Errorf("snapshot: a claimed Pod must declare %s", podcontract.RestoreFromGroupAnnotation)
 	}
 	namespace, name, uid := podIdentity(pod)
 	log := p.log.WithValues("pod", namespace+"/"+name, "container", ctr.GetName())
@@ -225,10 +232,8 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *
 	lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	destinations, err := p.restorer.RestoreDestinations(lookupCtx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name:        name,
-		Namespace:   namespace,
-		UID:         ktypes.UID(uid),
-		Annotations: pod.GetAnnotations(),
+		Name: name, Namespace: namespace, UID: ktypes.UID(uid),
+		Annotations: annotations, Labels: pod.GetLabels(),
 	}})
 	if err != nil {
 		log.Error(err, "Cannot resolve restore destinations")

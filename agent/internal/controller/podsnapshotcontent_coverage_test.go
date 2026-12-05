@@ -5,7 +5,9 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"syscall"
 	"testing"
 	"time"
@@ -42,7 +44,7 @@ func makeNodeControllerWithInterceptor(t *testing.T, fc *fakeCheckpointer, funcs
 		runtime:      &fakeRuntime{},
 		log:          logr.Discard(),
 		captureQueue: newTestCaptureQueue(t),
-		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
+
 		hostProcPath: "/proc",
 	}
 	// Set the clock and requeue as newDefaultController does.
@@ -183,6 +185,42 @@ func TestRemoveCaptureEligibleLabel_PatchErrorLeavesLabel(t *testing.T) {
 	w.removeCaptureEligibleLabel(context.Background(), pod)
 	_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]
 	assert.True(t, labeled)
+}
+
+func TestRemoveCaptureEligibleLabelLeavesAReplacementAlone(t *testing.T) {
+	pod := makeSourcePod()
+	pod.UID = "checked-source"
+	patches := 0
+	funcs := interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			body, err := patch.Data(obj)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":"checked-source","labels":{"%s":null}}}`,
+				snapshotv1alpha1.CaptureEligibleLabel), string(body))
+			// Replace the checked Pod after the read and before applying the patch.
+			replacement := pod.DeepCopy()
+			replacement.UID = "replacement-source"
+			replacement.ResourceVersion = ""
+			replacement.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+			require.NoError(t, c.Delete(ctx, pod))
+			require.NoError(t, c.Create(ctx, replacement))
+			var metadata metav1.PartialObjectMetadata
+			require.NoError(t, json.Unmarshal(body, &metadata))
+			if metadata.UID != "" && metadata.UID != replacement.UID {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod.Name, errors.New("UID changed"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, pod)
+
+	w.leaveSourceAsFound(t.Context(), pod)
+
+	require.Equal(t, 1, patches)
+	replacement := getPod(t, w, pod.Namespace, pod.Name)
+	assert.Equal(t, "replacement-source", string(replacement.UID))
+	assert.Equal(t, "true", replacement.Labels[snapshotv1alpha1.CaptureEligibleLabel])
 }
 
 func TestSetSnapshotContentSucceeded_StatusPatchErrorReturnsError(t *testing.T) {

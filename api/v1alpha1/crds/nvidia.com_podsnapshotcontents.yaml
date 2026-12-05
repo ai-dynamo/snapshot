@@ -552,6 +552,13 @@ spec:
                         type: string
                     type: object
                 type: object
+              startedContainerID:
+                description: |-
+                  StartedContainerID is the runtime ID of the container that the pod group
+                  member started to checkpoint, as reported in the source Pod status.
+                  The agent writes it with Started and uses it to recover an interruption.
+                maxLength: 1024
+                type: string
               storage:
                 description: |-
                   Storage records confirmed per-container publications. Existing filesystem
@@ -599,6 +606,10 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
+        - message: status.startedContainerID is write-once
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.startedContainerID) ||
+            (has(self.status) && has(self.status.startedContainerID) && self.status.startedContainerID
+            == oldSelf.status.startedContainerID)'
         - message: publication descriptors require a storage binding
           rule: '!has(self.status) || !has(self.status.storage) || has(self.spec.storage)'
         - message: publication descriptors must name checkpointed containers

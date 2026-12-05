@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"time"
 
@@ -79,10 +78,10 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 		if h.restoreAdds != "" {
 			h.addFile(h.restoreAdds) // the rootfs diff brought it back
 		}
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
+		return executor.RestoreResult{RestoredPID: 77}, nil
 	}
-	w.writeControlSentinelFn = func(_ int, name string, _ []byte) error { h.record("sentinel " + name); return nil }
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error { h.record("kill"); return nil }
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error { h.record("sentinel " + name); return nil }
+	w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error { h.record("kill"); return nil }
 	w.hookExec = h
 	w.hookHTTP = &http.Client{Transport: h}
 	w.postRestoreWaitFn = func(ctx context.Context, period time.Duration) error {
@@ -110,7 +109,7 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 // moved under the harness's root, and reports a non-zero exit the way
 // cri-client does. The no-op that finds the shell always succeeds.
 func (h *postRestoreHarness) ExecSync(ctx context.Context, containerID string, cmd []string, _ time.Duration) ([]byte, []byte, error) {
-	require.Equal(h.t, "ctr-abc", containerID, "file actions run in the destination container")
+	require.Equal(h.t, testContainerID, containerID, "file actions run in the destination container")
 	if cmd[len(cmd)-1] == "exit 0" {
 		return nil, nil, nil
 	}
@@ -174,7 +173,7 @@ func (h *postRestoreHarness) record(event string) {
 }
 
 func (h *postRestoreHarness) run(recovering bool) error {
-	return h.w.runRestore(context.Background(), h.pod, h.plan, "main", "ctr-abc", time.Now(), recovering)
+	return h.w.runRestore(context.Background(), context.WithoutCancel(context.Background()), h.pod, h.plan, "main", testContainerID, time.Now(), recovering)
 }
 
 func (h *postRestoreHarness) recordedEvents() []string {
@@ -215,7 +214,55 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.controlSentinelExistsFn = func(int, string) (bool, error) { return true, nil }
+	h.w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+		if name == podcontract.RestoreCompleteFile {
+			return []byte("pid=77\n"), nil
+		}
+		return nil, nil
+	}
+}
+
+// TestStandaloneRecoveryKeepsRecordedFailure verifies the terminal status
+// and side effects when a previous agent recorded a failed restore.
+func TestStandaloneRecoveryKeepsRecordedFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		complete bool
+		readErr  error
+		want     string
+	}{
+		{name: "both markers", complete: true, want: podcontract.RestoreReasonFailed},
+		{name: "failure marker alone", want: podcontract.RestoreReasonFailed},
+		{name: "failure marker unreadable", complete: true, readErr: errors.New("control volume unavailable"),
+			want: podcontract.RestoreReasonInProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPostRestoreHarness(t, httpPostRestoreSpec())
+			recoveringPod(h)
+			h.plan.mappings = []podcontract.ContainerMapping{{Source: "main", Destination: "main"}}
+			h.w.readPodControlSentinelFn = func(_, _, marker string) ([]byte, error) {
+				switch marker {
+				case podcontract.RestoreFailedFile:
+					if tc.readErr != nil {
+						return nil, tc.readErr
+					}
+					return []byte("post-restore action failed"), nil
+				case podcontract.RestoreCompleteFile:
+					if tc.complete {
+						return []byte("pid=77\n"), nil
+					}
+				}
+				return nil, nil
+			}
+
+			requeue := h.w.restorePodContainers(t.Context(), context.WithoutCancel(t.Context()),
+				h.pod, h.plan, h.pod.Namespace+"/"+h.pod.Name)
+			assert.Contains(t, string(lastPodStatusApply(t, h.w).GetPatch()), fmt.Sprintf(`"reason":%q`, tc.want))
+			assert.Equal(t, tc.want == podcontract.RestoreReasonInProgress, requeue)
+			assert.Zero(t, h.restores, "the executor must not replay CRIU")
+			assert.Empty(t, h.recordedEvents(), "no POST, marker write or container stop")
+		})
+	}
 }
 
 func TestPostRestoreAction(t *testing.T) {
@@ -444,7 +491,7 @@ func TestPostRestoreLeftForTheNextAgentWhenTheAgentStops(t *testing.T) {
 				return waitCtx.Err()
 			}
 
-			err := h.w.runRestore(ctx, h.pod, h.plan, "main", "ctr-abc", time.Now(), recovering)
+			err := h.w.runRestore(ctx, context.WithoutCancel(ctx), h.pod, h.plan, "main", testContainerID, time.Now(), recovering)
 
 			require.ErrorIs(t, err, errRestoreInterrupted)
 			events := h.recordedEvents()

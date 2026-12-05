@@ -31,7 +31,9 @@ import (
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	snapshottypes "github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -160,8 +162,6 @@ func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Objec
 		runtime:      &fakeRuntime{},
 		log:          logr.Discard(),
 		captureQueue: newTestCaptureQueue(t),
-		// The capture path recovers the source on failure, which signals it.
-		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
 		hostProcPath: "/proc",
 	}
 	// Set the clock and requeue as newDefaultController does.
@@ -443,9 +443,8 @@ func TestReconcileCapture_FailedContainerUnsticksAndFails(t *testing.T) {
 		},
 	}
 	fc := &fakeCheckpointer{}
-	rt := &fakeRuntime{} // PID 0 → ResolveContainer errors → SendSignalToPID skipped (no real signal sent)
 	w := makeNodeController(t, fc, content, pod)
-	w.runtime = rt
+	stopped := recordContainerStops(w, 0)
 
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
@@ -455,9 +454,32 @@ func TestReconcileCapture_FailedContainerUnsticksAndFails(t *testing.T) {
 	assert.Equal(t, "CheckpointContainerFailed", cond.Reason)
 	assert.Contains(t, cond.Message, "helper")
 	assert.True(t, sawEventReason(w.clientset.(*k8sfake.Clientset), "CheckpointFailed"))
-	// Only the still-running sibling is resolved for the SIGKILL; the dead container is skipped.
-	assert.Equal(t, []string{"main-id"}, rt.resolvedContainerIDs)
+	// Only the running sibling needs to be stopped.
+	assert.Equal(t, []string{"containerd://main-id"}, stopped())
 	assert.False(t, fc.wasCalled())
+}
+
+// TestCheckpointSweepUsesTheInspectedSiblingID covers a replacement after
+// the work order verified the Pod and observed its still-running sibling.
+func TestCheckpointSweepUsesTheInspectedSiblingID(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := podWithFailedSibling()
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	var attempts []string
+	w.runtime = &fakeRuntime{terminateContainerFn: func(ctx context.Context, id string) error {
+		attempts = append(attempts, id)
+		replacement := getPod(t, w, pod.Namespace, pod.Name)
+		replacement.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+		return w.client.Status().Update(ctx, replacement)
+	}}
+
+	require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
+	require.Equal(t, []string{"containerd://main-id"}, attempts)
+	live := getPod(t, w, pod.Namespace, pod.Name)
+	require.Equal(t, "containerd://replacement", live.Status.ContainerStatuses[0].ContainerID)
+	failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	require.Equal(t, "CheckpointContainerFailed", failed.Reason)
 }
 
 func TestFailCheckpointOnContainerExit_IgnoresCleanExit(t *testing.T) {
@@ -467,15 +489,14 @@ func TestFailCheckpointOnContainerExit_IgnoresCleanExit(t *testing.T) {
 		{Name: "helper", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
 	}}}
 
-	handled, err := w.failCheckpointOnContainerExit(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, pod)
+	handled, err := w.failCheckpointOnContainerExit(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, pod, nil)
 	require.NoError(t, err)
 	assert.False(t, handled)
 }
 
-// TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource is the regression behind moving the
-// ownership guard above the unstick sweep: mid-dump the target shows a non-zero exit, and a
-// sibling reaching that sweep would SIGKILL the container the owner is still dumping.
-func TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource(t *testing.T) {
+// TestReconcileCapture_NonOwnerNeverStopsTheOwnersSource checks that a
+// second work order cannot sweep the owner's Pod when the source exits.
+func TestReconcileCapture_NonOwnerNeverStopsTheOwnersSource(t *testing.T) {
 	owner := makeWorkOrder("podsnapshotcontent-old", "node-a", "abc")
 	owner.CreationTimestamp = metav1.Unix(1000, 0)
 	sibling := makeWorkOrder("podsnapshotcontent-new", "node-a", "abc")
@@ -488,14 +509,13 @@ func TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource(t *testing.T) {
 		{Name: "helper", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, ContainerID: "containerd://helper-id"},
 	}
 	fc := &fakeCheckpointer{}
-	rt := &fakeRuntime{}
 	w := makeNodeController(t, fc, owner, sibling, pod)
-	w.runtime = rt
+	stopped := recordContainerStops(w, 0)
 
 	require.NoError(t, w.reconcileCapture(context.Background(), sibling.Name))
 
-	assert.Empty(t, rt.resolvedContainerIDs,
-		"a non-owner must not resolve or signal containers of a pod another work order is dumping")
+	assert.Empty(t, stopped(),
+		"a non-owner must not stop containers of a Pod another work order is dumping")
 	assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), "CheckpointFailed"),
 		"a non-owner must not announce a failure for the owner's pod")
 	assert.Empty(t, getContent(t, w, sibling.Name).Status.Conditions,
@@ -583,7 +603,7 @@ func TestReconcileCapture_ArtifactRecoveryPrecedesLivenessFailures(t *testing.T)
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	assert.False(t, fc.wasCalled())
-	assert.Empty(t, rt.resolvedContainerIDs, "recovery must not resolve or signal the dead container")
+	assert.Empty(t, rt.resolvedContainerIDs, "recovery must not resolve the ended container")
 	got := getContent(t, w, content.Name)
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
@@ -804,8 +824,8 @@ func TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer(t *testing.
 	assert.Equal(t, []string{string(overrun.UID), string(waiting.UID)}, dumps())
 }
 
-// TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep proves the claim is taken
-// above the unstick sweep, which would SIGKILL the container that is being dumped.
+// TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep
+// checks that an active capture protects its source from another work order.
 func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *testing.T) {
 	capturing := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
 	capturing.CreationTimestamp = metav1.Unix(1000, 0)
@@ -814,9 +834,9 @@ func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *t
 		Name: "helper", ContainerID: "containerd://helper-id",
 		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
 	})
-	rt := &fakeRuntime{resolveContainerPID: 7}
 	w := makeNodeController(t, &fakeCheckpointer{}, capturing, pod)
-	w.runtime = rt
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	stopped := recordContainerStops(w, 0)
 
 	var once sync.Once
 	dumping := make(chan struct{})
@@ -838,11 +858,6 @@ func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *t
 		Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"},
 	}
 	require.NoError(t, w.client.Status().Update(context.Background(), failed))
-	// PID 0 → ResolveContainer errors → a sweep records its containers and sends no real signal.
-	rt.mu.Lock()
-	rt.resolveContainerPID = 0
-	resolvedByTheCapture := len(rt.resolvedContainerIDs)
-	rt.mu.Unlock()
 
 	// Created in the same second with a name that sorts first, so the order gives it the pod.
 	waiting := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
@@ -852,11 +867,7 @@ func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *t
 
 	require.NoError(t, w.reconcileCapture(context.Background(), waiting.Name))
 
-	rt.mu.Lock()
-	swept := append([]string(nil), rt.resolvedContainerIDs[resolvedByTheCapture:]...)
-	rt.mu.Unlock()
-	assert.Empty(t, swept,
-		"a work order must not resolve or signal containers of a pod while its target container is being dumped")
+	assert.Empty(t, stopped(), "a waiting work order must not stop the active capture's source")
 	assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), "CheckpointFailed"),
 		"a waiting work order must not announce a failure for a pod that is being dumped")
 	assert.Empty(t, getContent(t, w, waiting.Name).Status.Conditions)
@@ -1170,7 +1181,7 @@ func TestRunCheckpoint_WritesFailedOnError(t *testing.T) {
 	assert.Equal(t, reasonCheckpointFailed, cond.Reason)
 }
 
-func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
+func TestExecutorCheckpointInspectionFailureLeavesTheSourceRunning(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{})
 	w.config.PageBroker = snapshottypes.PageBrokerSpec{ControlSocketPath: filepath.Join(t.TempDir(), "pagebroker.sock")}
 	ctx, target := startKillableTarget(t)
@@ -1179,6 +1190,7 @@ func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
 		_ = target.Wait()
 	}()
 
+	w.executeCheckpointFn = executor.Checkpoint
 	_, err := w.executorCheckpoint(context.Background(), CheckpointParams{
 		Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 			Name:      "worker-0",
@@ -1195,6 +1207,23 @@ func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
 	require.NoError(t, waitErr)
 	require.Zero(t, waitedPID, "preflight failure must not kill the source")
 	require.NoError(t, ctx.Err())
+}
+
+func TestExecutorCheckpointArtifactCheckDoesNotStopSource(t *testing.T) {
+	w := makeNodeController(t, &fakeCheckpointer{})
+	stopped := recordContainerStops(w, 0)
+	w.executeCheckpointFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *snapshottypes.AgentConfig) (*pagebroker.PublishedArtifact, error) {
+		return nil, nil
+	}
+	_, err := w.executorCheckpoint(t.Context(), CheckpointParams{
+		Pod:          &corev1.Pod{},
+		ContainerPID: 7,
+		HostPath:     filepath.Join(t.TempDir(), "missing"),
+	})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	_, ended := executor.SourceEndedOf(err)
+	assert.True(t, ended)
+	assert.Empty(t, stopped(), "the dump already ended the source")
 }
 
 // TestReconcileCapture_TerminalPodWithArtifactRecoversReady: the agent died before recording a
@@ -1368,9 +1397,8 @@ func TestReconcileCapture_TriggersUnstick(t *testing.T) {
 	content.CreationTimestamp = metav1.Unix(1000, 0)
 	pod := podWithFailedSibling()
 	fc := &fakeCheckpointer{}
-	rt := &fakeRuntime{}
 	w := makeNodeController(t, fc, content, pod)
-	w.runtime = rt
+	stopped := recordContainerStops(w, 0)
 
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
@@ -1378,7 +1406,7 @@ func TestReconcileCapture_TriggersUnstick(t *testing.T) {
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond)
 	assert.Equal(t, "CheckpointContainerFailed", cond.Reason)
-	assert.Equal(t, []string{"main-id"}, rt.resolvedContainerIDs)
+	assert.Equal(t, []string{"containerd://main-id"}, stopped())
 	assert.False(t, fc.wasCalled())
 }
 

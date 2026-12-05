@@ -19,9 +19,11 @@ import (
 	"github.com/google/uuid"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"k8s.io/client-go/kubernetes"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -33,10 +35,17 @@ import (
 
 const failedRestoreTerminationTimeout = 30 * time.Second
 
+// ErrRestoreContainerChanged reports that the pinned container's inspected
+// process could not be confirmed after group admission.
+var ErrRestoreContainerChanged = errors.New("the pinned restore container changed")
+
 // execNSRestoreFunc is overridden in tests: execNSRestore execs the real
 // nsrestore binary inside the placeholder's namespaces, which needs a live
 // placeholder process and is not something a unit test can satisfy.
 var execNSRestoreFunc = execNSRestore
+
+// writeRestoreFailureMarker writes into the verified Pod's control volume.
+var writeRestoreFailureMarker = snapshotruntime.WritePodControlSentinel
 
 // validateRestoredProcessFunc is overridden in tests: validateRestoredProcess
 // stats the restored process through /host/proc, which only exists on a real node.
@@ -131,6 +140,19 @@ type RestoreRequest struct {
 	PageBrokerControlSocketPath string
 	PageBrokerRestoreMode       string
 
+	// Group, for a member of a pod group, runs the restore as the member's part
+	// in the group's restore. Nil for a Pod restored on its own. The caller joins
+	// the group and leaves it once the restore has succeeded. A failed restore
+	// fails the attempt for every member.
+	Group *group.Member
+
+	// RecordMemberStarted, for a member of a pod group, is called once the
+	// attempt has committed, right after the admitted barrier and before the
+	// member's first irreversible step, so the caller can record that the
+	// member started. An error fails the attempt: the barrier has passed, so
+	// with session.ReasonMemberFailed. Nil records nothing.
+	RecordMemberStarted func(context.Context) error
+
 	// PublishedArtifact, when set, switches restore to the artifact-addressed
 	// RPCs; read from the content's recorded status, never reconstructed here.
 	PublishedArtifact *pagebroker.PublishedArtifact
@@ -142,14 +164,9 @@ type RestoreRequest struct {
 	WithoutProxy bool
 }
 
-// RestoreResult identifies the processes a successful restore leaves behind.
+// RestoreResult identifies the restored process.
 type RestoreResult struct {
-	// PlaceholderHostPID is the placeholder container's host PID, so callers
-	// can reach into the container's mount namespace (e.g. to write sentinels
-	// under /snapshot-control) without re-resolving via the runtime.
-	PlaceholderHostPID int
-	// RestoredPID is the restored process, relative to the container's PID
-	// namespace.
+	// RestoredPID is relative to the destination container's PID namespace.
 	RestoredPID int
 }
 
@@ -238,6 +255,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 		retErr = errors.Join(retErr, cleanupErr)
 	}()
+	// Deferred after the cleanup, so it runs first: the other members learn of
+	// the failure without waiting for this member's cleanup, whose PageBroker
+	// abort alone can take pageBrokerAbortTimeout. A restore that only fails
+	// its cleanup has released its member, and its cleanup's errors join
+	// retErr only after this has run.
+	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
 
 	restoreStart := time.Now()
 	log.Info("=== Starting external restore ===",
@@ -289,10 +312,57 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	}
 
 	var gpuContext *pagebroker.GpuContext
+	var destinationPodUID string
 	if usePageBrokerGPU {
 		gpuContext, err = pagebroker.NewGPUContext(manifest.CUDA.PIDs, snap.TargetGPUUUIDs, snap.CUDADeviceMap)
 		if err != nil {
 			return RestoreResult{}, failStep(StepBuildGPUContext, err)
+		}
+		// Retain the verified UID before the restore changes the container.
+		// The failure marker must reach this Pod even if the container exits.
+		destinationPodUID, err = snapshotruntime.ResolveContainerPodUIDWithRetry(ctx, rt, req.ContainerID)
+		if err != nil {
+			return RestoreResult{}, failStep(StepInspectPlaceholder,
+				fmt.Errorf("resolve the destination's node Pod UID: %w", err))
+		}
+	}
+	// groupDuration is the time spent in the pod group's admission and
+	// barriers, mostly waiting for the other members.
+	var groupDuration time.Duration
+	if req.Group != nil {
+		// Every check above only read the artifact and the placeholder, so a
+		// refusal leaves the placeholder as Snapshot found it.
+		admitStart := time.Now()
+		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest.PodGroup); err != nil {
+			return RestoreResult{}, failStep(StepAdmitGroup, err)
+		}
+		groupDuration = time.Since(admitStart)
+		pid, _, err := rt.ResolveContainer(ctx, req.ContainerID)
+		if err != nil {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("resolve the pinned container %q again: %w", req.ContainerID, err))
+		}
+		if pid <= 0 {
+			return RestoreResult{}, failStep(StepRecordGroupStart, fmt.Errorf("the runtime reported no PID for container %q", req.ContainerID))
+		}
+		if pid != snap.PlaceholderPID {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("%w: container %q has PID %d, expected %d", ErrRestoreContainerChanged, req.ContainerID, pid, snap.PlaceholderPID))
+		}
+		state, err := rt.ContainerState(ctx, req.ContainerID)
+		if err != nil {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("check the state of container %q: %w", req.ContainerID, err))
+		}
+		if state == runtimeapi.ContainerState_CONTAINER_EXITED {
+			return RestoreResult{}, failStep(StepRecordGroupStart,
+				fmt.Errorf("%w: container %q is %s", ErrRestoreContainerChanged, req.ContainerID, state))
+		}
+		if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
+			return RestoreResult{}, failStep(StepRecordGroupStart, fmt.Errorf("container %q is %s", req.ContainerID, state))
+		}
+		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
+			return RestoreResult{}, failStep(StepRecordGroupStart, err)
 		}
 	}
 
@@ -343,13 +413,21 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 
 	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
 	if err != nil {
-		if usePageBrokerGPU {
+		if usePageBrokerGPU && !errors.Is(ctx.Err(), context.Canceled) {
 			// Abort may stop the placeholder before the controller can write its
 			// failure marker. Preserve the one-restore-per-pod contract first.
-			if markerErr := snapshotruntime.WriteControlSentinel(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
+			// A restore that already timed out still needs this cleanup.
+			markerCtx := ctx
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				markerCtx = context.WithoutCancel(ctx)
+			}
+			if markerErr := writeRestoreFailureMarker(markerCtx, destinationPodUID, req.DestinationContainerName, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
 				log.Error(markerErr, "Failed to write restore-failed sentinel")
 			}
 			terminateFailedRestore = func(stopCtx context.Context) error {
+				if errors.Is(ctx.Err(), context.Canceled) {
+					return nil
+				}
 				return rt.TerminateContainer(stopCtx, req.ContainerID)
 			}
 		}
@@ -388,6 +466,14 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if err := validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log); err != nil {
 		return RestoreResult{}, failStep(StepValidateRestored, err)
 	}
+	if req.Group != nil {
+		// No member is released before every member is reconstructed.
+		releaseStart := time.Now()
+		if err := req.Group.Barrier(ctx, group.Release); err != nil {
+			return RestoreResult{}, failStep(StepGroupBarrier, err)
+		}
+		groupDuration += time.Since(releaseStart)
+	}
 
 	// Restored processes still need these paths for lazy core loading and
 	// LD_PRELOAD in later child processes. Only temporary restore mounts go away.
@@ -408,20 +494,25 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		result.CRIUPrepareDuration,
 		result.CRIURestoreDuration,
 		result.CUDARestoreDuration,
+		groupDuration,
 	)
+	phases := map[string]string{
+		"pagebroker_stage":  pageBrokerStageDuration.String(),
+		"pagebroker_mount":  pageBrokerMountDuration.String(),
+		"pagebroker_commit": pageBrokerCommitDuration.String(),
+		"gpu_device_map":    gpuDeviceMapDuration.String(),
+		"overlay_capture":   result.OverlayCaptureDuration.String(),
+		"criu_prepare":      result.CRIUPrepareDuration.String(),
+		"criu_restore":      result.CRIURestoreDuration.String(),
+		"cuda_restore":      result.CUDARestoreDuration.String(),
+		"unaccounted":       unaccounted.String(),
+	}
+	if req.Group != nil {
+		phases["group"] = groupDuration.String()
+	}
 	summary := map[string]any{
 		"duration": wall.String(),
-		"phases": map[string]string{
-			"pagebroker_stage":  pageBrokerStageDuration.String(),
-			"pagebroker_mount":  pageBrokerMountDuration.String(),
-			"pagebroker_commit": pageBrokerCommitDuration.String(),
-			"gpu_device_map":    gpuDeviceMapDuration.String(),
-			"overlay_capture":   result.OverlayCaptureDuration.String(),
-			"criu_prepare":      result.CRIUPrepareDuration.String(),
-			"criu_restore":      result.CRIURestoreDuration.String(),
-			"cuda_restore":      result.CUDARestoreDuration.String(),
-			"unaccounted":       unaccounted.String(),
-		},
+		"phases":   phases,
 	}
 	if !req.StartedAt.IsZero() {
 		summary["started_to_complete"] = time.Since(req.StartedAt).String()
@@ -432,7 +523,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		"placeholder_host_pid", snap.PlaceholderPID,
 	)
 
-	return RestoreResult{PlaceholderHostPID: snap.PlaceholderPID, RestoredPID: result.RestoredPID}, nil
+	return RestoreResult{RestoredPID: result.RestoredPID}, nil
 }
 
 // prepareRestoreSource starts the PageBroker transaction that stages (or, for legacy
@@ -511,6 +602,12 @@ func validateRestoreManifest(req RestoreRequest, manifest *types.CheckpointManif
 			req.ContentUID,
 			req.ArtifactContainerName,
 		)
+	}
+	// The member's connections to the other members, and the memory it shares
+	// with them, restore only with the group.
+	if manifest.PodGroup != nil && req.Group == nil {
+		return fmt.Errorf("the checkpoint is member %s of pod group capture %s, and restores only with its group",
+			manifest.PodGroup.MemberID, manifest.PodGroup.CaptureUID)
 	}
 	return nil
 }

@@ -16,14 +16,15 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// errRestoreInterrupted is a restore whose post-restore action the agent
-// stopped before it finished. The restore stays in progress, so the next
-// agent resumes the action from restore-complete; it is not an outcome.
-var errRestoreInterrupted = errors.New("the agent stopped before the post-restore action finished")
+// errRestoreInterrupted leaves the restore in progress for the next agent.
+// Standalone recovery checks Restored=False with reason RestoreInProgress
+// and the restore-failed and restore-complete markers.
+var errRestoreInterrupted = errors.New("the agent stopped before restore work finished")
 
 // postRestoreHandler is one kind of lifecycle.postRestore action. The
 // lifecyclehooks package implements it: a file action and an HTTP action. A
@@ -100,10 +101,75 @@ func planPostRestore(
 // notifyPostRestore tells the application, every postRestorePeriod until it
 // succeeds or ctx ends at the restore deadline.
 func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
+	return op.notifyPostRestoreTarget(ctx, op.postRestoreTarget())
+}
+
+// runGroupPostRestore runs the released member's action within the attempt's
+// deadline. On agent shutdown, the next agent resumes the action.
+func (op *restoreOperation) runGroupPostRestore(ctx, postCtx context.Context, member *restoreMember) error {
 	if op.postRestore == nil {
 		return nil
 	}
+	if err := op.groupPostRestoreAction(postCtx, member); err != nil {
+		return op.failGroupPostRestore(ctx, err)
+	}
+	return nil
+}
+
+// groupPostRestoreAction converts an action panic to the same error as an
+// action failure. Cleanup runs outside this recovery boundary.
+func (op *restoreOperation) groupPostRestoreAction(ctx context.Context, member *restoreMember) (err error) {
+	defer recoverPanic(op.log, "group post-restore action", func(cause error) {
+		err = postRestoreStepError(executor.StepPostRestore, cause)
+	}, "destination", op.destination)
+	if err := ctx.Err(); err != nil {
+		return postRestoreStepError(executor.StepPostRestore,
+			fmt.Errorf("the post-restore action for PodGroupRestore %s could not start: %w", member.restore.Name, err))
+	}
+	return op.notifyGroupPostRestore(ctx, member)
+}
+
+// notifyGroupPostRestore checks the claimed container and its pinned IP at each HTTP attempt.
+// HTTP addresses a Pod IP, so it still cannot bind delivery to a container.
+func (op *restoreOperation) notifyGroupPostRestore(ctx context.Context, member *restoreMember) error {
+	claim, podIP := member.attempt(), member.pin.TargetPodIP
+	pin := pinnedContainer(member)
 	target := op.postRestoreTarget()
+	target.PodIP = func(ctx context.Context) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		live, err := op.controller.readClaimedGroupPod(ctx, op.pod, claim)
+		if err != nil {
+			return "", fmt.Errorf("read the claimed restore Pod: %w", err)
+		}
+		if live == nil {
+			return "", fmt.Errorf("%w: the original claimed restore Pod is gone or its claim changed", targetstatus.ErrReplaced)
+		}
+		if pin == nil {
+			return "", fmt.Errorf("%w: the restore attempt pins no container %q", targetstatus.ErrContainerChanged, op.destination)
+		}
+		if err := op.controller.checkGroupDestination(live, pin, op.containerID); err != nil {
+			return "", err
+		}
+		status := containerStatus(live, op.destination)
+		if live.Status.PodIP != "" {
+			if err := targetstatus.CheckPodIP(live, podIP); err != nil {
+				return "", err
+			}
+		}
+		if status == nil || status.ContainerID == "" || status.State.Running == nil {
+			return "", fmt.Errorf("waiting to confirm the pinned container %q is running", op.destination)
+		}
+		return lifecyclehooks.HTTPTarget(live)
+	}
+	return op.notifyPostRestoreTarget(ctx, target)
+}
+
+func (op *restoreOperation) notifyPostRestoreTarget(ctx context.Context, target lifecyclehooks.PostRestoreTarget) error {
+	if op.postRestore == nil {
+		return nil
+	}
 	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
 		func(ctx context.Context) error { return op.postRestore.Notify(ctx, target) })
 }
@@ -118,8 +184,9 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 }
 
 // retryNotify runs notifyFn every period until it succeeds, or until waitFn
-// fails because ctx ended. Every failure is retried: a 404 or a missing
-// directory may be an application that is still starting.
+// fails because ctx ended. A confirmed change of the restore Pod or its
+// destination ends retries. A 404 or missing directory may mean the
+// application is still starting, so those errors are retried.
 func retryNotify(
 	ctx context.Context,
 	log logr.Logger,
@@ -132,6 +199,9 @@ func retryNotify(
 		if err == nil {
 			log.Info("Post-restore action succeeded", "attempts", n)
 			return nil
+		}
+		if restoreDestinationChanged(err) {
+			return err
 		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
 		if waitErr := waitFn(ctx, period); waitErr != nil {
@@ -152,6 +222,29 @@ func (op *restoreOperation) failPostRestore(ctx context.Context, err error) erro
 		return errRestoreInterrupted
 	}
 	return op.failRestore(ctx, err)
+}
+
+func restoreDestinationChanged(err error) bool {
+	return errors.Is(err, targetstatus.ErrReplaced) || errors.Is(err, targetstatus.ErrContainerChanged) ||
+		errors.Is(err, targetstatus.ErrPodIPChanged)
+}
+
+// failGroupPostRestore can end only the pinned container. A host marker
+// would be shared with a replacement after the member has been released.
+func (op *restoreOperation) failGroupPostRestore(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return op.failPostRestore(ctx, err)
+	}
+	if restoreDestinationChanged(err) {
+		return err
+	}
+	if stopErr := op.controller.stopContainer(ctx, op.containerID); stopErr != nil {
+		if ctx.Err() != nil {
+			return op.failPostRestore(ctx, err)
+		}
+		return errors.Join(err, fmt.Errorf("the pinned destination may still be running: %w", stopErr))
+	}
+	return err
 }
 
 func postRestoreStepError(step executor.Step, err error) error {

@@ -13,6 +13,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	internalapi "k8s.io/cri-api/pkg/apis"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 // k8sNamespace is containerd's conventional namespace for kubelet-managed
@@ -47,6 +48,14 @@ func (r *ContainerdRuntime) ResolveContainerImageID(ctx context.Context, contain
 
 func (r *ContainerdRuntime) ResolveContainerPodUID(ctx context.Context, containerID string) (string, error) {
 	return resolveContainerPodUID(ctx, r.cri, containerID)
+}
+
+func (r *ContainerdRuntime) ContainerState(ctx context.Context, containerID string) (runtimeapi.ContainerState, error) {
+	id, err := containerIDForRuntime(containerID, "containerd://")
+	if err != nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, err
+	}
+	return readContainerState(ctx, r.cri, id)
 }
 
 func (r *ContainerdRuntime) TerminateContainer(ctx context.Context, containerID string) error {

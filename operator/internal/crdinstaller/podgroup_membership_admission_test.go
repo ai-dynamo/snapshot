@@ -11,8 +11,10 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	snapshotv1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -94,6 +96,37 @@ func TestPodGroupSnapshotMembershipAdmission(t *testing.T) {
 					requireAdmission(t, cl.Update(t.Context(), obj), "spec is immutable")
 				})
 			}
+		})
+	}
+}
+
+func TestStartedContainerIDAdmission(t *testing.T) {
+	cl := startPodGroupEnv(t)
+	content := newStorageContent("started-container-id", false, "")
+	content.Spec.PodGroup = &snapshotv1.PodGroupSnapshotMembership{
+		ObjectIdentity: snapshotv1.ObjectIdentity{Name: "group-content", UID: "group-uid"},
+		MemberID:       "worker-0",
+	}
+	require.NoError(t, cl.Create(t.Context(), content))
+	content.Status.StartedContainerID = "containerd://original"
+	content.Status.Conditions = []metav1.Condition{{
+		Type: snapshotv1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue,
+		Reason: "CheckpointStarted", Message: "The member started", LastTransitionTime: metav1.Now(),
+	}}
+	require.NoError(t, cl.Status().Update(t.Context(), content))
+
+	for _, tc := range []struct {
+		name  string
+		patch string
+	}{
+		{"changed ID", `{"status":{"startedContainerID":"containerd://replacement"}}`},
+		{"removed ID", `{"status":{"startedContainerID":null}}`},
+		{"cleared status", `{"status":null}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			patch := client.RawPatch(types.MergePatchType, []byte(tc.patch))
+			requireAdmission(t, cl.Status().Patch(t.Context(), content.DeepCopy(), patch),
+				"status.startedContainerID is write-once")
 		})
 	}
 }

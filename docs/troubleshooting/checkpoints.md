@@ -61,6 +61,27 @@ If a `SnapshotJob` created it, create a new `SnapshotJob` with the probe fixed
 in `podSnapshotTemplate.containers` instead: the `SnapshotJob` copies its
 template into the `PodSnapshot` it creates.
 
+## A Pod Group Member Fails Without Reaching a Step
+
+A member of a `PodGroupSnapshot` can fail before its checkpoint reaches a step.
+The reason is on the member's `PodSnapshot` and in the group's status:
+
+| Reason | Cause | What to do |
+| --- | --- | --- |
+| `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Let `PodGroupSnapshot` create member snapshots and enable pod groups on their agents. See [Pod Group Membership](../reference/api.md#pod-group-membership) |
+| `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
+| `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
+| `CheckpointInterrupted` | The agent found a checkpoint that had already started. It tries to stop the recorded container. If it cannot stop it, the source may still be suspended | Check the member's message, then take a new `PodGroupSnapshot` |
+
+A member that fails before it starts is left as Snapshot found it. The
+`Started` condition on its `PodSnapshotContent` shows that it started. After an
+interruption, check the member's message to see whether the source may still
+be running or suspended.
+
+```bash
+kubectl get podgroupsnapshot <name> -n <ns> -o jsonpath='{.status.members}'
+```
+
 ## A Checkpoint Fails with `RetriesExhausted`
 
 The checkpoint was retried as often as its retry limit allows and failed every
@@ -110,10 +131,13 @@ Whether the workload is still running after any of these: see
 ## After a Failed Checkpoint, Is the Workload Still Running?
 
 A failure after the workload was suspended terminates the source Pod, unless the
-agent resumes it for another attempt. The outcome is reported on that pod:
-`SourcePodResumed` when the agent put it back for another attempt,
-`SourcePodTerminated` when the checkpoint ended, and `SourcePodTerminationFailed`
-when it could not be stopped.
+agent resumes it for another attempt. The agent emits `SourcePodResumed` if it
+resumes the source, `SourcePodTerminated` if it stops the source, or
+`SourcePodTerminationFailed` if it cannot stop the source.
+
+A failure after the dump completes still emits the checkpoint failure event.
+The agent emits no `SourcePodTerminated` event because the dump already ended the
+source.
 
 ```bash
 kubectl get events -n <ns> --field-selector involvedObject.name=<source-pod>
@@ -182,24 +206,6 @@ answer before the checkpoint becomes destructive.
 - The delivery mount is writable
 - The coordinator is not running
 
-### admitting the pod group
-
-For a member of a pod group, the agent publishes the Pod's IP, then waits for
-every other member's and for every member to accept. The cuInterpose coordinator
-of every Pod that runs one inspects as its Pod's relay in the group, and the
-lowest-ranked relay checks the group's topology. Nothing has changed in any
-workload yet, so the attempt ends as `Refused` and every member is left as
-Snapshot found it. A member that fails at any step fails the attempt for every
-other member. Each of them then fails at the step it was waiting in, with the
-reason the first member gave, such as `Refused` or `MemberFailed`.
-
-**Likely causes:**
-
-- The Pod has no IP yet
-- Another member refused first
-- The attempt's deadline passed before every member arrived
-- The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
-
 ### staging CUDA job file
 
 For a driver-managed GPU checkpoint, the agent copies the CUDA checkpoint job
@@ -219,6 +225,43 @@ The agent builds CRIU's dump options from the inspected container and writes
 
 - A mount layout CRIU options cannot express
 - A staging directory that is not writable
+
+### admitting the pod group
+
+For a member of a pod group, the agent publishes the Pod's IP, then waits for
+every other member's and for every member to accept. The cuInterpose coordinator
+of every Pod that runs one inspects as its Pod's relay in the group, and the
+lowest-ranked relay checks the group's topology. Nothing has changed in any
+workload yet, so the attempt ends as `Refused` and every member is left as
+Snapshot found it. A member that fails at any step fails the attempt for every
+other member. Each of them then fails at the step it was waiting in, with the
+reason the first member gave, such as `Refused` or `MemberFailed`.
+
+**Likely causes:**
+
+- The Pod has no IP yet
+- Another member refused first
+- The attempt's deadline passed before every member arrived
+- The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
+
+### recording that the member started
+
+Once every member of a pod group has accepted, the attempt commits, and the
+agent sets the `Started` condition on the member's `PodSnapshotContent` before
+it changes the source. The same write records the container ID. If the write
+fails, the agent fails the attempt with `MemberFailed` and leaves the source
+as it found it. Other members that already started fail with it. If the write
+succeeds but the agent loses the response and restarts, the agent reads the
+record and tries to stop only that container.
+
+**Likely causes:**
+
+- The API server was unreachable or refused the status write
+- The `PodSnapshotContent` was deleted or already failed
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
 
 ### checkpointing GPU state
 
@@ -292,6 +335,7 @@ re-taking the checkpoint from a fresh replica.
 - The final destination ran out of space or became unavailable
 - PageBroker restarted (`TRANSACTION_NOT_FOUND`)
 - The transaction expired
+- The checkpoint's timeout, or its pod group attempt's deadline, passed during the CRIU dump, which runs to the end
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c pagebroker

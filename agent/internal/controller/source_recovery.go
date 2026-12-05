@@ -20,6 +20,14 @@ import (
 // has already failed, so this cannot wait on it indefinitely.
 const sourceRecoveryTimeout = 2 * time.Minute
 
+// stopContainer retries a CRI stop of the recorded container within one
+// budget. The runtime treats a container already gone as stopped.
+func (w *NodeController) stopContainer(ctx context.Context, id string) error {
+	return snapshotruntime.RetryContainerOperation(ctx, func(ctx context.Context) error {
+		return w.runtime.TerminateContainer(ctx, id)
+	})
+}
+
 // Event reasons for what became of a source Pod whose checkpoint failed.
 const (
 	reasonSourcePodResumed           = "SourcePodResumed"
@@ -43,6 +51,7 @@ func (w *NodeController) recoverSourceAfterFailedDump(
 	ctx context.Context,
 	log logr.Logger,
 	pod *corev1.Pod,
+	containerID string,
 	containerPID int,
 	suspended executor.SuspendedSource,
 	retryWillFollow bool,
@@ -62,23 +71,26 @@ func (w *NodeController) recoverSourceAfterFailedDump(
 		reason, revived = w.reviveSource(recoveryCtx, log, containerPID, suspended)
 	}
 	if !revived {
-		log.Info("Terminating the source Pod after a failed checkpoint", "reason", reason)
-		if err := w.killCheckpointProcess(log, containerPID, "checkpoint failed"); err != nil {
-			// Saying it was terminated would leave the workload suspended while
-			// the only thing an owner can see says it is gone.
-			log.Error(err, "Failed to kill target after checkpoint failure")
-			w.emitRecoveryEvent(recoveryCtx, log, pod, reasonSourcePodTerminationFailed,
-				fmt.Sprintf("Could not terminate the source Pod after a failed checkpoint, so it may still be suspended: %v", err))
-			return false
-		}
-		w.emitRecoveryEvent(recoveryCtx, log, pod, reasonSourcePodTerminated,
-			fmt.Sprintf("Terminated the source Pod after a failed checkpoint: %s", reason))
+		w.stopFailedSource(recoveryCtx, log, pod, containerID, reason)
 		return false
 	}
 	log.Info("Source Pod resumed after a failed checkpoint", "pid", containerPID)
 	w.emitRecoveryEvent(recoveryCtx, log, pod, reasonSourcePodResumed,
 		"Resumed the source Pod after a failed checkpoint; it is still running")
 	return true
+}
+
+// stopFailedSource stops the original source container and reports the result.
+func (w *NodeController) stopFailedSource(ctx context.Context, log logr.Logger, pod *corev1.Pod, containerID, reason string) {
+	log.Info("Terminating the source Pod after a failed checkpoint", "reason", reason)
+	if err := w.stopContainer(ctx, containerID); err != nil {
+		log.Error(err, "Failed to stop the source container after checkpoint failure")
+		w.emitRecoveryEvent(ctx, log, pod, reasonSourcePodTerminationFailed,
+			fmt.Sprintf("Could not terminate the source Pod after a failed checkpoint, so it may still be suspended: %v", err))
+		return
+	}
+	w.emitRecoveryEvent(ctx, log, pod, reasonSourcePodTerminated,
+		fmt.Sprintf("Terminated the source Pod after a failed checkpoint: %s", reason))
 }
 
 // emitRecoveryEvent tells the source Pod's owner what became of their workload.

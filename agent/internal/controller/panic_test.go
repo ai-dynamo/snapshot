@@ -9,7 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"syscall"
+
 	"testing"
 	"time"
 
@@ -158,12 +158,12 @@ func TestRunRestorePanicFailsTheDestination(t *testing.T) {
 		panic("boom")
 	}
 	var sentinels []string
-	w.writeControlSentinelFn = func(_ int, name string, _ []byte) error {
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
 		sentinels = append(sentinels, name)
 		return nil
 	}
 	killed := 0
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+	w.runtime.(*fakeRuntime).terminateContainerFn = func(context.Context, string) error {
 		killed++
 		return nil
 	}
@@ -172,7 +172,7 @@ func TestRunRestorePanicFailsTheDestination(t *testing.T) {
 		mappings: []podcontract.ContainerMapping{{Source: "main", Destination: "main"}},
 	}
 
-	err := w.runRestore(context.Background(), pod, plan, "main", "containerd://abc", time.Now(), false)
+	err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, plan, "main", testContainerID, time.Now(), false)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "panic: boom")

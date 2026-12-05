@@ -5,12 +5,12 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -18,16 +18,19 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
 // CheckpointParams carries everything the node driver needs to dump one container.
@@ -57,6 +60,11 @@ type CheckpointParams struct {
 	OnDumpRepeat func(repeat int, err error)
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
+	// Group, for a member of a pod group, is the member's part in the group's
+	// attempt, and RecordMemberStarted records that the member started once the
+	// attempt commits. Both are nil for a Pod checkpointed on its own.
+	Group               *group.Member
+	RecordMemberStarted func(context.Context) error
 }
 
 // singleTargetContainer returns the one capture-target container a source podRef names, from a
@@ -90,7 +98,38 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	}
 	if content == nil || content.Spec.Source.NodeName != w.config.NodeName ||
 		!content.DeletionTimestamp.IsZero() || isContentTerminal(content) {
+		if content != nil && content.Spec.Source.NodeName == w.config.NodeName &&
+			!content.DeletionTimestamp.IsZero() {
+			w.leaveUnstartedMemberSource(ctx, content)
+		}
 		w.checkpointGates.Delete(name)
+		w.forgetCaptureOutcome(name)
+		return nil
+	}
+	// A pod group member's capture runs once: what this agent already
+	// concluded is recorded again rather than checkpointed again.
+	if outcome := w.pendingCaptureOutcome(content); outcome != nil {
+		return w.recordCaptureOutcome(ctx, content, outcome)
+	}
+	// A started member has only recovery left, even if its group is gone.
+	started := content.Spec.PodGroup != nil && contentStarted(content)
+	var member *captureMember
+	if !started {
+		member, err = w.captureMemberOf(ctx, content)
+		if err != nil {
+			if errors.As(err, new(*invalidMemberError)) {
+				return w.setSnapshotContentFailed(ctx, content, reasonInvalidPodGroupMember, err)
+			}
+			return err
+		}
+	}
+
+	if member != nil && !member.pinned {
+		now := w.nowFn()
+		if !now.Before(member.deadline) {
+			return w.setSnapshotContentFailed(ctx, content, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
+		}
+		w.requeueCaptureFn(name, min(captureMemberRetryInterval, member.deadline.Sub(now)))
 		return nil
 	}
 
@@ -140,6 +179,9 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if recovered, err := w.recoverCommittedArtifact(ctx, content, contentUID, containerName, artifactPath); recovered || err != nil {
 		return err
 	}
+	if started {
+		return w.failInterruptedCapture(ctx, content, pod)
+	}
 
 	// Several work orders can name one pod, and everything below draws conclusions from live pod
 	// state — including a sweep that SIGKILLs its containers. Only the owner may. A non-owner
@@ -162,7 +204,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	}
 	defer w.capturingContainers.Delete(claim)
 
-	if handled, err := w.failCheckpointOnContainerExit(ctx, content, pod); handled {
+	if handled, err := w.failCheckpointOnContainerExit(ctx, content, pod, member); handled {
 		return err
 	}
 	if reason, msg := classifySourcePodLiveness(pod); reason != "" {
@@ -171,11 +213,16 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return err
 	}
 
+	if member != nil && !w.nowFn().Before(member.deadline) {
+		return w.failBeforeJoin(ctx, content, pod, member, session.ReasonDeadlineExceeded,
+			context.DeadlineExceeded)
+	}
+
 	// Check the opt-in before labeling the source and waiting for readiness, so a misconfigured
 	// Pod fails without waiting for its workload to become ready.
 	cuInterposeRequested, err := preflightCuInterpose(pod, containerName)
 	if err != nil {
-		return w.setSnapshotContentFailed(ctx, content, "CuInterposeMisconfigured", err)
+		return w.failBeforeJoin(ctx, content, pod, member, "CuInterposeMisconfigured", err)
 	}
 
 	// The source-pod informer keys on this label, so the patch is what makes pod status changes
@@ -186,13 +233,18 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 
 	gate, err := w.getCheckpointGate(ctx, content, pod, containerName)
 	if gate == nil {
+		w.leaveMemberSourceAsFound(ctx, member, pod)
 		return err
 	}
 	now := w.nowFn()
-	ready, next := gate.runProbeIfDue(ctx, pod, containerStatus(pod, containerName), now)
+	source := containerStatus(pod, containerName)
+	ready, next := gate.runProbeIfDue(ctx, pod, source, now)
 	if !ready {
 		// Pod events wake the work order more often than the period, so the
 		// gate paces the checks and says when the next one is due.
+		if member != nil && (next.IsZero() || member.deadline.Before(next)) {
+			next = member.deadline
+		}
 		if !next.IsZero() {
 			w.requeueCaptureFn(name, next.Sub(now))
 		}
@@ -201,19 +253,27 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	w.checkpointGates.Delete(name)
 	logger.Info("Source container is ready for checkpoint", "pod", pod.Name, "container", containerName)
 
-	containerID := containerIDForName(pod, containerName)
+	var containerID, runtimeContainerID string
+	if source != nil {
+		runtimeContainerID = source.ContainerID
+		containerID = snapshotruntime.StripCRIScheme(runtimeContainerID)
+	}
 	if containerID == "" {
-		return w.setSnapshotContentFailed(ctx, content, "ContainerNotResolved",
+		return w.failBeforeJoin(ctx, content, pod, member, "ContainerNotResolved",
 			fmt.Errorf("could not resolve container %q ID", containerName))
 	}
 	containerPID, _, err := w.runtime.ResolveContainer(ctx, containerID)
 	if err != nil {
-		return w.setSnapshotContentFailed(ctx, content, "ContainerNotResolved", fmt.Errorf("resolve container %q: %w", containerName, err))
+		return w.failBeforeJoin(ctx, content, pod, member, "ContainerNotResolved", fmt.Errorf("resolve container %q: %w", containerName, err))
 	}
 	// Refused before the suspend, so the workload is never disturbed for a
 	// capture the node cannot stage.
 	if err := w.checkStagingCapacity(ctx, containerPID); err != nil {
-		return w.setSnapshotContentFailed(ctx, content, reasonImageTooLarge, err)
+		return w.failBeforeJoin(ctx, content, pod, member, reasonImageTooLarge, err)
+	}
+	if member != nil {
+		return w.runGroupCheckpoint(ctx, content, pod, member, containerName, runtimeContainerID, containerPID,
+			cuInterposeRequested, contentUID, artifactPath)
 	}
 	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, contentUID, artifactPath)
 }
@@ -314,19 +374,21 @@ func (w *NodeController) runCheckpoint(
 		attempt := settleAttempt(failure, err)
 		// Repeats of the dump come out of the same budget as fresh attempts, so a
 		// caller asking for two retries gets two, however they were spent.
-		spent += attempt.suspended.DumpRetriesUsed
+		spent += attempt.dumpRetries
 		wantRetry := attempt.failure.retryable && spent < budget && captureCtx.Err() == nil &&
 			w.workOrderStillCapturable(ctx, content)
 
 		// Only an attempt that suspended the workload has one to recover, and a
 		// source recovery could not put back has nothing left to capture.
 		retryWillFollow := wantRetry
-		if attempt.suspendedSource {
-			retryWillFollow = w.recoverSourceAfterFailedDump(ctx, logger, pod, containerPID, attempt.suspended, wantRetry)
+		if attempt.sourceEnded {
+			sourceLive = false
+		} else if attempt.suspendedSource {
+			retryWillFollow = w.recoverSourceAfterFailedDump(ctx, logger, pod, containerID, containerPID, attempt.suspended, wantRetry)
 			sourceLive = retryWillFollow
 		}
 		if !retryWillFollow {
-			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			w.endSource(ctx, logger, pod, containerID, sourceLive)
 			return w.failCheckpoint(ctx, logger, content, pod,
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
@@ -340,7 +402,7 @@ func (w *NodeController) runCheckpoint(
 		// cases are ready, select picks at random. Time ran out, so that is the
 		// reason. The last attempt's would point at the wrong cause.
 		if captureCtx.Err() != nil {
-			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			w.endSource(ctx, logger, pod, containerID, sourceLive)
 			return w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointTimeout,
 				fmt.Errorf("deadline passed before retry %d of %d could start; last attempt: %w",
 					spent+1, budget, err))
@@ -353,6 +415,10 @@ func (w *NodeController) runCheckpoint(
 // failedAttempt is what one failed attempt left behind.
 type failedAttempt struct {
 	failure captureFailure
+	// sourceEnded means the dump completed before the capture failed.
+	sourceEnded bool
+	// dumpRetries counts repeats of the dump within this attempt.
+	dumpRetries int
 	// suspended describes the workload the attempt left suspended, and
 	// suspendedSource reports whether it left one at all.
 	suspended       executor.SuspendedSource
@@ -363,9 +429,9 @@ type failedAttempt struct {
 // differently, and what it left behind. It takes the failure rather than
 // classifying one, so it runs last and a refinement cannot undo its verdicts.
 func settleAttempt(failure captureFailure, err error) failedAttempt {
-	// The dump terminates the source, so a commit that failed after it has no
-	// workload left for another attempt to capture.
-	if executor.StepOf(err) == executor.StepCommitCheckpoint {
+	// A completed dump ends the source before artifact commit and verification.
+	dumpRetries, sourceEnded := executor.SourceEndedOf(err)
+	if sourceEnded {
 		failure.retryable = false
 	}
 	// An attempt whose abort failed may still be holding its transaction, and the
@@ -375,19 +441,27 @@ func settleAttempt(failure captureFailure, err error) failedAttempt {
 		failure.retryable = false
 	}
 	suspended, suspendedSource := executor.SuspendedSourceOf(err)
-	return failedAttempt{failure: failure, suspended: suspended, suspendedSource: suspendedSource}
+	if !sourceEnded {
+		dumpRetries = suspended.DumpRetriesUsed
+	}
+	return failedAttempt{
+		failure: failure, sourceEnded: sourceEnded, dumpRetries: dumpRetries,
+		suspended: suspended, suspendedSource: suspendedSource,
+	}
 }
 
 // endSource terminates a workload an earlier attempt revived, once no further
 // attempt is coming. It is the call recovery itself makes when it decides not to
 // revive, so an owner sees the same SourcePodTerminated whichever path got here.
 func (w *NodeController) endSource(
-	ctx context.Context, logger logr.Logger, pod *corev1.Pod, containerPID int, live bool,
+	ctx context.Context, logger logr.Logger, pod *corev1.Pod, containerID string, live bool,
 ) {
 	if !live {
 		return
 	}
-	w.recoverSourceAfterFailedDump(ctx, logger, pod, containerPID, executor.SuspendedSource{}, false)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceRecoveryTimeout)
+	defer cancel()
+	w.stopFailedSource(ctx, logger, pod, containerID, "no further attempt will be made")
 }
 
 // recordedCause names the retries a failure outlived, so the recorded message
@@ -552,12 +626,18 @@ func classifySourcePodLiveness(pod *corev1.Pod) (string, string) {
 	return "", ""
 }
 
-// failCheckpointOnContainerExit fails the work order and force-terminates the pod's still-running
-// containers when any checkpoint container has terminated non-zero. The bool says the caller must
-// stop; the error is the status write's, so one that did not land is retried. Only call this for a
-// pod this work order owns — the sweep kills every running container in it. Init containers
-// (pod.Status.InitContainerStatuses) are intentionally out of scope.
-func (w *NodeController) failCheckpointOnContainerExit(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod) (bool, error) {
+// failCheckpointOnContainerExit fails the work order when any checkpoint container has terminated
+// non-zero. The bool says the caller must stop; the error is the status write's, so one that did
+// not land is retried. Init containers (pod.Status.InitContainerStatuses) are intentionally out of
+// scope.
+//
+// For a pod captured on its own, it also force-terminates the pod's still-running containers. Only
+// call this for a pod this work order owns — the sweep kills every running container in it. A pod
+// group member's source belongs to its owner, and a member that gets here has not started, so its
+// source is left as found, as every failure before the join leaves it (failBeforeJoin).
+func (w *NodeController) failCheckpointOnContainerExit(
+	ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, member *captureMember,
+) (bool, error) {
 	failed := failedCheckpointContainer(pod)
 	if failed == nil {
 		return false, nil
@@ -571,8 +651,14 @@ func (w *NodeController) failCheckpointOnContainerExit(ctx context.Context, cont
 	logger := logr.FromContextOrDiscard(ctx).WithValues("container", failed.Name)
 	logger.Info("Checkpoint container failed", "exit_code", term.ExitCode, "reason", term.Reason)
 	emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning, "CheckpointFailed", message)
-	w.killRunningContainers(ctx, logger, pod, fmt.Sprintf("checkpoint container %s failed", failed.Name))
-	if err := w.setSnapshotContentFailed(ctx, content, "CheckpointContainerFailed", errors.New(message)); err != nil {
+	var err error
+	if member != nil {
+		err = w.failBeforeJoin(ctx, content, pod, member, "CheckpointContainerFailed", errors.New(message))
+	} else {
+		w.stopRunningContainers(ctx, logger, pod)
+		err = w.setSnapshotContentFailed(ctx, content, "CheckpointContainerFailed", errors.New(message))
+	}
+	if err != nil {
 		return true, fmt.Errorf("write PodSnapshotContent failed status %q: %w", content.Name, err)
 	}
 	return true, nil
@@ -605,24 +691,16 @@ func preflightCuInterpose(pod *corev1.Pod, target string) (bool, error) {
 	return false, fmt.Errorf("cuinterpose target container %q not found", target)
 }
 
-// killRunningContainers SIGKILLs every still-running container in the pod, resolving each
-// container's host PID through the node runtime. Best-effort: resolution and signal errors are
-// logged and skipped so one stuck container does not block terminating the rest.
-func (w *NodeController) killRunningContainers(ctx context.Context, logger logr.Logger, pod *corev1.Pod, reason string) {
+// stopRunningContainers stops the running container IDs observed for the
+// source Pod. A replacement has a different ID. A failed stop is logged so
+// the sweep can still stop the other siblings.
+func (w *NodeController) stopRunningContainers(ctx context.Context, logger logr.Logger, pod *corev1.Pod) {
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.State.Running == nil || cs.ContainerID == "" {
 			continue
 		}
-		containerID := snapshotruntime.StripCRIScheme(cs.ContainerID)
-		resolveCtx, cancel := context.WithTimeout(ctx, containerResolveAttemptTimeout)
-		pid, _, err := w.runtime.ResolveContainer(resolveCtx, containerID)
-		cancel()
-		if err != nil {
-			logger.Error(err, "Failed to resolve running checkpoint container", "container", cs.Name)
-			continue
-		}
-		if err := snapshotruntime.SendSignalToPID(logger, pid, syscall.SIGKILL, reason); err != nil {
-			logger.Error(err, "Failed to signal running checkpoint container", "container", cs.Name)
+		if err := w.stopContainer(ctx, cs.ContainerID); err != nil {
+			logger.Error(err, "Failed to stop running checkpoint container", "container", cs.Name)
 		}
 	}
 }
@@ -634,6 +712,7 @@ func podLabelPatchBase(pod *corev1.Pod) *corev1.Pod {
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		Namespace: pod.Namespace,
 		Name:      pod.Name,
+		UID:       pod.UID,
 		Labels:    maps.Clone(pod.Labels),
 	}}
 }
@@ -659,10 +738,15 @@ func (w *NodeController) removeCaptureEligibleLabel(ctx context.Context, pod *co
 	if _, ok := pod.Labels[snapshotv1alpha1.CaptureEligibleLabel]; !ok {
 		return
 	}
-	base := podLabelPatchBase(pod)
-	updated := base.DeepCopy()
-	delete(updated.Labels, snapshotv1alpha1.CaptureEligibleLabel)
-	if err := w.client.Patch(ctx, updated, client.MergeFrom(base)); err != nil {
+	// Carry the UID in the patch itself so a replacement cannot lose its label.
+	body, err := json.Marshal(map[string]map[string]any{"metadata": {
+		"uid":    pod.UID,
+		"labels": map[string]any{snapshotv1alpha1.CaptureEligibleLabel: nil},
+	}})
+	if err == nil {
+		err = w.client.Patch(ctx, podLabelPatchBase(pod), client.RawPatch(ktypes.MergePatchType, body))
+	}
+	if err != nil {
 		logr.FromContextOrDiscard(ctx).Error(err, "Failed to remove capture-eligible label", "pod", pod.Name)
 	}
 }
@@ -804,10 +888,9 @@ func (w *NodeController) setSnapshotContentFailed(ctx context.Context, content *
 	return w.client.Status().Patch(ctx, content, patch)
 }
 
-// executorCheckpoint is the production checkpointFn. The reconciler has already resolved the
-// container ID and host PID. It runs executor.Checkpoint to the destination and verifies the
-// artifact directory. On dump or verification failure it SIGKILLs the CUDA-locked process before
-// returning the error; on success the dump itself has already terminated the source process.
+// executorCheckpoint runs the checkpoint and verifies its artifact directory.
+// A completed dump already ended the source. The caller handles any recovery
+// for a failed checkpoint.
 //
 // When params.StoreID is set, PageBroker's descriptor is the proof of
 // success, so the filesystem verification below does not run.
@@ -822,6 +905,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		NodeName:             w.config.NodeName,
 		PodName:              params.Pod.Name,
 		PodNamespace:         params.Pod.Namespace,
+		PodUID:               string(params.Pod.UID),
 		PodIP:                params.Pod.Status.PodIP,
 		Pod:                  podEnvironment(params.Pod, params.ContainerName),
 		Clientset:            w.clientset,
@@ -830,10 +914,12 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,
+		Group:                params.Group,
+		RecordMemberStarted:  params.RecordMemberStarted,
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.
-	artifact, err := executor.Checkpoint(ctx, w.runtime, log, req, w.config)
+	artifact, err := w.executeCheckpointFn(ctx, w.runtime, log, req, w.config)
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint: %w", err)
 	}
@@ -850,36 +936,10 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		} else {
 			verifyErr = fmt.Errorf("verify checkpoint path %s: not a directory", params.HostPath)
 		}
-		if killErr := w.killCheckpointProcess(log, params.ContainerPID, "checkpoint verification failed"); killErr != nil {
-			log.Error(killErr, "Failed to kill target after checkpoint verification failure")
-		}
-		return nil, verifyErr
+		return nil, executor.SourceEndedFailure(fmt.Errorf("cannot verify the completed checkpoint: %w", verifyErr), 0)
 	}
 
 	return nil, nil
-}
-
-// killCheckpointProcess SIGKILLs the CUDA-locked process so it does not hang after a failed dump.
-// ESRCH (already exited) is success. Any other signal error is returned so callers can fail closed.
-func (w *NodeController) killCheckpointProcess(log logr.Logger, pid int, reason string) error {
-	if err := w.sendSignalFn(log, pid, syscall.SIGKILL, reason); err != nil {
-		if errors.Is(err, syscall.ESRCH) {
-			return nil
-		}
-		log.Error(err, "Failed to signal checkpoint process", "reason", reason)
-		return err
-	}
-	return nil
-}
-
-// containerIDForName returns the running container's CRI-stripped ID, or "" if absent.
-func containerIDForName(pod *corev1.Pod, containerName string) string {
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == containerName {
-			return snapshotruntime.StripCRIScheme(cs.ContainerID)
-		}
-	}
-	return ""
 }
 
 // isContentTerminal reports whether the work order already has a terminal condition.

@@ -398,6 +398,22 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
          /var/run/secrets/snapshot-coordinator/token. The coordinator admits
          it only for members on the agent's own node. */}}
 
+{{/* The label selector of the coordinator Pods, as the coordinator DaemonSet selects
+     them: snapshot.selectorLabels and the coordinator's component label, in the
+     comma-separated form of an --coordinator-selector flag. Read line by line, so
+     a value is never reparsed as a YAML number. */}}
+{{- define "snapshot.coordinatorPodSelector" -}}
+{{- $pairs := list -}}
+{{- range $line := splitList "\n" (include "snapshot.selectorLabels" .) -}}
+{{- $kv := splitList ": " $line -}}
+{{- if eq (len $kv) 2 -}}
+{{- $pairs = append $pairs (printf "%s=%s" (first $kv) (last $kv)) -}}
+{{- end -}}
+{{- end -}}
+{{- $pairs = append $pairs "app.kubernetes.io/component=snapshot-coordinator" -}}
+{{- join "," $pairs -}}
+{{- end -}}
+
 {{/* The name the coordinators' serving certificate carries, which agents
      verify. It is never resolved. */}}
 {{- define "snapshot.coordinatorServerName" -}}
