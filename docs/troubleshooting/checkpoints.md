@@ -69,7 +69,7 @@ The reason is on the member's `PodSnapshot` and in the group's status:
 | Reason | Cause | What to do |
 | --- | --- | --- |
 | `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Let `PodGroupSnapshot` create member snapshots and enable pod groups on their agents. See [Pod Group Membership](../reference/api.md#pod-group-membership) |
-| `CoordinatorUnreachable` | The join ended early. The group resource may have been deleted or replaced, its configuration may be invalid, or the session may not contain the member | Check the group resource and the agent log for the member's join error |
+| `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
 | `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
 | `CheckpointInterrupted` | The agent found a checkpoint that had already started. It tries to stop the recorded container. If it cannot stop it, the source may still be suspended | Check the member's message, then take a new `PodGroupSnapshot` |
 
@@ -131,10 +131,13 @@ Whether the workload is still running after any of these: see
 ## After a Failed Checkpoint, Is the Workload Still Running?
 
 A failure after the workload was suspended terminates the source Pod, unless the
-agent resumes it for another attempt. The outcome is reported on that pod:
-`SourcePodResumed` when the agent put it back for another attempt,
-`SourcePodTerminated` when the checkpoint ended, and `SourcePodTerminationFailed`
-when it could not be stopped.
+agent resumes it for another attempt. The agent emits `SourcePodResumed` if it
+resumes the source, `SourcePodTerminated` if it stops the source, or
+`SourcePodTerminationFailed` if it cannot stop the source.
+
+A failure after the dump completes still emits the checkpoint failure event.
+The agent emits no `SourcePodTerminated` event because the dump already ended the
+source.
 
 ```bash
 kubectl get events -n <ns> --field-selector involvedObject.name=<source-pod>

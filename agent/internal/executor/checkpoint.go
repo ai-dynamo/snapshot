@@ -81,11 +81,11 @@ func SourceEndedFailure(err error, retries int) error {
 	return &sourceEndedError{error: err, retries: retries}
 }
 
-// SourceEndedOf reports how many dump retries ran and whether the dump
-// ended the source before the error.
+// SourceEndedOf reports whether a dump ended the source before the error and
+// how many times that dump was retried.
 func SourceEndedOf(err error) (retries int, ended bool) {
-	if ended, ok := errors.AsType[*sourceEndedError](err); ok {
-		return ended.retries, true
+	if failure, ok := errors.AsType[*sourceEndedError](err); ok {
+		return failure.retries, true
 	}
 	return 0, false
 }

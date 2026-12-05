@@ -204,12 +204,11 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 			NodeName: testNodeName,
 			Storage:  types.StorageSpec{Type: "pvc", BasePath: t.TempDir()},
 		},
-		clientset: fake.NewClientset(coreObjects...),
-		client:    clientBuilder.Build(),
-		runtime:   &fakeRuntime{},
-		injector:  noopInjector{},
-		restoreFn: executor.Restore,
-
+		clientset:                 fake.NewClientset(coreObjects...),
+		client:                    clientBuilder.Build(),
+		runtime:                   &fakeRuntime{},
+		injector:                  noopInjector{},
+		restoreFn:                 executor.Restore,
 		writePodControlSentinelFn: func(context.Context, string, string, string, []byte) error { return nil },
 		readPodControlSentinelFn:  func(string, string, string) ([]byte, error) { return nil, nil },
 
@@ -2025,7 +2024,7 @@ func TestFailRestoreWithCheckPreservesTheRestoreError(t *testing.T) {
 	assert.ErrorIs(t, err, targetstatus.ErrContainerChanged)
 }
 
-func TestRunRestoreFailureKillsPlaceholder(t *testing.T) {
+func TestRunRestoreFailureStopsPlaceholder(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	pod.Finalizers = []string{restorePodFinalizer}
 	w := makeTestController(t, pod)
@@ -2036,16 +2035,19 @@ func TestRunRestoreFailureKillsPlaceholder(t *testing.T) {
 		restoreCalls++
 		return executor.RestoreResult{}, errors.New("criu restore failed")
 	}
-	stopCalls := 0
+	var calls []string
+	w.writePodControlSentinelFn = func(_ context.Context, _, _, name string, _ []byte) error {
+		calls = append(calls, "write "+name)
+		return nil
+	}
 	w.runtime.(*fakeRuntime).terminateContainerFn = func(_ context.Context, id string) error {
-		assert.Equal(t, testContainerID, id)
-		stopCalls++
+		calls = append(calls, "stop "+id)
 		return nil
 	}
 	err := w.runRestore(context.Background(), context.WithoutCancel(context.Background()), pod, &restorePlan{artifact: artifact}, "main", testContainerID, time.Time{}, true)
 	require.Error(t, err)
 	assert.Equal(t, 1, restoreCalls)
-	assert.Equal(t, 1, stopCalls)
+	assert.Equal(t, []string{"write " + podcontract.RestoreFailedFile, "stop " + testContainerID}, calls)
 }
 
 // TestRestorePublicationRefusesAnObservedReplacement exercises the final
@@ -2229,10 +2231,10 @@ func TestRunRestoreWritesRestoredPIDToCompletionSentinel(t *testing.T) {
 	assert.Equal(t, 77, parsed.PID)
 }
 
-// Every path that kills the placeholder first tries to leave restore-failed, so
-// a restarted container does not wait for a restore that will not come. The
-// marker is best effort: the kill happens even when it cannot be written.
-func TestRunRestoreMarksFailureBeforeKillingPlaceholder(t *testing.T) {
+// Every path that stops the placeholder first tries to leave restore-failed,
+// so a restarted container does not wait for a restore that will not come.
+// The agent still stops the placeholder if it cannot write the marker.
+func TestRunRestoreMarksFailureBeforeStoppingPlaceholder(t *testing.T) {
 	for name, tc := range map[string]struct {
 		restoreErr     error
 		failedWriteErr error

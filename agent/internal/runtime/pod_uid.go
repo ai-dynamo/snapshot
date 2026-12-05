@@ -34,8 +34,8 @@ func resolveContainerPodUID(ctx context.Context, svc containerStatusService, con
 	return uid, nil
 }
 
-// ResolveContainerPodUIDWithRetry retries a transient runtime error. NotFound
-// is returned immediately so the caller can apply its own missing-record rule.
+// ResolveContainerPodUIDWithRetry retries every error within the retry budget
+// except NotFound. It returns NotFound immediately for the caller to handle.
 func ResolveContainerPodUIDWithRetry(ctx context.Context, rt Runtime, id string) (string, error) {
 	var uid string
 	var missing error

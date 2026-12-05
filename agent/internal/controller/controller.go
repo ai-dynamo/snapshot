@@ -311,11 +311,9 @@ func newDefaultController(
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents"},
 		),
 
-		restoreFn: executor.Restore,
-
+		restoreFn:                 executor.Restore,
 		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
-
-		readPodControlSentinelFn: snapshotruntime.ReadPodControlSentinel,
+		readPodControlSentinelFn:  snapshotruntime.ReadPodControlSentinel,
 
 		hostProcPath:         snapshotruntime.HostProcPath,
 		stagingCapacityFn:    snapshotruntime.StagingCapacity,
@@ -1294,11 +1292,15 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 //  2. Write a restore-complete sentinel holding the restored PID: the
 //     CRIU-restored process resumes inside the polling loop that waits on
 //     this file, exits quiescence, and resumes the engine. On failure, write
-//     restore-failed and kill the placeholder instead.
+//     restore-failed and stop the destination container through CRI instead.
 //  3. With a lifecycle.postRestore action, notify the application within the
 //     same deadline. The restore preflight already checked its settings;
 //     nothing checks its file before step 2, so the release is not delayed.
-//     A failure here also fails the restore and kills the container.
+//     A failure here also writes restore-failed and stops the destination
+//     through CRI.
+//
+// If shutdown interrupts the restore, the next agent recovers from its
+// status and markers.
 func (w *NodeController) runRestore(ctx, publicationCtx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID string, startedAt time.Time, recovering bool) (retErr error) {
 	op := w.newRestoreOperation(pod, plan, destination, containerID, startedAt)
 	// Without this the placeholder keeps waiting for a restore that panicked.
@@ -1379,8 +1381,8 @@ func (op *restoreOperation) recoverPostRestore(ctx context.Context) error {
 	return nil
 }
 
-// recoverCompletedRestore avoids replaying CRIU when the destination-scoped
-// completion sentinel proves the operation already finished.
+// recoverCompletedRestore checks the destination's recorded failure before
+// using its completion sentinel to resume without replaying CRIU.
 func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, error) {
 	condition := findRestoredCondition(op.pod)
 	if condition == nil || condition.Status != corev1.ConditionFalse || condition.Reason != podcontract.RestoreReasonInProgress {

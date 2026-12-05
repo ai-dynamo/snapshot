@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package targetstatus writes restore Pod conditions through [Apply] and
-// [ApplyWithPodIP], including standalone restore refusals. The API server checks the expected Pod UID
-// and the resourceVersion read by the agent. After a conflict, the package
-// reads the Pod again and checks its UID and, for groups, its attempt claim.
-// Each apply changes only the conditions its field manager owns.
+// [ApplyWithPodIP], including standalone restore refusals. The API server
+// checks the expected Pod UID and resourceVersion. On each write, including
+// after a conflict, the package checks the claim and any supplied container
+// or IP pin. It also checks that an unclaimed Pod's declaration stayed the
+// same. Each apply changes only the conditions its field manager owns.
 package targetstatus
 
 import (

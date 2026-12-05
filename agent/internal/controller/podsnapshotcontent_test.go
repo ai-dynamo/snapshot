@@ -466,20 +466,17 @@ func TestCheckpointSweepUsesTheInspectedSiblingID(t *testing.T) {
 	pod := podWithFailedSibling()
 	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
 	var attempts []string
-	replacementRunning := false
-	w.runtime = &fakeRuntime{terminateContainerFn: func(_ context.Context, id string) error {
-		replacementRunning = true
+	w.runtime = &fakeRuntime{terminateContainerFn: func(ctx context.Context, id string) error {
 		attempts = append(attempts, id)
-		if id == "containerd://replacement" {
-			replacementRunning = false
-		}
-		// Stopping the disappeared container is a successful no-op.
-		return nil
+		replacement := getPod(t, w, pod.Namespace, pod.Name)
+		replacement.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+		return w.client.Status().Update(ctx, replacement)
 	}}
 
 	require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
 	require.Equal(t, []string{"containerd://main-id"}, attempts)
-	require.True(t, replacementRunning)
+	live := getPod(t, w, pod.Namespace, pod.Name)
+	require.Equal(t, "containerd://replacement", live.Status.ContainerStatuses[0].ContainerID)
 	failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, failed)
 	require.Equal(t, "CheckpointContainerFailed", failed.Reason)
@@ -497,9 +494,9 @@ func TestFailCheckpointOnContainerExit_IgnoresCleanExit(t *testing.T) {
 	assert.False(t, handled)
 }
 
-// TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource checks that a
+// TestReconcileCapture_NonOwnerNeverStopsTheOwnersSource checks that a
 // second work order cannot sweep the owner's Pod when the source exits.
-func TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource(t *testing.T) {
+func TestReconcileCapture_NonOwnerNeverStopsTheOwnersSource(t *testing.T) {
 	owner := makeWorkOrder("podsnapshotcontent-old", "node-a", "abc")
 	owner.CreationTimestamp = metav1.Unix(1000, 0)
 	sibling := makeWorkOrder("podsnapshotcontent-new", "node-a", "abc")
@@ -1184,7 +1181,7 @@ func TestRunCheckpoint_WritesFailedOnError(t *testing.T) {
 	assert.Equal(t, reasonCheckpointFailed, cond.Reason)
 }
 
-func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
+func TestExecutorCheckpointInspectionFailureLeavesTheSourceRunning(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{})
 	w.config.PageBroker = snapshottypes.PageBrokerSpec{ControlSocketPath: filepath.Join(t.TempDir(), "pagebroker.sock")}
 	ctx, target := startKillableTarget(t)
@@ -1212,7 +1209,7 @@ func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
-func TestExecutorCheckpointArtifactCheckDoesNotSignalSource(t *testing.T) {
+func TestExecutorCheckpointArtifactCheckDoesNotStopSource(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{})
 	stopped := recordContainerStops(w, 0)
 	w.executeCheckpointFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *snapshottypes.AgentConfig) (*pagebroker.PublishedArtifact, error) {
@@ -1224,6 +1221,8 @@ func TestExecutorCheckpointArtifactCheckDoesNotSignalSource(t *testing.T) {
 		HostPath:     filepath.Join(t.TempDir(), "missing"),
 	})
 	require.ErrorIs(t, err, os.ErrNotExist)
+	_, ended := executor.SourceEndedOf(err)
+	assert.True(t, ended)
 	assert.Empty(t, stopped(), "the dump already ended the source")
 }
 

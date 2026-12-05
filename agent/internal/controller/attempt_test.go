@@ -8,8 +8,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -595,47 +595,45 @@ func TestClassifyAttemptDoesNotRetryAFailedAbort(t *testing.T) {
 // when a later attempt failed before suspending anything — the stuck Pod that
 // terminating on the first failure avoids.
 func TestRunCheckpointEndsASourceRevivedForARetryThatDidNotCome(t *testing.T) {
-	attemptRetryInitialDelayOriginal := attemptRetryInitialDelay
-	t.Cleanup(func() { attemptRetryInitialDelay = attemptRetryInitialDelayOriginal })
-	attemptRetryInitialDelay = time.Millisecond
+	synctest.Test(t, func(t *testing.T) {
+		content := makeWorkOrder("content-a", "node-a", "a")
+		pod := makeSourcePod()
+		w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+		w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
+		stopped := recordContainerStops(w, 0)
+		retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
 
-	content := makeWorkOrder("content-a", "node-a", "a")
-	w := makeNodeController(t, &fakeCheckpointer{}, content)
-	w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
-	pod := makeSourcePod()
-	stopped := recordContainerStops(w, 0)
-	retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
-
-	attempts := 0
-	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
-		attempts++
-		if attempts == 1 {
-			// Suspended the workload, so recovery revives it for the retry.
-			return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
+		attempts := 0
+		w.checkpointFn = func(ctx context.Context, _ CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			attempts++
+			if attempts == 1 {
+				// Suspended the workload, so recovery revives it for the retry.
+				return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
+			}
+			// The retry fails before it suspends anything. The Pod reports a
+			// new container by the time recovery ends the original capture.
+			replacement := getPod(t, w, pod.Namespace, pod.Name)
+			replacement.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+			require.NoError(t, w.client.Status().Update(ctx, replacement))
+			return nil, retryable
 		}
-		// The retry fails before it suspends anything. The Pod reports a
-		// new container by the time recovery ends the original capture.
-		pod.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
-		return nil, retryable
-	}
 
-	require.NoError(t, w.runCheckpoint(context.Background(), content, pod,
-		"main", "cid", os.Getpid(), false, string(content.UID), t.TempDir()))
+		require.NoError(t, w.runCheckpoint(t.Context(), content, pod,
+			"main", "cid", os.Getpid(), false, string(content.UID), t.TempDir()))
 
-	require.Equal(t, 2, attempts)
-	require.Equal(t, []string{"cid"}, stopped())
-	cs := w.clientset.(*fake.Clientset)
-	assert.True(t, sawEventReason(cs, reasonSourcePodResumed), "the first failure revived the source")
-	assert.True(t, sawEventReason(cs, reasonSourcePodTerminated),
-		"the revived source must not be left running once no attempt is coming")
+		require.Equal(t, 2, attempts)
+		require.Equal(t, []string{"cid"}, stopped())
+		live := getPod(t, w, pod.Namespace, pod.Name)
+		require.Equal(t, "containerd://replacement", live.Status.ContainerStatuses[0].ContainerID)
+		cs := w.clientset.(*fake.Clientset)
+		assert.True(t, sawEventReason(cs, reasonSourcePodResumed), "the first failure revived the source")
+		assert.True(t, sawEventReason(cs, reasonSourcePodTerminated),
+			"the revived source must not be left running once no attempt is coming")
+	})
 }
 
 // The retry's successful dump ended the source before the commit or verification failed.
-func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
-	originalDelay := attemptRetryInitialDelay
-	t.Cleanup(func() { attemptRetryInitialDelay = originalDelay })
-	attemptRetryInitialDelay = time.Millisecond
-
+func TestRunCheckpointDoesNotStopAfterARetryDumpsTheSource(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		commitErr error
@@ -650,39 +648,41 @@ func TestRunCheckpointDoesNotSignalAfterARetryDumpsTheSource(t *testing.T) {
 			message: "overlay capture failed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			content := makeWorkOrder("content-a", "node-a", "a")
-			w := makeNodeController(t, &fakeCheckpointer{}, content)
-			w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
-			attempts := 0
-			retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
-			w.checkpointFn = w.executorCheckpoint
-			w.executeCheckpointFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error) {
-				attempts++
-				if attempts == 1 {
-					return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
+			synctest.Test(t, func(t *testing.T) {
+				content := makeWorkOrder("content-a", "node-a", "a")
+				w := makeNodeController(t, &fakeCheckpointer{}, content)
+				w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
+				attempts := 0
+				retryable := pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
+				w.checkpointFn = w.executorCheckpoint
+				w.executeCheckpointFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.CheckpointRequest, *types.AgentConfig) (*pagebroker.PublishedArtifact, error) {
+					attempts++
+					if attempts == 1 {
+						return nil, executor.SuspendedSourceFailure(retryable, executor.SuspendedSource{})
+					}
+					return nil, tc.commitErr
 				}
-				return nil, tc.commitErr
-			}
-			stopped := recordContainerStops(w, 0)
-			path := filepath.Join(t.TempDir(), "missing-artifact")
+				stopped := recordContainerStops(w, 0)
+				path := filepath.Join(t.TempDir(), "missing-artifact")
 
-			require.NoError(t, w.runCheckpoint(t.Context(), content, makeSourcePod(),
-				"main", "cid", os.Getpid(), false, string(content.UID), path))
+				require.NoError(t, w.runCheckpoint(t.Context(), content, makeSourcePod(),
+					"main", "cid", os.Getpid(), false, string(content.UID), path))
 
-			require.Equal(t, 2, attempts)
-			cs := w.clientset.(*fake.Clientset)
-			assert.True(t, sawEventReason(cs, reasonSourcePodResumed))
-			assert.False(t, sawEventReason(cs, reasonSourcePodTerminated))
-			assert.Empty(t, stopped(), "the ended source needs no CRI stop")
-			live := getContent(t, w, content.Name)
-			failed := meta.FindStatusCondition(live.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-			require.NotNil(t, failed)
-			assert.Contains(t, failed.Message, tc.message)
-			require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, live)))
-			require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
-			assert.Equal(t, failed, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
-			assert.Equal(t, 2, attempts)
-			assert.Empty(t, stopped())
+				require.Equal(t, 2, attempts)
+				cs := w.clientset.(*fake.Clientset)
+				assert.True(t, sawEventReason(cs, reasonSourcePodResumed))
+				assert.False(t, sawEventReason(cs, reasonSourcePodTerminated))
+				assert.Empty(t, stopped(), "the ended source needs no CRI stop")
+				live := getContent(t, w, content.Name)
+				failed := meta.FindStatusCondition(live.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Contains(t, failed.Message, tc.message)
+				require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, live)))
+				require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
+				assert.Equal(t, failed, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+				assert.Equal(t, 2, attempts)
+				assert.Empty(t, stopped())
+			})
 		})
 	}
 }

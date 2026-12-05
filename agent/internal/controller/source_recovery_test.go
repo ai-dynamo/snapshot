@@ -91,7 +91,7 @@ func TestReviveSourceLeavesAReleasedTreeRunning(t *testing.T) {
 
 // The kill is the fallback, not the default: it fires exactly when revival
 // could not put the workload back.
-func TestRecoverSourceKillsOnlyWhatCannotBeRevived(t *testing.T) {
+func TestRecoverSourceStopsOnlyWhatCannotBeRevived(t *testing.T) {
 	w, kills, _ := recoveryController(errors.New("process is failed"))
 
 	w.recoverSourceAfterFailedDump(context.Background(), logr.Discard(), nil, "original-container", os.Getpid(),

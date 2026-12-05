@@ -297,8 +297,9 @@ func contentStarted(content *snapshotv1alpha1.PodSnapshotContent) bool {
 //
 // A failed member reports its own reason, or the attempt's when it failed
 // because the attempt ended. A member that never started is left as Snapshot
-// found it, without the capture-eligible label; one that started is
-// terminated. A panic after the member joined fails it in the same way.
+// found it, without the capture-eligible label. For a member that started,
+// the agent stops the source unless the completed dump already ended it.
+// A panic after the member joined fails it in the same way.
 func (w *NodeController) runGroupCheckpoint(
 	ctx context.Context,
 	content *snapshotv1alpha1.PodSnapshotContent,
@@ -372,8 +373,9 @@ func (w *NodeController) runGroupCheckpoint(
 
 // endFailedMember ends a member whose capture failed after it joined its
 // attempt. It fails the attempt, which closes the session. It terminates the
-// container recorded when the member started and leaves any other source
-// as found. Then it records the failure on the content.
+// container recorded when the member started unless the completed dump
+// already ended it. It leaves any other source as found, then records the
+// failure on the content.
 func (w *NodeController) endFailedMember(
 	ctx context.Context, logger logr.Logger, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod,
 	g *group.Member, reason string, cause error,

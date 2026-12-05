@@ -417,6 +417,7 @@ type failedAttempt struct {
 	failure captureFailure
 	// sourceEnded means the dump completed before the capture failed.
 	sourceEnded bool
+	// dumpRetries counts repeats of the dump within this attempt.
 	dumpRetries int
 	// suspended describes the workload the attempt left suspended, and
 	// suspendedSource reports whether it left one at all.

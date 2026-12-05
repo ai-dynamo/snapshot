@@ -22,8 +22,8 @@ import (
 )
 
 // errRestoreInterrupted leaves the restore in progress for the next agent.
-// Recovery checks the recorded start and the release marker to decide what
-// work remains.
+// Standalone recovery checks Restored=False with reason RestoreInProgress
+// and the restore-failed and restore-complete markers.
 var errRestoreInterrupted = errors.New("the agent stopped before restore work finished")
 
 // postRestoreHandler is one kind of lifecycle.postRestore action. The

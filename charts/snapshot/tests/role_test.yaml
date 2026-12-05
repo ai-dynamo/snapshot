@@ -37,6 +37,12 @@ tests:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores"]
             verbs: ["get", "list", "watch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+            verbs: ["get", "list", "watch"]
 
   - it: omits group read access by default
     documentSelector:
