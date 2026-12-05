@@ -412,9 +412,9 @@ TEST_F(ModelStreamerTransferEngineTest, AcceptsValidStorageOfTheConfiguredStore)
 {
   ModelStreamerTransferEngine engine(Config());
   const auto target = StoreTarget();
-  auto artifact = engine.ResolveArtifactTarget(target);
+  const auto artifact = engine.ResolveArtifactTarget(target);
   EXPECT_EQ(artifact.store_id(), target.store_id());
-  *artifact.mutable_storage() = target.storage();
+  ASSERT_TRUE(artifact.has_storage());
   EXPECT_NO_THROW(engine.ValidateArtifact(artifact));
 }
 
@@ -429,14 +429,32 @@ TEST_F(ModelStreamerTransferEngineTest, RejectsInvalidStorageOnTargetsAndArtifac
   EXPECT_THROW(engine.ValidateArtifact(artifact), std::invalid_argument);
 }
 
-TEST_F(ModelStreamerTransferEngineTest, ValidStorageOfAnotherStoreStillFailsWithStoreMismatch)
+TEST_F(ModelStreamerTransferEngineTest, ResolvesAndValidatesAnotherStoreWithExplicitStorage)
 {
   ModelStreamerTransferEngine engine(Config());
   auto target = StoreTarget();
+  target.set_store_id("different-store");
+  auto* storage = target.mutable_storage()->mutable_s3();
+  storage->set_endpoint("https://other.example.invalid");
+  storage->set_bucket("different-bucket");
+  storage->set_credentials("[default]\naws_access_key_id=fake-access\naws_secret_access_key=fake-secret\n");
+
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  EXPECT_EQ(artifact.store_id(), target.store_id());
+  EXPECT_EQ(artifact.artifact_handle(), "artifacts/content-1/containers/main");
+  ASSERT_TRUE(artifact.storage().has_s3());
+  EXPECT_TRUE(artifact.storage().SerializeAsString() == target.storage().SerializeAsString());
+  EXPECT_NO_THROW(engine.ValidateArtifact(artifact));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, AnotherStoreWithoutStorageStillFailsWithStoreMismatch)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto target = StoreTarget();
+  target.clear_storage();
   auto artifact = engine.ResolveArtifactTarget(target);
   target.set_store_id("different-store");
   artifact.set_store_id(target.store_id());
-  *artifact.mutable_storage() = target.storage();
 
   try {
     (void)engine.ResolveArtifactTarget(target);
