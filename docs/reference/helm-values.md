@@ -175,6 +175,9 @@ that the operator and agents support pod groups. See
 | `coordinator.tls.trust.key`           | `ca.crt`                                    | Key holding the CA bundle in your ConfigMap or Secret.                                                                             |
 | `coordinator.tls.serverName`          | `""`                                        | DNS name your serving certificate carries, which agents verify. It is never resolved. Empty: `<fullname>-coordinator.<namespace>`. |
 
+The chart rejects unknown top-level `coordinator` keys and unknown keys in its
+TLS settings, even when pod groups are disabled.
+
 With `podGroups.enabled`, the coordinator uses its own ServiceAccount,
 `<fullname>-coordinator`. The `serviceAccount.*` values configure the agents'
 account. Choose an agent account name distinct from the coordinator's.

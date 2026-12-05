@@ -136,7 +136,7 @@ tests:
       - hasDocuments:
           count: 0
 
-  - it: does not check the coordinator's values while pod groups are off
+  - it: skips the template's TLS checks when pod groups are off
     template: templates/coordinator-daemonset.yaml
     set:
       coordinator.tls.serving.secretName: my-serving
@@ -1092,6 +1092,33 @@ tests:
           content: "--max-library-value-bytes=0"
 
   # The schema.
+
+  - it: refuses unknown coordinator and TLS keys when pod groups are on
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      coordinator.tsl.serving.secretName: typo
+      coordinator.tls.serverNmae: typo
+      coordinator.tls.serving.secretname: typo
+      coordinator.tls.trust.configmapname: typo
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/coordinator': additional properties 'tsl' not allowed"
+      - failedTemplate:
+          errorPattern: "at '/coordinator/tls': additional properties 'serverNmae' not allowed"
+      - failedTemplate:
+          errorPattern: "at '/coordinator/tls/serving': additional properties 'secretname' not allowed"
+      - failedTemplate:
+          errorPattern: "at '/coordinator/tls/trust': additional properties 'configmapname' not allowed"
+
+  - it: refuses an unknown TLS key when pod groups are off
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: false
+      coordinator.tls.serving.secretname: typo
+    asserts:
+      - failedTemplate:
+          errorPattern: "at '/coordinator/tls/serving': additional properties 'secretname' not allowed"
 
   - it: refuses a port above 65535
     template: templates/coordinator-daemonset.yaml
