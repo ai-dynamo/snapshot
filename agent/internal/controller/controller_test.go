@@ -1712,6 +1712,9 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 	w.readPodControlSentinelFn = func(podUID, destination, name string) ([]byte, error) {
 		assert.Equal(t, string(pod.UID), podUID)
 		assert.Equal(t, "main", destination)
+		if name == podcontract.RestoreFailedFile {
+			return nil, nil
+		}
 		assert.Equal(t, podcontract.RestoreCompleteFile, name)
 		if sentinelWritten {
 			return []byte("pid=1\n"), nil
@@ -2513,6 +2516,9 @@ func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T
 			w.readPodControlSentinelFn = func(podUID, destination, name string) ([]byte, error) {
 				assert.Equal(t, "verified-host-uid", podUID)
 				assert.Equal(t, "main", destination)
+				if name == podcontract.RestoreFailedFile {
+					return nil, nil
+				}
 				assert.Equal(t, podcontract.RestoreCompleteFile, name)
 				if replaced {
 					live := pod.DeepCopy()
@@ -2558,7 +2564,10 @@ func TestStandaloneRecoveryNeedsTheOriginalRuntimeContainer(t *testing.T) {
 				}
 				return "", status.Error(codes.NotFound, "original container disappeared")
 			}
-			w.readPodControlSentinelFn = func(_, _, _ string) ([]byte, error) {
+			w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+				if name == podcontract.RestoreFailedFile {
+					return nil, nil
+				}
 				markerReads++
 				return []byte("pid=77\n"), nil
 			}
@@ -2606,7 +2615,12 @@ func TestStandaloneRecoveryChecksTerminatedDestinationIdentity(t *testing.T) {
 			rt.containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
 				return tc.state, nil
 			}
-			w.readPodControlSentinelFn = func(_, _, _ string) ([]byte, error) { return []byte("pid=77\n"), nil }
+			w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+				if name == podcontract.RestoreCompleteFile {
+					return []byte("pid=77\n"), nil
+				}
+				return nil, nil
+			}
 			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 				t.Fatal("recovery must never replay CRIU after finding the release marker")
 				return executor.RestoreResult{}, nil

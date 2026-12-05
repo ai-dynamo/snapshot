@@ -215,7 +215,55 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.readPodControlSentinelFn = func(string, string, string) ([]byte, error) { return []byte("pid=77\n"), nil }
+	h.w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+		if name == podcontract.RestoreCompleteFile {
+			return []byte("pid=77\n"), nil
+		}
+		return nil, nil
+	}
+}
+
+// TestStandaloneRecoveryKeepsRecordedFailure verifies the terminal status
+// and side effects when a previous agent recorded a failed restore.
+func TestStandaloneRecoveryKeepsRecordedFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		complete bool
+		readErr  error
+		want     string
+	}{
+		{name: "both markers", complete: true, want: podcontract.RestoreReasonFailed},
+		{name: "failure marker alone", want: podcontract.RestoreReasonFailed},
+		{name: "failure marker unreadable", complete: true, readErr: errors.New("control volume unavailable"),
+			want: podcontract.RestoreReasonInProgress},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newPostRestoreHarness(t, httpPostRestoreSpec())
+			recoveringPod(h)
+			h.plan.mappings = []podcontract.ContainerMapping{{Source: "main", Destination: "main"}}
+			h.w.readPodControlSentinelFn = func(_, _, marker string) ([]byte, error) {
+				switch marker {
+				case podcontract.RestoreFailedFile:
+					if tc.readErr != nil {
+						return nil, tc.readErr
+					}
+					return []byte("post-restore action failed"), nil
+				case podcontract.RestoreCompleteFile:
+					if tc.complete {
+						return []byte("pid=77\n"), nil
+					}
+				}
+				return nil, nil
+			}
+
+			requeue := h.w.restorePodContainers(t.Context(), context.WithoutCancel(t.Context()),
+				h.pod, h.plan, h.pod.Namespace+"/"+h.pod.Name)
+			assert.Contains(t, string(lastPodStatusApply(t, h.w).GetPatch()), fmt.Sprintf(`"reason":%q`, tc.want))
+			assert.Equal(t, tc.want == podcontract.RestoreReasonInProgress, requeue)
+			assert.Zero(t, h.restores, "the executor must not replay CRIU")
+			assert.Empty(t, h.recordedEvents(), "no POST, marker write or container stop")
+		})
+	}
 }
 
 func TestPostRestoreAction(t *testing.T) {

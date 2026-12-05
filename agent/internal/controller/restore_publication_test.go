@@ -249,7 +249,12 @@ func TestStandaloneRecoveryLookupRetries(t *testing.T) {
 					Reason: podcontract.RestoreReasonInProgress,
 				})
 				w := makeTestController(t, pod)
-				w.readPodControlSentinelFn = func(_, _, _ string) ([]byte, error) { return []byte("pid=77\n"), nil }
+				w.readPodControlSentinelFn = func(_, _, name string) ([]byte, error) {
+					if name == podcontract.RestoreCompleteFile {
+						return []byte("pid=77\n"), nil
+					}
+					return nil, nil
+				}
 				reads := 0
 				w.clientset.(*fake.Clientset).PrependReactor("get", "pods", func(clientgotesting.Action) (bool, runtime.Object, error) {
 					reads++

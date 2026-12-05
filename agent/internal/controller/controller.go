@@ -1394,6 +1394,13 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, newRestorePendingError(podcontract.RestoreReasonInProgress, err.Error())
 	}
+	failure, err := op.controller.readPodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile)
+	if err != nil {
+		return false, newRestorePendingError(podcontract.RestoreReasonInProgress, fmt.Sprintf("check restore failure sentinel: %v", err))
+	}
+	if failure != nil {
+		return false, errors.New("the previous restore failed")
+	}
 	data, err := op.controller.readPodControlSentinelFn(podUID, op.destination, podcontract.RestoreCompleteFile)
 	if err != nil {
 		return false, newRestorePendingError(podcontract.RestoreReasonInProgress, fmt.Sprintf("check restore completion sentinel: %v", err))
