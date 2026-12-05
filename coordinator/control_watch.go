@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/natswatch"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go/jetstream"
 )
@@ -72,14 +73,16 @@ func (c *controlWatcher) run() {
 
 func (c *controlWatcher) follow(connection uint64, changed <-chan struct{}) error {
 	s := c.s
-	var w watcher
+	var w *natswatch.Watch
 	err := s.try(s.life, connection, func(ctx context.Context) error {
 		var err error
-		w, err = s.startWatch(ctx, s.control.kv, []string{session.KeyMeta, session.BarrierKey("*", "*"), session.KeyEnded})
+		w, err = natswatch.Start(ctx, s.life, s.control.kv, []string{
+			session.KeyMeta, session.BarrierKey("*", "*"), session.KeyEnded,
+		})
 		return err
 	})
-	if w.KeyWatcher != nil {
-		defer s.stop(w)
+	if w != nil {
+		defer s.stopWatch(w)
 	}
 	if err != nil {
 		return err

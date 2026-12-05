@@ -72,7 +72,7 @@ func (a *hostedSession) admitLocked(id uint64) { a.admitted[id] = struct{}{} }
 // so the session's life never depends on one watch.
 func (a *hostedSession) follow(ctx context.Context) error {
 	s := a.host
-	w, stop, err := a.watch(ctx)
+	w, err := a.watch(ctx)
 	if err != nil {
 		return err
 	}
@@ -83,8 +83,9 @@ func (a *hostedSession) follow(ctx context.Context) error {
 		left := make(map[string]bool, len(a.members))
 		for w != nil {
 			a.track(w.Updates(), left)
-			stop()
-			w, stop = a.rewatch()
+			w.Stop()
+			w.Drain(s.connClosed)
+			w = a.rewatch()
 		}
 	}()
 	return nil
@@ -183,35 +184,23 @@ func (a *hostedSession) trackControlKey(
 	return false
 }
 
-// watch starts watching a session's departures, barriers and end. The watch lasts
-// until stop, or until the session's life ends, while ctx bounds only its
-// creation. stop ends the watch and drains it.
-func (a *hostedSession) watch(ctx context.Context) (jetstream.KeyWatcher, func(), error) {
+// watch starts watching a session's departures, barriers and end. ctx bounds
+// creation and the session's life bounds the watch.
+func (a *hostedSession) watch(ctx context.Context) (*natswatch.Watch, error) {
 	s := a.host
-	w, cancel, err := natswatch.Start(ctx, a.life, a.control, []string{
+	w, err := natswatch.Start(ctx, a.life, a.control, []string{
 		session.LeftKey("*"), session.BarrierKey("*", "*"), session.KeyEnded,
 	})
 	if err != nil {
 		if w != nil {
-			// The watch was cancelled as it was created, so nats.go may never
-			// close its channel (nats-io/nats.go#2223). Only the connection's
-			// close, in Shutdown, then ends drain, and Shutdown waits for
-			// control, which Ensure holds, so the watch drains on its own
-			// instead of holding up its caller. Either Ensure, holding
-			// control, or follow, counted in wg, calls watch, so Shutdown is
-			// not waiting for wg yet.
-			s.wg.Add(1)
-			go func() {
-				defer s.wg.Done()
-				natswatch.Drain(w, s.connClosed)
-			}()
+			// Draining a watch cancelled at startup can wait for the connection
+			// to close. Ensure holds control, which Shutdown needs to close it.
+			// Ensure or the existing follow worker keeps the wait group open.
+			s.wg.Go(func() { w.Drain(s.connClosed) })
 		}
-		return nil, nil, fmt.Errorf("watch the session: %w", err)
+		return nil, fmt.Errorf("watch the session: %w", err)
 	}
-	return w, func() {
-		cancel()
-		natswatch.Drain(w, s.connClosed)
-	}, nil
+	return w, nil
 }
 
 // rewatch watches a session again once its watch has stopped, waiting longer
@@ -219,13 +208,13 @@ func (a *hostedSession) watch(ctx context.Context) (jetstream.KeyWatcher, func()
 // returns a nil watch once the session's life has ended, or the coordinator's
 // connection has closed, which a coordinator that stops without shutting down
 // does, and which leaves nothing to watch with.
-func (a *hostedSession) rewatch() (jetstream.KeyWatcher, func()) {
+func (a *hostedSession) rewatch() *natswatch.Watch {
 	s := a.host
 	select {
 	case <-a.life.Done():
-		return nil, nil
+		return nil
 	case <-s.connClosed:
-		return nil, nil
+		return nil
 	default:
 	}
 	s.cfg.Log.Info("The session's watch stopped; watching again", "attempt", a.spec.UID)
@@ -234,18 +223,18 @@ func (a *hostedSession) rewatch() (jetstream.KeyWatcher, func()) {
 		select {
 		case <-time.After(waits.Step()):
 		case <-a.life.Done():
-			return nil, nil
+			return nil
 		case <-s.connClosed:
-			return nil, nil
+			return nil
 		}
 		ctx, cancel := context.WithTimeout(a.life, tryTimeout)
-		w, stop, err := a.watch(ctx)
+		w, err := a.watch(ctx)
 		cancel()
 		switch {
 		case err == nil:
-			return w, stop
+			return w
 		case a.stopped():
-			return nil, nil
+			return nil
 		case try == 1:
 			s.cfg.Log.Error(err, "Watching the session again failed; retrying", "attempt", a.spec.UID)
 		}

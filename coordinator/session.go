@@ -466,37 +466,24 @@ func (s *client) acquire(ctx context.Context, sem *semaphore.Weighted, n int64) 
 	return nil
 }
 
-// watcher is a watch, and the cancellation that ends it: a watch lives as long
-// as the context it was started with.
-type watcher struct {
-	jetstream.KeyWatcher
-	cancel context.CancelFunc
-}
-
 // watch starts watching keys of kv, with opts. Its creation is bounded like any
-// operation, while the watch itself lives until stop.
+// operation, while the watch itself lives until it is stopped.
 func (s *client) watch(ctx context.Context, kv jetstream.KeyValue, keys []string,
-	opts ...jetstream.WatchOpt) (watcher, error) {
-	var w watcher
+	opts ...jetstream.WatchOpt) (*natswatch.Watch, error) {
+	var w *natswatch.Watch
 	err := s.do(ctx, func(attempt context.Context) error {
-		if w.KeyWatcher != nil {
-			s.stop(w)
+		if w != nil {
+			s.stopWatch(w)
 		}
 		var err error
-		w, err = s.startWatch(attempt, kv, keys, opts...)
+		w, err = natswatch.Start(attempt, s.life, kv, keys, opts...)
 		return err
 	})
-	if err != nil && w.KeyWatcher != nil {
-		s.stop(w)
-		return watcher{}, err
+	if err != nil && w != nil {
+		s.stopWatch(w)
+		return nil, err
 	}
 	return w, err
-}
-
-func (s *client) startWatch(ctx context.Context, kv jetstream.KeyValue, keys []string,
-	opts ...jetstream.WatchOpt) (watcher, error) {
-	w, cancel, err := natswatch.Start(ctx, s.life, kv, keys, opts...)
-	return watcher{KeyWatcher: w, cancel: cancel}, err
 }
 
 // await watches keys of kv and passes visit each entry, its current value
@@ -509,7 +496,7 @@ func (s *client) await(ctx context.Context, kv jetstream.KeyValue, keys []string
 	if err != nil {
 		return err
 	}
-	defer func() { s.stop(w) }()
+	defer func() { s.stopWatch(w) }()
 	for {
 		select {
 		case e, ok := <-w.Updates():
@@ -522,7 +509,7 @@ func (s *client) await(ctx context.Context, kv jetstream.KeyValue, keys []string
 				if err != nil {
 					return err
 				}
-				s.stop(w)
+				s.stopWatch(w)
 				w = again
 			case e == nil:
 				// The end of the current entries.
@@ -537,13 +524,13 @@ func (s *client) await(ctx context.Context, kv jetstream.KeyValue, keys []string
 	}
 }
 
-// stop stops a watch without holding up its caller, and drains it so nats.go
+// stopWatch cancels a watch without holding up its caller, and drains it so nats.go
 // never blocks delivering to it. Close waits for the drains, which end by the
 // time the connection has closed.
-func (s *client) stop(w watcher) {
-	w.cancel()
-	if !s.spawn(func() { natswatch.Drain(w, s.connClosed) }) {
-		natswatch.Drain(w, s.connClosed)
+func (s *client) stopWatch(w *natswatch.Watch) {
+	w.Stop()
+	if !s.spawn(func() { w.Drain(s.connClosed) }) {
+		w.Drain(s.connClosed)
 	}
 }
 
