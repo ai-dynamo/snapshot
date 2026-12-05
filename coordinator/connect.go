@@ -233,8 +233,12 @@ func (s *client) options(cfg Config) []nats.Option {
 		nats.Timeout(ClientConnectTimeout),
 		nats.PingInterval(ClientPingInterval),
 		nats.MaxPingsOutstanding(ClientMaxPingsOut),
-		nats.ConnectHandler(func(*nats.Conn) { s.connect.Do(func() { close(s.connected) }) }),
+		nats.ConnectHandler(func(*nats.Conn) {
+			s.refused.Store(false)
+			s.connect.Do(func() { close(s.connected) })
+		}),
 		nats.ReconnectHandler(func(*nats.Conn) {
+			s.refused.Store(false)
 			s.log.Info("Reconnected to the coordinator")
 			s.reconnect()
 		}),
@@ -246,7 +250,11 @@ func (s *client) options(cfg Config) []nats.Option {
 			}
 		}),
 		nats.ClosedHandler(func(*nats.Conn) { close(s.connClosed) }),
+		nats.ReconnectErrHandler(func(_ *nats.Conn, err error) { s.noteRefusal(err) }),
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			if s.noteRefusal(err) {
+				return
+			}
 			// A refused publish names its subject, which can hold a key, so its
 			// text is never logged.
 			if errors.Is(err, nats.ErrPermissionViolation) {
@@ -256,6 +264,17 @@ func (s *client) options(cfg Config) []nats.Option {
 			s.log.Info("The coordinator reported an error", "error", err.Error())
 		}),
 	}
+}
+
+// noteRefusal remembers the refusal across later transport failures.
+func (s *client) noteRefusal(err error) bool {
+	if !errors.Is(err, nats.ErrAuthorization) {
+		return false
+	}
+	if !s.refused.Swap(true) {
+		s.log.Info("The coordinator refused this member; retrying")
+	}
+	return true
 }
 
 // connection numbers the connection the client sends over now. nats.go counts
@@ -283,7 +302,9 @@ func (s *client) join(ctx context.Context) error {
 	select {
 	case <-s.connected:
 	case <-ctx.Done():
-		if errors.Is(s.nc.LastError(), nats.ErrAuthorization) {
+		// nats.go reports the first failure to ReconnectErrHandler, but can
+		// leave a later handshake refusal only in LastError before first connect.
+		if s.refused.Load() || errors.Is(s.nc.LastError(), nats.ErrAuthorization) {
 			return fmt.Errorf("the coordinator refused the connection (%w) until: %w", session.ErrForbidden, ctx.Err())
 		}
 		return fmt.Errorf("connect to the coordinator: %w", ctx.Err())

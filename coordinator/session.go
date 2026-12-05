@@ -116,6 +116,7 @@ type client struct {
 
 	connected chan struct{}
 	connect   sync.Once
+	refused   atomic.Bool
 	// budget limits the bytes requested by reads in flight. Each read reserves
 	// its bucket's largest value and reply overhead. slots holds
 	// session.MaxConcurrentGets slots, which each read of the Snapshot bucket

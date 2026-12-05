@@ -15,6 +15,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testlog"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go/jetstream"
@@ -380,16 +381,63 @@ func TestConnect(t *testing.T) {
 		require.NoError(t, <-connected)
 	})
 
-	t.Run("reports a refusal that lasts", func(t *testing.T) {
-		ses := h.session(t, 1)
-		h.auth.Unavailable.Store(true)
-		defer h.auth.Unavailable.Store(false)
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_, err := coordinator.Connect(ctx, ses.config(0))
-		require.ErrorIs(t, err, session.ErrForbidden)
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-	})
+	for _, tt := range []struct {
+		name        string
+		unavailable bool
+		member      string
+		failTLS     bool
+	}{
+		{name: "reports a refusal that lasts", unavailable: true},
+		{name: "refuses a member the session does not have", member: "stranger"},
+		{name: "keeps the refusal when the next TLS handshake fails", member: "stranger", failTLS: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := h.session(t, 1).config(0)
+			if tt.member != "" {
+				cfg.Member = tt.member
+			}
+			h.auth.Unavailable.Store(tt.unavailable)
+			defer h.auth.Unavailable.Store(false)
+			var logs testlog.Recorder
+			cfg.Log = logs.Logger(0)
+			tr := newTrust(h.ca)
+			cfg.RootCAs = tr.RootCAs
+
+			watchdog := testclock.Within(t)
+			ctx, cancel := context.WithCancel(watchdog)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				s, err := coordinator.Connect(ctx, cfg)
+				if s != nil {
+					_ = s.Close()
+				}
+				result <- err
+			}()
+			waitForLog := func(message string) {
+				t.Helper()
+				require.Eventually(t, func() bool {
+					return slices.ContainsFunc(logs.All(), func(line string) bool {
+						return strings.Contains(line, message)
+					})
+				}, 20*time.Second, 5*time.Millisecond, "%s", message)
+			}
+			waitForLog("The coordinator refused this member; retrying")
+			if tt.failTLS {
+				tr.unreadable.Store(true)
+				waitForLog("Reading the coordinator's CA failed")
+			}
+			require.NoError(t, watchdog.Err())
+			cancel()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, session.ErrForbidden)
+				require.ErrorIs(t, err, context.Canceled)
+			case <-watchdog.Done():
+				t.Fatal("cancelled join did not return")
+			}
+		})
+	}
 
 	t.Run("connects again once it can read its CAs", func(t *testing.T) {
 		ses := h.session(t, 1)
@@ -403,15 +451,6 @@ func TestConnect(t *testing.T) {
 		tr.unreadable.Store(false)
 		require.NoError(t, s.Snapshot().Insert(testclock.Within(t), "k", []byte("v")))
 		require.NoError(t, s.Err())
-	})
-
-	t.Run("refuses a member the session does not have", func(t *testing.T) {
-		cfg := h.session(t, 1).config(0)
-		cfg.Member = "stranger"
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-		defer cancel()
-		_, err := coordinator.Connect(ctx, cfg)
-		require.ErrorIs(t, err, session.ErrForbidden)
 	})
 
 	for _, tt := range []struct {
