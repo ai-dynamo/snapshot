@@ -162,6 +162,7 @@ pub struct ProcessState {
     pub foreign_handles: BTreeMap<u64, usize>,
     pub foreign_mappings: BTreeMap<u64, usize>,
     pub phase: Phase,
+    multicast_progress: BTreeMap<AllocationId, checkpoint::GroupProgress>,
     // Set once per checkpoint after every registry is frozen. Importers can outlive
     // the creator's local references, so the carrier owner is separate from identity.
     pub checkpoint_owners: BTreeMap<AllocationId, NamespacePid>,
@@ -185,6 +186,7 @@ impl ProcessState {
             foreign_mappings: BTreeMap::new(),
             next_virtual_allocation_handle: 1,
             phase: Phase::Active,
+            multicast_progress: BTreeMap::new(),
             checkpoint_owners: BTreeMap::new(),
             arena: None,
             unlocked_driver_calls: 0,

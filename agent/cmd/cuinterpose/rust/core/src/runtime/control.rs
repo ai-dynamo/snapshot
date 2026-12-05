@@ -245,6 +245,9 @@ fn dispatch(
         | Request::Inspect {
             namespace_pid: target,
         }
+        | Request::CheckSerialMulticast {
+            namespace_pid: target,
+        }
         | Request::Execute {
             namespace_pid: target,
             ..
@@ -266,6 +269,16 @@ fn dispatch(
         );
     }
     let request = match request {
+        Request::CheckSerialMulticast { .. } => {
+            return protocol::send(
+                &socket,
+                &Response {
+                    namespace_pid,
+                    result: Ok(protocol::Reply::SerialMulticastSupported),
+                },
+                None,
+            );
+        }
         Request::BeginCheckpoint { .. } => ControlRequest::BeginCheckpoint,
         Request::Inspect { .. } => ControlRequest::Inspect,
         Request::Execute { operation, .. } => ControlRequest::Execute(operation),
