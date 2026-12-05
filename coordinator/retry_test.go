@@ -6,6 +6,7 @@ package coordinator
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/backoff"
@@ -115,4 +116,26 @@ func TestWriteWaitsWhileReconnecting(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.False(t, sent, "the write was sent while the client reconnected")
+}
+
+// TestOperationsWaitForReplay checks that a fresh operation stays blocked
+// until the connection has replayed its initial control records.
+func TestOperationsWaitForReplay(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testClient(t)
+		s.replayed = false
+		called := false
+		done := make(chan error, 1)
+		go func() {
+			done <- s.do(t.Context(), func(context.Context) error {
+				called = true
+				return nil
+			})
+		}()
+		synctest.Wait()
+		assert.False(t, called)
+		s.replayedControl(0, nil)
+		require.NoError(t, <-done)
+		assert.True(t, called)
+	})
 }

@@ -291,16 +291,40 @@ func (s *client) join(ctx context.Context) error {
 	if err != nil {
 		return mapError(err)
 	}
-	s.control, err = s.bind(ctx, js, session.ControlBucket(s.attempt))
-	if err != nil {
-		return err
-	}
-	// Budget what the shared reply subscription can hold before Meta is read.
-	// NATS announced its maximum message size when the connection began.
+	// Budget the largest reply before reading Meta.
 	maxPayload := min(s.nc.MaxPayload(), int64(session.MaxPayload(session.MaxValue)))
 	s.budget = semaphore.NewWeighted(session.ReadBudget(maxPayload))
 	s.slots = semaphore.NewWeighted(session.MaxConcurrentGets)
-	// The membership, which bounds Meta, is Meta's to tell.
+	return s.joinBuckets(ctx, js)
+}
+
+// joinBuckets reads the control record again if the coordinator changes
+// before all buckets are bound. An ended session has no data buckets.
+func (s *client) joinBuckets(ctx context.Context, js jetstream.JetStream) error {
+	for {
+		conn := s.connection()
+		ended, err := s.loadBuckets(ctx, js)
+		if ctx.Err() == nil && !s.onConnection(conn) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if ended.revision != 0 && !ended.deleted {
+			s.finish(session.EndedError(ended.value))
+		} else {
+			s.rejoining.Store(true)
+		}
+		return nil
+	}
+}
+
+func (s *client) loadBuckets(ctx context.Context, js jetstream.JetStream) (record, error) {
+	var err error
+	s.control, err = s.bind(ctx, js, session.ControlBucket(s.attempt))
+	if err != nil {
+		return record{}, err
+	}
 	var meta session.Meta
 	var ended record
 	readMeta := s.readMeta(&meta)
@@ -315,7 +339,7 @@ func (s *client) join(ctx context.Context) error {
 		}
 		return nil
 	}); err != nil {
-		return err
+		return record{}, err
 	}
 	s.meta = meta
 	s.ranks = make(map[string]int, len(s.meta.Members))
@@ -323,7 +347,7 @@ func (s *client) join(ctx context.Context) error {
 		s.ranks[m.ID] = m.Rank
 	}
 	if _, ok := s.ranks[s.member]; !ok {
-		return fmt.Errorf("the session has no member %q: %w", s.member, session.ErrForbidden)
+		return record{}, fmt.Errorf("the session has no member %q: %w", s.member, session.ErrForbidden)
 	}
 	terminal := ended.revision != 0 && !ended.deleted
 	buckets := make(map[string]bucket)
@@ -331,21 +355,16 @@ func (s *client) join(ctx context.Context) error {
 	for _, ns := range session.Namespaces() {
 		name, err := ns.Bucket(s.attempt)
 		if err != nil {
-			return err
+			return record{}, err
 		}
 		if _, bound := buckets[name]; !terminal && !bound {
 			if buckets[name], err = s.bind(ctx, js, name); err != nil {
-				return err
+				return record{}, err
 			}
 		}
 		s.stores[ns] = s.newStore(ns, name, buckets[name])
 	}
-	if terminal {
-		s.finish(session.EndedError(ended.value))
-		return nil
-	}
-	s.rejoining.Store(true)
-	return nil
+	return ended, nil
 }
 
 // start follows the control records and deadline once the client has bound

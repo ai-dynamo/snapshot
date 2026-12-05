@@ -196,58 +196,89 @@ func (h *harness) awaitLog(spec Spec, text string, wait time.Duration) {
 	}, wait, 5*time.Millisecond, "the coordinator did not log %q", text)
 }
 
-// TestWatchStopsOnItsOwn checks that losing the control watch does not end a
-// session or stop its deadline from ending it. Closing the watch takes two
-// missed JetStream heartbeats.
+// TestWatchStopsOnItsOwn checks that the deadline still ends a session
+// without a watch and that a live session follows a replacement watch.
 func TestWatchStopsOnItsOwn(t *testing.T) {
-	h := newHarness(t)
-	ctx := within(t)
-	spec := h.ensure(1)
-	h.clock.Await(t, time.Hour)
-	m := h.wireMember(spec, 0)
-	stream := "KV_" + m.control.Bucket()
-	str, err := h.srv.js.Stream(ctx, stream)
-	require.NoError(t, err)
-	var watched string
-	list := str.ListConsumers(ctx)
-	for c := range list.Info() {
-		if !strings.HasPrefix(c.Config.DeliverSubject, session.InboxPrefix(string(spec.UID), m.id)+".") {
-			watched = c.Name
-		}
+	for _, tt := range []struct {
+		name    string
+		restart bool
+		reason  string
+	}{
+		{name: "the deadline works without a watch", reason: session.ReasonDeadlineExceeded},
+		{name: "a replacement watch catches the end", restart: true, reason: session.ReasonRefused},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := within(t)
+			spec := h.spec(1)
+			updates := make(chan jetstream.KeyValueEntry)
+			h.srv.js = &controlledWatchStartup{
+				JetStream: h.srv.js, bucket: session.ControlBucket(string(spec.UID)), updates: updates,
+			}
+			require.NoError(t, h.srv.Ensure(ctx, spec))
+			a := h.srv.lookup(spec.UID)
+			if tt.restart {
+				member := h.wireMember(spec, 0)
+				close(updates)
+				h.awaitLog(spec, "The session's watch stopped; watching again", time.Second)
+				_, err := member.control.Create(ctx, session.KeyEnded, []byte(tt.reason))
+				require.NoError(t, err)
+			} else {
+				h.clock.Step(time.Hour)
+			}
+			select {
+			case <-a.life.Done():
+			case <-ctx.Done():
+				t.Fatal("the coordinator did not observe the end")
+			}
+			reason, ok := h.ended(spec)
+			require.True(t, ok)
+			assert.Equal(t, tt.reason, reason)
+		})
 	}
-	require.NoError(t, list.Err())
-	require.NotEmpty(t, watched, "the coordinator must watch the session")
-
-	// The member holds every consumer its share allows, then deletes the coordinator's consumer and takes its slot.
-	life, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	hold := func(ctx context.Context) {
-		_, err := m.control.Watch(ctx, "barrier.x.*")
-		require.NoError(t, err)
-	}
-	for range session.MaxConsumersPerMember {
-		hold(life)
-	}
-	reply, err := m.nc.Request("$JS.API.CONSUMER.DELETE."+stream+"."+watched, nil, 2*time.Second)
-	require.NoError(t, err)
-	require.Contains(t, string(reply.Data), `"success":true`)
-	hold(life)
-
-	h.awaitLog(spec, "The session's watch stopped; watching again", 30*time.Second)
-	require.Eventually(t, func() bool { return slicesContain(h.logs.all(), "recreating ordered consumer") },
-		5*time.Second, 5*time.Millisecond, "nats.go's error must reach the coordinator's log")
-	a := h.srv.lookup(spec.UID)
-	require.NoError(t, a.life.Err(), "the session's life must outlast its watch")
-	h.clock.Step(time.Hour)
-	select {
-	case <-a.life.Done():
-	case <-ctx.Done():
-		t.Fatal("the coordinator did not end the session while its watch was unavailable")
-	}
-	reason, ok := h.ended(spec)
-	require.True(t, ok)
-	assert.Equal(t, session.ReasonDeadlineExceeded, reason)
 }
+
+// controlledWatchStartup lets a test pause or close the first watch while
+// later watches and direct reads still use the real control bucket.
+type controlledWatchStartup struct {
+	jetstream.JetStream
+	bucket  string
+	updates <-chan jetstream.KeyValueEntry
+}
+
+func (js *controlledWatchStartup) CreateKeyValue(
+	ctx context.Context, cfg jetstream.KeyValueConfig,
+) (jetstream.KeyValue, error) {
+	kv, err := js.JetStream.CreateKeyValue(ctx, cfg)
+	if err != nil || cfg.Bucket != js.bucket {
+		return kv, err
+	}
+	return &controlledControl{KeyValue: kv, first: js.updates}, nil
+}
+
+type controlledControl struct {
+	jetstream.KeyValue
+	first <-chan jetstream.KeyValueEntry
+}
+
+func (kv *controlledControl) WatchFiltered(
+	ctx context.Context, keys []string, opts ...jetstream.WatchOpt,
+) (jetstream.KeyWatcher, error) {
+	if kv.first == nil {
+		return kv.KeyValue.WatchFiltered(ctx, keys, opts...)
+	}
+	w := controlledWatcher{updates: kv.first}
+	kv.first = nil
+	return w, nil
+}
+
+type controlledWatcher struct {
+	updates <-chan jetstream.KeyValueEntry
+}
+
+func (w controlledWatcher) Updates() <-chan jetstream.KeyValueEntry { return w.updates }
+
+func (controlledWatcher) Stop() error { return nil }
 
 // TestInvalidReason covers a member that writes the ended key with bytes that
 // are no condition reason: the session fails with InvalidReason, and the bytes

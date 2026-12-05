@@ -299,6 +299,12 @@ func (a *hostedSession) end(ctx context.Context, value []byte) error {
 	if !errors.Is(err, jetstream.ErrKeyExists) {
 		return err
 	}
+	return a.readOutcome(ctx)
+}
+
+// readOutcome observes the durable outcome before deciding permissions or
+// returning the outcome of a concurrent writer.
+func (a *hostedSession) readOutcome(ctx context.Context) error {
 	entry, err := a.control.Get(ctx, session.KeyEnded)
 	if err != nil {
 		return err

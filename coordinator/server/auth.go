@@ -12,6 +12,7 @@ import (
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/go-logr/logr"
 	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go/jetstream"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -106,6 +107,16 @@ func (au authenticator) Check(c natsserver.ClientAuthentication) bool {
 	defer cancel()
 	if !s.authorize(ctx, log, uid, member, opts.Token, a == nil) {
 		return false
+	}
+
+	// A member can write ended before the server's watch observes it.
+	// Read it before granting live permissions, outside the registry lock.
+	if !readOnly {
+		err := a.readOutcome(ctx)
+		if !ended(err) && !errors.Is(err, jetstream.ErrKeyNotFound) {
+			log.V(1).Info("Refused a member until its session outcome can be read")
+			return false
+		}
 	}
 
 	s.mu.Lock()

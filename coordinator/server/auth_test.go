@@ -132,13 +132,26 @@ func TestAuthentication(t *testing.T) {
 	t.Run("admits a member reconnecting to no session, which finds no bucket", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.spec(1)
-		nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true)
+		refused := make(chan error, 1)
+		nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true,
+			nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+				if errors.Is(err, nats.ErrPermissionViolation) {
+					select {
+					case refused <- err:
+					default:
+					}
+				}
+			}))
 		require.NoError(t, err)
 		defer nc.Close()
 		js, err := jetstream.New(nc)
 		require.NoError(t, err)
-		_, err = js.KeyValue(within(t), session.ControlBucket(string(spec.UID)))
+		bucket := session.ControlBucket(string(spec.UID))
+		_, err = js.KeyValue(within(t), bucket)
 		require.ErrorIs(t, err, jetstream.ErrBucketNotFound)
+		subject := session.Subject(bucket, session.LeftKey(spec.Members[0].ID))
+		require.NoError(t, nc.Publish(subject, nil))
+		requireViolation(t, refused, `Publish to "`+subject+`"`)
 	})
 
 	t.Run("tells the Authorizer whether the coordinator holds the session", func(t *testing.T) {
@@ -263,6 +276,37 @@ func (a *endingSessionAuthorizer) AuthorizeMember(ctx context.Context, _ types.U
 		return nil
 	}
 	return err
+}
+
+// TestAdmissionObservesEndBeforeWatch checks the durable outcome before a
+// new member can get write permissions.
+func TestAdmissionObservesEndBeforeWatch(t *testing.T) {
+	h := newHarness(t)
+	ctx := within(t)
+	spec := h.spec(2)
+	updates := make(chan jetstream.KeyValueEntry)
+	h.srv.js = &controlledWatchStartup{
+		JetStream: h.srv.js, bucket: session.ControlBucket(string(spec.UID)), updates: updates,
+	}
+	require.NoError(t, h.srv.Ensure(ctx, spec))
+	member := h.wireMember(spec, 0)
+	_, err := member.control.Create(ctx, session.KeyEnded, []byte(session.ReasonRefused))
+	require.NoError(t, err)
+
+	a := h.srv.lookup(spec.UID)
+	h.srv.mu.Lock()
+	observed := a.outcome
+	h.srv.mu.Unlock()
+	require.NoError(t, observed, "the watch has not observed the terminal record")
+	nc, err := h.dial(spec, spec.Members[1].ID, agentToken, false)
+	if nc != nil {
+		defer nc.Close()
+	}
+	require.ErrorIs(t, err, nats.ErrAuthorization, "the session changed during admission")
+
+	entry, err := h.wireMember(spec, 1).control.Get(ctx, session.KeyEnded)
+	require.NoError(t, err)
+	assert.Equal(t, session.ReasonRefused, string(entry.Value()))
 }
 
 // TestReadiness covers the gate: until MarkReady, every client is refused, and

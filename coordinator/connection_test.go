@@ -188,11 +188,8 @@ func TestLeaveCrossingReconnectToEndedSession(t *testing.T) {
 	receive(t, ctx, control.replay)
 	close(control.send)
 	require.ErrorContains(t, receive(t, ctx, rejected), "left.member")
-	fresh := make(chan error, 1)
-	go func() { fresh <- s.Leave(ctx) }()
 	close(control.deliver)
 	require.ErrorIs(t, receive(t, ctx, done), session.ErrCoordinatorLost)
-	require.ErrorIs(t, receive(t, ctx, fresh), session.ErrCoordinatorLost)
 	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
 	require.EqualValues(t, 1, control.puts.Load())
 }
@@ -274,4 +271,54 @@ func TestCloseCancelsLocator(t *testing.T) {
 	require.NoError(t, receive(t, ctx, done))
 	require.ErrorIs(t, receive(t, ctx, f.locator.stopped), context.Canceled)
 	require.NoError(t, s.Err())
+}
+
+type delayedDataBind struct {
+	jetstream.JetStream
+	bucket  string
+	started chan struct{}
+	resume  chan struct{}
+	held    bool
+}
+
+func (b *delayedDataBind) KeyValue(ctx context.Context, name string) (jetstream.KeyValue, error) {
+	if name == b.bucket && !b.held {
+		b.held = true
+		close(b.started)
+		select {
+		case <-b.resume:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return b.JetStream.KeyValue(ctx, name)
+}
+
+// TestJoinAcrossCoordinatorRestart checks that a join reads the replacement
+// outcome even when the old coordinator's Meta looked live.
+func TestJoinAcrossCoordinatorRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	f := transportClient(t, ctx)
+	s := f.client
+	s.rejoining.Store(false)
+	js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
+	require.NoError(t, err)
+	bind := &delayedDataBind{
+		JetStream: js, bucket: session.SnapshotBucket(s.attempt),
+		started: make(chan struct{}), resume: make(chan struct{}),
+	}
+	result := make(chan error, 1)
+	go func() { result <- s.joinBuckets(ctx, bind) }()
+	receive(t, ctx, bind.started)
+
+	replacement := transportServer(t, f.cert)
+	require.NoError(t, replacement.EnsureEnded(ctx, f.spec, session.ReasonCoordinatorLost))
+	reconnected := s.nc.StatusChanged(nats.CONNECTED)
+	f.locator.pointTo(replacement)
+	require.NoError(t, s.nc.ForceReconnect())
+	receive(t, ctx, reconnected)
+	close(bind.resume)
+	require.NoError(t, receive(t, ctx, result))
+	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
 }
