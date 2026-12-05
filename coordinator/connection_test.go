@@ -366,6 +366,7 @@ func TestCloseCancelsLocator(t *testing.T) {
 
 type delayedJoinOutcome struct {
 	jetstream.JetStream
+	ctx     context.Context
 	subject string
 	started chan struct{}
 	held    atomic.Bool
@@ -384,11 +385,17 @@ type delayedOutcomeStream struct {
 	gate *delayedJoinOutcome
 }
 
-func (s *delayedOutcomeStream) GetLastMsgForSubject(ctx context.Context, subject string) (*jetstream.RawStreamMsg, error) {
+func (s *delayedOutcomeStream) GetLastMsgForSubject(
+	ctx context.Context, subject string,
+) (*jetstream.RawStreamMsg, error) {
 	if subject == s.gate.subject && s.gate.held.CompareAndSwap(false, true) {
 		close(s.gate.started)
-		<-ctx.Done()
-		return nil, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.gate.ctx.Done():
+			return nil, s.gate.ctx.Err()
+		}
 	}
 	return s.Stream.GetLastMsgForSubject(ctx, subject)
 }
@@ -404,6 +411,7 @@ func TestJoinAcrossCoordinatorRestart(t *testing.T) {
 	require.NoError(t, err)
 	read := &delayedJoinOutcome{
 		JetStream: js,
+		ctx:       ctx,
 		subject:   session.Subject(session.ControlBucket(s.attempt), session.KeyEnded),
 		started:   make(chan struct{}),
 	}
