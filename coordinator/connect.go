@@ -240,11 +240,11 @@ func (s *client) options(cfg Config) []nats.Option {
 		nats.ReconnectHandler(func(*nats.Conn) {
 			s.refused.Store(false)
 			s.log.Info("Reconnected to the coordinator")
-			s.reconnect()
+			s.resetControlGate()
 		}),
 		nats.DisconnectErrHandler(func(nc *nats.Conn, err error) {
 			s.disconnected(nc)
-			s.reconnect()
+			s.resetControlGate()
 			if err != nil {
 				s.log.Info("Lost the connection to the coordinator; reconnecting", "error", err.Error())
 			}

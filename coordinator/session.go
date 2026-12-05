@@ -188,7 +188,7 @@ func (s *client) Err() error {
 
 // Close implements Session.
 func (s *client) Close() error {
-	// A dial can hold NATS's lock while a gate check holds s.mu.
+	// Cancel a stalled dial before asking NATS to close the connection.
 	s.endLife()
 	s.mu.Lock()
 	first := !s.closed
@@ -326,7 +326,7 @@ func (s *client) retry(ctx context.Context, send func(context.Context, uint64) e
 			return fmt.Errorf("attempt %s has no session: %w", s.attempt, session.ErrNotFound)
 		case missing(err):
 			// Replay the control bucket if an operation finds a stream gone.
-			s.reconnect()
+			s.resetControlGate()
 		case !transient(err):
 			return mapError(err)
 		}

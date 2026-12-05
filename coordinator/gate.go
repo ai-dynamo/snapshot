@@ -5,9 +5,9 @@ package coordinator
 
 import "context"
 
-// reconnect wakes the watcher to start a fresh replay. Even before the
+// resetControlGate wakes the watcher to start a fresh replay. Even before the
 // callback runs, the connection counter prevents using the previous gate.
-func (s *client) reconnect() {
+func (s *client) resetControlGate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.replayed = false
@@ -18,9 +18,12 @@ func (s *client) reconnect() {
 // replayedControl opens the gate for the connection that delivered the
 // initial control values.
 func (s *client) replayedControl(connection uint64, watchChanged <-chan struct{}) {
+	if !s.onConnection(connection) {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.watchChanged != watchChanged || !s.onConnection(connection) {
+	if s.watchChanged != watchChanged {
 		return
 	}
 	s.replayed, s.replayedOn = true, connection
@@ -48,12 +51,16 @@ func (s *client) readyConnection(ctx context.Context) (uint64, error) {
 			return 0, err
 		}
 		s.mu.Lock()
-		connection := s.replayedOn
-		ready := s.replayed && s.onConnection(connection)
-		wake := s.wake
+		replayed, connection := s.replayed, s.replayedOn
+		changed, wake := s.watchChanged, s.wake
 		s.mu.Unlock()
-		if ready {
-			return connection, nil
+		if replayed && s.onConnection(connection) {
+			s.mu.Lock()
+			ready := s.replayed && s.replayedOn == connection && s.watchChanged == changed
+			s.mu.Unlock()
+			if ready {
+				return connection, nil
+			}
 		}
 		select {
 		case <-wake:

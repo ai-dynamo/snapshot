@@ -424,6 +424,46 @@ func awaitNATSLock(t *testing.T, clientCall, natsCall string) {
 	}, time.Second, time.Millisecond, "the operation must be waiting on NATS")
 }
 
+// TestGateResetDoesNotWaitForDial holds the NATS lock in the dialer while an
+// operation checks the old gate. Reset can proceed before the dial ends.
+func TestGateResetDoesNotWaitForDial(t *testing.T) {
+	ctx := testclock.Within(t)
+	f := transportClient(t, ctx)
+	s := f.client
+	s.start()
+	_, err := s.readyConnection(ctx)
+	require.NoError(t, err)
+
+	// Leave the old replay visible until the blocked operation reaches NATS.
+	s.nc.SetDisconnectErrHandler(nil)
+	f.locator.address.Store(nil)
+	require.NoError(t, s.nc.ForceReconnect())
+	receive(t, ctx, f.locator.stalled)
+	waiting := make(chan struct{})
+	go func() {
+		defer close(waiting)
+		_, _ = s.readyConnection(ctx)
+	}()
+	defer func() {
+		s.endLife()
+		receive(t, ctx, waiting)
+	}()
+
+	awaitNATSLock(t, "(*client).readyConnection", "(*Conn).IsReconnecting")
+
+	reset := make(chan struct{})
+	go func() {
+		s.resetControlGate()
+		close(reset)
+	}()
+	receive(t, ctx, reset)
+	select {
+	case <-f.locator.stopped:
+		t.Fatal("reset waited for the dial to end")
+	default:
+	}
+}
+
 type delayedJoinRead struct {
 	jetstream.JetStream
 	ctx     context.Context
