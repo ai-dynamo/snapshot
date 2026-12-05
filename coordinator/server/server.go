@@ -195,9 +195,9 @@ func (cfg Config) withDefaults() (Config, error) {
 			session.MaxValue, session.ErrInvalid)
 	case cfg.MaxLibraryValue > cfg.MaxValue:
 		return cfg, fmt.Errorf("the library's largest value must not exceed the Snapshot's: %w", session.ErrInvalid)
-	case cfg.MaxBytes < session.ControlBytes(session.MaxMembers):
+	case cfg.MaxBytes < ControlBytes(session.MaxMembers):
 		return cfg, fmt.Errorf("MaxBytes must be at least %d bytes, the control bucket of a session of %d members: %w",
-			session.ControlBytes(session.MaxMembers), session.MaxMembers, session.ErrInvalid)
+			ControlBytes(session.MaxMembers), session.MaxMembers, session.ErrInvalid)
 	}
 	if _, _, fits := cfg.dataBytes(1); !fits {
 		return cfg, fmt.Errorf("MaxBytes must hold a one-member session's data reservation: %w", session.ErrInvalid)
@@ -210,7 +210,7 @@ func (cfg Config) withDefaults() (Config, error) {
 
 // dataBytes gives the two data reservations and whether they fit on an idle coordinator.
 func (cfg Config) dataBytes(members int) (snapshot, library int64, fits bool) {
-	snapshot, library, ok := session.DataBytes(members, cfg.MemberBytes,
+	snapshot, library, ok := dataBytes(members, cfg.MemberBytes,
 		cfg.MaxValue+valueHeadroom, cfg.MaxLibraryValue+valueHeadroom, cfg.MaxLibraryKeys)
 	return snapshot, library, ok && snapshot+library <= cfg.MaxBytes
 }
@@ -223,25 +223,14 @@ func setDefault[T comparable](v *T, def T) {
 	}
 }
 
-// Server is the Snapshot coordinator: a NATS server with JetStream embedded in
-// the process, which holds each attempt's session in three key-value buckets,
-// authenticates every client, and enforces what a store lacks: the
-// membership, the deadline, the grace period, and closing once every member
-// has left. Package session defines the layout, limits, and permissions
-// a member's connection gets.
+// Server hosts the Snapshot coordinator's sessions in embedded JetStream.
+// It authenticates connections and manages session membership, deadlines,
+// reconnect grace, and removal.
 //
-// The server starts refusing every client, and admits them only once the host
-// calls MarkReady. The host does so once it has tried to ensure the session of
-// every unfinished attempt. A coordinator restart loses every session. A member
-// that reconnects with the epoch it read from the session it joined may find
-// the recreated session, with another epoch. The server then fails that
-// session with session.ReasonCoordinatorLost at once, so the members that had
-// not connected yet learn it too. A member that reconnects to an attempt whose
-// session is not ensured yet finds no session, so its admission fails nothing.
-// The server admits it read-only. The member learns session.ErrCoordinatorLost
-// itself, and cannot write to the session the host ensures later. That session
-// cannot commit without it.
-//
+// Until MarkReady the server refuses every member. The host may open an
+// unfinished attempt already ended with CoordinatorLost before accepting
+// members. A joined member can also reconnect to no session to learn that it
+// was lost. Both admissions grant only read access.
 // A Server is safe for concurrent use.
 type Server struct {
 	cfg Config
@@ -262,11 +251,13 @@ type Server struct {
 
 	// control serializes Ensure, Remove, and Shutdown, which create and
 	// delete buckets.
-	control sync.Mutex
+	control  sync.Mutex
+	removed  map[types.UID]struct{}
+	removing map[types.UID][]string
 
 	// mu guards the fields below and every attempt's mutable state.
 	mu       sync.Mutex
-	attempts map[types.UID]*attempt
+	attempts map[types.UID]*hostedSession
 	shutdown bool
 	wg       sync.WaitGroup
 }
@@ -292,7 +283,9 @@ func New(cfg Config) (*Server, error) {
 		storeDir:   storeDir,
 		token:      hex.EncodeToString(token),
 		connClosed: make(chan struct{}),
-		attempts:   make(map[types.UID]*attempt),
+		attempts:   make(map[types.UID]*hostedSession),
+		removed:    make(map[types.UID]struct{}),
+		removing:   make(map[types.UID][]string),
 	}
 	if err := s.start(); err != nil {
 		s.stop()
@@ -414,9 +407,8 @@ func (s *Server) Addr() net.Addr { return s.ns.Addr() }
 // open session with session.ReasonCoordinatorLost, waits briefly, within ctx,
 // for the members to learn it and close their connections, then shuts the
 // embedded server down, which closes every connection left. A member that
-// missed the failure learns the same from the next coordinator, through the
-// epoch. Ensure and Remove fail afterwards, and shutting down again does
-// nothing.
+// missed the failure learns that it lost the session on reconnect. Ensure and
+// Remove fail afterwards, and shutting down again does nothing.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.control.Lock()
 	defer s.control.Unlock()
@@ -432,14 +424,16 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	var errs []error
 	for _, a := range attempts {
-		if err := s.endWith(ctx, a, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
+		if err := a.end(ctx, []byte(session.ReasonCoordinatorLost)); err != nil && !ended(err) {
 			errs = append(errs, fmt.Errorf("fail attempt %s: %w", a.spec.UID, err))
 		}
 	}
 	s.awaitMembers(ctx)
+	s.mu.Lock()
 	for _, a := range attempts {
-		s.discard(a)
+		a.stop()
 	}
+	s.mu.Unlock()
 	s.stop()
 	s.cfg.Log.Info("Coordinator shut down")
 	return errors.Join(errs...)

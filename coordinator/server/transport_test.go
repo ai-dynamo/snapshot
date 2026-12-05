@@ -30,7 +30,7 @@ func TestDisconnectAfterAuthentication(t *testing.T) {
 	t.Run("connected member closes", func(t *testing.T) {
 		spec := h.sub(t).ensure(1)
 		member := spec.Members[0].ID
-		nc, err := h.dial(spec, member, agentToken, 0)
+		nc, err := h.dial(spec, member, agentToken, false)
 		require.NoError(t, err)
 		t.Cleanup(nc.Close)
 		id, err := nc.GetClientID()
@@ -113,7 +113,7 @@ func TestTLSFirstReconnectUsesCustomDialer(t *testing.T) {
 	dialer := &switchingDialer{dialer: net.Dialer{Timeout: AuthorizeTimeout}}
 	dialer.address.Store(h.srv.Addr().String())
 	reconnected := make(chan string, 1)
-	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, 0,
+	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, false,
 		func(opts *nats.Options) error {
 			opts.AllowReconnect = true
 			return nil

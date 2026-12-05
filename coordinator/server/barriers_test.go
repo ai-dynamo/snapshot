@@ -33,7 +33,7 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	clock := testclock.New(time.Now())
 	logs := &logLines{}
 	srv := &Server{cfg: Config{Clock: clock, Log: logs.logger()}}
-	a := &attempt{spec: Spec{UID: "attempt-1"}}
+	a := &hostedSession{host: srv, spec: Spec{UID: "attempt-1"}}
 	for i := range 12 {
 		a.members = append(a.members, session.Member{ID: fmt.Sprintf("member-%d", i), Rank: i})
 	}
@@ -43,7 +43,7 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	startWatch := func() (chan jetstream.KeyValueEntry, <-chan bool) {
 		updates := make(chan jetstream.KeyValueEntry)
 		done := make(chan bool, 1)
-		go func() { done <- srv.track(a, updates, make(map[string]bool)) }()
+		go func() { done <- a.track(updates, make(map[string]bool)) }()
 		return updates, done
 	}
 	updates, done := startWatch()
@@ -128,7 +128,7 @@ func TestWaitingBarrierLogs(t *testing.T) {
 	clock.Await(t, barrierLogInterval)
 
 	// A deadline can record the end before the watch delivers its entry.
-	srv.end(a, []byte(session.ReasonDeadlineExceeded))
+	a.recordOutcome([]byte(session.ReasonDeadlineExceeded))
 	clock.Step(barrierLogInterval)
 	awaitWatch(true)
 	assert.Len(t, logs.all(), 5, "only the session's outcome was added")

@@ -6,7 +6,6 @@ package session
 import (
 	"encoding/json"
 	"math"
-	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -115,66 +114,6 @@ func TestNamespaceBucket(t *testing.T) {
 	}
 }
 
-// TestMemberPermissionsFollowTheBuckets checks that a member may write each
-// namespace in the bucket that holds it, and each control key in the control
-// bucket, and nowhere else.
-func TestMemberPermissionsFollowTheBuckets(t *testing.T) {
-	permissions := MemberPermissions("a", "m")
-	publish := permissions.Publish
-	for _, ns := range Namespaces() {
-		bucket, err := ns.Bucket("a")
-		require.NoError(t, err)
-		assert.Contains(t, publish, "$KV."+bucket+"."+string(ns)+".>")
-	}
-	for _, subject := range []string{
-		"$KV." + ControlBucket("a") + ".ended",
-		"$KV." + ControlBucket("a") + ".barrier.*.m",
-		"$KV." + ControlBucket("a") + ".left.m",
-	} {
-		assert.Contains(t, publish, subject)
-	}
-	for _, subject := range publish {
-		assert.NotContains(t, subject, ControlBucket("a")+".snapshot", "an agent's key must not reach the control bucket")
-		assert.NotContains(t, subject, SnapshotBucket("a")+".ended", "a control key must not reach the Snapshot bucket")
-		assert.NotContains(t, subject, SnapshotBucket("a")+".library", "a library key must not reach the Snapshot bucket")
-		assert.NotContains(t, subject, LibraryBucket("a")+".snapshot", "an agent's key must not reach the library bucket")
-		assert.NotContains(t, subject, ".meta", "no member writes meta")
-	}
-	assert.Len(t, publish, cap(publish), "the subjects must fill what was allocated for them")
-	assert.Equal(t, []string{"_INBOX.a.m.>"}, permissions.Subscribe)
-}
-
-// TestReadOnlyPermissionsWriteNoKey checks that a read-only member may make
-// every request a member may, and write no key.
-func TestReadOnlyPermissionsWriteNoKey(t *testing.T) {
-	member, readOnly := MemberPermissions("a", "m"), ReadOnlyPermissions("a", "m")
-	requests := slices.DeleteFunc(slices.Clone(member.Publish), func(subject string) bool {
-		return strings.HasPrefix(subject, "$KV.")
-	})
-	assert.Equal(t, requests, readOnly.Publish)
-	assert.Len(t, readOnly.Publish, cap(readOnly.Publish), "the subjects must fill what was allocated for them")
-	assert.Equal(t, member.Subscribe, readOnly.Subscribe)
-}
-
-// TestControlBytes checks the control bucket's size against its parts, with
-// the longest names: each member adds its arrivals and its departure, each as
-// large as the largest record, an arrival of the longest names with the
-// longest reason's bytes, and the session adds its end and the largest Meta.
-func TestControlBytes(t *testing.T) {
-	attempt, name := strings.Repeat("u", MaxAttemptLength), strings.Repeat("n", MaxNameLength)
-	arrival := BarrierKey(name, name)
-	for _, key := range []string{KeyMeta, KeyEnded, LeftKey(name)} {
-		assert.Less(t, len(key), len(arrival), "an arrival must have the longest key")
-	}
-	record := recordFraming + len("$KV."+ControlBucket(attempt)+"."+arrival) + MaxControlValue
-	require.Equal(t, record, maxControlRecord())
-	for _, members := range []int{1, 2, MaxMembers} {
-		meta := recordFraming + len("$KV."+ControlBucket(attempt)+".meta") + MaxMetaBytes(members)
-		assert.Equal(t, int64((members*(ArrivalsPerMember+1)+1)*record+meta), ControlBytes(members),
-			"%d members", members)
-	}
-}
-
 // TestMaxControlValue checks that the longest reason fills the largest value
 // of a control key, and that no longer one is a reason.
 func TestMaxControlValue(t *testing.T) {
@@ -188,7 +127,6 @@ func TestMaxMetaBytes(t *testing.T) {
 	for _, members := range []int{1, 10, MaxMembers} {
 		meta := Meta{
 			Deadline:        time.Date(2026, 10, 30, 12, 0, 0, 123456789, time.FixedZone("", 5*60*60+30*60)),
-			Epoch:           math.MaxUint64,
 			MaxValue:        math.MaxInt,
 			MaxLibraryValue: math.MaxInt,
 		}

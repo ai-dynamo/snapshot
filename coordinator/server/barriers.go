@@ -19,7 +19,7 @@ const (
 type barrierArrivals map[string]map[string]struct{}
 
 // record applies a put or deletion of one valid member's arrival.
-func (arrivals barrierArrivals) record(a *attempt, key string, present bool) {
+func (arrivals barrierArrivals) record(a *hostedSession, key string, present bool) {
 	name, member, ok := session.ParseBarrierKey(key)
 	if !ok || !a.has(member) {
 		return
@@ -50,7 +50,7 @@ func (arrivals barrierArrivals) waiting(members int) bool {
 }
 
 // logWaitingBarriers reports the members that have yet to reach each barrier.
-func (s *Server) logWaitingBarriers(a *attempt, arrivals barrierArrivals) {
+func (s *Server) logWaitingBarriers(a *hostedSession, arrivals barrierArrivals) {
 	for name, atBarrier := range arrivals {
 		missingCount := len(a.members) - len(atBarrier)
 		if missingCount == 0 {

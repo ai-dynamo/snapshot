@@ -428,6 +428,31 @@ func audited(t *testing.T, audits *nats.Subscription, subject string, wait time.
 	}
 }
 
+// TestEndedSessionIsReadOnly checks that a member can learn the outcome, but
+// cannot write a control record after admission to an ended session.
+func TestEndedSessionIsReadOnly(t *testing.T) {
+	h := newHarness(t)
+	ctx := within(t)
+	spec := h.spec(1)
+	spec.Deadline = h.clock.Now()
+	require.NoError(t, h.srv.Ensure(ctx, spec))
+	nc, violations := h.raw(spec, 0)
+	js, err := jetstream.New(nc)
+	require.NoError(t, err)
+	name := session.ControlBucket(string(spec.UID))
+	bucket, err := js.KeyValue(ctx, name)
+	require.NoError(t, err)
+	end, err := bucket.Get(ctx, session.KeyEnded)
+	require.NoError(t, err)
+	require.Equal(t, session.ReasonDeadlineExceeded, string(end.Value()))
+
+	subject := session.Subject(name, session.LeftKey(spec.Members[0].ID))
+	require.NoError(t, nc.Publish(subject, nil))
+	requireViolation(t, violations, `Publish to "`+subject+`"`)
+	_, err = bucket.Get(ctx, session.LeftKey(spec.Members[0].ID))
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
 // requireViolation waits for the server to report a permission violation
 // naming want.
 func requireViolation(t *testing.T, violations <-chan error, want string) {
@@ -443,4 +468,49 @@ func requireViolation(t *testing.T, violations <-chan error, want string) {
 			t.Fatalf("the server did not refuse %s", want)
 		}
 	}
+}
+
+// TestMemberPermissionsFollowTheBuckets checks that a member may write each
+// namespace in the bucket that holds it, and each control key in the control
+// bucket, and nowhere else.
+func TestMemberPermissionsFollowTheBuckets(t *testing.T) {
+	permissions := memberPermissions("a", "m")
+	publish := permissions.Publish
+	for _, ns := range session.Namespaces() {
+		bucket, err := ns.Bucket("a")
+		require.NoError(t, err)
+		assert.Contains(t, publish, "$KV."+bucket+"."+string(ns)+".>")
+	}
+	for _, subject := range []string{
+		"$KV." + session.ControlBucket("a") + ".ended",
+		"$KV." + session.ControlBucket("a") + ".barrier.*.m",
+		"$KV." + session.ControlBucket("a") + ".left.m",
+	} {
+		assert.Contains(t, publish, subject)
+	}
+	for _, subject := range publish {
+		assert.NotContains(t, subject, session.ControlBucket("a")+".snapshot",
+			"an agent's key must not reach the control bucket")
+		assert.NotContains(t, subject, session.SnapshotBucket("a")+".ended",
+			"a control key must not reach the Snapshot bucket")
+		assert.NotContains(t, subject, session.SnapshotBucket("a")+".library",
+			"a library key must not reach the Snapshot bucket")
+		assert.NotContains(t, subject, session.LibraryBucket("a")+".snapshot",
+			"an agent's key must not reach the library bucket")
+		assert.NotContains(t, subject, ".meta", "no member writes meta")
+	}
+	assert.Len(t, publish, cap(publish), "the subjects must fill what was allocated for them")
+	assert.Equal(t, []string{"_INBOX.a.m.>"}, permissions.Subscribe)
+}
+
+// TestReadOnlyPermissionsWriteNoKey checks that a read-only member may make
+// every request a member may, and write no key.
+func TestReadOnlyPermissionsWriteNoKey(t *testing.T) {
+	member, readOnly := memberPermissions("a", "m"), readOnlyPermissions("a", "m")
+	requests := slices.DeleteFunc(slices.Clone(member.Publish), func(subject string) bool {
+		return strings.HasPrefix(subject, "$KV.")
+	})
+	assert.Equal(t, requests, readOnly.Publish)
+	assert.Len(t, readOnly.Publish, cap(readOnly.Publish), "the subjects must fill what was allocated for them")
+	assert.Equal(t, member.Subscribe, readOnly.Subscribe)
 }

@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 	"time"
 
@@ -169,8 +168,8 @@ func (s *client) options(cfg Config) []nats.Option {
 			return pool, err
 		}),
 		nats.UserInfoHandler(func() (string, string) {
-			if epoch := s.epoch.Load(); epoch != 0 {
-				return session.UserName(s.attempt, s.member), strconv.FormatUint(epoch, 10)
+			if s.rejoining.Load() {
+				return session.UserName(s.attempt, s.member), session.JoinedPassword
 			}
 			return session.UserName(s.attempt, s.member), ""
 		}),
@@ -281,7 +280,7 @@ func (s *client) join(ctx context.Context) error {
 		if err := readEnded(ctx); err != nil && !errors.Is(err, session.ErrNotFound) {
 			return err
 		}
-		// Read both again if a reconnect could have crossed session epochs.
+		// Read both again if the connection changed.
 		if s.connection() != connection {
 			return errRetry
 		}
@@ -316,7 +315,7 @@ func (s *client) join(ctx context.Context) error {
 		s.finish(session.EndedError(ended.value))
 		return nil
 	}
-	s.epoch.Store(s.meta.Epoch)
+	s.rejoining.Store(true)
 	// Reading Meta verified every reconnect before it.
 	s.settled(target)
 	s.events = newControlWatcher(s)

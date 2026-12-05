@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,7 +31,7 @@ import (
 // Once the session has ended, every operation reports how, through Err.
 type Session interface {
 	// Meta returns what the member read when it connected: the membership,
-	// the deadline, the epoch, and the value limits.
+	// the deadline and the value limits.
 	Meta() session.Meta
 
 	// Rank returns this member's rank, its position in Meta's membership.
@@ -111,9 +110,8 @@ type client struct {
 	joined  bool
 	events  *controlWatcher
 
-	// epoch is the epoch the client presents when it connects, zero until it
-	// has read Meta.
-	epoch atomic.Uint64
+	// rejoining is set once the member has read its session's metadata.
+	rejoining atomic.Bool
 
 	inflight inflight
 
@@ -298,11 +296,7 @@ func (s *client) do(ctx context.Context, op func(context.Context) error) error {
 }
 
 // write runs op, which writes to the session, as do does, but sends it, the
-// first time and every time again, only once settleToWrite returns. After a
-// reconnect, the attempt's buckets may hold a session the member never joined:
-// one the coordinator recreated after a restart, under the same names. The
-// verification of the reconnect then ends this session with
-// session.ErrCoordinatorLost, and the write is never sent.
+// first time and each retry, after the reconnect gate opens.
 func (s *client) write(ctx context.Context, op func(context.Context) error) error {
 	return s.retry(ctx, func(ctx context.Context) error {
 		if err := s.settleToWrite(ctx); err != nil {
@@ -497,19 +491,10 @@ func (s *client) watch(ctx context.Context, kv jetstream.KeyValue, keys []string
 	opts ...jetstream.WatchOpt) (watcher, error) {
 	var w watcher
 	err := s.do(ctx, func(attempt context.Context) error {
-		life, cancel := context.WithCancel(context.Background())
-		bounded := context.AfterFunc(attempt, cancel)
-		// WatchFiltered rewrites the slice it is given.
-		kw, err := kv.WatchFiltered(life, slices.Clone(keys), opts...)
-		if !bounded() {
-			// The attempt ended first, which cancelled the watch.
-			err = context.Cause(attempt)
-		}
+		kw, cancel, err := natswatch.Start(attempt, s.life, kv, keys, opts...)
 		if err != nil {
 			if kw != nil {
 				s.stop(watcher{KeyWatcher: kw, cancel: cancel})
-			} else {
-				cancel()
 			}
 			return err
 		}

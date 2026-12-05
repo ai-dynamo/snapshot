@@ -150,7 +150,7 @@ func TestLimits(t *testing.T) {
 		// Room for one session of the largest membership, which reserves its
 		// control bucket.
 		h := newHarness(t, func(cfg *Config) {
-			cfg.MaxBytes, cfg.MaxValue = session.ControlBytes(session.MaxMembers), session.MaxLibraryValue
+			cfg.MaxBytes, cfg.MaxValue = ControlBytes(session.MaxMembers), session.MaxLibraryValue
 			cfg.MaxLibraryKeys, cfg.MemberBytes = 8, 1
 		})
 		ctx := within(t)
@@ -241,7 +241,7 @@ func TestConfig(t *testing.T) {
 		{"negative MemberBytes", func(c *Config) { c.MemberBytes = -1 }},
 		{"no room for a one-member data reservation", func(c *Config) { c.MemberBytes = DefaultMaxBytes }},
 		{"no room for the largest session's control bucket", func(c *Config) {
-			c.MaxBytes = session.ControlBytes(session.MaxMembers) - 1
+			c.MaxBytes = ControlBytes(session.MaxMembers) - 1
 		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

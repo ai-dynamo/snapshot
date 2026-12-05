@@ -401,7 +401,6 @@ func TestConnect(t *testing.T) {
 		meta := ses.connect(t, 1).Meta()
 		assert.Equal(t, ses.spec.Members, meta.Members)
 		assert.True(t, ses.spec.Deadline.Equal(meta.Deadline))
-		assert.NotZero(t, meta.Epoch)
 		assert.Equal(t, session.MaxValue, meta.MaxValue)
 		assert.Equal(t, session.MaxLibraryValue, meta.MaxLibraryValue)
 	})

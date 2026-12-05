@@ -27,14 +27,23 @@ const Token = "member-token"
 // Authorizer admits Token for any member of any attempt, and refuses any other
 // token, unless Unavailable is set.
 type Authorizer struct {
-	// Unavailable makes Authorize report server.ErrUnavailable for every token,
+	// Unavailable makes the authorizer report server.ErrUnavailable for every token,
 	// as an Authorizer whose TokenReviews fail does, so members wait to be
 	// admitted.
 	Unavailable atomic.Bool
 }
 
-// Authorize implements server.Authorizer.
-func (a *Authorizer) Authorize(_ context.Context, _ types.UID, _, token string, _ bool) error {
+// AuthorizeMember implements server.Authorizer.
+func (a *Authorizer) AuthorizeMember(_ context.Context, _ types.UID, _, token string) error {
+	return a.authorize(token)
+}
+
+// AuthorizeLostSessionReconnect implements server.Authorizer.
+func (a *Authorizer) AuthorizeLostSessionReconnect(_ context.Context, token string) error {
+	return a.authorize(token)
+}
+
+func (a *Authorizer) authorize(token string) error {
 	switch {
 	case a.Unavailable.Load():
 		return server.ErrUnavailable

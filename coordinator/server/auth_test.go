@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"errors"
 	"net"
 	"testing"
@@ -36,7 +35,7 @@ func connectLater(h *harness, spec Spec, member int) <-chan error {
 	out := make(chan error, 1)
 	go func() {
 		for {
-			nc, err := h.dial(spec, spec.Members[member].ID, agentToken, 0)
+			nc, err := h.dial(spec, spec.Members[member].ID, agentToken, false)
 			if err == nil {
 				nc.Close()
 				out <- nil
@@ -88,7 +87,7 @@ func TestAuthentication(t *testing.T) {
 			spec := h.ensure(1)
 			h.auth.fail(refusal)
 			defer h.auth.fail(nil)
-			_, err := h.dial(spec, spec.Members[0].ID, agentToken, 0)
+			_, err := h.dial(spec, spec.Members[0].ID, agentToken, false)
 			require.ErrorIs(t, err, nats.ErrAuthorization)
 		})
 	}
@@ -109,7 +108,7 @@ func TestAuthentication(t *testing.T) {
 	t.Run("refuses a token the Authorizer does not know", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.ensure(1)
-		_, err := h.dial(spec, spec.Members[0].ID, "stolen", 0)
+		_, err := h.dial(spec, spec.Members[0].ID, "stolen", false)
 		require.ErrorIs(t, err, nats.ErrAuthorization)
 	})
 
@@ -117,7 +116,7 @@ func TestAuthentication(t *testing.T) {
 		h := h.sub(t)
 		held, unheld := h.ensure(1), h.spec(1)
 		for _, spec := range []Spec{held, unheld} {
-			_, err := h.dial(spec, spec.Members[0].ID, "stolen", 1)
+			_, err := h.dial(spec, spec.Members[0].ID, "stolen", true)
 			require.ErrorIs(t, err, nats.ErrAuthorization)
 		}
 		const refused = `"msg"="Refused a member the Authorizer refused"`
@@ -129,23 +128,23 @@ func TestAuthentication(t *testing.T) {
 		h := h.sub(t)
 		spec := h.ensure(1)
 		asked := h.auth.calls.Load()
-		_, err := h.dial(spec, "stranger", agentToken, 1)
+		_, err := h.dial(spec, "stranger", agentToken, true)
 		require.ErrorIs(t, err, nats.ErrAuthorization, "a client that is not a member")
-		_, err = h.dial(h.spec(1), "member-0", agentToken, 0)
+		_, err = h.dial(h.spec(1), "member-0", agentToken, false)
 		require.ErrorIs(t, err, nats.ErrAuthorization, "a client joining an attempt with no session")
 		assert.Equal(t, asked, h.auth.calls.Load(), "the Authorizer must not be asked")
 	})
 
 	t.Run("refuses a client that is not a member", func(t *testing.T) {
 		h := h.sub(t)
-		_, err := h.dial(h.ensure(1), "stranger", agentToken, 0)
+		_, err := h.dial(h.ensure(1), "stranger", agentToken, false)
 		require.ErrorIs(t, err, nats.ErrAuthorization)
 	})
 
 	t.Run("admits a member reconnecting to no session, which finds no bucket", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.spec(1)
-		nc, err := h.dial(spec, spec.Members[0].ID, agentToken, 1)
+		nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true)
 		require.NoError(t, err)
 		defer nc.Close()
 		js, err := jetstream.New(nc)
@@ -160,7 +159,7 @@ func TestAuthentication(t *testing.T) {
 		h.connect(spec, 0)
 		assert.True(t, h.auth.held.Load(), "a member of a session the coordinator holds")
 		unheld := h.spec(1)
-		nc, err := h.dial(unheld, unheld.Members[0].ID, agentToken, 1)
+		nc, err := h.dial(unheld, unheld.Members[0].ID, agentToken, true)
 		require.NoError(t, err)
 		nc.Close()
 		assert.False(t, h.auth.held.Load(), "a member reconnecting to a session the coordinator lost")
@@ -170,14 +169,14 @@ func TestAuthentication(t *testing.T) {
 		func(t *testing.T) {
 			h := h.sub(t)
 			spec := h.ensure(1)
-			m := h.connect(spec, 0)
+			h.connect(spec, 0)
 			require.NoError(t, h.srv.Remove(within(t), spec.UID))
 			// The group resource is gone, so the Authorizer does not place the
 			// member. A held session still needs its placement, which a lagging
 			// cache may not show yet.
 			h.auth.unplace(true)
 			defer h.auth.unplace(false)
-			nc, err := h.dial(spec, spec.Members[0].ID, agentToken, m.meta.Epoch)
+			nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true)
 			require.NoError(t, err)
 			defer nc.Close()
 			js, err := jetstream.New(nc)
@@ -201,7 +200,7 @@ func TestAuthentication(t *testing.T) {
 		h := h.sub(t)
 		spec := h.ensure(1)
 		h.connect(spec, 0)
-		_, err := h.dial(spec, spec.Members[0].ID, "stolen", 0)
+		_, err := h.dial(spec, spec.Members[0].ID, "stolen", false)
 		require.ErrorIs(t, err, nats.ErrAuthorization)
 		h.requireNoGrace(spec)
 	})
@@ -217,36 +216,65 @@ func TestAuthentication(t *testing.T) {
 }
 
 func TestSessionAppearsDuringAuthorization(t *testing.T) {
-	var h *harness
-	var spec Spec
-	lookups := make(chan bool, 2)
-	auth := authorizeFunc(func(ctx context.Context, _ types.UID, _, _ string, held bool) error {
-		lookups <- held
-		if held {
-			return ErrPermissionDenied
-		}
-		return h.srv.Ensure(ctx, spec)
-	})
-	h = newHarness(t, func(cfg *Config) { cfg.Authorizer = auth })
-	spec = h.spec(1)
-	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, 1)
+	auth := &appearingSessionAuthorizer{lookups: make(chan bool, 2)}
+	h := newHarness(t, func(cfg *Config) { cfg.Authorizer = auth })
+	spec := h.spec(1)
+	auth.srv, auth.spec = h.srv, spec
+	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true)
 	if nc != nil {
 		defer nc.Close()
 	}
 	require.ErrorIs(t, err, nats.ErrAuthorization, "placement was not checked for the session that appeared")
-	assert.False(t, <-lookups)
-	nc, err = h.dial(spec, spec.Members[0].ID, agentToken, 1)
+	assert.False(t, <-auth.lookups)
+	nc, err = h.dial(spec, spec.Members[0].ID, agentToken, true)
 	if nc != nil {
 		defer nc.Close()
 	}
 	require.ErrorIs(t, err, nats.ErrAuthorization, "a retry must check placement")
-	assert.True(t, <-lookups)
+	assert.True(t, <-auth.lookups)
 }
 
-type authorizeFunc func(context.Context, types.UID, string, string, bool) error
+type appearingSessionAuthorizer struct {
+	srv     *Server
+	spec    Spec
+	lookups chan bool
+}
 
-func (f authorizeFunc) Authorize(ctx context.Context, uid types.UID, member, token string, held bool) error {
-	return f(ctx, uid, member, token, held)
+func (a *appearingSessionAuthorizer) AuthorizeMember(context.Context, types.UID, string, string) error {
+	a.lookups <- true
+	return ErrPermissionDenied
+}
+
+func (a *appearingSessionAuthorizer) AuthorizeLostSessionReconnect(ctx context.Context, _ string) error {
+	a.lookups <- false
+	return a.srv.Ensure(ctx, a.spec)
+}
+
+// TestSessionEndsDuringAuthorization checks the live-to-ended permission
+// transition without changing the UID or registry entry.
+func TestSessionEndsDuringAuthorization(t *testing.T) {
+	auth := &endingSessionAuthorizer{}
+	h := newHarness(t, func(cfg *Config) { cfg.Authorizer = auth })
+	auth.session = h.srv.lookup(h.ensure(1).UID)
+	spec := auth.session.spec
+	_, err := h.dial(spec, spec.Members[0].ID, agentToken, false)
+	require.ErrorIs(t, err, nats.ErrAuthorization, "permissions changed while authorization ran")
+	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, false)
+	require.NoError(t, err)
+	nc.Close()
+}
+
+type endingSessionAuthorizer struct {
+	testAuthorizer
+	session *hostedSession
+}
+
+func (a *endingSessionAuthorizer) AuthorizeMember(ctx context.Context, _ types.UID, _, _ string) error {
+	err := a.session.end(ctx, []byte(session.ReasonRefused))
+	if ended(err) {
+		return nil
+	}
+	return err
 }
 
 // TestReadiness covers the gate: until MarkReady, every client is refused, and
@@ -289,101 +317,6 @@ func TestInternalToken(t *testing.T) {
 			_, ok := h.srv.internal(c, &c.opts)
 			assert.Equal(t, tt.want, ok)
 		})
-	}
-}
-
-// TestEpochFence covers a member that reconnects with the epoch of a session
-// the coordinator no longer holds: the coordinator fails the session it holds
-// now before admitting the member, so the member never writes to it, and every
-// other member learns the end, those that had not connected yet included.
-func TestEpochFence(t *testing.T) {
-	h := newHarness(t)
-	ctx := within(t)
-	spec := h.ensure(3)
-	old := h.srv.lookup(spec.UID).epoch
-	// The host never recreates an attempt it removed; a test may, to
-	// give it another epoch, as a restart would.
-	require.NoError(t, h.srv.Remove(ctx, spec.UID))
-	spec2 := spec
-	require.NoError(t, h.srv.Ensure(ctx, spec2))
-	require.NotEqual(t, old, h.srv.lookup(spec2.UID).epoch)
-	fresh := h.connect(spec2, 1)
-	require.NoError(t, fresh.Err())
-
-	// A member presenting the old epoch is admitted only after the
-	// coordinator has failed the session.
-	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, old)
-	require.NoError(t, err)
-	defer nc.Close()
-	reason, ok := h.ended(spec2)
-	require.True(t, ok, "the session must have failed by the time the member is admitted")
-	assert.Equal(t, session.ReasonCoordinatorLost, reason)
-	require.ErrorIs(t, awaitEnd(t, fresh), session.ErrCoordinatorLost)
-	late := h.connect(spec2, 2)
-	require.ErrorIs(t, awaitEnd(t, late), session.ErrCoordinatorLost, "a member that had not connected yet")
-}
-
-// TestReadOnlyWithoutSession covers a member that presents an epoch while the
-// coordinator holds no session for its attempt: the coordinator admits it
-// read-only. Once the host creates the session, the member can still bind its
-// buckets, read meta, and watch keys. So it finds the other epoch, and learns
-// that its session is gone. None of its writes reaches the session.
-func TestReadOnlyWithoutSession(t *testing.T) {
-	h := newHarness(t)
-	ctx := within(t)
-	spec := h.spec(2)
-	uid, id := string(spec.UID), spec.Members[0].ID
-	// lost is the epoch of the session the member joined, which the
-	// coordinator no longer holds.
-	const lost = 1
-	violations := make(chan error, 64)
-	nc, err := h.dial(spec, id, agentToken, lost,
-		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
-			select {
-			case violations <- err:
-			default:
-			}
-		}))
-	require.NoError(t, err)
-	defer nc.Close()
-	require.NoError(t, h.srv.Ensure(ctx, spec))
-
-	// What the client's verification does: bind the control bucket and read
-	// meta. What its waits do: watch keys.
-	js, err := jetstream.New(nc)
-	require.NoError(t, err)
-	control, err := js.KeyValue(ctx, session.ControlBucket(uid))
-	require.NoError(t, err)
-	entry, err := control.Get(ctx, session.KeyMeta)
-	require.NoError(t, err)
-	var meta session.Meta
-	require.NoError(t, json.Unmarshal(entry.Value(), &meta))
-	require.NotEqual(t, uint64(lost), meta.Epoch, "the member must find another epoch")
-	watchUntil(t, control, session.KeyEnded, func(map[string]bool) bool { return true })
-
-	for name, subject := range map[string]string{
-		"its arrival":     session.Subject(session.ControlBucket(uid), session.BarrierKey("admitted", id)),
-		"its departure":   session.Subject(session.ControlBucket(uid), session.LeftKey(id)),
-		"the end":         session.Subject(session.ControlBucket(uid), session.KeyEnded),
-		"an agent's key":  session.Subject(session.SnapshotBucket(uid), "snapshot.k"),
-		"a library's key": session.Subject(session.LibraryBucket(uid), "library.k"),
-	} {
-		t.Run(name, func(t *testing.T) {
-			_, _ = nc.Request(subject, []byte(session.ReasonRefused), pending)
-			requireViolation(t, violations, `Publish to "`+subject+`"`)
-		})
-	}
-	// Meta is the only record the session holds.
-	for _, bucket := range session.Buckets(uid) {
-		stream, err := h.srv.js.Stream(ctx, "KV_"+bucket)
-		require.NoError(t, err)
-		info, err := stream.Info(ctx)
-		require.NoError(t, err)
-		want := uint64(0)
-		if bucket == session.ControlBucket(uid) {
-			want = 1
-		}
-		assert.Equal(t, want, info.State.Msgs, "the records of bucket %s", bucket)
 	}
 }
 

@@ -40,7 +40,7 @@ func (s *client) wakeVerifier() {
 	}
 }
 
-// verifier checks the epoch on request and reconnect.
+// verifier checks the control bucket on request and reconnect.
 func (s *client) verifier() {
 	defer s.wg.Done()
 	for {
@@ -69,14 +69,8 @@ func bucketGone(err error) bool {
 	return errors.Is(err, jetstream.ErrStreamNotFound) || errors.Is(err, jetstream.ErrBucketNotFound)
 }
 
-// check verifies the session by reading Meta again. The same epoch means the
-// coordinator still holds the session the member joined, which answers every
-// request and reconnect before check began. Another epoch, no Meta, or no
-// bucket means the coordinator no longer holds that session, so the session
-// ends with session.ErrCoordinatorLost. Only a coordinator restart recreates a
-// session, and the coordinator fails a session it recreated before it admits a
-// member that presents another epoch, which the client does whenever it
-// reconnects.
+// check verifies that the coordinator still holds the control bucket and its
+// metadata. The control watch reports its outcome if the session has ended.
 func (s *client) check() {
 	waits := backoff.New()
 	for {
@@ -91,10 +85,10 @@ func (s *client) check() {
 			err = s.readOnce(context.Background(), controlRead(len(s.meta.Members)), s.readMeta(&meta))
 		}
 		switch {
-		case err == nil && meta.Epoch == s.meta.Epoch:
+		case err == nil:
 			s.settled(target)
 			return
-		case err == nil, errors.Is(err, session.ErrNotFound), bucketGone(err):
+		case errors.Is(err, session.ErrNotFound), bucketGone(err):
 			s.lose()
 			return
 		}
@@ -130,12 +124,8 @@ func (s *client) settled(target uint64) {
 // answering its request has found it still there, or how it ended.
 func (s *client) confirm(ctx context.Context) error { return s.verifiedTo(ctx, s.request()) }
 
-// settle returns once the session has been verified as far as was due when
-// settle was called: every reconnect and request until then. A wait calls it
-// before returning what it read, so it never reports a value or a release it
-// read from a session the coordinator recreated: after a coordinator restart,
-// a watch resumes on the recreated bucket, and it may deliver an entry before
-// the verification of the reconnect has ended the session.
+// settle waits for verification of the reconnects and requests due when the
+// call began, or returns the session's outcome.
 func (s *client) settle(ctx context.Context) error {
 	s.mu.Lock()
 	target := s.target()

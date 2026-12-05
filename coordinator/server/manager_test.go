@@ -90,11 +90,11 @@ func TestEnsure(t *testing.T) {
 	t.Run("ensuring the same spec again does nothing", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.ensure(2)
-		epoch := h.srv.lookup(spec.UID).epoch
+		held := h.srv.lookup(spec.UID)
 		reordered := spec
 		reordered.Members = []session.Member{spec.Members[1], spec.Members[0]}
 		require.NoError(t, h.srv.Ensure(within(t), reordered))
-		assert.Equal(t, epoch, h.srv.lookup(spec.UID).epoch)
+		assert.Same(t, held, h.srv.lookup(spec.UID))
 		assert.Len(t, h.events(spec), 1)
 	})
 
@@ -275,14 +275,9 @@ func (h *harness) awaitLog(spec Spec, text string, wait time.Duration) {
 	}, wait, 5*time.Millisecond, "the coordinator did not log %q", text)
 }
 
-// TestWatchStopsOnItsOwn covers the coordinator's watch of a session stopping
-// while the session is open. A member deletes the watch's consumer, which its
-// permissions allow on its own buckets, and takes the freed slot, so the
-// bucket is at its consumer limit when nats.go, missing the consumer's
-// heartbeats, recreates it, and nats.go stops the watch. The deadline still
-// fails the session, and once a slot frees, the coordinator watches again and
-// sees the end, which ends the session's life. nats.go misses two heartbeats
-// first, so the test waits about ten seconds.
+// TestWatchStopsOnItsOwn checks that losing the control watch does not end a
+// session or stop its deadline from ending it. Closing the watch takes two
+// missed JetStream heartbeats.
 func TestWatchStopsOnItsOwn(t *testing.T) {
 	h := newHarness(t)
 	ctx := within(t)
@@ -316,25 +311,22 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 	reply, err := m.nc.Request("$JS.API.CONSUMER.DELETE."+stream+"."+watched, nil, 2*time.Second)
 	require.NoError(t, err)
 	require.Contains(t, string(reply.Data), `"success":true`)
-	last, free := context.WithCancel(life)
-	hold(last)
+	hold(life)
 
 	h.awaitLog(spec, "The session's watch stopped; watching again", 30*time.Second)
 	require.Eventually(t, func() bool { return slicesContain(h.logs.all(), "recreating ordered consumer") },
 		5*time.Second, 5*time.Millisecond, "nats.go's error must reach the coordinator's log")
+	a := h.srv.lookup(spec.UID)
+	require.NoError(t, a.life.Err(), "the session's life must outlast its watch")
 	h.clock.Step(time.Hour)
 	require.ErrorIs(t, awaitEnd(t, m), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
 	reason, ok := h.ended(spec)
 	require.True(t, ok)
 	assert.Equal(t, session.ReasonDeadlineExceeded, reason)
-
-	a := h.srv.lookup(spec.UID)
-	require.NoError(t, a.life.Err(), "the session's life must outlast its watch")
-	free()
 	select {
 	case <-a.life.Done():
 	case <-ctx.Done():
-		t.Fatal("the coordinator did not watch the session again once a slot freed")
+		t.Fatal("the coordinator did not end the session while its watch was unavailable")
 	}
 }
 
@@ -408,15 +400,19 @@ func TestRemove(t *testing.T) {
 		require.NoError(t, h.srv.Remove(ctx, spec.UID), "removing twice")
 	})
 
-	t.Run("buckets left without a session", func(t *testing.T) {
+	t.Run("buckets left by a failed rollback", func(t *testing.T) {
 		h := h.sub(t)
 		spec := h.spec(1)
 		buckets, _ := h.srv.bucketSpecs(spec)
-		for _, b := range buckets[:2] {
-			_, err := h.srv.createBucket(ctx, b)
-			require.NoError(t, err)
-		}
+		base := h.srv.js
+		h.srv.js = &bucketCreationFailure{bucketDeletionFailure: bucketDeletionFailure{
+			JetStream: base, name: buckets[0].name, err: errors.New("control delete failed"),
+		}, createName: buckets[1].name}
+		require.ErrorContains(t, h.srv.Ensure(ctx, spec), "create failed")
 		require.Nil(t, h.srv.lookup(spec.UID))
+		_, err := base.KeyValue(ctx, buckets[0].name)
+		require.NoError(t, err, "the failed rollback left the control bucket")
+		h.srv.js = base
 		require.NoError(t, h.srv.Remove(ctx, spec.UID))
 		for _, b := range buckets {
 			_, err := h.srv.js.KeyValue(ctx, b.name)
@@ -427,6 +423,16 @@ func TestRemove(t *testing.T) {
 	t.Run("an unknown attempt", func(t *testing.T) {
 		require.NoError(t, h.srv.Remove(ctx, "unknown"))
 	})
+}
+
+// TestRemovedAttemptCannotReopen checks that a UID cannot get a second session.
+func TestRemovedAttemptCannotReopen(t *testing.T) {
+	h := newHarness(t)
+	ctx := within(t)
+	spec := h.ensure(1)
+	require.NoError(t, h.srv.Remove(ctx, spec.UID))
+	require.ErrorIs(t, h.srv.Ensure(ctx, spec), session.ErrInvalid)
+	require.Nil(t, h.srv.lookup(spec.UID))
 }
 
 // TestMemberConnectionsBeyondConnzLimitAreClosed checks that removal sees
@@ -522,6 +528,20 @@ func (f *bucketDeletionFailure) DeleteKeyValue(ctx context.Context, name string)
 		return f.err
 	}
 	return f.JetStream.DeleteKeyValue(ctx, name)
+}
+
+type bucketCreationFailure struct {
+	bucketDeletionFailure
+	createName string
+}
+
+func (f *bucketCreationFailure) CreateKeyValue(
+	ctx context.Context, cfg jetstream.KeyValueConfig,
+) (jetstream.KeyValue, error) {
+	if cfg.Bucket == f.createName {
+		return nil, errors.New("create failed")
+	}
+	return f.JetStream.CreateKeyValue(ctx, cfg)
 }
 
 // TestRemoveRetriesBucketDeletion keeps a session while the control bucket
@@ -671,7 +691,7 @@ func TestBucketStorage(t *testing.T) {
 			storage jetstream.StorageType
 			bytes   int64
 		}{
-			{jetstream.FileStorage, session.ControlBytes(members)},
+			{jetstream.FileStorage, ControlBytes(members)},
 			{jetstream.MemoryStorage, snapshot},
 			{jetstream.MemoryStorage, library},
 		}
@@ -799,7 +819,7 @@ func TestDataReservationOverflow(t *testing.T) {
 // TestControlBucketFitsAnHonestSession writes what the largest honest session
 // puts in its control bucket, with the longest names, which its size must
 // hold: session.MaxMembers members, each arriving at
-// session.ArrivalsPerMember barriers and leaving, and a member's failure with
+// arrivalsPerMember barriers and leaving, and a member's failure with
 // the longest reason. Meta is written by Ensure.
 func TestControlBucketFitsAnHonestSession(t *testing.T) {
 	h := newHarness(t)
@@ -808,7 +828,7 @@ func TestControlBucketFitsAnHonestSession(t *testing.T) {
 	require.NoError(t, h.srv.Ensure(ctx, spec))
 	kv := h.srv.lookup(spec.UID).control
 	for _, m := range spec.Members {
-		for b := range session.ArrivalsPerMember {
+		for b := range arrivalsPerMember {
 			_, err := kv.Put(ctx, session.BarrierKey(longest(fmt.Sprintf("barrier-%d-", b), session.MaxNameLength), m.ID),
 				nil)
 			require.NoError(t, err, "member %s barrier %d", m.ID, b)
@@ -824,8 +844,8 @@ func TestControlBucketFitsAnHonestSession(t *testing.T) {
 	require.NoError(t, err)
 	info, err := stream.Info(ctx)
 	require.NoError(t, err)
-	assert.LessOrEqual(t, int64(info.State.Bytes), session.ControlBytes(len(spec.Members)))
-	t.Logf("%d of %d bytes", info.State.Bytes, session.ControlBytes(len(spec.Members)))
+	assert.LessOrEqual(t, int64(info.State.Bytes), ControlBytes(len(spec.Members)))
+	t.Logf("%d of %d bytes", info.State.Bytes, ControlBytes(len(spec.Members)))
 }
 
 // TestControlBucketHoldsItsWorstCase fills a control bucket with the records
@@ -845,7 +865,7 @@ func TestControlBucketHoldsItsWorstCase(t *testing.T) {
 		return err
 	}
 	// Each member's arrivals and departure, and the session's end.
-	records := members*(session.ArrivalsPerMember+1) + 1
+	records := members*(arrivalsPerMember+1) + 1
 	for i := range records {
 		require.NoError(t, arrive(i), "record %d of %d", i+1, records)
 	}
@@ -871,3 +891,22 @@ func (h *harness) longestSpec(n int) Spec {
 
 // longest pads prefix to n bytes.
 func longest(prefix string, n int) string { return prefix + strings.Repeat("x", n-len(prefix)) }
+
+// TestControlBytes checks the control bucket's size against its parts, with
+// the longest names: each member adds its arrivals and its departure, each as
+// large as the largest record, an arrival of the longest names with the
+// longest reason's bytes, and the session adds its end and the largest Meta.
+func TestControlBytes(t *testing.T) {
+	attempt, name := strings.Repeat("u", session.MaxAttemptLength), strings.Repeat("n", session.MaxNameLength)
+	arrival := session.BarrierKey(name, name)
+	for _, key := range []string{session.KeyMeta, session.KeyEnded, session.LeftKey(name)} {
+		assert.Less(t, len(key), len(arrival), "an arrival must have the longest key")
+	}
+	record := recordFraming + len("$KV."+session.ControlBucket(attempt)+"."+arrival) + session.MaxControlValue
+	require.Equal(t, record, maxControlRecord())
+	for _, members := range []int{1, 2, session.MaxMembers} {
+		meta := recordFraming + len("$KV."+session.ControlBucket(attempt)+".meta") + session.MaxMetaBytes(members)
+		assert.Equal(t, int64((members*(arrivalsPerMember+1)+1)*record+meta), ControlBytes(members),
+			"%d members", members)
+	}
+}

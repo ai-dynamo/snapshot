@@ -132,7 +132,7 @@ func (h *harness) restart(specs ...server.Spec) {
 	h.t.Helper()
 	h.replace()
 	for _, spec := range specs {
-		require.NoError(h.t, h.srv.Ensure(within(h.t), spec))
+		require.NoError(h.t, h.srv.EnsureEnded(within(h.t), spec, session.ReasonCoordinatorLost))
 	}
 	h.srv.MarkReady()
 }
@@ -150,14 +150,6 @@ func (h *harness) replace() {
 		p.cut()
 	}
 	require.NoError(h.t, old.Shutdown(within(h.t)))
-}
-
-// authorizerFunc is a server.Authorizer made of a function.
-type authorizerFunc func(ctx context.Context, uid types.UID, member, token string, held bool) error
-
-// Authorize implements server.Authorizer.
-func (f authorizerFunc) Authorize(ctx context.Context, uid types.UID, member, token string, held bool) error {
-	return f(ctx, uid, member, token, held)
 }
 
 // testSession is the session of one attempt, whose members are named member-0

@@ -4,7 +4,6 @@
 package session
 
 import (
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -18,8 +17,8 @@ import (
 // otherwise. The Snapshot and library buckets live in memory: each limits the
 // size of its values and reserves space from the coordinator's memory cap.
 // The library bucket also limits its number of keys. The control bucket
-// reserves space from the coordinator's file store. See DataBytes and
-// ControlBytes. MaxValue also bounds configured values so concurrent reads
+// reserves space from the coordinator's file store. MaxValue also bounds
+// configured values so concurrent reads
 // fit the client's shared reply subscription. Meta carries the value limits a
 // session actually has, and the client refuses a larger value itself.
 const (
@@ -45,101 +44,27 @@ const (
 	DefaultMemberBytes = 2 << 20
 )
 
-// DataBytes returns the memory reserved by the Snapshot and library buckets.
-// The message limits include headers. The reservation always holds the largest
-// Snapshot record, and the largest library record for each allowed key. ok is
-// false when the reservations cannot be represented.
-func DataBytes(members int, memberBytes int64, snapshotMessageBytes, libraryMessageBytes, libraryKeys int) (
-	snapshot, library int64, ok bool,
-) {
-	attempt := longestAttempt()
-	snapshotSubject := Subject(SnapshotBucket(attempt), string(NamespaceCuInterpose)+".")
-	librarySubject := Subject(LibraryBucket(attempt), string(NamespaceLibrary)+".")
-	// The memory store adds the sequence and timestamp to the subject and message.
-	const memoryRecordFraming = 8 + 8
-	snapshotOverhead := int64(len(snapshotSubject) + MaxKeyLength + memoryRecordFraming)
-	libraryOverhead := int64(len(librarySubject) + base64.RawURLEncoding.EncodedLen(MaxKeyLength) + memoryRecordFraming)
-	if members <= 0 || memberBytes < 0 || snapshotMessageBytes < 0 || libraryMessageBytes < 0 || libraryKeys < 0 ||
-		int64(snapshotMessageBytes) > math.MaxInt64-snapshotOverhead ||
-		int64(libraryMessageBytes) > math.MaxInt64-libraryOverhead ||
-		memberBytes > math.MaxInt64/int64(members) {
-		return 0, 0, false
-	}
-	snapshot = max(snapshotOverhead+int64(snapshotMessageBytes), int64(members)*memberBytes)
-	libraryRecord := libraryOverhead + int64(libraryMessageBytes)
-	if int64(libraryKeys) > (math.MaxInt64-snapshot)/libraryRecord {
-		return 0, 0, false
-	}
-	return snapshot, int64(libraryKeys) * libraryRecord, true
-}
-
-// The control bucket holds only keys the session needs to end, so its size
-// follows the membership: see ControlBytes. It is bounded so that a member
-// cannot fill the coordinator's file storage, and sized so that a session of
-// honest members never reaches the bound.
-const (
-	// ArrivalsPerMember is how many barrier arrivals the control bucket holds
-	// for each member. An attempt's agents arrive at a handful of barriers;
-	// sixteen leaves room for more.
-	ArrivalsPerMember = 16
-
-	// MaxControlValue is the largest value a control key holds, apart from
-	// Meta: the longest reason, which the ended key holds. Arrivals and
-	// departures hold nothing.
-	MaxControlValue = maxReasonLength
-)
-
-// recordFraming is what the coordinator's file store adds to each record
-// beyond its subject, headers and value, in bytes: the record's length,
-// sequence, timestamp, subject length, header length, and checksum.
-const recordFraming = 4 + 8 + 8 + 2 + 4 + 8
+// MaxControlValue is the largest value a control key holds, apart from
+// Meta: the longest reason, which the ended key holds. Arrivals and
+// departures hold nothing.
+const MaxControlValue = maxReasonLength
 
 // MaxMembers is the largest membership a session is sized for: the most
 // members a PodGroupSnapshot or PodGroupRestore holds.
 const MaxMembers = 256
 
-// ControlBytes is the size of the control bucket of a session of members
-// members, in bytes: the worst case of what the session writes there, which
-// is each member's arrivals and departure, the session's end, and Meta. The
-// coordinator's file storage holds the control buckets of every session, so
-// it bounds them in total by their sum.
-func ControlBytes(members int) int64 {
-	records := int64(members)*(ArrivalsPerMember+1) + 1
-	return records*int64(maxControlRecord()) + int64(metaRecord(members))
-}
-
-// maxControlRecord is the most a record of the control bucket takes, apart
-// from Meta's: its framing, the longest subject, which an arrival with the
-// longest attempt UID, barrier name and member ID has, and the largest value.
-// The ended key's creation is the one write that carries headers, and its
-// subject is shorter than an arrival's by more than they take.
-func maxControlRecord() int {
-	name := strings.Repeat("n", MaxNameLength)
-	return recordFraming + len(Subject(ControlBucket(longestAttempt()), BarrierKey(name, name))) + MaxControlValue
-}
-
-// metaRecord is the most Meta's record takes in the control bucket of a
-// session of members members.
-func metaRecord(members int) int {
-	return recordFraming + len(Subject(ControlBucket(longestAttempt()), KeyMeta)) + MaxMetaBytes(members)
-}
-
 // ControlValueBytes is the largest value the control bucket of a session of
 // members members holds: the largest Meta, or MaxControlValue.
 func ControlValueBytes(members int) int { return max(MaxControlValue, MaxMetaBytes(members)) }
 
-// longestAttempt returns the longest attempt UID ValidateAttempt accepts.
-func longestAttempt() string { return strings.Repeat("u", MaxAttemptLength) }
-
 // MaxMetaBytes is the size of the largest Meta of a session of members
 // members, encoded: every member with the longest ID and the widest rank, and
-// the widest deadline, epoch and limits.
+// the widest deadline and limits.
 func MaxMetaBytes(members int) int {
 	meta := Meta{
 		Members: make([]Member, members),
 		// The latest time JSON holds, at the widest UTC offset.
 		Deadline:        time.Date(9999, 12, 31, 23, 59, 59, 999999999, time.FixedZone("", -(23*60*60+59*60))),
-		Epoch:           math.MaxUint64,
 		MaxValue:        math.MaxInt,
 		MaxLibraryValue: math.MaxInt,
 	}

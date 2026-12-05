@@ -44,16 +44,8 @@ var (
 	// namespace, or a configuration.
 	ErrInvalid = errors.New("invalid argument")
 
-	// ErrCoordinatorLost reports that the coordinator no longer holds the
-	// session, because it restarted, or removed the session before this member
-	// received its end: the member found a session with another epoch, or
-	// none. It is an *AbortError, so it also matches a session that the
-	// coordinator failed with ReasonCoordinatorLost: one it shut down under,
-	// or one it recreated after a restart. A member that joined the lost
-	// session and reconnects after it is recreated fails the recreated one
-	// with ReasonCoordinatorLost. One that reconnects before learns
-	// ErrCoordinatorLost itself, and never writes to the recreated session,
-	// which cannot commit without it.
+	// ErrCoordinatorLost reports that the coordinator ended the session
+	// with ReasonCoordinatorLost or no longer has its control bucket.
 	ErrCoordinatorLost error = &AbortError{Reason: ReasonCoordinatorLost}
 )
 

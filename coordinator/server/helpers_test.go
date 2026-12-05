@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -112,13 +111,13 @@ func (h *harness) ensure(n int) Spec {
 }
 
 // dial opens a plain NATS connection as member of spec, the way package session
-// defines it: under the member's user name, with token, with the epoch as the
-// password unless it is zero, and with the member's own inbox. It never
+// defines it: under the member's user name, with token, with the joined bit on
+// reconnect, and with the member's own inbox. It never
 // reconnects, so a test reconnects a member by dialing again.
-func (h *harness) dial(spec Spec, member, token string, epoch uint64, opts ...nats.Option) (*nats.Conn, error) {
+func (h *harness) dial(spec Spec, member, token string, joined bool, opts ...nats.Option) (*nats.Conn, error) {
 	password := ""
-	if epoch != 0 {
-		password = strconv.FormatUint(epoch, 10)
+	if joined {
+		password = session.JoinedPassword
 	}
 	uid := string(spec.UID)
 	return nats.Connect("tls://"+h.srv.Addr().String(), append([]nats.Option{
@@ -155,7 +154,7 @@ func (h *harness) connect(spec Spec, i int) *member {
 	m := &member{id: spec.Members[i].ID, uid: spec.UID, buckets: make(map[string]jetstream.KeyValue),
 		done: make(chan struct{})}
 	var err error
-	m.nc, err = h.dial(spec, m.id, agentToken, 0)
+	m.nc, err = h.dial(spec, m.id, agentToken, false)
 	require.NoError(h.t, err)
 	h.t.Cleanup(m.nc.Close)
 	js, err := jetstream.New(m.nc)
@@ -266,7 +265,7 @@ func (m *member) fail(ctx context.Context, reason string) error {
 func (h *harness) raw(spec Spec, member int) (*nats.Conn, <-chan error) {
 	h.t.Helper()
 	violations := make(chan error, 64)
-	nc, err := h.dial(spec, spec.Members[member].ID, agentToken, 0,
+	nc, err := h.dial(spec, spec.Members[member].ID, agentToken, false,
 		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
 			select {
 			case violations <- err:
@@ -370,8 +369,15 @@ type testAuthorizer struct {
 	held atomic.Bool
 }
 
-// Authorize implements Authorizer.
-func (a *testAuthorizer) Authorize(_ context.Context, _ types.UID, _, token string, held bool) error {
+func (a *testAuthorizer) AuthorizeMember(_ context.Context, _ types.UID, _, token string) error {
+	return a.authorize(token, true)
+}
+
+func (a *testAuthorizer) AuthorizeLostSessionReconnect(_ context.Context, token string) error {
+	return a.authorize(token, false)
+}
+
+func (a *testAuthorizer) authorize(token string, held bool) error {
 	a.calls.Add(1)
 	a.held.Store(held)
 	a.mu.Lock()

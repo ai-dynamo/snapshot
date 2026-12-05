@@ -49,8 +49,7 @@ func (c *controlWatcher) run() {
 	}
 }
 
-// record verifies the session before accepting an entry, so a reconnected
-// watch cannot report arrivals from a session the coordinator recreated.
+// record waits for the reconnect check before accepting a control entry.
 func (c *controlWatcher) record(key string, value []byte, present bool) bool {
 	if err := c.s.settle(context.Background()); err != nil {
 		return true

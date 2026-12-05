@@ -179,10 +179,11 @@ func ValidateAttempt(s string) error {
 	return ValidateName(s)
 }
 
-// UserName is the user name a member's connection presents and is registered
-// under, which the coordinator maps the connection's events back to the member
-// with. Its password carries the epoch the member last read from Meta, in
-// decimal, and is empty until the member has read one.
+// JoinedPassword marks reconnects of a member that has read its session's
+// metadata. A member joining for the first time sends an empty password.
+const JoinedPassword = "joined"
+
+// UserName identifies a member's connection by attempt and member.
 func UserName(attempt, member string) string { return attempt + "/" + member }
 
 // ParseUserName splits a user name made by UserName. It reports false for any
@@ -199,85 +200,6 @@ func ParseUserName(user string) (attempt, member string, ok bool) {
 // own, so no other connection can subscribe to the replies it receives.
 func InboxPrefix(attempt, member string) string { return "_INBOX." + attempt + "." + member }
 
-// Permissions lists the subjects a member's connection may publish to and
-// subscribe to, which the coordinator grants when it admits the connection.
-type Permissions struct {
-	// Publish lists the subjects the connection may publish to.
-	Publish []string
-
-	// Subscribe lists the subjects the connection may subscribe to.
-	Subscribe []string
-}
-
-// MemberPermissions returns the permissions of a member's connection: its
-// attempt's buckets and nothing else, never another attempt's buckets, the
-// system account, or the API that creates and deletes buckets. In the control
-// bucket it may write the ended key, its own arrivals and its own departure,
-// never meta or another member's barrier or left key; it may write each
-// namespace's keys in the bucket Namespace.Bucket names. Its JetStream API
-// requests are limited to what a client needs to bind a bucket, Get a key,
-// and Watch keys, and the only subscriptions it may make are on its own inbox,
-// where replies and watched entries arrive.
-//
-// The permissions guard against an agent's mistakes, not a compromised agent:
-// every agent is equally trusted. The permissions do not bound
-// a request's reply subject, through which an agent could write any key in the
-// shared account. Nor do they bound where a consumer the member creates
-// delivers (nats-server#8274), so a member can add messages to another
-// attempt's buckets under its own subjects, which count against that attempt's
-// limits. Such a delivery keeps its own subject, so it never changes a key.
-func MemberPermissions(attempt, member string) Permissions {
-	controlKeys := []string{KeyEnded, BarrierKey("*", member), LeftKey(member)}
-	writes := make([]string, 0, len(controlKeys)+len(namespaces))
-	for _, key := range controlKeys {
-		writes = append(writes, Subject(ControlBucket(attempt), key))
-	}
-	for _, n := range namespaces {
-		writes = append(writes, Subject(n.bucket(attempt), string(n.ns)+".>"))
-	}
-	return permissions(attempt, member, writes)
-}
-
-// ReadOnlyPermissions returns MemberPermissions without a subject that writes
-// a key: the connection may still bind its attempt's buckets, Get keys, and
-// Watch them. The coordinator grants them to a member it admits while it holds
-// no session for the attempt. Such a member learns that its session is gone,
-// and cannot write to a session created for the attempt later, whose buckets
-// have the same names.
-func ReadOnlyPermissions(attempt, member string) Permissions {
-	return permissions(attempt, member, nil)
-}
-
-// permissions returns the permissions of a member's connection that may make
-// the JetStream API requests bucketAPI lists, on each of its attempt's
-// buckets, and publish to writes.
-func permissions(attempt, member string, writes []string) Permissions {
-	buckets := Buckets(attempt)
-	publish := make([]string, 0, len(buckets)*len(bucketAPI)+len(writes))
-	for _, bucket := range buckets {
-		for _, api := range bucketAPI {
-			publish = append(publish, api.prefix+"KV_"+bucket+api.suffix)
-		}
-	}
-	publish = append(publish, writes...)
-	return Permissions{Publish: publish, Subscribe: []string{InboxPrefix(attempt, member) + ".>"}}
-}
-
-// bucketAPI lists the JetStream API subjects a member's connection may publish
-// to for each of its attempt's buckets, around the name of the bucket's
-// stream.
-var bucketAPI = []struct{ prefix, suffix string }{
-	{"$JS.API.STREAM.INFO.", ""},       // binding the bucket
-	{"$JS.API.DIRECT.GET.", ".>"},      // Get
-	{"$JS.API.CONSUMER.CREATE.", ".>"}, // Watch, through an ordered consumer
-	{"$JS.API.CONSUMER.DELETE.", ".*"}, // stopping a watch
-	// A watch's flow control replies, which nats.go sends whenever the server
-	// asks, once a value past its threshold has been delivered. Refusing one
-	// logs a violation on both sides, and stalls a watch that then receives a
-	// second large value.
-	{"$JS.FC.", ".>"},
-}
-
 // Member is one member of an attempt.
 type Member struct {
 	// ID identifies the member. It is a name, as ValidateName defines.
@@ -288,9 +210,7 @@ type Member struct {
 	Rank int `json:"rank"`
 }
 
-// Meta is what a member reads once when it connects: the attempt's fixed
-// membership and deadline, the epoch of the coordinator instance holding the
-// session, and the value limits of its buckets.
+// Meta carries the attempt's membership, deadline, and value limits.
 type Meta struct {
 	// Members is the whole membership, ordered by rank, so Members[i].Rank is
 	// i.
@@ -298,11 +218,6 @@ type Meta struct {
 
 	// Deadline bounds the whole attempt.
 	Deadline time.Time `json:"deadline"`
-
-	// Epoch is drawn at random, never zero, each time the coordinator creates
-	// the session, so a member that reconnects can tell a session the
-	// coordinator recreated after a restart from the one it joined.
-	Epoch uint64 `json:"epoch"`
 
 	// MaxValue is the largest value the Snapshot bucket holds.
 	MaxValue int `json:"maxValue"`

@@ -49,13 +49,13 @@ func (s *Server) event(m *nats.Msg) {
 
 // member returns the session and member of a client, and false for a client
 // that is not a member of an open session. The caller holds Server.mu.
-func (s *Server) member(c natsserver.ClientInfo) (*attempt, string, bool) {
+func (s *Server) member(c natsserver.ClientInfo) (*hostedSession, string, bool) {
 	uid, member, ok := session.ParseUserName(c.User)
 	if !ok {
 		return nil, "", false
 	}
 	a := s.attempts[types.UID(uid)]
-	if a == nil || a.ended || !a.has(member) {
+	if a == nil || a.life.Err() != nil || !a.has(member) {
 		return nil, "", false
 	}
 	return a, member, true
@@ -69,10 +69,17 @@ func (s *Server) connected(c natsserver.ClientInfo) {
 	if !ok {
 		return
 	}
+	a.connected(member, c.ID)
+}
+
+// connected counts a CID from the application account's CONNECT event.
+// The caller holds the host's mu.
+func (a *hostedSession) connected(member string, id uint64) {
+	s := a.host
 	if a.conns[member] == nil {
 		a.conns[member] = make(map[uint64]struct{})
 	}
-	a.conns[member][c.ID] = struct{}{}
+	a.conns[member][id] = struct{}{}
 	// A timer that no longer stops has fired: the member's grace period ran
 	// out, and its timer stays until the session's end is recorded.
 	if timer := a.grace[member]; timer != nil && timer.Stop() {
@@ -92,22 +99,29 @@ func (s *Server) disconnected(c natsserver.ClientInfo) {
 	if !ok {
 		return
 	}
-	if _, counted := a.conns[member][c.ID]; !counted {
+	a.disconnected(member, c.ID)
+}
+
+// disconnected uncounts a CID and starts grace when it was the last one.
+// The caller holds the host's mu.
+func (a *hostedSession) disconnected(member string, id uint64) {
+	s := a.host
+	if _, counted := a.conns[member][id]; !counted {
 		return
 	}
-	delete(a.conns[member], c.ID)
+	delete(a.conns[member], id)
 	if len(a.conns[member]) > 0 || a.grace[member] != nil {
 		return
 	}
 	var timer clock.Timer
 	timer = s.cfg.Clock.AfterFunc(s.cfg.Grace, func() {
-		s.recordEnd(a, []byte(session.ReasonMemberFailed), func() bool {
-			if a.grace[member] != timer {
-				return false
-			}
-			s.cfg.Log.Info("Member did not reconnect within its grace period", "attempt", a.spec.UID, "member", member)
-			return true
-		})
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if a.grace[member] != timer {
+			return
+		}
+		s.cfg.Log.Info("Member did not reconnect within its grace period", "attempt", a.spec.UID, "member", member)
+		a.endEventually([]byte(session.ReasonMemberFailed))
 	})
 	a.grace[member] = timer
 	s.cfg.Log.Info("Member lost its connection; its grace period started", "attempt", a.spec.UID, "member", member,
