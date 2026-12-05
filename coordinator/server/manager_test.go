@@ -418,7 +418,12 @@ func TestShutdownWithQueuedEnd(t *testing.T) {
 			h.srv.control.Unlock()
 			return false
 		}, 5*time.Second, 5*time.Millisecond)
-		a.endEventually([]byte(session.ReasonMemberFailed))
+		queued := make(chan struct{})
+		h.srv.wg.Go(func() {
+			close(queued)
+			_ = a.end(ctx, []byte(session.ReasonMemberFailed))
+		})
+		<-queued
 	}()
 	select {
 	case err := <-done:

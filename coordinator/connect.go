@@ -308,6 +308,17 @@ func (s *client) joinBuckets(ctx context.Context, js jetstream.JetStream) error 
 		if ctx.Err() == nil && !s.onConnection(conn) {
 			continue
 		}
+		if err == errRetry {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// The replacement admitted this connection before the old epoch
+			// was pinned. Reapply admission with the pinned epoch.
+			if err := s.nc.ForceReconnect(); err != nil {
+				return fmt.Errorf("reconnect with the session's epoch: %w", mapError(err))
+			}
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -325,16 +336,13 @@ func (s *client) loadBuckets(ctx context.Context, js jetstream.JetStream) (recor
 		return record{}, err
 	}
 	var meta session.Meta
-	cost := controlRead(session.MaxMembers)
-	if err := s.read(ctx, cost, s.readMeta(&meta)); err != nil {
+	if err := s.readJoinMeta(ctx, &meta); err != nil {
 		return record{}, err
 	}
-	// A reconnect during the outcome read must already present this epoch.
-	s.epoch.CompareAndSwap(0, meta.Epoch)
 
 	var ended record
 	readEnded := latest(s.control, session.KeyEnded, &ended)
-	err = s.read(ctx, cost, func(ctx context.Context) error {
+	err = s.read(ctx, controlRead(session.MaxMembers), func(ctx context.Context) error {
 		ended = record{}
 		return readEnded(ctx)
 	})
@@ -342,7 +350,7 @@ func (s *client) loadBuckets(ctx context.Context, js jetstream.JetStream) (recor
 		return record{}, err
 	}
 	if s.epoch.Load() != meta.Epoch && (ended.revision == 0 || ended.deleted) {
-		return record{}, session.ErrCoordinatorLost
+		return record{}, errRetry
 	}
 	s.meta = meta
 	s.ranks = make(map[string]int, len(s.meta.Members))
@@ -402,21 +410,30 @@ func (s *client) bind(ctx context.Context, js jetstream.JetStream, name string) 
 	return b, err
 }
 
-// readMeta returns an operation that reads and decodes the meta key into meta,
-// which a read of the control bucket runs.
-func (s *client) readMeta(meta *session.Meta) func(context.Context) error {
+// readJoinMeta pins the first Meta read on its own connection, before a
+// disconnect can cause the reader to retry and a new join to pick another epoch.
+func (s *client) readJoinMeta(ctx context.Context, meta *session.Meta) error {
 	var r record
 	read := latest(s.control, session.KeyMeta, &r)
-	return func(ctx context.Context) error {
-		err := read(ctx)
-		if errors.Is(err, session.ErrNotFound) || err == nil && r.deleted {
-			return fmt.Errorf("the session has no meta: %w", session.ErrNotFound)
-		}
-		if err != nil {
-			return err
-		}
-		return decodeMeta(r.value, meta)
-	}
+	return s.retry(ctx, func(ctx context.Context, connection uint64) error {
+		return s.readOnce(ctx, connection, controlRead(session.MaxMembers), func(ctx context.Context) error {
+			err := read(ctx)
+			if errors.Is(err, session.ErrNotFound) || err == nil && r.deleted {
+				return fmt.Errorf("the session has no meta: %w", session.ErrNotFound)
+			}
+			if err != nil {
+				return err
+			}
+			if err := decodeMeta(r.value, meta); err != nil {
+				return err
+			}
+			if !s.onConnection(connection) {
+				return errRetry
+			}
+			s.epoch.CompareAndSwap(0, meta.Epoch)
+			return nil
+		})
+	})
 }
 
 func decodeMeta(value []byte, meta *session.Meta) error {

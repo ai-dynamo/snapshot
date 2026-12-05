@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -206,14 +207,33 @@ func leaveCrossingReconnect(t *testing.T, ended bool, reason string) {
 	receive(t, ctx, control.replay)
 	close(control.send)
 	require.ErrorContains(t, receive(t, ctx, rejected), "left.member")
+	fresh := make(chan error, 1)
+	waiting := &observedWait{Context: ctx, waiting: make(chan struct{})}
+	go func() { fresh <- s.Leave(waiting) }()
+	receive(t, ctx, waiting.waiting)
+
 	close(control.deliver)
 	want := &session.AbortError{Reason: reason}
 	require.ErrorIs(t, receive(t, ctx, done), want)
+	require.ErrorIs(t, receive(t, ctx, fresh), want)
 	require.ErrorIs(t, s.Err(), want)
 	require.EqualValues(t, 1, control.puts.Load())
 	kv := f.rawControl(t, ctx, replacement, f.spec.Members[0].ID)
 	_, err := kv.Get(ctx, session.LeftKey(f.spec.Members[0].ID))
 	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+}
+
+// observedWait marks when a new operation selects on its caller's context
+// while waiting for replay.
+type observedWait struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *observedWait) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
 }
 
 // rawControl accesses another coordinator's control bucket through a new
@@ -364,74 +384,137 @@ func TestCloseCancelsLocator(t *testing.T) {
 	require.NoError(t, s.Err())
 }
 
-type delayedJoinOutcome struct {
+type delayedJoinRead struct {
 	jetstream.JetStream
 	ctx     context.Context
+	bucket  string
 	subject string
 	started chan struct{}
 	held    atomic.Bool
 }
 
-func (b *delayedJoinOutcome) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+func (b *delayedJoinRead) KeyValue(ctx context.Context, name string) (jetstream.KeyValue, error) {
+	if name == b.bucket {
+		if err := b.pause(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return b.JetStream.KeyValue(ctx, name)
+}
+
+func (b *delayedJoinRead) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
 	stream, err := b.JetStream.Stream(ctx, name)
 	if err != nil {
 		return nil, err
 	}
-	return &delayedOutcomeStream{Stream: stream, gate: b}, nil
+	return &delayedJoinStream{Stream: stream, gate: b}, nil
 }
 
-type delayedOutcomeStream struct {
+func (b *delayedJoinRead) pause(ctx context.Context) error {
+	if !b.held.CompareAndSwap(false, true) {
+		return nil
+	}
+	close(b.started)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-b.ctx.Done():
+		return b.ctx.Err()
+	}
+}
+
+type delayedJoinStream struct {
 	jetstream.Stream
-	gate *delayedJoinOutcome
+	gate *delayedJoinRead
 }
 
-func (s *delayedOutcomeStream) GetLastMsgForSubject(
+func (s *delayedJoinStream) GetLastMsgForSubject(
 	ctx context.Context, subject string,
 ) (*jetstream.RawStreamMsg, error) {
-	if subject == s.gate.subject && s.gate.held.CompareAndSwap(false, true) {
-		close(s.gate.started)
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-s.gate.ctx.Done():
-			return nil, s.gate.ctx.Err()
+	if subject == s.gate.subject {
+		if err := s.gate.pause(ctx); err != nil {
+			return nil, err
 		}
 	}
 	return s.Stream.GetLastMsgForSubject(ctx, subject)
 }
 
 // TestJoinAcrossCoordinatorRestart interrupts the initial join after Meta
-// arrives and while the outcome read is still pending.
+// arrives. A live replacement sees the pin, and an ended one keeps its outcome.
 func TestJoinAcrossCoordinatorRestart(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason string
+		ended        bool
+	}{
+		{"outcome read with a live replacement", session.ReasonCoordinatorLost, false},
+		{"data bind with an ended replacement", session.ReasonDeadlineExceeded, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testclock.Deadline(t, 15*time.Second)
+			f := transportClient(t, ctx)
+			s := f.client
+			oldEpoch := s.epoch.Swap(0)
+			js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
+			require.NoError(t, err)
+			read := &delayedJoinRead{JetStream: js, ctx: ctx, started: make(chan struct{})}
+			replacement := transportServer(t, f.cert)
+			if tt.ended {
+				read.bucket = session.SnapshotBucket(s.attempt)
+				require.NoError(t, replacement.EnsureEnded(ctx, f.spec, tt.reason))
+			} else {
+				read.subject = session.Subject(session.ControlBucket(s.attempt), session.KeyEnded)
+				require.NoError(t, replacement.Ensure(ctx, f.spec))
+			}
+
+			result := make(chan error, 1)
+			go func() { result <- s.joinBuckets(ctx, read) }()
+			receive(t, ctx, read.started)
+			require.Equal(t, oldEpoch, s.epoch.Load())
+			f.reconnectTo(t, ctx, replacement)
+			require.NoError(t, receive(t, ctx, result))
+			require.ErrorIs(t, s.Err(), &session.AbortError{Reason: tt.reason})
+			require.Equal(t, oldEpoch, s.epoch.Load())
+			f.requireEnd(t, ctx, replacement, tt.reason)
+		})
+	}
+}
+
+// TestJoinRequiresReadmissionWithPinnedEpoch covers an initial join whose
+// replacement connection was admitted just before the old epoch was pinned.
+func TestJoinRequiresReadmissionWithPinnedEpoch(t *testing.T) {
 	ctx := testclock.Deadline(t, 15*time.Second)
 	f := transportClient(t, ctx)
 	s := f.client
 	oldEpoch := s.epoch.Swap(0)
-	js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
-	require.NoError(t, err)
-	read := &delayedJoinOutcome{
-		JetStream: js,
-		ctx:       ctx,
-		subject:   session.Subject(session.ControlBucket(s.attempt), session.KeyEnded),
-		started:   make(chan struct{}),
-	}
-	result := make(chan error, 1)
-	go func() { result <- s.joinBuckets(ctx, read) }()
-	receive(t, ctx, read.started)
-
 	replacement := transportServer(t, f.cert)
 	require.NoError(t, replacement.Ensure(ctx, f.spec))
-	reconnected := s.nc.StatusChanged(nats.CONNECTED)
-	f.locator.pointTo(replacement)
-	require.NoError(t, s.nc.ForceReconnect())
-	receive(t, ctx, reconnected)
-	require.NoError(t, receive(t, ctx, result))
-	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
-	require.Equal(t, oldEpoch, s.epoch.Load())
+
+	f.reconnectTo(t, ctx, replacement)
 	kv := f.rawControl(t, ctx, replacement, s.member)
+	_, err := kv.Get(ctx, session.KeyEnded)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
+	s.epoch.Store(oldEpoch)
+	js, err := jetstream.New(s.nc, jetstream.WithDefaultTimeout(noTimeout))
+	require.NoError(t, err)
+	require.NoError(t, s.joinBuckets(ctx, js))
+	require.ErrorIs(t, s.Err(), session.ErrCoordinatorLost)
+	f.requireEnd(t, ctx, replacement, session.ReasonCoordinatorLost)
+}
+
+func (f transportFixture) reconnectTo(t *testing.T, ctx context.Context, replacement *server.Server) {
+	t.Helper()
+	reconnected := f.client.nc.StatusChanged(nats.CONNECTED)
+	f.locator.pointTo(replacement)
+	require.NoError(t, f.client.nc.ForceReconnect())
+	receive(t, ctx, reconnected)
+}
+
+func (f transportFixture) requireEnd(t *testing.T, ctx context.Context, srv *server.Server, reason string) {
+	t.Helper()
+	kv := f.rawControl(t, ctx, srv, f.client.member)
 	ended, err := kv.Get(ctx, session.KeyEnded)
 	require.NoError(t, err)
-	require.Equal(t, session.ReasonCoordinatorLost, string(ended.Value()))
+	require.Equal(t, reason, string(ended.Value()))
 }
 
 type endBeforeLeaveReply struct {
