@@ -5,6 +5,7 @@ package sessiontest
 
 import (
 	"testing"
+	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -48,4 +49,50 @@ func TestRecreatedSessionFencesOldClient(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestInsertAcrossReconnect holds a successful write's reply across a
+// coordinator restart. The client observes the new session's outcome.
+func TestInsertAcrossReconnect(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+	ses := h.session(t, 2)
+	old := ses.connect(t, 0)
+	const key = "stale"
+	store := old.Snapshot()
+	// Wait for the first control replay before holding replies.
+	_, err := store.Get(ctx, key, 0)
+	require.ErrorIs(t, err, session.ErrNotFound)
+
+	bucket := session.SnapshotBucket(string(ses.spec.UID))
+	source := ses.rawBucket(t, 1, bucket)
+	snapshotKey := string(session.NamespaceSnapshot) + "." + key
+	p := ses.proxies[0]
+	p.hold()
+	defer p.release()
+	result := make(chan error, 1)
+	go func() { result <- store.Insert(ctx, key, []byte("old")) }()
+	require.Eventually(t, func() bool {
+		_, err := source.Get(ctx, snapshotKey)
+		return err == nil
+	}, time.Second, time.Millisecond, "the write must land on the first coordinator")
+	select {
+	case err := <-result:
+		t.Fatalf("Insert returned before its reply was released: %v", err)
+	default:
+	}
+
+	h.restart(ses.spec)
+	p.release()
+	want := &session.AbortError{Reason: session.ReasonCoordinatorLost}
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, want)
+	case <-ctx.Done():
+		t.Fatal("Insert did not return after reconnecting")
+	}
+	require.ErrorIs(t, old.Err(), want)
+	destination := ses.rawBucket(t, 1, bucket)
+	_, err = destination.Get(ctx, snapshotKey)
+	require.ErrorIs(t, err, jetstream.ErrKeyNotFound)
 }

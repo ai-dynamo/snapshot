@@ -299,23 +299,56 @@ func TestInvalidReason(t *testing.T) {
 	}
 }
 
-// TestOldConnectionDoesNotStartGrace covers a reconnect admitted before its
-// session was recreated. The server never counted that connection.
+// TestOldConnectionDoesNotStartGrace checks that a read-only connection
+// admitted before recreation cannot start or cancel the new session's grace.
 func TestOldConnectionDoesNotStartGrace(t *testing.T) {
-	h := newHarness(t)
-	spec := h.spec(1)
-	user := session.UserName(string(spec.UID), spec.Members[0].ID)
-	nc, err := h.dial(spec, spec.Members[0].ID, agentToken, true)
-	require.NoError(t, err)
-	t.Cleanup(nc.Close)
-	id, err := nc.GetClientID()
-	require.NoError(t, err)
-	conn := natsserver.ClientInfo{ID: id, User: user}
-	// Hold the CONNECT until a new session exists, then deliver it.
-	require.NoError(t, h.srv.Ensure(testclock.Within(t), spec))
-	h.srv.connected(conn)
-	h.srv.disconnected(conn)
-	require.Zero(t, h.clock.Armed(DefaultGrace))
+	for _, tt := range []struct {
+		name         string
+		runningGrace bool
+	}{
+		{name: "does not start grace"},
+		{name: "does not cancel grace", runningGrace: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			spec := h.spec(1)
+			member := spec.Members[0].ID
+			user := session.UserName(string(spec.UID), member)
+			nc, err := h.dial(spec, member, agentToken, true)
+			require.NoError(t, err)
+			t.Cleanup(nc.Close)
+			id, err := nc.GetClientID()
+			require.NoError(t, err)
+			old := natsserver.ClientInfo{ID: id, User: user}
+
+			ctx := testclock.Within(t)
+			require.NoError(t, h.srv.Ensure(ctx, spec))
+			if tt.runningGrace {
+				live, err := h.dial(spec, member, agentToken, false)
+				require.NoError(t, err)
+				t.Cleanup(live.Close)
+				id, err := live.GetClientID()
+				require.NoError(t, err)
+				// A CONNECT that the event handler already saw is a no-op.
+				h.srv.connected(natsserver.ClientInfo{ID: id, User: user})
+				live.Close()
+				h.clock.Await(t, DefaultGrace)
+			}
+
+			// Deliver the old connection's events after the replacement exists.
+			h.srv.connected(old)
+			h.srv.disconnected(old)
+			require.Zero(t, h.clock.Armed(DefaultGrace))
+			if tt.runningGrace {
+				control := h.srv.lookup(spec.UID).control
+				h.clock.Step(DefaultGrace)
+				require.Eventually(t, func() bool {
+					entry, err := control.Get(ctx, session.KeyEnded)
+					return err == nil && string(entry.Value()) == session.ReasonMemberFailed
+				}, time.Second, time.Millisecond)
+			}
+		})
+	}
 }
 
 // TestRemove covers removing a session: one still open fails with Cancelled,
