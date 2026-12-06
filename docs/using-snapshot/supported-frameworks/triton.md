@@ -69,10 +69,13 @@ are on by default. Triton then does not report GPU use or GPU memory. With GPU
 metrics on, the checkpoint fails at
 [dumping with CRIU](../../troubleshooting/checkpoints.md#dumping-with-criu).
 
-The image has a CUDA forward-compatibility copy of `libcuda` for NVIDIA driver
-620. On a node with an older driver, the restore does not complete while this
-copy is visible. An empty `cuda-compat` volume at `/usr/local/cuda/compat`
-hides it. On a node with driver 620 or newer, the volume has no effect.
+The image has a CUDA forward-compatibility copy of `libcuda`. On a node with an
+older driver, the restore does not complete while this copy is visible. An
+empty `cuda-compat` volume at `/usr/local/cuda/compat` hides it. For the driver
+versions, see
+[Prerequisites](../../get-started/prerequisites.md#triton-inference-server-recipe).
+For how the volume works, also on eight GPUs, see
+[Check the CUDA User-Mode Driver](../../operate/cuda-driver.md#triton-inference-server-recipe).
 
 ### Model Cache
 
