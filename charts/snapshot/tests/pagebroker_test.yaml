@@ -431,7 +431,7 @@ tests:
             - --storage-config
             - /etc/snapshot-s3/pagebroker-s3-config.json
 
-  - it: mounts the shared S3 credentials file into the PageBroker container only
+  - it: mounts no S3 credentials Secret into any container
     template: templates/daemonset.yaml
     set:
       storage.type: s3
@@ -441,32 +441,22 @@ tests:
       storage.s3.credentialsSecretRef: snapshot-s3-credentials
     asserts:
       - notContains:
-          path: spec.template.spec.containers[?(@.name == "agent")].env
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
             name: AWS_SHARED_CREDENTIALS_FILE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: s3-credentials
           any: true
       - notContains:
           path: spec.template.spec.containers[?(@.name == "agent")].volumeMounts
           content:
             name: s3-credentials
           any: true
-      - contains:
-          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
-          content:
-            name: AWS_SHARED_CREDENTIALS_FILE
-            value: /etc/snapshot-s3-credentials/credentials
-      - contains:
-          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
-          content:
-            name: s3-credentials
-            mountPath: /etc/snapshot-s3-credentials
-            readOnly: true
-      - contains:
+      - notContains:
           path: spec.template.spec.volumes
           content:
             name: s3-credentials
-            secret:
-              secretName: snapshot-s3-credentials
-              items:
-                - key: credentials
-                  path: credentials
+          any: true

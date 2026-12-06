@@ -128,14 +128,8 @@ spec:
             - {{ printf "--pagebroker-s3-config-namespace=%s" .Release.Namespace | quote }}
             - {{ printf "--pagebroker-s3-config-name=%s" (include "snapshot.pageBrokerS3ConfigName" .) | quote }}
             - {{ printf "--release-name=%s" .Release.Name | quote }}
-            {{- if .Values.storage.s3.credentialsSecretRef }}
-            - {{ printf "--artifact-cleanup-s3-credentials-path=%s/%s" (include "snapshot.s3CredentialsMountDir" .) .Values.storage.s3.credentialsSecretKey | quote }}
-            {{- end }}
             - --snapshot-s3-access-settings=/etc/snapshot/s3-access.yaml
             - --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
-            {{- if .Values.storage.s3.caBundleConfigMapRef }}
-            - {{ printf "--artifact-cleanup-s3-ca-bundle-path=%s" (include "snapshot.s3CABundlePath" .) | quote }}
-            {{- end }}
             {{- end }}
             {{- if and (.Values.podGroups).enabled (include "snapshot.coordinatorBuiltInIssuer" .) }}
             # The built-in issuer of the coordinator's TLS certificate. Left
@@ -171,15 +165,11 @@ spec:
             - name: storage-config
               mountPath: /etc/snapshot
               readOnly: true
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-            - name: s3-credentials
-              mountPath: {{ include "snapshot.s3CredentialsMountDir" . }}
-              readOnly: true
-            {{- end }}
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3IdentityTokenVolumeMount" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            {{- if .Values.storage.s3.caBundleConfigMapRef }}
+            # The operator compares the bundle of a store with the one that PageBroker starts with.
             - name: s3-ca-bundle
               mountPath: {{ include "snapshot.s3CABundleMountDir" . }}
               readOnly: true
@@ -207,18 +197,10 @@ spec:
               - key: pagebroker-s3.yaml
                 path: pagebroker-s3.yaml
               {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-        - name: s3-credentials
-          secret:
-            secretName: {{ .Values.storage.s3.credentialsSecretRef }}
-            items:
-              - key: {{ .Values.storage.s3.credentialsSecretKey }}
-                path: {{ .Values.storage.s3.credentialsSecretKey }}
-        {{- end }}
         {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
         {{- include "snapshot.s3IdentityTokenVolume" . | nindent 8 }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+        {{- if .Values.storage.s3.caBundleConfigMapRef }}
         - name: s3-ca-bundle
           configMap:
             name: {{ .Values.storage.s3.caBundleConfigMapRef }}

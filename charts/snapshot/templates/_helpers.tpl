@@ -227,11 +227,6 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- printf "%s-pagebroker-storage-config" (include "snapshot.fullname" .) -}}
 {{- end -}}
 
-{{/* Directory the S3 credentials Secret (storage.s3.credentialsSecretRef) is
-     mounted at, shared by the PageBroker and operator containers. Nothing is
-     mounted when the Secret is not set. */}}
-{{- define "snapshot.s3CredentialsMountDir" -}}/etc/snapshot-s3-credentials{{- end -}}
-
 {{/* Directory and file the S3 CA bundle (storage.s3.caBundleConfigMapRef) is
      mounted at, shared by PageBroker and the operator. */}}
 {{- define "snapshot.s3CABundleMountDir" -}}/etc/snapshot-s3-ca{{- end -}}

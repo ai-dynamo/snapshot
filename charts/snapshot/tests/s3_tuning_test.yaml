@@ -45,7 +45,7 @@ tests:
       - failedTemplate:
           errorMessage: 'storage.s3.credentialsSecretRef "snapshot-coordinator-tls" is a Secret the operator issues: name your own Secret'
 
-  - it: mounts separate S3 resources with the built-in coordinator issuer
+  - it: mounts the CA bundle and no credentials Secret with the built-in coordinator issuer
     template: templates/daemonset.yaml
     set:
       podGroups.enabled: true
@@ -54,9 +54,8 @@ tests:
       - equal:
           path: spec.template.spec.volumes[?(@.name == "s3-ca-bundle")].configMap.name
           value: s3-ca
-      - equal:
-          path: spec.template.spec.volumes[?(@.name == "s3-credentials")].secret.secretName
-          value: s3-creds
+      - notExists:
+          path: spec.template.spec.volumes[?(@.name == "s3-credentials")]
 
   - it: renders only the staging cap as a limit when nothing else is set
     template: templates/configmap.yaml
@@ -250,13 +249,13 @@ tests:
                   path: ca.crt
         template: templates/daemonset.yaml
 
-  - it: gives the operator's maintenance client the same CA bundle
+  - it: mounts the CA bundle in the operator to compare it with the one of each store
     template: templates/operator-deployment.yaml
     set:
       storage.s3.caBundleConfigMapRef: s3-ca
       storage.s3.caBundleConfigMapKey: bundle.pem
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].args
           content: --artifact-cleanup-s3-ca-bundle-path=/etc/snapshot-s3-ca/bundle.pem
       - contains:
@@ -276,8 +275,13 @@ tests:
                   path: bundle.pem
 
   - it: rejects a CA bundle reference without a key
-    template: templates/operator-deployment.yaml
+    template: templates/daemonset.yaml
     set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+      operator.bindNewContents: true
       storage.s3.caBundleConfigMapRef: s3-ca
       storage.s3.caBundleConfigMapKey: ""
     asserts:
