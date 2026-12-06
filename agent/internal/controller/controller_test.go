@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -198,6 +199,11 @@ func lastPodStatusApply(t *testing.T, w *NodeController) clientgotesting.PatchAc
 	}
 	t.Fatal("no Pod status apply action found")
 	return nil
+}
+
+func isFinalizerPatch(action clientgotesting.Action) bool {
+	patch, ok := action.(clientgotesting.PatchAction)
+	return ok && patch.GetSubresource() == "" && strings.Contains(string(patch.GetPatch()), `"finalizers"`)
 }
 
 func hasPodStatusApply(w *NodeController) bool {
@@ -801,7 +807,7 @@ func TestPreflightRestoreRejectsInvalidMappingBeforeExecution(t *testing.T) {
 	assert.Zero(t, restoreCalls)
 	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreFailed"`)
 	for _, action := range w.clientset.(*fake.Clientset).Actions() {
-		if patch, ok := action.(clientgotesting.PatchAction); ok && patch.GetSubresource() == "" {
+		if isFinalizerPatch(action) {
 			t.Fatal("invalid mapping must not add a restore finalizer")
 		}
 	}
@@ -1571,14 +1577,13 @@ func TestRestoreFinalizerRemovalRetriesWithoutReplayingRestore(t *testing.T) {
 		restoreCalls++
 		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
 	}
-	metadataPatches := 0
+	finalizerPatches := 0
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		patch := action.(clientgotesting.PatchAction)
-		if patch.GetSubresource() != "" {
+		if !isFinalizerPatch(action) {
 			return false, nil, nil
 		}
-		metadataPatches++
-		if metadataPatches == 2 {
+		finalizerPatches++
+		if finalizerPatches == 2 {
 			return true, nil, errors.New("finalizer update failed")
 		}
 		return false, nil, nil

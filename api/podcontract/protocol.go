@@ -47,6 +47,13 @@ const (
 	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
+	// RestoreContainerIDsAnnotation records, when a Pod's restore ends, the
+	// container each destination was restored in. Its value is a
+	// comma-separated list of destination=container-ID pairs, and is empty
+	// when the restore ended before it reached any destination. Only the
+	// Snapshot agent writes it.
+	RestoreContainerIDsAnnotation = "nvidia.com/restore-container-ids"
+
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
 

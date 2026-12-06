@@ -108,6 +108,8 @@ type NodeController struct {
 	// Tests replace it.
 	postRestoreWaitFn func(ctx context.Context, d time.Duration) error
 
+	// handledRestores holds, per Pod UID, the record of a restore that ended.
+	// See keepRestoreRecord.
 	handledRestores sync.Map
 
 	// startedRestoreContainers holds, per restoreContainerKey, the ID of a
@@ -177,6 +179,9 @@ type restoreResult struct {
 	state       restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
+	// containerID is the container the restore ran in, empty when the
+	// destination had none.
+	containerID string
 }
 
 type restorePendingError struct {
@@ -596,10 +601,10 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 		message = "Pod restore previously failed; create a new restore Pod to retry"
 	}
 
-	// finishRestore's marker is in-memory, so an agent restart sends every
-	// terminal restore pod here; without marking again the resync reports it
+	// finishRestore's record is kept in memory, so an agent restart sends every
+	// terminal restore pod here; without keeping it again the resync reports it
 	// once per interval for as long as the pod exists.
-	w.markRestoreHandled(pod)
+	w.keepRestoreRecord(pod, parseRestoreContainerIDs(pod.Annotations[podcontract.RestoreContainerIDsAnnotation]))
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
 	return w.removeRestoreFinalizerWithEvent(ctx, pod)
 }
@@ -989,7 +994,7 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 		}
 		return true
 	}
-	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil
+	return w.finishRestore(ctx, pod, restoreRecordOf(results), verdict.status, verdict.reason, verdict.message) != nil
 }
 
 func tallyRestoreResults(results []restoreResult) restoreTally {
@@ -1108,6 +1113,7 @@ func (w *NodeController) restoreDestination(
 	if containerID == "" {
 		return result
 	}
+	result.containerID = containerID
 
 	startedAt := time.Now()
 	log := w.log.WithValues("pod", podKey, "snapshot", artifact.SnapshotName, "destination", destination)
@@ -1472,12 +1478,8 @@ func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1
 }
 
 func (w *NodeController) restoreHandled(pod *corev1.Pod) bool {
-	_, handled := w.handledRestores.Load(string(pod.UID))
+	_, handled := w.restoreRecord(pod)
 	return handled
-}
-
-func (w *NodeController) markRestoreHandled(pod *corev1.Pod) {
-	w.handledRestores.Store(string(pod.UID), struct{}{})
 }
 
 func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, pod *corev1.Pod) bool {
@@ -1489,17 +1491,25 @@ func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, po
 	return false
 }
 
+// finishRestore ends the Pod's restore. record maps each destination the
+// restore reached to its container, and is written before the condition so a
+// Pod whose restore reads as ended always carries it.
 func (w *NodeController) finishRestore(
 	ctx context.Context,
 	pod *corev1.Pod,
+	record map[string]string,
 	status corev1.ConditionStatus,
 	reason, message string,
 ) error {
+	if err := w.writeRestoreRecord(ctx, pod, record); err != nil {
+		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record %s restore status: %v", reason, err))
+		return err
+	}
 	if err := w.applyRestoredCondition(ctx, pod, status, reason, message); err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record %s restore status: %v", reason, err))
 		return err
 	}
-	w.markRestoreHandled(pod)
+	w.keepRestoreRecord(pod, record)
 	eventType := corev1.EventTypeWarning
 	if status == corev1.ConditionTrue {
 		eventType = corev1.EventTypeNormal
@@ -1519,6 +1529,7 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 	err := w.finishRestore(
 		ctx,
 		pod,
+		nil,
 		corev1.ConditionFalse,
 		podcontract.RestoreReasonFailed,
 		cause.Error(),
