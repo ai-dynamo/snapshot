@@ -108,9 +108,9 @@ func Run(cfg Config) int {
 	case outcome.complete != nil:
 		// The workload is running; it gets any signal, below.
 	case outcome.failed:
-		// Normally the agent kills this container first. If it could not, the
-		// marker is the only way out.
-		log.Info("Restore failed; this Pod's restore is spent")
+		// After a refusal or a failed preflight, the agent leaves the marker
+		// and does not kill the container, so the marker is the way out.
+		log.Info("Restore failed; ending the container")
 		return podcontract.RestoreNotRepeatableExitCode
 	case outcome.signal != 0:
 		// Nothing to forward to. A cold start that came with the signal is not
