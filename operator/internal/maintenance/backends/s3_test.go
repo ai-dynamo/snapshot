@@ -4,6 +4,7 @@
 package backends
 
 import (
+	"bytes"
 	"context"
 	"encoding/pem"
 	"fmt"
@@ -43,6 +44,9 @@ type fakeS3API struct {
 	deleteOutputs []*s3.DeleteObjectsOutput
 	deleteErr     error
 	listErr       error
+	objects       map[string][]byte
+	putErr        error
+	putInputs     []*s3.PutObjectInput
 }
 
 func (f *fakeS3API) ListObjectsV2(_ context.Context, _ *s3.ListObjectsV2Input, _ ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
@@ -65,6 +69,30 @@ func (f *fakeS3API) DeleteObjects(_ context.Context, params *s3.DeleteObjectsInp
 		return out, nil
 	}
 	return &s3.DeleteObjectsOutput{}, nil
+}
+
+func (f *fakeS3API) GetObject(_ context.Context, params *s3.GetObjectInput, _ ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	data, ok := f.objects[aws.ToString(params.Key)]
+	if !ok {
+		return nil, &s3types.NoSuchKey{}
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(data))}, nil
+}
+
+func (f *fakeS3API) PutObject(_ context.Context, params *s3.PutObjectInput, _ ...func(*s3.Options)) (*s3.PutObjectOutput, error) {
+	f.putInputs = append(f.putInputs, params)
+	if f.putErr != nil {
+		return nil, f.putErr
+	}
+	data, err := io.ReadAll(params.Body)
+	if err != nil {
+		return nil, err
+	}
+	if f.objects == nil {
+		f.objects = map[string][]byte{}
+	}
+	f.objects[aws.ToString(params.Key)] = data
+	return &s3.PutObjectOutput{}, nil
 }
 
 func newTestS3Backend(api s3API) *S3Backend {

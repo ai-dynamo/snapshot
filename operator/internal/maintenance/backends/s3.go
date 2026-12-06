@@ -4,10 +4,13 @@
 package backends
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path"
@@ -21,8 +24,10 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/ec2/imds"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 	"github.com/go-logr/logr"
 
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
 
@@ -45,6 +50,8 @@ var s3CredentialRequestTimeout = 30 * time.Second
 type s3API interface {
 	ListObjectsV2(ctx context.Context, params *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error)
 	DeleteObjects(ctx context.Context, params *s3.DeleteObjectsInput, optFns ...func(*s3.Options)) (*s3.DeleteObjectsOutput, error)
+	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
+	PutObject(ctx context.Context, params *s3.PutObjectInput, optFns ...func(*s3.Options)) (*s3.PutObjectOutput, error)
 }
 
 // S3Config carries what S3Backend needs to reach one bucket/prefix.
@@ -302,4 +309,66 @@ func nextContinuationToken(current, next *string) (*string, error) {
 		return nil, fmt.Errorf("truncated S3 listing repeated continuation token %q", token)
 	}
 	return next, nil
+}
+
+func (b *S3Backend) markerKey(contentUID, name string) (string, error) {
+	if err := validateMarkerName(name); err != nil {
+		return "", err
+	}
+	if err := artifact.ValidatePathElement("artifact owner UID", contentUID); err != nil {
+		return "", err
+	}
+	return b.artifactsPrefix + contentUID + "/" + name, nil
+}
+
+// ReadMarker returns the marker of one content directory. It reports false
+// when the marker is absent.
+func (b *S3Backend) ReadMarker(ctx context.Context, contentUID, name string) ([]byte, bool, error) {
+	key, err := b.markerKey(contentUID, name)
+	if err != nil {
+		return nil, false, err
+	}
+	out, err := b.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(b.bucket), Key: aws.String(key)})
+	if err != nil {
+		var missing *s3types.NoSuchKey
+		if errors.As(err, &missing) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("get marker %q: %w", key, err)
+	}
+	defer func() { _ = out.Body.Close() }()
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxMarkerSize+1))
+	if err != nil {
+		return nil, false, fmt.Errorf("read marker %q: %w", key, err)
+	}
+	if len(data) > maxMarkerSize {
+		return nil, false, fmt.Errorf("marker %q is larger than %d bytes", key, maxMarkerSize)
+	}
+	return data, true, nil
+}
+
+// WriteMarker creates the marker of one content directory. It never changes
+// a marker that exists and reports whether it created one.
+func (b *S3Backend) WriteMarker(ctx context.Context, contentUID, name string, data []byte) (bool, error) {
+	if _, found, err := b.ReadMarker(ctx, contentUID, name); err != nil || found {
+		return false, err
+	}
+	key, err := b.markerKey(contentUID, name)
+	if err != nil {
+		return false, err
+	}
+	_, err = b.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:      aws.String(b.bucket),
+		Key:         aws.String(key),
+		Body:        bytes.NewReader(data),
+		IfNoneMatch: aws.String("*"),
+	})
+	if err != nil {
+		var apiErr smithy.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+			return false, nil
+		}
+		return false, fmt.Errorf("put marker %q: %w", key, err)
+	}
+	return true, nil
 }

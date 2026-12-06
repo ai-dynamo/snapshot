@@ -158,3 +158,82 @@ func enumerateOwnedRoots(basePath, directory string, logger logr.Logger) (map[st
 	}
 	return candidates, nil
 }
+
+// ReadMarker returns the marker of one content directory. It reports false
+// when the directory or the marker is absent.
+func (b *PVCBackend) ReadMarker(_ context.Context, contentUID, name string) ([]byte, bool, error) {
+	if err := validateMarkerName(name); err != nil {
+		return nil, false, err
+	}
+	artifactsRoot, root, err := resolveOwnedRoot(b.basePath, "", contentUID)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, dir := range []string{artifactsRoot, root} {
+		if err := artifact.ValidateDirectory(dir); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil, false, nil
+			}
+			return nil, false, fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+		}
+	}
+	file := filepath.Join(root, name)
+	info, err := os.Lstat(file)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("inspect marker %q: %w", file, err)
+	}
+	if !info.Mode().IsRegular() || info.Size() > maxMarkerSize {
+		return nil, false, fmt.Errorf("%w: marker %q is not a small regular file", ErrUnsafeArtifact, file)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, false, fmt.Errorf("read marker %q: %w", file, err)
+	}
+	return data, true, nil
+}
+
+// WriteMarker creates the marker of one content directory, and the directory
+// when it is absent. It never changes a marker that exists and reports
+// whether it created one.
+func (b *PVCBackend) WriteMarker(_ context.Context, contentUID, name string, data []byte) (bool, error) {
+	if err := validateMarkerName(name); err != nil {
+		return false, err
+	}
+	artifactsRoot, root, err := resolveOwnedRoot(b.basePath, "", contentUID)
+	if err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(artifactsRoot, 0o755); err != nil {
+		return false, fmt.Errorf("create artifacts directory %q: %w", artifactsRoot, err)
+	}
+	if err := artifact.ValidateDirectory(artifactsRoot); err != nil {
+		return false, fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+	}
+	if err := os.Mkdir(root, 0o755); err != nil && !errors.Is(err, os.ErrExist) {
+		return false, fmt.Errorf("create artifact root %q: %w", root, err)
+	}
+	if err := artifact.ValidateDirectory(root); err != nil {
+		return false, fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+	}
+	file := filepath.Join(root, name)
+	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("create marker %q: %w", file, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(file)
+		return false, fmt.Errorf("write marker %q: %w", file, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(file)
+		return false, fmt.Errorf("write marker %q: %w", file, err)
+	}
+	return true, nil
+}
