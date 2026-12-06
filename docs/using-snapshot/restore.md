@@ -117,12 +117,12 @@ kubectl get pods --namespace "$WORKLOAD_NAMESPACE" \
 It prints `True`. If the restore does not complete, see
 [Troubleshoot Restores](../troubleshooting/restores.md).
 
-## One Restore per Pod
+## Restoring Again
 
-A pod gets one restore. The supported frameworks use a Deployment, which restarts
-containers, so if the restored process exits, the container ends in
-`CrashLoopBackOff` instead of starting again. Delete the pod to restore a new
-replica.
+The supported frameworks use a Deployment, which restarts containers. If the
+restored process exits, its container starts again and is restored again from
+the same snapshot, in the same pod. See
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).
 
 ## Generate Restore Pods Programmatically
 
