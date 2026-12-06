@@ -13,6 +13,7 @@
 package sessiontest
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -441,7 +442,8 @@ func (h *harness) events(spec server.Spec) []string {
 
 // proxy forwards TCP connections to the coordinator, so a test can break them
 // as a network would, and move them to another coordinator, and counts what
-// the coordinator sends through it. TLS passes through it untouched.
+// the coordinator sends through it. It can also observe the client's commands
+// by terminating TLS on both sides of the proxy.
 type proxy struct {
 	ln       net.Listener
 	accepted chan struct{}
@@ -454,7 +456,24 @@ type proxy struct {
 	conns  map[net.Conn]struct{}
 	// held is open while what the coordinator sends is held, and nil
 	// otherwise.
-	held chan struct{}
+	held     chan struct{}
+	requests *requestObserver
+}
+
+type requestObserver struct {
+	inTLS, outTLS *tls.Config
+	command       func(string)
+}
+
+// observeRequests installs the observer before a client connects.
+func (p *proxy) observeRequests(h *harness, command func(string)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.requests = &requestObserver{
+		inTLS:   h.cfg.TLS,
+		outTLS:  &tls.Config{RootCAs: h.ca, ServerName: "localhost", MinVersion: tls.VersionTLS12},
+		command: command,
+	}
 }
 
 // newProxy starts a proxy to target, and stops it when the test ends.
@@ -498,17 +517,46 @@ func (p *proxy) forward(in net.Conn, target string) {
 	}
 	p.mu.Lock()
 	p.conns[out] = struct{}{}
+	requests := p.requests
 	p.mu.Unlock()
 	defer p.drop(out)
+
+	client, server := in, out
+	if requests != nil {
+		client = tls.Server(in, requests.inTLS)
+		server = tls.Client(out, requests.outTLS)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = io.Copy(out, in)
+		if requests == nil {
+			_, _ = io.Copy(server, client)
+		} else {
+			requests.forward(server, client)
+		}
 		_ = out.Close()
 	}()
-	p.toClient(in, out)
+	p.toClient(client, server)
 	_ = in.Close()
 	<-done
+}
+
+// forward reports the lines that were sent to the coordinator. The
+// observed client only sends control commands and zero-byte Get requests.
+func (r *requestObserver) forward(dst io.Writer, src io.Reader) {
+	lines := bufio.NewReader(src)
+	for {
+		line, err := lines.ReadString('\n')
+		if len(line) != 0 {
+			if _, err := io.WriteString(dst, line); err != nil {
+				return
+			}
+			r.command(line)
+		}
+		if err != nil {
+			return
+		}
+	}
 }
 
 // toClient carries what the coordinator sends from out to in, counting it,

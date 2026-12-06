@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,7 +20,6 @@ import (
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go"
-	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/types"
@@ -436,8 +436,8 @@ func TestFullSizeGetsFitTheClientBuffer(t *testing.T) {
 // longer than nats.go lets a request wait unless told otherwise, while the
 // member reads two of the largest values: both arrive once the hold ends, and
 // the connection is never lost. Had a read been sent again during the hold,
-// the connection's pending bound could have held both sets of replies. A
-// separate connection observes how many replies the server sent.
+// the connection's pending bound could have held both sets of replies. The
+// test counts the Get requests sent to the coordinator.
 func TestSlowReadsAreNotSentAgain(t *testing.T) {
 	// Longer than nats.go's 5 s, and short enough that the client's keepalive
 	// sends at most two pings that go unanswered meanwhile.
@@ -445,13 +445,21 @@ func TestSlowReadsAreNotSentAgain(t *testing.T) {
 	h := newHarness(t, withTestMaxValue)
 	ctx := testclock.Within(t)
 	ses := h.session(t, 2)
+	bucket := ses.bucket(t, session.NamespaceSnapshot)
+	subject := "$JS.API.DIRECT.GET.KV_" + bucket + "." +
+		session.Subject(bucket, string(session.NamespaceSnapshot)+".slow.")
+	var reads atomic.Int32
+	ses.proxies[0].observeRequests(h, func(line string) {
+		if strings.HasPrefix(line, "PUB "+subject) {
+			reads.Add(1)
+		}
+	})
 	sessions := ses.connectAll(t)
 	value := bytes.Repeat([]byte{'v'}, testMaxValue)
 	for i := range session.MaxConcurrentGets {
 		require.NoError(t, sessions[1].Snapshot().Insert(ctx, fmt.Sprintf("slow.%d", i), value))
 	}
 
-	nc, replies := ses.replies(t, ctx, 0)
 	ses.proxies[0].hold()
 	defer ses.proxies[0].release()
 	got := make(chan error, session.MaxConcurrentGets)
@@ -464,36 +472,15 @@ func TestSlowReadsAreNotSentAgain(t *testing.T) {
 			got <- err
 		}()
 	}
-	subject := session.Subject(ses.bucket(t, session.NamespaceSnapshot), string(session.NamespaceSnapshot)+".slow.")
-	reads := make(map[string]int)
-	recordReply := func(msg *nats.Msg) {
-		if key := msg.Header.Get(jetstream.SubjectHeader); strings.HasPrefix(key, subject) {
-			reads[key]++
-		}
-	}
-	for len(reads) < session.MaxConcurrentGets {
-		reply, err := replies.NextMsgWithContext(ctx)
-		require.NoError(t, err)
-		recordReply(reply)
-	}
-	// Delay delivery past nats.go's default request timeout, once both reads
-	// have reached the server.
+	require.Eventually(t, func() bool { return reads.Load() >= session.MaxConcurrentGets },
+		time.Second, time.Millisecond, "both Get requests reached the coordinator")
+	// Keep the replies on the blocked socket past nats.go's default request timeout.
 	time.Sleep(hold)
 	ses.proxies[0].release()
 	for range session.MaxConcurrentGets {
 		require.NoError(t, <-got)
 	}
-	require.NoError(t, nc.FlushWithContext(ctx))
-	pending, _, err := replies.Pending()
-	require.NoError(t, err)
-	for range pending {
-		reply, err := replies.NextMsgWithContext(ctx)
-		require.NoError(t, err)
-		recordReply(reply)
-	}
-	for key, count := range reads {
-		assert.Equal(t, 1, count, "requests answered for %s", key)
-	}
+	assert.EqualValues(t, session.MaxConcurrentGets, reads.Load(), "each Get sends once")
 	for _, line := range h.logs.All() {
 		assert.NotContains(t, line, "Lost the connection", "a slow read must not cost the connection")
 	}
