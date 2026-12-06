@@ -8,6 +8,38 @@ SPDX-License-Identifier: Apache-2.0
 This document describes a proposed design. Except where a section explicitly describes the current
 state, the behavior and API shapes below are not implemented yet.
 
+<!-- toc -->
+- [Metadata](#metadata)
+- [1. Summary / TL;DR](#1-summary--tldr)
+- [2. Context and background](#2-context-and-background)
+- [3. Goals](#3-goals)
+- [4. Non-Goals](#4-non-goals)
+- [5. Glossary](#5-glossary)
+- [6. Current state](#6-current-state)
+- [7. Proposed design - high level](#7-proposed-design---high-level)
+  - [7.1 The new status block](#71-the-new-status-block)
+  - [7.2 Architecture diagram](#72-architecture-diagram)
+  - [7.3 Where the checks sit in a restore](#73-where-the-checks-sit-in-a-restore)
+  - [7.4 What gate A checks](#74-what-gate-a-checks)
+  - [7.5 What gate B checks](#75-what-gate-b-checks)
+  - [7.6 What the user sees when a check fails](#76-what-the-user-sees-when-a-check-fails)
+- [8. Cross-cutting concerns](#8-cross-cutting-concerns)
+  - [8.1 Security considerations](#81-security-considerations)
+  - [8.2 Privacy and data handling](#82-privacy-and-data-handling)
+  - [8.3 Reliability and failure modes](#83-reliability-and-failure-modes)
+  - [8.4 Performance and scalability](#84-performance-and-scalability)
+  - [8.5 Observability](#85-observability)
+- [9. Testing strategy](#9-testing-strategy)
+- [10. Rollout and migration plan](#10-rollout-and-migration-plan)
+  - [10.1 Feature enablement](#101-feature-enablement)
+  - [10.2 Backwards compatibility](#102-backwards-compatibility)
+  - [10.3 Upgrade / downgrade procedure](#103-upgrade--downgrade-procedure)
+- [11. Alternatives considered](#11-alternatives-considered)
+- [12. Risks and mitigations](#12-risks-and-mitigations)
+- [13. Future work](#13-future-work)
+- [14. References](#14-references)
+<!-- /toc -->
+
 ## Metadata
 
 | Field                          | Value |
@@ -20,8 +52,6 @@ state, the behavior and API shapes below are not implemented yet.
 | **Last updated**               | 2026-08-23 |
 | **Affected services / repos**  | `ai-dynamo/snapshot`: node agent, shared API and protocol, operator, and snapshot Helm chart |
 | **On-call / ownership**        | Badger team |
-
----
 
 ## 1. Summary / TL;DR
 
@@ -36,8 +66,6 @@ any restore work starts. It compares nine facts recorded when the snapshot was t
 nine facts on the machine about to use it, stops the restore when they do not match, and records a
 plain reason on the pod. It also stops the retry loop, so an incompatible pod fails once and says why
 instead of failing forever without saying anything.
-
----
 
 ## 2. Context and background
 
@@ -64,8 +92,6 @@ compare against.
 The result is a failure mode with a bad shape: expensive (a GPU sits idle through every attempt),
 repeating (the kubelet keeps restarting the container), and unexplained (the error is a CRIU
 internal). This design is the response to that.
-
----
 
 ## 3. Goals
 
@@ -99,8 +125,6 @@ image, and the restore pod runs a standby entrypoint by design, so editing eithe
 that container rather than the application - silent drift, not a crash. Neither is recorded today.
 Deferred ([§13](#13-future-work)).
 
----
-
 ## 5. Glossary
 
 | Term                      | Meaning |
@@ -113,8 +137,6 @@ Deferred ([§13](#13-future-work)).
 | **Manifest**              | The metadata file written beside a snapshot artifact. The only channel from capture to restore. |
 | **Standby container**     | The restore target. It starts, sleeps, and waits for the agent to restore the real process into it. |
 | **Gate A / Gate B**       | The two points in the agent where this design performs its checks ([§7](#7-proposed-design---high-level)). |
-
----
 
 ## 6. Current state
 
@@ -151,8 +173,6 @@ passes everything and proceeds to CRIU. When it then fails, the sequence is:
 | The agent tries again                                          | An indefinite loop, roughly one minute per cycle |
 
 That loop, and the missing explanation, are the two things this design has to fix.
-
----
 
 ## 7. Proposed design - high level
 
@@ -427,8 +447,6 @@ the failure on our own stack, and one rests on a mechanism argument alone:
 | GPU count                                    | B    | Documented upstream |
 | Driver version                               | B    | Verified on our stack; floor documented |
 
----
-
 ## 8. Cross-cutting concerns
 
 ### 8.1 Security considerations
@@ -475,8 +493,6 @@ and both compared values. Kill-switch skips log at the same level.
 - **Triage** - `kubectl describe pod` shows the event and the condition, and the reason names the
 two values that differ, so "bad node or bad snapshot?" is answered without agent logs.
 
----
-
 ## 9. Testing strategy
 
 | Layer                | Coverage |
@@ -485,8 +501,6 @@ two values that differ, so "bad node or bad snapshot?" is answered without agent
 | **Gate A**           | The reject path, the pass path, both kill switches, and the skip that breaks the retry loop, on the existing fake-client harness. |
 | **Gate B**           | The GPU checks against the stubbed GPU discovery the tests already use, and the volume check against a temporary root. |
 | **Cluster / manual** | One scenario per check, each producing a real failure through the normal flow rather than a synthetic one, plus a probe that proves every new fact can be read on a real node before any of it is wired up. |
-
----
 
 ## 10. Rollout and migration plan
 
@@ -508,8 +522,6 @@ compatibility is deferred to the explicit mapping in [§13](#13-future-work).
 Nothing separate - it ships as part of the agent version, through the usual `helm upgrade` of the
 snapshot chart. Downgrade is the matching rollback.
 
----
-
 ## 11. Alternatives considered
 
 **Where the check runs.** We looked at earlier places - blocking the pod as it is created, or
@@ -526,8 +538,6 @@ environment we cannot get to today, so they cannot be written or proven now. Tho
 it only in the agent's logs, or to put it on the pod. We chose the pod, because that is where the
 person who asked for the restore is already looking.
 
----
-
 ## 12. Risks and mitigations
 
 | Risk | Likelihood | Impact | Mitigation | Owner |
@@ -536,8 +546,6 @@ person who asked for the restore is already looking.
 | The agent cannot patch the restore Pod condition | Low | High - the rejection cannot be made durable and may repeat | Add `pods/status` to the agent's RBAC and test the status patch before enabling the checker; the Event and log remain diagnostic fallbacks | Badger team |
 | Another component starts depending on the facts, in the manifest or in `status.source` | Low | Med - the field names become a contract we can no longer change freely, and `status.source` is user-visible API | The new fields are additive and optional, and `status.source` is generated from the manifest rather than being a second source of truth | @lirane |
 | GPU facts are unavailable on one of the two GPU-discovery paths | Low | Med - GPU checks silently skipped there | A fact that cannot be read is skipped, never a false mismatch; both paths are probed on a real node before the checks are wired up | @lirane |
-
----
 
 ## 13. Future work
 
@@ -549,13 +557,9 @@ explicit map of agent versions whose checkpoint-format changes invalidate snapsh
 versions. Only releases that cross a mapped incompatibility boundary require re-capture; ordinary
 minor or patch releases do not invalidate snapshots automatically.
 
----
-
 ## 14. References
 
 - [CUDA driver API - checkpointing](https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__CHECKPOINT.html)
 - [cuda-checkpoint](https://github.com/NVIDIA/cuda-checkpoint) ·
 [CRIU documentation](https://criu.org/Main_Page) ·
 [CRIU image format](https://criu.org/Images)
-
----
