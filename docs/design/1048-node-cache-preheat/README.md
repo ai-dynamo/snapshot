@@ -208,13 +208,24 @@ do not change.
 ### Selecting Copies
 
 A node holds a copy of a snapshot when at least one policy selects both the
-node and the snapshot. The coordinator works this out for every node, and
-writes the result into `spec.snapshots` of the node's cache status object.
+node and the snapshot. Three parties take part:
 
-- **Which copy:** A policy selects `PodSnapshot` objects ([API](#api)). The
-  copy is of the `PodSnapshotContent` that `status.boundSnapshotContentName`
-  names. The coordinator lists it only when that `PodSnapshotContent` has a
-  `Ready` condition with status `"True"` and no deletion timestamp.
+- **Administrator:** names nodes and `PodSnapshot` objects in a policy
+  ([API](#api)).
+- **Coordinator:** works out the copies that each node should hold, and
+  writes them into `spec.snapshots` of the node's cache status object.
+- **Node cache controller:** reads the list of its own node and selects
+  nothing. It fills a copy when the coordinator gives it a source
+  ([Fill Queue](#fill-queue)), and removes a copy that leaves the list
+  ([Removal](#removal)).
+
+The coordinator follows these rules:
+
+- **From snapshot to copy:** For each selected `PodSnapshot`, the coordinator
+  finds its `PodSnapshotContent` through `status.boundSnapshotContentName`.
+  The copy holds the files of that content. The coordinator lists the copy
+  only when the `PodSnapshotContent` has a `Ready` condition with status
+  `"True"` and no deletion timestamp.
 - **When it decides:** When it starts, and when a policy, a Node, a
   `PodSnapshot`, or a `PodSnapshotContent` changes. A snapshot or a node that
   is added later is therefore selected without a policy change.
