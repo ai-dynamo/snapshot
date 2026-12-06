@@ -297,13 +297,20 @@ def test_setup_names_the_claim_and_phase_when_it_stays_pending(monkeypatch) -> N
         setup.wait_for_pvc_bound("ns", "extra", "sc", timeout_seconds=0)
 
 
-def test_setup_does_not_wait_for_a_claim_that_binds_with_its_first_pod(monkeypatch) -> None:
+def test_setup_refuses_a_pending_claim_of_a_class_that_binds_with_its_first_pod(monkeypatch) -> None:
     fake = FakeClaims(["Pending"], mode="WaitForFirstConsumer")
     use_claims(monkeypatch, fake)
 
-    setup.wait_for_pvc_bound("ns", "extra", "sc", timeout_seconds=0)
+    with pytest.raises(setup.SetupError, match=r"ns/extra is Pending.*sc.*immediate binding"):
+        setup.wait_for_pvc_bound("ns", "extra", "sc")
 
     assert fake.reads == 1
+
+
+def test_setup_accepts_a_bound_claim_of_a_class_that_binds_with_its_first_pod(monkeypatch) -> None:
+    use_claims(monkeypatch, FakeClaims(["Bound"], mode="WaitForFirstConsumer"))
+
+    setup.wait_for_pvc_bound("ns", "extra", "sc")
 
 
 def test_the_s3_job_takes_ports_apart_from_the_framework_job_and_the_node_ports() -> None:

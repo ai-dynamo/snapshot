@@ -199,7 +199,9 @@ Set `SNAPSHOT_E2E_MULTI_STORE=true` (or pass `--multi-store`) for the
 storage class and access mode as the first claim. It also sets
 `storage.pvc.claimNames`, `operator.bindNewContents=true` and
 `pageBroker.artifactAddressing=true`. The k3d helper creates the volume of the
-second claim. Without the variable, the tests skip. The CPU and GPU workflows set
+second claim. The installer waits for the second claim to be `Bound` and fails
+when its storage class has `volumeBindingMode: WaitForFirstConsumer`. Without
+the variable, the tests skip. The CPU and GPU workflows set
 it, and the CPU workflow lists the tests as required.
 
 The tests create their own stores, named after the test run, each in its own

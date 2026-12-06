@@ -1251,7 +1251,11 @@ def wait_for_pvc_bound(
     timeout_seconds: int = 120,
     interval_seconds: float = 2,
 ) -> None:
-    """The chart render needs a bound claim, so setup waits for the phase Bound."""
+    """The chart render needs a bound claim, so setup waits for the phase Bound.
+
+    A claim of a WaitForFirstConsumer class stays Pending until a pod uses it,
+    so setup refuses it at once.
+    """
     api = client.CoreV1Api()
     pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
     class_name = pvc.spec.storage_class_name or storage_class
@@ -1262,10 +1266,12 @@ def wait_for_pvc_bound(
             if exc.status != 404:
                 raise SetupError(f"failed to read storage class {class_name}: {exc}") from exc
             mode = None
-        # A claim of such a class binds only when a pod uses it.
-        if mode == "WaitForFirstConsumer":
-            log(f"PVC {namespace}/{name} binds with its first pod; not waiting")
-            return
+        if mode == "WaitForFirstConsumer" and pvc.status.phase != "Bound":
+            raise SetupError(
+                f"PVC {namespace}/{name} is Pending and storage class {class_name} has "
+                "volumeBindingMode WaitForFirstConsumer; the extra claim needs a class "
+                "with immediate binding"
+            )
     deadline = time.monotonic() + timeout_seconds
     while pvc.status.phase != "Bound":
         if time.monotonic() >= deadline:
