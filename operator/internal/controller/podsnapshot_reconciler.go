@@ -306,6 +306,11 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		// A missing Pod fails the capture permanently, so confirm the cache miss.
 		pod, err = sr.readAuthoritativeSourcePod(ctx, snap)
 		if apierrors.IsNotFound(err) {
+			// A checkpoint stops its source, so content of an earlier reconcile
+			// can hold the result of a source pod that is gone.
+			if bound, result, err := sr.bindLeftoverContent(ctx, snap); bound || err != nil {
+				return result, err
+			}
 			message := fmt.Sprintf("source pod %q no longer exists", snap.Spec.Source.PodRef.Name)
 			if wasUnscheduled {
 				message += " (last observed waiting to be scheduled)"
@@ -323,6 +328,9 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 				fmt.Sprintf("waiting for source pod %q to be scheduled to a node", pod.Name))
 		}
 		if errors.Is(err, errPodSnapshotStalePodRef) {
+			if bound, result, bindErr := sr.bindLeftoverContent(ctx, snap); bound || bindErr != nil {
+				return result, bindErr
+			}
 			return sr.failPodSnapshot(ctx, snap, snapshotv1alpha1.ReasonStalePodReference, err)
 		}
 		return ctrl.Result{}, fmt.Errorf("validate source pod: %w", err)
@@ -348,12 +356,8 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 		return ctrl.Result{}, err
 	}
 	if !resolution.Usable() {
-		leftover, err := sr.leftoverContent(ctx, snap)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		if leftover != nil {
-			return sr.bindContent(ctx, snap, leftover.Name)
+		if bound, result, err := sr.bindLeftoverContent(ctx, snap); bound || err != nil {
+			return result, err
 		}
 		return ctrl.Result{}, sr.recordPendingReason(ctx, snap, resolution.Reason, resolution.Message)
 	}
@@ -394,6 +398,17 @@ func (sr *PodSnapshotReconciler) waitForStore(ctx context.Context, snap *snapsho
 		return ctrl.Result{}, sr.recordPendingReason(ctx, snap, ReasonStoreNotFound, err.Error())
 	}
 	return ctrl.Result{}, err
+}
+
+// bindLeftoverContent binds the content that an earlier reconcile created for
+// the PodSnapshot, if there is one. It reports whether it did.
+func (sr *PodSnapshotReconciler) bindLeftoverContent(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) (bool, ctrl.Result, error) {
+	leftover, err := sr.leftoverContent(ctx, snap)
+	if err != nil || leftover == nil {
+		return false, ctrl.Result{}, err
+	}
+	result, err := sr.bindContent(ctx, snap, leftover.Name)
+	return true, result, err
 }
 
 // leftoverContent returns the content that an earlier reconcile created for

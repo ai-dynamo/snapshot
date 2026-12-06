@@ -547,6 +547,54 @@ func TestSnapshotReconciler_LeftoverContentIsBoundWhenItsStoreStartsTerminating(
 	assert.True(t, contents.Items[0].DeletionTimestamp.IsZero(), "content that may be under a checkpoint is not deleted")
 }
 
+func TestSnapshotReconciler_LeftoverContentIsBoundWhenTheSourcePodIsGone(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	pod := scheduledPod()
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, pod, readyStore("default")))
+	live := r.NonCacheReadClient
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("the API server is unavailable")
+		},
+	}).Build()
+	request := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}}
+	_, err := r.Reconcile(context.Background(), request)
+	require.ErrorContains(t, err, "re-read SnapshotStore")
+	r.NonCacheReadClient = live
+	require.NoError(t, r.Delete(context.Background(), pod))
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the content holds the result of the checkpoint")
+	require.NotNil(t, updated.Status.BoundPodSnapshotContentName)
+}
+
+func TestSnapshotReconciler_LeftoverContentThatIsBeingDeletedIsNotBound(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
+	live := r.NonCacheReadClient
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).Build()
+	reconcileSnapshot(t, r, snap.Name)
+	require.Equal(t, ReasonStoreNotFound, readyReasonOf(t, r, snap.Name))
+	r.NonCacheReadClient = live
+	store := &snapshotv1alpha1.SnapshotStore{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: "default"}, store))
+	store.Status.Conditions[0].Status = metav1.ConditionFalse
+	require.NoError(t, r.Update(context.Background(), store))
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	assert.Equal(t, ReasonStoreNotReady, readyReasonOf(t, r, snap.Name))
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	key := types.NamespacedName{Namespace: "inference", Name: snap.Name}
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	assert.Nil(t, updated.Status.BoundPodSnapshotContentName, "content that is being deleted is not bound")
+}
+
 func TestSnapshotReconciler_SnapshotBindsNewContentWhenTheStoreIsUsableAgain(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
