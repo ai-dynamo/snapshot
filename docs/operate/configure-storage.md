@@ -741,8 +741,9 @@ PageBroker image and the separate activation steps in
 
 ### Default Store
 
-A request that names no store uses the `SnapshotStore` named by
-`storage.defaultStoreName`. When the cluster has no store, the operator creates
+With `operator.bindNewContents` on, a request that names no store uses the
+`SnapshotStore` named by `storage.defaultStoreName`. With it off, such a request
+does not read the store. When the cluster has no store, the operator creates
 that store at start from the `storage.*` values. The operator never changes a
 store that exists.
 
@@ -769,9 +770,10 @@ and one location has one `Ready` store.
       prefix: snapshots
   ```
 
-  The endpoint, region, bucket and prefix must equal the `storage.s3` values;
-  leave `prefix` out when `storage.s3.prefix` is empty. Give the store the
-  credentials Secret, CA bundle and addressing of `storage.s3` too.
+  The endpoint, region, bucket and prefix must equal the `storage.s3` values.
+  Write the prefix without a leading or trailing `/`, and leave `prefix` out
+  when `storage.s3.prefix` is empty. Give the store the credentials Secret, CA
+  bundle, addressing and `allowHTTP` of `storage.s3` too.
 
 - **Another name at the same location:** delete the old store, create the new
   store at the same location, change `storage.defaultStoreName`, and run
