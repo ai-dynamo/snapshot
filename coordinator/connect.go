@@ -279,19 +279,17 @@ func (s *client) noteRefusal(err error) bool {
 	return true
 }
 
-// connection numbers the connection the client sends over now. nats.go counts
-// every attempt to reconnect before the connection it makes is up, so a later
-// connection has a higher number.
+// connection numbers the connection the client sends over now. nats.go
+// increments Reconnects after opening the TCP connection, with its lock
+// held through the handshake.
 func (s *client) connection() uint64 { return s.nc.Stats().Reconnects }
 
-// disconnected makes every operation sent over a connection that broke send
-// its request again. nats.go reports a disconnect on a goroutine of its own,
-// which may run once it has connected again: an operation sent over the new
-// connection is then not lost, and is left alone. An operation is numbered
-// just before it is sent, so one that a whole reconnect overtook in between
-// is sent again all the same.
+// disconnected interrupts requests registered on connections that broke.
+// While disconnected, the first sample bounds the generations that can be
+// cancelled, even if a new connection starts sending before interrupt runs.
+// If connected, only generations older than the current one are interrupted.
 func (s *client) disconnected(nc *nats.Conn) {
-	before := uint64(math.MaxUint64)
+	before := nc.Stats().Reconnects + 1
 	if nc.IsConnected() {
 		before = nc.Stats().Reconnects
 	}

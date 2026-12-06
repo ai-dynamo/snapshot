@@ -23,6 +23,7 @@ import (
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -365,6 +366,50 @@ func TestGetDiscardsReplyAcrossReconnect(t *testing.T) {
 	close(reply.deliver)
 	require.NoError(t, receive(t, ctx, done))
 	require.EqualValues(t, 2, reply.reads.Load())
+}
+
+// TestLateDisconnectLeavesNewReadInFlight runs the old disconnect callback
+// after a new connection has replayed and sent a read.
+func TestLateDisconnectLeavesNewReadInFlight(t *testing.T) {
+	ctx := testclock.Within(t)
+	f := transportClient(t, ctx)
+	s := f.client
+	s.budget = semaphore.NewWeighted(1)
+	s.start()
+	s.nc.SetDisconnectErrHandler(nil)
+	require.NoError(t, s.nc.ForceReconnect())
+	require.Eventually(t, func() bool { return s.connection() > 0 }, time.Second, time.Millisecond)
+
+	started := make(chan context.Context, 1)
+	deliver := make(chan struct{})
+	defer close(deliver)
+	done := make(chan error, 1)
+	go func() {
+		done <- s.read(ctx, readCost{bytes: 1}, func(readCtx context.Context) error {
+			started <- readCtx
+			select {
+			case <-deliver:
+				return nil
+			case <-readCtx.Done():
+				return readCtx.Err()
+			}
+		})
+	}()
+
+	readCtx := receive(t, ctx, started)
+	s.disconnected(s.nc)
+	require.NoError(t, readCtx.Err())
+	require.False(t, s.budget.TryAcquire(1), "the read still reserves its reply bytes")
+	// Deliver by sending, leaving the deferred close to unblock the read on
+	// an assertion failure.
+	select {
+	case deliver <- struct{}{}:
+	case <-ctx.Done():
+		t.Fatal("the read did not wait for its reply")
+	}
+	require.NoError(t, receive(t, ctx, done))
+	require.True(t, s.budget.TryAcquire(1))
+	s.budget.Release(1)
 }
 
 // TestCloseCancelsLocator checks Close while NATS holds its connection lock
