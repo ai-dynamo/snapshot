@@ -159,7 +159,8 @@ This proposal has these limitations:
 - **No size limit by default:** Without a size limit, fills continue until
   the disk is full, and a fill that cannot write fails
   ([Failure and Recovery](#failure-and-recovery)). The administrator sets a
-  limit, or makes sure that the disk has enough space.
+  limit, or makes sure that the disk has enough space. The status of the
+  node cache object reports the free space.
 - **No content check:** A fill checks file sizes, not file contents
   ([Fill](#fill)). A damaged copy can fail a restore.
 - **Manually deleted copy:** Manually deleting a copy that a policy selects
@@ -332,14 +333,16 @@ controller reports it as `Ready` without a download.
 **Size limit.** The limit is optional.
 
 - **What counts:** the total size of the `Ready` copies. The cache
-  controller records the size of a copy when its fill ends. Nothing measures
-  the disk, and other files on the same disk are not counted.
+  controller records the size of a copy when its fill ends. Other files on
+  the same disk are not counted.
 - **A copy that does not fit:** is `Failed` with the reason `SizeLimit`.
   When another copy is removed from the node, the cache controller removes
   these entries from the status, and the coordinator queues them again.
 - **A limit below the size in use:** stops new fills and keeps the existing
   copies.
 - **No limit:** no fill is refused for its size.
+- **Free disk space:** the status reports it, for information
+  ([API](#api)). No decision uses it.
 
 **Timeout.** The timeout starts when the copy starts, in step 4. When it
 ends, PageBroker stops the fill.
@@ -504,6 +507,7 @@ status:
   updatedAt: "2026-11-29T14:00:00Z"
   used: 157Gi
   maxSize: 300Gi
+  available: 412Gi
   snapshots:
     - namespace: team-a
       name: llm-base
@@ -537,6 +541,7 @@ status:
 | `status.updatedAt` | time | When the cache controller last wrote the status. |
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. Absent when no limit is set. |
+| `status.available` | quantity | The free space on the disk that holds the node cache, read when the status was last written (`status.updatedAt`). For information only. |
 | `status.snapshots` | list, at most 500 entries | One entry for each copy that the node tried to fill, with `contentUID` as the key. |
 | `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot`. |
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
@@ -547,8 +552,8 @@ status:
 | `status.snapshots[].lastFailureTime` | time | When the last attempt failed. |
 | `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill ends. |
 
-`kubectl get snapshotnodecache` shows the name, `used`, `maxSize`, and the
-age.
+`kubectl get snapshotnodecache` shows the name, `used`, `maxSize`,
+`available`, and the age.
 
 **Helm values.** The three values of SNEP-1001 do not change. Both store
 types use these new values:
