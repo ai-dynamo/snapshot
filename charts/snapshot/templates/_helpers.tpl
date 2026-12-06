@@ -547,7 +547,7 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 
 {{/* Fails the render on a claim list the pods could not mount. A claim that
      does not exist or is not bound is refused only when the cluster can be
-     read, so `helm template` and a dry run skip that part. */}}
+     read, so `helm template` and a client-side dry run skip that part. */}}
 {{- define "snapshot.validatePVCClaimNames" -}}
 {{- $names := .Values.storage.pvc.claimNames | default list -}}
 {{- range $names -}}
