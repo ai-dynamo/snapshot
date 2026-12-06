@@ -43,9 +43,9 @@ const DefaultPollInterval = 5 * time.Second
 
 // Config is what Run needs from the process around it.
 type Config struct {
-	// ResultDir holds ColdStartFile, RestoreCompleteFile and
+	// SentinelDir holds ColdStartFile, RestoreCompleteFile and
 	// RestoreFailedFile. Run creates it when it is missing.
-	ResultDir string
+	SentinelDir string
 	// Args are the proxy's arguments: a "--", then the container's command.
 	Args []string
 	// ProcRoot is normally /proc. The restored PID is read relative to it.
@@ -75,15 +75,15 @@ func Run(cfg Config) int {
 	log := cfg.Log
 	// Without the directory the inotify watch fails, and the restore is only
 	// seen at the next poll. The agent creates it if the proxy cannot.
-	if err := mkdirAllFn(cfg.ResultDir, 0o755); err != nil {
-		log.Error(err, "Cannot create the restore result directory; polling for the restore", "result_dir", cfg.ResultDir)
+	if err := mkdirAllFn(cfg.SentinelDir, 0o755); err != nil {
+		log.Error(err, "Cannot create the restore sentinel directory; polling for the restore", "sentinel_dir", cfg.SentinelDir)
 	}
 	// Look before waiting: a restore result already here was left by an earlier
 	// container. The same file arriving while the proxy waits is a fresh
 	// result, and waitForRestore cannot tell the two apart.
-	prior, done, err := checkRestore(cfg.ResultDir)
+	prior, done, err := checkRestore(cfg.SentinelDir)
 	if err != nil {
-		log.Error(err, "Cannot inspect the restore result directory")
+		log.Error(err, "Cannot inspect the restore sentinel directory")
 		return podcontract.RestoreProxyErrorExitCode
 	}
 	// What is here before waiting is a cold start, or a result an earlier
@@ -96,7 +96,7 @@ func Run(cfg Config) int {
 		return podcontract.RestoreNotRepeatableExitCode
 	}
 
-	log.Info("Waiting for restore", "result_dir", cfg.ResultDir)
+	log.Info("Waiting for restore", "sentinel_dir", cfg.SentinelDir)
 	outcome, err := waitForRestore(cfg)
 	if err != nil {
 		log.Error(err, "Failed waiting for restore")
@@ -223,7 +223,7 @@ type restoreOutcome struct {
 // this container, but it cannot kill it when it fails to find the container,
 // so the marker is honored here too.
 func waitForRestore(cfg Config) (restoreOutcome, error) {
-	changed, stop := watchDirFn(cfg.ResultDir, cfg.Log)
+	changed, stop := watchDirFn(cfg.SentinelDir, cfg.Log)
 	defer stop()
 	interval := cfg.PollInterval
 	if interval <= 0 {
@@ -235,7 +235,7 @@ func waitForRestore(cfg Config) (restoreOutcome, error) {
 	// The watch is in place before the first check, so a file that appears
 	// in between still produces an event.
 	for {
-		outcome, done, err := checkRestore(cfg.ResultDir)
+		outcome, done, err := checkRestore(cfg.SentinelDir)
 		if err != nil || done {
 			return outcome, err
 		}
@@ -247,9 +247,9 @@ func waitForRestore(cfg Config) (restoreOutcome, error) {
 			}
 			// A result that landed in the same instant is Run's to weigh. If
 			// the directory cannot be read, the signal still wins.
-			next, _, err := checkRestore(cfg.ResultDir)
+			next, _, err := checkRestore(cfg.SentinelDir)
 			if err != nil {
-				cfg.Log.Error(err, "Cannot recheck the restore result directory after signal")
+				cfg.Log.Error(err, "Cannot recheck the restore sentinel directory after signal")
 			}
 			next.signal = sig
 			return next, nil

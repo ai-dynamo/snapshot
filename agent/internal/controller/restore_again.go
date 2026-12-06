@@ -24,11 +24,9 @@ import (
 func (w *NodeController) startedAgain(pod *corev1.Pod) []string {
 	record, ok := w.restoreRecord(pod)
 	if !ok {
-		raw, found := pod.Annotations[podcontract.RestoreContainerIDsAnnotation]
-		if !found {
+		if record, ok = podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations); !ok {
 			return nil
 		}
-		record = parseRestoreContainerIDs(raw)
 		w.keepRestoreRecord(pod, record)
 	}
 	var started []string
