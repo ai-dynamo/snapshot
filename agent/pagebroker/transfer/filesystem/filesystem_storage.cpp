@@ -321,33 +321,30 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
   PublishOriginWithoutLink(fd, temporary.c_str());
 }
 
-void
-PublishOriginWithoutLink(int directory, const char* temporary)
+int
+RenameNoReplace(int directory, const char* from, const char* to)
 {
-  const auto fail = [&](int error) {
+  return renameat2(directory, from, directory, to, RENAME_NOREPLACE);
+}
+
+void
+PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn rename_no_replace)
+{
+  const auto fail = [&](int error, const char* what) {
     unlinkat(directory, temporary, 0);
-    throw std::system_error(error, std::generic_category(), "publish origin file");
+    throw std::system_error(error, std::generic_category(), what);
   };
-  if (renameat2(directory, temporary, directory, kOriginName, RENAME_NOREPLACE) == 0)
+  if (rename_no_replace(directory, temporary, kOriginName) == 0)
     return;
   const int error = errno;
   if (error == EEXIST) {
     unlinkat(directory, temporary, 0);
     return;
   }
-  if (error != EINVAL && error != ENOSYS && error != ENOTSUP && error != EOPNOTSUPP)
-    fail(error);
-  // Without RENAME_NOREPLACE, rename only when the name is absent. A concurrent writer
-  // can replace the record with identical bytes at most.
-  struct stat existing {};
-  if (fstatat(directory, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
-    unlinkat(directory, temporary, 0);
-    return;
-  }
-  if (errno != ENOENT)
-    fail(errno);
-  if (renameat(directory, temporary, directory, kOriginName) != 0)
-    fail(errno);
+  // A plain rename could replace a record that another writer published meanwhile.
+  if (error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP)
+    fail(ENOTSUP, "publish origin file: the filesystem supports no atomic publication that keeps an existing file");
+  fail(error, "publish origin file");
 }
 
 void
