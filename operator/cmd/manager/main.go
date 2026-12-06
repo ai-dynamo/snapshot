@@ -23,7 +23,6 @@ import (
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/controller"
 	"github.com/ai-dynamo/snapshot/operator/internal/storageprobe"
-	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
 
 // version is overridable at build time via -ldflags "-X main.version=<tag>".
@@ -36,7 +35,6 @@ func main() {
 	s3AccessSettingsPath := flag.String("snapshot-s3-access-settings", "",
 		"Path to the access settings of the configured S3 store (credentials Secret, addressing, HTTP permission, CA bundle ConfigMap)")
 	artifactCleanupConfig := bindArtifactCleanupFlags(flag.CommandLine)
-	artifactCleanupS3CredentialsPath, artifactCleanupS3CABundlePath := bindArtifactCleanupS3Flags(flag.CommandLine)
 	cuInterposeConfig := bindCuInterposeFlags(flag.CommandLine)
 	coordinatorTLS := bindCoordinatorTLSFlags(flag.CommandLine)
 	testFailureAnnotation, err := bindTestHookFlags(flag.CommandLine)
@@ -89,14 +87,6 @@ func main() {
 					"when POD_NAMESPACE is not set")
 			os.Exit(1)
 		}
-		artifactCleanupConfig.S3 = &operatortypes.S3Config{
-			Bucket:          storageCfg.S3.Bucket,
-			Prefix:          storageCfg.S3.Prefix,
-			Region:          storageCfg.S3.Region,
-			Endpoint:        storageCfg.S3.Endpoint,
-			CredentialsPath: *artifactCleanupS3CredentialsPath,
-			CABundlePath:    *artifactCleanupS3CABundlePath,
-		}
 	}
 	artifactCleanupConfig.StoreID = storeID
 	if err := artifactCleanupConfig.Validate(); err != nil {
@@ -118,9 +108,6 @@ func main() {
 	ctrl.Log.Info("starting snapshot operator", "version", version)
 	if storeID != "" {
 		ctrl.Log.Info("configured storage store", "storeID", storeID)
-	}
-	if artifactCleanupConfig.S3 != nil {
-		ctrl.Log.Info("configured S3 cleanup credentials", "source", artifactCleanupConfig.S3.CredentialSource())
 	}
 
 	scheme, err := newScheme()

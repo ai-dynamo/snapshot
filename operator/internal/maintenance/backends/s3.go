@@ -28,7 +28,6 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
-	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
 
 const (
@@ -62,18 +61,6 @@ type S3Config struct {
 	Endpoint        string
 	CredentialsPath string
 	CABundlePath    string
-}
-
-// NewS3Config copies an operator-facing S3Config into a backends.S3Config.
-func NewS3Config(cfg operatortypes.S3Config) S3Config {
-	return S3Config{
-		Bucket:          cfg.Bucket,
-		Prefix:          cfg.Prefix,
-		Region:          cfg.Region,
-		Endpoint:        cfg.Endpoint,
-		CredentialsPath: cfg.CredentialsPath,
-		CABundlePath:    cfg.CABundlePath,
-	}
 }
 
 // S3Backend implements maintenance.Backend against one S3-compatible bucket.

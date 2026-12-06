@@ -150,13 +150,6 @@ func TestNewQueueFailsWhenConfiguredBackendIsNotRegistered(t *testing.T) {
 	require.ErrorContains(t, err, `no maintenance backend implementation registered for configured store "gcs"`)
 }
 
-func TestNewQueueFailsWhenS3IsConfiguredBackendWithoutS3Config(t *testing.T) {
-	cfg := testConfig("")
-	cfg.BackendType = "s3"
-	_, err := NewQueue(context.Background(), nil, nil, nil, cfg)
-	require.ErrorContains(t, err, "artifact cleanup s3 config is required when the backend type is s3")
-}
-
 func TestQueueBackendReturnsTheConfiguredBackend(t *testing.T) {
 	q := newQueue(t, testConfig("/checkpoints"))
 
@@ -174,31 +167,25 @@ func TestQueueBackendFailsWhenConfiguredBackendIsNotRegistered(t *testing.T) {
 	require.ErrorContains(t, err, `no maintenance backend implementation registered for configured store "S3"`)
 }
 
-func TestNewQueueRegistersS3BackendWhenItIsTheConfiguredBackend(t *testing.T) {
+func TestNewQueueRegistersNoBackendWhenS3IsTheConfiguredBackend(t *testing.T) {
 	cfg := testConfig("")
 	cfg.BackendType = "s3"
-	cfg.S3 = &operatortypes.S3Config{
-		Bucket: "checkpoints", Region: "us-east-1", CredentialsPath: t.TempDir() + "/credentials",
-	}
 	q := newQueue(t, cfg)
 
-	backend, ok := q.registry.Get(backends.NameS3)
-	require.True(t, ok)
-	assert.Equal(t, backends.NameS3, backend.Name())
+	_, ok := q.registry.Get(backends.NameS3)
+	assert.False(t, ok, "an S3 store is served by the SnapshotStore that it names")
 	_, ok = q.registry.Get(backends.NamePVC)
 	assert.False(t, ok, "PVC must not register when S3 is the configured backend")
 }
 
-func TestNewQueueDoesNotRegisterS3BackendWhenPVCIsConfigured(t *testing.T) {
-	cfg := testConfig("/checkpoints")
-	cfg.BackendType = "pvc"
-	cfg.S3 = &operatortypes.S3Config{
-		Bucket: "checkpoints", Region: "us-east-1", CredentialsPath: t.TempDir() + "/credentials",
-	}
+func TestNonTargetSweepOfAnS3InstallationHasNothingToSweep(t *testing.T) {
+	cfg := testConfig("")
+	cfg.BackendType = "s3"
 	q := newQueue(t, cfg)
 
-	_, ok := q.registry.Get(backends.NameS3)
-	assert.False(t, ok, "S3 must not register when it is not the configured backend")
+	err := q.process(context.Background(), newNonTargetSweepKey(), logr.Discard())
+
+	require.NoError(t, err, "an S3 installation has no base path to sweep, so the work item is not an error")
 }
 
 func TestQueueBackendResolvesHelmsLowercaseBackendType(t *testing.T) {
