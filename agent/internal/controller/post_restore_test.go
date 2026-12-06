@@ -24,6 +24,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	corev1listers "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -64,6 +66,7 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 	pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "app-release", MountPath: "/app-release"}}
 	pod.Spec.Containers[0].Ports = []corev1.ContainerPort{{Name: "hooks", ContainerPort: 8000}}
 	pod.Spec.Volumes = []corev1.Volume{{Name: "app-release", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
+	pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-abc"
 	h := &postRestoreHarness{t: t, pod: pod, root: t.TempDir(), maxWaits: 3}
 	require.NoError(t, os.MkdirAll(filepath.Join(h.root, "app-release"), 0o755))
 	w := makeTestController(t, pod)
@@ -426,6 +429,86 @@ func TestPostRestoreRecoveryThatNeverSucceedsFailsTheRestore(t *testing.T) {
 	assert.Equal(t, 0, h.restores)
 	events := h.recordedEvents()
 	assert.Equal(t, []string{"sentinel " + podcontract.RestoreFailedFile, "kill"}, events[len(events)-2:])
+}
+
+// The next run restores the new container, so there is nothing left to notify.
+func TestPostRestoreStopsOnceTheContainerIsReplaced(t *testing.T) {
+	for _, recovering := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recovering=%v", recovering), func(t *testing.T) {
+			h := newPostRestoreHarness(t, httpPostRestoreSpec())
+			if recovering {
+				recoveringPod(h)
+			}
+			h.httpResults = []int{0}
+			h.pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+
+			err := h.run(recovering)
+
+			require.ErrorIs(t, err, errContainerReplaced)
+			assert.Equal(t, executor.StepPostRestore, executor.StepOf(err))
+			assert.Contains(t, err.Error(), "connection refused")
+			assert.Zero(t, h.waits, "the action is not retried")
+			events := h.recordedEvents()
+			assert.NotContains(t, events, "sentinel "+podcontract.RestoreFailedFile)
+			assert.NotContains(t, events, "kill", "the replaced container is gone")
+		})
+	}
+}
+
+func TestContainerReplaced(t *testing.T) {
+	tests := []struct {
+		name   string
+		cached func(*corev1.Pod) *corev1.Pod
+		want   bool
+	}{
+		{
+			name:   "runs the restored container",
+			cached: func(pod *corev1.Pod) *corev1.Pod { return pod },
+		},
+		{
+			name: "runs another container",
+			cached: func(pod *corev1.Pod) *corev1.Pod {
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				return pod
+			},
+			want: true,
+		},
+		{
+			name: "runs no container",
+			cached: func(pod *corev1.Pod) *corev1.Pod {
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+				return pod
+			},
+		},
+		{
+			name: "another Pod has the name",
+			cached: func(pod *corev1.Pod) *corev1.Pod {
+				pod.UID = "other-uid"
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				return pod
+			},
+		},
+		{
+			name:   "gone from the cache",
+			cached: func(*corev1.Pod) *corev1.Pod { return nil },
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			w := makeTestController(t, nil)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if cached := test.cached(pod.DeepCopy()); cached != nil {
+				require.NoError(t, indexer.Add(cached))
+			}
+			w.restorePodLister = corev1listers.NewPodLister(indexer)
+			op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, "main", testContainerID, time.Now())
+
+			assert.Equal(t, test.want, op.containerReplaced())
+		})
+	}
 }
 
 func TestPostRestoreLeftForTheNextAgentWhenTheAgentStops(t *testing.T) {
