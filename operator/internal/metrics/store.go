@@ -51,10 +51,29 @@ func (c *StoreCollector) Collect(ch chan<- prometheus.Metric) {
 		logger.Error(err, "Unable to list PodSnapshotContents for the store metrics")
 		return
 	}
+	// Content that carries only a store ID belongs to the store with that ID, and to the
+	// earlier store when a later one was refused as a duplicate of it, as the protection
+	// of a store counts it.
+	byID := map[string]string{}
+	for i := range stores.Items {
+		store := &stores.Items[i]
+		id := store.Status.StoreID
+		if id == "" {
+			continue
+		}
+		if current, ok := byID[id]; !ok || (isDuplicate(stores.Items, current) && !isDuplicate(stores.Items, store.Name)) {
+			byID[id] = store.Name
+		}
+	}
 	bound := map[string]int{}
 	for i := range contents.Items {
-		if binding := contents.Items[i].Spec.Storage; binding != nil && binding.SnapshotStoreName != "" {
+		binding := contents.Items[i].Spec.Storage
+		switch {
+		case binding == nil:
+		case binding.SnapshotStoreName != "":
 			bound[binding.SnapshotStoreName]++
+		case byID[binding.StoreID] != "":
+			bound[byID[binding.StoreID]]++
 		}
 	}
 	for i := range stores.Items {
@@ -68,3 +87,17 @@ func (c *StoreCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(boundContentsDesc, prometheus.GaugeValue, float64(bound[store.Name]), store.Name)
 	}
 }
+
+// isDuplicate reports whether the store named name was refused as a duplicate of an older one.
+func isDuplicate(stores []snapshotv1alpha1.SnapshotStore, name string) bool {
+	for i := range stores {
+		if stores[i].Name != name {
+			continue
+		}
+		cond := meta.FindStatusCondition(stores[i].Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
+		return cond != nil && cond.Reason == duplicateStoreReason
+	}
+	return false
+}
+
+const duplicateStoreReason = "DuplicateStore"

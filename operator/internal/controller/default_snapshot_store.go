@@ -6,7 +6,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -107,17 +106,76 @@ func (c *DefaultSnapshotStoreCreator) reportDifference(logger logr.Logger, store
 	if field == "" {
 		return
 	}
+	// The credentials, the CA bundle, the addressing and the HTTP setting are not part of the store
+	// identity, so the administrator edits the store. A location change needs another store.
+	action := "To switch, create a store and point storage.defaultStoreName at it"
+	if isAccessSetting(field) {
+		action = "Edit the store to match, or change the storage values back"
+	}
 	message := fmt.Sprintf("%s of the default store differs from the storage values of the operator; "+
-		"the store is not changed. To switch, create a store and point storage.defaultStoreName at it", field)
+		"the store is not changed. %s", field, action)
 	logger.Info("The default SnapshotStore differs from the storage values", "store", store.Name, "field", field)
 	if c.Recorder != nil {
 		c.Recorder.Event(store, corev1.EventTypeWarning, ReasonStoreValuesDiffer, message)
 	}
 }
 
+func isAccessSetting(field string) bool {
+	switch field {
+	case "spec.s3.addressing", "spec.s3.allowHTTP", "spec.s3.credentialsSecretRef", "spec.s3.caBundleConfigMapRef":
+		return true
+	}
+	return false
+}
+
+// endpointOrRaw returns the normalized endpoint, or the endpoint as written when it is not valid.
+func endpointOrRaw(endpoint string) string {
+	if normalized, err := (storage.S3{Endpoint: endpoint}).NormalizedEndpoint(); err == nil {
+		return normalized
+	}
+	return endpoint
+}
+
 // storeSpecDifference names the first field of the location, the credentials or
 // the TLS settings that differs. It ignores the reclaim policy and the allowed
 // namespaces, which an administrator edits on the store.
+// The API server fills in the addressing and the keys of the references of a
+// store, so an empty configured value matches the default that the stored one
+// carries.
+const (
+	defaultAddressing = "virtual"
+	defaultSecretKey  = "credentials"
+	defaultCAKey      = "ca.crt"
+)
+
+func addressingOrDefault(addressing string) string {
+	if addressing == "" {
+		return defaultAddressing
+	}
+	return addressing
+}
+
+func keyOrDefault(key, fallback string) string {
+	if key == "" {
+		return fallback
+	}
+	return key
+}
+
+func secretRefsMatch(a, b *snapshotv1alpha1.SecretKeyReference) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Name == b.Name && keyOrDefault(a.Key, defaultSecretKey) == keyOrDefault(b.Key, defaultSecretKey)
+}
+
+func configMapRefsMatch(a, b *snapshotv1alpha1.ConfigMapKeyReference) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Name == b.Name && keyOrDefault(a.Key, defaultCAKey) == keyOrDefault(b.Key, defaultCAKey)
+}
+
 func storeSpecDifference(want, have *snapshotv1alpha1.SnapshotStoreSpec) string {
 	switch {
 	case want.PVC != nil && have.PVC == nil, want.S3 != nil && have.S3 == nil:
@@ -135,14 +193,14 @@ func storeSpecDifference(want, have *snapshotv1alpha1.SnapshotStoreSpec) string 
 		name string
 		same bool
 	}{
-		{"spec.s3.endpoint", w.Endpoint == h.Endpoint},
+		{"spec.s3.endpoint", endpointOrRaw(w.Endpoint) == endpointOrRaw(h.Endpoint)},
 		{"spec.s3.region", w.Region == h.Region},
 		{"spec.s3.bucket", w.Bucket == h.Bucket},
 		{"spec.s3.prefix", w.Prefix == h.Prefix},
-		{"spec.s3.addressing", w.Addressing == h.Addressing},
+		{"spec.s3.addressing", addressingOrDefault(w.Addressing) == addressingOrDefault(h.Addressing)},
 		{"spec.s3.allowHTTP", w.AllowHTTP == h.AllowHTTP},
-		{"spec.s3.credentialsSecretRef", reflect.DeepEqual(w.CredentialsSecretRef, h.CredentialsSecretRef)},
-		{"spec.s3.caBundleConfigMapRef", reflect.DeepEqual(w.CABundleConfigMapRef, h.CABundleConfigMapRef)},
+		{"spec.s3.credentialsSecretRef", secretRefsMatch(w.CredentialsSecretRef, h.CredentialsSecretRef)},
+		{"spec.s3.caBundleConfigMapRef", configMapRefsMatch(w.CABundleConfigMapRef, h.CABundleConfigMapRef)},
 	} {
 		if !field.same {
 			return field.name

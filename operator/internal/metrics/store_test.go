@@ -57,3 +57,31 @@ snapshot_store_ready{store="new"} 0
 snapshot_store_ready{store="silver"} 0
 `)))
 }
+
+// Content that carries only a store ID, as content from before the store does,
+// counts toward the store with that ID, and not toward a duplicate of it.
+func TestStoreCollectorCountsContentThatCarriesOnlyAStoreID(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, snapshotv1alpha1.AddToScheme(scheme))
+	original := store("gold", metav1.ConditionTrue)
+	original.Status.StoreID = "id-gold"
+	duplicate := store("gold-copy", metav1.ConditionFalse)
+	duplicate.Status.StoreID = "id-gold"
+	duplicate.Status.Conditions[0].Reason = "DuplicateStore"
+	byID := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "by-id"},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			Storage: &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "id-gold"},
+		},
+	}
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(duplicate, original, byID).Build()
+	registry := prometheus.NewPedanticRegistry()
+	require.NoError(t, registry.Register(&StoreCollector{Reader: reader}))
+
+	require.NoError(t, testutil.GatherAndCompare(registry, strings.NewReader(`
+# HELP snapshot_store_bound_contents Number of PodSnapshotContents bound to the SnapshotStore.
+# TYPE snapshot_store_bound_contents gauge
+snapshot_store_bound_contents{store="gold"} 1
+snapshot_store_bound_contents{store="gold-copy"} 0
+`), "snapshot_store_bound_contents"))
+}
