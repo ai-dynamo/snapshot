@@ -1,0 +1,174 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# One-node Qwen3-Next 80B example on 8 B200 GPUs, with tensor parallelism.
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-modelexpress-qwen3-next-80b-tp8-source
+spec:
+  replicas: 1
+  progressDeadlineSeconds: 3600
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: vllm-modelexpress-qwen3-next-80b-tp8-source
+  template:
+    metadata:
+      annotations:
+        nvidia.com/snapshot-multi-gpu: enabled
+      labels:
+        app: vllm-modelexpress-qwen3-next-80b-tp8-source
+    spec:
+      terminationGracePeriodSeconds: 1
+      runtimeClassName: nvidia
+      securityContext:
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/block-iouring.json
+      nodeSelector:
+        nvidia.com/gpu.product: NVIDIA-B200
+      initContainers:
+        - name: snapshot-cuda-install
+          image: ${SNAPSHOT_AGENT_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /bin/cp
+          args:
+            - --preserve=mode
+            - --
+            - /usr/local/lib/snapshot/libcuinterpose.so
+            - /usr/local/lib/snapshot/libcuinterpose_core.so
+            - /usr/local/bin/cuinterpose-launch
+            - /tmp/snapshot-cuda/
+          env:
+            # The CUDA-based agent image requests every GPU, which this copy does not need.
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
+          volumeMounts:
+            - name: snapshot-cuda
+              mountPath: /tmp/snapshot-cuda
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          securityContext:
+            runAsUser: 65532
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+        - name: model-cache
+          image: ${VLLM_MODELEXPRESS_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+          args:
+            - |
+              import sys
+              from huggingface_hub import snapshot_download
+              snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2])
+            - Qwen/Qwen3-Next-80B-A3B-Instruct
+            - 9c7f2fbe84465e40164a94cc16cd30b6999b0cc7
+          env:
+            - name: HF_HOME
+              value: /hf-cache
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
+          volumeMounts:
+            - name: model-cache
+              mountPath: /hf-cache
+      containers:
+        - name: main
+          image: ${VLLM_MODELEXPRESS_IMAGE}
+          imagePullPolicy: IfNotPresent
+          command:
+            - /tmp/snapshot-cuda/cuinterpose-launch
+            - --library
+            - /tmp/snapshot-cuda/libcuinterpose.so
+            - --
+            - python3
+            - /snapshot-app/app.py
+          args:
+            - |-
+              {
+                "model": "Qwen/Qwen3-Next-80B-A3B-Instruct",
+                "revision": "9c7f2fbe84465e40164a94cc16cd30b6999b0cc7",
+                "load_format": "modelexpress",
+                "tensor_parallel_size": 8
+              }
+          env:
+            - name: HF_HUB_DISABLE_XET
+              value: "1"
+            - name: HF_HOME
+              value: /hf-cache
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: VLLM_MAX_MODEL_LEN
+              value: "2048"
+            - name: VLLM_GPU_MEMORY_UTILIZATION
+              value: "0.95"
+            # A restored process keeps this Pod's environment, so the
+            # ModelExpress settings go here and not in the restore profile.
+            - name: MX_SERVER_ADDRESS
+              value: modelexpress.modelexpress:8001
+            # Leaves out a UCX transport that stops the second and later
+            # copies from one replica (openucx/ucx#11968).
+            - name: UCX_TLS
+              value: "^rc_gda"
+          ports:
+            - name: api
+              containerPort: 8000
+          resources:
+            requests:
+              cpu: "16"
+              memory: 1Ti
+            limits:
+              memory: 1Ti
+              nvidia.com/gpu: "8"
+          readinessProbe:
+            exec:
+              command:
+                - cat
+                - /snapshot-control/ready-for-snapshot
+            periodSeconds: 1
+            failureThreshold: 3600
+          volumeMounts:
+            - name: shm
+              mountPath: /dev/shm
+            - name: model-cache
+              mountPath: /hf-cache
+            - name: snapshot-cuda
+              mountPath: /tmp/snapshot-cuda
+              readOnly: true
+            - name: snapshot-control
+              mountPath: /snapshot-control
+              subPath: main
+            - name: app
+              mountPath: /snapshot-app
+              readOnly: true
+      volumes:
+        - name: model-cache
+          persistentVolumeClaim:
+            claimName: model-cache
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Gi
+        - name: snapshot-cuda
+          emptyDir: {}
+        - name: snapshot-control
+          emptyDir: {}
+        - name: app
+          configMap:
+            name: vllm-modelexpress-app

@@ -49,7 +49,7 @@ lists all of them:
 | Framework | 1 GPU | 8 GPUs |
 |-----------|-------|--------|
 | vLLM | [1-gpu.yaml](vllm/restore/1-gpu.yaml) | [8-gpu.yaml](vllm/restore/8-gpu.yaml) |
-| vLLM with ModelExpress | [1-gpu.yaml](vllm-modelexpress/restore/1-gpu.yaml) | |
+| vLLM with ModelExpress | [1-gpu.yaml](vllm-modelexpress/restore/1-gpu.yaml) | [8-gpu.yaml](vllm-modelexpress/restore/8-gpu.yaml) |
 | SGLang | [1-gpu.yaml](sglang/restore/1-gpu.yaml) | [8-gpu.yaml](sglang/restore/8-gpu.yaml) |
 | TensorRT-LLM | [1-gpu.yaml](tensorrt-llm/restore/1-gpu.yaml) | [8-gpu.yaml](tensorrt-llm/restore/8-gpu.yaml) |
 

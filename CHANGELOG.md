@@ -34,9 +34,9 @@ commit-level history for each release is on its
 
 ### Added
 
-- vLLM with ModelExpress recipe: checkpoints vLLM without its model weights.
-  A restored replica reloads them through ModelExpress, from a running replica
-  over RDMA or from the model cache. See
+- vLLM with ModelExpress recipes, for one GPU and for eight GPUs: checkpoint
+  vLLM without its model weights. A restored replica reloads them through
+  ModelExpress, from a running replica over RDMA or from the model cache. See
   [Prepare a vLLM Workload with ModelExpress](docs/using-snapshot/supported-frameworks/vllm-modelexpress.md).
 
 - Restore More Replicas: a section of Restore a Pod that scales the restored

@@ -11,17 +11,17 @@ of 160.6 GiB, and a replica after the first is ready in 11.3 s instead of
 weights from the model cache. See
 [Restore with ModelExpress](../../overview/performance.md#restore-with-modelexpress).
 
-The recipe runs Qwen3-Next 80B on one GPU. It follows the vLLM recipes, with
-the changes that this page lists. Read [Prepare a vLLM Workload](vllm.md)
-first.
+The recipes run Qwen3-Next 80B on one GPU or on eight GPUs. They follow the
+vLLM recipes, with the changes that this page lists. Read
+[Prepare a vLLM Workload](vllm.md) first.
 
 Before you start, complete [Before You Start](../README.md#before-you-start) and
-[Choose Your Recipe](../README.md#choose-your-recipe) with the
+[Choose Your Recipe](../README.md#choose-your-recipe) with a
 `vllm-modelexpress` row. Run the commands from `docs/using-snapshot`.
 
-The recipe needs a GPU with at least 180 GB of memory, such as a B200 or B300,
-on nodes with RDMA devices that Pods can request. Without RDMA, ModelExpress
-cannot copy the weights between replicas. See
+The one-GPU recipe needs a GPU with at least 180 GB of memory, such as a B200
+or B300. Both recipes need nodes with RDMA devices that Pods can request.
+Without RDMA, ModelExpress cannot copy the weights between replicas. See
 [Check the RDMA Resource](#check-the-rdma-resource).
 
 > [!NOTE]
@@ -41,8 +41,8 @@ the files in `vllm/`.
 |------|--------|
 | `Dockerfile` | Adds the ModelExpress client to a vLLM nightly image. |
 | `app.py` | Before the checkpoint, calls `sleep(level=2)`. After the restore, reloads the weights. See the next two sections. |
-| `capture/qwen3-next-80b.yaml`, `capture/qwen3-next-80b-snapshotjob.yaml` | Set `load_format` to `modelexpress`, and set `MX_SERVER_ADDRESS` and `UCX_TLS`. |
-| `restore/1-gpu.yaml` | Requests the RDMA devices. |
+| The manifests in `capture/` | Set `load_format` to `modelexpress`, and set `MX_SERVER_ADDRESS` and `UCX_TLS`. |
+| `restore/1-gpu.yaml`, `restore/8-gpu.yaml` | Request the RDMA devices. |
 
 ### Before the Checkpoint
 
@@ -70,6 +70,11 @@ client:
 A restored process keeps the environment of the source Pod. The capture
 manifests set these variables, and the restore profile does not.
 
+### Eight-GPU Recipes
+
+The JSON argument sets `tensor_parallel_size` to the GPU count. After the
+restore, each worker reloads its part of the weights.
+
 ## Check the RDMA Resource
 
 The restore profile requests the RDMA devices of the node as `rdma/shared_ib`.
@@ -82,8 +87,9 @@ kubectl get nodes --selector nvidia.com/gpu.present=true \
 ```
 
 Look for a resource with `rdma` in its name. If it is not `rdma/shared_ib`,
-change it in `vllm-modelexpress/restore/1-gpu.yaml`. If there are several, ask
-your cluster administrator which one to use.
+change it in the restore profile of your recipe:
+`vllm-modelexpress/restore/1-gpu.yaml` or `8-gpu.yaml`. If there are several,
+ask your cluster administrator which one to use.
 
 ## Install the ModelExpress Server
 
@@ -119,10 +125,9 @@ If the machine that builds the image has another CPU architecture than your GPU
 nodes, add `--platform` with the platform of the nodes to the build command,
 for example `--platform linux/amd64`.
 
-Replace every `${VLLM_MODELEXPRESS_IMAGE}` with your image in the three
-manifests: `vllm-modelexpress/capture/qwen3-next-80b.yaml`,
-`vllm-modelexpress/capture/qwen3-next-80b-snapshotjob.yaml`, and
-`vllm-modelexpress/restore/1-gpu.yaml`.
+Replace every `${VLLM_MODELEXPRESS_IMAGE}` with your image in the manifests of
+your recipe: the two manifests in `vllm-modelexpress/capture/` and the restore
+profile in `vllm-modelexpress/restore/`.
 
 ## Create the app.py ConfigMap
 
@@ -144,12 +149,25 @@ If you checkpoint with a `SnapshotJob`, skip this section: the job creates the
 source replica itself. Continue with
 [Checkpoint, Option 2](../checkpoint.md#option-2---snapshotjob-checkpoint-a-throwaway-pod).
 
-1. Apply the source manifest:
+1. Apply the source manifest of your recipe. The commands on this page are for
+   the one-GPU recipe. For the eight-GPU recipe, use its manifest and its
+   source name (`$SOURCE_NAME`, from [Set the Names](../README.md#set-the-names)).
 
    ```bash
    kubectl apply \
      --namespace "$WORKLOAD_NAMESPACE" \
      --filename vllm-modelexpress/capture/qwen3-next-80b.yaml
+   ```
+
+   **Eight-GPU recipe.** First set the agent image in the manifest, as
+   [Eight-GPU Recipes](../README.md#eight-gpu-recipes) describes: replace
+   `${SNAPSHOT_AGENT_IMAGE}` in the `snapshot-cuda-install` init container. Then
+   apply that manifest instead of the one above:
+
+   ```bash
+   kubectl apply \
+     --namespace "$WORKLOAD_NAMESPACE" \
+     --filename vllm-modelexpress/capture/qwen3-next-80b-tp8.yaml
    ```
 
 2. Wait until the replica is safe to checkpoint. The first run downloads the
@@ -184,7 +202,8 @@ kubectl logs \
   --tail=-1 | grep "RDMA transfer complete"
 ```
 
-It prints one line for each replica that copied the weights. Each line ends
+It prints one line for each worker of a replica that copied the weights: one
+line with the one-GPU recipe, eight with the eight-GPU recipe. Each line ends
 with the size and speed of the copy, such as:
 
 ```text

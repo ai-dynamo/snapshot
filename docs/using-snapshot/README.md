@@ -104,6 +104,7 @@ Choose one row from the table. The commands on the other pages use it.
 | vLLM, GLM 5.3 NVFP4 | `vllm` | `glm-5.3` | `8` |
 | vLLM, DeepSeek V4.1 Flash | `vllm` | `deepseek-v4.1-flash` | `8` |
 | vLLM with ModelExpress, Qwen3-Next 80B | `vllm-modelexpress` | `qwen3-next-80b` | `1` |
+| vLLM with ModelExpress, Qwen3-Next 80B TP8 | `vllm-modelexpress` | `qwen3-next-80b-tp8` | `8` |
 | SGLang, Qwen3 0.6B | `sglang` | `qwen3-0.6b` | `1` |
 | SGLang, GLM 5.3 NVFP4 | `sglang` | `glm-5.3` | `8` |
 | SGLang, DeepSeek V4.1 Flash | `sglang` | `deepseek-v4.1-flash` | `8` |
@@ -150,6 +151,7 @@ Before you use an eight-GPU recipe:
   `nodeSelector` and the parallelism settings described under Eight-GPU Recipes
   on each framework page:
   [vLLM](supported-frameworks/vllm.md#eight-gpu-recipes),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md#eight-gpu-recipes),
   [SGLang](supported-frameworks/sglang.md#eight-gpu-recipes),
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#eight-gpu-recipes).
 - **Driver** - Multi-GPU restore needs a minimum CUDA user-mode driver version.
@@ -159,6 +161,7 @@ Before you use an eight-GPU recipe:
   Snapshot's multi-GPU libraries from it. You set it when you deploy the source
   replica, under Deploy the Source Pod on the page for your framework
   ([vLLM](supported-frameworks/vllm.md#deploy-the-source-pod),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md#deploy-the-source-pod),
   [SGLang](supported-frameworks/sglang.md#deploy-the-source-pod),
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#deploy-the-source-pod)). A
   `SnapshotJob` creates the source replica itself, so you can skip this.
