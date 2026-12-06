@@ -181,6 +181,9 @@ restore time into:
    The agent sets `nvidia.com/Restored=True`, and the proxy follows the restored
    process from there, forwarding signals and exiting with its code.
 
+With `config.restore.preserveLogs.enabled`, the agent copies the CRIU log of each
+attempt to a directory on the node.
+
 A pod gets exactly one restore. On failure the agent writes `restore-failed`,
 kills the destination container, and reports the reason on the pod condition;
 restoring again means creating a new pod.

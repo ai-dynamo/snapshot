@@ -1122,7 +1122,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			}
 			validated := make(chan struct{})
 			firstValidation := sync.OnceFunc(func() { close(validated) })
-			validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+			validateRestoredProcessFunc = func(string, int, string, logr.Logger) error {
 				steps <- "validate"
 				firstValidation()
 				return nil
@@ -1183,7 +1183,7 @@ func TestGroupRestoreFailsTheAttemptWhenNSRestoreReportsACoordinatorFailure(t *t
 	) (*RestoreInNamespaceResult, error) {
 		return nil, nsrestoreOutputOf(t, string(stdout), "").failure(exitStatusError(t, "exit 1"), nil)
 	}
-	validateRestoredProcessFunc = func(string, int, logr.Logger) error {
+	validateRestoredProcessFunc = func(string, int, string, logr.Logger) error {
 		t.Error("the restore went on past nsrestore")
 		return nil
 	}

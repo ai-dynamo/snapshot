@@ -49,6 +49,7 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
 	relaySessionFD := flag.Int("relay-session-fd", -1, "Inherited session socket of the cuInterpose relay of a pod group member")
 	relayArgs := flag.String("relay-args", "", "Space-separated arguments that place the cuInterpose relay in its pod group")
+	restoreLogFD := flag.Int("restore-log-fd", -1, "Inherited socket that takes the restore log to the agent")
 	bundleDir := flag.String("bundle-dir", nsmount.SnapshotBinDst, "Path where the agent binary bundle is mounted in this namespace")
 	flag.Parse()
 
@@ -78,6 +79,13 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 			Session: os.NewFile(uintptr(*relaySessionFD), "relay-session"),
 			Args:    strings.Fields(*relayArgs),
 		}
+	}
+
+	if *restoreLogFD >= 0 {
+		if err := validateInheritedDescriptors([]inheritedDescriptor{{"restore log socket", *restoreLogFD, unix.S_IFSOCK}}); err != nil {
+			fatal(log, err, "invalid restore log socket")
+		}
+		opts.RestoreLog = os.NewFile(uintptr(*restoreLogFD), "restore-log")
 	}
 
 	var err error
