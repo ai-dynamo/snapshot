@@ -112,7 +112,7 @@ Choose one row from the table. The commands on the other pages use it.
 | TensorRT-LLM, Qwen3 0.6B | `tensorrt-llm` | `qwen3-0.6b` | `1` |
 | TensorRT-LLM, GLM 5.3 NVFP4 | `tensorrt-llm` | `glm-5.3` | `8` |
 | Triton, DenseNet-121 ONNX | `triton` | `densenet-onnx` | `1` |
-| Triton, DenseNet-121 ONNX on eight GPUs | `triton` | `densenet-onnx-8-gpu` | `8` |
+| Triton, DenseNet-121 ONNX | `triton` | `densenet-onnx-8-gpu` | `8` |
 
 ### Set the Recipe Values
 
