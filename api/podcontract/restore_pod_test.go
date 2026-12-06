@@ -399,6 +399,74 @@ func TestValidateRejectsMinimumContractDrift(t *testing.T) {
 	}
 }
 
+func TestValidateRefusesLegacyRestoreProbe(t *testing.T) {
+	valid, err := Build(restorePodFixture(), restoreRequest(), Options{EnableStartupGate: true})
+	if err != nil {
+		t.Fatalf("Build() failed: %v", err)
+	}
+	if err := Validate(valid, restoreRequest()); err != nil {
+		t.Fatalf("Validate() rejected the startup gate on the result directory: %v", err)
+	}
+	execProbe := func(command ...string) *corev1.Probe {
+		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: command}}}
+	}
+	tests := map[string]struct {
+		mutate func(*corev1.Container)
+		want   string
+	}{
+		"startup gate": {
+			mutate: func(c *corev1.Container) {
+				c.StartupProbe = execProbe("cat", "/snapshot-control/restore-complete")
+			},
+			want: `container "main" has a startup probe that reads /snapshot-control/restore-complete, ` +
+				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot-restore/restore-complete`,
+		},
+		"readiness shell": {
+			mutate: func(c *corev1.Container) {
+				c.ReadinessProbe = execProbe("sh", "-c", "test -f /snapshot-control/restore-complete && curl -f localhost")
+			},
+			want: `container "main" has a readiness probe that reads /snapshot-control/restore-complete, ` +
+				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot-restore/restore-complete`,
+		},
+		"liveness": {
+			mutate: func(c *corev1.Container) {
+				c.LivenessProbe = execProbe("cat", "/snapshot-control/restore-complete")
+			},
+			want: `container "main" has a liveness probe that reads /snapshot-control/restore-complete, ` +
+				`which Snapshot no longer writes; rebuild the restore Pod to read /tmp/snapshot-restore/restore-complete`,
+		},
+	}
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			pod := valid.DeepCopy()
+			tc.mutate(&pod.Spec.Containers[0])
+			err := Validate(pod, restoreRequest())
+			if err == nil || err.Error() != tc.want {
+				t.Fatalf("Validate() error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("other probes", func(t *testing.T) {
+		pod := valid.DeepCopy()
+		pod.Spec.Containers[0].ReadinessProbe = execProbe("cat", "/snapshot-control/ready-for-snapshot")
+		pod.Spec.Containers[0].LivenessProbe = &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/snapshot-control/restore-complete"}},
+		}
+		if err := Validate(pod, restoreRequest()); err != nil {
+			t.Fatalf("Validate() rejected probes that do not read the legacy path: %v", err)
+		}
+	})
+
+	t.Run("sidecar", func(t *testing.T) {
+		pod := valid.DeepCopy()
+		pod.Spec.Containers[1].StartupProbe = execProbe("cat", "/snapshot-control/restore-complete")
+		if err := Validate(pod, restoreRequest()); err != nil {
+			t.Fatalf("Validate() checked a container that is not a destination: %v", err)
+		}
+	})
+}
+
 func TestBuildAllowsUnmanagedSeccomp(t *testing.T) {
 	pod := restorePodFixture()
 	shaped, err := Build(pod, restoreRequest(), Options{})
