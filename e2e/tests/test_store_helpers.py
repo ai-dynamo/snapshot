@@ -306,7 +306,7 @@ def test_setup_does_not_wait_for_a_claim_that_binds_with_its_first_pod(monkeypat
     assert fake.reads == 1
 
 
-def test_the_s3_job_takes_ports_apart_from_the_framework_job() -> None:
+def test_the_s3_job_takes_ports_apart_from_the_framework_job_and_the_node_ports() -> None:
     def base(workflow: str, job: str, step: str) -> str:
         script = step_script(WORKFLOWS / workflow, job, step)
         return re.search(r"port=\$\(\((\d+) \+", script).group(1)
@@ -317,4 +317,13 @@ def test_the_s3_job_takes_ports_apart_from_the_framework_job() -> None:
         if any(step.get("name") == "Deploy the S3 store in the vCluster" for step in job["steps"])
     ), "Deploy the S3 store in the vCluster")
 
-    assert s3 != frameworks
+    def span(base: str) -> range:
+        # A run takes the pair base + 2 * (run ID % 5000) and the next port.
+        return range(int(base), int(base) + 5000 * 2)
+
+    node_ports = range(30000, 32768)
+    s3_ports, framework_ports = span(s3), span(frameworks)
+
+    assert s3_ports.stop <= framework_ports.start or framework_ports.stop <= s3_ports.start
+    for ports in (s3_ports, framework_ports):
+        assert ports.stop <= node_ports.start or node_ports.stop <= ports.start

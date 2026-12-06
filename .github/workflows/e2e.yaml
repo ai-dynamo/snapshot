@@ -313,9 +313,9 @@ jobs:
           echo "::add-mask::${access_key}"
           echo "::add-mask::${secret_key}"
           # The store is on the node's network, so each run takes its own pair of
-          # ports, above the Kubernetes node ports. The framework jobs take pairs
-          # from 20000, so this job starts at 25000 to keep both apart in one run.
-          port=$((25000 + (GITHUB_RUN_ID % 5000) * 2))
+          # ports, below the Kubernetes node ports (30000 to 32767). The framework
+          # jobs take pairs from 20000 to 29998, so this job takes 10000 to 19998.
+          port=$((10000 + (GITHUB_RUN_ID % 5000) * 2))
           export SNAPSHOT_E2E_S3_PORT="${port}"
           export SNAPSHOT_E2E_S3_CONSOLE_PORT="$((port + 1))"
           export SNAPSHOT_E2E_S3_ACCESS_KEY="${access_key}"
