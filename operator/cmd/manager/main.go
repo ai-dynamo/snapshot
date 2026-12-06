@@ -18,10 +18,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/controller"
+	storemetrics "github.com/ai-dynamo/snapshot/operator/internal/metrics"
 	"github.com/ai-dynamo/snapshot/operator/internal/storageprobe"
 )
 
@@ -207,6 +209,7 @@ func main() {
 		ctrl.Log.Error(err, "unable to construct maintenance workqueue")
 		os.Exit(1)
 	}
+	ctrlmetrics.Registry.MustRegister(&storemetrics.StoreCollector{Reader: mgr.GetClient()})
 	if err := mgr.Add(maintenanceQueue); err != nil {
 		ctrl.Log.Error(err, "unable to set up maintenance workqueue")
 		os.Exit(1)
