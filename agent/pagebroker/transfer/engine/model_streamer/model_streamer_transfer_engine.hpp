@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "s3_config.hpp"
+#include "transfer/s3/ca_bundle_file.hpp"
 #include "model_streamer_config.hpp"
 #include "transfer/s3/s3_store_cache.hpp"
 
@@ -20,7 +21,8 @@ namespace snapshot::pagebroker {
 class ModelStreamerTransferEngine final : public TransferEngine {
  public:
   // Sets the default S3 store for artifact operations.
-  explicit ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer = {});
+  explicit ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer = {},
+      std::shared_ptr<CaBundleFile> ca_bundle_file = nullptr);
 
   // Identifies the Model Streamer transfer implementation.
   IoEngine type() const override;
@@ -77,6 +79,7 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   // Returns the backend of the request's store, or the configured backend.
   std::shared_ptr<const S3StorageBackend> StoreOf(const std::string& store_id, const StorageBackend* storage) const;
 
+  const std::shared_ptr<CaBundleFile> ca_bundle_file_;
   const std::shared_ptr<const S3StorageBackend> store_;
   mutable S3StoreCache stores_;
   const model_streamer::settings::Options model_streamer_;

@@ -39,6 +39,11 @@ class ModelStreamerTransferEngineTestPeer {
   {
     return engine.AcquireRestore(connection);
   }
+  static std::shared_ptr<const S3StorageBackend> Store(
+      const ModelStreamerTransferEngine& engine, const ArtifactTarget& target)
+  {
+    return engine.StoreOf(target.store_id(), &target.storage());
+  }
 };
 }  // namespace snapshot::pagebroker
 
@@ -48,6 +53,7 @@ struct FakeResponse {
   unsigned file_index;
   unsigned range_index;
   int submission_done;
+  int status = RUNAI_FILE_STREAMER_RESPONSE_SUCCESS;
 };
 
 struct FakeStreamer {
@@ -56,6 +62,7 @@ struct FakeStreamer {
   std::vector<FakeResponse> responses = {};
   std::size_t next_response = 0;
   void* stalled_destination = nullptr;
+  bool missing_ca = false;
 };
 
 std::atomic<unsigned> starts = 0;
@@ -65,6 +72,8 @@ std::atomic<bool> hold_responses = false;
 bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
+bool require_ca = false;
+constexpr char kRequestCa[] = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
 fs::path fake_s3_root;
 int credential_status = 0;
 unsigned credential_calls = 0;
@@ -109,6 +118,7 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     expect_serial_starts = true;
     fail_first_session = true;
     timeout_first_session = false;
+    require_ca = false;
     credential_status = credential_calls = 0;
     configured.clear();
     configured_endpoints.clear();
@@ -174,6 +184,11 @@ runai_file_streamer_start(void** streamer)
   }
   const unsigned generation = ++starts;
   *streamer = new FakeStreamer{fail_first_session && generation == 1, timeout_first_session && generation == 1};
+  if (require_ca) {
+    std::ifstream input(std::getenv(kAwsCaBundleEnv));
+    const std::string trust(std::istreambuf_iterator<char>(input), {});
+    static_cast<FakeStreamer*>(*streamer)->missing_ca = trust.find(kRequestCa) == std::string::npos;
+  }
   return 0;
 }
 
@@ -234,6 +249,10 @@ runai_file_streamer_request(
     streamer.stalled_destination = range_destinations[0];
     return 0;
   }
+  if (streamer.missing_ca) {
+    streamer.responses.push_back(FakeResponse{submission_id, 0, 0, 1, RUNAI_FILE_STREAMER_RESPONSE_FILE_ACCESS_ERROR});
+    return 0;
+  }
   if (streamer.fail_responses) {
     streamer.responses.push_back(FakeResponse{submission_id + 1, 0, 0, 1});
     return 0;
@@ -284,7 +303,7 @@ runai_file_streamer_response(
   *file_index = response.file_index;
   *range_index = response.range_index;
   *submission_done = response.submission_done;
-  return 0;
+  return response.status;
 }
 
 extern "C" const char*
@@ -880,4 +899,53 @@ TEST_F(ModelStreamerTransferEngineTest, LimitsTheNumberOfSessions)
   // A session that no restore is using makes room.
   in_use.pop_back();
   EXPECT_NO_THROW(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, AddsRequestCaBeforeAcquiringBackend)
+{
+  constexpr char kPem[] = "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n";
+  auto bundle = std::make_shared<CaBundleFile>(fs::path{});
+  options_.connection.ca_file = bundle->path();
+  ScopedEnvironment ca(kAwsCaBundleEnv, bundle->path().c_str());
+  ModelStreamerTransferEngine engine(Config(), {}, bundle);
+  auto target = StoreTarget();
+  target.mutable_storage()->mutable_s3()->set_ca_bundle(kPem);
+  const auto backend = ModelStreamerTransferEngineTestPeer::Store(engine, target);
+  EXPECT_EQ(backend->config().transfer.connection.ca_file, bundle->path());
+  std::ifstream input(bundle->path());
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), kPem);
+  EXPECT_NO_THROW(engine.ResolveArtifactTarget(target));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RejectsRequestCaWithoutSharedFile)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto target = StoreTarget();
+  target.mutable_storage()->mutable_s3()->set_ca_bundle(
+      "-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n");
+  EXPECT_THROW(engine.ResolveArtifactTarget(target), std::invalid_argument);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, FailedRestoreRetriesWithAddedCa)
+{
+  fail_first_session = false;
+  require_ca = true;
+  fake_s3_root = root_.path();
+  std::ofstream(root_.path() / "data") << "recovered";
+  auto bundle = std::make_shared<CaBundleFile>(fs::path{});
+  options_.connection.ca_file = bundle->path();
+  ScopedEnvironment ca(kAwsCaBundleEnv, bundle->path().c_str());
+  {
+    ModelStreamerTransferEngine engine(Config(), {}, bundle);
+    EXPECT_THROW(engine.StageRestore(Prepared(), root_.path() / "without-ca"), TransferError);
+    auto target = StoreTarget();
+    target.mutable_storage()->mutable_s3()->set_ca_bundle(kRequestCa);
+    EXPECT_NO_THROW(engine.ResolveArtifactTarget(target));
+    EXPECT_EQ(starts, 1U);
+    EXPECT_EQ(ends, 1U);
+    EXPECT_NO_THROW(engine.StageRestore(Prepared(), root_.path() / "retry"));
+    EXPECT_EQ(starts, 2U);
+    std::ifstream input(root_.path() / "retry/data");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(input), {}), "recovered");
+  }
 }

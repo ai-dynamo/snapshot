@@ -20,6 +20,7 @@
 #include "transaction.hpp"
 #include "transaction_defaults.hpp"
 #include "s3_config.hpp"
+#include "transfer/s3/ca_bundle_file.hpp"
 #include "model_streamer_config.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 
@@ -29,7 +30,7 @@ class Broker {
   Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine = nullptr,
       std::optional<S3Config> config = std::nullopt,
       std::chrono::seconds lifetime = kDefaultTransactionLifetime, model_streamer::settings::Options model_streamer = {},
-      Path node_cache_root = {});
+      Path node_cache_root = {}, std::shared_ptr<CaBundleFile> ca_bundle_file = nullptr);
   ~Broker();
   Response HandleGpuRequest(const Request& request, CancellationPtr cancellation,
                             std::vector<FileDescriptor> target_descriptors);

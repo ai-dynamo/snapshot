@@ -771,6 +771,7 @@ RunDaemon(const DaemonOptions& options)
   // Resolve the entire configuration before exposing a socket or creating
   // worker threads. Cached native settings cannot be changed per operation.
   using namespace snapshot::pagebroker;
+  std::shared_ptr<CaBundleFile> ca_bundle_file;
   std::optional<S3Config> config;
   model_streamer::settings::Options model_streamer;
   try {
@@ -783,12 +784,25 @@ RunDaemon(const DaemonOptions& options)
       model_streamer = model_streamer::settings::ReadConfig(options.model_streamer_config);
     if (config)
       config->transfer.connection = LoadS3Credentials(std::move(config->transfer.connection));
+    if (config) {
+      Path initial_file = config->transfer.connection.ca_file;
+      if (initial_file.empty() && std::filesystem::exists(kSystemCaBundlePath))
+        initial_file = kSystemCaBundlePath;
+      if (!initial_file.empty()) {
+        ca_bundle_file = std::make_shared<CaBundleFile>(initial_file);
+        config->transfer.connection.ca_file = ca_bundle_file->path();
+      }
+    }
     model_streamer = model_streamer::settings::ResolveOptions(std::move(model_streamer), config ? &*config : nullptr);
   }
   catch (const std::invalid_argument& error) {
     // Configuration errors report schema-owned field names, never values.
     std::cerr << error.what() << '\n';
     return ExitCode::INVALID_ARGUMENTS;
+  }
+  catch (const std::exception&) {
+    std::cerr << "initialize shared CA file failed\n";
+    return ExitCode::FAILURE;
   }
   model_streamer::settings::ConfigureEnvironment(model_streamer, config ? &*config : nullptr);
   if (config) {
@@ -828,7 +842,7 @@ RunDaemon(const DaemonOptions& options)
   }
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),
-        kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root);
+        kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root, std::move(ca_bundle_file));
     Serve(listener, broker, options.max_concurrent_requests);
   } catch (const std::exception& failure) {
     std::cerr << "PageBroker: " << failure.what() << '\n';

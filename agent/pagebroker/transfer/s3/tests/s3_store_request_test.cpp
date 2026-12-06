@@ -133,10 +133,16 @@ TEST_F(S3StoreRequestTest, CredentialErrorsExcludeTheSuppliedSecret)
   }
 }
 
-TEST_F(S3StoreRequestTest, RefusesPerStoreCaBundles)
+TEST_F(S3StoreRequestTest, AcceptsValidCaBundleAndKeepsSharedPath)
 {
   EXPECT_NO_THROW(MakeConfig());
-  storage_.set_ca_bundle("bundle");
+  storage_.set_ca_bundle("-----BEGIN CERTIFICATE-----\nQUJD\n-----END CERTIFICATE-----\n");
+  EXPECT_EQ(MakeConfig().transfer.connection.ca_file, defaults_.transfer.connection.ca_file);
+}
+
+TEST_F(S3StoreRequestTest, RefusesInvalidCaBundle)
+{
+  storage_.set_ca_bundle("invalid bundle");
   EXPECT_THROW(MakeConfig(), std::invalid_argument);
 }
 
