@@ -585,20 +585,46 @@ def refusal_context(env: pytest.MonkeyPatch, snapshots: list[dict]) -> UpgradeCo
     return ctx
 
 
-def snapshot_with(*conditions: tuple[str, str, str]) -> dict:
+def snapshot_with(*conditions: tuple[str, str, str], message: str = "") -> dict:
     return {
         "status": {
-            "conditions": [{"type": t, "status": s, "reason": r} for t, s, r in conditions]
+            "conditions": [
+                {"type": t, "status": s, "reason": r, "message": message} for t, s, r in conditions
+            ]
         }
     }
 
 
-def test_the_old_agent_scenario_returns_the_refusal(env: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "message",
+    [
+        "PageBroker STORE_MISMATCH: target belongs to another store",
+        "PageBroker INVALID_REQUEST: transfer engine does not support artifacts",
+    ],
+)
+def test_the_old_agent_scenario_returns_the_refusal(env: pytest.MonkeyPatch, message: str) -> None:
     ctx = refusal_context(
-        env, [snapshot_with(), snapshot_with(("Failed", "True", "StoreUnsupported"))]
+        env, [snapshot_with(), snapshot_with(("Failed", "True", "BrokerRejected"), message=message)]
     )
 
-    assert scenarios.wait_for_refusal(ctx, "snap", "store", seconds=100) == "StoreUnsupported"
+    assert scenarios.wait_for_refusal(ctx, "snap", "store", seconds=100) == message
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("CheckpointFailed", "PageBroker STORAGE_ERROR: disk error"),
+        ("BrokerRejected", "PageBroker ACCESS_DENIED: denied"),
+        ("CheckpointFailed", "PageBroker STORE_MISMATCH: wrong reason"),
+    ],
+)
+def test_the_old_agent_scenario_rejects_a_failure_of_another_cause(
+    env: pytest.MonkeyPatch, reason: str, message: str
+) -> None:
+    ctx = refusal_context(env, [snapshot_with(("Failed", "True", reason), message=message)])
+
+    with pytest.raises(AssertionError, match="another cause"):
+        scenarios.wait_for_refusal(ctx, "snap", "store", seconds=50)
 
 
 def test_the_old_agent_scenario_fails_when_the_request_stays_pending(

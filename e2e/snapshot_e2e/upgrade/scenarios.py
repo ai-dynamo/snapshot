@@ -426,6 +426,11 @@ STORE_MISMATCH_RELEASE = (0, 3)
 DEFAULT_ARTIFACT_ROOT = f"{lifecycle.AGENT_CHECKPOINT_DIR}/artifacts"
 STORE_VALUES = ["operator.bindNewContents=true", "pageBroker.artifactAddressing=true"]
 OLD_AGENT_WAIT_SECONDS = 120
+# The agent reports a request that its PageBroker cannot serve for a store as
+# BrokerRejected. A broker with a store identity answers STORE_MISMATCH; a
+# filesystem broker without one answers that it does not support artifacts.
+STORE_REFUSAL_REASON = "BrokerRejected"
+STORE_REFUSAL_MESSAGES = ("PageBroker STORE_MISMATCH", "transfer engine does not support artifacts")
 
 
 def wait_for_agents(ctx: UpgradeContext) -> None:
@@ -610,7 +615,7 @@ class NamedStoreAfterUpgrade(UpgradeScenario):
 def wait_for_refusal(
     ctx: UpgradeContext, snapshot_name: str, store: str, *, seconds: int = OLD_AGENT_WAIT_SECONDS, poll: int = 5
 ) -> str:
-    """The Failed reason of the PodSnapshot; fails when the deadline passes without one."""
+    """The Failed message of the PodSnapshot; fails when the failure is not a store refusal or the deadline passes."""
     namespace = ctx.config.namespace
     api = client.CustomObjectsApi()
     deadline = time.monotonic() + seconds
@@ -622,7 +627,12 @@ def wait_for_refusal(
         )
         failed = lifecycle.condition(snapshot, "Failed")
         if failed and failed.get("status") == "True":
-            return failed.get("reason") or ""
+            reason = failed.get("reason") or ""
+            message = failed.get("message") or ""
+            assert reason == STORE_REFUSAL_REASON and any(text in message for text in STORE_REFUSAL_MESSAGES), (
+                f"the checkpoint for store {store} failed for another cause: reason={reason!r} message={message!r}"
+            )
+            return message
         assert time.monotonic() < deadline, (
             f"the agent of {ctx.settings.from_tag} did not refuse the checkpoint for store {store} "
             f"within {seconds}s"
@@ -650,8 +660,8 @@ class OldAgentFailsClosedOnAStore(UpgradeScenario):
         name = state.extra["store"]
 
         node, _ = checkpoint_to_store(ctx, run, name)
-        reason = wait_for_refusal(ctx, run.snapshot_name, name)
-        print(f"the held-back agent left the PodSnapshot with Failed reason {reason!r}", flush=True)
+        message = wait_for_refusal(ctx, run.snapshot_name, name)
+        print(f"the held-back agent refused the store: {message}", flush=True)
         content_uid = lifecycle.bound_content_uid(ctx.config, run.snapshot_name)
         assert content_uid, f"the PodSnapshot {run.snapshot_name} has no bound content after the refusal"
         assert not lifecycle.artifact_root_exists(ctx.config, node, content_uid), (
