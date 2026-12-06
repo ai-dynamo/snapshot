@@ -69,21 +69,34 @@ func (q *Queue) processDeleteContent(ctx context.Context, key WorkItemKey) error
 	unlock := q.locker.Lock(storeKey(content))
 	defer unlock()
 
-	if q.config.ClusterID != "" {
-		done, err := q.keepOrSkip(ctx, backend, content)
-		if err != nil || done {
-			if err != nil {
-				return err
-			}
-			return q.removeFinalizer(ctx, content)
-		}
-	}
-	if err := backend.DeleteHandles(ctx, string(content.UID), recordedHandles(content)); err != nil {
+	// An unsafe artifact root blocks every step below, and an administrator has to look at it.
+	blocked := func(err error) error {
 		if errors.Is(err, backends.ErrUnsafeArtifact) {
 			q.recorder.Eventf(content, corev1.EventTypeWarning, ArtifactCleanupBlockedReason,
 				"Artifact cleanup is blocked by an unsafe artifact root; remove it manually after verification: %v", err)
 		}
 		return err
+	}
+	done, err := q.keepOrSkip(ctx, backend, content)
+	if err != nil {
+		return blocked(err)
+	}
+	if done {
+		return q.removeFinalizer(ctx, content)
+	}
+	if q.config.ClusterID != "" {
+		// A content that is deleted before its origin was written leaves files that
+		// the next sweep may only remove when `.origin` names this cluster.
+		data, err := q.originRecord(content)
+		if err != nil {
+			return err
+		}
+		if _, err := backend.WriteMarker(ctx, string(content.UID), backends.MarkerOrigin, data); err != nil {
+			return blocked(fmt.Errorf("write the origin of content %s: %w", content.Name, err))
+		}
+	}
+	if err := backend.DeleteHandles(ctx, string(content.UID), recordedHandles(content)); err != nil {
+		return blocked(err)
 	}
 	return q.removeFinalizer(ctx, content)
 }
@@ -126,6 +139,9 @@ func (q *Queue) keepOrSkip(ctx context.Context, backend Backend, content *snapsh
 		q.recorder.Eventf(content, corev1.EventTypeNormal, SnapshotsRetainedReason,
 			"The data of the snapshot stays in the store at %s", artifactDirectory(uid))
 		return true, nil
+	}
+	if q.config.ClusterID == "" {
+		return false, nil
 	}
 	origin, found, err := backend.ReadMarker(ctx, uid, backends.MarkerOrigin)
 	if err != nil {
@@ -173,14 +189,7 @@ func (q *Queue) processEnsureOrigin(ctx context.Context, key WorkItemKey) error 
 	if err != nil {
 		return err
 	}
-	record := originRecord{
-		Version:   markerVersion,
-		ClusterID: q.config.ClusterID,
-		Time:      content.CreationTimestamp.UTC(),
-		Namespace: content.Spec.PodSnapshotRef.Namespace,
-		Name:      content.Spec.PodSnapshotRef.Name,
-	}
-	data, err := json.Marshal(record)
+	data, err := q.originRecord(content)
 	if err != nil {
 		return err
 	}
@@ -191,6 +200,17 @@ func (q *Queue) processEnsureOrigin(ctx context.Context, key WorkItemKey) error 
 	}
 	q.originEnsured.Store(content.UID, struct{}{})
 	return nil
+}
+
+// originRecord returns the content of `.origin` for a content.
+func (q *Queue) originRecord(content *snapshotv1alpha1.PodSnapshotContent) ([]byte, error) {
+	return json.Marshal(originRecord{
+		Version:   markerVersion,
+		ClusterID: q.config.ClusterID,
+		Time:      content.CreationTimestamp.UTC(),
+		Namespace: content.Spec.PodSnapshotRef.Namespace,
+		Name:      content.Spec.PodSnapshotRef.Name,
+	})
 }
 
 // sweepTarget is one store that a sweep visits.
@@ -307,13 +327,13 @@ func (q *Queue) reclaimOrphan(ctx context.Context, logger logr.Logger, target sw
 				"store", target.name, "content_uid", uid)
 			return false, nil
 		}
-		_, retained, err := target.backend.ReadMarker(ctx, uid, backends.MarkerRetained)
-		if err != nil {
-			return false, err
-		}
-		if retained {
-			return false, nil
-		}
+	}
+	_, retained, err := target.backend.ReadMarker(ctx, uid, backends.MarkerRetained)
+	if err != nil {
+		return false, err
+	}
+	if retained {
+		return false, nil
 	}
 	if err := target.backend.Delete(ctx, uid); err != nil {
 		return false, err

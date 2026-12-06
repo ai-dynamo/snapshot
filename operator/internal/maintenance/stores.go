@@ -9,9 +9,11 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/api/storage/coordination"
@@ -39,37 +41,65 @@ type storeBackend struct {
 	Backend Backend
 }
 
-// storeBackends hands out the Backend of a store and keeps it while the store
-// keeps its ID. The ID is a digest of the location, so a cached Backend always
-// reaches the location that its ID names.
+// backendLifetime is how long a Backend is kept. A Backend reads the CA bundle
+// of its store once, so a rotated bundle reaches it only when it is built again.
+const backendLifetime = 5 * time.Minute
+
+// cachedBackend is the Backend of one store, with what it was built from.
+type cachedBackend struct {
+	backend    Backend
+	uid        types.UID
+	storeID    string
+	generation int64
+	builtAt    time.Time
+}
+
+// storeBackends hands out the Backend of a store. A Backend is kept while the
+// store keeps its ID and its generation, and for the backend lifetime. The ID
+// is a digest of the location. The generation changes with an edit of the
+// store, such as another Secret or CA bundle reference.
 type storeBackends struct {
 	reader  client.Reader
 	factory StoreBackendFactory
+	now     func() time.Time
 
 	mu    sync.Mutex
-	cache map[string]Backend
+	cache map[string]cachedBackend
 }
 
 func newStoreBackends(reader client.Reader, factory StoreBackendFactory) *storeBackends {
-	return &storeBackends{reader: reader, factory: factory, cache: map[string]Backend{}}
+	return &storeBackends{reader: reader, factory: factory, now: time.Now, cache: map[string]cachedBackend{}}
 }
 
 func (s *storeBackends) backend(ctx context.Context, store *snapshotv1alpha1.SnapshotStore) (Backend, error) {
-	key := store.Name + "/" + store.Status.StoreID
 	s.mu.Lock()
-	cached, ok := s.cache[key]
+	cached, ok := s.cache[store.Name]
 	s.mu.Unlock()
-	if ok {
-		return cached, nil
+	if ok && cached.uid == store.UID && cached.storeID == store.Status.StoreID && cached.generation == store.Generation &&
+		s.now().Sub(cached.builtAt) < backendLifetime {
+		return cached.backend, nil
 	}
 	backend, err := s.factory.BackendFor(ctx, store)
 	if err != nil {
 		return nil, fmt.Errorf("reach SnapshotStore %q: %w", store.Name, err)
 	}
 	s.mu.Lock()
-	s.cache[key] = backend
+	s.cache[store.Name] = cachedBackend{
+		backend: backend, uid: store.UID, storeID: store.Status.StoreID, generation: store.Generation, builtAt: s.now(),
+	}
 	s.mu.Unlock()
 	return backend, nil
+}
+
+// forget drops the Backends of stores that are not in names.
+func (s *storeBackends) forget(names map[string]struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name := range s.cache {
+		if _, ok := names[name]; !ok {
+			delete(s.cache, name)
+		}
+	}
 }
 
 // forContent returns the store of a bound content: by name, or by store ID
@@ -126,6 +156,11 @@ func (s *storeBackends) sweepable(ctx context.Context) ([]storeBackend, error) {
 	}
 	var result []storeBackend
 	var errs []error
+	names := make(map[string]struct{}, len(stores.Items))
+	for i := range stores.Items {
+		names[stores.Items[i].Name] = struct{}{}
+	}
+	s.forget(names)
 	for i := range stores.Items {
 		store := &stores.Items[i]
 		if store.Status.StoreID == "" {

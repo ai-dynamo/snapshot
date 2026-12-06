@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -284,21 +285,70 @@ func (b *PVCBackend) WriteMarker(_ context.Context, contentUID, name string, dat
 		return false, fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
 	}
 	file := filepath.Join(root, name)
-	f, err := os.OpenFile(file, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if errors.Is(err, os.ErrExist) {
+	if _, err := os.Lstat(file); err == nil {
+		return false, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect marker %q: %w", file, err)
+	}
+	// The marker is written in full under a private name and then published, so that
+	// a reader never sees a partial record and a crash never leaves one under the name.
+	temporary, err := writeTemporaryMarker(root, name, data)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = os.Remove(temporary) }()
+	err = linkFile(temporary, file)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, os.ErrExist):
+		return false, nil
+	case !noHardLinks(err):
+		return false, fmt.Errorf("publish marker %q: %w", file, err)
+	}
+	// A filesystem without hard links gets the complete file by rename. A second writer
+	// of the same marker writes the same record, so the rare overlap changes nothing.
+	if _, statErr := os.Lstat(file); statErr == nil {
 		return false, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("create marker %q: %w", file, err)
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(file)
-		return false, fmt.Errorf("write marker %q: %w", file, err)
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(file)
-		return false, fmt.Errorf("write marker %q: %w", file, err)
+	if err := os.Rename(temporary, file); err != nil {
+		return false, fmt.Errorf("publish marker %q: %w", file, err)
 	}
 	return true, nil
+}
+
+// linkFile is a variable so that a test can stand in for a filesystem without hard links.
+var linkFile = os.Link
+
+// noHardLinks reports whether err says that the filesystem cannot make a hard link.
+func noHardLinks(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.ENOSYS)
+}
+
+func writeTemporaryMarker(root, name string, data []byte) (string, error) {
+	f, err := os.CreateTemp(root, "."+name+".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("create temporary marker in %q: %w", root, err)
+	}
+	path := f.Name()
+	fail := func(err error) (string, error) {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write temporary marker %q: %w", path, err)
+	}
+	if _, err := f.Write(data); err != nil {
+		return fail(err)
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return fail(err)
+	}
+	if err := f.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", fmt.Errorf("write temporary marker %q: %w", path, err)
+	}
+	return path, nil
 }

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -117,7 +118,7 @@ func listContent(q *Queue, uids ...types.UID) {
 func TestDeleteContentRetainWritesTheMarkerAndKeepsTheDirectory(t *testing.T) {
 	base := t.TempDir()
 	root := writeDirectory(t, base, "uid-1", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
-	content := storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyRetain)
+	content := withHandle(storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyRetain))
 	q, recorder := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
 
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
@@ -137,12 +138,13 @@ func TestDeleteContentKeepsADirectoryWithARetainedFileUnderDelete(t *testing.T) 
 	root := writeDirectory(t, base, "uid-1", map[string][]byte{
 		backends.MarkerOrigin: origin(t, thisCluster), backends.MarkerRetained: []byte("{}"),
 	})
-	content := storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+	content := withHandle(storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete))
 	q, recorder := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
 
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
 
 	assert.DirExists(t, root)
+	assert.DirExists(t, filepath.Join(root, "containers", "main"), "a retained directory keeps its artifacts")
 	assert.Empty(t, finalizers(t, q, "content"))
 	assert.Contains(t, <-recorder.Events, SnapshotsRetainedReason)
 }
@@ -150,12 +152,13 @@ func TestDeleteContentKeepsADirectoryWithARetainedFileUnderDelete(t *testing.T) 
 func TestDeleteContentSkipsADirectoryThatNamesAnotherCluster(t *testing.T) {
 	base := t.TempDir()
 	root := writeDirectory(t, base, "uid-1", map[string][]byte{backends.MarkerOrigin: origin(t, otherCluster)})
-	content := storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+	content := withHandle(storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete))
 	q, recorder := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
 
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
 
 	assert.DirExists(t, root)
+	assert.DirExists(t, filepath.Join(root, "containers", "main"), "another cluster's artifacts stay")
 	assert.Empty(t, finalizers(t, q, "content"))
 	assert.Contains(t, <-recorder.Events, OtherClusterSnapshotsSkippedReason)
 }
@@ -346,4 +349,91 @@ func TestDeleteContentWithNoRecordedHandleLeavesTheDirectoryToTheSweep(t *testin
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
 	assert.Empty(t, finalizers(t, q, "content"))
 	assert.DirExists(t, filepath.Join(root, "containers", "main"), "nothing was recorded, so nothing is removed")
+}
+
+type countingFactory struct{ builds int }
+
+func (c *countingFactory) BackendFor(_ context.Context, _ *snapshotv1alpha1.SnapshotStore) (Backend, error) {
+	c.builds++
+	return backends.NewPVCBackend(""), nil
+}
+
+func TestStoreBackendIsBuiltAgainWhenTheStoreIsEditedOrTheLifetimeEnds(t *testing.T) {
+	factory := &countingFactory{}
+	clock := time.Now()
+	stores := newStoreBackends(nil, factory)
+	stores.now = func() time.Time { return clock }
+	store := readyStore("team-a", "id-a")
+	store.Generation = 1
+	ctx := context.Background()
+
+	_, err := stores.backend(ctx, store)
+	require.NoError(t, err)
+	_, err = stores.backend(ctx, store)
+	require.NoError(t, err)
+	assert.Equal(t, 1, factory.builds, "an unchanged store reuses its backend")
+
+	store.Generation = 2
+	_, err = stores.backend(ctx, store)
+	require.NoError(t, err)
+	assert.Equal(t, 2, factory.builds, "an edit of the store, such as another Secret, builds a new backend")
+
+	store.UID = "recreated"
+	_, err = stores.backend(ctx, store)
+	require.NoError(t, err)
+	assert.Equal(t, 3, factory.builds, "a store that was deleted and created again with the same name builds a new backend")
+
+	clock = clock.Add(backendLifetime)
+	_, err = stores.backend(ctx, store)
+	require.NoError(t, err)
+	assert.Equal(t, 4, factory.builds, "the lifetime ends so that a rotated CA bundle is read again")
+}
+
+func TestStoreBackendOfADeletedStoreIsDropped(t *testing.T) {
+	factory := &countingFactory{}
+	stores := newStoreBackends(nil, factory)
+	_, err := stores.backend(context.Background(), readyStore("team-a", "id-a"))
+	require.NoError(t, err)
+
+	stores.forget(map[string]struct{}{"team-b": {}})
+
+	assert.Empty(t, stores.cache)
+}
+
+func TestDeleteContentWithNoClusterIDStillKeepsTheDataOfRetainContent(t *testing.T) {
+	base := t.TempDir()
+	root := writeDirectory(t, base, "uid-1", nil)
+	content := withHandle(storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyRetain))
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
+	q.config.ClusterID = ""
+
+	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
+
+	assert.DirExists(t, filepath.Join(root, "containers", "main"))
+	assert.FileExists(t, filepath.Join(root, backends.MarkerRetained))
+	assert.Empty(t, finalizers(t, q, "content"))
+
+	reclaimed, err := q.reclaimOrphan(context.Background(), logr.Discard(),
+		sweepTarget{name: "team-a", backend: backends.NewPVCBackend(base)}, "uid-1")
+	require.NoError(t, err)
+	assert.False(t, reclaimed, "a sweep keeps a retained directory without a cluster ID too")
+	assert.DirExists(t, root)
+}
+
+func TestDeleteContentWritesTheOriginOfAContentThatNeverGotOne(t *testing.T) {
+	base := t.TempDir()
+	root := writeDirectory(t, base, "uid-1", nil)
+	content := storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
+
+	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
+
+	data, err := os.ReadFile(filepath.Join(root, backends.MarkerOrigin))
+	require.NoError(t, err)
+	assert.True(t, originNamesCluster(data, thisCluster))
+	reclaimed, err := q.reclaimOrphan(context.Background(), logr.Discard(),
+		sweepTarget{name: "team-a", backend: backends.NewPVCBackend(base)}, "uid-1")
+	require.NoError(t, err)
+	assert.True(t, reclaimed, "the next sweep removes the directory")
+	assert.NoDirExists(t, root)
 }
