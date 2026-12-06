@@ -115,3 +115,19 @@ func TestStoreUnavailableDoesNotEndRestoreInProgress(t *testing.T) {
 	assert.Equal(t, podcontract.RestoreReasonInProgress, restoredPodCondition(pod).Reason)
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), snapshotstore.ReasonStoreUnavailable))
 }
+
+func TestStoreUnavailableFailsARestoreThatHasNotStarted(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+
+	requeue := w.handleRestorePreflightError(context.Background(), pod,
+		&snapshotstore.UnavailableError{Message: "the SnapshotStore objects are not read from the cluster"})
+
+	assert.False(t, requeue)
+	condition := restoredPodCondition(pod)
+	require.NotNil(t, condition)
+	assert.Equal(t, corev1.ConditionFalse, condition.Status)
+	assert.Equal(t, podcontract.RestoreReasonStoreUnavailable, condition.Reason)
+	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"StoreUnavailable"`)
+	assert.True(t, isRestoreTerminal(pod))
+}
