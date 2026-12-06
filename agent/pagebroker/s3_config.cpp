@@ -11,6 +11,7 @@
 #include <set>
 #include <sstream>
 
+#include "pagebroker_types.hpp"
 #include "transfer/checkpoint_inventory.hpp"
 #include "transfer/s3/checkpoint_index.hpp"
 #include "utils/config.hpp"
@@ -89,9 +90,6 @@ ParseCredentials(std::string_view text, S3Connection connection)
   connection.Validate();
   return connection;
 }
-
-constexpr char kPathAddressing[] = "path";
-constexpr char kVirtualAddressing[] = "virtual";
 
 std::string
 Environment(const char* name)
@@ -252,6 +250,39 @@ ValidateModelStreamerEnvironment(const S3TransferOptions& options)
     throw std::invalid_argument("S3 CA file must match AWS_CA_BUNDLE for both upload and restore");
 }
 
+S3Config
+RequestS3Config(const S3TransferOptions& defaults, const std::string& store_id, const v1::S3Storage& storage)
+{
+  if (!IsValidStoreID(store_id))
+    throw std::invalid_argument("S3 storage requires a store ID");
+  const auto& addressing = storage.addressing();
+  if (!addressing.empty() && addressing != kPathAddressing && addressing != kVirtualAddressing)
+    throw std::invalid_argument("invalid S3 addressing mode");
+  if (storage.region().empty() || storage.endpoint().empty())
+    throw std::invalid_argument("invalid S3 endpoint or region");
+  if (!storage.allow_http() && !storage.endpoint().starts_with(kHttpsEndpointPrefix))
+    throw std::invalid_argument("an http S3 endpoint requires allowHttp");
+
+  S3Connection connection;
+  connection.endpoint = storage.endpoint();
+  connection.region = storage.region();
+  connection.use_virtual_addressing = addressing != kPathAddressing;
+  connection.ca_file = Environment(kAwsCaBundleEnv);
+  if (storage.credentials().empty())
+    connection.Validate();
+  else
+    connection = ParseCredentials(storage.credentials(), std::move(connection));
+
+  S3Config config;
+  config.store_id = store_id;
+  config.bucket = storage.bucket();
+  config.prefix = storage.prefix();
+  config.ValidateLocation();
+  config.transfer = defaults;
+  config.transfer.connection = std::move(connection);
+  config.transfer.Validate();
+  return config;
+}
 
 S3Config
 ParseS3Config(std::string_view text)

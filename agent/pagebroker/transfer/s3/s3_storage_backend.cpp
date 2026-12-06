@@ -123,8 +123,7 @@ S3StorageBackend::BuildCheckpointInventory(const Path& source, const PublishedAr
   auto inventory = filesystem_storage::BuildCheckpointInventory(source, cancellation, kMaxCheckpointEntries);
   (void)SerializeCheckpointIndex(inventory);
   for (const auto& file : inventory.files) {
-    const auto object = Object(storage, kPayloadPrefix + file.relative_path.generic_string());
-    object.Validate();
+    Object(storage, kPayloadPrefix + file.relative_path.generic_string()).Validate();
     config_.transfer.upload_limits.ValidateFileSize(file.size_bytes);
   }
   return inventory;

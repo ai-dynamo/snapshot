@@ -52,11 +52,32 @@ using snapshot::pagebroker::Request;
 using snapshot::pagebroker::Response;
 
 namespace {
+// The first key of the storage.yaml of a PVC install. The chart renders the file in
+// charts/snapshot/templates/configmap.yaml and keeps this key first.
+constexpr char kPvcStorageKey[] = "pvc:";
+
+// A PVC install passes its storage.yaml. The filesystem engine serves the stores on
+// claims, so such a file starts no S3 store.
+bool
+IsPvcStorageConfig(const std::filesystem::path& path)
+{
+  std::ifstream file(path);
+  std::string line;
+  while (std::getline(file, line)) {
+    const auto first = line.find_first_not_of(" \t\r");
+    if (first == std::string::npos || line[first] == '#')
+      continue;
+    return std::string_view(line).substr(first).starts_with(kPvcStorageKey);
+  }
+  return false;
+}
+
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
 constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
-constexpr uint32_t kMaxMessageSize = 64 << 10;  // 64 KB
+// Bounds the serialized request that follows the 4-byte length header.
+constexpr uint32_t kMaxMessageSize = 1 << 20;
 constexpr size_t kMaxPassedFiles = 253;  // Linux SCM_RIGHTS per-message limit.
 constexpr timeval kConnectionTimeout{30, 0};
 constexpr rlim_t kRequiredFileDescriptors = 4096;
@@ -775,7 +796,7 @@ RunDaemon(const DaemonOptions& options)
   std::optional<S3Config> config;
   model_streamer::settings::Options model_streamer;
   try {
-    if (!options.storage_config.empty()) {
+    if (!options.storage_config.empty() && !IsPvcStorageConfig(options.storage_config)) {
       config = ReadS3Config(options.storage_config);
       if (config->active_transactions >= options.max_concurrent_requests)
         throw std::invalid_argument("S3 transaction admission must leave a connection available for Abort");
@@ -827,10 +848,17 @@ RunDaemon(const DaemonOptions& options)
   if (chmod(options.socket_path.c_str(), S_IRUSR | S_IWUSR)) {
     return Fail("protect control socket", {errno, std::generic_category()});
   }
+  // Without a startup store, requests that name an S3 store share the default admission limit,
+  // and one connection stays free for Abort. With a single connection the limit is zero, and
+  // the broker refuses those requests.
+  const unsigned request_store_transactions = config
+      ? 0u
+      : static_cast<unsigned>(std::min<size_t>(kDefaultS3ActiveTransactions,
+            options.max_concurrent_requests > 1 ? options.max_concurrent_requests - 1 : 0));
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),
         kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root,
-        options.filesystem_store_root);
+        options.filesystem_store_root, request_store_transactions);
     Serve(listener, broker, options.max_concurrent_requests);
   } catch (const std::exception& failure) {
     std::cerr << "PageBroker: " << failure.what() << '\n';

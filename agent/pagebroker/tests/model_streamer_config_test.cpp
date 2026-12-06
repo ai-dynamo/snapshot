@@ -170,18 +170,43 @@ TEST_F(ModelStreamerConfigTest, DefaultCredentialChainKeepsOnlyWorkloadIdentityF
   EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "ap-south-1");
 }
 
-TEST_F(ModelStreamerConfigTest, StaticCredentialsLeaveTheCredentialEnvironmentUntouched)
+TEST_F(ModelStreamerConfigTest, WithoutAStartupStoreTheDefaultChainIgnoresAmbientCredentials)
 {
   setenv("AWS_ACCESS_KEY_ID", "fake-ambient-key", 1);
+  setenv("AWS_SECRET_ACCESS_KEY", "fake-ambient-secret", 1);
+  setenv("AWS_PROFILE", "other", 1);
+  setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
+  setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/fake/web-identity-token", 1);
+  ConfigureEnvironment(Options{}, nullptr);
+  for (const auto* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"})
+    EXPECT_EQ(std::getenv(name), nullptr) << name;
+  EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_SHARED_CREDENTIALS_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
+  EXPECT_STREQ(std::getenv("AWS_ROLE_ARN"), "arn:aws:iam::000000000000:role/fake-role");
+  EXPECT_STREQ(std::getenv("AWS_WEB_IDENTITY_TOKEN_FILE"), "/var/run/fake/web-identity-token");
+}
+
+TEST_F(ModelStreamerConfigTest, StaticCredentialsStillIsolateTheAmbientEnvironment)
+{
+  setenv("AWS_ACCESS_KEY_ID", "fake-ambient-key", 1);
+  setenv("AWS_SECRET_ACCESS_KEY", "fake-ambient-secret", 1);
+  setenv("AWS_PROFILE", "other", 1);
   setenv("AWS_SHARED_CREDENTIALS_FILE", "/mounted/credentials", 1);
+  setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
   S3Config storage;
   storage.transfer.connection.region = "us-west-2";
   storage.transfer.connection.access_key_id = "fake-key";
   storage.transfer.connection.secret_access_key = "fake-secret";
   ConfigureEnvironment(Options{}, &storage);
-  EXPECT_STREQ(std::getenv("AWS_ACCESS_KEY_ID"), "fake-ambient-key");
-  EXPECT_STREQ(std::getenv("AWS_SHARED_CREDENTIALS_FILE"), "/mounted/credentials");
-  EXPECT_EQ(std::getenv("AWS_CONFIG_FILE"), nullptr);
+  // A request for another store with no credentials uses the default chain in this process.
+  for (const auto* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"})
+    EXPECT_EQ(std::getenv(name), nullptr) << name;
+  EXPECT_STREQ(std::getenv("AWS_SHARED_CREDENTIALS_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
+  EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
+  EXPECT_STREQ(std::getenv("AWS_ROLE_ARN"), "arn:aws:iam::000000000000:role/fake-role");
+  // The token exchange region belongs to the default chain of the startup store only.
   EXPECT_EQ(std::getenv("AWS_DEFAULT_REGION"), nullptr);
 }
 

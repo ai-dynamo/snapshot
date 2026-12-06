@@ -656,7 +656,7 @@ TEST_F(BrokerTest, DirectPublicationRejectsConflictWithoutChangingEitherTree)
   StorageBackend destination;
   destination.mutable_filesystem()->set_directory(published.string());
   try {
-    engine->PublishCheckpoint(source_, destination, engine->InspectCheckpoint(source_), nullptr, {}, TransferMode::Direct);
+    engine->PublishCheckpoint(source_, destination, engine->InspectCheckpoint(source_, destination), nullptr, {}, TransferMode::Direct);
     FAIL() << "publication should reject an existing partial";
   }
   catch (const TransferError& error) {
@@ -1257,4 +1257,153 @@ TEST(DaemonOptionsTest, RejectsDuplicateFlags)
   const std::array<std::string_view, 7> duplicate{
       "socket", "staging", "storage", "--max-concurrent-requests", "17", "--max-concurrent-requests", "18"};
   EXPECT_THROW(ParseDaemonOptions(duplicate), std::invalid_argument);
+}
+
+namespace {
+bool
+SendFrame(int socket, uint32_t size, const std::string& body)
+{
+  const uint32_t header = htonl(size);
+  return send(socket, &header, sizeof(header), MSG_NOSIGNAL) == sizeof(header) &&
+         (body.empty() || send(socket, body.data(), body.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(body.size()));
+}
+
+std::optional<Response>
+ReadResponse(int socket)
+{
+  uint32_t header = 0;
+  if (recv(socket, &header, sizeof(header), MSG_WAITALL) != sizeof(header))
+    return std::nullopt;
+  std::string body(ntohl(header), '\0');
+  if (recv(socket, body.data(), body.size(), MSG_WAITALL) != static_cast<ssize_t>(body.size()))
+    return std::nullopt;
+  Response response;
+  if (!response.ParseFromString(body))
+    return std::nullopt;
+  return response;
+}
+
+int
+Connect(const fs::path& path)
+{
+  if (path.native().size() >= sizeof(sockaddr_un::sun_path))
+    return -1;
+  for (int attempt = 0; attempt < 200; ++attempt) {
+    const int socket = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    std::strcpy(address.sun_path, path.c_str());
+    if (connect(socket, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) == 0)
+      return socket;
+    close(socket);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  return -1;
+}
+
+// A commit for a transaction that does not exist, padded with an unknown field to the given size.
+std::string
+PaddedCommit(size_t padding)
+{
+  Request request;
+  request.set_request_id("request-frame");
+  request.set_transaction_id("frame-transaction");
+  request.mutable_commit();
+  request.GetReflection()->MutableUnknownFields(&request)->AddLengthDelimited(1000, std::string(padding, 'x'));
+  return request.SerializeAsString();
+}
+
+// Stops and joins a daemon thread on every exit path, so that a failed assertion
+// does not destroy a joinable thread.
+class DaemonThreadGuard {
+ public:
+  explicit DaemonThreadGuard(std::thread& thread) : thread_(thread) {}
+  ~DaemonThreadGuard()
+  {
+    if (thread_.joinable()) {
+      raise(SIGTERM);
+      thread_.join();
+    }
+  }
+
+ private:
+  std::thread& thread_;
+};
+}  // namespace
+
+TEST(DaemonFrameTest, StartsWithAPvcStorageConfigAndNoS3Store)
+{
+  test::TemporaryDirectory root;
+  DaemonOptions options;
+  options.enable_gpu = false;
+  options.socket_path = root.path() / "pagebroker.sock";
+  options.staging_directory = root.path() / "staging";
+  options.storage_root = root.path() / "storage";
+  options.storage_config = root.path() / "storage.yaml";
+  std::ofstream(options.storage_config) << "pvc:\n  namespace: \"snapshot\"\n  claimName: \"claim\"\n  basePath: \"/\"\n";
+  ExitCode exit_code = ExitCode::FAILURE;
+  std::thread daemon([&] { exit_code = RunDaemon(options); });
+  DaemonThreadGuard guard(daemon);
+
+  const std::string request = PaddedCommit(16);
+  const int connection = Connect(options.socket_path);
+  ASSERT_GE(connection, 0);
+  ASSERT_TRUE(SendFrame(connection, request.size(), request));
+  const auto response = ReadResponse(connection);
+  close(connection);
+  ASSERT_TRUE(response.has_value());
+  EXPECT_EQ(response->failure().code(), Failure::TRANSACTION_NOT_FOUND);
+
+  raise(SIGTERM);
+  daemon.join();
+  EXPECT_EQ(exit_code, ExitCode::SUCCESS);
+}
+
+TEST(DaemonFrameTest, AcceptsRequestsUpToOneMiBAndRejectsLargerFrames)
+{
+  test::TemporaryDirectory root;
+  DaemonOptions options;
+  options.enable_gpu = false;
+  options.socket_path = root.path() / "pagebroker.sock";
+  options.staging_directory = root.path() / "staging";
+  options.storage_root = root.path() / "storage";
+  ExitCode exit_code = ExitCode::FAILURE;
+  std::thread daemon([&] { exit_code = RunDaemon(options); });
+  DaemonThreadGuard guard(daemon);
+
+  const std::string request = PaddedCommit(100 << 10);
+  ASSERT_GT(request.size(), size_t{100} << 10);
+  const int accepted = Connect(options.socket_path);
+  ASSERT_GE(accepted, 0);
+  ASSERT_TRUE(SendFrame(accepted, request.size(), request));
+  const auto response = ReadResponse(accepted);
+  close(accepted);
+  ASSERT_TRUE(response.has_value());
+  EXPECT_EQ(response->failure().code(), Failure::TRANSACTION_NOT_FOUND);
+
+  const std::string largest = PaddedCommit((1 << 20) - 64);
+  ASSERT_LE(largest.size(), size_t{1} << 20);
+  const int at_limit = Connect(options.socket_path);
+  ASSERT_GE(at_limit, 0);
+  ASSERT_TRUE(SendFrame(at_limit, largest.size(), largest));
+  const auto at_limit_response = ReadResponse(at_limit);
+  close(at_limit);
+  ASSERT_TRUE(at_limit_response.has_value());
+  EXPECT_EQ(at_limit_response->failure().code(), Failure::TRANSACTION_NOT_FOUND);
+
+  // The daemon waits up to 30 seconds for the body of a frame it accepts. A frame over the limit
+  // must be answered at once, so a short deadline tells the two apart.
+  const int rejected = Connect(options.socket_path);
+  ASSERT_GE(rejected, 0);
+  const timeval deadline{.tv_sec = 5, .tv_usec = 0};
+  ASSERT_EQ(setsockopt(rejected, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline)), 0);
+  ASSERT_TRUE(SendFrame(rejected, (1u << 20) + 1, ""));
+  const auto rejected_response = ReadResponse(rejected);
+  close(rejected);
+  ASSERT_TRUE(rejected_response.has_value());
+  EXPECT_EQ(rejected_response->failure().code(), Failure::INVALID_REQUEST);
+
+  raise(SIGTERM);
+  daemon.join();
+  EXPECT_EQ(exit_code, ExitCode::SUCCESS);
 }

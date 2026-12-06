@@ -337,31 +337,38 @@ UnlistedAwsVariables(const std::map<std::string, std::string>& kept)
   }
   return names;
 }
+
+void
+UnsetUnlistedAwsVariables(const std::map<std::string, std::string>& kept)
+{
+  for (const auto& name : UnlistedAwsVariables(kept)) {
+    if (unsetenv(name.c_str()) != 0)
+      throw std::runtime_error("configure Model Streamer startup environment: " + name);
+  }
+}
 }  // namespace
 
 void
 ConfigureEnvironment(const Options& options, const S3Config* storage)
 {
   auto environment = options.NativeEnvironment();
+  // A request with no credentials uses the default chain of this process, so the
+  // process keeps no ambient keys, profiles or node-role access.
+  environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
+  environment[kAwsConfigFileEnv] = kNoFile;
+  environment[kAwsSharedCredentialsFileEnv] = kNoFile;
   if (storage) {
     const auto& connection = storage->transfer.connection;
-    environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
     environment[kAwsCaBundleEnv] = connection.ca_file;
     if (connection.UsesDefaultCredentialChain()) {
-      // The native chain reads static keys and profiles before workload identity,
-      // and takes the token exchange region only from AWS_DEFAULT_REGION.
-      environment[kAwsConfigFileEnv] = kNoFile;
-      environment[kAwsSharedCredentialsFileEnv] = kNoFile;
+      // The native chain takes the token exchange region only from AWS_DEFAULT_REGION.
       if (const auto region = TokenExchangeRegion(connection); !region.empty()) {
         environment[kAwsRegionEnv] = region;
         environment[kAwsDefaultRegionEnv] = region;
       }
-      for (const auto& name : UnlistedAwsVariables(environment)) {
-        if (unsetenv(name.c_str()) != 0)
-          throw std::runtime_error("configure Model Streamer startup environment: " + name);
-      }
     }
   }
+  UnsetUnlistedAwsVariables(environment);
   for (const auto& [name, value] : environment) {
     if (setenv(name.c_str(), value.c_str(), 1) != 0)
       throw std::runtime_error("configure Model Streamer startup environment: " + name);

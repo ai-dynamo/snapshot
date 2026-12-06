@@ -46,17 +46,41 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
   }
 }
 
+// The S3 storage that the request names, or null for the startup store.
+const S3Storage*
+StorageOf(const StorageBackend& storage)
+{
+  return storage.has_s3() ? &storage.s3() : nullptr;
+}
 }  // namespace
 
 ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer)
-    : store_(std::move(config)), model_streamer_(std::move(model_streamer)),
+    : defaults_(config.transfer), model_streamer_(std::move(model_streamer)),
+      store_(std::make_shared<S3StorageBackend>(std::move(config))), cache_(defaults_),
       restore_resources_(std::make_shared<ModelStreamerRestoreResources>(model_streamer_))
 {
-  ValidateModelStreamerEnvironment(store_.config().transfer);
+  ValidateModelStreamerEnvironment(store_->config().transfer);
   // Build a coordinator of the configured store now, so that invalid restore
   // settings fail at startup. It is not kept: it has no worker and no session
   // before its first restore.
-  CreateRestore(store_.config().transfer.connection);
+  CreateRestore(store_->config().transfer.connection);
+}
+
+ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3TransferOptions defaults,
+    model_streamer::settings::Options model_streamer)
+    : defaults_(std::move(defaults)), model_streamer_(std::move(model_streamer)), cache_(defaults_),
+      restore_resources_(std::make_shared<ModelStreamerRestoreResources>(model_streamer_))
+{
+}
+
+std::shared_ptr<const S3StorageBackend>
+ModelStreamerTransferEngine::BackendFor(const std::string& store_id, const S3Storage* storage) const
+{
+  if (storage)
+    return cache_.Backend(store_id, *storage);
+  if (!store_)
+    throw std::invalid_argument("configured I/O engine not found");
+  return store_;
 }
 
 std::shared_ptr<ModelStreamerRestore>
@@ -67,7 +91,7 @@ ModelStreamerTransferEngine::CreateRestore(const S3Connection& connection) const
       ModelStreamerSessionOptions{connection.region, connection.endpoint, connection.access_key_id,
                                   connection.secret_access_key, connection.session_token,
                                   connection.use_virtual_addressing},
-      store_.config().transfer.restore_timeout, model_streamer_, restore_resources_);
+      defaults_.restore_timeout, model_streamer_, restore_resources_);
 }
 
 // Existing callers keep a replaced wrapper until they finish cleanup.
@@ -135,7 +159,9 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
 {
   try {
     cancellation.ThrowIfCancelled();
-    const RunningRestore restore(*this, store_.config().transfer.connection);
+    if (!preparation.s3_connection)
+      throw std::invalid_argument("S3 restore requires a prepared S3 store");
+    const RunningRestore restore(*this, *preparation.s3_connection);
     restore->Stage(preparation.inventory, destination, cancellation);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
@@ -148,13 +174,13 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
 PublishedArtifact
 ModelStreamerTransferEngine::ResolveArtifactTarget(const ArtifactTarget& target) const
 {
-  return store_.ResolveTarget(target);
+  return BackendFor(target.store_id(), StorageOf(target.storage()))->ResolveTarget(target);
 }
 
 void
-ModelStreamerTransferEngine::ValidateArtifact(const PublishedArtifact& artifact) const
+ModelStreamerTransferEngine::ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const
 {
-  store_.ValidateArtifactDescriptor(artifact);
+  BackendFor(artifact.store_id(), StorageOf(storage))->ValidateArtifactDescriptor(artifact);
 }
 
 PreparedRestore
@@ -164,7 +190,10 @@ ModelStreamerTransferEngine::PrepareRestore(const StorageBackend& source, Cancel
   if (!artifact || source.has_filesystem())
     throw std::invalid_argument("S3 restore requires an artifact source");
   try {
-    return store_.PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    const auto backend = BackendFor(artifact->store_id(), StorageOf(source));
+    auto prepared = backend->PrepareRestore(*artifact, metadata_only, mode, cancellation);
+    prepared.s3_connection = std::make_shared<const S3Connection>(backend->config().transfer.connection);
+    return prepared;
   }
   catch (...) {
     RethrowS3TransferError(std::current_exception(), cancellation);
@@ -180,7 +209,8 @@ ModelStreamerTransferEngine::PrepareCheckpoint(const StorageBackend& destination
   try {
     if (mode == TransferMode::Direct)
       throw std::invalid_argument("S3 checkpoints require staging");
-    store_.CheckCheckpointDestination(*artifact, cancellation);
+    const auto backend = BackendFor(artifact->store_id(), StorageOf(destination));
+    backend->CheckCheckpointDestination(*artifact, cancellation);
     cancellation.ThrowIfCancelled();
     return staging_directory;
   }
@@ -190,13 +220,13 @@ ModelStreamerTransferEngine::PrepareCheckpoint(const StorageBackend& destination
 }
 
 CheckpointInventory
-ModelStreamerTransferEngine::InspectCheckpoint(const Path& source, const PublishedArtifact* artifact,
-    Cancellation cancellation) const
+ModelStreamerTransferEngine::InspectCheckpoint(const Path& source, const StorageBackend& destination,
+    const PublishedArtifact* artifact, Cancellation cancellation) const
 {
   if (!artifact)
     throw std::invalid_argument("S3 checkpoint requires an artifact");
   try {
-    return store_.BuildCheckpointInventory(source, *artifact, cancellation);
+    return BackendFor(artifact->store_id(), StorageOf(destination))->BuildCheckpointInventory(source, *artifact, cancellation);
   }
   catch (...) {
     RethrowS3TransferError(std::current_exception(), cancellation);
@@ -210,7 +240,8 @@ ModelStreamerTransferEngine::PublishCheckpoint(const Path& source, const Storage
   if (!publication || destination.has_filesystem())
     throw std::invalid_argument("S3 checkpoint requires an artifact destination");
   try {
-    store_.PublishCheckpoint(source, std::move(inventory), *publication, cancellation);
+    BackendFor(publication->artifact.store_id(), StorageOf(destination))
+        ->PublishCheckpoint(source, std::move(inventory), *publication, cancellation);
   }
   catch (...) {
     RethrowS3TransferError(std::current_exception(), cancellation);

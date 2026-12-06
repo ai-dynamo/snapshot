@@ -3,10 +3,15 @@
 
 #pragma once
 
+#include <string>
 #include <string_view>
 
 #include "model_streamer_config.hpp"
 #include "transfer/s3/s3_client.hpp"
+
+namespace snapshot::pagebroker::v1 {
+class S3Storage;
+}  // namespace snapshot::pagebroker::v1
 
 namespace snapshot::pagebroker {
 // Shares connection settings between SDK uploads and native Model Streamer
@@ -23,6 +28,10 @@ struct S3TransferOptions {
 // Checks upload/restore agreement with the Model Streamer process environment.
 void ValidateModelStreamerEnvironment(const S3TransferOptions& options);
 
+// Admission defaults for S3 transactions: staged bytes and transactions at once.
+inline constexpr std::uint64_t kDefaultS3StagingBytes = 1ULL << 40;
+inline constexpr unsigned kDefaultS3ActiveTransactions = 8;
+
 // Resolved startup settings for one store. Static credentials are supplied
 // externally through AWS_SHARED_CREDENTIALS_FILE and snapshotted once by the
 // daemon; without that variable the default credential chain is used.
@@ -36,9 +45,19 @@ struct S3Config {
   std::string prefix;
   // Broker admission and lifetime policy, separate from upload buffer limits.
   std::chrono::seconds transaction_lifetime = std::chrono::hours(2);
-  std::uint64_t staging_bytes = 1ULL << 40;
-  unsigned active_transactions = 8;
+  std::uint64_t staging_bytes = kDefaultS3StagingBytes;
+  unsigned active_transactions = kDefaultS3ActiveTransactions;
 };
+
+// Builds the settings of the store that a request names. Limits and timeouts
+// come from defaults and the CA bundle from AWS_CA_BUNDLE, as for the startup
+// store; without it the system roots apply. The bundle of the request is not used.
+S3Config RequestS3Config(const S3TransferOptions& defaults, const std::string& store_id,
+    const v1::S3Storage& storage);
+
+// Addressing modes of a store, as storage.yaml and a request spell them.
+inline constexpr char kPathAddressing[] = "path";
+inline constexpr char kVirtualAddressing[] = "virtual";
 
 // Parses bounded startup JSON and validates fields, locations and limits.
 // Credential fields are rejected; external credential resolution is separate.
