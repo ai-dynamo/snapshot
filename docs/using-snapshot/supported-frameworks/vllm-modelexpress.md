@@ -188,7 +188,7 @@ It prints one line for each replica that copied the weights. Each line ends
 with the size and speed of the copy, such as:
 
 ```text
-[TIMING] RDMA transfer complete: 737 tensors, 159.38 GB, 8.491s, 150.2 Gbps
+[TIMING] RDMA transfer complete: 737 tensors, 159.38 GB, 5.561s, 229.3 Gbps
 ```
 
 ## Next Steps

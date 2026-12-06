@@ -55,6 +55,7 @@ TensorRT-LLM) and every recipe. The recipe you choose here sets the values they 
    | `<framework>/capture/<model>.yaml` | The source Deployment, for a `PodSnapshot`. |
    | `<framework>/capture/<model>-snapshotjob.yaml` | The `SnapshotJob`. |
    | `<framework>/restore/1-gpu.yaml`, `8-gpu.yaml` | The restore Deployments, by GPU count. |
+   | `vllm-modelexpress/Dockerfile` | The file that builds the image of the vLLM with ModelExpress recipe. |
 
 3. **Pick the namespace** where the workload runs, creating it if it does not
    exist. Use a different namespace from the one Snapshot is installed in
@@ -75,13 +76,14 @@ Every recipe reads its model from a model cache: a PVC named `model-cache`,
 mounted at `/hf-cache`, so that the source and the restored Pods read the same
 files. An init container downloads the model from Hugging Face into it on first
 use, so the pods need network access to `huggingface.co`. The first run downloads
-about 1.5 GB for Qwen3 0.6B, 465 GB for GLM 5.3 NVFP4 and 510 GB for DeepSeek
-V4.1 Flash, and later runs reuse the files. The model cache is a plain Kubernetes
-volume, separate from the [snapshot volume](../get-started/installation.md#snapshot-volume) that
-Snapshot installs.
+about 1.5 GB for Qwen3 0.6B, 163 GB for Qwen3-Next 80B, 465 GB for GLM 5.3 NVFP4
+and 510 GB for DeepSeek V4.1 Flash, and later runs reuse the files. The model
+cache is a plain Kubernetes volume, separate from the
+[snapshot volume](../get-started/installation.md#snapshot-volume) that Snapshot
+installs.
 
 The PVC requests 2 TiB with `ReadWriteMany` access from the default storage class,
-which holds all three models. Set `storageClassName` in
+which holds all four models. Set `storageClassName` in
 [`model-cache-pvc.yaml`](model-cache-pvc.yaml) if the default does not support
 `ReadWriteMany`, then create it once:
 
