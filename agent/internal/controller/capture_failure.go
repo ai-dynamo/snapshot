@@ -61,7 +61,10 @@ func classifyCaptureFailure(err error) captureFailure {
 	cause := captureCause(err)
 	var unavailable *snapshotstore.UnavailableError
 	if errors.As(cause, &unavailable) {
-		return captureFailure{reason: snapshotstore.ReasonStoreUnavailable}
+		// A store, a Secret or a mount that is missing during a rollout appears
+		// without a new request. The attempt stops before the dump, so a retry
+		// is safe and spends the same budget as any other.
+		return captureFailure{reason: snapshotstore.ReasonStoreUnavailable, retryable: true}
 	}
 	if errors.Is(cause, context.DeadlineExceeded) {
 		return captureFailure{reason: reasonCheckpointTimeout}
