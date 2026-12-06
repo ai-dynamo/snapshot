@@ -9,6 +9,7 @@ import ast
 import json
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -103,11 +104,13 @@ def test_the_extra_claim_name_defaults_and_follows_the_environment(monkeypatch) 
 
 def test_the_install_creates_the_extra_claim_only_for_multi_store(monkeypatch) -> None:
     monkeypatch.setenv("SNAPSHOT_E2E_CPU_ONLY", "false")
+    monkeypatch.delenv("SNAPSHOT_E2E_MULTI_STORE", raising=False)
     monkeypatch.setattr(setup.preflight, "load_config", lambda *args: None)
     monkeypatch.setattr(setup, "ensure_target_namespace", lambda *args: None)
     monkeypatch.setattr(
         setup, "ensure_snapshot_release_can_own_cluster_resources", lambda *args: None
     )
+    monkeypatch.setattr(setup, "wait_for_pvc_bound", lambda *args, **kw: None)
     for flag, expected in (("--multi-store", ["snapshot-pvc", "snapshot-pvc-extra"]), (None, ["snapshot-pvc"])):
         claims: list[str] = []
         installs: list[dict] = []
@@ -168,3 +171,150 @@ def test_the_s3_job_requires_tests_that_exist() -> None:
         "test_s3_stores_with_different_addressing_are_ready",
     }
     assert required <= defined_tests()
+
+
+def test_an_s3_store_keeps_the_key_of_its_secret() -> None:
+    keyed = stores.s3_store(
+        "a", endpoint="https://s3", region="r", bucket="b", secret="creds", secret_key="login"
+    )
+    plain = stores.s3_store("a", endpoint="https://s3", region="r", bucket="b", secret="creds")
+
+    assert keyed["spec"]["s3"]["credentialsSecretRef"] == {"name": "creds", "key": "login"}
+    assert plain["spec"]["s3"]["credentialsSecretRef"] == {"name": "creds"}
+
+
+@pytest.fixture
+def chart_env(monkeypatch, tmp_path):
+    monkeypatch.setattr(setup.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.delenv("SNAPSHOT_E2E_CHART_REF", raising=False)
+    monkeypatch.delenv("SNAPSHOT_E2E_CHART_VERSION", raising=False)
+    monkeypatch.delenv("SNAPSHOT_E2E_HELM_TIMEOUT", raising=False)
+
+
+def test_a_value_change_upgrades_from_the_chart_that_setup_installed(chart_env) -> None:
+    setup.record_installed_chart("ns", "snapshot", "oci://r/snapshot", "1.2.3")
+
+    command = stores.helm_set_values_command(CONFIG, ["a=b"])
+
+    assert command[:4] == ["helm", "upgrade", "snapshot", "oci://r/snapshot"]
+    assert command[command.index("--version") + 1] == "1.2.3"
+    assert command[-2:] == ["--set", "a=b"]
+
+
+def test_a_value_change_falls_back_to_the_environment_without_a_record(
+    chart_env, monkeypatch
+) -> None:
+    monkeypatch.setenv("SNAPSHOT_E2E_CHART_REF", "oci://env/chart")
+    monkeypatch.setenv("SNAPSHOT_E2E_CHART_VERSION", "0.9.0")
+
+    command = stores.helm_set_values_command(CONFIG, [])
+
+    assert command[3] == "oci://env/chart"
+    assert command[command.index("--version") + 1] == "0.9.0"
+    assert stores.helm_set_values_command(CONFIG, [], chart="./c")[3] == "./c"
+
+
+def test_an_explicit_chart_wins_over_the_record_and_the_environment(
+    chart_env, monkeypatch
+) -> None:
+    setup.record_installed_chart("ns", "snapshot", "oci://r/snapshot", "1.2.3")
+    monkeypatch.setenv("SNAPSHOT_E2E_CHART_REF", "oci://env/chart")
+    monkeypatch.setenv("SNAPSHOT_E2E_CHART_VERSION", "0.9.0")
+
+    command = stores.helm_set_values_command(CONFIG, [], chart="./charts/snapshot")
+
+    assert command[3] == "./charts/snapshot"
+    assert "--version" not in command
+
+
+def test_the_install_records_its_chart(chart_env, monkeypatch) -> None:
+    monkeypatch.setattr(setup, "run", lambda *args, **kw: None)
+
+    setup.install_snapshot_chart(
+        kubeconfig=None, namespace="ns", release="snapshot", image_tag="t",
+        pvc_name="p", timeout="1m", chart="oci://r/snapshot", chart_version="2.0.0",
+    )
+
+    assert setup.installed_chart("ns", "snapshot") == ("oci://r/snapshot", "2.0.0")
+
+
+def test_a_write_to_the_agent_passes_path_and_text_as_arguments() -> None:
+    command = stores.write_command("/checkpoints/a b/.origin", "it's {}")
+
+    assert command[0:2] == ["/bin/sh", "-c"]
+    assert command[-2:] == ["/checkpoints/a b/.origin", "it's {}"]
+    assert "it's" not in command[2]
+
+
+def test_a_failed_write_raises(monkeypatch) -> None:
+    monkeypatch.setattr(stores.lifecycle, "checkpoint_agent_pod", lambda config, node: "agent")
+
+    def failing(*args, **kwargs):
+        raise k8s.ExecFailed("exited with 1")
+
+    monkeypatch.setattr(k8s, "exec_argv", failing)
+
+    with pytest.raises(k8s.ExecFailed):
+        stores.write_file(CONFIG, "node", "/checkpoints/.origin", "x")
+
+
+class FakeClaims:
+    def __init__(self, phases: list[str], mode: str | None = None) -> None:
+        self.phases = phases
+        self.mode = mode
+        self.reads = 0
+
+    def read_namespaced_persistent_volume_claim(self, name, namespace):
+        phase = self.phases[min(self.reads, len(self.phases) - 1)]
+        self.reads += 1
+        return SimpleNamespace(
+            spec=SimpleNamespace(storage_class_name="sc"), status=SimpleNamespace(phase=phase)
+        )
+
+    def read_storage_class(self, name):
+        return SimpleNamespace(volume_binding_mode=self.mode)
+
+
+def use_claims(monkeypatch, fake: FakeClaims) -> None:
+    monkeypatch.setattr(setup.client, "CoreV1Api", lambda: fake)
+    monkeypatch.setattr(setup.client, "StorageV1Api", lambda: fake)
+    monkeypatch.setattr(setup.time, "sleep", lambda seconds: None)
+
+
+def test_setup_waits_until_the_extra_claim_is_bound(monkeypatch) -> None:
+    fake = FakeClaims(["Pending", "Pending", "Bound"], mode="Immediate")
+    use_claims(monkeypatch, fake)
+
+    setup.wait_for_pvc_bound("ns", "extra", "sc")
+
+    assert fake.reads == 3
+
+
+def test_setup_names_the_claim_and_phase_when_it_stays_pending(monkeypatch) -> None:
+    use_claims(monkeypatch, FakeClaims(["Pending"], mode="Immediate"))
+
+    with pytest.raises(setup.SetupError, match=r"ns/extra is not bound.*phase=Pending"):
+        setup.wait_for_pvc_bound("ns", "extra", "sc", timeout_seconds=0)
+
+
+def test_setup_does_not_wait_for_a_claim_that_binds_with_its_first_pod(monkeypatch) -> None:
+    fake = FakeClaims(["Pending"], mode="WaitForFirstConsumer")
+    use_claims(monkeypatch, fake)
+
+    setup.wait_for_pvc_bound("ns", "extra", "sc", timeout_seconds=0)
+
+    assert fake.reads == 1
+
+
+def test_the_s3_job_takes_ports_apart_from_the_framework_job() -> None:
+    def base(workflow: str, job: str, step: str) -> str:
+        script = step_script(WORKFLOWS / workflow, job, step)
+        return re.search(r"port=\$\(\((\d+) \+", script).group(1)
+
+    s3 = base("e2e.yaml", "e2e-s3-stores", "Deploy the S3 store in the vCluster")
+    frameworks = base("e2e-frameworks.yaml", next(
+        name for name, job in yaml.safe_load((WORKFLOWS / "e2e-frameworks.yaml").read_text())["jobs"].items()
+        if any(step.get("name") == "Deploy the S3 store in the vCluster" for step in job["steps"])
+    ), "Deploy the S3 store in the vCluster")
+
+    assert s3 != frameworks

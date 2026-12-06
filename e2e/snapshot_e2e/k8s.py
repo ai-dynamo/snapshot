@@ -352,6 +352,50 @@ def exec_command(
     )
 
 
+class ExecFailed(RuntimeError):
+    """A command in a container ended with a non-zero status."""
+
+
+def exec_argv(
+    namespace: str,
+    pod: str,
+    argv: list[str],
+    *,
+    container: str | None = None,
+    timeout: int = 60,
+) -> str:
+    """Runs argv without a shell and raises ExecFailed on a non-zero exit status."""
+    channel = stream(
+        client.CoreV1Api().connect_get_namespaced_pod_exec,
+        pod,
+        namespace,
+        command=argv,
+        container=container,
+        stderr=True,
+        stdin=False,
+        stdout=True,
+        tty=False,
+        _preload_content=False,
+    )
+    output = ""
+    deadline = time.monotonic() + timeout
+    try:
+        while channel.is_open() and time.monotonic() < deadline:
+            channel.update(timeout=1)
+            if channel.peek_stdout():
+                output += channel.read_stdout()
+            if channel.peek_stderr():
+                output += channel.read_stderr()
+        if channel.is_open():
+            raise ExecFailed(f"{argv!r} in {namespace}/{pod} did not finish in {timeout}s")
+        status = channel.returncode
+    finally:
+        channel.close()
+    if status != 0:
+        raise ExecFailed(f"{argv!r} in {namespace}/{pod} exited with {status}: {output.strip()}")
+    return output
+
+
 PAYLOAD_MARKER = "e2e-payload-follows"
 
 

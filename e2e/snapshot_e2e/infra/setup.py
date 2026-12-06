@@ -48,6 +48,7 @@ DEFAULT_VCLUSTER_K8S_VERSION = "v1.32.13"
 DEFAULT_VCLUSTER_LOCAL_PORT = 8443
 DEFAULT_HELM_TIMEOUT = "6m"
 DEFAULT_CHART = "./charts/snapshot"
+CHART_RECORD_NAME = "snapshot-e2e-chart-{release}-{namespace}.json"
 DEFAULT_READY_TIMEOUT_SECONDS = 900
 PROGRESS_INTERVAL_SECONDS = 30
 
@@ -403,6 +404,7 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
             storage_class=args.storage_class,
             access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
         )
+        wait_for_pvc_bound(args.test_namespace, args.extra_pvc_name, args.storage_class)
         # First, so the user's overrides still win.
         helm_overrides[:0] = multi_store_overrides(args.extra_pvc_name)
     install_snapshot_chart(
@@ -1241,6 +1243,40 @@ def ensure_checkpoint_pvc(
         log(f"PVC {namespace}/{name} already exists: {detail}")
 
 
+def wait_for_pvc_bound(
+    namespace: str,
+    name: str,
+    storage_class: str,
+    *,
+    timeout_seconds: int = 120,
+    interval_seconds: float = 2,
+) -> None:
+    """The chart render needs a bound claim, so setup waits for the phase Bound."""
+    api = client.CoreV1Api()
+    pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
+    class_name = pvc.spec.storage_class_name or storage_class
+    if class_name:
+        try:
+            mode = client.StorageV1Api().read_storage_class(class_name).volume_binding_mode
+        except ApiException as exc:
+            if exc.status != 404:
+                raise SetupError(f"failed to read storage class {class_name}: {exc}") from exc
+            mode = None
+        # A claim of such a class binds only when a pod uses it.
+        if mode == "WaitForFirstConsumer":
+            log(f"PVC {namespace}/{name} binds with its first pod; not waiting")
+            return
+    deadline = time.monotonic() + timeout_seconds
+    while pvc.status.phase != "Bound":
+        if time.monotonic() >= deadline:
+            raise SetupError(
+                f"PVC {namespace}/{name} is not bound after {timeout_seconds}s: "
+                f"phase={pvc.status.phase}"
+            )
+        time.sleep(interval_seconds)
+        pvc = api.read_namespaced_persistent_volume_claim(name, namespace)
+
+
 def parse_helm_overrides(
     values: Sequence[str] | None, env_value: str | None = None
 ) -> list[str]:
@@ -1352,6 +1388,30 @@ def install_snapshot_chart(
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
     run(command, env=env)
+    record_installed_chart(namespace, release, chart, chart_version)
+
+
+def chart_record_path(namespace: str, release: str) -> Path:
+    return Path(tempfile.gettempdir()) / CHART_RECORD_NAME.format(
+        release=release, namespace=namespace
+    )
+
+
+def record_installed_chart(
+    namespace: str, release: str, chart: str, chart_version: str | None
+) -> None:
+    """Keeps the chart of the release, so later value changes upgrade from it."""
+    chart_record_path(namespace, release).write_text(
+        json.dumps({"chart": chart, "version": chart_version}), encoding="utf-8"
+    )
+
+
+def installed_chart(namespace: str, release: str) -> tuple[str, str | None] | None:
+    try:
+        record = json.loads(chart_record_path(namespace, release).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return record["chart"], record.get("version")
 
 
 def uninstall_snapshot_chart(

@@ -441,9 +441,14 @@ def wait_for_agents(ctx: UpgradeContext) -> None:
     )
 
 
+def set_store_values(ctx: UpgradeContext) -> None:
+    """Upgrades from the chart under test, whatever the environment names."""
+    stores.helm_set_values(ctx.config, STORE_VALUES, chart=str(configs.CHART_DIR))
+
+
 def enable_store_binding(ctx: UpgradeContext) -> None:
     """Turns on store binding and artifact addressing, once the new components run."""
-    stores.helm_set_values(ctx.config, STORE_VALUES)
+    set_store_values(ctx)
     stores.wait_for_operator_rollout(ctx.config)
     wait_for_agents(ctx)
 
@@ -602,6 +607,29 @@ class NamedStoreAfterUpgrade(UpgradeScenario):
         remove_named_store(ctx, state)
 
 
+def wait_for_refusal(
+    ctx: UpgradeContext, snapshot_name: str, store: str, *, seconds: int = OLD_AGENT_WAIT_SECONDS, poll: int = 5
+) -> str:
+    """The Failed reason of the PodSnapshot; fails when the deadline passes without one."""
+    namespace = ctx.config.namespace
+    api = client.CustomObjectsApi()
+    deadline = time.monotonic() + seconds
+    while True:
+        snapshot = lifecycle.get_custom_object(api, namespace, snapshot_name, lifecycle.PODSNAPSHOTS)
+        ready = lifecycle.condition(snapshot, "Ready")
+        assert not (ready and ready.get("status") == "True"), (
+            f"the agent of {ctx.settings.from_tag} took a checkpoint for store {store}"
+        )
+        failed = lifecycle.condition(snapshot, "Failed")
+        if failed and failed.get("status") == "True":
+            return failed.get("reason") or ""
+        assert time.monotonic() < deadline, (
+            f"the agent of {ctx.settings.from_tag} did not refuse the checkpoint for store {store} "
+            f"within {seconds}s"
+        )
+        time.sleep(poll)
+
+
 @dataclass(frozen=True)
 class OldAgentFailsClosedOnAStore(UpgradeScenario):
     """An agent held back refuses a checkpoint for a store; after it rolls, a new attempt works."""
@@ -616,34 +644,19 @@ class OldAgentFailsClosedOnAStore(UpgradeScenario):
     def post_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
         namespace = ctx.config.namespace
         run = state.run
-        stores.helm_set_values(ctx.config, STORE_VALUES)
+        set_store_values(ctx)
         stores.wait_for_operator_rollout(ctx.config)
         create_named_store(ctx, state)
         name = state.extra["store"]
 
         node, _ = checkpoint_to_store(ctx, run, name)
-        api = client.CustomObjectsApi()
-
-        def outcome() -> str | None:
-            snapshot = lifecycle.get_custom_object(api, namespace, run.snapshot_name, lifecycle.PODSNAPSHOTS)
-            ready = lifecycle.condition(snapshot, "Ready")
-            assert not (ready and ready.get("status") == "True"), (
-                f"the agent of {ctx.settings.from_tag} took a checkpoint for store {name}"
-            )
-            failed = lifecycle.condition(snapshot, "Failed")
-            return failed.get("reason") if failed and failed.get("status") == "True" else None
-
-        deadline = time.monotonic() + OLD_AGENT_WAIT_SECONDS
-        reason = None
-        while time.monotonic() < deadline and reason is None:
-            reason = outcome()
-            time.sleep(5)
+        reason = wait_for_refusal(ctx, run.snapshot_name, name)
         print(f"the held-back agent left the PodSnapshot with Failed reason {reason!r}", flush=True)
         content_uid = lifecycle.bound_content_uid(ctx.config, run.snapshot_name)
-        if content_uid:
-            assert not lifecycle.artifact_root_exists(ctx.config, node, content_uid), (
-                "the old agent wrote the checkpoint of a named store into the default store"
-            )
+        assert content_uid, f"the PodSnapshot {run.snapshot_name} has no bound content after the refusal"
+        assert not lifecycle.artifact_root_exists(ctx.config, node, content_uid), (
+            "the old agent wrote the checkpoint of a named store into the default store"
+        )
 
         # A new attempt after the node runs the new agent.
         lifecycle.delete_podsnapshot(namespace, run.snapshot_name)
@@ -693,5 +706,6 @@ def by_name(name: str) -> UpgradeScenario:
 
 def selected(settings: UpgradeSettings) -> list[UpgradeScenario]:
     if settings.scenarios:
-        return [by_name(name) for name in settings.scenarios]
+        chosen = {by_name(name).name for name in settings.scenarios}
+        return [scenario for scenario in SCENARIOS if scenario.name in chosen]
     return [scenario for scenario in SCENARIOS if settings.profile in scenario.profiles]

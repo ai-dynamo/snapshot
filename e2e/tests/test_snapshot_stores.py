@@ -14,6 +14,7 @@ by side. The tests that change chart values or wait for the sweep are
 from __future__ import annotations
 
 import json
+import os
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -107,6 +108,8 @@ class StoreScope:
             bucket=base["bucket"],
             prefix="/".join(part for part in (base.get("prefix", ""), name) if part),
             secret=secret or reference.get("name"),
+            # A Secret of the caller's own keeps the default key.
+            secret_key=None if secret else reference.get("key"),
             addressing=addressing or base.get("addressing", "path"),
             ca_bundle_config_map=ca_bundle_config_map,
         )
@@ -594,6 +597,11 @@ def test_an_agent_rollout_stops_at_the_first_pod_when_a_listed_claim_cannot_moun
     run: snap.TestRun,
     scope: StoreScope,
 ) -> None:
+    if os.environ.get("SNAPSHOT_E2E_MODE") == "vcluster":
+        pytest.skip(
+            "the vCluster syncs tenant volumes to the host only with a model cache, "
+            "so the claim of this test cannot fail to mount"
+        )
     bad = f"{run.suffix}-bad"[:63]
     listed = f"storage.pvc.claimNames={{{config.extra_pvc_name}}}"
     changed = False

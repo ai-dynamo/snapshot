@@ -64,6 +64,7 @@ def s3_store(
     bucket: str,
     prefix: str = "",
     secret: str | None = None,
+    secret_key: str | None = None,
     addressing: str = "path",
     ca_bundle_config_map: str | None = None,
     reclaim_policy: str | None = None,
@@ -79,6 +80,8 @@ def s3_store(
         s3["prefix"] = prefix
     if secret:
         s3["credentialsSecretRef"] = {"name": secret}
+        if secret_key:
+            s3["credentialsSecretRef"]["key"] = secret_key
     if ca_bundle_config_map:
         s3["caBundleConfigMapRef"] = {"name": ca_bundle_config_map}
     spec: dict[str, Any] = {"s3": s3}
@@ -266,12 +269,18 @@ def read_file(config: k8s.E2EConfig, node: str, path: str) -> str:
     return agent_exec(config, node, f"cat {shlex.quote(path)}")
 
 
+def write_command(path: str, text: str) -> list[str]:
+    script = 'mkdir -p "$(dirname "$1")" && printf "%s" "$2" > "$1"'
+    return ["/bin/sh", "-c", script, "write", path, text]
+
+
 def write_file(config: k8s.E2EConfig, node: str, path: str, text: str) -> None:
-    directory = os.path.dirname(path)
-    agent_exec(
-        config,
-        node,
-        f"mkdir -p {shlex.quote(directory)} && printf '%s' {shlex.quote(text)} > {shlex.quote(path)}",
+    """Writes the file and raises when the command exits with a failure."""
+    k8s.exec_argv(
+        config.namespace,
+        lifecycle.checkpoint_agent_pod(config, node),
+        write_command(path, text),
+        container=lifecycle.AGENT_CONTAINER,
     )
 
 
@@ -305,24 +314,50 @@ def agent_nodes(config: k8s.E2EConfig) -> list[str]:
     return sorted({pod.spec.node_name for pod in pods if pod.spec.node_name})
 
 
-def helm_set_values(config: k8s.E2EConfig, assignments: list[str]) -> None:
-    """Changes chart values of the installed release and keeps all others."""
+def helm_set_values_command(
+    config: k8s.E2EConfig,
+    assignments: list[str],
+    *,
+    chart: str | None = None,
+    chart_version: str | None = None,
+) -> list[str]:
+    """The upgrade command: the given chart, else the chart that setup installed."""
+    if chart is None:
+        recorded = setup.installed_chart(config.namespace, config.release)
+        if recorded:
+            chart, chart_version = recorded
+        else:
+            chart = os.environ.get("SNAPSHOT_E2E_CHART_REF") or setup.DEFAULT_CHART
+            chart_version = os.environ.get("SNAPSHOT_E2E_CHART_VERSION") or None
     command = [
         "helm",
         "upgrade",
         config.release,
-        os.environ.get("SNAPSHOT_E2E_CHART_REF") or setup.DEFAULT_CHART,
+        chart,
         "--namespace",
         config.namespace,
         "--reuse-values",
         "--timeout",
         os.environ.get("SNAPSHOT_E2E_HELM_TIMEOUT", setup.DEFAULT_HELM_TIMEOUT),
     ]
-    version = os.environ.get("SNAPSHOT_E2E_CHART_VERSION")
-    if version:
-        command += ["--version", version]
+    if chart_version:
+        command += ["--version", chart_version]
     for assignment in assignments:
         command += ["--set", assignment]
+    return command
+
+
+def helm_set_values(
+    config: k8s.E2EConfig,
+    assignments: list[str],
+    *,
+    chart: str | None = None,
+    chart_version: str | None = None,
+) -> None:
+    """Changes chart values of the installed release and keeps all others."""
+    command = helm_set_values_command(
+        config, assignments, chart=chart, chart_version=chart_version
+    )
     env = os.environ.copy()
     if config.kubeconfig:
         env["KUBECONFIG"] = config.kubeconfig

@@ -101,6 +101,19 @@ def test_explicit_scenarios_override_the_profile(env: pytest.MonkeyPatch) -> Non
     assert [s.name for s in scenarios.selected(UpgradeSettings.from_env())] == ["delete-pre-upgrade-snapshot"]
 
 
+def test_explicit_scenarios_run_in_the_scenario_order(env: pytest.MonkeyPatch) -> None:
+    env.setenv(
+        "SNAPSHOT_E2E_UPGRADE_SCENARIOS",
+        "named-store-after-upgrade,default-store-after-upgrade,delete-pre-upgrade-snapshot",
+    )
+
+    assert [s.name for s in scenarios.selected(UpgradeSettings.from_env())] == [
+        "delete-pre-upgrade-snapshot",
+        "default-store-after-upgrade",
+        "named-store-after-upgrade",
+    ]
+
+
 def test_unknown_scenario_is_rejected(env: pytest.MonkeyPatch) -> None:
     env.setenv("SNAPSHOT_E2E_UPGRADE_SCENARIOS", "restore-everything")
 
@@ -544,3 +557,63 @@ def test_operator_args_are_the_manager_containers() -> None:
         assert checks.operator_args(ctx) == ["--default-snapshot-store=default"]
     finally:
         monkeypatch.undo()
+
+
+def test_the_store_upgrades_use_the_chart_of_the_checkout(env: pytest.MonkeyPatch) -> None:
+    env.setenv("SNAPSHOT_E2E_CHART_REF", "oci://published/chart")
+    env.setenv("SNAPSHOT_E2E_CHART_VERSION", "0.1.0")
+    commands = []
+    env.setattr(scenarios.stores.setup, "run", lambda command, **kwargs: commands.append(command))
+
+    scenarios.set_store_values(settings_for(env, "full"))
+
+    assert commands[0][3] == str(configs.CHART_DIR)
+    assert "--version" not in commands[0]
+
+
+def refusal_context(env: pytest.MonkeyPatch, snapshots: list[dict]) -> UpgradeContext:
+    ctx = settings_for(env, "operator-first")
+    env.setattr(scenarios.client, "CustomObjectsApi", lambda: None)
+    env.setattr(scenarios.time, "sleep", lambda seconds: None)
+    clock = iter(range(0, 1000, 10))
+    env.setattr(scenarios.time, "monotonic", lambda: next(clock))
+    env.setattr(
+        scenarios.lifecycle,
+        "get_custom_object",
+        lambda *args: snapshots.pop(0) if len(snapshots) > 1 else snapshots[0],
+    )
+    return ctx
+
+
+def snapshot_with(*conditions: tuple[str, str, str]) -> dict:
+    return {
+        "status": {
+            "conditions": [{"type": t, "status": s, "reason": r} for t, s, r in conditions]
+        }
+    }
+
+
+def test_the_old_agent_scenario_returns_the_refusal(env: pytest.MonkeyPatch) -> None:
+    ctx = refusal_context(
+        env, [snapshot_with(), snapshot_with(("Failed", "True", "StoreUnsupported"))]
+    )
+
+    assert scenarios.wait_for_refusal(ctx, "snap", "store", seconds=100) == "StoreUnsupported"
+
+
+def test_the_old_agent_scenario_fails_when_the_request_stays_pending(
+    env: pytest.MonkeyPatch,
+) -> None:
+    ctx = refusal_context(env, [snapshot_with()])
+
+    with pytest.raises(AssertionError, match="did not refuse"):
+        scenarios.wait_for_refusal(ctx, "snap", "store", seconds=50)
+
+
+def test_the_old_agent_scenario_fails_when_the_checkpoint_succeeds(
+    env: pytest.MonkeyPatch,
+) -> None:
+    ctx = refusal_context(env, [snapshot_with(("Ready", "True", "Done"))])
+
+    with pytest.raises(AssertionError, match="took a checkpoint"):
+        scenarios.wait_for_refusal(ctx, "snap", "store", seconds=50)

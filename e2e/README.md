@@ -208,7 +208,12 @@ values with `helm upgrade --reuse-values` (the default store, binding off, an
 agent rollout) or wait for the operator's sweep are `serial`. The default store
 is `default`; set `SNAPSHOT_E2E_DEFAULT_STORE_NAME` when the install names it
 differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
-chart that those upgrades use, the same as for the installer.
+chart that those upgrades use, the same as for the installer. When the installer
+ran with `--chart-ref`, the upgrades use that chart.
+
+The test of an agent rollout that stops at an unmountable claim skips in vCluster
+mode. The vCluster syncs tenant volumes to the host only when a model cache is
+set, so the claim of the test cannot fail to mount there. It runs in the CPU job.
 
 The E2E install sets `operator.artifactCleanup.scanInterval=5s`. A content
 deletion removes the recorded artifacts and leaves the rest of the directory to
