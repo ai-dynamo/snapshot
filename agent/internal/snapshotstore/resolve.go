@@ -13,12 +13,13 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/util/wait"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // ReasonStoreUnavailable is recorded when the store of a bound snapshot cannot
 // be used on this node.
-const ReasonStoreUnavailable = "StoreUnavailable"
+const ReasonStoreUnavailable = podcontract.RestoreReasonStoreUnavailable
 
 // reasonDuplicateStore is the Ready reason of a store whose location belongs
 // to an earlier store.

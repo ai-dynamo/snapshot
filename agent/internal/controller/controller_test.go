@@ -642,6 +642,7 @@ func TestIsRestoreTerminalRequiresKnownTerminalOutcome(t *testing.T) {
 		{name: "partially succeeded", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonPartiallySucceeded, want: true},
 		{name: "in progress", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonInProgress},
 		{name: "incompatible", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonIncompatible, want: true},
+		{name: "store unavailable", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonStoreUnavailable, want: true},
 		{name: "unknown status", status: corev1.ConditionUnknown, reason: podcontract.RestoreReasonSucceeded},
 	}
 

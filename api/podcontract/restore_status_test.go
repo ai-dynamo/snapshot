@@ -51,6 +51,11 @@ func TestClassifyRestoreOutcome(t *testing.T) {
 			want:       RestoreOutcomeFailed,
 		},
 		{
+			name:       "store unavailable",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonStoreUnavailable)},
+			want:       RestoreOutcomeFailed,
+		},
+		{
 			name:       "unrecognized terminal reason",
 			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, "FutureTerminalReason")},
 			want:       RestoreOutcomeUnknown,
