@@ -16,6 +16,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -24,6 +25,11 @@ import (
 // stopped before it finished. The restore stays in progress, so the next
 // agent resumes the action from restore-complete; it is not an outcome.
 var errRestoreInterrupted = errors.New("the agent stopped before the post-restore action finished")
+
+// errContainerReplaced is a destination that started another container while
+// its post-restore action was retried. The destination fails, and the next
+// run restores the new container.
+var errContainerReplaced = errors.New("the destination runs another container")
 
 // postRestoreHandler is one kind of lifecycle.postRestore action. The
 // lifecyclehooks package implements it: a file action and an HTTP action. A
@@ -105,7 +111,18 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 	}
 	target := op.postRestoreTarget()
 	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
-		func(ctx context.Context) error { return op.postRestore.Notify(ctx, target) })
+		op.containerReplaced, func(ctx context.Context) error { return op.postRestore.Notify(ctx, target) })
+}
+
+// containerReplaced reports whether the cached Pod status shows the
+// destination running a container other than the one this restore ran in.
+func (op *restoreOperation) containerReplaced() bool {
+	pod, err := op.controller.restorePodLister.Pods(op.pod.Namespace).Get(op.pod.Name)
+	if err != nil || pod.UID != op.pod.UID {
+		return false
+	}
+	running := restoreContainerIDFromStatus(pod, op.destination)
+	return running != "" && running != snapshotruntime.StripCRIScheme(op.containerID)
 }
 
 func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget {
@@ -117,14 +134,16 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 	}
 }
 
-// retryNotify runs notifyFn every period until it succeeds, or until waitFn
-// fails because ctx ended. Every failure is retried: a 404 or a missing
-// directory may be an application that is still starting.
+// retryNotify runs notifyFn every period until it succeeds, until replacedFn
+// reports that the destination runs another container, or until waitFn fails
+// because ctx ended. Every failure is retried: a 404 or a missing directory may
+// be an application that is still starting.
 func retryNotify(
 	ctx context.Context,
 	log logr.Logger,
 	period time.Duration,
 	waitFn func(context.Context, time.Duration) error,
+	replacedFn func() bool,
 	notifyFn func(context.Context) error,
 ) error {
 	for n := 1; ; n++ {
@@ -132,6 +151,10 @@ func retryNotify(
 		if err == nil {
 			log.Info("Post-restore action succeeded", "attempts", n)
 			return nil
+		}
+		if replacedFn() {
+			return postRestoreStepError(executor.StepPostRestore,
+				fmt.Errorf("%w after %d attempt(s); last error: %w", errContainerReplaced, n, err))
 		}
 		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
 		if waitErr := waitFn(ctx, period); waitErr != nil {
@@ -145,11 +168,15 @@ func retryNotify(
 // unless ctx ended: the agent is shutting down, and writing restore-failed or
 // killing the container would keep the next agent from resuming the action.
 // The restore deadline is a context of its own under ctx, so a missed
-// deadline still fails the restore.
+// deadline still fails the restore. A replaced container is gone, so there is
+// nothing to write restore-failed into or kill.
 func (op *restoreOperation) failPostRestore(ctx context.Context, err error) error {
 	if ctx.Err() != nil {
 		op.log.Info("Agent stopping; the next agent resumes the post-restore action", "error", err.Error())
 		return errRestoreInterrupted
+	}
+	if errors.Is(err, errContainerReplaced) {
+		return err
 	}
 	return op.failRestore(ctx, err)
 }

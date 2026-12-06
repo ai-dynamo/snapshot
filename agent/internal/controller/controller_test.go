@@ -157,9 +157,11 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		clientBuilder = clientBuilder.WithRuntimeObjects(object)
 	}
 	coreObjects := []runtime.Object{}
+	podIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	if pod != nil {
 		coreObjects = append(coreObjects, pod)
 		clientBuilder = clientBuilder.WithRuntimeObjects(pod)
+		require.NoError(t, podIndexer.Add(pod))
 	}
 	clientBuilder = clientBuilder.WithStatusSubresource(&corev1.Pod{})
 	w := &NodeController{
@@ -169,6 +171,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		},
 		clientset:             fake.NewClientset(coreObjects...),
 		client:                clientBuilder.Build(),
+		restorePodLister:      corev1listers.NewPodLister(podIndexer),
 		runtime:               &fakeRuntime{},
 		injector:              noopInjector{},
 		restoreFn:             executor.Restore,
