@@ -169,42 +169,6 @@ func TestColdStartTargetNeedsARunningRestoreProxy(t *testing.T) {
 	}
 }
 
-func TestWriteColdStartWritesAnEmptyFileToTheProxy(t *testing.T) {
-	var gotPID int
-	var gotName string
-	var gotContents []byte
-	calls := 0
-	w := makeTestController(t, nil)
-	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
-		calls++
-		gotPID, gotName, gotContents = pid, name, contents
-		return nil
-	}
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not write through the node's Pod directory")
-		return nil
-	}
-
-	require.NoError(t, w.writeColdStart(4242))
-
-	assert.Equal(t, 1, calls)
-	assert.Equal(t, 4242, gotPID)
-	assert.Equal(t, podcontract.ColdStartFile, gotName)
-	assert.Empty(t, gotContents)
-}
-
-func TestWriteColdStartReturnsTheWriteError(t *testing.T) {
-	writeErr := errors.New("write control file: no space left on device")
-	w := makeTestController(t, nil)
-	w.writeControlSentinelFn = func(int, string, []byte) error { return writeErr }
-	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
-		t.Error("a cold start must not fall back to the node's Pod directory")
-		return nil
-	}
-
-	assert.ErrorIs(t, w.writeColdStart(4242), writeErr)
-}
-
 func TestColdStartableAgreesWithWhatTheFailureChanged(t *testing.T) {
 	cleanupFailed := errors.New("abort PageBroker restore: unavailable")
 	for _, changed := range []bool{false, true} {
@@ -240,22 +204,22 @@ func TestNewColdStartState(t *testing.T) {
 	cleanupFailed := &executor.RestoreFailure{Step: executor.StepPrepareRestore, Cause: errors.New("prepare failed"), Cleanup: errors.New("abort: unavailable")}
 	untouched := &executor.RestoreFailure{Step: executor.StepReadManifest, Cause: errors.New("checkpoint is damaged"), NonRetryable: true}
 	cases := []struct {
-		name          string
-		policy        podcontract.RestoreFailurePolicy
-		restoreErr    error
-		runtime       *fakeRuntime
-		proxyErr      error
-		wantFailure   *executor.RestoreFailure // the state keeps this very failure
-		wantPID       int
-		wantWhyNot    string // empty when the cold start is possible
-		wantProxyCall bool
+		name              string
+		policy            podcontract.RestoreFailurePolicy
+		restoreErr        error
+		runtime           *fakeRuntime
+		proxyErr          error
+		wantFailure       *executor.RestoreFailure // the state keeps this very failure
+		wantPID           int
+		wantBlockedReason string // empty when the cold start is possible
+		wantProxyCall     bool
 	}{
 		{
-			name:       "policy fail: nothing else is looked at",
-			policy:     podcontract.RestoreFailurePolicyFail,
-			restoreErr: untouched,
-			runtime:    &fakeRuntime{resolveContainerPID: 4242},
-			wantWhyNot: "the Pod did not ask for a cold start",
+			name:              "policy fail: nothing else is looked at",
+			policy:            podcontract.RestoreFailurePolicyFail,
+			restoreErr:        untouched,
+			runtime:           &fakeRuntime{resolveContainerPID: 4242},
+			wantBlockedReason: "the Pod did not ask for a cold start",
 		},
 		{
 			name:          "cold-start, untouched container, proxy is PID 1: possible",
@@ -284,38 +248,38 @@ func TestNewColdStartState(t *testing.T) {
 			wantProxyCall: true,
 		},
 		{
-			name:        "cold-start, changed container: the proxy is not looked for",
-			policy:      podcontract.RestoreFailurePolicyColdStart,
-			restoreErr:  changed,
-			runtime:     &fakeRuntime{resolveContainerPID: 4242},
-			wantFailure: changed,
-			wantWhyNot:  "the restore changed the container while mounting agent bundle into placeholder",
+			name:              "cold-start, changed container: the proxy is not looked for",
+			policy:            podcontract.RestoreFailurePolicyColdStart,
+			restoreErr:        changed,
+			runtime:           &fakeRuntime{resolveContainerPID: 4242},
+			wantFailure:       changed,
+			wantBlockedReason: "the restore changed the container while mounting agent bundle into placeholder",
 		},
 		{
-			name:        "cold-start, cleanup failed: the proxy is not looked for",
-			policy:      podcontract.RestoreFailurePolicyColdStart,
-			restoreErr:  cleanupFailed,
-			runtime:     &fakeRuntime{resolveContainerPID: 4242},
-			wantFailure: cleanupFailed,
-			wantWhyNot:  "the restore left something it could not undo while preparing PageBroker restore: abort: unavailable",
+			name:              "cold-start, cleanup failed: the proxy is not looked for",
+			policy:            podcontract.RestoreFailurePolicyColdStart,
+			restoreErr:        cleanupFailed,
+			runtime:           &fakeRuntime{resolveContainerPID: 4242},
+			wantFailure:       cleanupFailed,
+			wantBlockedReason: "the restore left something it could not undo: abort: unavailable",
 		},
 		{
-			name:          "cold-start, PID 1 is not the proxy",
-			policy:        podcontract.RestoreFailurePolicyColdStart,
-			restoreErr:    untouched,
-			runtime:       &fakeRuntime{resolveContainerPID: 4242},
-			proxyErr:      errors.New("the container's PID 1 is \"sleep infinity\""),
-			wantFailure:   untouched,
-			wantWhyNot:    "the restore proxy is not available: the container's PID 1 is \"sleep infinity\"",
-			wantProxyCall: true,
+			name:              "cold-start, PID 1 is not the proxy",
+			policy:            podcontract.RestoreFailurePolicyColdStart,
+			restoreErr:        untouched,
+			runtime:           &fakeRuntime{resolveContainerPID: 4242},
+			proxyErr:          errors.New("the container's PID 1 is \"sleep infinity\""),
+			wantFailure:       untouched,
+			wantBlockedReason: "the restore proxy is not available: the container's PID 1 is \"sleep infinity\"",
+			wantProxyCall:     true,
 		},
 		{
-			name:        "cold-start, the container does not run",
-			policy:      podcontract.RestoreFailurePolicyColdStart,
-			restoreErr:  untouched,
-			runtime:     &fakeRuntime{},
-			wantFailure: untouched,
-			wantWhyNot:  "the restore proxy is not available: find the PID 1 of container c1",
+			name:              "cold-start, the container does not run",
+			policy:            podcontract.RestoreFailurePolicyColdStart,
+			restoreErr:        untouched,
+			runtime:           &fakeRuntime{},
+			wantFailure:       untouched,
+			wantBlockedReason: "the restore proxy is not available: find the PID 1 of container c1",
 		},
 	}
 	for _, tc := range cases {
@@ -332,11 +296,11 @@ func TestNewColdStartState(t *testing.T) {
 				assert.Same(t, tc.wantFailure, got.failure, "the state keeps the failure and does not copy it")
 			}
 			assert.Equal(t, tc.wantPID, got.proxyPID)
-			assert.Equal(t, tc.wantWhyNot == "", got.possible())
-			if tc.wantWhyNot == "" {
-				assert.Empty(t, got.whyNot())
+			assert.Equal(t, tc.wantBlockedReason == "", got.canColdStart())
+			if tc.wantBlockedReason == "" {
+				assert.Empty(t, got.blockedReason())
 			} else {
-				assert.Contains(t, got.whyNot(), tc.wantWhyNot)
+				assert.Contains(t, got.blockedReason(), tc.wantBlockedReason)
 			}
 			assert.Equal(t, tc.wantProxyCall, *proxyCalls > 0, "the proxy check runs only for a container that passed the gate")
 		})
@@ -356,13 +320,13 @@ func TestNewColdStartState(t *testing.T) {
 func TestColdStartStateNeedsEveryPart(t *testing.T) {
 	untouched := &executor.RestoreFailure{Step: executor.StepReadManifest}
 	full := coldStartState{optedIn: true, failure: untouched, proxyPID: 4242}
-	require.True(t, full.possible())
-	require.Empty(t, full.whyNot())
+	require.True(t, full.canColdStart())
+	require.Empty(t, full.blockedReason())
 
 	cases := []struct {
-		name       string
-		change     func(coldStartState) coldStartState
-		wantWhyNot string
+		name              string
+		change            func(coldStartState) coldStartState
+		wantBlockedReason string
 	}{
 		{"the Pod did not ask", func(p coldStartState) coldStartState { p.optedIn = false; return p }, "the Pod did not ask for a cold start"},
 		{"no failure", func(p coldStartState) coldStartState { p.failure = nil; return p }, "the restore failure is not known"},
@@ -380,150 +344,8 @@ func TestColdStartStateNeedsEveryPart(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			state := tc.change(full)
-			assert.False(t, state.possible())
-			assert.Equal(t, tc.wantWhyNot, state.whyNot())
-		})
-	}
-}
-
-func TestNewPodColdStartState(t *testing.T) {
-	untouched := &executor.RestoreFailure{Step: executor.StepReadManifest}
-	possible := coldStartState{optedIn: true, failure: untouched, proxyPID: 100}
-	changed := coldStartState{
-		optedIn: true,
-		failure: &executor.RestoreFailure{Step: executor.StepMountBundle, ContainerChanged: true},
-	}
-	const changedText = "the restore changed the container while mounting agent bundle into placeholder"
-	noProxy := coldStartState{optedIn: true, failure: untouched, proxyErr: errors.New("no proxy")}
-	const noProxyText = "the restore proxy is not available: no proxy"
-	notOptedIn := coldStartState{optedIn: false}
-	const partialText = "some destination containers restored, and a Pod does not cold start only the others"
-
-	result := func(destination string, state restoreResultState) restoreResult {
-		return restoreResult{destination: destination, state: state}
-	}
-	cases := []struct {
-		name         string
-		results      []restoreResult
-		states       map[string]coldStartState
-		wantOptedIn  bool
-		wantPartial  bool
-		wantBlocked  []string // destinations, in order
-		wantPossible bool
-		wantWhyNot   string
-	}{
-		{
-			name:    "every container restored: nothing to decide",
-			results: []restoreResult{result("main", restoreResultSucceeded)},
-		},
-		{
-			name:    "a container is still pending: nothing to decide yet",
-			results: []restoreResult{result("main", restoreResultFailed), result("side", restoreResultPending)},
-			states:  map[string]coldStartState{"main": possible},
-		},
-		{
-			name:        "the Pod did not ask for a cold start: silent",
-			results:     []restoreResult{result("main", restoreResultFailed)},
-			states:      map[string]coldStartState{"main": notOptedIn},
-			wantBlocked: []string{"main"},
-		},
-		{
-			name:        "no state for any container: counts as not asked, silent",
-			results:     []restoreResult{result("main", restoreResultFailed)},
-			wantBlocked: []string{"main"},
-		},
-		{
-			name:         "one container failed and can cold start",
-			results:      []restoreResult{result("main", restoreResultFailed)},
-			states:       map[string]coldStartState{"main": possible},
-			wantOptedIn:  true,
-			wantPossible: true,
-		},
-		{
-			name:         "one container was refused as incompatible and can cold start",
-			results:      []restoreResult{result("main", restoreResultIncompatible)},
-			states:       map[string]coldStartState{"main": possible},
-			wantOptedIn:  true,
-			wantPossible: true,
-		},
-		{
-			name:         "two containers did not restore and both can cold start",
-			results:      []restoreResult{result("main", restoreResultFailed), result("side", restoreResultIncompatible)},
-			states:       map[string]coldStartState{"main": possible, "side": possible},
-			wantOptedIn:  true,
-			wantPossible: true,
-		},
-		{
-			name:        "one container cannot: its reason has no container name",
-			results:     []restoreResult{result("main", restoreResultFailed)},
-			states:      map[string]coldStartState{"main": changed},
-			wantOptedIn: true,
-			wantBlocked: []string{"main"},
-			wantWhyNot:  changedText,
-		},
-		{
-			name:        "two containers, one cannot: only that one is named",
-			results:     []restoreResult{result("main", restoreResultFailed), result("side", restoreResultFailed)},
-			states:      map[string]coldStartState{"main": possible, "side": changed},
-			wantOptedIn: true,
-			wantBlocked: []string{"side"},
-			wantWhyNot:  "side: " + changedText,
-		},
-		{
-			name:        "two containers, both cannot: both are named, in order",
-			results:     []restoreResult{result("main", restoreResultFailed), result("side", restoreResultFailed)},
-			states:      map[string]coldStartState{"main": noProxy, "side": changed},
-			wantOptedIn: true,
-			wantBlocked: []string{"main", "side"},
-			wantWhyNot:  "main: " + noProxyText + "; side: " + changedText,
-		},
-		{
-			name:        "one restored, one failed and can cold start: a partial success is not cold started",
-			results:     []restoreResult{result("main", restoreResultSucceeded), result("side", restoreResultFailed)},
-			states:      map[string]coldStartState{"side": possible},
-			wantOptedIn: true,
-			wantPartial: true,
-			wantWhyNot:  partialText,
-		},
-		{
-			name:        "one restored, one failed and cannot: the partial success comes first",
-			results:     []restoreResult{result("main", restoreResultSucceeded), result("side", restoreResultFailed)},
-			states:      map[string]coldStartState{"side": changed},
-			wantOptedIn: true,
-			wantPartial: true,
-			wantBlocked: []string{"side"},
-			wantWhyNot:  partialText + "; side: " + changedText,
-		},
-		{
-			name:        "a container with no state cannot cold start",
-			results:     []restoreResult{result("main", restoreResultFailed), result("side", restoreResultFailed)},
-			states:      map[string]coldStartState{"main": possible},
-			wantOptedIn: true,
-			wantBlocked: []string{"side"},
-			wantWhyNot:  "side: the restore failure is not known",
-		},
-		{
-			name:        "one container asked and the other did not: the other is named",
-			results:     []restoreResult{result("main", restoreResultFailed), result("side", restoreResultFailed)},
-			states:      map[string]coldStartState{"main": possible, "side": notOptedIn},
-			wantOptedIn: true,
-			wantBlocked: []string{"side"},
-			wantWhyNot:  "side: the Pod did not ask for a cold start",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got := newPodColdStartState(tc.results, tc.states)
-
-			assert.Equal(t, tc.wantOptedIn, got.optedIn)
-			assert.Equal(t, tc.wantPartial, got.partial)
-			var blocked []string
-			for _, b := range got.blocked {
-				blocked = append(blocked, b.destination)
-			}
-			assert.Equal(t, tc.wantBlocked, blocked)
-			assert.Equal(t, tc.wantPossible, got.possible())
-			assert.Equal(t, tc.wantWhyNot, got.whyNot())
+			assert.False(t, state.canColdStart())
+			assert.Equal(t, tc.wantBlockedReason, state.blockedReason())
 		})
 	}
 }

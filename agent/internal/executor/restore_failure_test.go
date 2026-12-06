@@ -287,13 +287,8 @@ func TestRestoreFailureChanges(t *testing.T) {
 			want:    "changed the container",
 		},
 		{
-			name:    "cleanup failed, with the step and the cause",
+			name:    "cleanup failed, gives the cause and not the step",
 			failure: &RestoreFailure{Step: StepPrepareRestore, Cleanup: cleanupFailed},
-			want:    "left something it could not undo while preparing PageBroker restore: abort: unavailable",
-		},
-		{
-			name:    "cleanup failed, without a step",
-			failure: &RestoreFailure{Cleanup: cleanupFailed},
 			want:    "left something it could not undo: abort: unavailable",
 		},
 		{

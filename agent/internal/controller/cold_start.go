@@ -6,7 +6,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -50,8 +49,8 @@ func (op *restoreOperation) coldStartTarget(ctx context.Context) (int, error) {
 
 // coldStartState is what the agent knows about a cold start of one destination
 // container after its restore failed. It keeps what the agent found, and not a
-// summary of it: possible answers the question, and whyNot writes the reason
-// when a caller needs the text.
+// summary of it: canColdStart answers the question, and blockedReason writes
+// the reason when a caller needs the text.
 type coldStartState struct {
 	// optedIn is true when the Pod's policy is cold-start. When it is false,
 	// the failure ends as it does without the feature, and the other fields
@@ -70,15 +69,15 @@ type coldStartState struct {
 	proxyErr error
 }
 
-// possible reports whether the agent can ask this container for a cold start.
-func (s coldStartState) possible() bool {
+// canColdStart reports whether the agent can ask this container for a cold start.
+func (s coldStartState) canColdStart() bool {
 	return s.optedIn && coldStartable(s.failure) && s.proxyErr == nil && s.proxyPID != 0
 }
 
-// whyNot says why a cold start of this container cannot happen. The text
+// blockedReason says why a cold start of this container cannot happen. The text
 // completes the sentence "Cold start not possible: ". It is empty when the
 // cold start is possible.
-func (s coldStartState) whyNot() string {
+func (s coldStartState) blockedReason() string {
 	switch {
 	case !s.optedIn:
 		return "the Pod did not ask for a cold start"
@@ -117,120 +116,4 @@ func (op *restoreOperation) newColdStartState(ctx context.Context, policy podcon
 	}
 	state.proxyPID, state.proxyErr = op.coldStartTarget(ctx)
 	return state
-}
-
-// podColdStartState is what the agent knows about a cold start of the whole
-// Pod, after every destination container has a result. Like coldStartState, it
-// keeps what the agent found, and writes the reason in whyNot.
-type podColdStartState struct {
-	// optedIn is true when a destination container did not restore and the Pod
-	// asked for a cold start. When it is false, the restore ends as it does
-	// without the feature.
-	optedIn bool
-	// partial is true when some destination containers restored and others did
-	// not. A Pod does not cold start only the others.
-	partial bool
-	// blocked holds the destination containers that did not restore and cannot
-	// cold start, in the order of the results.
-	blocked []blockedContainer
-	// destinations is how many destination containers the Pod has.
-	destinations int
-}
-
-// blockedContainer is a destination container that did not restore and cannot
-// cold start.
-type blockedContainer struct {
-	destination string
-	state       coldStartState
-}
-
-// possible reports whether the agent asks every container that did not restore
-// for a cold start.
-func (s podColdStartState) possible() bool {
-	return s.optedIn && !s.partial && len(s.blocked) == 0
-}
-
-// whyNot says why a cold start of the Pod cannot happen. The text completes the
-// sentence "Cold start not possible: ". It is empty when the cold start is
-// possible, and when the Pod did not ask for one.
-func (s podColdStartState) whyNot() string {
-	if !s.optedIn {
-		return ""
-	}
-	var reasons []string
-	if s.partial {
-		reasons = append(reasons, "some destination containers restored, and a Pod does not cold start only the others")
-	}
-	for _, blocked := range s.blocked {
-		reason := blocked.state.whyNot()
-		// As the restore result messages do, name the container only when the
-		// Pod has more than one.
-		if s.destinations > 1 {
-			reason = blocked.destination + ": " + reason
-		}
-		reasons = append(reasons, reason)
-	}
-	return strings.Join(reasons, "; ")
-}
-
-// newPodColdStartState joins the states of the destination containers into one
-// state for the Pod. A Pod cold starts as a whole or not at all:
-//
-//   - Every container that failed or was refused must be able to cold start.
-//     One that cannot makes the Pod refuse, and then every container ends as it
-//     does without the feature.
-//   - No container may have restored. A Pod where some containers restored and
-//     others did not is left as the restore reports it, a partial success.
-//
-// results is the result of every destination container. states has the state
-// of each container that did not restore, by destination name. A container with
-// no state cannot cold start, and does not count as the Pod asking for one.
-//
-// A pass with a container still pending has nothing to decide: the caller asks
-// only when the pass is over. A pass where every container restored has nothing
-// to decide too.
-func newPodColdStartState(results []restoreResult, states map[string]coldStartState) podColdStartState {
-	pod := podColdStartState{destinations: len(results)}
-	var notRestored []restoreResult
-	for _, result := range results {
-		switch result.state {
-		case restoreResultPending:
-			return podColdStartState{}
-		case restoreResultSucceeded:
-			pod.partial = true
-		case restoreResultFailed, restoreResultIncompatible:
-			notRestored = append(notRestored, result)
-		}
-	}
-	if len(notRestored) == 0 {
-		return podColdStartState{}
-	}
-
-	for _, result := range notRestored {
-		state, found := states[result.destination]
-		pod.optedIn = pod.optedIn || state.optedIn
-		if !found {
-			// There is no failure to read. The reason says so.
-			state = coldStartState{optedIn: true}
-		}
-		if !state.possible() {
-			pod.blocked = append(pod.blocked, blockedContainer{destination: result.destination, state: state})
-		}
-	}
-	return pod
-}
-
-// writeColdStart asks the restore proxy that is PID 1 at hostPID to run the
-// container's own command. The file is empty: the proxy reads only that it
-// exists.
-//
-// It writes through the container's root filesystem and has no fallback to the
-// node's Pod directory. That fallback is for a container with no process
-// running, and there is then no proxy to read the file.
-//
-// It tries once, as the writers of restore-complete and restore-failed do. A
-// caller that cannot write the file ends the restore as it does without the
-// feature.
-func (w *NodeController) writeColdStart(hostPID int) error {
-	return w.writeControlSentinelFn(hostPID, podcontract.ColdStartFile, nil)
 }
