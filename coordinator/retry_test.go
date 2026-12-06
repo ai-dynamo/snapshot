@@ -169,3 +169,39 @@ func TestReadWaitsForReplayAfterTakingBudget(t *testing.T) {
 		assert.True(t, sent)
 	})
 }
+
+// TestGetReportsKnownEndAtExpiry checks an absent key whose wait expires
+// just as the session learns its outcome.
+func TestGetReportsKnownEndAtExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testClient(t)
+		ended := &session.AbortError{Reason: session.ReasonRefused}
+		st := &store{s: s, ns: session.NamespaceSnapshot, cost: readCost{bytes: 1},
+			b: bucket{kv: expiringWatch{end: func() {
+				// Publish the result before session cancellation, as finish does.
+				s.err = ended
+				close(s.done)
+			}}, stream: missingRecord{}}}
+		_, err := st.Get(t.Context(), "key", time.Second)
+		require.ErrorIs(t, err, ended)
+	})
+}
+
+type expiringWatch struct {
+	jetstream.KeyValue
+	end func()
+}
+
+func (expiringWatch) Bucket() string { return "snapshot" }
+
+func (w expiringWatch) WatchFiltered(ctx context.Context, _ []string, _ ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+	<-ctx.Done()
+	w.end()
+	return nil, ctx.Err()
+}
+
+type missingRecord struct{ jetstream.Stream }
+
+func (missingRecord) GetLastMsgForSubject(context.Context, string) (*jetstream.RawStreamMsg, error) {
+	return nil, jetstream.ErrMsgNotFound
+}

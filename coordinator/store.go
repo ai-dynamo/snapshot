@@ -201,6 +201,9 @@ func (st *store) readWhenPresent(ctx context.Context, k string, wait time.Durati
 			continue
 		}
 		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			if ended := st.s.Err(); ended != nil {
+				return nil, ended
+			}
 			return nil, session.ErrNotYet
 		}
 		return nil, err
