@@ -604,7 +604,8 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	// finishRestore's record is kept in memory, so an agent restart sends every
 	// terminal restore pod here; without keeping it again the resync reports it
 	// once per interval for as long as the pod exists.
-	w.keepRestoreRecord(pod, parseRestoreContainerIDs(pod.Annotations[podcontract.RestoreContainerIDsAnnotation]))
+	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
+	w.keepRestoreRecord(pod, record)
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
 	return w.removeRestoreFinalizerWithEvent(ctx, pod)
 }
