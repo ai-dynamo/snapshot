@@ -55,6 +55,9 @@ AGENT_CHECKPOINT_DIR = "/checkpoints"
 AGENT_CONTAINER = "agent"
 # /proc in the restored container. Tests point it elsewhere.
 PROC_ROOT = "/proc"
+# The restore proxy exits with this code when it finds restore-failed:
+# podcontract.RestoreNotRepeatableExitCode.
+RESTORE_NOT_REPEATABLE_EXIT = 112
 
 
 class LifecycleTimeoutError(AssertionError, TimeoutError):

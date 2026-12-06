@@ -53,6 +53,9 @@ type fakeRuntime struct {
 	containerIDByPod     string
 	resolvedContainerIDs []string
 	resolveContainerPID  int
+	// containerPIDs, when set, resolves each container ID to its own PID, and
+	// any other ID to an error.
+	containerPIDs map[string]int
 }
 
 var _ snapshotruntime.Runtime = (*fakeRuntime)(nil)
@@ -61,6 +64,12 @@ func (r *fakeRuntime) ResolveContainer(_ context.Context, id string) (int, *spec
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.resolvedContainerIDs = append(r.resolvedContainerIDs, id)
+	if r.containerPIDs != nil {
+		if pid, ok := r.containerPIDs[id]; ok {
+			return pid, &specs.Spec{}, nil
+		}
+		return 0, nil, errors.New("no such container")
+	}
 	if r.resolveContainerPID > 0 {
 		return r.resolveContainerPID, &specs.Spec{}, nil
 	}
@@ -1518,8 +1527,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 	}
 	w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
 		assert.Equal(t, 4242, pid)
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		return sentinelWritten, nil
+		return name == podcontract.RestoreCompleteFile && sentinelWritten, nil
 	}
 	statusPatches := 0
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
@@ -1989,8 +1997,7 @@ func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 	w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
 		assert.Equal(t, 4242, pid)
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		return true, nil
+		return name == podcontract.RestoreCompleteFile, nil
 	}
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		t.Fatal("restore executor must not be replayed after the completion sentinel exists")

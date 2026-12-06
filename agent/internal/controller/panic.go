@@ -96,7 +96,8 @@ func (w *NodeController) recoverCommittedCaptureAfterPanic(ctx context.Context, 
 
 // failRestoreAfterPanic records a recovered panic on the restore pod. Without
 // it the pod carries no condition and the key is redelivered on every update,
-// repeating the panic.
+// repeating the panic. Destination containers the restore did not reach get
+// restore-failed, like after a failed preflight.
 func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.ObjectKey, pod *corev1.Pod, cause error) {
 	defer recoverPanic(w.log, "restore panic cleanup", nil, "pod", key.String())
 
@@ -109,10 +110,11 @@ func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.O
 	for attempt := range panicStatusRetries {
 		err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
 		if err == nil {
-			return
+			break
 		}
 		if attempt == panicStatusRetries-1 {
 			w.log.Error(err, "Failed to record recovered panic on restore pod", "pod", key.String())
 		}
 	}
+	w.markDestinationsFailed(ctx, pod)
 }

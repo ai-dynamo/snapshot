@@ -260,9 +260,9 @@ type coldStartFake struct {
 	execCalled bool
 	execPath   string
 	execArgv   []string
-	// triggerGone is whether the cold-start file was already removed when exec
+	// triggerKept is whether the cold-start file was still there when exec
 	// was called.
-	triggerGone bool
+	triggerKept bool
 	// execErr is what exec returns. It defaults to errExecReplaced.
 	execErr error
 	// lookErr, if set, is what the lookup returns for every name.
@@ -288,7 +288,7 @@ func newColdStartFake(t *testing.T) *coldStartFake {
 	execFn = func(path string, argv, _ []string) error {
 		f.execCalled, f.execPath, f.execArgv = true, path, argv
 		_, err := os.Stat(filepath.Join(f.dir, podcontract.ColdStartFile))
-		f.triggerGone = os.IsNotExist(err)
+		f.triggerKept = err == nil
 		if f.execErr != nil {
 			return f.execErr
 		}
@@ -331,7 +331,7 @@ func TestRunColdStartAtStart(t *testing.T) {
 			assert.True(t, f.execCalled)
 			assert.Equal(t, "/usr/bin/server", f.execPath)
 			assert.Equal(t, tc.wantArgv, f.execArgv)
-			assert.True(t, f.triggerGone, "the cold-start file must be removed before the command runs")
+			assert.True(t, f.triggerKept, "cold-start is the container's restore result; the proxy must keep it")
 			assert.Equal(t, podcontract.ColdStartExecFailedExitCode, code, "only the fake's exec returns")
 		})
 	}
@@ -366,7 +366,7 @@ func TestRunColdStartWhileWaiting(t *testing.T) {
 	assert.Equal(t, podcontract.ColdStartExecFailedExitCode, r.exitCode(t), "only the fake's exec returns")
 	assert.True(t, f.execCalled)
 	assert.Equal(t, []string{"server", "--port", "8000"}, f.execArgv)
-	assert.True(t, f.triggerGone)
+	assert.True(t, f.triggerKept)
 }
 
 func TestRunColdStartExitCodes(t *testing.T) {
@@ -397,27 +397,14 @@ func TestRunColdStartExitCodes(t *testing.T) {
 			code := f.run(t, tc.args)
 
 			assert.Equal(t, tc.want, code)
-			// Whatever went wrong, a restarted container must not find the request.
-			assert.NoFileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
+			assert.FileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile), "whatever went wrong, the request stays as the container's restore result")
 			assert.Equal(t, tc.wantExec, f.execCalled)
 		})
 	}
 }
 
-func TestRunColdStartDoesNotRunWhenTheRequestCannotBeRemoved(t *testing.T) {
-	f := newColdStartFake(t)
-	// A directory with something in it exists, but cannot be removed.
-	trigger := filepath.Join(f.dir, podcontract.ColdStartFile)
-	require.NoError(t, os.MkdirAll(filepath.Join(trigger, "child"), 0o755))
-
-	code := f.run(t, []string{"--", "server"})
-
-	assert.Equal(t, podcontract.RestoreProxyErrorExitCode, code)
-	assert.False(t, f.execCalled, "a request that cannot be removed would run the command again on every restart")
-}
-
 // SIGTERM and a cold-start request can arrive together. The container is being
-// stopped, so the command is not started, and the request is still consumed.
+// stopped, so the command is not started, and the request stays.
 func TestRunColdStartLosesToSignal(t *testing.T) {
 	// No inotify and an hour-long poll: only the signal can wake the wait, so
 	// it always finds the request already on disk.
@@ -433,7 +420,7 @@ func TestRunColdStartLosesToSignal(t *testing.T) {
 
 	assert.Equal(t, 128+int(syscall.SIGTERM), r.exitCode(t))
 	assert.False(t, f.execCalled)
-	assert.NoFileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
+	assert.FileExists(t, filepath.Join(f.dir, podcontract.ColdStartFile))
 }
 
 // The tests above replace exec. This one starts the test binary as the proxy,
@@ -480,7 +467,7 @@ func TestRunColdStartRealExec(t *testing.T) {
 			}
 			assert.Equal(t, tc.wantCode, code, string(out))
 			assert.Contains(t, string(out), tc.wantOutput)
-			assert.NoFileExists(t, filepath.Join(dir, podcontract.ColdStartFile))
+			assert.FileExists(t, filepath.Join(dir, podcontract.ColdStartFile))
 		})
 	}
 }

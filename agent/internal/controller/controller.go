@@ -235,6 +235,10 @@ var podSnapshotContentGVR = snapshotv1alpha1.GroupVersion.WithResource("podsnaps
 // act on its existence only.
 var restoreFailedSentinelContents = []byte("failed\n")
 
+// errColdStarted is a destination whose container runs its own command after
+// a cold start. It keeps its process and gets no post-restore action.
+var errColdStarted = errors.New("the container cold started and runs its own command")
+
 // NewNodeController creates the node-local controller that runs inside snapshot-agent.
 func NewNodeController(
 	cfg *types.AgentConfig,
@@ -1123,6 +1127,12 @@ func (w *NodeController) restoreDestination(
 			// Not an outcome: the next agent resumes the post-restore action.
 			return result
 		}
+		if errors.Is(err, errColdStarted) {
+			result.state = restoreResultFailed
+			result.reason = err.Error()
+			log.Info("Destination container cold started; not restoring it")
+			return result
+		}
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			result.state = restoreResultIncompatible
@@ -1200,7 +1210,8 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 //  2. Write a restore-complete sentinel holding the restored PID: the
 //     CRIU-restored process resumes inside the polling loop that waits on
 //     this file, exits quiescence, and resumes the engine. On failure, write
-//     restore-failed and kill the placeholder instead.
+//     restore-failed and kill the placeholder instead. On a refusal, only
+//     write restore-failed: the restore proxy ends the container.
 //  3. With a lifecycle.postRestore action, notify the application within the
 //     same deadline. The restore preflight already checked its settings;
 //     nothing checks its file before step 2, so the release is not delayed.
@@ -1239,8 +1250,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	if err != nil {
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
-			// The placeholder is left running: killing it restarts the container
-			// straight back into the same refusal.
+			op.markRefused(ctx)
 			return incompatible
 		}
 
@@ -1280,7 +1290,9 @@ func (op *restoreOperation) recoverPostRestore(ctx context.Context) error {
 }
 
 // recoverCompletedRestore avoids replaying CRIU when the destination-scoped
-// completion sentinel proves the operation already finished.
+// completion sentinel proves the operation already finished. A cold-start
+// sentinel also rules CRIU out, and returns errColdStarted. It is checked
+// first, as the restore proxy does.
 func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, error) {
 	condition := findRestoredCondition(op.pod)
 	if condition == nil || condition.Status != corev1.ConditionFalse || condition.Reason != podcontract.RestoreReasonInProgress {
@@ -1290,6 +1302,13 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	hostPID, _, err := op.controller.runtime.ResolveContainer(ctx, op.containerID)
 	if err != nil {
 		return false, fmt.Errorf("resolve restore container before checking completion sentinel: %w", err)
+	}
+	coldStarted, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.ColdStartFile)
+	if err != nil {
+		return false, fmt.Errorf("check cold-start sentinel: %w", err)
+	}
+	if coldStarted {
+		return false, errColdStarted
 	}
 	exists, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
 	if err != nil {
@@ -1389,6 +1408,17 @@ func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
 	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
 		op.log.Error(err, "Failed to write restore-failed sentinel")
 	}
+}
+
+// markRefused writes restore-failed in a destination the inspect gate turned
+// down. The container is not killed: its restore proxy ends it.
+func (op *restoreOperation) markRefused(ctx context.Context) {
+	placeholderHostPID, _, err := op.controller.runtime.ResolveContainer(ctx, op.containerID)
+	if err != nil {
+		op.log.Error(err, "Cannot find the refused container to write restore-failed in")
+		return
+	}
+	op.markRestoreFailed(placeholderHostPID)
 }
 
 // killPlaceholder kills the destination container's init process after
@@ -1529,11 +1559,13 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
+		w.markDestinationsFailed(ctx, pod)
 		return w.refuseRestore(ctx, pod, incompatible)
 	}
 
 	var pending *restorePendingError
 	if !errors.As(cause, &pending) {
+		w.markDestinationsFailed(ctx, pod)
 		return w.failRestorePod(ctx, pod, cause)
 	}
 

@@ -113,8 +113,8 @@ func Run(cfg Config) int {
 		log.Info("Restore failed; this Pod's restore is spent")
 		return podcontract.RestoreNotRepeatableExitCode
 	case outcome.signal != 0:
-		// Nothing to forward to. A cold start that came with the signal is
-		// already taken, and is not run.
+		// Nothing to forward to. A cold start that came with the signal is not
+		// run.
 		log.Info("Signal before restore completed; exiting", "signal", outcome.signal.String())
 		return signalExitCode(outcome.signal)
 	case outcome.coldStart:
@@ -263,7 +263,7 @@ func waitForRestore(cfg Config) (restoreOutcome, error) {
 // a restore result. The request is checked first: a result left by an earlier
 // container must not hide it.
 func checkRestore(dir string) (restoreOutcome, bool, error) {
-	coldStart, err := checkColdStart(dir)
+	coldStart, err := fileExists(filepath.Join(dir, podcontract.ColdStartFile))
 	if err != nil {
 		return restoreOutcome{}, false, err
 	}
@@ -279,20 +279,6 @@ func checkRestore(dir string) (restoreOutcome, bool, error) {
 	}
 	failed, err := fileExists(filepath.Join(dir, podcontract.RestoreFailedFile))
 	return restoreOutcome{failed: failed}, failed, err
-}
-
-// checkColdStart reports whether the agent asked for a cold start, and takes
-// the request: the file is removed here and nowhere else, so it is acted on
-// once and a restarted container never finds an old one.
-func checkColdStart(dir string) (bool, error) {
-	err := os.Remove(filepath.Join(dir, podcontract.ColdStartFile))
-	if err == nil {
-		return true, nil
-	}
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	return false, err
 }
 
 // watchDirFn is watchDir; tests replace it to take inotify out of a race.

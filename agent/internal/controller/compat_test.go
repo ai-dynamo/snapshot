@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"runtime"
+	"syscall"
 	"testing"
 	"time"
 
@@ -498,15 +499,20 @@ func TestRefusalIsLoggedWithTheSameReasonAtBothGates(t *testing.T) {
 }
 
 // A refusal from the second gate is not a CRIU failure, so it neither reports
-// one nor kills the placeholder: killing it would restart the container straight
-// back into the same answer.
+// one nor kills the placeholder. It writes restore-failed, and the restore proxy
+// ends the container.
 func TestRunRestoreTreatsIncompatibleAsTerminal(t *testing.T) {
 	r := newGatedRestore(t)
-	rt := &fakeRuntime{}
-	r.controller.runtime = rt
-	sentinels := 0
-	r.controller.writeRestoreSentinelFn = func(int, string, []byte) error {
-		sentinels++
+	r.controller.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	var sentinels []string
+	r.controller.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
+		assert.Equal(t, 4242, pid)
+		sentinels = append(sentinels, name)
+		return nil
+	}
+	killed := 0
+	r.controller.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+		killed++
 		return nil
 	}
 	r.controller.restoreFn = refuseWith(compat.Mismatch{Check: "cpu-arch", Source: "amd64", Target: "arm64"})
@@ -515,8 +521,8 @@ func TestRunRestoreTreatsIncompatibleAsTerminal(t *testing.T) {
 
 	assert.False(t, requeue, "a refusal asked to be driven again")
 	assert.Empty(t, r.events(t, podcontract.RestoreReasonFailed), "refusal reported itself as a restore failure")
-	assert.Zero(t, sentinels, "refusal wrote restore-complete or restore-failed")
-	assert.Empty(t, rt.resolvedContainerIDs, "refusal reached the placeholder kill path")
+	assert.Equal(t, []string{podcontract.RestoreFailedFile}, sentinels)
+	assert.Zero(t, killed, "refusal reached the placeholder kill path")
 }
 
 // The gate runs in preflight, before the restore is entered at all, so a refusal

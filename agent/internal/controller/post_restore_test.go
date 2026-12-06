@@ -215,7 +215,7 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.restoreSentinelExistsFn = func(int, string) (bool, error) { return true, nil }
+	h.w.restoreSentinelExistsFn = func(_ int, name string) (bool, error) { return name == podcontract.RestoreCompleteFile, nil }
 }
 
 func TestPostRestoreAction(t *testing.T) {
@@ -461,4 +461,20 @@ func TestNoPostRestoreLeavesRecoveryAsBefore(t *testing.T) {
 	require.NoError(t, h.run(true))
 	assert.Empty(t, h.recordedEvents())
 	assert.Equal(t, 0, h.restores)
+}
+
+// A destination that cold started runs its own command. Recovery restores it
+// no more than it repeats its action or kills it.
+func TestRecoveryLeavesAColdStartedDestinationAlone(t *testing.T) {
+	h := newPostRestoreHarness(t, httpPostRestoreSpec())
+	recoveringPod(h)
+	h.w.restoreSentinelExistsFn = func(_ int, name string) (bool, error) {
+		return name == podcontract.ColdStartFile || name == podcontract.RestoreCompleteFile, nil
+	}
+
+	err := h.run(true)
+
+	require.ErrorIs(t, err, errColdStarted)
+	assert.Equal(t, 0, h.restores)
+	assert.Empty(t, h.recordedEvents(), "a cold-started destination got a sentinel, a kill, or its action")
 }

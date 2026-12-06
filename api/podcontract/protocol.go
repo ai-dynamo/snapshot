@@ -125,13 +125,16 @@ const (
 
 	// RestoreFailedFile is written by the Snapshot agent in RestoreSentinelDirPath
 	// before it kills a destination container whose restore failed. The failing
-	// container never acts on it.
+	// container never acts on it. The agent also writes it, without the kill, in
+	// a destination container that a failed preflight or a refusal ended the
+	// restore before; the restore proxy then ends the container.
 	RestoreFailedFile = "restore-failed"
 
 	// ColdStartFile is an empty file the Snapshot agent writes in
 	// RestoreSentinelDirPath to tell a destination container's restore proxy to
 	// give up on the restore and run the container's own command in its place
-	// (an in-place cold start).
+	// (an in-place cold start). The proxy leaves it in place, as the
+	// container's restore result.
 	ColdStartFile = "cold-start"
 
 	// RestoreCompletePIDKey names the restored process's PID, relative to the
