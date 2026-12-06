@@ -142,7 +142,21 @@ tests:
       storage.pvc.claimNames: [team-a]
     asserts:
       - failedTemplate:
-          errorPattern: storage.pvc.basePath is required with storage.pvc.claimNames
+          errorPattern: storage.pvc.basePath must be /checkpoints with storage.pvc.claimNames
+
+  - it: refuses another base path with listed claims and an S3 default
+    template: templates/configmap.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: region-1
+      storage.s3.bucket: snapshots
+      operator.bindNewContents: true
+      storage.pvc.basePath: /data
+      storage.pvc.claimNames: [team-a]
+    asserts:
+      - failedTemplate:
+          errorPattern: storage.pvc.basePath must be /checkpoints with storage.pvc.claimNames
 
   - it: refuses a repeated name
     template: templates/configmap.yaml

@@ -556,8 +556,8 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- end -}}
 {{- end -}}
 {{- if $names -}}
-{{- if not .Values.storage.pvc.basePath -}}
-{{- fail "storage.pvc.basePath is required with storage.pvc.claimNames: the listed claims are mounted below it" -}}
+{{- if ne .Values.storage.pvc.basePath "/checkpoints" -}}
+{{- fail "storage.pvc.basePath must be /checkpoints with storage.pvc.claimNames: the agent reads the listed claims below /checkpoints" -}}
 {{- end -}}
 {{- $claims := lookup "v1" "PersistentVolumeClaim" .Release.Namespace "" -}}
 {{- if hasKey $claims "items" -}}
