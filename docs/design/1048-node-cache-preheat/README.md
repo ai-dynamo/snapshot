@@ -372,7 +372,7 @@ Illustration I3 shows the decision and the steps.
 
 ```mermaid
 flowchart TD
-    A{"Copy is still in<br/>spec.snapshots?"} -->|Yes or unknown| K["Keep the copy"]
+    A{"Copy is still in<br/>spec.snapshots?"} -->|Yes, or the object cannot be read| K["Keep the copy"]
     A -->|No| R["New restores read<br/>the snapshot store"]
     R --> U{"A restore on the node<br/>still reads the copy?"}
     U -->|Yes| W["Wait"]
