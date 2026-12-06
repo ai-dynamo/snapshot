@@ -59,20 +59,19 @@ import (
 // snapshot execution for checkpoint and restore requests. Both paths are workqueue
 // driven, with typed reads/writes via an uncached controller-runtime client.
 type NodeController struct {
-	config                    *types.AgentConfig
-	clientset                 kubernetes.Interface
-	client                    client.Client
-	dynClient                 dynamic.Interface
-	runtime                   snapshotruntime.Runtime
-	injector                  executor.RestoreMounter
-	log                       logr.Logger
-	checkpointFn              func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
-	fetchManifestFn           func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
-	restoreFn                 func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
-	writeRestoreResultFn      func(int, string, []byte) error
-	writePodControlSentinelFn func(string, string, string, []byte) error
-	restoreResultExistsFn     func(int, string) (bool, error)
-	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
+	config                *types.AgentConfig
+	clientset             kubernetes.Interface
+	client                client.Client
+	dynClient             dynamic.Interface
+	runtime               snapshotruntime.Runtime
+	injector              executor.RestoreMounter
+	log                   logr.Logger
+	checkpointFn          func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
+	fetchManifestFn       func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
+	restoreFn             func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
+	writeRestoreResultFn  func(int, string, []byte) error
+	restoreResultExistsFn func(int, string) (bool, error)
+	sendSignalFn          func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
 	// nodeCacheBasePath is where node cache copies are read. Empty when off.
@@ -296,20 +295,19 @@ func newDefaultController(
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents"},
 		),
 
-		restoreFn:                 executor.Restore,
-		writeRestoreResultFn:      snapshotruntime.WriteRestoreResult,
-		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
-		restoreResultExistsFn:     snapshotruntime.RestoreResultExists,
-		sendSignalFn:              snapshotruntime.SendSignalToPID,
-		hostProcPath:              snapshotruntime.HostProcPath,
-		stagingCapacityFn:         snapshotruntime.StagingCapacity,
-		minimumImageSizeFn:        snapshotruntime.MinimumImageSize,
-		reviveGPUProcessesFn:      cuda.ReviveProcessTree,
-		compareFn:                 compat.Compare,
-		hookExec:                  rt,
-		hookHTTP:                  lifecyclehooks.NewHTTPClient(),
-		nowFn:                     time.Now,
-		postRestoreWaitFn:         waitOrDone,
+		restoreFn:             executor.Restore,
+		writeRestoreResultFn:  snapshotruntime.WriteRestoreResult,
+		restoreResultExistsFn: snapshotruntime.RestoreResultExists,
+		sendSignalFn:          snapshotruntime.SendSignalToPID,
+		hostProcPath:          snapshotruntime.HostProcPath,
+		stagingCapacityFn:     snapshotruntime.StagingCapacity,
+		minimumImageSizeFn:    snapshotruntime.MinimumImageSize,
+		reviveGPUProcessesFn:  cuda.ReviveProcessTree,
+		compareFn:             compat.Compare,
+		hookExec:              rt,
+		hookHTTP:              lifecyclehooks.NewHTTPClient(),
+		nowFn:                 time.Now,
+		postRestoreWaitFn:     waitOrDone,
 	}
 	if cfg.Storage.NodeCacheEnabled {
 		w.nodeCacheBasePath = types.NodeCacheBasePath
@@ -1199,9 +1197,6 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 
 // runRestore runs the full restore workflow for one destination container:
 //  1. Call executor.Restore (inspect placeholder → nsrestore inside namespace).
-//     nsrestore clears any stale restore-complete and restore-failed sentinels
-//     on the pod control volume before CRIU, so a prior incarnation cannot
-//     release the restored process early.
 //  2. Write a restore-complete sentinel holding the restored PID: the
 //     CRIU-restored process resumes inside the polling loop that waits on
 //     this file, exits quiescence, and resumes the engine. On failure, write
@@ -1358,21 +1353,8 @@ func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) e
 	// Re-resolve because restore may fail before discovering the placeholder PID.
 	placeholderHostPID, _, err := w.runtime.ResolveContainer(ctx, op.containerID)
 	if err != nil {
-		// Nothing can be killed, so the marker is the only way the container's
-		// proxy learns that no restore is coming. With no process in the
-		// container to write through, it goes through the node's path of the
-		// control volume. kubelet names that path after the Pod's UID on the
-		// node, which in a vCluster differs from this Pod's; the runtime knows
-		// it while the container exists.
-		podUID := string(op.pod.UID)
-		if nodeUID, uidErr := w.runtime.ResolveContainerPodUID(ctx, op.containerID); uidErr == nil {
-			podUID = nodeUID
-		} else {
-			op.log.V(1).Info("Cannot read the Pod's UID on the node; using its own", "error", uidErr.Error())
-		}
-		if markErr := w.writePodControlSentinelFn(podUID, op.destination, podcontract.RestoreFailedFile, restoreFailedSentinelContents); markErr != nil {
-			op.log.Error(markErr, "Failed to write restore-failed sentinel through the host path")
-		}
+		// With no process in the container, there is no root filesystem to
+		// write restore-failed into, and nothing to kill.
 		return errors.Join(restoreErr, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err))
 	}
 	op.markRestoreFailed(placeholderHostPID)

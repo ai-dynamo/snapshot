@@ -20,7 +20,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
-	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 // RestoreOptions holds configuration for an in-namespace restore.
@@ -220,18 +219,6 @@ func executeRestore(
 		}
 		defer coordinator.Close()
 		coordinatorFdPath = fmt.Sprintf("/proc/self/fd/%d", coordinator.Fd())
-	}
-
-	// The restore-complete and restore-failed sentinels live on the pod
-	// emptyDir mounted at SnapshotControlMountPath. Clear them here, in that
-	// mount namespace, so each attempt writes them at most once: a leftover
-	// restore-complete from an earlier incarnation cannot release the restored
-	// process before this CRIU/CUDA attempt finishes. A missing file is already
-	// gone; a missing mount is a hard error.
-	for _, name := range []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile} {
-		if err := snapshotruntime.RemoveControlSentinel(podcontract.SnapshotControlMountPath, name); err != nil {
-			return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("remove stale %s sentinel: %w", name, err))
-		}
 	}
 
 	if err := criu.RemoveKdatCache("/"); err != nil {
