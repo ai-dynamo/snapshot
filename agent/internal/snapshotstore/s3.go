@@ -28,8 +28,8 @@ const (
 
 	// MaxS3SettingsBytes bounds the credentials and the CA bundle of one store
 	// together. Both travel in every request to PageBroker, and a request must fit
-	// the 64 KiB frame, so this leaves room for the rest of it.
-	MaxS3SettingsBytes = 48 << 10
+	// the 1 MiB frame, so this leaves room for the rest of it.
+	MaxS3SettingsBytes = 512 << 10
 )
 
 // S3Access is what an S3 store needs beyond its location: the contents of its

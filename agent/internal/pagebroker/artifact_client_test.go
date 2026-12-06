@@ -448,3 +448,75 @@ func TestLegacyDirectRestoreKeepsItsSourceSelector(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// The credentials and the CA bundle of an S3 store travel in the request, so a request that
+// carries a CA bundle of 100 KiB passes the frame check and reaches PageBroker whole.
+func TestArtifactCheckpointRequestCarriesALargeCABundle(t *testing.T) {
+	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "pagebroker.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	bundle := []byte(strings.Repeat("A", 100<<10))
+	received := make(chan int, 1)
+	server := make(chan error, 1)
+	go func() {
+		connection, err := listener.Accept()
+		if err != nil {
+			server <- err
+			return
+		}
+		defer connection.Close()
+		request, err := readRequest(connection)
+		if err != nil {
+			server <- err
+			return
+		}
+		received <- len(request.GetPrepareStagedCheckpoint().GetTarget().GetStorage().GetS3().GetCaBundle())
+		server <- writeReply(connection, request, &Response_Failure{Failure: &Failure{
+			Code: Failure_INVALID_REQUEST.Enum(), Message: proto.String("stop after the request"),
+		}})
+	}()
+	target := &ArtifactTarget{
+		StoreId:  "store-v1-" + strings.Repeat("0", 64),
+		Artifact: &ArtifactIdentity{ArtifactUid: "content-uid", ContainerName: "main"},
+		Storage: &StorageBackend{Kind: &StorageBackend_S3{S3: &S3Storage{
+			Endpoint: "https://s3.example.com", Region: "r", Bucket: "b", CaBundle: bundle,
+		}}},
+	}
+
+	_, err = Client{ControlSocketPath: listener.Addr().String()}.PrepareArtifactCheckpoint(
+		context.Background(), "transaction", target, nil)
+
+	if errors.Is(err, errMessageTooLarge) {
+		t.Fatalf("a 100 KiB CA bundle was refused by the frame check: %v", err)
+	}
+	var got int
+	serverDone := false
+	select {
+	case got = <-received:
+	case err := <-server:
+		// The server reports the length before it replies, so a nil result still leaves it to read.
+		if err != nil {
+			t.Fatalf("the fake PageBroker stopped before it read the request: %v", err)
+		}
+		serverDone = true
+		got = <-received
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake PageBroker received no request")
+	}
+	if got != len(bundle) {
+		t.Fatalf("PageBroker received %d bytes of the CA bundle, want %d", got, len(bundle))
+	}
+	if serverDone {
+		return
+	}
+	select {
+	case err := <-server:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake PageBroker did not finish its reply")
+	}
+}
