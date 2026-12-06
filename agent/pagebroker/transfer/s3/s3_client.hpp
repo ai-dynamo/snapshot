@@ -20,6 +20,7 @@
 namespace snapshot::pagebroker {
 inline constexpr char kHttpsEndpointPrefix[] = "https://";
 inline constexpr char kHttpEndpointPrefix[] = "http://";
+inline constexpr char kSystemCaBundlePath[] = "/etc/ssl/certs/ca-certificates.crt";
 inline constexpr char kAwsCaBundleEnv[] = "AWS_CA_BUNDLE";
 inline constexpr char kAwsRegionEnv[] = "AWS_REGION";
 inline constexpr char kAwsDefaultRegionEnv[] = "AWS_DEFAULT_REGION";

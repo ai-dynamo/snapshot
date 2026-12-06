@@ -19,7 +19,7 @@ message S3Storage
   bytes credentials = 5;  // Shared-credentials file content. Empty: default credential chain.
   string addressing = 6;  // "path" or "virtual". Empty: virtual.
   bool allow_http = 7;    // Required for an http:// endpoint.
-  bytes ca_bundle = 8;    // PEM. Empty: the CA settings PageBroker started with.
+  bytes ca_bundle = 8;    // PEM. Added to the CA file all stores share. Empty: nothing is added.
 }
 message StorageBackend
 {

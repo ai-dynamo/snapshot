@@ -53,8 +53,9 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
 
 }  // namespace
 
-ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer)
-    : store_(std::make_shared<const S3StorageBackend>(std::move(config))), model_streamer_(std::move(model_streamer)),
+ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer,
+    std::shared_ptr<CaBundleFile> ca_bundle_file)
+    : ca_bundle_file_(std::move(ca_bundle_file)), store_(std::make_shared<const S3StorageBackend>(std::move(config))), model_streamer_(std::move(model_streamer)),
       gate_(std::make_shared<ModelStreamerSessionGate>())
 {
   ValidateModelStreamerEnvironment(store_->config().transfer);
@@ -130,7 +131,13 @@ ModelStreamerTransferEngine::StoreOf(const std::string& store_id, const StorageB
     return store_;
   if (!storage->has_s3())
     throw std::invalid_argument("artifact store must be an S3 store");
-  return stores_.Acquire(MakeStoreConfig(store_->config(), store_id, storage->s3()));
+  auto config = MakeStoreConfig(store_->config(), store_id, storage->s3());
+  if (!storage->s3().ca_bundle().empty()) {
+    if (!ca_bundle_file_)
+      throw std::invalid_argument("a store CA bundle needs a CA file at startup");
+    ca_bundle_file_->Add(storage->s3().ca_bundle());
+  }
+  return stores_.Acquire(std::move(config));
 }
 
 PublishedArtifact

@@ -177,7 +177,7 @@ type S3Storage struct {
 	Credentials   []byte                 `protobuf:"bytes,5,opt,name=credentials,proto3" json:"credentials,omitempty"`               // Shared-credentials file content. Empty: default credential chain.
 	Addressing    string                 `protobuf:"bytes,6,opt,name=addressing,proto3" json:"addressing,omitempty"`                 // "path" or "virtual". Empty: virtual.
 	AllowHttp     bool                   `protobuf:"varint,7,opt,name=allow_http,json=allowHttp,proto3" json:"allow_http,omitempty"` // Required for an http:// endpoint.
-	CaBundle      []byte                 `protobuf:"bytes,8,opt,name=ca_bundle,json=caBundle,proto3" json:"ca_bundle,omitempty"`     // PEM. Empty: the CA settings PageBroker started with.
+	CaBundle      []byte                 `protobuf:"bytes,8,opt,name=ca_bundle,json=caBundle,proto3" json:"ca_bundle,omitempty"`     // PEM. Added to the CA file all stores share. Empty: nothing is added.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "s3_store_request.hpp"
+#include "ca_bundle_file.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -21,7 +22,7 @@ MakeStoreConfig(const S3Config& defaults, const std::string& store_id, const S3S
   if (!addressing.empty() && addressing != kPathAddressing && addressing != kVirtualAddressing)
     throw std::invalid_argument("invalid S3 addressing mode");
   if (!storage.ca_bundle().empty())
-    throw std::invalid_argument("a CA bundle for each store is not supported");
+    (void)ParseCaBundle(storage.ca_bundle());
 
   S3Config config = defaults;
   config.store_id = store_id;

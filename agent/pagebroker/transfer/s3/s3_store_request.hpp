@@ -8,7 +8,7 @@
 
 namespace snapshot::pagebroker {
 // Builds the settings of the store named in a request. Limits, timeouts and
-// the CA file come from the startup configuration. Throws std::invalid_argument
+// the CA file shared by all stores come from startup. Throws std::invalid_argument
 // for an invalid store. The message excludes credentials.
 S3Config MakeStoreConfig(const S3Config& defaults, const std::string& store_id, const S3Storage& storage);
 
