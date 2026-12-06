@@ -49,17 +49,18 @@ func (f *RestoreFailure) Unwrap() []error {
 //
 // It reads the same two fields as a caller that asks whether the container is
 // untouched: ContainerChanged and Cleanup. NonRetryable is not read, because
-// it says nothing about the container.
+// it says nothing about the container. Step is read only for a change to the
+// container: it is the step that failed, and a failed cleanup is not
+// necessarily about that step, so the cleanup text gives the cause alone.
 func (f *RestoreFailure) Changes() string {
-	while := ""
-	if f.Step != "" {
-		while = " while " + string(f.Step)
-	}
 	switch {
 	case f.ContainerChanged:
-		return "changed the container" + while
+		if f.Step == "" {
+			return "changed the container"
+		}
+		return "changed the container while " + string(f.Step)
 	case f.Cleanup != nil:
-		return "left something it could not undo" + while + ": " + f.Cleanup.Error()
+		return "left something it could not undo: " + f.Cleanup.Error()
 	}
 	return ""
 }
