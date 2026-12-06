@@ -185,8 +185,8 @@ func TestTerminalRestorePodKeepsItsRecordAfterAnAgentRestart(t *testing.T) {
 	}{
 		{
 			name:        "recorded by this agent",
-			annotations: map[string]string{podcontract.RestoreContainerIDsAnnotation: "main=abc"},
-			want:        map[string]string{"main": "abc"},
+			annotations: map[string]string{podcontract.RestoreContainerIDsAnnotation: "main=" + testContainerID},
+			want:        map[string]string{"main": testContainerID},
 		},
 		{
 			name: "restored by an older agent",

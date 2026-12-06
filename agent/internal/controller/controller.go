@@ -217,6 +217,7 @@ const (
 	restoreFinalizerUpdateFailedReason = "RestoreFinalizerUpdateFailed"
 	restoreStatusUpdateFailedReason    = "RestoreStatusUpdateFailed"
 	restoreRequestedReason             = "RestoreRequested"
+	restoreRepeatedReason              = "RestoreRepeated"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
 	restoreStatusFieldManager          = "snapshot-agent-restore"
@@ -561,11 +562,15 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))
-	} else if w.restoreHandled(pod) {
-		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
-		return
-	} else if isRestoreTerminal(pod) {
-		requeue = w.handleTerminalRestorePod(ctx, pod)
+	} else if handled := w.restoreHandled(pod); handled || isRestoreTerminal(pod) {
+		switch {
+		case len(w.startedAgain(pod)) > 0:
+			requeue = w.setRestoreInProgress(ctx, pod) != nil
+		case handled:
+			requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
+		default:
+			requeue = w.handleTerminalRestorePod(ctx, pod)
+		}
 		return
 	}
 	if pod.DeletionTimestamp != nil {
