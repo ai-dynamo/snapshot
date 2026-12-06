@@ -303,6 +303,17 @@ func (ses *testSession) rawBucket(t *testing.T, member int, bucket string) jetst
 	return kv
 }
 
+// replies observes replies to a member on a separate, unblocked connection.
+func (ses *testSession) replies(t *testing.T, ctx context.Context, member int) (*nats.Conn, *nats.Subscription) {
+	t.Helper()
+	nc := ses.rawConn(t, member)
+	inbox := session.InboxPrefix(string(ses.spec.UID), ses.spec.Members[member].ID)
+	sub, err := nc.SubscribeSync(inbox + ".>")
+	require.NoError(t, err)
+	require.NoError(t, nc.FlushWithContext(ctx))
+	return nc, sub
+}
+
 // rawConn returns a plain NATS connection of member, made the way package
 // session defines, which closes when the test ends.
 func (ses *testSession) rawConn(t *testing.T, member int) *nats.Conn {

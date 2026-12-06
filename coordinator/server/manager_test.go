@@ -203,9 +203,11 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 	for _, tt := range []struct {
 		name    string
 		restart bool
+		refuse  bool
 		reason  string
 	}{
-		{name: "the deadline works without a watch", reason: session.ReasonDeadlineExceeded},
+		{name: "the deadline works with a silent watch", reason: session.ReasonDeadlineExceeded},
+		{name: "the deadline works when the replacement watch fails", restart: true, refuse: true, reason: session.ReasonDeadlineExceeded},
 		{name: "a replacement watch catches the end", restart: true, reason: session.ReasonRefused},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -213,18 +215,31 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 			ctx := testclock.Within(t)
 			spec := h.spec(1)
 			updates := make(chan jetstream.KeyValueEntry)
-			h.srv.js = &controlledWatchStartup{
+			js := &controlledWatchStartup{
 				JetStream: h.srv.js, bucket: session.ControlBucket(string(spec.UID)), updates: updates,
 			}
+			if tt.refuse {
+				js.refused = make(chan struct{}, 1)
+			}
+			h.srv.js = js
 			require.NoError(t, h.srv.Ensure(ctx, spec))
 			a := h.srv.lookup(spec.UID)
-			if tt.restart {
+			switch {
+			case tt.refuse:
+				close(updates)
+				select {
+				case <-js.refused:
+				case <-ctx.Done():
+					t.Fatal("the coordinator did not try to replace its watch")
+				}
+				h.clock.Step(time.Hour)
+			case tt.restart:
 				member := h.wireMember(spec, 0)
 				close(updates)
 				h.awaitLog(spec, "The session's watch stopped; watching again", time.Second)
 				_, err := member.control.Create(ctx, session.KeyEnded, []byte(tt.reason))
 				require.NoError(t, err)
-			} else {
+			default:
 				h.clock.Step(time.Hour)
 			}
 			select {
@@ -245,6 +260,7 @@ type controlledWatchStartup struct {
 	jetstream.JetStream
 	bucket  string
 	updates <-chan jetstream.KeyValueEntry
+	refused chan struct{}
 }
 
 func (js *controlledWatchStartup) CreateKeyValue(
@@ -254,18 +270,26 @@ func (js *controlledWatchStartup) CreateKeyValue(
 	if err != nil || cfg.Bucket != js.bucket {
 		return kv, err
 	}
-	return &controlledControl{KeyValue: kv, first: js.updates}, nil
+	return &controlledControl{KeyValue: kv, first: js.updates, refused: js.refused}, nil
 }
 
 type controlledControl struct {
 	jetstream.KeyValue
-	first <-chan jetstream.KeyValueEntry
+	first   <-chan jetstream.KeyValueEntry
+	refused chan struct{}
 }
 
 func (kv *controlledControl) WatchFiltered(
 	ctx context.Context, keys []string, opts ...jetstream.WatchOpt,
 ) (jetstream.KeyWatcher, error) {
 	if kv.first == nil {
+		if kv.refused != nil {
+			select {
+			case kv.refused <- struct{}{}:
+			default:
+			}
+			return nil, errors.New("replacement watch refused")
+		}
 		return kv.KeyValue.WatchFiltered(ctx, keys, opts...)
 	}
 	w := controlledWatcher{updates: kv.first}

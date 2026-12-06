@@ -6,6 +6,7 @@ package sessiontest
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"net"
 	"slices"
@@ -64,9 +65,31 @@ func TestBarrier(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := testclock.Within(t)
-			sessions := h.session(t, tt.last+1).connectAll(t)
+			ses := h.session(t, tt.last+1)
+			sessions := ses.connectAll(t)
+			control := ses.raw(t, tt.last)
 			first := barrier(ctx, sessions[0], "admitted")
-			second := barrier(ctx, sessions[tt.second], "admitted")
+			awaitKey(t, control, session.BarrierKey("admitted", ses.spec.Members[0].ID))
+			var second <-chan error
+			if tt.second == 0 {
+				// Seeing the key again would only prove the first arrival.
+				_, replies := ses.replies(t, ctx, 0)
+				second = barrier(ctx, sessions[0], "admitted")
+				for {
+					reply, err := replies.NextMsgWithContext(ctx)
+					require.NoError(t, err)
+					var ack struct {
+						Error *jetstream.APIError `json:"error"`
+					}
+					if json.Unmarshal(reply.Data, &ack) == nil && ack.Error != nil {
+						require.Equal(t, jetstream.JSErrCodeStreamWrongLastSequence, ack.Error.ErrorCode)
+						break
+					}
+				}
+			} else {
+				second = barrier(ctx, sessions[tt.second], "admitted")
+				awaitKey(t, control, session.BarrierKey("admitted", ses.spec.Members[tt.second].ID))
+			}
 			requireWaiting(t, first)
 			requireWaiting(t, second)
 			require.NoError(t, sessions[tt.last].Barrier(ctx, "admitted"))
@@ -120,9 +143,12 @@ func TestBarrier(t *testing.T) {
 
 	t.Run("cancelling a waiting barrier returns at once", func(t *testing.T) {
 		ctx := testclock.Within(t)
-		sessions := h.session(t, 2).connectAll(t)
+		ses := h.session(t, 2)
+		sessions := ses.connectAll(t)
 		waiting, cancel := context.WithCancel(ctx)
 		wait := barrier(waiting, sessions[0], "release")
+		control := ses.raw(t, 1)
+		awaitKey(t, control, session.BarrierKey("release", ses.spec.Members[0].ID))
 		requireWaiting(t, wait)
 		cancel()
 		require.ErrorIs(t, <-wait, context.Canceled)
@@ -131,9 +157,13 @@ func TestBarrier(t *testing.T) {
 
 	t.Run("barriers are independent", func(t *testing.T) {
 		ctx := testclock.Within(t)
-		sessions := h.session(t, 2).connectAll(t)
+		ses := h.session(t, 2)
+		sessions := ses.connectAll(t)
 		wait := barrier(ctx, sessions[0], "one")
 		second := barrier(ctx, sessions[1], "two")
+		control := ses.raw(t, 1)
+		awaitKey(t, control, session.BarrierKey("one", ses.spec.Members[0].ID))
+		awaitKey(t, control, session.BarrierKey("two", ses.spec.Members[1].ID))
 		requireWaiting(t, wait)
 		requireWaiting(t, second)
 		require.NoError(t, sessions[1].Barrier(ctx, "one"))
@@ -144,8 +174,12 @@ func TestBarrier(t *testing.T) {
 
 	t.Run("every waiter returns when the session fails", func(t *testing.T) {
 		ctx := testclock.Within(t)
-		sessions := h.session(t, 3).connectAll(t)
+		ses := h.session(t, 3)
+		sessions := ses.connectAll(t)
 		first, second := barrier(ctx, sessions[0], "admitted"), barrier(ctx, sessions[1], "admitted")
+		control := ses.raw(t, 2)
+		awaitKey(t, control, session.BarrierKey("admitted", ses.spec.Members[0].ID))
+		awaitKey(t, control, session.BarrierKey("admitted", ses.spec.Members[1].ID))
 		requireWaiting(t, first)
 		require.NoError(t, sessions[2].Fail(ctx, session.ReasonRefused))
 		require.ErrorIs(t, <-first, &session.AbortError{Reason: session.ReasonRefused})
@@ -154,8 +188,12 @@ func TestBarrier(t *testing.T) {
 
 	t.Run("every waiter returns when the session closes", func(t *testing.T) {
 		ctx := testclock.Within(t)
-		sessions := h.session(t, 2).connectAll(t)
+		ses := h.session(t, 2)
+		sessions := ses.connectAll(t)
 		first, second := barrier(ctx, sessions[0], "admitted"), barrier(ctx, sessions[1], "other")
+		control := ses.raw(t, 1)
+		awaitKey(t, control, session.BarrierKey("admitted", ses.spec.Members[0].ID))
+		awaitKey(t, control, session.BarrierKey("other", ses.spec.Members[1].ID))
 		requireWaiting(t, first)
 		for _, s := range sessions {
 			require.NoError(t, s.Leave(ctx))
