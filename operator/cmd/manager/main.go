@@ -79,8 +79,10 @@ func main() {
 		*pageBrokerS3ConfigNamespace = os.Getenv("POD_NAMESPACE")
 	}
 	var pageBrokerS3 pageBrokerS3Settings
+	var startupCABundle []byte
 	if storageCfg.S3 != nil {
 		pageBrokerS3 = mustPageBrokerS3Settings(*pageBrokerS3SettingsPath)
+		startupCABundle = mustStartupCABundle(pageBrokerS3.CAFile)
 		if *pageBrokerS3ConfigNamespace == "" {
 			ctrl.Log.Error(fmt.Errorf("missing namespace"),
 				"pagebroker-s3-config-namespace is required with an S3 storage configuration "+
@@ -184,6 +186,7 @@ func main() {
 		DefaultStoreName: *defaultSnapshotStore,
 		BindingEnabled:   *bindNewContents,
 		MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath, mustClaimNames(*pvcClaimNames)),
+		StartupCABundle:  startupCABundle,
 		AgentAccess: &controller.AgentStoreAccess{
 			Client:    mgr.GetClient(),
 			Reader:    mgr.GetAPIReader(),

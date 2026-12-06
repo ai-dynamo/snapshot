@@ -4,7 +4,9 @@
 package controller
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 
@@ -54,6 +56,9 @@ func (r *SnapshotStoreReconciler) checkStore(ctx context.Context,
 			}
 			target.S3.CABundle = data
 		}
+		if message := restoreSettingsMismatch(target.S3.CABundle, r.StartupCABundle); message != "" {
+			return ReasonRestoreSettingsMismatch, message
+		}
 	default:
 		return ReasonInvalidLocation, "exactly one of pvc or s3 must be set"
 	}
@@ -93,4 +98,25 @@ func (r *SnapshotStoreReconciler) readConfigMapKey(ctx context.Context, name, ke
 		return value, nil
 	}
 	return nil, fmt.Errorf("ConfigMap %q has no key %q", name, key)
+}
+
+// restoreSettingsMismatch compares the CA bundle of a store with the startup
+// bundle of PageBroker, byte by byte, and names both when they differ. Two
+// ConfigMaps with the same bundle match. An empty bundle means the system
+// roots.
+func restoreSettingsMismatch(store, startup []byte) string {
+	if bytes.Equal(store, startup) {
+		return ""
+	}
+	return fmt.Sprintf("the CA bundle of the store (%s) differs from the CA bundle that PageBroker started with (%s); "+
+		"the native restore engine trusts only the startup bundle, so the store could not restore",
+		describeBundle(store), describeBundle(startup))
+}
+
+func describeBundle(bundle []byte) string {
+	if len(bundle) == 0 {
+		return "the system roots"
+	}
+	sum := sha256.Sum256(bundle)
+	return fmt.Sprintf("sha256:%x", sum[:6])
 }

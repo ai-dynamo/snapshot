@@ -76,3 +76,17 @@ func mustPageBrokerS3Settings(path string) pageBrokerS3Settings {
 	}
 	return settings
 }
+
+// mustStartupCABundle reads the CA bundle that PageBroker starts with. An empty
+// path means the system roots.
+func mustStartupCABundle(path string) []byte {
+	if path == "" {
+		return nil
+	}
+	bundle, err := os.ReadFile(path)
+	if err != nil {
+		ctrl.Log.Error(err, "unable to read the startup CA bundle of PageBroker", "path", path)
+		os.Exit(1)
+	}
+	return bundle
+}

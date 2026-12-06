@@ -385,6 +385,7 @@ func TestS3StorePassesCredentialsAndCAFromTheSnapshotNamespace(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-ca"},
 			Data:       map[string]string{"ca.crt": "PEM"},
 		})
+	f.r.StartupCABundle = []byte("PEM")
 
 	f.reconcile(t, "default")
 
@@ -754,4 +755,75 @@ func TestStoreOnAListedClaimIsCheckedAtItsMountPath(t *testing.T) {
 
 	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "team-a").Status)
 	assert.Equal(t, &storageprobe.PVC{MountPath: "/checkpoints/.claims/team-a-snapshots", BasePath: "/team-a"}, f.prober.targets[0].PVC)
+}
+
+func s3WithCA(name, configMap string) []client.Object {
+	store := s3StoreObject(name, baseTime)
+	store.Spec.S3.CABundleConfigMapRef = &snapshotv1alpha1.ConfigMapKeyReference{Name: configMap, Key: "ca.crt"}
+	return []client.Object{store, &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: configMap},
+		Data:       map[string]string{"ca.crt": "PEM-A"},
+	}}
+}
+
+func TestStoreWithTheStartupCABundleIsReady(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca-copy")...)
+	f.r.StartupCABundle = []byte("PEM-A")
+
+	f.reconcile(t, "gold")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status,
+		"two ConfigMaps with the same bundle match, because the bytes are compared")
+}
+
+func TestStoreWithAnotherCABundleCannotRestore(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	f.r.StartupCABundle = []byte("PEM-B")
+
+	f.reconcile(t, "gold")
+
+	cond := f.ready(t, "gold")
+	assert.Equal(t, metav1.ConditionFalse, cond.Status)
+	assert.Equal(t, ReasonRestoreSettingsMismatch, cond.Reason)
+	assert.Contains(t, cond.Message, "sha256:")
+	assert.Empty(t, f.prober.targets, "no access check runs against a store that cannot restore")
+}
+
+func TestStoreWithNoBundleInAnInstallationWithAPrivateCAIsMismatched(t *testing.T) {
+	f := newStoreFixture(t, s3StoreObject("gold", baseTime))
+	f.r.StartupCABundle = []byte("PEM-B")
+
+	f.reconcile(t, "gold")
+
+	cond := f.ready(t, "gold")
+	assert.Equal(t, ReasonRestoreSettingsMismatch, cond.Reason)
+	assert.Contains(t, cond.Message, "the system roots")
+}
+
+func TestStoreBundleIsAddedToAnInstallationWithTheSystemRootsAndIsMismatched(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+
+	f.reconcile(t, "gold")
+
+	assert.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
+}
+
+func TestPVCStoreNeedsNoBundleComparison(t *testing.T) {
+	f := newStoreFixture(t, pvcStoreObject("team-a", baseTime))
+	f.r.StartupCABundle = []byte("PEM-B")
+
+	f.reconcile(t, "team-a")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "team-a").Status)
+}
+
+func TestStoreBecomesReadyOnceTheStartupBundleMatches(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	f.reconcile(t, "gold")
+	require.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
+
+	f.r.StartupCABundle = []byte("PEM-A") // the operator restarted with the bundle
+	f.reconcile(t, "gold")
+
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status)
 }
