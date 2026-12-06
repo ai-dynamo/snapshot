@@ -15,6 +15,7 @@ To use them in a checkpoint and restore, follow
 | `PodSnapshot`        | Namespaced | `podsnap`         | The caller (or a controller / `SnapshotJob`) |
 | `PodSnapshotContent` | Cluster    | `podsnapcontent`  | The operator only                            |
 | `SnapshotJob`        | Namespaced | `snapjob`         | The caller                                   |
+| `SnapshotStore`      | Cluster    | —                 | The administrator, or the operator for the default store |
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
@@ -34,6 +35,7 @@ The namespaced binding for one container's snapshot; consumed by restore.
 | `source.podRef.containers` | []string | yes      | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must be a DNS label.                                    |
 | `checkpointRetryLimit`     | int32    | no       | Maximum retries for a failed standalone checkpoint, up to 10. An unset value uses `config.checkpoint.defaultRetryLimit`. Set `0` to disable retries. |
 | `containers`               | []ContainerSnapshotConfig | no       | Settings for a checkpointed container, by `name`. At most one entry. See [Container settings](#container-settings). |
+| `snapshotStoreName`        | string   | no       | The `SnapshotStore` that holds the snapshot. Empty means the default store. See [SnapshotStore](#snapshotstore). |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
 
 `status`:
@@ -83,6 +85,40 @@ when it binds a `PodSnapshot`; callers never create it.
 | `storage.artifacts[].containerName`             | string                       | Required container name; entries must be unique.                                                                                                                                                                                           |
 | `storage.artifacts[].artifactHandle`            | string                       | Required opaque publication locator within the bound store, up to 4096 characters. Callers must not interpret it as a filesystem path.                                                                                                     |
 
+### SnapshotStore
+
+The cluster-scoped description of one place for snapshots. See
+[Create a Store](../operate/configure-storage.md#create-a-store).
+
+`spec`: set exactly one of `pvc` or `s3`. The `pvc` and `s3` blocks cannot
+change to each other.
+
+| Field | Type | Required | Default | Description |
+|-------|------|----------|---------|-------------|
+| `reclaimPolicy` | string | no | `Delete` | `Delete` removes the data of a snapshot with its content. `Retain` keeps it. The content copies the value when it binds, and the value cannot change on the content. |
+| `pvc.claimName` | string | with `pvc` | — | The claim that holds the snapshots. The operator and every agent must mount it. Immutable. |
+| `pvc.subPath` | string | no | claim root | The directory in the claim. Relative, with no `.`, `..` or `.claims` part. Immutable. |
+| `s3.endpoint` | string | with `s3` | — | The service URL, with no path. Immutable. |
+| `s3.region` | string | with `s3` | — | The region. Immutable. |
+| `s3.bucket` | string | with `s3` | — | The bucket. Immutable. |
+| `s3.prefix` | string | no | none | The key prefix. Immutable. |
+| `s3.credentialsSecretRef` | {name, key} | no | workload identity | A Secret in the Snapshot namespace that holds a shared-credentials file. `key` defaults to `credentials`. |
+| `s3.addressing` | string | no | `virtual` | `path` or `virtual`. |
+| `s3.allowHTTP` | bool | no | `false` | Required for an `http://` endpoint. |
+| `s3.caBundleConfigMapRef` | {name, key} | no | system roots | A ConfigMap in the Snapshot namespace that holds a PEM bundle. `key` defaults to `ca.crt`. It must equal the CA bundle of PageBroker. |
+| `allowedNamespaces` | {from, names} | no | every namespace | `from: List` admits only the namespaces in `names`. |
+
+`status`:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `storeID` | string | The identity of the store, a digest of its location. |
+| `conditions` | []Condition | `Ready`. The reasons are `StoreReachable`, `ClaimNotMounted`, `CredentialsUnavailable`, `DuplicateStore`, `InvalidLocation`, `RestoreSettingsMismatch`, `StoreUnreachable` and `StoreTerminating`. |
+
+The operator keeps a store while content is bound to it. The default store is
+named by `storage.defaultStoreName`; the operator creates it from the `storage.*`
+values when the cluster has no store.
+
 ### SnapshotJob
 
 Runs a checkpoint-ready workload pod and checkpoints it into a `PodSnapshot` in
@@ -96,6 +132,7 @@ one declarative object.
 | `podSnapshotTemplate.targetContainers` | []string        | no       | `["main"]` | Container(s) to checkpoint. Exactly one in `v1alpha1`; each must name a container present in `podTemplate`.                                                                             |
 | `podSnapshotTemplate.checkpointRetryLimit` | int32 | no       | —          | Copied to the generated `PodSnapshot`: times a failed checkpoint may be retried, to a maximum of 10. Unset defers to `config.checkpoint.defaultRetryLimit`.                                                        |
 | `podSnapshotTemplate.containers`       | []ContainerSnapshotConfig | no       | —          | [Container settings](#container-settings), copied to the generated `PodSnapshot`. Each `name` must be in `targetContainers`.                                                            |
+| `podSnapshotTemplate.snapshotStoreName` | string | no       | default store | The `SnapshotStore` that holds the snapshot, copied to the generated `PodSnapshot`. |
 | `activeDeadlineSeconds`                | int64           | no       | `3600`     | Total time allowed for scheduling, quiesce, and dump; applied to the batch/v1 Job.                                                                                                      |
 | `nonTargetArtifacts.containers`        | []string        | no       | —          | Non-target containers that write artifacts to the snapshot volume. Must be nonempty if `nonTargetArtifacts` is set.                                                               |
 | `nonTargetArtifacts.onFailure`         | string          | no       | `Retain`   | `Retain` keeps a failed attempt's artifacts. `Cleanup` lets the operator delete them once all writers have stopped.                                                                     |

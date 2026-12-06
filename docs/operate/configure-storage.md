@@ -166,10 +166,11 @@ With `storage.type: s3`, set these values:
 - `storage.s3.region` - Bucket region
 - `storage.s3.bucket` - Bucket that holds the snapshots
 
-Credentials come from one of two places:
+Credentials of the default store come from one of two places:
 
 - `storage.s3.credentialsSecretRef` - Secret that holds a credentials file with
-  static keys
+  static keys. The chart names it in the default `SnapshotStore`. The agent and
+  the operator read it through the API, and no container mounts it
 - No Secret - the workload identity of the Snapshot pods; see
   [Use Workload Identity for S3](#use-workload-identity-for-s3)
 
@@ -178,9 +179,11 @@ including the key prefix and the credentials key.
 
 ### Optional S3 Settings
 
-These settings apply only to `storage.type: s3`. PageBroker, the node agent
-container that reads and writes the snapshot store, uses them to connect to the
-bucket and tune transfers.
+PageBroker, the node agent container that reads and writes the snapshot store,
+uses these settings to connect to the buckets and tune transfers.
+`storage.s3.addressing` and `storage.s3.caBundleConfigMapRef` apply to every S3
+store, also when the default store is a PVC. The other settings apply only to
+`storage.type: s3`.
 
 | Value | Effect | Default |
 |-------|--------|---------|
@@ -198,10 +201,9 @@ the volume.
 ### Use Workload Identity for S3
 
 Leave `storage.s3.credentialsSecretRef` empty to reach the bucket without static
-keys. No Secret is mounted. PageBroker and the operator then resolve credentials
-through the default credential chain of their S3 clients. Unlike a mounted
-credentials file, which PageBroker reads once at startup, these credentials are
-renewed by the chain itself in both components, without a restart.
+keys. PageBroker and the operator then resolve credentials through the default
+credential chain of their S3 clients. The chain renews these credentials itself
+in both components, without a restart.
 
 Two identities need access to the bucket, because uploads and restores run in
 PageBroker, and cleanup and the store access check run in the operator:
@@ -285,8 +287,12 @@ the first checkpoint fails with:
 PageBroker STORAGE_UNAVAILABLE: S3 checkpoint operation failed: S3 credentials did not resolve
 ```
 
-Check the PageBroker container's variables with the command above: no
-`AWS_SHARED_CREDENTIALS_FILE` means no Secret is mounted.
+Check the default store: an empty `spec.s3.credentialsSecretRef` means that it
+uses workload identity.
+
+```bash
+kubectl get snapshotstore default -o jsonpath='{.spec.s3.credentialsSecretRef}'
+```
 
 ### Change S3 Settings
 
@@ -830,6 +836,132 @@ and one location has one `Ready` store.
 
 A change of only `storage.defaultStoreName` restarts the operator and not the
 agents.
+
+### Create a Store
+
+A `SnapshotStore` is a cluster object that describes one place for snapshots.
+Set exactly one of `pvc` or `s3`. The location fields cannot change after you
+create the store.
+
+A PVC store uses a claim that the operator and every agent mount. Add the claim
+to `storage.pvc.claimNames` first; see [Add Claims for PVC Stores](#add-claims-for-pvc-stores).
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotStore
+metadata:
+  name: team-a
+spec:
+  reclaimPolicy: Delete
+  pvc:
+    claimName: team-a-snapshots
+    subPath: prod
+```
+
+An S3 store names the bucket and, if it needs them, a Secret and a CA bundle in
+the Snapshot namespace. Without `credentialsSecretRef`, the store uses workload
+identity; see [Use Workload Identity for S3](#use-workload-identity-for-s3).
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotStore
+metadata:
+  name: fast-s3
+spec:
+  s3:
+    endpoint: https://s3.example.com
+    region: us-east-1
+    bucket: team-a
+    prefix: snapshots
+    credentialsSecretRef:
+      name: team-a-s3
+      key: credentials
+```
+
+The operator checks each store. It writes, reads, lists and deletes a test
+object, then sets the `Ready` condition. A store that is not `Ready` takes no new
+snapshots. The reason says why:
+
+| Reason | Cause |
+| --- | --- |
+| `ClaimNotMounted` | The operator does not mount the claim |
+| `CredentialsUnavailable` | The Secret or its key is missing or empty |
+| `DuplicateStore` | An older store has the same location. The message names it |
+| `InvalidLocation` | The location is not valid, or lies inside the `artifacts` directory of an older store |
+| `RestoreSettingsMismatch` | The CA bundle of the store differs from the CA bundle that PageBroker started with. Such a store could save snapshots, but could not restore them |
+| `StoreUnreachable` | The test object failed. The message names the step |
+| `StoreTerminating` | You deleted the store while content uses it |
+
+The operator keeps a store while content is bound to it. Two metrics show the
+state of each store: `snapshot_store_ready{store}` is 1 when the store is
+`Ready`, and `snapshot_store_bound_contents{store}` counts the content bound to
+it.
+
+An agent reads the Secret and the CA bundle of a store when it prepares an
+operation, and sends them to PageBroker in the request. The operator reads them
+too, for cleanup. The chart does not mount the Secret in any container. The
+operator keeps the agent's Role limited to the Secrets and ConfigMaps that stores
+name. Every agent can read the credentials of every store.
+
+`storage.s3.addressing` and `storage.s3.caBundleConfigMapRef` set the addressing
+mode and the CA bundle that PageBroker applies to every S3 store. They apply
+when the default store is a PVC too. Two S3 stores can differ in endpoint,
+region and credentials. A store whose CA bundle differs from the one of
+PageBroker is `RestoreSettingsMismatch`.
+
+### Keep Snapshots with Retain
+
+`reclaimPolicy` says what happens to the data of a snapshot when its content is
+deleted. The store copies the value to the content when it binds, and the value
+cannot change after that. A new value applies to content bound later.
+
+- **`Delete`:** the operator removes the data with the content. This is the
+  default
+- **`Retain`:** the operator keeps the data. It writes
+  `artifacts/<content UID>/.retained` in the store and emits the event
+  `SnapshotsRetained`
+
+The file `.retained` decides, not the policy. A deletion keeps any directory
+that has the file, and so does the sweep. To keep a snapshot that was bound
+before the upgrade, create the file yourself.
+
+Every directory that a cluster writes has a file `.origin` with the ID of the
+cluster, which is the UID of its `kube-system` namespace. The operator writes it
+when it binds a content, and PageBroker writes it before the first object of a
+publication when the file is missing. A sweep removes only a directory that no
+content uses, that has no `.retained`, and whose `.origin` names its own
+cluster. A deletion skips a directory that names another cluster and emits the
+event `OtherClusterSnapshotsSkipped`. The sweep never removes a directory
+without `.origin`, so data from before the upgrade needs a manual cleanup.
+
+A deletion removes only the artifacts that the content records. The next sweep
+removes the rest of the directory, `.origin` included. A content that records
+no artifact, such as content from a release before `SnapshotStore`, therefore
+keeps its data until the next sweep. The scan interval is
+`operator.artifactCleanup.scanInterval`, 10 minutes by default.
+
+### Share a Store Between Clusters
+
+Several clusters can use one location. Each cluster deletes and sweeps only the
+directories that name it in `.origin`. The credentials of each cluster can still
+read and delete the snapshots of the others, so share a store only between
+clusters that trust each other. The directories of a cluster that you destroyed
+stay until you remove them.
+
+A store can lie inside another store, for example `team-a` and `team-a/prod`.
+Each store keeps its snapshots in its own `artifacts` directory. The operator
+refuses a store whose location is inside the `artifacts` directory of an older
+store.
+
+### One Installation per Cluster
+
+A cluster supports one Snapshot installation. The store, its status and its
+finalizer are cluster-wide, so two installations would change the same objects.
+
+A non-target artifact writer needs the snapshot volume at `/checkpoints`. When
+the default store is S3, nothing is mounted there. Non-target artifacts are
+therefore not supported in that installation, even when the job names a PVC
+store.
 
 ### Limit a Store to Namespaces
 

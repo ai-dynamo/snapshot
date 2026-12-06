@@ -58,7 +58,7 @@ kubectl get podsnapshotcontent <name> -o jsonpath='{.spec.storage}'
 
 The failure is final for that Pod. Recreate the restore Pod once the store is
 usable. A restore that is already in progress when the store becomes unusable
-is not failed at once: the agent retries it for 10 minutes, and fails it with
+is not failed at once: the agent retries it for one minute, and fails it with
 `StoreUnavailable` when the store is still unusable after that. Some containers
 can already be restored when that happens, so check the restored state before
 you recreate the Pod.

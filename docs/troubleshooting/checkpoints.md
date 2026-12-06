@@ -133,13 +133,15 @@ Whether the workload is still running after any of these: see
 ## A Checkpoint Fails with `StoreUnavailable`
 
 The content is bound to a `SnapshotStore`, and the agent on the source Pod's
-node cannot use that store. The agent fails the checkpoint before it writes
-anything. The causes and fixes are the ones of a restore: see
+node cannot use that store. The agent stops the attempt before it writes
+anything, and tries again until the retries of the `PodSnapshot` are used. The
+causes and fixes are the ones of a restore: see
 [A Restore Fails with `StoreUnavailable`](restores.md#a-restore-fails-with-storeunavailable).
-Take the snapshot again once the store is usable. If an earlier attempt of the
-same checkpoint had suspended the source Pod, this failure can end it. Check the
-Pod events for `SourcePodTerminated`, and recreate the source Pod before you take
-the snapshot again.
+When the retries are used, the checkpoint fails. Take the snapshot again once
+the store is usable. If an earlier attempt of the same checkpoint had suspended
+the source Pod, this failure can end it. Check the Pod events for
+`SourcePodTerminated`, and recreate the source Pod before you take the snapshot
+again.
 
 ## After a Failed Checkpoint, Is the Workload Still Running?
 

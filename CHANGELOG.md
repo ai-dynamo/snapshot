@@ -82,9 +82,56 @@ commit-level history for each release is on its
   checkpoint or a restore. When it cannot use the store, the operation fails
   with reason `StoreUnavailable` before any I/O. A restore that finds a usable
   copy in the node cache does not need the store. A restore that is already in
-  progress is retried for up to 10 minutes, and then fails with
-  `StoreUnavailable`. Content without a store binding is not affected. See
+  progress waits one minute before it fails with `StoreUnavailable`. Content
+  without a store binding is not affected. See
   [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
+
+- `SnapshotStore` is a new cluster-scoped kind that describes a place for
+  snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
+  names a store in `snapshotStoreName`; without a name it uses the store named by
+  `storage.defaultStoreName`, which the operator creates from the `storage.*`
+  values. A store sets `reclaimPolicy`: `Retain` keeps the data of a snapshot
+  after its content is deleted. A store can limit the namespaces that use it. The
+  operator checks each store and shows the result in the `Ready` condition. The
+  metrics `snapshot_store_ready` and `snapshot_store_bound_contents` report each
+  store. **CRD change:** install the new CRDs before the upgrade. Create stores
+  other than the default only after the agent rollout finishes. See
+  [Create a Store](docs/operate/configure-storage.md#create-a-store).
+
+- `storage.pvc.claimNames` lists claims that the operator and the agents mount,
+  so that PVC stores can use claims other than the default one. A store whose
+  claim is not listed is not `Ready`.
+
+- The operator and PageBroker mark each snapshot directory with `.origin`, the
+  ID of its cluster. A sweep removes only a directory that names its own cluster,
+  so several clusters can share one store. Data from before the upgrade has no
+  `.origin`; the sweep does not remove it. Deleting a content removes only the
+  artifacts that it records, and the next sweep removes the rest. A content that
+  records none keeps its data until the next sweep, 10 minutes by default. A
+  deletion that finds another cluster's `.origin` leaves the directory and emits
+  `OtherClusterSnapshotsSkipped`. **Before a rollback**, copy retained data out
+  of the store that `storage.*` names: the previous release deletes it. See
+  [Keep Snapshots with Retain](docs/operate/configure-storage.md#keep-snapshots-with-retain).
+
+- The node agent retries a checkpoint whose store is unavailable, with the
+  retries of its `PodSnapshot`. A restore in progress waits one minute, then
+  fails with `StoreUnavailable`. The agent reads the Secret and the CA bundle of
+  an S3 store from the Snapshot namespace and sends them to PageBroker with each
+  request, so several S3 stores can differ in endpoint, region and credentials.
+  The chart adds a Role for this, and the operator lists in it only the Secrets
+  and ConfigMaps that stores name.
+
+- **Breaking:** the operator no longer takes `--artifact-cleanup-s3-credentials-path`
+  and `--artifact-cleanup-s3-ca-bundle-path`, and the chart no longer mounts the
+  S3 credentials Secret in the operator or in PageBroker. An operator that starts
+  with either flag fails with an unknown-flag error, so remove them from
+  hand-edited arguments. `storage.s3.credentialsSecretRef` still names the Secret
+  of the default store. `storage.s3.addressing` and
+  `storage.s3.caBundleConfigMapRef` now apply to S3 stores when the default store
+  is a PVC.
+
+- A cluster supports one Snapshot installation. Non-target artifacts are not
+  supported when the default store is S3.
 
 - S3 restore tuning accepts
   `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
