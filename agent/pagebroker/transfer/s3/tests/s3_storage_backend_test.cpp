@@ -182,6 +182,27 @@ TEST(S3StorageBackendTest, ChecksLongerPayloadKeysDuringInspection)
   EXPECT_THROW(backend.BuildCheckpointInventory(source.path(), artifact, {}), std::invalid_argument);
 }
 
+TEST(S3StorageBackendTest, WritesNoOriginRecordWhenTheRecordIsEmpty)
+{
+  // The endpoint is unreachable, so any storage I/O would fail.
+  S3StorageBackend backend(TestConfig());
+  PublishedArtifact artifact;
+  artifact.set_store_id("test-store");
+  artifact.set_artifact_handle("artifacts/content-1/containers/main");
+  EXPECT_NO_THROW(backend.WriteOrigin(artifact, "", {}));
+}
+
+TEST(S3StorageBackendTest, ChecksTheOriginRecordBeforeStorageIO)
+{
+  S3StorageBackend backend(TestConfig());
+  PublishedArtifact artifact;
+  artifact.set_store_id("test-store");
+  artifact.set_artifact_handle("artifacts/content-1/containers/main");
+  EXPECT_THROW(backend.WriteOrigin(artifact, std::string(64 * 1024 + 1, 'x'), {}), std::invalid_argument);
+  artifact.set_artifact_handle("artifacts/content-1");
+  EXPECT_THROW(backend.WriteOrigin(artifact, "record", {}), std::invalid_argument);
+}
+
 TEST(S3StorageBackendTest, RejectsUnsafeIdentitiesAndAcceptsOpaqueUtf8Uids)
 {
   S3StorageBackend backend(TestConfig());

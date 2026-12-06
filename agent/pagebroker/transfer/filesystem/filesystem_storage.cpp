@@ -9,7 +9,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -31,6 +33,38 @@ constexpr std::size_t kMaxContainerNameBytes = 63;
 // artifacts/<artifact UID>/containers/<container name>.
 constexpr char kArtifactsDirectory[] = "artifacts";
 constexpr char kContainersDirectory[] = "containers";
+constexpr char kOriginName[] = ".origin";
+
+// Creates a file that does not exist and writes its bytes before it is closed.
+// Returns false when the name exists. A failed write removes the partial file.
+bool
+CreateFileExclusive(int directory, const char* name, const std::string& bytes)
+{
+  FileDescriptor file(openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+  if (file.get() < 0) {
+    if (errno == EEXIST)
+      return false;
+    throw std::system_error(errno, std::generic_category(), "create origin file");
+  }
+  std::size_t written = 0;
+  while (written < bytes.size()) {
+    const auto count = write(file.get(), bytes.data() + written, bytes.size() - written);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0) {
+      const int error = count < 0 ? errno : EIO;
+      unlinkat(directory, name, 0);
+      throw std::system_error(error, std::generic_category(), "write origin file");
+    }
+    written += static_cast<std::size_t>(count);
+  }
+  if (fsync(file.get()) != 0) {
+    const int error = errno;
+    unlinkat(directory, name, 0);
+    throw std::system_error(error, std::generic_category(), "write origin file");
+  }
+  return true;
+}
 
 bool
 IsPathWithinStorageRoot(const Path& path, const Path& relative)
@@ -243,6 +277,45 @@ Path
 DestinationPath(const StorageBackend& destination, const Path& storage_root)
 {
   return StoragePath(destination, storage_root, "destination");
+}
+
+void
+WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin)
+{
+  if (origin.empty())
+    return;
+  const Path published = DestinationPath(destination, storage_root);
+  const Path containers = published.parent_path();
+  const Path directory = containers.parent_path();
+  if (published.filename().empty() || containers.filename() != kContainersDirectory ||
+      directory.filename().empty() || directory.parent_path().filename() != kArtifactsDirectory)
+    throw std::invalid_argument("origin destination must name a publication in an artifact directory");
+  fs::create_directories(directory);
+  const FileDescriptor descriptor(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (descriptor.get() < 0)
+    throw std::system_error(errno, std::generic_category(), "open artifact directory");
+  const int fd = descriptor.get();
+
+  struct stat existing {};
+  if (fstatat(fd, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0)
+    return;
+  if (errno != ENOENT)
+    throw std::system_error(errno, std::generic_category(), "check origin file");
+
+  // Write a private name first and link it, so no reader sees a partial record.
+  std::random_device entropy;
+  const std::string temporary = std::string(kOriginName) + "." + std::to_string(entropy()) + std::to_string(entropy());
+  if (!CreateFileExclusive(fd, temporary.c_str(), origin))
+    throw std::system_error(EEXIST, std::generic_category(), "create origin file");
+  const int linked = linkat(fd, temporary.c_str(), fd, kOriginName, 0);
+  const int link_error = linked == 0 ? 0 : errno;
+  unlinkat(fd, temporary.c_str(), 0);
+  if (linked == 0 || link_error == EEXIST)
+    return;
+  // A filesystem without hard links gets the file in place.
+  if (link_error != EPERM && link_error != ENOTSUP && link_error != EOPNOTSUPP && link_error != ENOSYS)
+    throw std::system_error(link_error, std::generic_category(), "publish origin file");
+  CreateFileExclusive(fd, kOriginName, origin);
 }
 
 void

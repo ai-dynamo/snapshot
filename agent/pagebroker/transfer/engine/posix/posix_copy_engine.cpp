@@ -102,6 +102,8 @@ PosixCopyEngine::PublishCheckpoint(const Path& source, const StorageBackend& des
   // A published handle is never replaced, as in an S3 store. The agent recovers it by its target.
   if (publication && fs::exists(fs::symlink_status(filesystem_storage::DestinationPath(destination, storage_root_))))
     throw TransferError(Failure::TRANSACTION_CONFLICT, "checkpoint is already published; recover using its ID");
+  if (publication)
+    filesystem_storage::WriteOriginIfAbsent(destination, storage_root_, publication->origin);
   filesystem_storage::PublishCheckpoint(source, destination, storage_root_, inventory, mode, cancellation);
   if (publication)
     publication->published = true;

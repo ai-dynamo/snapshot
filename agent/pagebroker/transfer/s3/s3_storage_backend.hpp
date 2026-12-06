@@ -42,6 +42,10 @@ class S3StorageBackend {
   PreparedRestore PrepareRestore(const PublishedArtifact& storage, bool metadata_only,
       TransferMode mode, Cancellation cancellation) const;
 
+  // Writes `artifacts/<uid>/.origin` with the record, unless the object exists. An
+  // empty record writes nothing. The write is create-only and never replaces an object.
+  void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
+
   // Publishes payloads and the final index while retaining uncertain retry state.
   void PublishCheckpoint(const Path& source, CheckpointInventory inventory, CheckpointPublication& publication,
       Cancellation cancellation) const;

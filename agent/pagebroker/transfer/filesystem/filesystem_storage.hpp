@@ -75,6 +75,12 @@ RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destinati
 Path PrepareCheckpoint(const StorageBackend& destination, const Path& storage_root,
     const Path& staging_directory, const std::string& transaction_id, TransferMode mode);
 
+// Writes `artifacts/<uid>/.origin` next to the publication that destination names,
+// unless the file exists. It never changes an existing file, and an empty record
+// writes nothing. The record appears whole or not at all. The destination must
+// lie beneath storage_root and have the form `artifacts/<uid>/containers/<name>`.
+void WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin);
+
 // Publishes by direct rename or staged copy, checking cancellation before promotion.
 void PublishCheckpoint(const Path& source, const StorageBackend& destination, const Path& storage_root,
     const CheckpointInventory& inventory, TransferMode mode, Cancellation cancellation = {});

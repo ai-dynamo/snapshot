@@ -768,6 +768,7 @@ class RecordingS3Engine : public TransferEngine {
       CheckpointPublication* publication, Cancellation, TransferMode) const override
   {
     published_destination = destination;
+    published_origin = publication->origin;
     publication->published = true;
   }
 
@@ -776,6 +777,7 @@ class RecordingS3Engine : public TransferEngine {
   mutable StorageBackend prepared_destination;
   mutable StorageBackend inspected_destination;
   mutable StorageBackend published_destination;
+  mutable std::string published_origin;
 };
 
 S3Storage
@@ -803,6 +805,7 @@ TEST_F(BrokerTransferTest, S3CheckpointKeepsItsStorageOutOfTheCommitDescriptor)
   target->mutable_artifact()->set_artifact_uid("content-1");
   target->mutable_artifact()->set_container_name("main");
   *target->mutable_storage()->mutable_s3() = SecretStorage();
+  target->set_origin("origin record");
 
   const auto prepared = broker.HandleRequest(request);
   ASSERT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
@@ -819,6 +822,8 @@ TEST_F(BrokerTransferTest, S3CheckpointKeepsItsStorageOutOfTheCommitDescriptor)
   EXPECT_EQ(recorded->prepared_destination.s3().credentials(), kSecret);
   EXPECT_EQ(recorded->inspected_destination.s3().credentials(), kSecret);
   EXPECT_EQ(recorded->published_destination.s3().credentials(), kSecret);
+  // The origin record reaches the engine with the publication.
+  EXPECT_EQ(recorded->published_origin, "origin record");
   // A repeated Commit answers the same descriptor.
   const auto repeated = broker.HandleRequest(request);
   ASSERT_TRUE(repeated.has_commit_complete()) << repeated.DebugString();

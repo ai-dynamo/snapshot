@@ -730,12 +730,12 @@ Broker::PrepareCheckpoint(const Request& request)
   if (operation.has_target() && operation.target().storage().has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto artifact = engine.ResolveArtifactTarget(operation.target());
-    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
+    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact, operation.target().origin());
   }
   if (operation.has_target()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto artifact = engine.ResolveArtifactTarget(operation.target());
-    return StageCheckpoint(request, operation.target().storage(), engine, &artifact);
+    return StageCheckpoint(request, operation.target().storage(), engine, &artifact, operation.target().origin());
   }
   const auto& destination = RequireFilesystemDestination(operation.destination());
   const auto& engine = Engine(operation.io_engine());
@@ -744,7 +744,7 @@ Broker::PrepareCheckpoint(const Request& request)
 
 Response
 Broker::StageCheckpoint(const Request& request, const StorageBackend& destination, const TransferEngine& engine,
-      const PublishedArtifact* artifact)
+      const PublishedArtifact* artifact, std::string origin)
 {
   const bool direct = request.has_prepare_direct_checkpoint();
   const auto mode = direct ? TransferMode::Direct : TransferMode::Staged;
@@ -768,7 +768,8 @@ Broker::StageCheckpoint(const Request& request, const StorageBackend& destinatio
     bool owned = false;
     try {
       // Admission precedes backend I/O; cleanup ownership starts only after mkdir succeeds.
-      transaction->PrepareTransfer(ResourcesFor(destination, direct), kCheckpointAdmissionBytes, artifact, lifetime_);
+      transaction->PrepareTransfer(
+          ResourcesFor(destination, direct), kCheckpointAdmissionBytes, artifact, lifetime_, std::move(origin));
       transaction->set_state(Transaction::State::PREPARING);
       transaction->cancellation().ThrowIfCancelled();
       output = engine.PrepareCheckpoint(destination, staging_directory, request.transaction_id(), mode,

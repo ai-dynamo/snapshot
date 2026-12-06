@@ -22,6 +22,8 @@ const std::string kPayloadPrefix = std::string(kPayloadDirectory) + "/";
 
 constexpr char kArtifactsPrefix[] = "artifacts/";
 constexpr char kContainersComponent[] = "/containers/";
+constexpr char kOriginName[] = ".origin";
+constexpr std::size_t kMaxOriginBytes = 64 * 1024;
 
 void
 ValidateArtifactHandle(std::string_view handle)
@@ -213,11 +215,38 @@ S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, bool metadata
 }
 
 void
+S3StorageBackend::WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const
+{
+  if (origin.empty())
+    return;
+  if (origin.size() > kMaxOriginBytes)
+    throw std::invalid_argument("origin record is too large");
+  ValidateArtifactHandle(storage.artifact_handle());
+  const auto& handle = storage.artifact_handle();
+  const auto prefix = config_.prefix.empty() ? "" : config_.prefix + "/";
+  const S3ObjectLocation object{
+      config_.bucket, prefix + handle.substr(0, handle.find(kContainersComponent)) + "/" + kOriginName};
+  auto& client = Client();
+  if (client.Head(object, cancellation).has_value())
+    return;
+  try {
+    client.Put(object, origin, kMaxOriginBytes, cancellation);
+  }
+  catch (const S3Error&) {
+    // A concurrent writer may have created the object between the check and the write.
+    if (client.Head(object, cancellation).has_value())
+      return;
+    throw;
+  }
+}
+
+void
 S3StorageBackend::PublishCheckpoint(const Path& source, CheckpointInventory inventory, CheckpointPublication& publication,
     Cancellation cancellation) const
 {
   if (publication.pending_index.empty()) {
     CheckCheckpointDestination(publication.artifact, cancellation);
+    WriteOrigin(publication.artifact, publication.origin, cancellation);
     publication.pending_index = UploadCheckpointPayloads(source, inventory, publication.artifact, cancellation);
   }
   // Retry the saved index verbatim when the preceding publication outcome was uncertain.
