@@ -464,6 +464,30 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 		assert.Empty(t, r.comparison.calls, "the reopened restore was compared anyway")
 		assert.Len(t, r.events(t, podcontract.RestoreReasonIncompatible), 1, "the reopened restore was refused again")
 	})
+
+	// A refused container ends, so under restartPolicy Never its pod has ended
+	// too, and reopening it could only fail it for its phase.
+	t.Run("it leaves a refused pod that has ended", func(t *testing.T) {
+		r := newGatedRestore(t, mismatch)
+		stopEarly(r)
+
+		r.reconcile(t)
+		require.Len(t, r.events(t, podcontract.RestoreReasonIncompatible), 1, "the gate did not refuse the restore")
+
+		r.pod.Status.Phase = corev1.PodFailed
+		r.pod.Status.Conditions = append(r.pod.Status.Conditions, corev1.PodCondition{
+			Type:    corev1.PodConditionType(podcontract.RestoredCondition),
+			Status:  corev1.ConditionFalse,
+			Reason:  podcontract.RestoreReasonIncompatible,
+			Message: mismatch.Reason(),
+		})
+		r.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+
+		r.reconcile(t)
+
+		assert.Empty(t, r.events(t, podcontract.RestoreReasonFailed), "the ended pod was reopened")
+		assert.Equal(t, podcontract.RestoreReasonIncompatible, r.condition(t).Reason)
+	})
 }
 
 // Both gates log the same sentence for the same refusal, and each names the gate
