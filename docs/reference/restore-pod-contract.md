@@ -218,9 +218,9 @@ nothing.
 The proxy reserves these exit codes:
 
 - 112 (`RestoreNotRepeatableExitCode`): the restore failed, or the proxy found
-  a restore result in `/tmp/snapshot-restore` when it started. A result is
-  there at start only when a volume mounted at `/tmp` kept it from an earlier
-  container.
+  a restore sentinel in `/tmp/snapshot-restore` when it started. A sentinel
+  is there at start only when a volume mounted at `/tmp` kept it from an
+  earlier container.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored
   process. On a cold start: there was no command after the `--`, or the proxy
   could not remove the `cold-start` file.

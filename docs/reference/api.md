@@ -392,8 +392,9 @@ Sentinel files inside the volume:
 | `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
 
-The node agent writes restore results outside the volume, in each destination
-container's own filesystem, so a container that starts again finds none:
+The node agent writes the restore sentinel files outside the volume, in each
+destination container's own filesystem, so a container that starts again finds
+none:
 
 | File                                     | Written by | Meaning                                                                                                                                 |
 |------------------------------------------|------------|-----------------------------------------------------------------------------------------------------------------------------------------|

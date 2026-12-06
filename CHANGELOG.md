@@ -191,7 +191,7 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
-- **Breaking:** restore results live in each destination container's own
+- **Breaking:** restore sentinels live in each destination container's own
   filesystem. The node agent writes `restore-complete` and `restore-failed` in
   `/tmp/snapshot-restore`, not in the `snapshot-control` volume. A restore Pod
   with a probe that reads `/snapshot-control/restore-complete` fails with
