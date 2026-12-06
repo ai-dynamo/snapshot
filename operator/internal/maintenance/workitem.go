@@ -17,9 +17,9 @@ const ArtifactCleanupBlockedReason = "ArtifactCleanupBlocked"
 // data of a snapshot in its store.
 const SnapshotsRetainedReason = "SnapshotsRetained"
 
-// ForeignArtifactsSkippedReason is the Warning Event reason for a deletion
+// OtherClusterSnapshotsSkippedReason is the Warning Event reason for a deletion
 // that leaves a directory which names another cluster.
-const ForeignArtifactsSkippedReason = "ForeignArtifactsSkipped"
+const OtherClusterSnapshotsSkippedReason = "OtherClusterSnapshotsSkipped"
 
 // Mode selects which maintenance operation a work item performs.
 type Mode string

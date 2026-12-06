@@ -18,6 +18,9 @@ type Backend interface {
 	Name() string
 	// Delete is a no-op when contentUID has nothing to remove.
 	Delete(ctx context.Context, contentUID string) error
+	// DeleteHandles removes only the artifacts that the handles name below the
+	// directory of contentUID. It leaves the markers and any other file.
+	DeleteHandles(ctx context.Context, contentUID string, handles []string) error
 	Candidates(ctx context.Context, logger logr.Logger) (map[string]struct{}, error)
 	// ReadMarker returns a marker file of one content directory, or false
 	// when it is absent.

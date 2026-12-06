@@ -576,3 +576,22 @@ func TestSharedCredentialsFileProviderFailsWithoutKeys(t *testing.T) {
 	_, err := sharedCredentialsFileProvider(credentialsPath).Retrieve(context.Background())
 	require.Error(t, err)
 }
+
+func TestS3BackendDeleteHandlesRemovesOnlyTheObjectsBelowEachHandle(t *testing.T) {
+	api := &fakeS3API{listPages: []*s3.ListObjectsV2Output{{
+		Contents:    []s3types.Object{{Key: aws.String("snapshots/artifacts/uid-1/containers/main/data")}},
+		IsTruncated: aws.Bool(false),
+	}}}
+	b := newTestS3Backend(api)
+
+	require.NoError(t, b.DeleteHandles(context.Background(), "uid-1", []string{
+		"artifacts/uid-1/containers/main",
+		"artifacts/uid-1/.origin",
+		"artifacts/uid-2/containers/main",
+		"artifacts/uid-1/../uid-2/containers/main",
+	}))
+
+	require.Len(t, api.deleteInputs, 1, "only the first handle names a place below the content's directory")
+	assert.Equal(t, "snapshots/artifacts/uid-1/containers/main/data",
+		aws.ToString(api.deleteInputs[0].Delete.Objects[0].Key))
+}

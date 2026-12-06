@@ -137,7 +137,7 @@ func configuredStoreID(cfg storage.Config, configPath string) (string, error) {
 		}
 		cfg.S3.Prefix = normalizedPrefix
 		switch cfg.S3.Addressing {
-		case "", "path", "virtual":
+		case "", addressingPath, "virtual":
 		default:
 			return "", fmt.Errorf("S3 addressing must be path or virtual, got %q", cfg.S3.Addressing)
 		}

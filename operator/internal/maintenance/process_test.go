@@ -45,7 +45,20 @@ func prepareTestArtifactRoot(t *testing.T, uid string) (string, string) {
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".tmp"), 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".tmp", "partial"), []byte("x"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "containers", "main"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "containers", "main", "checkpoint"), []byte("x"), 0o600))
 	return base, root
+}
+
+// withHandle records the handle of one published container on the content.
+func withHandle(content *snapshotv1alpha1.PodSnapshotContent) *snapshotv1alpha1.PodSnapshotContent {
+	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
+		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{
+			ContainerName:  "main",
+			ArtifactHandle: "artifacts/" + string(content.UID) + "/containers/main",
+		}},
+	}
+	return content
 }
 
 func testConfig(basePath string) operatortypes.ArtifactCleanupConfig {
@@ -79,7 +92,8 @@ func TestProcessDeleteContentRequiresConfiguredStore(t *testing.T) {
 			require.NoError(t, q.client.Get(context.Background(), client.ObjectKeyFromObject(content), current))
 			if tt.wantMatch {
 				require.NoError(t, err)
-				assert.NoDirExists(t, root)
+				assert.NoDirExists(t, filepath.Join(root, "containers", "main"))
+				assert.DirExists(t, root, "the sweep removes the rest of the directory")
 				assert.Equal(t, []string{"example.com/keep"}, current.Finalizers)
 			} else {
 				require.ErrorIs(t, err, coordination.ErrStoreMismatch)
@@ -125,11 +139,13 @@ func TestProcessDeleteContentRemovesRootAndFinalizer(t *testing.T) {
 		Name: "content", UID: types.UID("uid-2"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{"example.com/other", PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, _ := newTestQueue(t, base, content)
 
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-2")))
-	_, err := os.Lstat(root)
+	_, err := os.Lstat(filepath.Join(root, "containers", "main"))
 	require.True(t, os.IsNotExist(err))
+	require.DirExists(t, filepath.Join(root, ".tmp"), "only the recorded handle is removed")
 
 	current := &snapshotv1alpha1.PodSnapshotContent{}
 	require.NoError(t, q.client.Get(context.Background(), client.ObjectKey{Name: content.Name}, current))
@@ -167,6 +183,7 @@ func TestProcessDeleteContentRetainsFinalizerWhenRootIsUnsafe(t *testing.T) {
 		Name: "content", UID: types.UID("uid-3"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, recorder := newTestQueue(t, base, content)
 
 	err = q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-3"))
@@ -191,6 +208,7 @@ func TestProcessDeleteContentRetainsFinalizerWhenArtifactsRootIsSymlink(t *testi
 		Name: "content", UID: types.UID("uid-4"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, recorder := newTestQueue(t, base, content)
 
 	err = q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-4"))
@@ -464,14 +482,14 @@ func TestProcessDeleteContentSerializesOnSameArtifactKey(t *testing.T) {
 
 func boundTestContent(t *testing.T, name, uid string) *snapshotv1alpha1.PodSnapshotContent {
 	t.Helper()
-	return &snapshotv1alpha1.PodSnapshotContent{
+	return withHandle(&snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(uid), ResourceVersion: "1"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 			Storage: &snapshotv1alpha1.CheckpointStorageBinding{
 				StoreID: "store-v1-" + fixedHex(),
 			},
 		},
-	}
+	})
 }
 
 // fixedHex returns a syntactically valid 64-hex-character store ID suffix.

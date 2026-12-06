@@ -57,7 +57,7 @@ func loadPageBrokerS3Settings(path string) (pageBrokerS3Settings, error) {
 
 func (s pageBrokerS3Settings) validate() error {
 	switch s.Addressing {
-	case "", "path", "virtual":
+	case "", addressingPath, "virtual":
 	default:
 		return fmt.Errorf("PageBroker S3 addressing must be path or virtual, got %q", s.Addressing)
 	}

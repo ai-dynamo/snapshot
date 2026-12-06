@@ -104,6 +104,11 @@ func NewS3Backend(ctx context.Context, cfg S3Config) (*S3Backend, error) {
 	return &S3Backend{client: client, bucket: cfg.Bucket, artifactsPrefix: s3ArtifactsPrefix(cfg.Prefix)}, nil
 }
 
+// NewS3BackendWithClient builds an S3Backend on a client the caller made.
+func NewS3BackendWithClient(client *s3.Client, bucket, prefix string) *S3Backend {
+	return &S3Backend{client: client, bucket: bucket, artifactsPrefix: s3ArtifactsPrefix(prefix)}
+}
+
 // S3ClientConfig describes how to reach one S3-compatible service. Credentials
 // come from Credentials, else from the file at CredentialsPath, else from the
 // default credential chain without instance metadata. The CA bundle comes from
@@ -223,7 +228,26 @@ func (b *S3Backend) Name() string {
 // Delete removes every object under the content's artifact prefix; it is a
 // no-op when nothing exists for contentUID.
 func (b *S3Backend) Delete(ctx context.Context, contentUID string) error {
-	prefix := b.artifactsPrefix + contentUID + "/"
+	return b.deletePrefix(ctx, b.artifactsPrefix+contentUID+"/")
+}
+
+// DeleteHandles removes the objects below each handle of the content. It
+// leaves the markers and everything else; the next sweep removes what remains.
+// A handle outside the content's directory is skipped.
+func (b *S3Backend) DeleteHandles(ctx context.Context, contentUID string, handles []string) error {
+	for _, handle := range handles {
+		rest, ok := handleSubpath(contentUID, handle)
+		if !ok {
+			continue
+		}
+		if err := b.deletePrefix(ctx, b.artifactsPrefix+contentUID+"/"+rest+"/"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (b *S3Backend) deletePrefix(ctx context.Context, prefix string) error {
 	var continuationToken *string
 	for {
 		page, err := b.client.ListObjectsV2(ctx, &s3.ListObjectsV2Input{

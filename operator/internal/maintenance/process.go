@@ -78,7 +78,7 @@ func (q *Queue) processDeleteContent(ctx context.Context, key WorkItemKey) error
 			return q.removeFinalizer(ctx, content)
 		}
 	}
-	if err := backend.Delete(ctx, string(content.UID)); err != nil {
+	if err := backend.DeleteHandles(ctx, string(content.UID), recordedHandles(content)); err != nil {
 		if errors.Is(err, backends.ErrUnsafeArtifact) {
 			q.recorder.Eventf(content, corev1.EventTypeWarning, ArtifactCleanupBlockedReason,
 				"Artifact cleanup is blocked by an unsafe artifact root; remove it manually after verification: %v", err)
@@ -132,7 +132,7 @@ func (q *Queue) keepOrSkip(ctx context.Context, backend Backend, content *snapsh
 		return false, err
 	}
 	if found && !originNamesCluster(origin, q.config.ClusterID) {
-		q.recorder.Eventf(content, corev1.EventTypeWarning, ForeignArtifactsSkippedReason,
+		q.recorder.Eventf(content, corev1.EventTypeWarning, OtherClusterSnapshotsSkippedReason,
 			"The directory %s names another cluster and stays in the store", artifactDirectory(uid))
 		return true, nil
 	}

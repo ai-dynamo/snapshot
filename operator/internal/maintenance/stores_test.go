@@ -157,7 +157,7 @@ func TestDeleteContentSkipsADirectoryThatNamesAnotherCluster(t *testing.T) {
 
 	assert.DirExists(t, root)
 	assert.Empty(t, finalizers(t, q, "content"))
-	assert.Contains(t, <-recorder.Events, ForeignArtifactsSkippedReason)
+	assert.Contains(t, <-recorder.Events, OtherClusterSnapshotsSkippedReason)
 }
 
 func TestDeleteContentRemovesTheDirectoryOfThisClusterOrWithNoOrigin(t *testing.T) {
@@ -171,12 +171,13 @@ func TestDeleteContentRemovesTheDirectoryOfThisClusterOrWithNoOrigin(t *testing.
 				markers[backends.MarkerOrigin] = origin(t, thisCluster)
 			}
 			root := writeDirectory(t, base, "uid-1", markers)
-			content := storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+			content := withHandle(storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete))
 			q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
 
 			require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
 
-			assert.NoDirExists(t, root)
+			assert.NoDirExists(t, filepath.Join(root, "containers", "main"))
+			assert.DirExists(t, root, "the sweep removes the rest of the directory, markers included")
 			assert.Empty(t, finalizers(t, q, "content"))
 		})
 	}
@@ -228,12 +229,12 @@ func TestContentWithNoStoreNameResolvesByIDAndPrefersAStoreThatIsNotADuplicate(t
 	original := readyStore("b-original", "id-a")
 	dirs := pvcStores{"a-duplicate": t.TempDir(), "b-original": t.TempDir()}
 	root := writeDirectory(t, dirs["b-original"], "uid-1", nil)
-	content := storeContent("content", "uid-1", "", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+	content := withHandle(storeContent("content", "uid-1", "", "id-a", snapshotv1alpha1.ReclaimPolicyDelete))
 	q, _ := storeQueue(t, dirs, duplicate, original, content)
 
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
 
-	assert.NoDirExists(t, root)
+	assert.NoDirExists(t, filepath.Join(root, "containers", "main"))
 }
 
 func TestSweepDeletesOnlyOrphansOfThisClusterThatNothingKeeps(t *testing.T) {
@@ -334,4 +335,15 @@ func TestOriginNamesClusterRejectsUnreadableAndUnknownVersions(t *testing.T) {
 	assert.False(t, originNamesCluster([]byte("not json"), thisCluster))
 	assert.False(t, originNamesCluster([]byte(`{"version":2,"clusterID":"cluster-this"}`), thisCluster))
 	assert.False(t, originNamesCluster([]byte(`{"version":1}`), ""))
+}
+
+func TestDeleteContentWithNoRecordedHandleLeavesTheDirectoryToTheSweep(t *testing.T) {
+	base := t.TempDir()
+	root := writeDirectory(t, base, "uid-1", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	content := storeContent("content", "uid-1", "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
+
+	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1")))
+	assert.Empty(t, finalizers(t, q, "content"))
+	assert.DirExists(t, filepath.Join(root, "containers", "main"), "nothing was recorded, so nothing is removed")
 }

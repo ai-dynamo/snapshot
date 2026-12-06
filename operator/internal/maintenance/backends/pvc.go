@@ -38,6 +38,22 @@ func (b *PVCBackend) Delete(_ context.Context, contentUID string) error {
 	return removeArtifactRoot(b.basePath, contentUID)
 }
 
+// DeleteHandles removes the directories that the handles name below the
+// content's directory. It leaves the markers and everything else; the next
+// sweep removes what remains. A handle outside the directory is skipped.
+func (b *PVCBackend) DeleteHandles(_ context.Context, contentUID string, handles []string) error {
+	for _, handle := range handles {
+		rest, ok := handleSubpath(contentUID, handle)
+		if !ok {
+			continue
+		}
+		if err := removeOwnedSubpath(b.basePath, contentUID, rest); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (b *PVCBackend) Candidates(_ context.Context, logger logr.Logger) (map[string]struct{}, error) {
 	return enumerateSweepCandidates(b.basePath, logger)
 }
@@ -109,6 +125,33 @@ func removeOwnedRoot(basePath, directory, uid string) error {
 	}
 	if err := os.RemoveAll(root); err != nil {
 		return fmt.Errorf("remove artifact root %q: %w", root, err)
+	}
+	return nil
+}
+
+func removeOwnedSubpath(basePath, uid, subpath string) error {
+	artifactsRoot, root, err := resolveOwnedRoot(basePath, "", uid)
+	if err != nil {
+		return err
+	}
+	if err := artifact.ValidateDirectory(artifactsRoot); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+	}
+	if err := artifact.ValidateDirectory(root); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+	}
+	target := filepath.Join(root, filepath.FromSlash(subpath))
+	if err := artifact.ValidateContainment(root, target); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(target); err != nil {
+		return fmt.Errorf("remove artifact %q: %w", target, err)
 	}
 	return nil
 }
