@@ -166,6 +166,9 @@ This proposal has these limitations:
   is not supported. Snapshot does not scan the disk, so the node cache object
   reports the copy as `Ready` until a restore does not find it
   ([Failure and Recovery](#failure-and-recovery)).
+- **Snapshots that share one content:** Not defined yet. How a policy entry
+  maps to a content that several snapshots share depends on
+  [SNEP-740](../740-shared-snapshot/README.md).
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -280,12 +283,13 @@ One fill follows these steps:
 
 1. The cache controller reads the `PodSnapshotContent` that the entry names,
    and asks PageBroker to fill the copy. The request names the
-   `PodSnapshotContent` UID and its storage binding, and no path.
+   `PodSnapshotContent` UID, its storage binding, and the free space under
+   the size limit. It names no path.
 2. PageBroker reads the list of files and their sizes. With an S3 store, the
    list is the `index.json` of the snapshot. With a PVC store, PageBroker
    lists the snapshot directory.
 3. If a size limit is set, PageBroker refuses the fill when the snapshot
-   does not fit within it.
+   does not fit in that free space.
 4. PageBroker copies the files, for all containers of the snapshot, into one
    temporary directory, `.fill/`, beside `artifacts/` in the node cache. It
    writes with direct I/O from a fixed set of buffers, so the memory of a
@@ -391,11 +395,14 @@ flowchart TD
 *I3: The removal of one copy.*
 
 The cache controller removes a copy only when it can read the node cache
-object of its node. When it cannot, it removes nothing. The coordinator
-follows the same principle ([Selecting Copies](#selecting-copies)).
+object of its node. When it cannot, or when the object does not exist, it
+removes nothing. The coordinator follows the same principle
+([Selecting Copies](#selecting-copies)).
 
 A removal waits as long as a restore reads the copy. A fill of a copy that
-is no longer in `spec.snapshots` is cancelled.
+is no longer in `spec.snapshots` is cancelled. If a policy selects the copy
+again during its removal, the removal ends first, and the copy is then
+filled again.
 
 To remove a copy from one node only, the administrator changes the labels of
 that node, or changes the policy, so that no policy selects the copy for
