@@ -3,6 +3,7 @@
 
 #include "tests/broker_transfer_fixture.hpp"
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -11,6 +12,20 @@ namespace snapshot::pagebroker {
 namespace {
 constexpr char kStoreId[] = "store-v1-0000000000000000000000000000000000000000000000000000000000000001";
 constexpr char kHandle[] = "artifacts/content-uid/containers/main";
+
+S3Config ObjectStoreConfig()
+{
+  S3Config config;
+  config.store_id = "test-store";
+  config.bucket = "test-bucket";
+  config.transfer.connection.region = "us-east-1";
+  config.transfer.connection.endpoint = "https://unused.invalid";
+  const auto* addressing = std::getenv(kS3VirtualAddressingEnv);
+  config.transfer.connection.use_virtual_addressing = !addressing || std::string(addressing) != kS3VirtualAddressingDisabled;
+  if (const auto* ca = std::getenv(kAwsCaBundleEnv))
+    config.transfer.connection.ca_file = ca;
+  return config;
+}
 }  // namespace
 
 class BrokerFilesystemArtifactTest : public BrokerTransferTest {
@@ -226,6 +241,31 @@ TEST_F(BrokerFilesystemArtifactTest, RefusesAStoreOutsideTheStorageRoot)
 
   EXPECT_TRUE(response.has_failure()) << response.DebugString();
   EXPECT_FALSE(fs::exists(staging_ / "elsewhere"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, ObjectStoreBrokerServesAStoreBelowItsFilesystemStoreRoot)
+{
+  Broker broker(staging_, {}, nullptr, ObjectStoreConfig(), kDefaultTransactionLifetime, {}, {}, storage_);
+
+  const auto artifact = Publish(broker, "save");
+  auto request = RequestFor("load");
+  *request.mutable_staged_restore()->mutable_artifact() = artifact;
+  const auto restored = broker.HandleRequest(request);
+
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "manifest.yaml"));
+  EXPECT_FALSE(restored.has_failure()) << restored.DebugString();
+}
+
+TEST_F(BrokerFilesystemArtifactTest, ObjectStoreBrokerRefusesAFilesystemStoreWithoutARoot)
+{
+  Broker broker(staging_, storage_, nullptr, ObjectStoreConfig());
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+
+  const auto response = broker.HandleRequest(request);
+
+  EXPECT_TRUE(response.has_failure()) << response.DebugString();
+  EXPECT_FALSE(fs::exists(Store()));
 }
 
 TEST_F(BrokerFilesystemArtifactTest, RefusesAnEngineOtherThanPosixCopy)
