@@ -956,7 +956,7 @@ def test_refused_restore_says_why_and_does_no_criu_work(
 
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreIncompatible"})
         time.sleep(2 * RESTORE_RESYNC_SECONDS + 5)
-        assert restore_event_count(config.namespace, run.restore_pod, "RestoreIncompatible") == 1
+        assert_refusal_not_retried(config.namespace, run.restore_pod)
         assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
         assert_refusal_did_no_criu_work(config, run, source_node)
     except Exception:
@@ -1000,7 +1000,7 @@ def test_refused_cpu_restore_says_why_and_does_no_criu_work(
 
         assert_restore_events(config.namespace, run.restore_pod, {"RestoreIncompatible"})
         time.sleep(2 * RESTORE_RESYNC_SECONDS + 5)
-        assert restore_event_count(config.namespace, run.restore_pod, "RestoreIncompatible") == 1
+        assert_refusal_not_retried(config.namespace, run.restore_pod)
         assert "RestoreFailed" not in restore_event_reasons(config.namespace, run.restore_pod)
         assert_refusal_did_no_criu_work(config, run, source_node)
     except Exception:
@@ -1772,13 +1772,26 @@ def assert_refusal_did_no_criu_work(config: k8s.E2EConfig, run: snap.TestRun, no
     """A refusal costs no CRIU work, so the workload never sees restore-complete.
 
     The agent writes restore-failed instead, and the restore proxy ends the
-    container. Without the proxy, nothing ends it, and it keeps waiting.
+    container. A container that starts after the refusal is restored again and
+    refused again. Without the proxy, nothing ends it, and it keeps waiting.
     """
     if snap.restore_proxy_on(config, node):
         exit_code = snap.wait_for_container_exit(config.namespace, run.restore_pod)
         assert exit_code == snap.RESTORE_NOT_REPEATABLE_EXIT
     else:
         assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+
+
+def assert_refusal_not_retried(namespace: str, pod_name: str) -> None:
+    """The agent refuses once, and once more for each container that starts after.
+
+    A refusal before the container runs leaves that container no result, so
+    the agent restores it again when it starts. Under restartPolicy Never, that
+    happens at most once.
+    """
+    repeated = restore_event_count(namespace, pod_name, "RestoreRepeated")
+    assert repeated <= 1
+    assert restore_event_count(namespace, pod_name, "RestoreIncompatible") == 1 + repeated
 
 
 def restore_event_count(namespace: str, pod_name: str, reason: str) -> int:
