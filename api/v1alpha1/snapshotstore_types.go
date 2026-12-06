@@ -125,10 +125,11 @@ type S3StoreSpec struct {
 	// +kubebuilder:validation:Pattern=`^https?://(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$`
 	Endpoint string `json:"endpoint"`
 
-	// Region is the bucket's region.
+	// Region is the bucket's region, in visible ASCII characters.
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^[!-~]+$`
 	Region string `json:"region"`
 
 	// Bucket holds the snapshots. It is a DNS-style name: lowercase letters,

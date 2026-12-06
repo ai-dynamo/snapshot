@@ -153,6 +153,8 @@ func TestSnapshotStoreCreateAdmission(t *testing.T) {
 		{"s3-endpoint-ipv6", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://[fd00::7]" }, true},
 		{"s3-endpoint-ipv6-and-port", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "https://[fd00::7]:9000" }, true},
 		{"s3-bucket-uppercase", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Bucket = "Snapshots" }, false},
+		{"s3-region-non-ascii", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Region = "us-éast-1" }, false},
+		{"s3-region-with-space", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Region = "us east" }, false},
 		{"s3-bucket-short", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Bucket = "ab" }, false},
 		{"s3-http-without-allow", s3Store, func(c *snapshotv1.SnapshotStore) { c.Spec.S3.Endpoint = "http://s3.example.com" }, false},
 		{"s3-http-with-allow", s3Store, func(c *snapshotv1.SnapshotStore) {
@@ -393,6 +395,9 @@ func TestSnapshotStoreNameOnRequestsAndContent(t *testing.T) {
 		{"store-without-policy", snapshotv1.CheckpointStorageBinding{StoreID: storeID, SnapshotStoreName: "gold"}, false},
 		{"policy-unknown", snapshotv1.CheckpointStorageBinding{
 			StoreID: storeID, SnapshotStoreName: "gold", ReclaimPolicy: "Archive",
+		}, false},
+		{"store-name-not-a-dns-name", snapshotv1.CheckpointStorageBinding{
+			StoreID: storeID, SnapshotStoreName: "Fast S3", ReclaimPolicy: snapshotv1.ReclaimPolicyDelete,
 		}, false},
 		{"store-too-long", snapshotv1.CheckpointStorageBinding{
 			StoreID: storeID, SnapshotStoreName: longName, ReclaimPolicy: snapshotv1.ReclaimPolicyDelete,

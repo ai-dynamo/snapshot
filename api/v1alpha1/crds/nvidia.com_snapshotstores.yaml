@@ -201,9 +201,10 @@ spec:
                     pattern: ^([!-.0-\[\]-~]+(/[!-.0-\[\]-~]+)*)?$
                     type: string
                   region:
-                    description: Region is the bucket's region.
+                    description: Region is the bucket's region, in visible ASCII characters.
                     maxLength: 255
                     minLength: 1
+                    pattern: ^[!-~]+$
                     type: string
                 required:
                 - bucket

@@ -405,6 +405,7 @@ spec:
                       StoreID says where the data is; the store says how to reach it.
                     maxLength: 63
                     minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                     type: string
                   storeID:
                     description: StoreID is the versioned canonical storage identity

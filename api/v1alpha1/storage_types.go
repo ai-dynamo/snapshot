@@ -17,6 +17,7 @@ type CheckpointStorageBinding struct {
 	// StoreID says where the data is; the store says how to reach it.
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
 	// +optional
 	SnapshotStoreName string `json:"snapshotStoreName,omitempty"`
 
