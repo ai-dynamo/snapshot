@@ -69,9 +69,9 @@ type NodeController struct {
 	checkpointFn              func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
 	fetchManifestFn           func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
 	restoreFn                 func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
-	writeRestoreResultFn      func(int, string, []byte) error
+	writeRestoreSentinelFn    func(int, string, []byte) error
 	writePodControlSentinelFn func(string, string, string, []byte) error
-	restoreResultExistsFn     func(int, string) (bool, error)
+	restoreSentinelExistsFn   func(int, string) (bool, error)
 	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
@@ -297,9 +297,9 @@ func newDefaultController(
 		),
 
 		restoreFn:                 executor.Restore,
-		writeRestoreResultFn:      snapshotruntime.WriteRestoreResult,
+		writeRestoreSentinelFn:    snapshotruntime.WriteRestoreSentinel,
 		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
-		restoreResultExistsFn:     snapshotruntime.RestoreResultExists,
+		restoreSentinelExistsFn:   snapshotruntime.RestoreSentinelExists,
 		sendSignalFn:              snapshotruntime.SendSignalToPID,
 		hostProcPath:              snapshotruntime.HostProcPath,
 		stagingCapacityFn:         snapshotruntime.StagingCapacity,
@@ -1296,7 +1296,7 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("resolve restore container before checking completion sentinel: %w", err)
 	}
-	exists, err := op.controller.restoreResultExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	exists, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
 	if err != nil {
 		return false, fmt.Errorf("check restore completion sentinel: %w", err)
 	}
@@ -1388,7 +1388,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 	// Any PID inside the container mount namespace reaches the container's
 	// own root filesystem through /host/proc/<pid>/root.
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
-	if err := w.writeRestoreResultFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
+	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
 		op.markRestoreFailed(placeholderHostPID)
 		if killErr := op.killPlaceholder(placeholderHostPID, "restore sentinel failed"); killErr != nil {
@@ -1404,7 +1404,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 // not come even when the kill does not land. It is best effort: the kill must
 // happen whether or not the marker was written.
 func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
-	if err := op.controller.writeRestoreResultFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
 		op.log.Error(err, "Failed to write restore-failed sentinel")
 	}
 }
