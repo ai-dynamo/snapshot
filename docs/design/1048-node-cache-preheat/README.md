@@ -80,6 +80,8 @@ This proposal excludes these features:
 - Saving a copy during a checkpoint or a restore.
 - Preferring nodes that hold a copy when scheduling restore Pods.
 - Checksums of file contents.
+- Snapshots that share one content
+  ([SNEP-740](../740-shared-snapshot/README.md)).
 - Requests from users who are not administrators.
 - Snapshot stores that are local to a node
   ([#1007](https://github.com/ai-dynamo/snapshot/issues/1007)).
@@ -172,9 +174,6 @@ This proposal has these limitations:
   ([Failure and Recovery](#failure-and-recovery)).
 - **Node cache disabled:** Disabling the node cache does not remove the
   copies. They stay on the disk until the administrator deletes them.
-- **Snapshots that share one content:** Not defined yet. How a policy entry
-  maps to a content that several snapshots share depends on
-  [SNEP-740](../740-shared-snapshot/README.md).
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -273,6 +272,10 @@ the source of a node whose status is older than five minutes. A node with
 nothing to fill does not write it, so an old status on such a node is
 normal.
 
+A cache controller that cannot read its node cache object for five minutes
+cancels its fill. Until it does, more nodes than the store limit can read
+the snapshot store.
+
 The object shows where each copy is:
 
 | Entry in `spec.snapshots` | State in `status.snapshots` | Meaning |
@@ -366,8 +369,9 @@ rules apply:
 - A fill that fails or reaches the timeout counts as an attempt. The cache
   controller then reports the copy as `Pending`, with the count and the
   cause.
-- A fill that is refused for the size limit, cancelled, or interrupted by a
-  restart does not count.
+- A fill that is refused for the size limit, cancelled, or interrupted by
+  an agent restart does not count.
+- A fill that a PageBroker restart interrupts counts as an attempt.
 - The node cache object holds the count, so an agent restart keeps it.
 - After the third failure the copy is `Failed` with the reason
   `RetriesExhausted`, and the cache controller makes no further attempt.
@@ -391,9 +395,10 @@ One removal follows these steps:
    copy for a new restore. New restores read the snapshot store.
 2. The cache controller waits for the restores that already selected the
    copy. The restore path of the agent and the cache controller share one
-   list in memory. A restore is in it from the choice of the source until
-   the restore ends.
-3. PageBroker deletes the directory of the copy.
+   list in memory. A restore enters it in the same step that chooses the
+   copy, and leaves it when the restore ends.
+3. PageBroker deletes the directory of the copy. It refuses while one of
+   its restores has the copy open, and the cache controller tries again.
 4. The cache controller removes the copy from the status.
 
 Illustration I3 shows the decision and the steps.
@@ -433,9 +438,11 @@ times.
 - **Agent restart:** The cache controller asks PageBroker to delete what is
   left in `.fill/`. A fill that was running starts again, and a removal that
   was running continues. The list of restores in [Removal](#removal) is in
-  memory only. Running restores are interrupted. One that the new agent
-  resumes chooses its source again.
-- **PageBroker restart:** A fill that was running starts again.
+  memory only, and is empty after a restart. A restore that still reads a
+  copy is protected by PageBroker, which does not delete a copy that it has
+  open.
+- **PageBroker restart:** A fill that was running starts again, and counts
+  as an attempt.
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
   Nodes, and node cache objects again and continues. Until then, no copy
   is added or removed, waiting nodes wait, and a running fill continues.
