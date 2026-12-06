@@ -324,6 +324,14 @@ type stubBackend struct {
 
 func (b stubBackend) Name() string { return backends.NamePVC }
 
+func (b stubBackend) ReadMarker(context.Context, string, string) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (b stubBackend) WriteMarker(context.Context, string, string, []byte) (bool, error) {
+	return false, nil
+}
+
 func (b stubBackend) Delete(ctx context.Context, _ string) error { return b.delete(ctx) }
 
 func (b stubBackend) Candidates(context.Context, logr.Logger) (map[string]struct{}, error) {
