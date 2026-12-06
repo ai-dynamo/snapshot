@@ -111,25 +111,25 @@ const (
 	// release.
 	LegacyRestoreStandbyModeEnv = "DYN_SNAPSHOT_RESTORE_STANDBY"
 
-	// RestoreResultDirPath is the directory, in a destination container's own
+	// RestoreSentinelDirPath is the directory, in a destination container's own
 	// root filesystem, that holds RestoreCompleteFile, RestoreFailedFile and
 	// ColdStartFile. A container that starts again gets a new root filesystem,
-	// and with it no result.
-	RestoreResultDirPath = "/tmp/snapshot-restore"
+	// and with it no sentinel.
+	RestoreSentinelDirPath = "/tmp/snapshot-restore"
 
 	// RestoreCompleteFile is written by the Snapshot agent in
-	// RestoreResultDirPath when restore has completed and the workload may
+	// RestoreSentinelDirPath when restore has completed and the workload may
 	// resume. Its contents are key=value lines built by FormatRestoreComplete;
 	// workloads that only gate on the file's existence may ignore them.
 	RestoreCompleteFile = "restore-complete"
 
-	// RestoreFailedFile is written by the Snapshot agent in RestoreResultDirPath
+	// RestoreFailedFile is written by the Snapshot agent in RestoreSentinelDirPath
 	// before it kills a destination container whose restore failed. The failing
 	// container never acts on it.
 	RestoreFailedFile = "restore-failed"
 
 	// ColdStartFile is an empty file the Snapshot agent writes in
-	// RestoreResultDirPath to tell a destination container's restore proxy to
+	// RestoreSentinelDirPath to tell a destination container's restore proxy to
 	// give up on the restore and run the container's own command in its place
 	// (an in-place cold start).
 	ColdStartFile = "cold-start"
