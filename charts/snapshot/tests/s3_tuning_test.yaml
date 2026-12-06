@@ -68,6 +68,23 @@ tests:
       - notExists:
           path: data["model-streamer.json"]
 
+  - it: mounts the settings file that the operator reads for a PVC install
+    template: templates/operator-deployment.yaml
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "storage-config")].configMap.items
+          value:
+            - key: storage.yaml
+              path: storage.yaml
+            - key: pagebroker-s3.yaml
+              path: pagebroker-s3.yaml
+
   - it: hands the settings file to the operator
     template: templates/operator-deployment.yaml
     asserts:
@@ -323,19 +340,25 @@ tests:
                   path: model-streamer.json
         template: templates/daemonset.yaml
 
-  - it: gives PageBroker the limits and the Model Streamer file in a PVC install
+  - it: gives PageBroker the limits, the Model Streamer file, the addressing and the CA bundle in a PVC install
     set:
       storage.type: pvc
       storage.s3.addressing: path
       storage.s3.caBundleConfigMapRef: s3-ca
+      storage.s3.caBundleConfigMapKey: bundle.pem
       pageBroker.transferEngine.modelStreamer.s3Reader.concurrency: 2
       pageBroker.s3.limits.activeTransactions: 4
       pageBroker.s3.limits.uploadActiveFiles: 1
       pageBroker.s3.limits.uploadPartBytes: 16777216
       operator.bindNewContents: false
     asserts:
-      - notExists:
+      - matchRegex:
           path: data["pagebroker-s3.yaml"]
+          pattern: 'addressing: "path"'
+        template: templates/configmap.yaml
+      - matchRegex:
+          path: data["pagebroker-s3.yaml"]
+          pattern: 'caFile: "/etc/snapshot-s3-ca/bundle.pem"'
         template: templates/configmap.yaml
       - equal:
           path: data["pagebroker-s3-limits.json"]
@@ -386,10 +409,64 @@ tests:
             name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
           any: true
         template: templates/daemonset.yaml
-      - notContains:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: AWS_CA_BUNDLE
+            value: /etc/snapshot-s3-ca/bundle.pem
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: s3-ca-bundle
+            mountPath: /etc/snapshot-s3-ca
+            readOnly: true
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: s3-ca-bundle
+            configMap:
+              name: s3-ca
+              items:
+                - key: bundle.pem
+                  path: bundle.pem
+        template: templates/daemonset.yaml
+      - contains:
           path: spec.template.spec.containers[0].args
           content: --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
         template: templates/operator-deployment.yaml
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: s3-ca-bundle
+            mountPath: /etc/snapshot-s3-ca
+            readOnly: true
+        template: templates/operator-deployment.yaml
+
+  - it: sets no S3 environment for a PVC install that names no S3 settings
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
+          any: true
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: AWS_CA_BUNDLE
+          any: true
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: s3-ca-bundle
+          any: true
+        template: templates/daemonset.yaml
 
   - it: renders only the staging cap as a limit in a PVC install when nothing else is set
     set:

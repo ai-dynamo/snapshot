@@ -225,7 +225,7 @@ spec:
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3CredentialEndpointEnv" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            {{- if .Values.storage.s3.caBundleConfigMapRef }}
             # PageBroker refuses to start unless this equals the JSON's caFile.
             - name: AWS_CA_BUNDLE
               value: {{ include "snapshot.s3CABundlePath" . | quote }}
@@ -297,7 +297,7 @@ spec:
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3IdentityTokenVolumeMount" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            {{- if .Values.storage.s3.caBundleConfigMapRef }}
             - name: s3-ca-bundle
               mountPath: {{ include "snapshot.s3CABundleMountDir" . }}
               readOnly: true
@@ -376,7 +376,7 @@ spec:
         {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
         {{- include "snapshot.s3IdentityTokenVolume" . | nindent 8 }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+        {{- if .Values.storage.s3.caBundleConfigMapRef }}
         - name: s3-ca-bundle
           configMap:
             name: {{ .Values.storage.s3.caBundleConfigMapRef }}

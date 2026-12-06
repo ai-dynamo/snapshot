@@ -127,6 +127,8 @@ tests:
               items:
                 - key: storage.yaml
                   path: storage.yaml
+                - key: pagebroker-s3.yaml
+                  path: pagebroker-s3.yaml
 
   - it: prepares compatible brokers while keeping new content unbound
     set:
