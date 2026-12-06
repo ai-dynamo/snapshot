@@ -77,16 +77,34 @@ func mustPageBrokerS3Settings(path string) pageBrokerS3Settings {
 	return settings
 }
 
-// mustStartupCABundle reads the CA bundle that PageBroker starts with. An empty
-// path means the system roots.
-func mustStartupCABundle(path string) []byte {
-	if path == "" {
-		return nil
+// startupCABundleReader returns a function that reads the CA bundle that
+// PageBroker starts with. An empty path means the system roots. The file is read
+// at each call, because the mounted ConfigMap changes in place when the bundle
+// is rotated, and PageBroker takes the new bundle when it restarts.
+func startupCABundleReader(path string) func() ([]byte, error) {
+	return func() ([]byte, error) {
+		if path == "" {
+			return nil, nil
+		}
+		return os.ReadFile(path)
 	}
-	bundle, err := os.ReadFile(path)
-	if err != nil {
+}
+
+// mustReadStartupCABundle checks at start that the bundle can be read, or exits with status 1.
+func mustReadStartupCABundle(read func() ([]byte, error), path string) {
+	if _, err := read(); err != nil {
 		ctrl.Log.Error(err, "unable to read the startup CA bundle of PageBroker", "path", path)
 		os.Exit(1)
 	}
-	return bundle
+}
+
+// validatePodNamespace refuses an S3 default store without POD_NAMESPACE. The
+// operator reads the Secrets and CA bundles of stores from that namespace, and
+// without it no SnapshotStore is served, so the cleanup of S3 content could not run.
+func validatePodNamespace(s3Default bool, podNamespace string) error {
+	if s3Default && podNamespace == "" {
+		return fmt.Errorf("POD_NAMESPACE is required with an S3 storage configuration: " +
+			"the operator reads the Secrets of stores from that namespace")
+	}
+	return nil
 }

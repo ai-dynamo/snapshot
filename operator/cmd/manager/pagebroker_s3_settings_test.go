@@ -64,3 +64,31 @@ func TestLoadPageBrokerS3SettingsMissingFile(t *testing.T) {
 	_, err := loadPageBrokerS3Settings(filepath.Join(t.TempDir(), "missing.yaml"))
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
+
+func TestStartupCABundleIsReadAgainAfterTheFileChanges(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ca.crt")
+	require.NoError(t, os.WriteFile(path, []byte("PEM-A"), 0o600))
+	read := startupCABundleReader(path)
+
+	first, err := read()
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(path, []byte("PEM-B"), 0o600))
+	second, err := read()
+
+	require.NoError(t, err)
+	assert.Equal(t, "PEM-A", string(first))
+	assert.Equal(t, "PEM-B", string(second), "a rotated bundle is seen without a restart")
+}
+
+func TestNoStartupCABundlePathMeansTheSystemRoots(t *testing.T) {
+	bundle, err := startupCABundleReader("")()
+
+	require.NoError(t, err)
+	assert.Empty(t, bundle)
+}
+
+func TestAnS3DefaultNeedsPodNamespace(t *testing.T) {
+	require.Error(t, validatePodNamespace(true, ""))
+	require.NoError(t, validatePodNamespace(true, "snapshot"))
+	require.NoError(t, validatePodNamespace(false, ""))
+}

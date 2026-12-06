@@ -56,7 +56,14 @@ func (r *SnapshotStoreReconciler) checkStore(ctx context.Context,
 			}
 			target.S3.CABundle = data
 		}
-		if message := restoreSettingsMismatch(target.S3.CABundle, r.StartupCABundle); message != "" {
+		var startup []byte
+		if r.StartupCABundle != nil {
+			var err error
+			if startup, err = r.StartupCABundle(); err != nil {
+				return ReasonStoreUnreachable, fmt.Sprintf("the CA bundle that PageBroker started with cannot be read: %v", err)
+			}
+		}
+		if message := restoreSettingsMismatch(target.S3.CABundle, startup); message != "" {
 			return ReasonRestoreSettingsMismatch, message
 		}
 	default:

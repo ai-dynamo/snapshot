@@ -385,7 +385,7 @@ func TestS3StorePassesCredentialsAndCAFromTheSnapshotNamespace(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Namespace: storeNamespace, Name: "s3-ca"},
 			Data:       map[string]string{"ca.crt": "PEM"},
 		})
-	f.r.StartupCABundle = []byte("PEM")
+	f.r.StartupCABundle = startupBundle("PEM")
 
 	f.reconcile(t, "default")
 
@@ -768,7 +768,7 @@ func s3WithCA(name, configMap string) []client.Object {
 
 func TestStoreWithTheStartupCABundleIsReady(t *testing.T) {
 	f := newStoreFixture(t, s3WithCA("gold", "ca-copy")...)
-	f.r.StartupCABundle = []byte("PEM-A")
+	f.r.StartupCABundle = startupBundle("PEM-A")
 
 	f.reconcile(t, "gold")
 
@@ -778,7 +778,7 @@ func TestStoreWithTheStartupCABundleIsReady(t *testing.T) {
 
 func TestStoreWithAnotherCABundleCannotRestore(t *testing.T) {
 	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
-	f.r.StartupCABundle = []byte("PEM-B")
+	f.r.StartupCABundle = startupBundle("PEM-B")
 
 	f.reconcile(t, "gold")
 
@@ -791,7 +791,7 @@ func TestStoreWithAnotherCABundleCannotRestore(t *testing.T) {
 
 func TestStoreWithNoBundleInAnInstallationWithAPrivateCAIsMismatched(t *testing.T) {
 	f := newStoreFixture(t, s3StoreObject("gold", baseTime))
-	f.r.StartupCABundle = []byte("PEM-B")
+	f.r.StartupCABundle = startupBundle("PEM-B")
 
 	f.reconcile(t, "gold")
 
@@ -810,7 +810,7 @@ func TestStoreBundleIsAddedToAnInstallationWithTheSystemRootsAndIsMismatched(t *
 
 func TestPVCStoreNeedsNoBundleComparison(t *testing.T) {
 	f := newStoreFixture(t, pvcStoreObject("team-a", baseTime))
-	f.r.StartupCABundle = []byte("PEM-B")
+	f.r.StartupCABundle = startupBundle("PEM-B")
 
 	f.reconcile(t, "team-a")
 
@@ -822,8 +822,36 @@ func TestStoreBecomesReadyOnceTheStartupBundleMatches(t *testing.T) {
 	f.reconcile(t, "gold")
 	require.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
 
-	f.r.StartupCABundle = []byte("PEM-A") // the operator restarted with the bundle
+	f.r.StartupCABundle = startupBundle("PEM-A") // the operator restarted with the bundle
 	f.reconcile(t, "gold")
 
 	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status)
+}
+
+func startupBundle(pem string) func() ([]byte, error) {
+	return func() ([]byte, error) { return []byte(pem), nil }
+}
+
+func TestStartupCABundleIsReadAtEachCheck(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	current := "PEM-B"
+	f.r.StartupCABundle = func() ([]byte, error) { return []byte(current), nil }
+
+	f.reconcile(t, "gold")
+	assert.Equal(t, ReasonRestoreSettingsMismatch, f.ready(t, "gold").Reason)
+
+	current = "PEM-A" // the bundle was rotated and PageBroker restarted; the operator did not
+	f.reconcile(t, "gold")
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "gold").Status)
+}
+
+func TestStoreIsNotReadyWhenTheStartupCABundleCannotBeRead(t *testing.T) {
+	f := newStoreFixture(t, s3WithCA("gold", "ca")...)
+	f.r.StartupCABundle = func() ([]byte, error) { return nil, errors.New("no such file") }
+
+	f.reconcile(t, "gold")
+
+	cond := f.ready(t, "gold")
+	assert.Equal(t, ReasonStoreUnreachable, cond.Reason)
+	assert.Contains(t, cond.Message, "cannot be read")
 }

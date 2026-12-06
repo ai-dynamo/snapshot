@@ -87,7 +87,7 @@ type SnapshotStoreReconciler struct {
 	MountPath func(claimName string) (string, bool)
 	// StartupCABundle is the CA bundle that PageBroker started with. Empty
 	// means the system roots.
-	StartupCABundle []byte
+	StartupCABundle func() ([]byte, error)
 	// AgentAccess keeps the Role that lets the agent read the Secret of a store.
 	// Nil leaves the Role alone.
 	AgentAccess *AgentStoreAccess
