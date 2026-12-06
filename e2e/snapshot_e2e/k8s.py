@@ -61,6 +61,10 @@ class E2EConfig:
     pvc_name: str
     kubeconfig: str | None
     cpu_only: bool = False
+    # Set when the install lists a second claim and binds new contents to stores.
+    multi_store: bool = False
+    extra_pvc_name: str = "snapshot-pvc-extra"
+    default_store_name: str = "default"
 
     @property
     def pvc_access_mode(self) -> str:
@@ -85,6 +89,11 @@ class E2EConfig:
             pvc_name=os.environ.get("SNAPSHOT_E2E_PVC_NAME", "snapshot-pvc"),
             kubeconfig=kubeconfig,
             cpu_only=cpu_only,
+            multi_store=bool_env("SNAPSHOT_E2E_MULTI_STORE"),
+            extra_pvc_name=os.environ.get(
+                "SNAPSHOT_E2E_EXTRA_PVC_NAME", "snapshot-pvc-extra"
+            ),
+            default_store_name=os.environ.get("SNAPSHOT_E2E_DEFAULT_STORE_NAME", "default"),
         )
 
 

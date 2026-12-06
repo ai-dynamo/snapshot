@@ -189,6 +189,34 @@ rejects non-CPU mode and invalid boolean values before capture. Do not use it
 against customer or shared checkpoint data. It does not add a second runner
 or change the normal restored-state assertions.
 
+### Snapshot store tests
+
+`tests/test_snapshot_stores.py` checks `SnapshotStore` objects on two claims.
+It needs an install that lists a second claim and binds new contents to stores.
+Set `SNAPSHOT_E2E_MULTI_STORE=true` (or pass `--multi-store`) for the
+`snapshot-install` phase. The installer then creates a second claim,
+`snapshot-pvc-extra` (`SNAPSHOT_E2E_EXTRA_PVC_NAME`), with the same size,
+storage class and access mode as the first claim. It also sets
+`storage.pvc.claimNames`, `operator.bindNewContents=true` and
+`pageBroker.artifactAddressing=true`. The k3d helper creates the volume of the
+second claim. Without the variable, the tests skip. The CPU and GPU workflows set
+it, and the CPU workflow lists the tests as required.
+
+The tests create their own stores, named after the test run, each in its own
+directory of a claim. They remove them at the end. The tests that change chart
+values with `helm upgrade --reuse-values` (the default store, binding off, an
+agent rollout) or wait for the operator's sweep are `serial`. The default store
+is `default`; set `SNAPSHOT_E2E_DEFAULT_STORE_NAME` when the install names it
+differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
+chart that those upgrades use, the same as for the installer.
+
+The E2E install sets `operator.artifactCleanup.scanInterval=5s`. A content
+deletion removes the recorded artifacts and leaves the rest of the directory to
+the next sweep, so the tests that wait for a directory to go allow for a sweep.
+
+On a cluster with more than one agent node, the second store's restore runs on
+another node than its checkpoint. The CPU job has one node, so both run on it.
+
 ### Framework tests over S3 (GPU)
 
 The `vllm-s3` job of `e2e-frameworks.yaml` runs the vLLM guide workload on the

@@ -102,6 +102,9 @@ env:
   SNAPSHOT_E2E_SNAPSHOT_RELEASE: snapshot
   SNAPSHOT_E2E_PVC_NAME: snapshot-pvc
   SNAPSHOT_E2E_PVC_SIZE: 2Gi
+  # A second claim, listed in the chart, for the tests that use more than one
+  # snapshot store; the k3d helper creates its volume.
+  SNAPSHOT_E2E_MULTI_STORE: "true"
   SNAPSHOT_E2E_STORAGE_CLASS: snapshot-e2e-hostpath
   SNAPSHOT_E2E_K3D_CLUSTER: snapshot-cpu-e2e
   SNAPSHOT_E2E_HELM_TIMEOUT: 6m
@@ -350,7 +353,7 @@ jobs:
 
       - name: Run CPU checkpoint/restore tests
         id: cpu_tests
-        timeout-minutes: 25
+        timeout-minutes: 35
         env:
           # Dispatch-only negative control; normal PR runs disable it.
           SNAPSHOT_E2E_RESTORE_FAILURE_PROBE: ${{ github.event_name == 'workflow_dispatch' && inputs.qualify_restore_failure && 'true' || 'false' }}
@@ -360,8 +363,8 @@ jobs:
           # deselected or skips, so each execution phase guards the tests it
           # selects. Restart cases mutate the shared operator Deployment and
           # must run alone.
-          parallel_required_tests="test_one_cpu_snapshot_restores_into_two_containers,test_snapshotjob_cpu_captures_and_restore_recovers_state,test_snapshotjob_saves_container_settings_in_the_checkpoint,test_checkpoint_waits_for_the_checkpoint_readiness_probe,test_checkpoint_readiness_probe_that_can_never_run_fails,test_post_restore_notifies_the_restored_application,test_post_restore_runs_for_each_restored_copy,test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot,test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts,test_snapshotjob_deadline_exceeded_when_helper_overruns,test_restore_reads_a_node_cache_copy_instead_of_the_snapshot_store,test_restore_without_a_node_cache_copy_reads_the_snapshot_store,test_restore_ignores_a_node_cache_copy_of_another_checkpoint,test_a_checkpoint_that_succeeds_carries_its_limit_and_spends_none,test_the_agent_reports_the_criu_build_it_runs"
-          serial_required_tests="test_a_checkpoint_succeeds_on_a_retry_once_staging_frees,test_a_dump_that_runs_out_of_staging_spends_its_retries,test_snapshotjob_fails_when_capture_fails_after_helper_succeeds,test_snapshotjob_fails_when_helper_fails_after_capture,test_snapshotjob_restart_preserves_capture_waiting_for_helper,test_snapshotjob_restart_preserves_pending_capture"
+          parallel_required_tests="test_one_cpu_snapshot_restores_into_two_containers,test_snapshotjob_cpu_captures_and_restore_recovers_state,test_snapshotjob_saves_container_settings_in_the_checkpoint,test_checkpoint_waits_for_the_checkpoint_readiness_probe,test_checkpoint_readiness_probe_that_can_never_run_fails,test_post_restore_notifies_the_restored_application,test_post_restore_runs_for_each_restored_copy,test_restore_from_a_damaged_checkpoint_fails_and_keeps_the_snapshot,test_snapshotjob_deadline_removed_pod_retains_non_target_artifacts,test_snapshotjob_deadline_exceeded_when_helper_overruns,test_restore_reads_a_node_cache_copy_instead_of_the_snapshot_store,test_restore_without_a_node_cache_copy_reads_the_snapshot_store,test_restore_ignores_a_node_cache_copy_of_another_checkpoint,test_a_checkpoint_that_succeeds_carries_its_limit_and_spends_none,test_the_agent_reports_the_criu_build_it_runs,test_two_pvc_stores_each_hold_and_restore_their_snapshots,test_a_store_ends_only_after_its_content_is_gone,test_a_store_holds_back_a_request_from_a_namespace_it_does_not_list,test_retain_keeps_the_directory_after_the_content_is_deleted"
+          serial_required_tests="test_a_checkpoint_succeeds_on_a_retry_once_staging_frees,test_a_dump_that_runs_out_of_staging_spends_its_retries,test_snapshotjob_fails_when_capture_fails_after_helper_succeeds,test_snapshotjob_fails_when_helper_fails_after_capture,test_snapshotjob_restart_preserves_capture_waiting_for_helper,test_snapshotjob_restart_preserves_pending_capture,test_the_default_store_moves_and_old_content_stays,test_a_directory_of_another_cluster_survives_content_deletion_and_the_sweep,test_a_request_for_another_store_waits_while_binding_is_off,test_an_agent_rollout_stops_at_the_first_pod_when_a_listed_claim_cannot_mount"
           start=$(date +%s)
           # Recorded even when the suite fails, so a slow run is still
           # measurable; the trap keeps the pipeline's exit status.

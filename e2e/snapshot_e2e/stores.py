@@ -1,0 +1,356 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Helpers for SnapshotStore objects and the directories on the claims they name."""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import time
+from typing import Any
+
+from kubernetes import client
+from kubernetes.client import ApiException
+
+from snapshot_e2e import k8s
+from snapshot_e2e import lifecycle
+from snapshot_e2e.infra import setup
+
+
+SNAPSHOTSTORES = "snapshotstores"
+CLAIMS_DIRECTORY = ".claims"
+ORIGIN_MARKER = ".origin"
+RETAINED_MARKER = ".retained"
+ORIGIN_VERSION = 1
+# How often the operator scans the stores. The E2E install sets it.
+SWEEP_INTERVAL_SECONDS = 5
+
+
+def store_body(name: str, spec: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "apiVersion": f"{lifecycle.GROUP}/{lifecycle.VERSION}",
+        "kind": "SnapshotStore",
+        "metadata": {"name": name},
+        "spec": spec,
+    }
+
+
+def pvc_store(
+    name: str,
+    *,
+    claim: str,
+    sub_path: str = "",
+    reclaim_policy: str | None = None,
+    allowed_namespaces: list[str] | None = None,
+) -> dict[str, Any]:
+    pvc: dict[str, Any] = {"claimName": claim}
+    if sub_path:
+        pvc["subPath"] = sub_path
+    spec: dict[str, Any] = {"pvc": pvc}
+    if reclaim_policy:
+        spec["reclaimPolicy"] = reclaim_policy
+    if allowed_namespaces is not None:
+        spec["allowedNamespaces"] = {"from": "List", "names": allowed_namespaces}
+    return store_body(name, spec)
+
+
+def s3_store(
+    name: str,
+    *,
+    endpoint: str,
+    region: str,
+    bucket: str,
+    prefix: str = "",
+    secret: str | None = None,
+    addressing: str = "path",
+    ca_bundle_config_map: str | None = None,
+    reclaim_policy: str | None = None,
+) -> dict[str, Any]:
+    s3: dict[str, Any] = {
+        "endpoint": endpoint,
+        "region": region,
+        "bucket": bucket,
+        "addressing": addressing,
+        "allowHTTP": endpoint.startswith("http://"),
+    }
+    if prefix:
+        s3["prefix"] = prefix
+    if secret:
+        s3["credentialsSecretRef"] = {"name": secret}
+    if ca_bundle_config_map:
+        s3["caBundleConfigMapRef"] = {"name": ca_bundle_config_map}
+    spec: dict[str, Any] = {"s3": s3}
+    if reclaim_policy:
+        spec["reclaimPolicy"] = reclaim_policy
+    return store_body(name, spec)
+
+
+def create_store(body: dict[str, Any]) -> dict[str, Any]:
+    return client.CustomObjectsApi().create_cluster_custom_object(
+        lifecycle.GROUP, lifecycle.VERSION, SNAPSHOTSTORES, body
+    )
+
+
+def get_store(name: str) -> dict[str, Any] | None:
+    try:
+        return lifecycle.get_custom_object(
+            client.CustomObjectsApi(), None, name, SNAPSHOTSTORES
+        )
+    except ApiException as exc:
+        if exc.status == 404:
+            return None
+        raise
+
+
+def delete_store(name: str) -> None:
+    try:
+        client.CustomObjectsApi().delete_cluster_custom_object(
+            lifecycle.GROUP, lifecycle.VERSION, SNAPSHOTSTORES, name
+        )
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
+
+
+def patch_store_spec(name: str, spec: dict[str, Any]) -> None:
+    client.CustomObjectsApi().patch_cluster_custom_object(
+        lifecycle.GROUP, lifecycle.VERSION, SNAPSHOTSTORES, name, {"spec": spec}
+    )
+
+
+def ready_condition(store: dict[str, Any]) -> dict[str, Any] | None:
+    return lifecycle.condition(store, "Ready")
+
+
+def wait_for_store_ready(name: str, timeout: int = 120) -> dict[str, Any]:
+    def check() -> dict[str, Any] | None:
+        store = get_store(name)
+        ready = ready_condition(store) if store else None
+        if ready and ready.get("status") == "True" and store["status"].get("storeID"):
+            return store
+        return None
+
+    return lifecycle.wait_for(
+        f"SnapshotStore {name} Ready=True",
+        check,
+        timeout,
+        detail=lambda: f"conditions={(get_store(name) or {}).get('status', {}).get('conditions')}",
+    )
+
+
+def wait_for_store_reason(name: str, reason: str, timeout: int = 120) -> dict[str, Any]:
+    """Waits for Ready=False with the reason on the store."""
+
+    def check() -> dict[str, Any] | None:
+        store = get_store(name)
+        ready = ready_condition(store) if store else None
+        if ready and ready.get("status") == "False" and ready.get("reason") == reason:
+            return store
+        return None
+
+    return lifecycle.wait_for(
+        f"SnapshotStore {name} Ready=False/{reason}",
+        check,
+        timeout,
+        detail=lambda: f"conditions={(get_store(name) or {}).get('status', {}).get('conditions')}",
+    )
+
+
+def wait_for_store_gone(name: str, timeout: int = 180) -> None:
+    lifecycle.wait_for(
+        f"SnapshotStore {name} deleted",
+        lambda: True if get_store(name) is None else None,
+        timeout,
+        detail=lambda: f"conditions={(get_store(name) or {}).get('status', {}).get('conditions')}",
+    )
+
+
+def wait_for_podsnapshot_reason(
+    namespace: str, name: str, reason: str, timeout: int = 120
+) -> dict[str, Any]:
+    """Waits for Ready=False with the reason on a PodSnapshot that is not bound."""
+    api = client.CustomObjectsApi()
+
+    def check() -> dict[str, Any] | None:
+        snapshot = lifecycle.get_custom_object(api, namespace, name, lifecycle.PODSNAPSHOTS)
+        ready = lifecycle.condition(snapshot, "Ready")
+        if ready and ready.get("status") == "False" and ready.get("reason") == reason:
+            return snapshot
+        return None
+
+    return lifecycle.wait_for(
+        f"PodSnapshot {namespace}/{name} Ready=False/{reason}",
+        check,
+        timeout,
+        detail=lambda: "conditions="
+        + str(
+            lifecycle.get_custom_object(api, namespace, name, lifecycle.PODSNAPSHOTS)
+            .get("status", {})
+            .get("conditions")
+        ),
+    )
+
+
+def content_binding(content: dict[str, Any]) -> dict[str, Any]:
+    """The store a PodSnapshotContent is bound to, from its spec."""
+    binding = content["spec"].get("storage")
+    assert binding, f"{content['metadata']['name']} records no store"
+    return binding
+
+
+def object_events(kind: str, name: str, reason: str) -> list[client.CoreV1Event]:
+    """Events of one object in any namespace; a cluster-scoped object's are in default."""
+    selector = f"involvedObject.kind={kind},involvedObject.name={name},reason={reason}"
+    return client.CoreV1Api().list_event_for_all_namespaces(field_selector=selector).items
+
+
+def wait_for_object_event(kind: str, name: str, reason: str, timeout: int = 120) -> None:
+    lifecycle.wait_for(
+        f"{kind} {name} event {reason}",
+        lambda: True if object_events(kind, name, reason) else None,
+        timeout,
+    )
+
+
+def cluster_id() -> str:
+    """The identity the operator writes into `.origin`: the UID of kube-system."""
+    return k8s.read_namespace("kube-system").metadata.uid
+
+
+def origin_record(cluster: str, namespace: str = "e2e", name: str = "e2e") -> str:
+    return json.dumps(
+        {
+            "version": ORIGIN_VERSION,
+            "clusterID": cluster,
+            "time": "2026-01-01T00:00:00Z",
+            "namespace": namespace,
+            "name": name,
+        }
+    )
+
+
+def store_directory(config: k8s.E2EConfig, pvc: dict[str, Any]) -> str:
+    """The directory of a PVC store in the agent's container."""
+    claim = pvc["claimName"]
+    mount = (
+        lifecycle.AGENT_CHECKPOINT_DIR
+        if claim == config.pvc_name
+        else f"{lifecycle.AGENT_CHECKPOINT_DIR}/{CLAIMS_DIRECTORY}/{claim}"
+    )
+    sub_path = pvc.get("subPath", "")
+    return f"{mount}/{sub_path}" if sub_path else mount
+
+
+def artifact_root(config: k8s.E2EConfig, pvc: dict[str, Any], content_uid: str) -> str:
+    return f"{store_directory(config, pvc)}/artifacts/{content_uid}"
+
+
+def agent_exec(config: k8s.E2EConfig, node: str, command: str) -> str:
+    return k8s.exec_command(
+        config.namespace,
+        lifecycle.checkpoint_agent_pod(config, node),
+        command,
+        container=lifecycle.AGENT_CONTAINER,
+    )
+
+
+def path_exists(config: k8s.E2EConfig, node: str, path: str) -> bool:
+    marker = "__snapshot_path_exists__"
+    output = agent_exec(config, node, f"test -e {shlex.quote(path)} && printf '%s' {marker}")
+    return output == marker
+
+
+def read_file(config: k8s.E2EConfig, node: str, path: str) -> str:
+    return agent_exec(config, node, f"cat {shlex.quote(path)}")
+
+
+def write_file(config: k8s.E2EConfig, node: str, path: str, text: str) -> None:
+    directory = os.path.dirname(path)
+    agent_exec(
+        config,
+        node,
+        f"mkdir -p {shlex.quote(directory)} && printf '%s' {shlex.quote(text)} > {shlex.quote(path)}",
+    )
+
+
+def remove_tree(config: k8s.E2EConfig, node: str, path: str) -> None:
+    agent_exec(config, node, f"rm -rf {shlex.quote(path)}")
+
+
+def wait_for_path(
+    config: k8s.E2EConfig, node: str, path: str, *, present: bool, timeout: int = 180
+) -> None:
+    state = "present" if present else "absent"
+    lifecycle.wait_for(
+        f"{path} {state}",
+        lambda: True if path_exists(config, node, path) == present else None,
+        timeout,
+    )
+
+
+def hold_path(
+    config: k8s.E2EConfig, node: str, path: str, *, seconds: int, interval: int = 5
+) -> None:
+    """Fails when the path disappears within the window."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        assert path_exists(config, node, path), f"{path} was removed"
+        time.sleep(interval)
+
+
+def agent_nodes(config: k8s.E2EConfig) -> list[str]:
+    pods = k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+    return sorted({pod.spec.node_name for pod in pods if pod.spec.node_name})
+
+
+def helm_set_values(config: k8s.E2EConfig, assignments: list[str]) -> None:
+    """Changes chart values of the installed release and keeps all others."""
+    command = [
+        "helm",
+        "upgrade",
+        config.release,
+        os.environ.get("SNAPSHOT_E2E_CHART_REF") or setup.DEFAULT_CHART,
+        "--namespace",
+        config.namespace,
+        "--reuse-values",
+        "--timeout",
+        os.environ.get("SNAPSHOT_E2E_HELM_TIMEOUT", setup.DEFAULT_HELM_TIMEOUT),
+    ]
+    version = os.environ.get("SNAPSHOT_E2E_CHART_VERSION")
+    if version:
+        command += ["--version", version]
+    for assignment in assignments:
+        command += ["--set", assignment]
+    env = os.environ.copy()
+    if config.kubeconfig:
+        env["KUBECONFIG"] = config.kubeconfig
+    setup.run(command, env=env)
+
+
+def wait_for_operator_rollout(config: k8s.E2EConfig, timeout: int = 180) -> None:
+    selector = k8s.snapshot_selector(config.release, "operator")
+
+    def rolled_out() -> bool | None:
+        deployments = client.AppsV1Api().list_namespaced_deployment(
+            config.namespace, label_selector=selector
+        ).items
+        pods = client.CoreV1Api().list_namespaced_pod(
+            config.namespace, label_selector=selector
+        ).items
+        if len(deployments) != 1:
+            return None
+        deployment = deployments[0]
+        desired = deployment.spec.replicas or 1
+        status = deployment.status
+        if (
+            (status.observed_generation or 0) >= (deployment.metadata.generation or 0)
+            and (status.updated_replicas or 0) >= desired
+            and (status.available_replicas or 0) >= desired
+            and len(pods) == desired
+        ):
+            return True
+        return None
+
+    lifecycle.wait_for("the operator rollout", rolled_out, timeout)

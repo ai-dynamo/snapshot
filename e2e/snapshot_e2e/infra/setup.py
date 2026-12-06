@@ -42,6 +42,7 @@ DEFAULT_TEST_NAMESPACE = "snapshot-e2e"
 DEFAULT_SNAPSHOT_RELEASE = "snapshot"
 DEFAULT_PVC_NAME = "snapshot-pvc"
 DEFAULT_PVC_SIZE = "2Gi"
+DEFAULT_EXTRA_PVC_NAME = "snapshot-pvc-extra"
 DEFAULT_STORAGE_CLASS = ""
 DEFAULT_VCLUSTER_K8S_VERSION = "v1.32.13"
 DEFAULT_VCLUSTER_LOCAL_PORT = 8443
@@ -185,6 +186,21 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--pvc-size",
         default=os.environ.get("SNAPSHOT_E2E_PVC_SIZE", DEFAULT_PVC_SIZE),
         help=f"Checkpoint PVC size. Default: {DEFAULT_PVC_SIZE}.",
+    )
+    parser.add_argument(
+        "--multi-store",
+        action=argparse.BooleanOptionalAction,
+        default=k8s.bool_env("SNAPSHOT_E2E_MULTI_STORE"),
+        help=(
+            "Create a second claim and list it in the chart, bind new contents "
+            "to stores, and address artifacts, so tests can use more than one "
+            "snapshot store. Falls back to SNAPSHOT_E2E_MULTI_STORE."
+        ),
+    )
+    parser.add_argument(
+        "--extra-pvc-name",
+        default=os.environ.get("SNAPSHOT_E2E_EXTRA_PVC_NAME", DEFAULT_EXTRA_PVC_NAME),
+        help=f"Second claim for --multi-store. Default: {DEFAULT_EXTRA_PVC_NAME}.",
     )
     parser.add_argument(
         "--storage-class",
@@ -376,6 +392,19 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         storage_class=args.storage_class,
         access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
     )
+    helm_overrides = snapshot_helm_overrides(
+        args.mode, context.host_namespace, args.helm_set
+    )
+    if args.multi_store:
+        ensure_checkpoint_pvc(
+            namespace=args.test_namespace,
+            name=args.extra_pvc_name,
+            size=args.pvc_size,
+            storage_class=args.storage_class,
+            access_mode="ReadWriteOnce" if k8s.cpu_only_mode() else "ReadWriteMany",
+        )
+        # First, so the user's overrides still win.
+        helm_overrides[:0] = multi_store_overrides(args.extra_pvc_name)
     install_snapshot_chart(
         kubeconfig=context.target_kubeconfig_value or None,
         namespace=args.test_namespace,
@@ -385,10 +414,17 @@ def setup_snapshot_install(args: argparse.Namespace, context: SetupContext) -> N
         timeout=args.helm_timeout,
         chart=args.chart_ref,
         chart_version=args.chart_version,
-        helm_overrides=snapshot_helm_overrides(
-            args.mode, context.host_namespace, args.helm_set
-        ),
+        helm_overrides=helm_overrides,
     )
+
+
+def multi_store_overrides(extra_pvc_name: str) -> list[str]:
+    """Helm --set assignments that let tests use more than one snapshot store."""
+    return [
+        f"storage.pvc.claimNames={{{extra_pvc_name}}}",
+        "operator.bindNewContents=true",
+        "pageBroker.artifactAddressing=true",
+    ]
 
 
 def snapshot_helm_overrides(
@@ -670,6 +706,12 @@ def setup_snapshot_uninstall(args: argparse.Namespace, context: SetupContext) ->
         delete_checkpoint_pvc(namespace=args.test_namespace, name=args.pvc_name)
     except SetupError as exc:
         failures.append(f"PVC deletion: {exc}")
+
+    if args.multi_store:
+        try:
+            delete_checkpoint_pvc(namespace=args.test_namespace, name=args.extra_pvc_name)
+        except SetupError as exc:
+            failures.append(f"extra PVC deletion: {exc}")
 
     if failures:
         raise SetupError("snapshot uninstall incomplete: " + "; ".join(failures))

@@ -91,6 +91,7 @@ def create_podsnapshot(
     *,
     containers: list[dict[str, Any]] | None = None,
     retry_limit: int | None = None,
+    store_name: str | None = None,
 ) -> dict[str, Any]:
     body = {
         "apiVersion": f"{GROUP}/{VERSION}",
@@ -110,6 +111,8 @@ def create_podsnapshot(
         body["spec"]["containers"] = containers
     if retry_limit is not None:
         body["spec"]["checkpointRetryLimit"] = retry_limit
+    if store_name:
+        body["spec"]["snapshotStoreName"] = store_name
     return client.CustomObjectsApi().create_namespaced_custom_object(
         GROUP,
         VERSION,
