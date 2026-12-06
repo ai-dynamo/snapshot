@@ -72,12 +72,39 @@ TEST_F(CaBundleFileTest, CopiesInitialFileAndProtectsDirectory)
   EXPECT_EQ(info.st_mode & 0777, 0700U);
 }
 
-TEST_F(CaBundleFileTest, HandlesEmptyMissingAndInvalidInitialFile)
+TEST_F(CaBundleFileTest, HandlesEmptyAndMissingInitialFile)
 {
   CaBundleFile empty({});
   EXPECT_TRUE(Read(empty.path()).empty());
   EXPECT_THROW(CaBundleFile{root_.path() / "missing"}, std::invalid_argument);
-  EXPECT_THROW(CaBundleFile{Initial("invalid")}, std::invalid_argument);
+  CaBundleFile empty_file(Initial(""));
+  EXPECT_TRUE(Read(empty_file.path()).empty());
+}
+
+TEST_F(CaBundleFileTest, PreservesCommentedInitialBundleAndDeduplicatesCertificates)
+{
+  const std::string initial =
+      "# Configured trust\r\nBag Attributes\r\n"
+      "-----BEGIN CERTIFICATE-----\r\nQU\r\nJD\r\n-----END CERTIFICATE-----\r\n"
+      "# Trailing comment without a newline";
+  CaBundleFile bundle(Initial(initial));
+  EXPECT_EQ(Read(bundle.path()), initial);
+  bundle.Add(kFirst);
+  EXPECT_EQ(Read(bundle.path()), initial);
+  bundle.Add(kSecond);
+  EXPECT_EQ(Read(bundle.path()), initial + "\n" + kSecond);
+  EXPECT_THROW(bundle.Add(initial), std::invalid_argument);
+  EXPECT_EQ(Read(bundle.path()), initial + "\n" + kSecond);
+}
+
+TEST_F(CaBundleFileTest, PreservesUnrecognizedStartupText)
+{
+  const std::string initial =
+      "Other startup text\n-----BEGIN CERTIFICATE-----\nnot!base64\n-----END CERTIFICATE-----\n";
+  CaBundleFile bundle(Initial(initial));
+  EXPECT_EQ(Read(bundle.path()), initial);
+  bundle.Add(kFirst);
+  EXPECT_EQ(Read(bundle.path()), initial + kFirst);
 }
 
 TEST_F(CaBundleFileTest, AddsOnlyNewCertificatesAndPreservesOldOnInvalidInput)

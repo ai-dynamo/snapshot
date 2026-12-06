@@ -18,6 +18,8 @@ std::vector<std::string> ParseCaBundle(std::string_view pem);
 // Owns the CA file shared by all S3 stores until process shutdown.
 class CaBundleFile {
  public:
+  // Copies startup trust verbatim; scans certificate blocks only to deduplicate
+  // later requests. Text outside certificate blocks is preserved.
   explicit CaBundleFile(const std::filesystem::path& initial_file);
   ~CaBundleFile() noexcept;
 

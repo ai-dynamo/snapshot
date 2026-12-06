@@ -67,6 +67,31 @@ Parse(std::string_view pem, std::size_t limit)
     throw std::invalid_argument("empty CA bundle");
   return certificates;
 }
+// Startup trust is copied verbatim. Only recognizable certificates contribute
+// to deduplication; comments, other PEM blocks, and malformed blocks stay intact.
+std::set<std::string>
+CollectInitialCertificates(std::string_view pem)
+{
+  std::set<std::string> certificates;
+  while (true) {
+    const auto begin = pem.find(kBeginCertificate);
+    if (begin == std::string_view::npos)
+      break;
+    pem.remove_prefix(begin);
+    const auto end = pem.find(kEndCertificate);
+    if (end == std::string_view::npos)
+      break;
+    const auto length = end + std::string_view(kEndCertificate).size();
+    try {
+      for (auto& certificate : Parse(pem.substr(0, length), kMaxCaBundleFileBytes))
+        certificates.insert(std::move(certificate));
+    } catch (const std::invalid_argument&) {
+      // A block that cannot be normalized must not reject existing startup trust.
+    }
+    pem.remove_prefix(std::string_view(kBeginCertificate).size());
+  }
+  return certificates;
+}
 }  // namespace
 
 std::vector<std::string>
@@ -81,17 +106,14 @@ CaBundleFile::CaBundleFile(const std::filesystem::path& initial_file)
     std::ifstream input(initial_file, std::ios::binary);
     if (!input)
       throw std::invalid_argument("cannot read initial CA bundle");
-    std::string pem(kMaxCaBundleFileBytes + 1, '\0');
-    input.read(pem.data(), static_cast<std::streamsize>(pem.size()));
+    content_.resize(kMaxCaBundleFileBytes + 1);
+    input.read(content_.data(), static_cast<std::streamsize>(content_.size()));
     if (input.bad())
       throw std::invalid_argument("cannot read initial CA bundle");
-    pem.resize(static_cast<std::size_t>(input.gcount()));
-    for (auto& certificate : Parse(pem, kMaxCaBundleFileBytes)) {
-      if (certificates_.insert(certificate).second)
-        content_ += certificate;
-    }
+    content_.resize(static_cast<std::size_t>(input.gcount()));
     if (content_.size() > kMaxCaBundleFileBytes)
       throw std::invalid_argument("CA bundle file size limit exceeded");
+    certificates_ = CollectInitialCertificates(content_);
   }
   std::string pattern = (std::filesystem::temp_directory_path() / kDirectoryTemplate).string();
   if (!mkdtemp(pattern.data()))
@@ -154,8 +176,12 @@ CaBundleFile::Add(std::string_view pem)
   auto certificates = certificates_;
   auto content = content_;
   for (auto& certificate : ParseCaBundle(pem)) {
-    if (certificates.insert(certificate).second)
+    if (certificates.insert(certificate).second) {
+      // Startup files need not end with a line break (for example, a comment).
+      if (!content.empty() && content.back() != '\n')
+        content += '\n';
       content += certificate;
+    }
   }
   if (content.size() > kMaxCaBundleFileBytes)
     throw std::invalid_argument("CA bundle file size limit exceeded");
