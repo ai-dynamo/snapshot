@@ -34,7 +34,7 @@ through an environment variable and signals across it with sentinel files.
 |------|-----------|---------|
 | `SNAPSHOT_CONTROL_DIR` | agent → workload | Path to the shared directory (mounted at `/snapshot-control`). The workload reads it here rather than hard-coding the path. |
 | `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. |
-| `restore-complete` | agent writes, workload waits | The workload's state is restored; it may resume. |
+| `restore-complete` | agent writes, workload waits | Deprecated: use a [`lifecycle.postRestore` action](#lifecycle-hooks). The workload's state is restored; it may resume. The agent writes it in the container's own filesystem, at `/tmp/snapshot-restore/restore-complete`, not in the shared directory. |
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
 | `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
 
@@ -94,7 +94,10 @@ workload useful and operable.
    at startup happens again. On nodes without the restore proxy, the restore
    Pod's own inert command runs instead; see
    [Nodes Without the Restore Proxy](restore-pod-contract.md#nodes-without-the-restore-proxy).
-9. **MUST** wait for `restore-complete` before touching the engine.
+9. **MUST** wait until the restore ends before touching the engine. Use an HTTP
+   `lifecycle.postRestore` action, which tells the workload when the restore
+   ends; see [Lifecycle Hooks](#lifecycle-hooks). Waiting on
+   `/tmp/snapshot-restore/restore-complete` also works, but is deprecated.
 10. **MUST** bring the engine back to a serving-ready state in this order: let
     `cuda-checkpoint` restore GPU memory (CUDA contexts, streams, and device
     allocations) before resuming generation, then validate the engine responds
@@ -157,13 +160,13 @@ A workload that uses them:
   creates the file by running a shell command in the container, as the
   container's user, so the file can be anywhere that user can reach, volumes
   included.
-- **MUST NOT** have the `postRestore` file in place before the restore, not even
-  in the checkpointed filesystem: Snapshot takes an existing file as the
-  notification, so the application is never notified. A path on an
-  `emptyDir` that only the restore Pod mounts avoids this. A file on a volume
-  that outlives the Pod, such as a `PersistentVolumeClaim`, stays there for the
-  next restore unless the workload removes it. In a restore Pod with several
-  destination containers, give each its own path, for example with `subPath`.
+- **MUST** put the `postRestore` file in the container's own filesystem, such
+  as under `/tmp`, not on a volume, and **MUST NOT** create it before the
+  restore. Snapshot takes an existing file as the notification, so the
+  application is never notified. A file on a volume, such as an `emptyDir`,
+  stays there for the next restore. A container that starts again gets a new
+  filesystem with no file, and the checkpoint leaves the file out of the
+  snapshot.
 - **MUST** answer HTTP on all of the container's addresses, not only the source
   Pod's IP: requests go to the Pod IP, which changes on restore. A NetworkPolicy
   must let the node agent reach the port.
@@ -189,7 +192,7 @@ fields are:
 
 Restore pods carry different requirements: the `nvidia.com/restore-from`
 annotation, the source's command (Snapshot replaces it with its restore proxy),
-`restartPolicy: Never`, and the optional startup gate.
+and the optional startup gate.
 Producing them programmatically is the
 [Restore Pod Contract](restore-pod-contract.md).
 
@@ -314,7 +317,7 @@ restores it with no Snapshot-side change. To bring one:
    rely on a synchronous request returning idle, as TensorRT-LLM does.
 2. **Implement the checkpoint and restore steps over the shared directory.** Read
    `SNAPSHOT_CONTROL_DIR`, clear then write `ready-for-snapshot` once quiesced,
-   wait on `restore-complete`, and
+   wait until the restore ends as in step 9, and
    write a `<framework>-restore-ready` sentinel once the API is serving.
 3. **Meet the requirements in [Runtime Compatibility](#runtime-compatibility)
    and [Pod Requirements](#pod-requirements)**, then package it by either

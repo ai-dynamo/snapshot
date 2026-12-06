@@ -341,7 +341,7 @@ The caller sets these annotations on the new pod to trigger a restore:
 |-----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `nvidia.com/restore-from`               | Names the `PodSnapshot`, in the pod's namespace, to restore into the pod.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | `nvidia.com/restore-container-map`      | Optional. Comma-separated `source=destination` pairs mapping the single checkpointed container to one or more restore containers. When absent, the checkpointed container name is the destination.                                                                                                                                                                                                                                                                                                                                                                       |
-| `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Adding it to a pod whose restore was already refused reopens that restore in place, so this is the one case that needs no new pod. A restore that was attempted and failed still does. |
+| `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Added to a pod whose restore was refused, it applies when the refused container starts again and is restored again. Under `restartPolicy: Never`, the container does not start again, so create a new pod with it. |
 
 Snapshot then reports restore progress with a pod status condition, written by
 the node agent and not set by the caller:
@@ -349,6 +349,11 @@ the node agent and not set by the caller:
 | Pod condition         | Description                                                                                                                                                         |
 |-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `nvidia.com/Restored` | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
+
+When a destination container starts again after the restore ended, the node
+agent sets the condition back to `RestoreInProgress` and emits a
+`RestoreRepeated` event. See
+[Restoring Again](restore-pod-contract.md#restoring-again).
 
 ## Labels
 
@@ -379,8 +384,18 @@ Sentinel files inside the volume:
 | File                  | Written by | Meaning                                                                                     |
 |-----------------------|------------|---------------------------------------------------------------------------------------------|
 | `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
-| `restore-complete`    | Node agent | The restore finished and the workload may resume.                                           |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
+
+The node agent writes the restore sentinel files outside the volume, in each
+destination container's own filesystem. They are the container's restore
+result. A container that starts again has none, and the node agent restores it
+again:
+
+| File                                     | Written by | Meaning                                                                                                                                 |
+|------------------------------------------|------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| `/tmp/snapshot-restore/restore-complete` | Node agent | The restore finished and the workload may resume. Deprecated as a signal to the workload: use a `lifecycle.postRestore` action instead. |
+| `/tmp/snapshot-restore/restore-failed`   | Node agent | The restore failed, or ended before it reached the container. The restore proxy ends the container.                                     |
+| `/tmp/snapshot-restore/cold-start`       | Node agent | The restore proxy runs the container's own command instead of the restore.                                                              |
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that

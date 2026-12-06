@@ -88,7 +88,7 @@ spec:
           subPath: engine-0
       startupProbe:
         exec:
-          command: ["cat", "/snapshot-control/restore-complete"]
+          command: ["cat", "/tmp/snapshot-restore/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -109,7 +109,7 @@ spec:
           subPath: engine-1
       startupProbe:
         exec:
-          command: ["cat", "/snapshot-control/restore-complete"]
+          command: ["cat", "/tmp/snapshot-restore/restore-complete"]
         timeoutSeconds: 1
         periodSeconds: 1
         failureThreshold: 1800
@@ -134,9 +134,10 @@ startup probe, so the builder then replaces any existing startup probe with the
 canonical restore-completion gate while preserving workload liveness and
 readiness probes. Its failure threshold allows 1,800 consecutive one-second
 failures; if restoration exceeds that budget, kubelet kills the container, and
-the restore is lost (see restart policy below). A group target's budget is
-longer: see [Group Restore Targets](#group-restore-targets). The node agent
-always writes the sentinel but does not require or inspect the optional probe.
+the restore fails (see [Restoring Again](#restoring-again)). A group target's
+budget is longer: see [Group Restore Targets](#group-restore-targets). The node
+agent always writes the sentinel but does not require or inspect the optional
+probe.
 
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
@@ -178,20 +179,38 @@ which holds liveness and readiness back until `restore-complete` exists, or
 give liveness probes an `initialDelaySeconds` or `failureThreshold` that covers
 the longest restore you expect.
 
-Restore Pods are expected to use `restartPolicy: Never`. A Pod gets one restore:
-a container that starts again in the same Pod finds that restore already used,
-and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
-as in a Deployment, the container then ends in `CrashLoopBackOff` once the
-restored workload exits. Delete the Pod to restore again.
+## Restoring Again
+
+A destination container that starts again after the Pod's restore ended is
+restored again from the same `PodSnapshot`, in the same Pod. This happens under
+`restartPolicy: Always` or `OnFailure` when the restored process exits, or when
+a failed or refused restore ends the container. Each start gets a new restore,
+with no limit. To give a Pod one restore only, use `restartPolicy: Never`.
+
+The agent sets the `nvidia.com/Restored` condition back to `RestoreInProgress`,
+with a `RestoreRepeated` event that names the containers that started again.
+Other destinations keep their restored processes, and their
+`lifecycle.postRestore` action runs again.
+
+The agent finds a container that started again by its restore result in
+`/tmp/snapshot-restore`: `restore-complete`, `restore-failed`, or `cold-start`.
+A new container has none of them. A volume mounted at `/tmp` or
+`/tmp/snapshot-restore` keeps the result of an earlier container, so do not
+mount one there.
+
+When the node refuses a restore, or the restore fails before it reaches a
+container, the agent writes `restore-failed` in each destination container that
+runs. The restore proxy then ends the container with exit code 112.
 
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's
 own command in its place, by writing an empty `cold-start` file in the
-container's control directory (`/snapshot-control`). The proxy checks for it
-before `restore-complete` and `restore-failed`, so it wins over both. It removes
-the file, so a restarted container does not find it, then replaces itself with
-the command that follows the `--`, looked up in the container's `PATH`. That
+container's `/tmp/snapshot-restore` directory. The proxy checks for it
+before `restore-complete` and `restore-failed`, so it wins over both. It leaves
+the file in place as the container's restore result, so the agent does not
+restore the container again. It then replaces itself with the command that
+follows the `--`, looked up in the container's `PATH`. That
 command is PID 1, with the environment and user the Pod spec gives.
 
 A cold start runs exactly the command in the Pod spec, so on a node with the
@@ -203,11 +222,12 @@ nothing.
 
 The proxy reserves these exit codes:
 
-- 112 (`RestoreNotRepeatableExitCode`): the Pod's one restore is used up. The
-  restore failed, or an earlier container in the Pod already used it.
+- 112 (`RestoreNotRepeatableExitCode`): the restore failed or was refused, or
+  the proxy found a restore sentinel in `/tmp/snapshot-restore` when it
+  started. A sentinel is there at start only when a volume mounted at `/tmp`
+  kept it from an earlier container.
 - 113 (`RestoreProxyErrorExitCode`): the proxy could not follow the restored
-  process. On a cold start: there was no command after the `--`, or the proxy
-  could not remove the `cold-start` file.
+  process. On a cold start: there was no command after the `--`.
 - 126 (`ColdStartExecFailedExitCode`): on a cold start, the command was found
   but could not be run.
 - 127 (`ColdStartCommandNotFoundExitCode`): on a cold start, the command was not
@@ -237,8 +257,11 @@ Without the proxy:
   workload; the liveness probe is what notices.
 - Signals reach the inert command, not the workload. When the Pod is deleted,
   the workload gets no `SIGTERM`; it is killed at the end of the grace period.
-- After a failed restore, the agent kills the container. If it starts again, it
-  runs the inert command and is not restored. Delete the Pod to restore again.
+- After a failed restore, the agent kills the container. A container that
+  starts again is restored again, as described in
+  [Restoring Again](#restoring-again).
+- After a refused restore, or one that fails before it reaches the container,
+  the container keeps running. The startup gate or a liveness probe ends it.
 - The proxy's exit codes, 112, 113, 126 and 127, do not apply, and there is no
   cold start.
 

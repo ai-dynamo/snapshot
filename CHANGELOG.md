@@ -182,8 +182,7 @@ commit-level history for each release is on its
   containerd 2.2 or newer. On a node without it, the agent restores without the
   proxy, as before, and restore Pods need an inert command there. Restore Pods
   on nodes with the proxy keep the source's command, which never
-  runs, and are expected to use `restartPolicy: Never`: a restored container
-  that starts again ends in `CrashLoopBackOff`. The agent mounts the runtime's
+  runs. The agent mounts the runtime's
   NRI socket directory, `/var/run/nri`, and the new chart value
   `daemonset.nriHostNamespace` limits it to one host namespace, for clusters
   that share nodes, such as vCluster tenants: each installation sets its own.
@@ -191,6 +190,25 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+- **Breaking:** restore sentinels live in each destination container's own
+  filesystem. The node agent writes `restore-complete` and `restore-failed` in
+  `/tmp/snapshot-restore`, not in the `snapshot-control` volume. A restore Pod
+  with a probe that reads `/snapshot-control/restore-complete` fails with
+  reason `RestoreFailed`; build it again with `podcontract.Build`. An image that
+  waits on `$SNAPSHOT_CONTROL_DIR/restore-complete` does not resume: move it to
+  a `lifecycle.postRestore` action or the new path, and take its snapshots
+  again. See
+  [Workload Contract](docs/reference/workload-contract.md#restore-restored-workload).
+- Restore semantics: a destination container that starts again after the Pod's
+  restore ended is restored again from the same `PodSnapshot`, in the same Pod,
+  with or without the restore proxy. The `nvidia.com/Restored` condition goes
+  back to `RestoreInProgress` with a `RestoreRepeated` event. Restore Pods no
+  longer need `restartPolicy: Never`. A file `postRestore` action must write in
+  the container's own filesystem, not on a volume. A refused restore now ends
+  the container with exit code 112, so under `restartPolicy: Never`,
+  `nvidia.com/snapshot-skip-compat-check` no longer reopens it: create a new
+  Pod. See
+  [Restoring Again](docs/reference/restore-pod-contract.md#restoring-again).
 
 ### Fixed
 
@@ -246,6 +264,9 @@ commit-level history for each release is on its
   containers no longer run their own command, so nothing needs to stay inert.
   Snapshot never injected it. The `DYN_SNAPSHOT_RESTORE_STANDBY` alias is still
   removed in the next release.
+- Waiting on `restore-complete` (`podcontract.RestoreCompleteFile`): use a
+  `lifecycle.postRestore` action to learn that the restore ended. The file
+  stays at `/tmp/snapshot-restore/restore-complete`.
 
 ## [0.1.0] - 2026-09-06
 

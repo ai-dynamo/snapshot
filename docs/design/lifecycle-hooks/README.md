@@ -76,11 +76,15 @@ The agent runs the action for each destination container:
    and a port the destination container has. A failed check fails the restore
    as other preflight failures do, before any CRIU work: the Pod's
    `nvidia.com/Restored` condition becomes `False` with reason
-   `RestoreFailed`, and the destination container is left as it is.
+   `RestoreFailed`. The agent writes `restore-failed` in the destination
+   container, and the restore proxy ends it.
 2. **After `restore-complete`.** The agent creates the file, or sends the POST,
    every `periodSeconds`, with `timeoutSeconds` per attempt, until it succeeds.
    It retries every failure, since a `404` or a missing directory may be an
-   application that is still starting.
+   application that is still starting. Before each retry, it checks the cached
+   Pod status. When the destination runs another container, it stops and fails
+   the restore, but writes no `restore-failed` and kills no container. The next
+   run restores the new container.
 
 Nothing checks the file between CRIU and `restore-complete`, so the release of
 the restored process is not delayed. Two cases follow:
@@ -88,8 +92,9 @@ the restored process is not delayed. Two cases follow:
 - **A file that is already there counts as the notification**, as one an
   earlier attempt created does. The restore succeeds, but the application gets
   no notification. The workload contract forbids such a file. It can come from
-  the restore container, or with the restored files when the source was itself
-  restored and notified.
+  the restore container, or from a volume that kept it from an earlier
+  container. A checkpoint leaves the action's file out of the rootfs diff, so
+  it does not come with the restored files.
 - **A file that can't be created** fails each attempt with the reason, such as
   a missing directory or a read-only mount, until the deadline.
 
