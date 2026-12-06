@@ -288,6 +288,13 @@ func (s *client) connection() uint64 { return s.nc.Stats().Reconnects }
 // While disconnected, the first sample bounds the generations that can be
 // cancelled, even if a new connection starts sending before interrupt runs.
 // If connected, only generations older than the current one are interrupted.
+//
+// A read registered on connection N can wait on nats.go's connection lock
+// and publish only after nats.go reconnects. N's disconnect can still
+// cancel that read. retry sends it again on the new connection, so the
+// coordinator can hold two replies. If this exceeds the pending bound, the
+// coordinator can drop the slow connection and the member has its grace
+// period to reconnect. No incorrect reply is returned.
 func (s *client) disconnected(nc *nats.Conn) {
 	before := nc.Stats().Reconnects + 1
 	if nc.IsConnected() {
