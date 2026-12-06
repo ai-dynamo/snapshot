@@ -60,8 +60,10 @@ func restoreRefused(pod *corev1.Pod) bool {
 // skipRequestedAfterRefusal reports a pod that the gates turned down and that
 // has since asked for them to be skipped. Nothing else reopens a terminal
 // restore, which is what makes the skip request an escape hatch and not a retry.
+// A refusal ends the container, so a pod that cannot restart it has ended, and
+// there is nothing left to reopen.
 func (w *NodeController) skipRequestedAfterRefusal(pod *corev1.Pod) bool {
-	return restoreRefused(pod) && w.skipCompatCheckRequested(pod)
+	return restoreRefused(pod) && isRestorePodActive(pod) && w.skipCompatCheckRequested(pod)
 }
 
 // podEnvironment reads what one container of a pod runs as and is allowed. It serves
