@@ -85,7 +85,7 @@ This proposal excludes these features:
 
 ## Proposal
 
-The proposal uses five terms:
+The proposal uses six terms:
 
 - **Node cache:** the directory on a node's local disk that holds copies, as
   SNEP-1001 defines it.
@@ -95,6 +95,8 @@ The proposal uses five terms:
 - **Node cache object:** one object for each selected node. Its spec lists
   the copies that the node should hold. Its status reports the state of
   each copy.
+- **Source:** the coordinator's go-ahead to fill one copy, naming where to
+  copy from. In this proposal the source is always the snapshot store.
 
 ### How It Works
 
@@ -238,12 +240,12 @@ count, or remove a copy that an administrator placed as in SNEP-1001.
 The node cache objects are the queue. The coordinator keeps no state
 outside the API objects.
 
-1. The coordinator counts the nodes that have a source in their node cache
-   object. While the count is below the store limit ([API](#api)), it writes
-   a source into the `spec.snapshots` entry of one copy that is not `Ready`
-   or `Failed`. It chooses a node that has no source, is `Ready` in
-   Kubernetes, and has a status that is newer than five minutes. The order
-   between waiting nodes is not defined.
+1. The coordinator counts the nodes that have a source. While the count is
+   below the store limit ([API](#api)), it picks a node that has no source,
+   is `Ready` in Kubernetes, and whose cache controller wrote its status in
+   the last five minutes. It writes a source into one of that node's copies
+   that is not `Ready` or `Failed`. The order between waiting nodes is not
+   defined.
 2. The cache controller fills a copy when its entry has a source and the
    status does not report the copy as `Ready` or `Failed`.
 3. When the fill ends, the cache controller reports the copy as `Ready` or
@@ -257,7 +259,9 @@ store.
 
 While a copy of its node is not `Ready` or `Failed`, the cache controller
 writes `status.updatedAt` at least once a minute. The coordinator removes
-the source of a node whose status is older than five minutes.
+the source of a node whose status is older than five minutes. A node with
+nothing to fill does not write it, so an old status on such a node is
+normal.
 
 The object shows where each copy is:
 
@@ -266,8 +270,8 @@ The object shows where each copy is:
 | Without a source | Not reported | The copy waits for a source. |
 | With a source | Not reported | The node fills the copy. |
 | With a source | `Pending` | An attempt failed, and the node tries again. |
-| With or without a source | `Ready` | The copy is in the node cache. |
-| With or without a source | `Failed` | No further attempt is made, for the reported reason. |
+| Any | `Ready` | The copy is in the node cache. |
+| Any | `Failed` | No further attempt is made, for the reported reason. |
 | Not listed | Any | The node removes the copy. |
 
 ### Fill
@@ -287,7 +291,7 @@ One fill follows these steps:
    writes with direct I/O from a fixed set of buffers, so the memory of a
    fill does not grow with the size of the copy.
 5. PageBroker checks that every listed file is present with the listed size,
-   and writes the data to the disk.
+   and flushes the data to the disk.
 6. The cache controller checks that the entry still has the source. If the
    source was removed, or the cache controller cannot read the object, it
    cancels the fill.
@@ -321,15 +325,17 @@ A restore never sees a partial copy, because the copy appears under
 directory. If a complete copy is already under `artifacts/`, the cache
 controller reports it as `Ready` without a download.
 
-**Size limit.** The limit is optional. The size in use is the total size of
-the `Ready` copies. The cache controller records the size of a copy when its
-fill ends. Nothing measures the disk. A refused copy is `Failed` with the
-reason `SizeLimit`. When a copy is removed from the node, the cache
-controller removes the copies with that reason from the status, and the
-coordinator queues them again. The limit is not a filesystem quota: other
-files on the same disk are not counted. A limit below the size in use stops
-new fills and keeps the existing copies. Without a limit, no fill is refused
-for its size.
+**Size limit.** The limit is optional.
+
+- **What counts:** the total size of the `Ready` copies. The cache
+  controller records the size of a copy when its fill ends. Nothing measures
+  the disk, and other files on the same disk are not counted.
+- **A copy that does not fit:** is `Failed` with the reason `SizeLimit`.
+  When another copy is removed from the node, the cache controller removes
+  these entries from the status, and the coordinator queues them again.
+- **A limit below the size in use:** stops new fills and keeps the existing
+  copies.
+- **No limit:** no fill is refused for its size.
 
 **Timeout.** The timeout starts when the copy starts, in step 4. When it
 ends, PageBroker stops the fill.
@@ -361,8 +367,8 @@ The cache controller then removes the copy.
 One removal follows these steps:
 
 1. The cache controller sees that the status reports a copy that is no
-   longer in `spec.snapshots`. From now on, the agent does not select the copy for
-   a new restore. New restores read the snapshot store.
+   longer in `spec.snapshots`. From now on, the agent does not select the
+   copy for a new restore. New restores read the snapshot store.
 2. The cache controller waits for the restores that already selected the
    copy. The restore path of the agent and the cache controller share one
    list in memory. A restore is in it from the choice of the source until
@@ -388,8 +394,8 @@ The cache controller removes a copy only when it can read the node cache
 object of its node. When it cannot, it removes nothing. The coordinator
 follows the same principle ([Selecting Copies](#selecting-copies)).
 
-A removal has no timeout. A fill of a copy that is no longer in
-`spec.snapshots` is cancelled.
+A removal waits as long as a restore reads the copy. A fill of a copy that
+is no longer in `spec.snapshots` is cancelled.
 
 To remove a copy from one node only, the administrator changes the labels of
 that node, or changes the policy, so that no policy selects the copy for
@@ -404,8 +410,8 @@ times.
 - **Agent restart:** The cache controller asks PageBroker to delete what is
   left in `.fill/`. A fill that was running starts again, and a removal that
   was running continues. The list of restores in [Removal](#removal) is in
-  memory only. An agent restart stops the restores that read a copy. A
-  restore that the new agent continues chooses its source again.
+  memory only. Running restores are interrupted. One that the new agent
+  resumes chooses its source again.
 - **PageBroker restart:** A fill that was running starts again.
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
   Nodes, and node cache objects again and continues. Until then, no copy
@@ -648,11 +654,18 @@ under the store limit. Agent tests cover the fill and the removal in the node
 cache controller, with a fake PageBroker. Chart tests cover the new values,
 the mount, and the permissions.
 
-**End to end.** The existing suite gains two scenarios, for a PVC store and
+**End to end.** The existing suite gains six scenarios, for a PVC store and
 for an S3 store:
 
 - A policy fills the copy on the selected nodes only, and a restore reads it.
 - Deleting the policy, or the snapshot, removes the copy.
+- With more selected nodes than the store limit, no more than the limit
+  fill at the same time.
+- A copy that does not fit within the size limit is `Failed` with the reason
+  `SizeLimit`, and the other copies are not affected.
+- A copy that a restore reads is deleted only after that restore ends.
+- After a copy is deleted manually, the next restore reads the snapshot
+  store, and the copy is `Failed` with the reason `Missing`.
 
 ### Graduation Criteria
 
