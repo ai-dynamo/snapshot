@@ -306,19 +306,37 @@ func (b *PVCBackend) WriteMarker(_ context.Context, contentUID, name string, dat
 	case !noHardLinks(err):
 		return false, fmt.Errorf("publish marker %q: %w", file, err)
 	}
-	// A filesystem without hard links gets the complete file by rename. A second writer
-	// of the same marker writes the same record, so the rare overlap changes nothing.
-	if _, statErr := os.Lstat(file); statErr == nil {
+	// A filesystem without hard links gets the complete file by a rename that does not replace.
+	// Without that, the marker is not published: a plain rename could replace the marker of
+	// another writer, and a marker that names another cluster protects the data of that cluster.
+	err = renameNoReplaceFile(temporary, file)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, os.ErrExist):
 		return false, nil
+	case noAtomicRename(err):
+		return false, fmt.Errorf("publish marker %q: %w", file, ErrNoAtomicMarker)
 	}
-	if err := os.Rename(temporary, file); err != nil {
-		return false, fmt.Errorf("publish marker %q: %w", file, err)
-	}
-	return true, nil
+	return false, fmt.Errorf("publish marker %q: %w", file, err)
 }
 
-// linkFile is a variable so that a test can stand in for a filesystem without hard links.
-var linkFile = os.Link
+// ErrNoAtomicMarker means that the filesystem supports neither a hard link nor a rename that
+// does not replace, so a marker cannot be published without a risk of replacing another one.
+var ErrNoAtomicMarker = errors.New("the filesystem has no atomic way to publish a marker without replacing one")
+
+// linkFile and renameNoReplaceFile are variables so that a test can stand in for a filesystem
+// with other abilities.
+var (
+	linkFile            = os.Link
+	renameNoReplaceFile = renameNoReplace
+)
+
+// noAtomicRename reports whether err says that the filesystem cannot do a rename that does not replace.
+func noAtomicRename(err error) bool {
+	return errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.ENOSYS) ||
+		errors.Is(err, syscall.ENOTSUP) || errors.Is(err, syscall.EOPNOTSUPP)
+}
 
 // noHardLinks reports whether err says that the filesystem cannot make a hard link.
 func noHardLinks(err error) bool {
