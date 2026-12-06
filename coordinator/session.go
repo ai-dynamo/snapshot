@@ -275,10 +275,11 @@ func (s *client) Fail(ctx context.Context, reason string) error {
 	// barrier arrivals remain visible and Err already reports the outcome.
 	select {
 	case <-s.life.Done():
-		if s.Err() != nil {
+		err := s.alive()
+		if errors.Is(err, &session.AbortError{Reason: reason}) {
 			return nil
 		}
-		return s.alive()
+		return err
 	case <-ctx.Done():
 		return ctx.Err()
 	}

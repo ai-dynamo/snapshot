@@ -205,3 +205,34 @@ type missingRecord struct{ jetstream.Stream }
 func (missingRecord) GetLastMsgForSubject(context.Context, string) (*jetstream.RawStreamMsg, error) {
 	return nil, jetstream.ErrMsgNotFound
 }
+
+// TestFailReportsObservedOutcome records a successful Fail write, then
+// delivers the member's own deadline before it learns the stored reason.
+func TestFailReportsObservedOutcome(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testClient(t)
+		control := &recordedEnd{}
+		s.control.kv = control
+		done := make(chan error, 1)
+		go func() { done <- s.Fail(t.Context(), session.ReasonRefused) }()
+		synctest.Wait()
+		require.Equal(t, session.KeyEnded, control.key)
+		require.Equal(t, session.ReasonRefused, control.reason)
+
+		// The write has answered, so no operation is using the connection.
+		s.nc = nil
+		s.finish(&session.AbortError{Reason: session.ReasonDeadlineExceeded})
+		require.ErrorIs(t, s.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
+		require.ErrorIs(t, <-done, s.Err())
+	})
+}
+
+type recordedEnd struct {
+	jetstream.KeyValue
+	key, reason string
+}
+
+func (kv *recordedEnd) Update(_ context.Context, key string, value []byte, _ uint64) (uint64, error) {
+	kv.key, kv.reason = key, string(value)
+	return 1, nil
+}
