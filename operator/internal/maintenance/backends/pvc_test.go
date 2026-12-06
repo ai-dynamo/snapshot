@@ -52,3 +52,36 @@ func TestPVCBackendDeleteHandlesIsANoopWithNoHandles(t *testing.T) {
 
 	assert.DirExists(t, root)
 }
+
+func TestPVCBackendDeleteHandlesRefusesASymlinkedDirectoryOnThePath(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, "main")
+	require.NoError(t, os.MkdirAll(victim, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(victim, "kept"), []byte("x"), 0o600))
+	root := filepath.Join(base, "artifacts", "uid-1")
+	require.NoError(t, os.MkdirAll(root, 0o750))
+	require.NoError(t, os.Symlink(outside, filepath.Join(root, "containers")))
+
+	err := backends.NewPVCBackend(base).DeleteHandles(context.Background(), "uid-1",
+		[]string{"artifacts/uid-1/containers/main"})
+
+	require.ErrorIs(t, err, backends.ErrUnsafeArtifact)
+	assert.FileExists(t, filepath.Join(victim, "kept"), "nothing outside the store is removed")
+}
+
+func TestPVCBackendDeleteHandlesRemovesASymlinkAtTheEndOfThePathWithoutItsTarget(t *testing.T) {
+	base := t.TempDir()
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "kept"), []byte("x"), 0o600))
+	containers := filepath.Join(base, "artifacts", "uid-1", "containers")
+	require.NoError(t, os.MkdirAll(containers, 0o750))
+	require.NoError(t, os.Symlink(outside, filepath.Join(containers, "main")))
+
+	err := backends.NewPVCBackend(base).DeleteHandles(context.Background(), "uid-1",
+		[]string{"artifacts/uid-1/containers/main"})
+
+	require.NoError(t, err)
+	assert.NoFileExists(t, filepath.Join(containers, "main"), "the link itself is removed")
+	assert.FileExists(t, filepath.Join(outside, "kept"), "the target of the link stays")
+}

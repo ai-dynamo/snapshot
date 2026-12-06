@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -150,7 +151,28 @@ func removeOwnedSubpath(basePath, uid, subpath string) error {
 	if err := artifact.ValidateContainment(root, target); err != nil {
 		return err
 	}
-	if err := os.RemoveAll(target); err != nil {
+	// The path is checked as text above, so a symlinked directory on it could still lead out of the
+	// content directory. Refuse such a link, and remove through a root that cannot be left either.
+	directory := root
+	elements := strings.Split(subpath, "/")
+	for _, element := range elements[:len(elements)-1] {
+		directory = filepath.Join(directory, element)
+		if err := artifact.ValidateDirectory(directory); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return fmt.Errorf("%w: %w", ErrUnsafeArtifact, err)
+		}
+	}
+	contentRoot, err := os.OpenRoot(root)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open artifact root %q: %w", root, err)
+	}
+	defer contentRoot.Close()
+	if err := contentRoot.RemoveAll(filepath.FromSlash(subpath)); err != nil {
 		return fmt.Errorf("remove artifact %q: %w", target, err)
 	}
 	return nil
