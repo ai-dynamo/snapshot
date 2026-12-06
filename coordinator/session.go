@@ -262,27 +262,25 @@ func (s *client) Fail(ctx context.Context, reason string) error {
 	if err := session.ValidateReason(reason); err != nil {
 		return err
 	}
-	created, held, err := s.create(ctx, s.control, session.KeyEnded, []byte(reason), controlRead(len(s.meta.Members)))
-	if !created {
-		if err == nil {
-			err = session.EndedError(held)
-		}
-		if !errors.Is(err, &session.AbortError{Reason: reason}) {
-			return err
-		}
+	_, _, err := s.create(ctx, s.control, session.KeyEnded, []byte(reason), controlRead(len(s.meta.Members)))
+	if err != nil && s.Err() == nil {
+		return err
 	}
 	// The ordered watch records the end before Fail reports it, so earlier
 	// barrier arrivals remain visible and Err already reports the outcome.
 	select {
 	case <-s.life.Done():
-		err := s.alive()
-		if errors.Is(err, &session.AbortError{Reason: reason}) {
+		err = s.alive()
+	case <-ctx.Done():
+		err = ctx.Err()
+	}
+	if outcome := s.Err(); outcome != nil {
+		if errors.Is(outcome, &session.AbortError{Reason: reason}) {
 			return nil
 		}
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
+		return outcome
 	}
+	return err
 }
 
 // do runs op, sending it again while it fails transiently, until it succeeds,

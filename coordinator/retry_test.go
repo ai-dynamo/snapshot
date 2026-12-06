@@ -208,25 +208,40 @@ func (missingRecord) GetLastMsgForSubject(context.Context, string) (*jetstream.R
 	return nil, jetstream.ErrMsgNotFound
 }
 
-// TestFailReportsObservedOutcome records a successful Fail write, then
-// delivers the member's own deadline before it learns the stored reason.
+// TestFailReportsObservedOutcome covers both recording an end and reading
+// an existing one before the ordered watch can report it.
 func TestFailReportsObservedOutcome(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		s := testClient(t)
-		control := &recordedEnd{}
-		s.control.kv = control
-		done := make(chan error, 1)
-		go func() { done <- s.Fail(t.Context(), session.ReasonRefused) }()
-		synctest.Wait()
-		require.Equal(t, session.KeyEnded, control.key)
-		require.Equal(t, session.ReasonRefused, control.reason)
-
-		// The write has answered, so no operation is using the connection.
-		s.nc = nil
-		s.finish(&session.AbortError{Reason: session.ReasonDeadlineExceeded})
-		require.ErrorIs(t, s.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-		require.ErrorIs(t, <-done, s.Err())
-	})
+	for _, tt := range []struct {
+		name     string
+		existing string
+		stored   string
+	}{
+		{"successful write", "", session.ReasonRefused},
+		{"existing different reason", session.ReasonCancelled, session.ReasonCancelled},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := testClient(t)
+				control := &recordedEnd{reason: tt.existing}
+				s.control = bucket{kv: control, stream: recordedEndStream{end: control}}
+				done := make(chan error, 1)
+				go func() { done <- s.Fail(t.Context(), session.ReasonRefused) }()
+				synctest.Wait()
+				require.Equal(t, session.KeyEnded, control.key)
+				require.Equal(t, tt.stored, control.reason)
+				select {
+				case err := <-done:
+					t.Fatalf("Fail returned before the observed outcome: %v", err)
+				default:
+				}
+				// No operation is using the connection after the write or read replied.
+				s.nc = nil
+				s.finish(&session.AbortError{Reason: session.ReasonDeadlineExceeded})
+				require.ErrorIs(t, s.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
+				require.ErrorIs(t, <-done, s.Err())
+			})
+		})
+	}
 }
 
 type recordedEnd struct {
@@ -234,7 +249,22 @@ type recordedEnd struct {
 	key, reason string
 }
 
+func (kv *recordedEnd) Bucket() string { return "control" }
+
 func (kv *recordedEnd) Update(_ context.Context, key string, value []byte, _ uint64) (uint64, error) {
-	kv.key, kv.reason = key, string(value)
+	kv.key = key
+	if kv.reason != "" {
+		return 0, jetstream.ErrKeyExists
+	}
+	kv.reason = string(value)
 	return 1, nil
+}
+
+type recordedEndStream struct {
+	jetstream.Stream
+	end *recordedEnd
+}
+
+func (s recordedEndStream) GetLastMsgForSubject(context.Context, string) (*jetstream.RawStreamMsg, error) {
+	return &jetstream.RawStreamMsg{Sequence: 1, Data: []byte(s.end.reason)}, nil
 }
