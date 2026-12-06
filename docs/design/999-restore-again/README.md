@@ -115,6 +115,54 @@ Today the container that starts again runs its inert command with nothing restor
 
 Each restore will leave two things behind: its results, in the container's own filesystem, and the agent's record of the container it ran in. A destination whose running container is not the recorded one has started again. The agent's restore controller will restore it, as it already does after an agent restart.
 
+The sequence below follows one destination, `main`, through its first restore and one start again. The steps in green are new.
+
+```mermaid
+sequenceDiagram
+    participant K as kubelet
+    participant API as API server
+    participant A as Node agent
+    participant C as Destination container
+
+    K->>C: Start container C1
+    K->>API: Pod status: main runs C1
+    API-->>A: Pod update, the restore has not started
+    A->>C: Restore C1 into an empty /tmp/snapshot-restore
+    alt Restored
+        A->>C: Write restore-complete, then run the postRestore action
+    else Failed
+        A->>C: Write restore-failed, then kill C1
+    end
+    rect rgba(46, 160, 67, 0.15)
+        A->>API: Annotation nvidia.com/restore-container-ids: main=C1
+    end
+    A->>API: Condition nvidia.com/Restored: True or False
+    rect rgba(46, 160, 67, 0.15)
+        Note over A: Keeps main=C1 in memory
+    end
+
+    Note over C: C1 exits, or the agent killed it
+    K->>C: Start container C2
+    K->>API: Pod status: main runs C2
+    API-->>A: Pod update
+    rect rgba(46, 160, 67, 0.15)
+        Note over A: The record says C1 and the status says C2,<br/>so main started again. After an agent restart,<br/>the record comes from the annotation.
+        A->>API: Condition nvidia.com/Restored: RestoreInProgress
+        A->>API: Event RestoreRepeated: main
+        Note over A: Drops the record from memory
+    end
+    API-->>A: Pod update, the restore is in progress
+    A->>C: Restore C2 into its own empty /tmp/snapshot-restore
+    A->>C: Finish as in the first restore
+    rect rgba(46, 160, 67, 0.15)
+        A->>API: Annotation nvidia.com/restore-container-ids: main=C2
+    end
+    A->>API: Condition nvidia.com/Restored: True or False
+    rect rgba(46, 160, 67, 0.15)
+        Note over A: Keeps main=C2 in memory
+    end
+```
+
 ### Where the results live
 
 Each destination container's `restore-complete` and `restore-failed` will live in `/tmp/snapshot-restore`, in the container's own root filesystem. The path will be `podcontract.RestoreSentinelDirPath`, and the file names and contents stay as today. A container that starts again gets a new root filesystem, and with it no result. The `cold-start` request of [SNEP-322](https://github.com/ai-dynamo/snapshot/pull/800), added in [#1035](https://github.com/ai-dynamo/snapshot/pull/1035), will move there too, so a new container never finds an earlier request either.
