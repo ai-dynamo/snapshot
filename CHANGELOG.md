@@ -90,22 +90,28 @@ commit-level history for each release is on its
   snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
   names a store in `snapshotStoreName`; without a name it uses the store named by
   `storage.defaultStoreName`, which the operator creates from the `storage.*`
-  values. A store sets `reclaimPolicy`: `Retain` keeps the data of a snapshot
+  values. Without `operator.bindNewContents`, a request that names no store
+  creates unbound content, and no store policy applies to it; see
+  [Enable Artifact Addressing](docs/operate/configure-storage.md#enable-artifact-addressing).
+  A store sets `reclaimPolicy`: `Retain` keeps the data of a snapshot
   after its content is deleted. A store can limit the namespaces that use it. The
-  operator checks each store and shows the result in the `Ready` condition. The
+  operator checks each store, with `operator.bindNewContents` on, and shows
+  the result in the `Ready` condition. The
   metrics `snapshot_store_ready` and `snapshot_store_bound_contents` report each
   store. **CRD change:** install the new CRDs before the upgrade. Create stores
   other than the default only after the agent rollout finishes. See
   [Create a Store](docs/operate/configure-storage.md#create-a-store).
 
 - `storage.pvc.claimNames` lists claims that the operator and the agents mount,
-  so that PVC stores can use claims other than the default one. A store whose
-  claim is not listed is not `Ready`.
+  so that PVC stores can use claims other than the default one. Do not list the
+  snapshot volume: it is mounted already, and the chart refuses it in the list. A
+  store whose claim is not listed is not `Ready`.
 
 - The operator and PageBroker mark each snapshot directory with `.origin`, the
   ID of its cluster. A sweep removes only a directory that names its own cluster,
-  so several clusters can share one store. Data from before the upgrade has no
-  `.origin`; the sweep does not remove it. Deleting a content removes only the
+  so several clusters can share one store. The operator writes `.origin` for
+  content that was bound before the upgrade. A directory that no content uses
+  at the upgrade never gets one, and the sweep does not remove it. Deleting a content removes only the
   artifacts that it records, and the next sweep removes the rest. A content that
   records none keeps its data until the next sweep, 10 minutes by default. A
   deletion that finds another cluster's `.origin` leaves the directory and emits

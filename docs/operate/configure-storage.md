@@ -288,10 +288,11 @@ PageBroker STORAGE_UNAVAILABLE: S3 checkpoint operation failed: S3 credentials d
 ```
 
 Check the default store: an empty `spec.s3.credentialsSecretRef` means that it
-uses workload identity.
+uses workload identity. Replace `<default-store>` with the value of
+`storage.defaultStoreName`, which is `default` unless you changed it.
 
 ```bash
-kubectl get snapshotstore default -o jsonpath='{.spec.s3.credentialsSecretRef}'
+kubectl get snapshotstore <default-store> -o jsonpath='{.spec.s3.credentialsSecretRef}'
 ```
 
 ### Change S3 Settings
@@ -843,8 +844,15 @@ A `SnapshotStore` is a cluster object that describes one place for snapshots.
 Set exactly one of `pvc` or `s3`. The location fields cannot change after you
 create the store.
 
-A PVC store uses a claim that the operator and every agent mount. Add the claim
-to `storage.pvc.claimNames` first; see [Add Claims for PVC Stores](#add-claims-for-pvc-stores).
+With `operator.bindNewContents` off, the operator checks only the default store.
+A request that names another store fails with `StoreNotReady`. Turn binding on
+after the agent rollout finishes; see
+[Enable Artifact Addressing](#enable-artifact-addressing).
+
+A PVC store uses a claim that the operator and every agent mount. The snapshot
+volume is mounted already, and the chart does not accept it in the list. Add any
+other claim to `storage.pvc.claimNames` first; see
+[Add Claims for PVC Stores](#add-claims-for-pvc-stores).
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -878,7 +886,7 @@ spec:
       key: credentials
 ```
 
-The operator checks each store. It writes, reads, lists and deletes a test
+With `operator.bindNewContents` on, the operator checks each store. It writes, reads, lists and deletes a test
 object, then sets the `Ready` condition. A store that is not `Ready` takes no new
 snapshots. The reason says why:
 
@@ -904,10 +912,15 @@ operator keeps the agent's Role limited to the Secrets and ConfigMaps that store
 name. Every agent can read the credentials of every store.
 
 `storage.s3.addressing` and `storage.s3.caBundleConfigMapRef` set the addressing
-mode and the CA bundle that PageBroker applies to every S3 store. They apply
-when the default store is a PVC too. Two S3 stores can differ in endpoint,
-region and credentials. A store whose CA bundle differs from the one of
-PageBroker is `RestoreSettingsMismatch`.
+mode and the CA bundle that PageBroker uses to restore from S3. They apply when
+the default store is a PVC too. The operator copies the addressing mode to the
+default store only. Every other S3 store must set `spec.s3.addressing` to the
+same mode as PageBroker. A store that omits it gets `virtual`, and a restore
+from it fails with `S3 store addressing differs from the PageBroker restore
+settings` when PageBroker uses `path`. The access check of the store does not
+compare the mode, so the store can be `Ready` and still fail a restore. Two S3
+stores can differ in endpoint, region and credentials. A store whose CA bundle
+differs from the one of PageBroker is `RestoreSettingsMismatch`.
 
 ### Keep Snapshots with Retain
 
@@ -921,9 +934,12 @@ cannot change after that. A new value applies to content bound later.
   `artifacts/<content UID>/.retained` in the store and emits the event
   `SnapshotsRetained`
 
-The file `.retained` decides, not the policy. A deletion keeps any directory
-that has the file, and so does the sweep. To keep a snapshot that was bound
-before the upgrade, create the file yourself.
+A deletion checks both the policy of the content and the file `.retained`. It
+keeps the data when the content has `Retain`, and it writes `.retained` then.
+It also keeps any directory that has the file, whatever the policy. The sweep
+keeps a directory that has the file. To keep a snapshot that was bound before
+the upgrade, create the file yourself, and do not remove it before the content
+is deleted.
 
 Every directory that a cluster writes has a file `.origin` with the ID of the
 cluster, which is the UID of its `kube-system` namespace. The operator writes it
@@ -932,7 +948,10 @@ publication when the file is missing. A sweep removes only a directory that no
 content uses, that has no `.retained`, and whose `.origin` names its own
 cluster. A deletion skips a directory that names another cluster and emits the
 event `OtherClusterSnapshotsSkipped`. The sweep never removes a directory
-without `.origin`, so data from before the upgrade needs a manual cleanup.
+without `.origin`. The operator writes `.origin` for content that was bound
+before the upgrade, so the sweep removes that data after its content is deleted,
+unless `.retained` exists. A directory that no content used at the upgrade never
+gets `.origin` and needs a manual cleanup.
 
 A deletion removes only the artifacts that the content records. The next sweep
 removes the rest of the directory, `.origin` included. A content that records

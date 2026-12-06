@@ -137,11 +137,31 @@ node cannot use that store. The agent stops the attempt before it writes
 anything, and tries again until the retries of the `PodSnapshot` are used. The
 causes and fixes are the ones of a restore: see
 [A Restore Fails with `StoreUnavailable`](restores.md#a-restore-fails-with-storeunavailable).
-When the retries are used, the checkpoint fails. Take the snapshot again once
-the store is usable. If an earlier attempt of the same checkpoint had suspended
-the source Pod, this failure can end it. Check the Pod events for
-`SourcePodTerminated`, and recreate the source Pod before you take the snapshot
-again.
+When the retries are used, the checkpoint fails with `RetriesExhausted`; see
+[A Checkpoint Fails with `RetriesExhausted`](#a-checkpoint-fails-with-retriesexhausted).
+With the default retry limit of `0`, the checkpoint fails at once with
+`StoreUnavailable`. Take the snapshot again once the store is usable. If an
+earlier attempt of the same checkpoint had suspended the source Pod, this failure
+can end it. Check the Pod events for `SourcePodTerminated`, and recreate the
+source Pod before you take the snapshot again.
+
+## The Data of a Deleted Snapshot Stays in the Store
+
+After you delete a `PodSnapshot`, its `PodSnapshotContent` can leave the data in
+the store. Three Events on the content say why:
+
+| Event | What it means | What to do |
+| --- | --- | --- |
+| `SnapshotsRetained` | The store has `reclaimPolicy: Retain`, or the directory has a `.retained` file. The operator keeps the directory | Nothing, when you want to keep the snapshot. To free the space, check that no content uses `artifacts/<content UID>/` in the store, then remove it by hand |
+| `OtherClusterSnapshotsSkipped` (Warning) | The `.origin` file of the directory names another cluster, so this cluster does not delete it | Check whether the other cluster still exists. If it does not, remove the directory by hand |
+| `StoreInactive` (Warning) | No `SnapshotStore` serves the content, so the cleanup waits and the finalizer stays | Run `kubectl get snapshotstore`, and fix or recreate the store of the content. Use the name that the content records and the same location. Cleanup goes on when that store is `Ready`. Content that records no store name goes on when any `Ready` store has its location |
+
+A content that records no artifact does not wait for its store. A sweep removes
+its directory. Sweeps run every `operator.artifactCleanup.scanInterval`, which is
+10 minutes by default, and each sweep removes a limited number of directories.
+The removal needs an accessible store and a `.origin` file that names this
+cluster, so it can take several sweeps. See
+[Keep Snapshots with Retain](../operate/configure-storage.md#keep-snapshots-with-retain).
 
 ## After a Failed Checkpoint, Is the Workload Still Running?
 
