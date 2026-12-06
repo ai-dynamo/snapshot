@@ -6,9 +6,11 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -174,6 +176,24 @@ func TestSetRestoreInProgressNamesTheContainersThatStartedAgain(t *testing.T) {
 	require.NotNil(t, event)
 	assert.Equal(t, corev1.EventTypeNormal, event.Type)
 	assert.Contains(t, event.Message, "main")
+}
+
+func TestSetRestoreInProgressLogsTheRecordedAndRunningContainers(t *testing.T) {
+	cached := endedRestorePod("main=first", "second")
+	w := makeTestController(t, cached)
+	var lines []string
+	w.log = funcr.New(func(_, args string) {
+		if strings.Contains(args, `"msg"="Restoring again"`) {
+			lines = append(lines, args)
+		}
+	}, funcr.Options{})
+
+	require.NoError(t, w.setRestoreInProgress(context.Background(), cached))
+
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0], `"container"="main"`)
+	assert.Contains(t, lines[0], `"recorded_container_id"="first"`)
+	assert.Contains(t, lines[0], `"running_container_id"="second"`)
 }
 
 func TestSetRestoreInProgressKeepsTheRecordWhenTheWriteFails(t *testing.T) {
