@@ -161,8 +161,9 @@ const (
 )
 
 // IsReservedControlFile reports whether name is a file that Snapshot or its
-// helpers write in the snapshot-control volume. A workload's post-restore file
-// action must not name one: writing it would act as Snapshot's own signal.
+// helpers write in the snapshot-control volume or in RestoreSentinelDirPath.
+// A workload's post-restore file action must not name one: writing it would
+// act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
 	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RestoreProxyBinaryName, CUDAJobFileName:
