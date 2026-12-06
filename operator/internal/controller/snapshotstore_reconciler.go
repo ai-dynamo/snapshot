@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -75,6 +76,9 @@ type SnapshotStoreReconciler struct {
 	BindingEnabled   bool
 	// MountPath returns the mount path of a claim.
 	MountPath func(claimName string) (string, bool)
+	// AgentAccess keeps the Role that lets the agent read the Secret of a store.
+	// Nil leaves the Role alone.
+	AgentAccess *AgentStoreAccess
 
 	CheckInterval time.Duration
 	CheckTimeout  time.Duration
@@ -123,7 +127,11 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	store := &snapshotv1alpha1.SnapshotStore{}
 	if err := r.Get(ctx, req.NamespacedName, store); err != nil {
 		r.forget(req.Name)
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			// A deleted store no longer needs its Secret to be readable.
+			return ctrl.Result{}, r.AgentAccess.Ensure(ctx)
+		}
+		return ctrl.Result{}, err
 	}
 	if !store.DeletionTimestamp.IsZero() {
 		return r.reconcileDeletion(ctx, store)
@@ -162,6 +170,10 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return r.fail(ctx, store, storeID, reason, message, true)
 	}
 	r.forget(store.Name)
+	// The agent can read the Secret before any binding uses the store.
+	if err := r.AgentAccess.Ensure(ctx); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.setReady(ctx, store, storeID, metav1.ConditionTrue, ReasonStoreReachable,
 		"a test object was written, read, listed and deleted in the store"); err != nil {
 		return ctrl.Result{}, err

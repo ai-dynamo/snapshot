@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: agent snapshot store RBAC
+release:
+  name: snapshot
+tests:
+  - it: starts with no rules, because the operator fills them in
+    template: templates/agent-snapshot-store-rbac.yaml
+    documentSelector:
+      path: kind
+      value: Role
+    asserts:
+      - equal:
+          path: metadata.name
+          value: snapshot-agent-snapshot-stores
+      - equal:
+          path: metadata.namespace
+          value: NAMESPACE
+      - equal:
+          path: rules
+          value: []
+
+  - it: binds that Role to the agent service account
+    template: templates/agent-snapshot-store-rbac.yaml
+    documentSelector:
+      path: kind
+      value: RoleBinding
+    asserts:
+      - equal:
+          path: roleRef.name
+          value: snapshot-agent-snapshot-stores
+      - equal:
+          path: subjects[0].name
+          value: snapshot
+
+  - it: renders nothing when RBAC is not created
+    template: templates/agent-snapshot-store-rbac.yaml
+    set:
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: tells the operator which Role to keep
+    template: templates/operator-deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --agent-store-access-role=snapshot-agent-snapshot-stores
+
+  - it: gives the agent its namespace
+    template: templates/daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace

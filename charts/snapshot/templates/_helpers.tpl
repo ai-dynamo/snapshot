@@ -79,6 +79,14 @@ Name of the coordinator and its ServiceAccount and RBAC.
 {{- end }}
 
 {{/*
+Name of the Role that lets the agent read the Secrets and ConfigMaps that
+stores name. The operator keeps its rules.
+*/}}
+{{- define "snapshot.agentStoreAccessRoleName" -}}
+{{- printf "%s-agent-snapshot-stores" (include "snapshot.fullname" .) }}
+{{- end }}
+
+{{/*
 Use the same agent image for the agent, coordinator, and cuinterpose installer.
 */}}
 {{- define "snapshot.agentImage" -}}
