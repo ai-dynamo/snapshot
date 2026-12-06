@@ -10,6 +10,9 @@ import (
 )
 
 func TestRestoreFailurePolicyFromAnnotations(t *testing.T) {
+	// The valid values come from the constants, as the parser's switch does.
+	failValue := string(RestoreFailurePolicyFail)
+	coldStartValue := string(RestoreFailurePolicyColdStart)
 	tests := []struct {
 		name       string
 		value      *string
@@ -17,9 +20,9 @@ func TestRestoreFailurePolicyFromAnnotations(t *testing.T) {
 		wantErr    bool
 	}{
 		{name: "absent", wantPolicy: RestoreFailurePolicyFail},
-		{name: "fail", value: ptr.To(string(RestoreFailurePolicyFail)), wantPolicy: RestoreFailurePolicyFail},
-		{name: "cold-start", value: ptr.To(string(RestoreFailurePolicyColdStart)), wantPolicy: RestoreFailurePolicyColdStart},
-		{name: "surrounding space", value: ptr.To(" " + string(RestoreFailurePolicyColdStart) + " "), wantPolicy: RestoreFailurePolicyColdStart},
+		{name: "fail", value: ptr.To(failValue), wantPolicy: RestoreFailurePolicyFail},
+		{name: "cold-start", value: ptr.To(coldStartValue), wantPolicy: RestoreFailurePolicyColdStart},
+		{name: "surrounding space", value: ptr.To(" " + coldStartValue + " "), wantPolicy: RestoreFailurePolicyColdStart},
 		{name: "empty", value: ptr.To(""), wantPolicy: RestoreFailurePolicyFail, wantErr: true},
 		{name: "other case", value: ptr.To("Cold-Start"), wantPolicy: RestoreFailurePolicyFail, wantErr: true},
 		{name: "underscore", value: ptr.To("cold_start"), wantPolicy: RestoreFailurePolicyFail, wantErr: true},
