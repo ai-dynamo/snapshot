@@ -19,6 +19,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 // testBundle lays out a bundle with the real directory structure, a shim in
@@ -307,6 +308,33 @@ func TestCaptureRootfsDiff(t *testing.T) {
 			t.Fatal("CaptureRootfsDiff should fail for missing upperdir")
 		}
 		assertNoRootfsDiff(t, checkpointDir)
+	})
+
+	t.Run("a restored source leaves out its restore result and postRestore file", func(t *testing.T) {
+		upperDir := t.TempDir()
+		checkpointDir := t.TempDir()
+		writeUpperFile(t, upperDir, "tmp/snapshot-restore/restore-complete", "pid=7\n")
+		writeUpperFile(t, upperDir, "tmp/snapshot-restore/restore-failed", "failed\n")
+		writeUpperFile(t, upperDir, "run/app/resume", "")
+		writeUpperFile(t, upperDir, "tmp/model.json", "kept")
+
+		if _, err := CaptureRootfsDiff(upperDir, checkpointDir, RootfsDiffOptions{
+			Exclusions: types.OverlaySettings{Exclusions: []string{podcontract.RestoreResultDirPath, "/run/app/resume"}},
+		}); err != nil {
+			t.Fatalf("CaptureRootfsDiff: %v", err)
+		}
+		targetRoot := t.TempDir()
+		if err := ApplyRootfsDiff(checkpointDir, targetRoot, testBundle(t), testr.New(t)); err != nil {
+			t.Fatalf("ApplyRootfsDiff: %v", err)
+		}
+		for _, rel := range []string{"tmp/snapshot-restore", "run/app/resume"} {
+			if _, err := os.Lstat(filepath.Join(targetRoot, rel)); !os.IsNotExist(err) {
+				t.Errorf("%s was archived: %v", rel, err)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(targetRoot, "tmp/model.json")); err != nil {
+			t.Errorf("the rest of the diff was lost: %v", err)
+		}
 	})
 
 	t.Run("exclusions keep listed files", func(t *testing.T) {

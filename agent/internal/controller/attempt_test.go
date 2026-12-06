@@ -88,6 +88,56 @@ func TestAttemptCheckpointPassesTheResolvedTarget(t *testing.T) {
 	}
 }
 
+func TestAttemptCheckpointPassesThePostRestoreFile(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lifecycle *snapshotv1alpha1.SnapshotLifecycle
+		want      string
+	}{
+		{name: "no lifecycle"},
+		{
+			name: "file action",
+			lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+				PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{File: &snapshotv1alpha1.ControlFileAction{Path: "/run/app/resume"}},
+			}},
+			want: "/run/app/resume",
+		},
+		{
+			name: "HTTP action",
+			lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+				PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{HTTPPost: &snapshotv1alpha1.HTTPPostAction{}},
+			}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got CheckpointParams
+			w := &NodeController{
+				config: &types.AgentConfig{},
+				checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+					got = p
+					return nil, nil
+				},
+			}
+			content := &snapshotv1alpha1.PodSnapshotContent{Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+				Containers: []snapshotv1alpha1.ContainerSnapshotConfig{
+					{Name: "sidecar", Lifecycle: &snapshotv1alpha1.SnapshotLifecycle{PostRestore: &snapshotv1alpha1.PostRestoreAction{
+						PostRestoreHandler: snapshotv1alpha1.PostRestoreHandler{File: &snapshotv1alpha1.ControlFileAction{Path: "/other"}},
+					}}},
+					{Name: "main", Lifecycle: tc.lifecycle},
+				},
+			}}
+
+			if _, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
+				"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil); err != nil {
+				t.Fatalf("attemptCheckpoint() = %v", err)
+			}
+			if got.PostRestoreFile != tc.want {
+				t.Errorf("PostRestoreFile = %q, want %q", got.PostRestoreFile, tc.want)
+			}
+		})
+	}
+}
+
 // A retry loop applies one budget around its attempts. An attempt that started
 // a deadline of its own would reset that budget on every try, so retries could
 // outlast it however many times they ran.
