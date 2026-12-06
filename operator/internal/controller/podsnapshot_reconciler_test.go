@@ -482,10 +482,11 @@ func TestSnapshotReconciler_StoreReplacedDuringBindingMakesTheSnapshotWaitAndDro
 	assert.False(t, contents.Items[0].DeletionTimestamp.IsZero(), "the content that was created is being deleted")
 }
 
-func TestSnapshotReconciler_StoreIsReadAgainWhenTheContentIsAdopted(t *testing.T) {
+func TestSnapshotReconciler_AdoptedContentIsBoundWithoutTheStoreRead(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
+	live := r.NonCacheReadClient
 	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
 		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
 			return errors.New("the API server is unavailable")
@@ -499,20 +500,25 @@ func TestSnapshotReconciler_StoreIsReadAgainWhenTheContentIsAdopted(t *testing.T
 	require.NoError(t, r.List(context.Background(), contents))
 	require.Len(t, contents.Items, 1, "the content was created before the read failed")
 
-	terminating := readyStore("default")
-	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
-	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(terminating).Build()
+	storeReads := 0
+	r.NonCacheReadClient = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.SnapshotStore); ok {
+				storeReads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
 	reconcileSnapshot(t, r, snap.Name)
 
-	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
-	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the snapshot waits for a usable store")
-	assert.Nil(t, updated.Status.BoundPodSnapshotContentName, "adopted content is not bound without the read")
+	require.NotNil(t, updated.Status.BoundPodSnapshotContentName, "the agent may have started on the content, so it is bound")
+	assert.Equal(t, contents.Items[0].Name, *updated.Status.BoundPodSnapshotContentName)
+	assert.Zero(t, storeReads, "the store is read again only for content created in the same reconcile")
 }
 
-func TestSnapshotReconciler_LeftoverContentIsDroppedWhenItsStoreStartsTerminating(t *testing.T) {
+func TestSnapshotReconciler_LeftoverContentIsBoundWhenItsStoreStartsTerminating(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	store := readyStore("default")
@@ -532,14 +538,13 @@ func TestSnapshotReconciler_LeftoverContentIsDroppedWhenItsStoreStartsTerminatin
 
 	reconcileSnapshot(t, r, snap.Name)
 
-	assert.Equal(t, ReasonStoreTerminating, readyReasonOf(t, r, snap.Name))
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
-	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(updated), "the snapshot waits for a usable store")
+	require.NotNil(t, updated.Status.BoundPodSnapshotContentName, "the agent may have started on the content, so it is bound")
 	contents := &snapshotv1alpha1.PodSnapshotContentList{}
 	require.NoError(t, r.List(context.Background(), contents))
 	require.Len(t, contents.Items, 1)
-	assert.False(t, contents.Items[0].DeletionTimestamp.IsZero(), "the leftover content is being deleted")
+	assert.True(t, contents.Items[0].DeletionTimestamp.IsZero(), "content that may be under a checkpoint is not deleted")
 }
 
 func TestSnapshotReconciler_SnapshotBindsNewContentWhenTheStoreIsUsableAgain(t *testing.T) {
@@ -569,23 +574,6 @@ func TestSnapshotReconciler_SnapshotBindsNewContentWhenTheStoreIsUsableAgain(t *
 
 	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
 	assert.NotNil(t, updated.Status.BoundPodSnapshotContentName, "new content is bound when the old content is gone")
-}
-
-func TestSnapshotReconciler_ContentWithAStartedCaptureIsKeptWhenItsStoreTerminates(t *testing.T) {
-	s := snapshotReconcilerScheme()
-	snap := makeSnapshotForReconcile()
-	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default")))
-	content := r.buildPodSnapshotContent(snap, podSnapshotContentName(snap), scheduledPod(), readyStore("default"))
-	content.Status.Conditions = []metav1.Condition{{
-		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionFalse, Reason: "Checkpointing",
-		LastTransitionTime: metav1.Now(),
-	}}
-	terminating := readyStore("default")
-	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
-	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
-	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(terminating).Build()
-
-	require.NoError(t, r.confirmStoreStillUsable(context.Background(), "default", content))
 }
 
 func TestSnapshotReconciler_StoreAdmitsOnlyTheListedNamespaces(t *testing.T) {
@@ -625,7 +613,7 @@ func TestSnapshotReconciler_EmptyNamespaceListAdmitsNone(t *testing.T) {
 	assert.Equal(t, ReasonNamespaceNotAllowed, readyReasonOf(t, r, snap.Name))
 }
 
-func TestSnapshotReconciler_LeftoverContentIsKeptWhileItsStoreIsOnlyNotReady(t *testing.T) {
+func TestSnapshotReconciler_LeftoverContentIsBoundWhileItsStoreIsNotReady(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	store := readyStore("default")
@@ -647,7 +635,9 @@ func TestSnapshotReconciler_LeftoverContentIsKeptWhileItsStoreIsOnlyNotReady(t *
 
 	reconcileSnapshot(t, r, snap.Name)
 
-	assert.Equal(t, ReasonStoreNotReady, readyReasonOf(t, r, snap.Name))
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), request.NamespacedName, updated))
+	require.NotNil(t, updated.Status.BoundPodSnapshotContentName)
 	contents := &snapshotv1alpha1.PodSnapshotContentList{}
 	require.NoError(t, r.List(context.Background(), contents))
 	require.Len(t, contents.Items, 1)
