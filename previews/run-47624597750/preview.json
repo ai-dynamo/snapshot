@@ -1,0 +1,18 @@
+{
+  "combinedRecordCount": 280,
+  "expiresAt": "2026-12-20T08:07:04.657Z",
+  "formatVersion": 1,
+  "generatedAt": "2026-12-06T08:07:04.657Z",
+  "historyRecordCount": 279,
+  "key": "run-47624597750",
+  "previewRecordCount": 1,
+  "source": {
+    "branch": "lirane/triton-model-cache-seed-job",
+    "commit": "8f276faf23e93dfc3a4e763f9cddfe05665c514a",
+    "event": "workflow_dispatch",
+    "pullRequest": null,
+    "runAttempt": 1,
+    "runId": "47624597750",
+    "runUrl": "https://github.com/ai-dynamo/snapshot/actions/runs/47624597750"
+  }
+}
