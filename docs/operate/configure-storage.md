@@ -73,6 +73,10 @@ A PVC `SnapshotStore` can name the snapshot volume or a claim listed in
 `storage.pvc.claimNames`. The operator, the agent and PageBroker mount each
 listed claim at `/checkpoints/.claims/<claimName>`.
 
+A store on a listed claim becomes `Ready`. New snapshots still bind only through
+the store at the location of the `storage.*` values; see
+[Default Store](#default-store).
+
 To add a claim:
 
 1. Create the claim in the release namespace. It must support `ReadWriteMany`
@@ -83,9 +87,11 @@ To add a claim:
    operator and every agent pod restart
 
 The list is the whole set, so an upgrade repeats the claims it keeps. The chart
-fails the render when a listed claim does not exist or is not bound. When
-`storage.type` is `pvc`, it also refuses `storage.pvc.name` in the list,
-because that claim is already mounted.
+fails the render when a listed claim does not exist or is not bound.
+`helm template` and a dry run cannot read the cluster, so they skip that check.
+When `storage.type` is `pvc`, the chart also refuses `storage.pvc.name` in the
+list, because that claim is already mounted. With listed claims,
+`storage.pvc.basePath` must stay `/checkpoints`.
 
 ### Retention
 
