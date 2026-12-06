@@ -33,7 +33,7 @@ func WriteRestoreSentinel(hostPID int, name string, contents []byte) error {
 }
 
 func writeRestoreSentinel(procRoot string, hostPID int, name string, contents []byte) error {
-	dir, err := openContainerSentinelDir(procRoot, hostPID, true)
+	dir, err := openContainerSentinelDir(procRoot, hostPID, podcontract.RestoreSentinelDirPath, true)
 	if err != nil {
 		return fmt.Errorf("restore sentinel %q: %w", name, err)
 	}
@@ -44,15 +44,18 @@ func writeRestoreSentinel(procRoot string, hostPID int, name string, contents []
 	})
 }
 
-// openContainerSentinelDir opens RestoreSentinelDirPath in the container that
-// hostPID runs in, through procRoot/<pid>/root. Its parent resolves inside the
-// container's root (RESOLVE_IN_ROOT), and the directory itself is opened
+// openContainerSentinelDir opens dirPath, an absolute path, in the container
+// that hostPID runs in, through procRoot/<pid>/root. Its parent resolves inside
+// the container's root (RESOLVE_IN_ROOT), and the directory itself is opened
 // without following a symlink, since the container can plant one there. With
 // create, it makes the directory, and its parent when the image has none.
 // Without create, a missing directory is a nil file and no error.
-func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.File, error) {
+func openContainerSentinelDir(procRoot string, hostPID int, dirPath string, create bool) (*os.File, error) {
 	if hostPID <= 0 {
 		return nil, fmt.Errorf("invalid host PID %d", hostPID)
+	}
+	if !filepath.IsAbs(dirPath) || filepath.Clean(dirPath) != dirPath || dirPath == "/" {
+		return nil, fmt.Errorf("invalid sentinel directory %q", dirPath)
 	}
 	rootPath := filepath.Join(procRoot, strconv.Itoa(hostPID), "root")
 	rootFD, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -60,8 +63,11 @@ func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.Fi
 		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
 	}
 	defer unix.Close(rootFD)
-	parent, base := filepath.Split(strings.TrimPrefix(podcontract.RestoreSentinelDirPath, "/"))
+	parent, base := filepath.Split(strings.TrimPrefix(dirPath, "/"))
 	parent = strings.TrimSuffix(parent, "/")
+	if parent == "" {
+		parent = "."
+	}
 	createdParent := false
 	if create {
 		err := unix.Mkdirat(rootFD, parent, 0o755)
@@ -90,7 +96,7 @@ func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.Fi
 	}
 	if create {
 		if err := unix.Mkdirat(parentFD, base, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
-			return nil, fmt.Errorf("create %s in container root %s: %w", podcontract.RestoreSentinelDirPath, rootPath, err)
+			return nil, fmt.Errorf("create %s in container root %s: %w", dirPath, rootPath, err)
 		}
 	}
 	fd, err := unix.Openat(parentFD, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
@@ -98,25 +104,26 @@ func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.Fi
 		return nil, nil
 	}
 	if err != nil {
-		return nil, fmt.Errorf("open %s in container root %s: %w", podcontract.RestoreSentinelDirPath, rootPath, err)
+		return nil, fmt.Errorf("open %s in container root %s: %w", dirPath, rootPath, err)
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(rootPath, podcontract.RestoreSentinelDirPath)), nil
+	return os.NewFile(uintptr(fd), filepath.Join(rootPath, dirPath)), nil
 }
 
-// RestoreSentinelExists reports whether a restore sentinel exists in the
-// workload container's RestoreSentinelDirPath. A missing directory holds no
-// sentinel. It returns an error when the container's root cannot be inspected,
-// so callers do not mistake an inaccessible container for a missing sentinel.
+// RestoreSentinelExists reports whether a restore sentinel exists in dir in the
+// workload container: RestoreSentinelDirPath, or SnapshotControlMountPath,
+// where agents before v0.4.0 wrote it. A missing directory holds no sentinel.
+// It returns an error when the container's root cannot be inspected, so
+// callers do not mistake an inaccessible container for a missing sentinel.
 // Only a regular file counts; anything else under the name is an error.
-func RestoreSentinelExists(hostPID int, name string) (bool, error) {
-	return restoreSentinelExists(HostProcPath, hostPID, name)
+func RestoreSentinelExists(hostPID int, dir, name string) (bool, error) {
+	return restoreSentinelExists(HostProcPath, hostPID, dir, name)
 }
 
-func restoreSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
+func restoreSentinelExists(procRoot string, hostPID int, dirPath, name string) (bool, error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
 		return false, fmt.Errorf("invalid restore sentinel name %q", name)
 	}
-	dir, err := openContainerSentinelDir(procRoot, hostPID, false)
+	dir, err := openContainerSentinelDir(procRoot, hostPID, dirPath, false)
 	if err != nil {
 		return false, fmt.Errorf("restore sentinel %q: %w", name, err)
 	}

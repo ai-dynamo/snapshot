@@ -54,11 +54,11 @@ func (w *NodeController) runningDestinations(ctx context.Context, pod *corev1.Po
 	return running, nil
 }
 
-// hasRestoreResult reports whether the container that hostPID runs in holds
-// one of restoreResultFiles.
-func (w *NodeController) hasRestoreResult(hostPID int) (bool, error) {
+// hasRestoreResult reports whether dir, in the container that hostPID runs in,
+// holds one of restoreResultFiles.
+func (w *NodeController) hasRestoreResult(hostPID int, dir string) (bool, error) {
 	for _, name := range restoreResultFiles {
-		exists, err := w.restoreSentinelExistsFn(hostPID, name)
+		exists, err := w.restoreSentinelExistsFn(hostPID, dir, name)
 		if err != nil || exists {
 			return exists, err
 		}
@@ -80,7 +80,7 @@ func (w *NodeController) markDestinationsFailed(ctx context.Context, pod *corev1
 	}
 	for _, destination := range destinations {
 		log := w.log.WithValues("pod", podKey, "container", destination.name, "container_id", destination.containerID)
-		hasResult, err := w.hasRestoreResult(destination.hostPID)
+		hasResult, err := w.hasRestoreResult(destination.hostPID, podcontract.RestoreSentinelDirPath)
 		if err != nil {
 			log.Error(err, "Cannot check the destination container for a restore result")
 			continue

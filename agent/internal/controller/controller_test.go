@@ -181,7 +181,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		injector:                noopInjector{},
 		restoreFn:               executor.Restore,
 		writeRestoreSentinelFn:  func(int, string, []byte) error { return nil },
-		restoreSentinelExistsFn: func(int, string) (bool, error) { return false, nil },
+		restoreSentinelExistsFn: func(int, string, string) (bool, error) { return false, nil },
 		sendSignalFn:            func(logr.Logger, int, syscall.Signal, string) error { return nil },
 		restoreQueue:            workqueue.NewTypedDelayingQueue[client.ObjectKey](),
 		compareFn:               compat.Compare,
@@ -1525,7 +1525,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 		sentinelWritten = true
 		return nil
 	}
-	w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
+	w.restoreSentinelExistsFn = func(pid int, _, name string) (bool, error) {
 		assert.Equal(t, 4242, pid)
 		return name == podcontract.RestoreCompleteFile && sentinelWritten, nil
 	}
@@ -1995,7 +1995,7 @@ func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T
 	})
 	w := makeTestController(t, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
+	w.restoreSentinelExistsFn = func(pid int, _, name string) (bool, error) {
 		assert.Equal(t, 4242, pid)
 		return name == podcontract.RestoreCompleteFile, nil
 	}

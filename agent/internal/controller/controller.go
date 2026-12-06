@@ -70,7 +70,7 @@ type NodeController struct {
 	fetchManifestFn         func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
 	restoreFn               func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
 	writeRestoreSentinelFn  func(int, string, []byte) error
-	restoreSentinelExistsFn func(int, string) (bool, error)
+	restoreSentinelExistsFn func(int, string, string) (bool, error)
 	sendSignalFn            func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
@@ -212,6 +212,7 @@ const (
 	restoreFinalizerUpdateFailedReason = "RestoreFinalizerUpdateFailed"
 	restoreStatusUpdateFailedReason    = "RestoreStatusUpdateFailed"
 	restoreRequestedReason             = "RestoreRequested"
+	restoreRepeatedReason              = "RestoreRepeated"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
 	restoreStatusFieldManager          = "snapshot-agent-restore"
@@ -560,11 +561,15 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))
-	} else if w.restoreHandled(pod) {
-		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
-		return
-	} else if isRestoreTerminal(pod) {
-		requeue = w.handleTerminalRestorePod(ctx, pod)
+	} else if handled := w.restoreHandled(pod); handled || isRestoreTerminal(pod) {
+		switch {
+		case len(w.startedAgain(ctx, pod)) > 0:
+			requeue = w.setRestoreInProgress(ctx, pod) != nil
+		case handled:
+			requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
+		default:
+			requeue = w.handleTerminalRestorePod(ctx, pod)
+		}
 		return
 	}
 	if pod.DeletionTimestamp != nil {
@@ -1303,14 +1308,14 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("resolve restore container before checking completion sentinel: %w", err)
 	}
-	coldStarted, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.ColdStartFile)
+	coldStarted, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreSentinelDirPath, podcontract.ColdStartFile)
 	if err != nil {
 		return false, fmt.Errorf("check cold-start sentinel: %w", err)
 	}
 	if coldStarted {
 		return false, errColdStarted
 	}
-	exists, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	exists, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreSentinelDirPath, podcontract.RestoreCompleteFile)
 	if err != nil {
 		return false, fmt.Errorf("check restore completion sentinel: %w", err)
 	}

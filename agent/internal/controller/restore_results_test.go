@@ -6,7 +6,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
 	"syscall"
 	"testing"
 
@@ -22,29 +24,45 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// restoreResultsFake answers restoreSentinelExistsFn from the results already
-// in each container, by host PID, and records the sentinels the agent writes
-// and the containers it kills.
+// restoreResultsFake answers restoreSentinelExistsFn from the results in each
+// container, by host PID, and records the sentinels the agent writes and the
+// containers it kills. results were in RestoreSentinelDirPath before the test,
+// and written are what the agent wrote there since. legacyResults are on the
+// control volume, where an older agent wrote them.
 type restoreResultsFake struct {
-	results   map[int][]string
-	checkErrs map[int]error
-	written   map[int][]string
-	killed    []int
+	mu            sync.Mutex
+	results       map[int][]string
+	legacyResults map[int][]string
+	checkErrs     map[int]error
+	written       map[int][]string
+	killed        []int
 }
 
 func installRestoreResultsFake(w *NodeController, results map[int][]string) *restoreResultsFake {
-	f := &restoreResultsFake{results: results, checkErrs: map[int]error{}, written: map[int][]string{}}
-	w.restoreSentinelExistsFn = func(pid int, name string) (bool, error) {
+	f := &restoreResultsFake{results: results, legacyResults: map[int][]string{}, checkErrs: map[int]error{}, written: map[int][]string{}}
+	w.restoreSentinelExistsFn = func(pid int, dir, name string) (bool, error) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		if err := f.checkErrs[pid]; err != nil {
 			return false, err
 		}
-		return slices.Contains(f.results[pid], name), nil
+		switch dir {
+		case podcontract.RestoreSentinelDirPath:
+			return slices.Contains(f.results[pid], name) || slices.Contains(f.written[pid], name), nil
+		case podcontract.SnapshotControlMountPath:
+			return slices.Contains(f.legacyResults[pid], name), nil
+		}
+		return false, fmt.Errorf("unexpected sentinel directory %q", dir)
 	}
 	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.written[pid] = append(f.written[pid], name)
 		return nil
 	}
 	w.sendSignalFn = func(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		f.killed = append(f.killed, pid)
 		return nil
 	}

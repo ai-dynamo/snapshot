@@ -215,7 +215,7 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.restoreSentinelExistsFn = func(_ int, name string) (bool, error) { return name == podcontract.RestoreCompleteFile, nil }
+	h.w.restoreSentinelExistsFn = func(_ int, _, name string) (bool, error) { return name == podcontract.RestoreCompleteFile, nil }
 }
 
 func TestPostRestoreAction(t *testing.T) {
@@ -468,7 +468,7 @@ func TestNoPostRestoreLeavesRecoveryAsBefore(t *testing.T) {
 func TestRecoveryLeavesAColdStartedDestinationAlone(t *testing.T) {
 	h := newPostRestoreHarness(t, httpPostRestoreSpec())
 	recoveringPod(h)
-	h.w.restoreSentinelExistsFn = func(_ int, name string) (bool, error) {
+	h.w.restoreSentinelExistsFn = func(_ int, _, name string) (bool, error) {
 		return name == podcontract.ColdStartFile || name == podcontract.RestoreCompleteFile, nil
 	}
 

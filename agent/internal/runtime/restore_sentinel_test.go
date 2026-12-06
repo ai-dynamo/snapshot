@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
 // fakeContainer lays out procRoot/<pid>/root/tmp, as the agent sees a
@@ -183,7 +185,7 @@ func TestRestoreSentinelExists(t *testing.T) {
 	procRoot, pid, sentinelDir := fakeContainer(t)
 	check := func(wantExists, wantErr bool) {
 		t.Helper()
-		exists, err := restoreSentinelExists(procRoot, pid, "restore-complete")
+		exists, err := restoreSentinelExists(procRoot, pid, podcontract.RestoreSentinelDirPath, "restore-complete")
 		if (err != nil) != wantErr {
 			t.Fatalf("err = %v, want error %v", err, wantErr)
 		}
@@ -219,7 +221,7 @@ func TestRestoreSentinelExistsWithoutTmp(t *testing.T) {
 	if err := os.Remove(filepath.Dir(sentinelDir)); err != nil {
 		t.Fatal(err)
 	}
-	exists, err := restoreSentinelExists(procRoot, pid, "restore-complete")
+	exists, err := restoreSentinelExists(procRoot, pid, podcontract.RestoreSentinelDirPath, "restore-complete")
 	if err != nil || exists {
 		t.Fatalf("restoreSentinelExists = %v, %v; want no sentinel and no error", exists, err)
 	}
@@ -228,7 +230,38 @@ func TestRestoreSentinelExistsWithoutTmp(t *testing.T) {
 // A container that is gone is an error, not a missing sentinel.
 func TestRestoreSentinelExistsWithoutContainer(t *testing.T) {
 	procRoot, pid, _ := fakeContainer(t)
-	if _, err := restoreSentinelExists(procRoot, pid+1, "restore-complete"); err == nil {
+	if _, err := restoreSentinelExists(procRoot, pid+1, podcontract.RestoreSentinelDirPath, "restore-complete"); err == nil {
 		t.Fatal("expected an error for a container that is gone")
+	}
+}
+
+// Agents before v0.4.0 wrote their results on the control volume, a directory
+// at the container's root.
+func TestRestoreSentinelExistsInTheControlVolume(t *testing.T) {
+	procRoot, pid, _ := fakeContainer(t)
+	controlDir := filepath.Join(procRoot, "4242", "root", "snapshot-control")
+	if err := os.Mkdir(controlDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(controlDir, "restore-failed"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	exists, err := restoreSentinelExists(procRoot, pid, podcontract.SnapshotControlMountPath, "restore-failed")
+	if err != nil || !exists {
+		t.Fatalf("restoreSentinelExists = %v, %v; want the sentinel", exists, err)
+	}
+	exists, err = restoreSentinelExists(procRoot, pid, podcontract.RestoreSentinelDirPath, "restore-failed")
+	if err != nil || exists {
+		t.Fatalf("restoreSentinelExists in %s = %v, %v; want no sentinel", podcontract.RestoreSentinelDirPath, exists, err)
+	}
+}
+
+func TestRestoreSentinelExistsRejectsADirectoryThatIsNotAbsolute(t *testing.T) {
+	procRoot, pid, _ := fakeContainer(t)
+	for _, dir := range []string{"", "/", "tmp/snapshot-restore", "/tmp/../tmp/snapshot-restore"} {
+		if _, err := restoreSentinelExists(procRoot, pid, dir, "restore-complete"); err == nil {
+			t.Errorf("restoreSentinelExists(%q) = no error, want one", dir)
+		}
 	}
 }
