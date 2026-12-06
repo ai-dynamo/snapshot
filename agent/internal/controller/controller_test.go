@@ -204,6 +204,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	// Set the clock and requeue as newDefaultController does.
 	w.nowFn = time.Now
 	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.snapshotBoundFn = snapshotAlwaysBound
 	t.Cleanup(w.restoreQueue.ShutDown)
 	return w
 }

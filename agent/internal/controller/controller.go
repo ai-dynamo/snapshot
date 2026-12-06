@@ -111,6 +111,10 @@ type NodeController struct {
 	nowFn            func() time.Time
 	requeueCaptureFn func(name string, after time.Duration)
 
+	// snapshotBoundFn reports whether the PodSnapshot of a content is bound
+	// to it: snapshotBoundToContent. Tests replace it.
+	snapshotBoundFn func(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (bool, error)
+
 	// postRestoreWaitFn waits between post-restore attempts: waitOrDone.
 	// Tests replace it.
 	postRestoreWaitFn func(ctx context.Context, d time.Duration) error
@@ -329,6 +333,7 @@ func newDefaultController(
 		w.nodeCacheBasePath = types.NodeCacheBasePath
 	}
 	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.snapshotBoundFn = w.snapshotBoundToContent
 	w.checkpointFn = w.executorCheckpoint
 	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 		return snapshotstore.Resolve(w.stores, binding)

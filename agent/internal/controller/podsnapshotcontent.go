@@ -19,6 +19,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
@@ -28,6 +29,11 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+)
+
+const (
+	unboundContentMinRequeue = 250 * time.Millisecond
+	unboundContentMaxRequeue = 30 * time.Second
 )
 
 // CheckpointParams carries everything the node driver needs to dump one container.
@@ -217,6 +223,17 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		}
 		return nil
 	}
+	// The operator may delete content that its PodSnapshot is not bound to,
+	// so the source is not stopped for such content.
+	bound, err := w.snapshotBoundFn(ctx, content)
+	if err != nil {
+		return err
+	}
+	if !bound {
+		logger.V(1).Info("Waiting for the PodSnapshot to be bound to this content")
+		w.requeueCaptureFn(name, unboundContentRequeueDelay(now.Sub(content.CreationTimestamp.Time)))
+		return nil
+	}
 	w.checkpointGates.Delete(name)
 	logger.Info("Source container is ready for checkpoint", "pod", pod.Name, "container", containerName)
 
@@ -235,6 +252,27 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return w.setSnapshotContentFailed(ctx, content, reasonImageTooLarge, err)
 	}
 	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, contentUID, artifactPath)
+}
+
+// snapshotBoundToContent reports whether the PodSnapshot of the content names
+// the content as its bound content.
+func (w *NodeController) snapshotBoundToContent(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (bool, error) {
+	ref := content.Spec.PodSnapshotRef
+	key := client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}
+	snapshot := &snapshotv1alpha1.PodSnapshot{}
+	if err := w.client.Get(ctx, key, snapshot); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get PodSnapshot %s: %w", key.String(), err)
+	}
+	return snapshot.UID == ref.UID && ptr.Deref(snapshot.Status.BoundPodSnapshotContentName, "") == content.Name, nil
+}
+
+// unboundContentRequeueDelay is the wait before the next look at content that
+// is not bound. It grows with the age of the content.
+func unboundContentRequeueDelay(age time.Duration) time.Duration {
+	return min(max(age/2, unboundContentMinRequeue), unboundContentMaxRequeue)
 }
 
 // recoverCommittedArtifact promotes a legacy capture that committed before this reconcile — the
