@@ -37,7 +37,7 @@ SPDX-License-Identifier: Apache-2.0
 
 A restore Pod's destination container will be restored again from the same `PodSnapshot` each time it starts again after the Pod's restore ended, on every node. The agent will keep the container each destination's restore ran in, in memory, and copy it to the `nvidia.com/restore-container-ids` annotation for an agent that restarts. A destination whose running container is not the recorded one will be restored again.
 
-Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem. A new container then starts with no result. Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. The guides will move to the action. There will be no retry limit.
+Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem. A new container then starts with no result. Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
 
 ## Motivation
 
@@ -79,7 +79,7 @@ With this proposal:
 - The Pod's `nvidia.com/Restored` condition returns to `RestoreInProgress` with a `RestoreRepeated` event, then ends as the new restore does.
 - In a Pod with several restored containers, only the one that started again is restored again. The others keep their running processes, and their `lifecycle.postRestore` action runs again.
 - A container that starts again while the Pod's restore still runs waits, and is restored once that restore ends.
-- A restored process learns that its restore ended from its `lifecycle.postRestore` action, an HTTP POST in the guides. Waiting on `restore-complete` still works at its new path, but is deprecated. An image that waits on the old path must move, and its snapshots must be taken again.
+- A restored process learns that its restore ended from its `lifecycle.postRestore` action. Waiting on `restore-complete` still works at its new path, but is deprecated. An image that waits on the old path must move, and its snapshots must be taken again.
 
 ### User Stories
 
@@ -208,25 +208,9 @@ for n := 1; ; n++ {
 
 ### Telling the restored process to resume
 
-The `lifecycle.postRestore` action will be the recommended way for a restored process to learn that its restore ended. Waiting on `restore-complete` keeps working at the new path, and is deprecated. The guides will move to the HTTP form of the action.
+The `lifecycle.postRestore` action will be the recommended way for a restored process to learn that its restore ended. Waiting on `restore-complete` keeps working at the new path, and is deprecated.
 
-- **Resume the guides on an HTTP POST.** The example servers ([vLLM app.py](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/docs/using-snapshot/vllm/app.py#L153-L154), [SGLang app.py](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/docs/using-snapshot/sglang/app.py#L187), [TensorRT-LLM app.py](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/docs/using-snapshot/tensorrt-llm/app.py#L162)) poll `restore-complete` today. They will resume on a POST instead, and their `SnapshotJob` manifests will set the action, as below.
 - **Deprecate the wait in the contract.** The Workload Contract's step 9 will wait at the new path, marked deprecated ([API](#api)).
-
-```yaml
-# The vLLM guide's SnapshotJob, with the action its restored server resumes on.
-spec:
-  podSnapshotTemplate:
-    targetContainers:
-      - main
-    containers:
-      - name: main
-        lifecycle:
-          postRestore:
-            httpPost:
-              path: /snapshot/resume # the restored server wakes the engine, then serves
-              port: api
-```
 
 ### API
 
