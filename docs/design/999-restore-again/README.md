@@ -117,7 +117,7 @@ Each restore will leave two things behind: its results, in the container's own f
 
 ### Where the results live
 
-Each destination container's `restore-complete` and `restore-failed` will live in `/tmp/snapshot-restore`, in the container's own root filesystem. The path will be `podcontract.RestoreResultDirPath`, and the file names and contents stay as today. A container that starts again gets a new root filesystem, and with it no result. The `cold-start` request of [SNEP-322](https://github.com/ai-dynamo/snapshot/pull/800), added in [#1035](https://github.com/ai-dynamo/snapshot/pull/1035), will move there too, so a new container never finds an earlier request either.
+Each destination container's `restore-complete` and `restore-failed` will live in `/tmp/snapshot-restore`, in the container's own root filesystem. The path will be `podcontract.RestoreSentinelDirPath`, and the file names and contents stay as today. A container that starts again gets a new root filesystem, and with it no result. The `cold-start` request of [SNEP-322](https://github.com/ai-dynamo/snapshot/pull/800), added in [#1035](https://github.com/ai-dynamo/snapshot/pull/1035), will move there too, so a new container never finds an earlier request either.
 
 - **Write through the container's root.** The agent opens `/snapshot-control` through `/host/proc/<pid>/root`, resolved inside the container's root ([control.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/runtime/control.go#L48-L71)). It will open the new directory the same way, and create it when it is missing.
 - **Wait on it in the restore proxy.** The proxy will read the fixed path, instead of the directory it takes from `SNAPSHOT_CONTROL_DIR` today ([proxy.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/restoreproxy/proxy.go#L49-L56)).
@@ -132,7 +132,7 @@ Each destination container's `restore-complete` and `restore-failed` will live i
 
 ```go
 // The checkpoint, building the rootfs diff's exclusions.
-overlay.Exclusions = append(slices.Clone(overlay.Exclusions), cuda.CuInterposeSocketPattern, podcontract.RestoreResultDirPath)
+overlay.Exclusions = append(slices.Clone(overlay.Exclusions), cuda.CuInterposeSocketPattern, podcontract.RestoreSentinelDirPath)
 if req.PostRestoreFile != "" {
     overlay.Exclusions = append(overlay.Exclusions, req.PostRestoreFile)
 }
@@ -153,11 +153,10 @@ if req.PostRestoreFile != "" {
 func (w *NodeController) startedAgain(pod *corev1.Pod) []string {
     recorded, ok := w.restoreRecord(pod) // the record in memory
     if !ok {
-        raw, found := pod.Annotations[podcontract.RestoreContainerIDsAnnotation] // after an agent restart
-        if !found {
+        // After an agent restart. It skips an entry that does not parse.
+        if recorded, ok = podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations); !ok {
             return nil // restored by an agent older than this change
         }
-        recorded = parseRestoreContainerIDs(raw) // skips an entry that does not parse
         w.keepRestoreRecord(pod, recorded)
     }
     var started []string
