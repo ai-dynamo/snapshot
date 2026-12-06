@@ -409,6 +409,19 @@ A run has three phases:
    is still Ready and still has its artifacts on the PVC. Then each scenario
    validates its own state in `test_post_upgrade[<scenario>]`.
 
+The store scenarios check the default store and the snapshot stores:
+
+| Scenario | Profile | What it checks after the upgrade |
+| --- | --- | --- |
+| `default-store-after-upgrade` | `basic` | The default store exists, is `Ready`, and names the claim of the old install. The operator sets the default store name, no listed claims, and no store binding |
+| `pre-upgrade-snapshot-gets-origin` | `basic` | A snapshot from before the upgrade gets `.origin`, restores, and its directory stays after its content is deleted when a `.retained` file made by hand exists |
+| `named-store-after-upgrade` | `all` | After a full upgrade, a store in a directory of the default claim takes a snapshot that restores. The scenario turns on `operator.bindNewContents` and `pageBroker.artifactAddressing` first |
+| `old-agent-fails-closed-on-a-store` | `all` | With the agent held back (`operator-first`), a snapshot for a named store does not become `Ready` and writes nothing to the default store. After the agents roll, a new attempt works. It needs an agent from `v0.3.0` or later |
+
+`reset-then-reuse-values` runs `default-store-after-upgrade`, so it checks that
+a release upgraded with its old values gets the new chart defaults. The last two
+scenarios run after all others, because they turn on store binding.
+
 Optional settings:
 
 | Variable | Default | Meaning |

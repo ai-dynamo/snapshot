@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import json
+import time
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -14,9 +16,12 @@ from packaging.version import Version
 
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle
+from snapshot_e2e import stores
 from snapshot_e2e import workloads
+from snapshot_e2e.upgrade import checks
 from snapshot_e2e.upgrade import configs
 from snapshot_e2e.upgrade.context import ScenarioState, UpgradeContext, UpgradeSettings
+from snapshot_e2e.workloads import TestRun
 
 
 BASIC = frozenset({"basic", "all"})
@@ -415,15 +420,267 @@ class CompatCheckStillEnforced(UpgradeScenario):
         assert "memory-limit" in refusal.message, refusal.message
 
 
+# The first release whose agent and PageBroker refuse a checkpoint for a store
+# other than the one they started with.
+STORE_MISMATCH_RELEASE = (0, 3)
+DEFAULT_ARTIFACT_ROOT = f"{lifecycle.AGENT_CHECKPOINT_DIR}/artifacts"
+STORE_VALUES = ["operator.bindNewContents=true", "pageBroker.artifactAddressing=true"]
+OLD_AGENT_WAIT_SECONDS = 120
+
+
+def wait_for_agents(ctx: UpgradeContext) -> None:
+    lifecycle.wait_for(
+        "the agent DaemonSet ready",
+        lambda: True
+        if all(
+            k8s.daemonset_ready(daemonset)
+            for daemonset in k8s.list_snapshot_daemonsets(ctx.config.namespace, ctx.config.release, "snapshot-agent")
+        )
+        else None,
+        ctx.settings.ready_timeout_seconds,
+    )
+
+
+def enable_store_binding(ctx: UpgradeContext) -> None:
+    """Turns on store binding and artifact addressing, once the new components run."""
+    stores.helm_set_values(ctx.config, STORE_VALUES)
+    stores.wait_for_operator_rollout(ctx.config)
+    wait_for_agents(ctx)
+
+
+def create_named_store(ctx: UpgradeContext, state: ScenarioState) -> dict:
+    """A store in its own directory of the default claim, which the operator and agents mount."""
+    name = f"{state.run.suffix}-named"
+    stores.create_store(stores.pvc_store(name, claim=ctx.config.pvc_name, sub_path=name))
+    state.extra["store"] = name
+    return stores.wait_for_store_ready(name, timeout=180)
+
+
+def remove_named_store(ctx: UpgradeContext, state: ScenarioState) -> None:
+    name = state.extra.get("store")
+    if not name:
+        return
+    stores.delete_store(name)
+    try:
+        stores.wait_for_store_gone(name, timeout=120)
+    except AssertionError as exc:
+        print(f"cleanup warning: {exc}")
+    nodes = stores.agent_nodes(ctx.config)
+    if nodes:
+        stores.remove_tree(ctx.config, nodes[0], f"{lifecycle.AGENT_CHECKPOINT_DIR}/{name}")
+
+
+@dataclass(frozen=True)
+class DefaultStoreAfterUpgrade(UpgradeScenario):
+    """The operator creates the default store from the storage values of the old install."""
+
+    def applies_to(self, ctx: UpgradeContext) -> bool:
+        return not configs.get(ctx.settings.config).hold_operator
+
+    def pre_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        pass
+
+    def post_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        name = ctx.config.default_store_name
+        store = stores.wait_for_store_ready(name, timeout=180)
+        pvc = store["spec"].get("pvc")
+        assert pvc is not None, f"the default store {name} is not a PVC store: {store['spec']}"
+        assert pvc["claimName"] == ctx.config.pvc_name, f"the default store names claim {pvc['claimName']}"
+        assert not pvc.get("subPath"), f"the default store is below {pvc['subPath']}, not at the claim root"
+        assert store["spec"].get("reclaimPolicy", "Delete") == "Delete"
+        args = checks.operator_args(ctx)
+        assert f"--default-snapshot-store={name}" in args, f"the operator does not set the default store {name}: {args}"
+        # A release upgraded with its old values keeps the new defaults.
+        assert not any(arg.startswith("--pvc-claim-names") for arg in args), args
+        assert "--bind-new-contents=true" not in args, args
+
+    def cleanup(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        pass
+
+    def debug(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        print(f"default store: {stores.get_store(ctx.config.default_store_name)}")
+
+
+@dataclass(frozen=True)
+class PreUpgradeSnapshotGetsOrigin(UpgradeScenario):
+    """A snapshot from before the upgrade gets `.origin`, restores, and is kept by `.retained`."""
+
+    def pre_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        source = create_ready_source(ctx, state, gpu=False)
+        state.observations = lifecycle.wait_for_state_observations(
+            ctx.config.namespace, state.run.source_pod, state.run.source_token, gpu=False, minimum=2
+        )
+        take_snapshot(ctx, state, source)
+
+    def post_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        recorded = state.snapshot
+        config = ctx.config
+        root = f"{DEFAULT_ARTIFACT_ROOT}/{recorded.content_uid}"
+        stores.wait_for_path(config, recorded.node, f"{root}/{stores.ORIGIN_MARKER}", present=True)
+        origin = json.loads(stores.read_file(config, recorded.node, f"{root}/{stores.ORIGIN_MARKER}"))
+        assert origin["clusterID"] == stores.cluster_id(), origin
+        assert (origin["namespace"], origin["name"]) == (config.namespace, recorded.name), origin
+
+        restore_from_snapshot(ctx, state, gpu=False, upgraded=True)
+
+        # The file that an administrator creates by hand keeps the directory.
+        stores.write_file(config, recorded.node, f"{root}/{stores.RETAINED_MARKER}", "{}")
+        k8s.delete_pod(config.namespace, state.run.restore_pod)
+        lifecycle.delete_podsnapshot(config.namespace, recorded.name)
+        lifecycle.wait_for_custom_object_deleted(config.namespace, recorded.name, lifecycle.PODSNAPSHOTS)
+        lifecycle.wait_for_custom_object_deleted(None, recorded.content_name, lifecycle.PODSNAPSHOTCONTENTS)
+        stores.wait_for_object_event("PodSnapshotContent", recorded.content_name, "SnapshotsRetained")
+        stores.hold_path(
+            config,
+            recorded.node,
+            f"{root}/containers/{lifecycle.CONTAINER}/manifest.yaml",
+            seconds=6 * stores.SWEEP_INTERVAL_SECONDS,
+        )
+
+    def cleanup(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        super().cleanup(ctx, state)
+        if state.snapshot:
+            stores.remove_tree(
+                ctx.config, state.snapshot.node, f"{DEFAULT_ARTIFACT_ROOT}/{state.snapshot.content_uid}"
+            )
+
+
+def checkpoint_to_store(ctx: UpgradeContext, run: TestRun, store_name: str) -> tuple[str, int]:
+    """Asks for a checkpoint of a fresh source pod in the store; returns its node and observations."""
+    scratch = ScenarioState(run=run)
+    source = create_ready_source(ctx, scratch, gpu=False)
+    observations = lifecycle.wait_for_state_observations(
+        ctx.config.namespace, run.source_pod, run.source_token, gpu=False, minimum=2
+    )
+    lifecycle.create_podsnapshot(
+        ctx.config.namespace, run.snapshot_name, run.source_pod, source.metadata.uid, store_name=store_name
+    )
+    return scratch.node, observations
+
+
+@dataclass(frozen=True)
+class NamedStoreAfterUpgrade(UpgradeScenario):
+    """After a full upgrade, a second store takes a snapshot that restores."""
+
+    def applies_to(self, ctx: UpgradeContext) -> bool:
+        config = configs.get(ctx.settings.config)
+        return not config.hold_operator and not config.hold_agent
+
+    def pre_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        pass
+
+    def post_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        namespace = ctx.config.namespace
+        run = state.run
+        enable_store_binding(ctx)
+        ready = create_named_store(ctx, state)
+        _, observations = checkpoint_to_store(ctx, run, state.extra["store"])
+        _, content = lifecycle.wait_for_snapshot_ready(namespace, run.snapshot_name)
+        binding = stores.content_binding(content)
+        assert binding["snapshotStoreName"] == state.extra["store"], binding
+        assert binding["storeID"] == ready["status"]["storeID"], binding
+        node = content["spec"]["source"]["nodeName"]
+        root = f"{lifecycle.AGENT_CHECKPOINT_DIR}/{state.extra['store']}/artifacts/{content['metadata']['uid']}"
+        assert stores.path_exists(ctx.config, node, f"{root}/containers/{lifecycle.CONTAINER}/manifest.yaml")
+
+        delete_source(ctx, state)
+        k8s.create_pod(lifecycle.restore_pod(config=ctx.config, run=run, gpu=False, source_node=node))
+        lifecycle.wait_for_restored_condition(namespace, run.restore_pod, "True", "RestoreSucceeded")
+        lifecycle.wait_for_pod_ready(namespace, run.restore_pod, timeout=300)
+        lifecycle.assert_restored_state(
+            namespace,
+            run.restore_pod,
+            source_token=run.source_token,
+            restore_token=run.restore_token,
+            checkpoint_observations=observations,
+            gpu=False,
+            proxy=has_restore_proxy(restoring_agent_tag(ctx, upgraded=True)),
+        )
+
+    def cleanup(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        super().cleanup(ctx, state)
+        remove_named_store(ctx, state)
+
+
+@dataclass(frozen=True)
+class OldAgentFailsClosedOnAStore(UpgradeScenario):
+    """An agent held back refuses a checkpoint for a store; after it rolls, a new attempt works."""
+
+    def applies_to(self, ctx: UpgradeContext) -> bool:
+        config = configs.get(ctx.settings.config)
+        return config.hold_agent and has_feature(ctx.settings.from_tag, STORE_MISMATCH_RELEASE)
+
+    def pre_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        pass
+
+    def post_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        namespace = ctx.config.namespace
+        run = state.run
+        stores.helm_set_values(ctx.config, STORE_VALUES)
+        stores.wait_for_operator_rollout(ctx.config)
+        create_named_store(ctx, state)
+        name = state.extra["store"]
+
+        node, _ = checkpoint_to_store(ctx, run, name)
+        api = client.CustomObjectsApi()
+
+        def outcome() -> str | None:
+            snapshot = lifecycle.get_custom_object(api, namespace, run.snapshot_name, lifecycle.PODSNAPSHOTS)
+            ready = lifecycle.condition(snapshot, "Ready")
+            assert not (ready and ready.get("status") == "True"), (
+                f"the agent of {ctx.settings.from_tag} took a checkpoint for store {name}"
+            )
+            failed = lifecycle.condition(snapshot, "Failed")
+            return failed.get("reason") if failed and failed.get("status") == "True" else None
+
+        deadline = time.monotonic() + OLD_AGENT_WAIT_SECONDS
+        reason = None
+        while time.monotonic() < deadline and reason is None:
+            reason = outcome()
+            time.sleep(5)
+        print(f"the held-back agent left the PodSnapshot with Failed reason {reason!r}", flush=True)
+        content_uid = lifecycle.bound_content_uid(ctx.config, run.snapshot_name)
+        if content_uid:
+            assert not lifecycle.artifact_root_exists(ctx.config, node, content_uid), (
+                "the old agent wrote the checkpoint of a named store into the default store"
+            )
+
+        # A new attempt after the node runs the new agent.
+        lifecycle.delete_podsnapshot(namespace, run.snapshot_name)
+        lifecycle.wait_for_custom_object_deleted(namespace, run.snapshot_name, lifecycle.PODSNAPSHOTS)
+        k8s.delete_pod(namespace, run.source_pod)
+        lifecycle.wait_for_pod_deleted(namespace, run.source_pod)
+        for pod in k8s.list_snapshot_pods(namespace, ctx.config.release, "snapshot-agent"):
+            k8s.delete_pod(namespace, pod.metadata.name)
+        wait_for_agents(ctx)
+        retry = TestRun.new("upg-old-agent-retry")
+        state.extra["retry"] = retry
+        checkpoint_to_store(ctx, retry, name)
+        _, content = lifecycle.wait_for_snapshot_ready(namespace, retry.snapshot_name)
+        assert stores.content_binding(content)["snapshotStoreName"] == name
+
+    def cleanup(self, ctx: UpgradeContext, state: ScenarioState) -> None:
+        super().cleanup(ctx, state)
+        retry = state.extra.get("retry")
+        if retry:
+            lifecycle.cleanup(ctx.config, retry)
+        remove_named_store(ctx, state)
+
+
 SCENARIOS: tuple[UpgradeScenario, ...] = (
     RestorePreUpgradeSnapshot("restore-pre-upgrade-snapshot-gpu", "upg-restore-gpu", BASIC, gpu=True),
     DeletePreUpgradeSnapshot("delete-pre-upgrade-snapshot", "upg-delete", BASIC),
+    DefaultStoreAfterUpgrade("default-store-after-upgrade", "upg-default-store", BASIC),
+    PreUpgradeSnapshotGetsOrigin("pre-upgrade-snapshot-gets-origin", "upg-origin", BASIC),
     RestorePreUpgradeSnapshot("restore-pre-upgrade-snapshot-cpu", "upg-restore-cpu", ALL_ONLY, gpu=False),
     RestoredPodSurvivesUpgrade("restored-pod-survives-upgrade", "upg-restored-pod", ALL_ONLY),
     SnapshotJobInFlight("snapshotjob-in-flight", "upg-sj-inflight", ALL_ONLY),
     SnapshotJobCompleted("snapshotjob-completed", "upg-sj-done", ALL_ONLY),
     FailedRestoreStaysFailed("failed-restore-stays-failed", "upg-failed-restore", ALL_ONLY),
     CompatCheckStillEnforced("compat-check-still-enforced", "upg-compat", ALL_ONLY),
+    # These turn on store binding, so they run after every other scenario.
+    NamedStoreAfterUpgrade("named-store-after-upgrade", "upg-named-store", ALL_ONLY),
+    OldAgentFailsClosedOnAStore("old-agent-fails-closed-on-a-store", "upg-old-agent", ALL_ONLY),
 )
 
 
