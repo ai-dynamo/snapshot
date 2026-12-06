@@ -238,6 +238,26 @@ the node address. The job derives `SNAPSHOT_E2E_S3_PORT` and
 the test needs no S3 client of its own: it checks the descriptor in the
 PodSnapshotContent status and that nothing was written to the checkpoint volume.
 
+### Snapshot store tests over S3 (GPU)
+
+The `e2e-s3-stores` job of `e2e.yaml` installs Snapshot against the in-cluster S3
+store, like the `vllm-s3` job, and also sets `SNAPSHOT_E2E_MULTI_STORE=true`.
+It runs `tests/test_snapshot_stores_s3.py`, which skips unless
+`SNAPSHOT_E2E_STORAGE=s3`. The tests create stores in prefixes of the bucket of
+the default store. The job lists both tests as required.
+
+- `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores,
+  one with the Secret of the install and one with a copy under another name, and a
+  PVC store on the second claim. Each takes a checkpoint, and each restores on
+  another node when the cluster has one.
+- `test_s3_stores_with_different_addressing_are_ready`: a path-style and a
+  virtual-hosted store both become `Ready`.
+
+The S3 store of the fixture has no workload identity and no credential endpoint,
+so a store without a Secret is not tested here. The CA bundle check does not
+need the fixture: `test_an_s3_store_whose_ca_bundle_differs_from_the_startup_bundle_is_refused`
+runs in the CPU job.
+
 ### Local Direct Mode
 
 Use direct mode when `KUBECONFIG` already points at the cluster where Snapshot

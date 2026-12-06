@@ -38,7 +38,7 @@ MERGE_PATCH = "application/merge-patch+json"
 @dataclass(frozen=True)
 class Store:
     name: str
-    pvc: dict[str, Any]
+    pvc: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -60,6 +60,8 @@ class StoreScope:
     created: list[str] = field(default_factory=list)
     runs: list[snap.TestRun] = field(default_factory=list)
     directories: list[str] = field(default_factory=list)
+    secrets: list[str] = field(default_factory=list)
+    config_maps: list[str] = field(default_factory=list)
 
     def pvc(
         self,
@@ -84,6 +86,61 @@ class StoreScope:
         self.directories.append(stores.store_directory(self.config, store.pvc))
         stores.wait_for_store_ready(name)
         return store
+
+    def s3(
+        self,
+        label: str,
+        *,
+        secret: str | None = None,
+        addressing: str | None = None,
+        ca_bundle_config_map: str | None = None,
+        wait: bool = True,
+    ) -> Store:
+        """Creates a store in its own prefix of the bucket of the default S3 store."""
+        base = stores.get_store(self.config.default_store_name)["spec"]["s3"]
+        name = f"{self.suffix}-{label}"
+        reference = base.get("credentialsSecretRef") or {}
+        body = stores.s3_store(
+            name,
+            endpoint=base["endpoint"],
+            region=base["region"],
+            bucket=base["bucket"],
+            prefix="/".join(part for part in (base.get("prefix", ""), name) if part),
+            secret=secret or reference.get("name"),
+            addressing=addressing or base.get("addressing", "path"),
+            ca_bundle_config_map=ca_bundle_config_map,
+        )
+        stores.create_store(body)
+        self.created.append(name)
+        if wait:
+            stores.wait_for_store_ready(name)
+        return Store(name)
+
+    def secret_copy(self, label: str) -> str:
+        """A Secret with the credentials of the default S3 store, under another name."""
+        base = stores.get_store(self.config.default_store_name)["spec"]["s3"]["credentialsSecretRef"]
+        core = client.CoreV1Api()
+        source = core.read_namespaced_secret(base["name"], self.config.namespace)
+        key = base.get("key", "credentials")
+        name = f"{self.suffix}-{label}"
+        core.create_namespaced_secret(
+            self.config.namespace,
+            client.V1Secret(
+                metadata=client.V1ObjectMeta(name=name),
+                data={key: source.data[key]},
+            ),
+        )
+        self.secrets.append(name)
+        return name
+
+    def config_map(self, label: str, data: dict[str, str]) -> str:
+        name = f"{self.suffix}-{label}"
+        client.CoreV1Api().create_namespaced_config_map(
+            self.config.namespace,
+            client.V1ConfigMap(metadata=client.V1ObjectMeta(name=name), data=data),
+        )
+        self.config_maps.append(name)
+        return name
 
     def run(self, label: str) -> snap.TestRun:
         value = snap.TestRun.new(f"{self.suffix[:14]}-{label}")
@@ -117,6 +174,19 @@ def scope(config: k8s.E2EConfig, run: snap.TestRun, multi_store: None):
     if nodes:
         for directory in value.directories:
             stores.remove_tree(config, nodes[0], directory)
+    core = client.CoreV1Api()
+    for name in value.secrets:
+        ignore_missing(lambda: core.delete_namespaced_secret(name, config.namespace))
+    for name in value.config_maps:
+        ignore_missing(lambda: core.delete_namespaced_config_map(name, config.namespace))
+
+
+def ignore_missing(delete) -> None:
+    try:
+        delete()
+    except ApiException as exc:
+        if exc.status != 404:
+            raise
 
 
 def checkpoint(
@@ -563,3 +633,29 @@ def test_an_agent_rollout_stops_at_the_first_pod_when_a_listed_claim_cannot_moun
                 300,
             )
         remove_unmountable_claim(config, bad)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_failure
+def test_an_s3_store_whose_ca_bundle_differs_from_the_startup_bundle_is_refused(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    scope: StoreScope,
+) -> None:
+    # The check runs before the store is contacted, so the endpoint is an
+    # address that nothing serves and the bundle is a placeholder.
+    bundle = scope.config_map("ca", {"ca.crt": "placeholder, not a certificate"})
+    body = stores.s3_store(
+        f"{run.suffix}-ca",
+        endpoint="http://192.0.2.1:9000",
+        region="us-east-1",
+        bucket="e2e-ca-bundle",
+        ca_bundle_config_map=bundle,
+    )
+    stores.create_store(body)
+    scope.created.append(body["metadata"]["name"])
+
+    store = stores.wait_for_store_reason(body["metadata"]["name"], "RestoreSettingsMismatch")
+
+    message = stores.ready_condition(store)["message"]
+    assert "CA bundle" in message and "PageBroker" in message, message

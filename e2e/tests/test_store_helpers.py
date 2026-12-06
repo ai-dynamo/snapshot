@@ -5,9 +5,13 @@
 
 from __future__ import annotations
 
+import ast
 import json
+import re
+from pathlib import Path
 
 import pytest
+import yaml
 
 from snapshot_e2e import k8s
 from snapshot_e2e import stores
@@ -114,3 +118,53 @@ def test_the_install_creates_the_extra_claim_only_for_multi_store(monkeypatch) -
 
         assert claims == expected
         assert ("operator.bindNewContents=true" in installs[0]["helm_overrides"]) is bool(flag)
+
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / ".github" / "workflows"
+
+
+def function_names(tests: Path) -> set[str]:
+    return {
+        node.name
+        for node in ast.walk(ast.parse(tests.read_text(encoding="utf-8")))
+        if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")
+    }
+
+
+def defined_tests() -> set[str]:
+    names: set[str] = set()
+    for path in (ROOT / "e2e" / "tests").glob("test_*.py"):
+        names |= function_names(path)
+    return names
+
+
+def step_script(workflow: Path, job: str, step: str) -> str:
+    jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+    return next(item["run"] for item in jobs[job]["steps"] if item.get("name") == step)
+
+
+def test_the_cpu_workflow_requires_tests_that_exist() -> None:
+    script = step_script(WORKFLOWS / "e2e-cpu.yaml", "cpu-e2e", "Run CPU checkpoint/restore tests")
+    required = {
+        name
+        for value in re.findall(r'_required_tests="([^"]+)"', script)
+        for name in value.split(",")
+    }
+
+    assert {
+        "test_two_pvc_stores_each_hold_and_restore_their_snapshots",
+        "test_the_default_store_moves_and_old_content_stays",
+    } <= required
+    assert required <= defined_tests()
+
+
+def test_the_s3_job_requires_tests_that_exist() -> None:
+    script = step_script(WORKFLOWS / "e2e.yaml", "e2e-s3-stores", "Run snapshot store tests over S3")
+    required = set(re.search(r'REQUIRED_TESTS="([^"]+)"', script).group(1).split(","))
+
+    assert required == {
+        "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
+        "test_s3_stores_with_different_addressing_are_ready",
+    }
+    assert required <= defined_tests()
