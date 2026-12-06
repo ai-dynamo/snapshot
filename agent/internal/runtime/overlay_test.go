@@ -310,7 +310,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		assertNoRootfsDiff(t, checkpointDir)
 	})
 
-	t.Run("a restored source leaves out its restore result and postRestore file", func(t *testing.T) {
+	t.Run("a restored source leaves out its restore sentinels and postRestore file", func(t *testing.T) {
 		upperDir := t.TempDir()
 		checkpointDir := t.TempDir()
 		writeUpperFile(t, upperDir, "tmp/snapshot-restore/restore-complete", "pid=7\n")
@@ -319,7 +319,7 @@ func TestCaptureRootfsDiff(t *testing.T) {
 		writeUpperFile(t, upperDir, "tmp/model.json", "kept")
 
 		if _, err := CaptureRootfsDiff(upperDir, checkpointDir, RootfsDiffOptions{
-			Exclusions: types.OverlaySettings{Exclusions: []string{podcontract.RestoreResultDirPath, "/run/app/resume"}},
+			Exclusions: types.OverlaySettings{Exclusions: []string{podcontract.RestoreSentinelDirPath, "/run/app/resume"}},
 		}); err != nil {
 			t.Fatalf("CaptureRootfsDiff: %v", err)
 		}
