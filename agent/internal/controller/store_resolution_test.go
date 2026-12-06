@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -100,11 +101,16 @@ func TestClassifyCaptureFailureNamesAnUnavailableStore(t *testing.T) {
 	assert.False(t, got.retryable)
 }
 
-func TestStoreUnavailableDoesNotEndRestoreInProgress(t *testing.T) {
+func restorePodInProgress() *corev1.Pod {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
 		Type: corev1.PodConditionType(podcontract.RestoredCondition), Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonInProgress,
 	})
+	return pod
+}
+
+func TestStoreUnavailableDoesNotEndRestoreInProgress(t *testing.T) {
+	pod := restorePodInProgress()
 	w := makeTestController(t, pod)
 
 	requeue := w.handleRestorePreflightError(context.Background(), pod,
@@ -114,6 +120,59 @@ func TestStoreUnavailableDoesNotEndRestoreInProgress(t *testing.T) {
 	assert.False(t, hasPodStatusApply(w))
 	assert.Equal(t, podcontract.RestoreReasonInProgress, restoredPodCondition(pod).Reason)
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), snapshotstore.ReasonStoreUnavailable))
+}
+
+func TestStoreUnavailableIsReportedOncePerMessageForRestoreInProgress(t *testing.T) {
+	pod := restorePodInProgress()
+	w := makeTestController(t, pod)
+	clientset := w.clientset.(*fake.Clientset)
+	gone := &snapshotstore.UnavailableError{Message: `SnapshotStore "gold" does not exist`}
+
+	w.handleRestorePreflightError(context.Background(), pod, gone)
+	w.handleRestorePreflightError(context.Background(), pod, gone)
+	assert.Len(t, eventsForReason(clientset, snapshotstore.ReasonStoreUnavailable), 1)
+
+	w.handleRestorePreflightError(context.Background(), pod,
+		&snapshotstore.UnavailableError{Message: `SnapshotStore "gold" has no store ID`})
+	assert.Len(t, eventsForReason(clientset, snapshotstore.ReasonStoreUnavailable), 2)
+}
+
+func TestStoreUnavailableFailsRestoreInProgressAfterTheWait(t *testing.T) {
+	pod := restorePodInProgress()
+	w := makeTestController(t, pod)
+	now := time.Now()
+	w.nowFn = func() time.Time { return now }
+	gone := &snapshotstore.UnavailableError{Message: `SnapshotStore "gold" does not exist`}
+
+	require.True(t, w.handleRestorePreflightError(context.Background(), pod, gone))
+	now = now.Add(restoreStoreWaitTimeout - time.Second)
+	require.True(t, w.handleRestorePreflightError(context.Background(), pod, gone))
+	require.False(t, hasPodStatusApply(w))
+
+	now = now.Add(time.Second)
+	requeue := w.handleRestorePreflightError(context.Background(), pod, gone)
+
+	assert.False(t, requeue)
+	condition := restoredPodCondition(pod)
+	require.NotNil(t, condition)
+	assert.Equal(t, podcontract.RestoreReasonStoreUnavailable, condition.Reason)
+	assert.Contains(t, condition.Message, `SnapshotStore "gold" does not exist for 10m0s`)
+	assert.True(t, isRestoreTerminal(pod))
+}
+
+func TestTheWaitForTheStoreStartsAgainAfterTheStoreIsUsable(t *testing.T) {
+	pod := restorePodInProgress()
+	w := makeTestController(t, pod)
+	now := time.Now()
+	w.nowFn = func() time.Time { return now }
+
+	first, _ := w.restoreWithoutStore(pod, "gone")
+	w.restoresWithoutStore.Delete(string(pod.UID))
+	now = now.Add(time.Hour)
+	second, reported := w.restoreWithoutStore(pod, "gone")
+
+	assert.Equal(t, time.Hour, second.Sub(first))
+	assert.False(t, reported)
 }
 
 func TestStoreUnavailableFailsARestoreThatHasNotStarted(t *testing.T) {

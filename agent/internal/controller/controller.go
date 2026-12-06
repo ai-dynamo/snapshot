@@ -121,6 +121,10 @@ type NodeController struct {
 
 	handledRestores sync.Map
 
+	// restoresWithoutStore holds a restoreStoreWait per UID of a pod whose
+	// restore is in progress and cannot use its store.
+	restoresWithoutStore sync.Map
+
 	// startedRestoreContainers holds, per restoreContainerKey, the ID of a
 	// restore destination container the NRI plugin saw start, so a restore
 	// begins before kubelet publishes the container in the Pod status.
@@ -235,6 +239,9 @@ const (
 	restorePodFinalizer                = "snapshot/restore-protection"
 	snapshotEventComponent             = "snapshot"
 	restoreSafetyRequeueInterval       = 30 * time.Second
+	// restoreStoreWaitTimeout is how long a restore in progress is retried
+	// while its store cannot be used.
+	restoreStoreWaitTimeout = 10 * time.Minute
 
 	// snapshotContentResyncInterval re-drives every PodSnapshotContent work order so a
 	// not-yet-Ready source pod is re-checked for quiesce without a busy loop.
@@ -497,6 +504,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		return
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	w.restoresWithoutStore.Delete(string(pod.UID))
 	prefix := string(pod.UID) + "/"
 	w.startedRestoreContainers.Range(func(key, _ any) bool {
 		if strings.HasPrefix(key.(string), prefix) {
@@ -639,6 +647,7 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 	if err != nil {
 		return w.handleRestorePreflightError(ctx, pod, err)
 	}
+	w.restoresWithoutStore.Delete(string(pod.UID))
 	if err := w.addRestoreFinalizer(ctx, pod); err != nil {
 		w.log.Error(err, "Failed to protect restore Pod", "pod", podKey)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
@@ -1600,6 +1609,19 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 	return err != nil
 }
 
+// restoreWithoutStore records that a restore in progress cannot use its store.
+// It returns the time of the first record for the pod, and whether the message
+// is the one of the previous record.
+func (w *NodeController) restoreWithoutStore(pod *corev1.Pod, message string) (time.Time, bool) {
+	wait := restoreStoreWait{since: w.nowFn(), message: message}
+	previous, loaded := w.restoresWithoutStore.Load(string(pod.UID))
+	if loaded {
+		wait.since = previous.(restoreStoreWait).since
+	}
+	w.restoresWithoutStore.Store(string(pod.UID), wait)
+	return wait.since, loaded && previous.(restoreStoreWait).message == message
+}
+
 func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
@@ -1608,17 +1630,27 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 
 	var unavailable *snapshotstore.UnavailableError
 	if errors.As(cause, &unavailable) {
+		message := unavailable.Message
 		// This restore has started: its store lookup passed then, so the
-		// failure is likely temporary. The restore is not failed, because it
-		// can be complete with only the post-restore action left. It is
-		// retried until the lookup passes.
+		// failure is likely temporary. The restore is not failed at once,
+		// because it can be complete with only the post-restore action left.
+		// It is retried for restoreStoreWaitTimeout.
 		if restoreInProgress(pod) {
-			w.log.Info("Restore remains in progress while its store cannot be used", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "message", unavailable.Message)
-			emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, snapshotstore.ReasonStoreUnavailable, unavailable.Message)
-			return true
+			since, reported := w.restoreWithoutStore(pod, message)
+			if w.nowFn().Sub(since) < restoreStoreWaitTimeout {
+				if !reported {
+					w.log.Info("Restore remains in progress while its store cannot be used", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "message", message)
+					emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, snapshotstore.ReasonStoreUnavailable, message)
+				}
+				return true
+			}
+			message = fmt.Sprintf("%s for %s while the restore was in progress", message, restoreStoreWaitTimeout)
 		}
 		w.log.Error(cause, "Restore request failed", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
-		err := w.finishRestore(ctx, pod, corev1.ConditionFalse, snapshotstore.ReasonStoreUnavailable, unavailable.Message)
+		err := w.finishRestore(ctx, pod, corev1.ConditionFalse, snapshotstore.ReasonStoreUnavailable, message)
+		if err == nil {
+			w.restoresWithoutStore.Delete(string(pod.UID))
+		}
 		return err != nil
 	}
 
@@ -1813,6 +1845,13 @@ func findRestoredCondition(pod *corev1.Pod) *corev1.PodCondition {
 		}
 	}
 	return nil
+}
+
+// restoreStoreWait is since when a restore has been without its store, and
+// the message of the last event about it.
+type restoreStoreWait struct {
+	since   time.Time
+	message string
 }
 
 func restoreInProgress(pod *corev1.Pod) bool {
