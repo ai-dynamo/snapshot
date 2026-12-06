@@ -42,6 +42,28 @@ func (f *RestoreFailure) Unwrap() []error {
 	return []error{attempt, f.Cleanup}
 }
 
+// Changes says in words what the failed attempt did to the container that it
+// could not undo, for a message. It is empty when the attempt left the
+// container as it found it. The text follows "the restore", as in "the restore
+// changed the container while mounting agent bundle into placeholder".
+//
+// It reads the same two fields as a caller that asks whether the container is
+// untouched: ContainerChanged and Cleanup. NonRetryable is not read, because
+// it says nothing about the container.
+func (f *RestoreFailure) Changes() string {
+	while := ""
+	if f.Step != "" {
+		while = " while " + string(f.Step)
+	}
+	switch {
+	case f.ContainerChanged:
+		return "changed the container" + while
+	case f.Cleanup != nil:
+		return "left something it could not undo" + while + ": " + f.Cleanup.Error()
+	}
+	return ""
+}
+
 func newRestoreFailure(err, cleanup error) *RestoreFailure {
 	failure := &RestoreFailure{
 		Step:             StepOf(err),
