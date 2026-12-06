@@ -216,7 +216,7 @@ func (s *client) options(cfg Config) []nats.Option {
 		nats.TokenHandler(func() string {
 			token, err := cfg.Token()
 			if err != nil {
-				s.log.Error(err, "Reading the ServiceAccount token failed; the coordinator will refuse this attempt")
+				s.log.Info("Reading the ServiceAccount token failed; the coordinator will refuse this attempt")
 			}
 			return token
 		}),

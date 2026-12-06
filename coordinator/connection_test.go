@@ -17,6 +17,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testcert"
 	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testlog"
 	"github.com/ai-dynamo/snapshot/coordinator/server"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	natsserver "github.com/nats-io/nats-server/v2/server"
@@ -410,6 +411,24 @@ func TestLateDisconnectLeavesNewReadInFlight(t *testing.T) {
 	require.NoError(t, receive(t, ctx, done))
 	require.True(t, s.budget.TryAcquire(1))
 	s.budget.Release(1)
+}
+
+// TestTokenProviderErrorIsNotLogged checks that the token callback reports
+// the failure without printing the provider's error.
+func TestTokenProviderErrorIsNotLogged(t *testing.T) {
+	logs := &testlog.Recorder{}
+	s := &client{attempt: "attempt", member: "member", log: logs.Logger(0)}
+	opts := nats.GetDefaultOptions()
+	for _, option := range s.options(Config{
+		RootCAs: func() (*x509.CertPool, error) { return x509.NewCertPool(), nil },
+		Token:   func() (string, error) { return "", errors.New("a provider error containing a fake token") },
+	}) {
+		require.NoError(t, option(&opts))
+	}
+	require.Empty(t, opts.TokenHandler())
+	require.Len(t, logs.All(), 1)
+	require.Contains(t, logs.All()[0], "Reading the ServiceAccount token failed")
+	require.NotContains(t, logs.All()[0], "fake token")
 }
 
 // TestCloseCancelsLocator checks Close while NATS holds its connection lock
