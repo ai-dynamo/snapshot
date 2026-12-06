@@ -84,7 +84,7 @@ func newPostRestoreHarness(t *testing.T, action *snapshotv1alpha1.PostRestoreAct
 		}
 		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 77}, nil
 	}
-	w.writeRestoreResultFn = func(_ int, name string, _ []byte) error { h.record("sentinel " + name); return nil }
+	w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error { h.record("sentinel " + name); return nil }
 	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error { h.record("kill"); return nil }
 	w.hookExec = h
 	w.hookHTTP = &http.Client{Transport: h}
@@ -218,7 +218,7 @@ func recoveringPod(h *postRestoreHarness) {
 		Status: corev1.ConditionFalse,
 		Reason: podcontract.RestoreReasonInProgress,
 	})
-	h.w.restoreResultExistsFn = func(int, string) (bool, error) { return true, nil }
+	h.w.restoreSentinelExistsFn = func(int, string) (bool, error) { return true, nil }
 }
 
 func TestPostRestoreAction(t *testing.T) {

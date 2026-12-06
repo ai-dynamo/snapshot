@@ -7,8 +7,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"sort"
-	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -26,32 +24,6 @@ func restoreRecordOf(results []restoreResult) map[string]string {
 		if result.containerID != "" {
 			record[result.destination] = snapshotruntime.StripCRIScheme(result.containerID)
 		}
-	}
-	return record
-}
-
-// formatRestoreContainerIDs renders a record as the value of
-// RestoreContainerIDsAnnotation.
-func formatRestoreContainerIDs(record map[string]string) string {
-	pairs := make([]string, 0, len(record))
-	for destination, containerID := range record {
-		pairs = append(pairs, destination+"="+containerID)
-	}
-	sort.Strings(pairs)
-	return strings.Join(pairs, ",")
-}
-
-// parseRestoreContainerIDs reads the value of RestoreContainerIDsAnnotation.
-// Anyone who can update the Pod can rewrite it, so an entry that does not
-// parse is skipped rather than failing the Pod.
-func parseRestoreContainerIDs(raw string) map[string]string {
-	record := map[string]string{}
-	for _, pair := range strings.Split(raw, ",") {
-		destination, containerID, ok := strings.Cut(strings.TrimSpace(pair), "=")
-		if !ok || destination == "" || containerID == "" {
-			continue
-		}
-		record[destination] = containerID
 	}
 	return record
 }
@@ -77,7 +49,7 @@ func (w *NodeController) keepRestoreRecord(pod *corev1.Pod, record map[string]st
 
 // writeRestoreRecord writes record to the Pod's RestoreContainerIDsAnnotation.
 func (w *NodeController) writeRestoreRecord(ctx context.Context, pod *corev1.Pod, record map[string]string) error {
-	value := formatRestoreContainerIDs(record)
+	value := podcontract.FormatRestoreContainerIDs(record)
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"annotations": map[string]string{podcontract.RestoreContainerIDsAnnotation: value},
 	}})

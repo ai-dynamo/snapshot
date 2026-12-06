@@ -21,9 +21,9 @@ SOURCE_READY = f"{CONTROL_DIR}/ready-for-snapshot"
 # terminates the source). Kept only so tests can assert workloads do NOT
 # depend on it.
 SNAPSHOT_COMPLETE = f"{CONTROL_DIR}/snapshot-complete"
-# Restore results live in the restore container's own filesystem.
-RESTORE_RESULT_DIR = "/tmp/snapshot-restore"
-RESTORE_DONE = f"{RESTORE_RESULT_DIR}/restore-complete"
+# Restore sentinels live in the restore container's own filesystem.
+RESTORE_SENTINEL_DIR = "/tmp/snapshot-restore"
+RESTORE_DONE = f"{RESTORE_SENTINEL_DIR}/restore-complete"
 # Where agents before 0.4 write restore-complete. The upgrade tests restore
 # with such an agent before the upgrade.
 LEGACY_RESTORE_DONE = f"{CONTROL_DIR}/restore-complete"
