@@ -84,9 +84,9 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 		return err
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	for _, destination := range started {
-		w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name),
-			"container", destination.name, "container_id", destination.containerID)
+		w.log.Info("Restoring again", "pod", podKey, "container", destination.name, "container_id", destination.containerID)
 	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRepeatedReason, message)
 	return nil
