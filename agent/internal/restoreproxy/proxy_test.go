@@ -135,7 +135,7 @@ func TestRunWakesOnInotify(t *testing.T) {
 
 // The proxy starts before the agent writes anything, so it creates the
 // directory itself to watch it.
-func TestRunCreatesResultDirToWatch(t *testing.T) {
+func TestRunCreatesSentinelDirToWatch(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "tmp", "snapshot-restore")
 	r := startProxyIn(t, dir, time.Hour)
 	pid := startChild(t, "exit 0")
@@ -149,7 +149,7 @@ func TestRunCreatesResultDirToWatch(t *testing.T) {
 
 // A proxy that cannot create the directory, as a user without write access to
 // /tmp, polls for the result the agent writes.
-func TestRunPollsWhenResultDirCannotBeCreated(t *testing.T) {
+func TestRunPollsWhenSentinelDirCannotBeCreated(t *testing.T) {
 	mkdirAllFn = func(string, os.FileMode) error { return fs.ErrPermission }
 	t.Cleanup(func() { mkdirAllFn = os.MkdirAll })
 	dir := filepath.Join(t.TempDir(), "snapshot-restore")
