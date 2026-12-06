@@ -163,9 +163,9 @@ This proposal has these limitations:
 - **No content check:** A fill checks that every file is present with the
   expected size. It does not check file contents. A damaged copy can fail a
   restore.
-- **Manually deleted copy:** Manually deleting a managed copy is not
-  supported. Snapshot does not scan the disk, so the cache status lists the
-  copy as `Ready` until a restore does not find it
+- **Manually deleted copy:** Manually deleting a copy that a policy selects
+  is not supported. Snapshot does not scan the disk, so the cache status
+  lists the copy as `Ready` until a restore does not find it
   ([Failure and Recovery](#failure-and-recovery)).
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
@@ -207,47 +207,26 @@ do not change.
 
 ### Selecting Copies
 
-A node needs a copy of a snapshot when at least one policy selects both the
-node and the snapshot. The coordinator decides this for every node, and
-writes the result into `spec.snapshots` of the cache status object of each
-node.
+A node holds a copy of a snapshot when at least one policy selects both the
+node and the snapshot. The coordinator works this out for every node, and
+writes the result into `spec.snapshots` of the node's cache status object.
 
-A policy selects a `PodSnapshot` by name or by labels. The copy is a copy of the
-`PodSnapshotContent` that `status.boundSnapshotContentName` of that
-`PodSnapshot` names. The coordinator lists the copy only when that
-`PodSnapshotContent` has a `Ready` condition with status `"True"` and no
-deletion timestamp.
+- **Which copy:** A policy selects `PodSnapshot` objects ([API](#api)). The
+  copy is of the `PodSnapshotContent` that `status.boundSnapshotContentName`
+  names. The coordinator lists it only when that `PodSnapshotContent` has a
+  `Ready` condition with status `"True"` and no deletion timestamp.
+- **When it decides:** When it starts, and when a policy, a Node, a
+  `PodSnapshot`, or a `PodSnapshotContent` changes. A snapshot or a node that
+  is added later is therefore selected without a policy change.
+- **Cache status object:** The coordinator creates it when a policy first
+  selects the node. It deletes it when the Node object is deleted, or when
+  no policy selects the node and its copies are removed.
+- **Incomplete view:** The coordinator changes the list of a node only after
+  it has read all policies, snapshots, and Nodes. If it cannot, it changes
+  nothing.
 
-The coordinator watches the policies, the Nodes, the `PodSnapshot` objects,
-and the `PodSnapshotContent` objects. It decides again when one of them
-changes and when it starts. A snapshot or a node that is added later is
-therefore selected without a policy change.
-
-The coordinator creates the cache status object of a node when a policy
-first selects that node. It deletes the object when the Node object is
-deleted, or when no policy selects the node and its copies are removed.
-
-The cache controller watches only the cache status object of its own node. A
-selected node that runs no agent gets the object, and nothing is filled
-there.
-
-The coordinator changes the list of a node only after it has read all
-policies, snapshots, and Nodes. If it cannot, it changes nothing. While the
-operator is not running, no copy is added or removed. Existing copies and
-restores are not affected.
-
-A copy on a node is either managed or manual:
-
-- **Managed:** a policy selects the copy for the node. Snapshot fills it,
-  counts it, and removes it. The administrator does not change its files.
-- **Manual:** no policy selects the copy for the node. The administrator
-  places and removes it, as in SNEP-1001. Snapshot does not list, count, or
-  remove it.
-
-To move a copy from one kind to the other, the administrator changes the
-policy first. A fill never replaces an existing copy. If a complete copy is
-already on the node when a policy selects it, the copy is listed as `Ready`
-without a download.
+Snapshot manages only the copies that a policy selects. It does not list,
+count, or remove a copy that an administrator placed as in SNEP-1001.
 
 ### Fill Queue
 
