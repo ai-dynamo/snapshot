@@ -63,13 +63,17 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	if len(started) == 0 {
 		return nil
 	}
+	record, _ := w.restoreRecord(pod)
 	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(started, ", "))
 	if err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message); err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return err
 	}
 	w.handledRestores.Delete(string(pod.UID))
-	w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "containers", started)
+	for _, container := range started {
+		w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", container,
+			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
+	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRepeatedReason, message)
 	return nil
 }
