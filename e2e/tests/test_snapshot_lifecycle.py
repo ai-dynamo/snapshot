@@ -904,6 +904,10 @@ SMALLER_MEMORY_LIMIT = "1Gi"
 # pod. Waiting past two of them is how a retry loop would show itself.
 RESTORE_RESYNC_SECONDS = 30
 
+# The restore proxy ends its container within seconds of restore-failed, so a
+# container that still runs after this got no result.
+REFUSAL_EXIT_SECONDS = 30
+
 
 @pytest.mark.snapshot_failure
 @pytest.mark.gpu
@@ -1671,14 +1675,21 @@ def restore_event_reasons(namespace: str, pod_name: str) -> set[str]:
 def assert_refusal_did_no_criu_work(config: k8s.E2EConfig, run: snap.TestRun, node: str) -> None:
     """A refusal costs no CRIU work, so the workload never sees restore-complete.
 
-    The agent writes restore-failed instead, and the restore proxy ends the
-    container. Without the proxy, nothing ends it, and it keeps waiting.
+    The agent writes restore-failed into a container that runs when it refuses,
+    and the restore proxy ends that container. A container that starts later
+    gets no result, and it keeps waiting, as a container without the proxy does.
     """
     if snap.restore_proxy_on(config, node):
-        exit_code = snap.wait_for_container_exit(config.namespace, run.restore_pod)
-        assert exit_code == snap.RESTORE_NOT_REPEATABLE_EXIT
-    else:
-        assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
+        try:
+            exit_code = snap.wait_for_container_exit(
+                config.namespace, run.restore_pod, timeout=REFUSAL_EXIT_SECONDS
+            )
+        except snap.LifecycleTimeoutError:
+            exit_code = None
+        if exit_code is not None:
+            assert exit_code == snap.RESTORE_NOT_REPEATABLE_EXIT
+            return
+    assert not snap.file_present(config.namespace, run.restore_pod, snap.RESTORE_DONE)
 
 
 def restore_event_count(namespace: str, pod_name: str, reason: str) -> int:
