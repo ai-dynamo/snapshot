@@ -4,6 +4,7 @@
 suite: default snapshot store
 templates:
   - templates/operator-deployment.yaml
+  - templates/daemonset.yaml
   - templates/configmap.yaml
 release:
   name: snapshot
@@ -23,6 +24,31 @@ tests:
       - contains:
           path: spec.template.spec.containers[0].args
           content: --default-snapshot-store=gold
+
+  - it: keeps the default store name out of everything that the agent reads
+    set:
+      storage.defaultStoreName: gold
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --default-snapshot-store=gold
+        template: templates/operator-deployment.yaml
+      - notMatchRegex:
+          path: data["config.yaml"]
+          pattern: gold
+        template: templates/configmap.yaml
+      - notMatchRegex:
+          path: data["storage.yaml"]
+          pattern: gold
+        template: templates/configmap.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "agent")].args
+          content: --default-snapshot-store=gold
+        template: templates/daemonset.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --default-snapshot-store=gold
+        template: templates/daemonset.yaml
 
   - it: refuses a default store name that is not a valid object name
     template: templates/operator-deployment.yaml
