@@ -8,6 +8,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
+	"sort"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -69,7 +72,17 @@ func (f *fakeObjects) ListObjectsV2(_ context.Context, in *s3.ListObjectsV2Input
 	if f.hide {
 		return out, nil
 	}
+	var keys []string
 	for key := range f.objects {
+		if strings.HasPrefix(key, aws.ToString(in.Prefix)) {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	if limit := int(aws.ToInt32(in.MaxKeys)); limit > 0 && len(keys) > limit {
+		keys = keys[:limit]
+	}
+	for _, key := range keys {
 		out.Contents = append(out.Contents, s3types.Object{Key: aws.String(key)})
 	}
 	return out, nil
@@ -84,11 +97,16 @@ func (f *fakeObjects) DeleteObject(_ context.Context, in *s3.DeleteObjectInput, 
 }
 
 func TestS3CheckRunsTheFourStepsAndLeavesNothing(t *testing.T) {
-	api := &fakeObjects{}
+	others := map[string][]byte{
+		"team-a/artifacts/.access-check-c-longer": nil,
+		"team-a/artifacts/.access-check-b":        nil,
+		"team-a/artifacts/0000":                   nil,
+	}
+	api := &fakeObjects{objects: maps.Clone(others)}
 	require.NoError(t, runS3Check(t.Context(), api, "bucket", "team-a/artifacts/.access-check-c"))
 	assert.Equal(t, []string{StepWrite, StepRead, StepList, StepDelete}, api.calls)
 	assert.Equal(t, int32(1), api.listMaxKeys, "the listing asks for the test object only")
-	assert.Empty(t, api.objects)
+	assert.Equal(t, others, api.objects, "only the test object is removed")
 }
 
 func TestS3CheckNamesTheStepThatFailed(t *testing.T) {
