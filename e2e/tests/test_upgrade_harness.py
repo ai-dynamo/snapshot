@@ -166,7 +166,7 @@ def test_restore_proxy_starts_with_0_2(tag: str, proxy: bool) -> None:
         ("v0.0.0-g1a2b3c4d", "/tmp/snapshot-restore/restore-complete"),
     ],
 )
-def test_restore_results_move_to_the_container_with_0_4(tag: str, restore_done: str) -> None:
+def test_restore_sentinels_move_to_the_container_with_0_4(tag: str, restore_done: str) -> None:
     assert scenarios.restore_done_path(tag) == restore_done
 
 

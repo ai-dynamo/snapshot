@@ -32,7 +32,7 @@ type proxyRun struct {
 	exit    chan int
 }
 
-// startProxy runs the proxy in its own result directory. args are the proxy's
+// startProxy runs the proxy in its own sentinel directory. args are the proxy's
 // own arguments: "--" and the container's command.
 func startProxy(t *testing.T, pollInterval time.Duration, args ...string) *proxyRun {
 	t.Helper()
@@ -43,7 +43,7 @@ func startProxyIn(t *testing.T, dir string, pollInterval time.Duration, args ...
 	t.Helper()
 	r := &proxyRun{dir: dir, signals: make(chan os.Signal, 4), exit: make(chan int, 1)}
 	cfg := Config{
-		ResultDir:    r.dir,
+		SentinelDir:  r.dir,
 		Args:         args,
 		ProcRoot:     "/proc",
 		Signals:      r.signals,
@@ -103,7 +103,7 @@ func TestRunRefusesResultLeftByEarlierContainer(t *testing.T) {
 			path := filepath.Join(dir, name)
 			require.NoError(t, os.WriteFile(path, []byte("pid=1\n"), 0o644))
 
-			code := Run(Config{ResultDir: dir, ProcRoot: "/proc", Log: testr.New(t)})
+			code := Run(Config{SentinelDir: dir, ProcRoot: "/proc", Log: testr.New(t)})
 
 			assert.Equal(t, podcontract.RestoreNotRepeatableExitCode, code)
 			assert.FileExists(t, path, "the proxy must never delete a restore result file")
@@ -300,7 +300,7 @@ func newColdStartFake(t *testing.T) *coldStartFake {
 // run calls Run directly, for a request that is already there at start.
 func (f *coldStartFake) run(t *testing.T, args []string) int {
 	t.Helper()
-	return Run(Config{ResultDir: f.dir, Args: args, ProcRoot: "/proc", PollInterval: time.Hour, Log: testr.New(t)})
+	return Run(Config{SentinelDir: f.dir, Args: args, ProcRoot: "/proc", PollInterval: time.Hour, Log: testr.New(t)})
 }
 
 func (f *coldStartFake) requestColdStart(t *testing.T) {
@@ -497,7 +497,7 @@ func TestHelperProcess(t *testing.T) {
 	if dir == "" {
 		t.Skip("only runs as the process TestRunColdStartRealExec starts")
 	}
-	os.Exit(Run(Config{ResultDir: dir, Args: flag.Args(), ProcRoot: "/proc", PollInterval: time.Hour, Log: logr.Discard()}))
+	os.Exit(Run(Config{SentinelDir: dir, Args: flag.Args(), ProcRoot: "/proc", PollInterval: time.Hour, Log: logr.Discard()}))
 }
 
 func TestContainerCommand(t *testing.T) {
