@@ -775,10 +775,12 @@ and one location has one `Ready` store.
   when `storage.s3.prefix` is empty. Give the store the credentials Secret, CA
   bundle, addressing and `allowHTTP` of `storage.s3` too.
 
-- **Another name at the same location:** delete the old store, create the new
-  store at the same location, change `storage.defaultStoreName`, and run
-  `helm upgrade`. The old store is removed only when no content uses it, and
-  the new store becomes `Ready` only after that
+- **Another name at the same location:** delete the snapshots that use the old
+  store, delete the old store, create the new store at the same location,
+  change `storage.defaultStoreName`, and run `helm upgrade`. The old store is
+  removed only when no snapshot uses it, and the new store becomes `Ready` only
+  after that. Deleting a snapshot removes its data, so do this only when the
+  snapshots are no longer needed
 
 A change of only `storage.defaultStoreName` restarts the operator and not the
 agents.
@@ -786,7 +788,9 @@ agents.
 ### Limit a Store to Namespaces
 
 By default, a snapshot in any namespace can use a store. To reserve a store,
-list the namespaces in `allowedNamespaces`:
+list the namespaces in `allowedNamespaces`. The list is checked when
+`operator.bindNewContents` is on; with it off, a request for the default store
+does not read the store. When you create a store, set the list in its manifest:
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -807,6 +811,13 @@ spec:
 - **`from: List`:** only the namespaces in `names` can use the store. An empty
   or absent `names` admits no namespace
 - **`from: All`, or no `allowedNamespaces`:** every namespace can use the store
+
+For a store that exists, change only the list:
+
+```bash
+kubectl patch snapshotstore default --type merge \
+  --patch '{"spec":{"allowedNamespaces":{"from":"List","names":["team-a"]}}}'
+```
 
 A `PodSnapshot` or a `SnapshotJob` in another namespace waits with
 `NamespaceNotAllowed` and continues when its namespace is added. The list can
