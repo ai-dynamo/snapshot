@@ -362,6 +362,9 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, rank int,
 	record *snapshotv1alpha1.PodGroupSnapshotContent, sourcePod *snapshotv1alpha1.PodGroupMemberSourcePod,
 ) (bool, error) {
+	if sourcePod == nil {
+		return false, fmt.Errorf("member %q has no recorded source Pod", group.Spec.Members[rank].ID)
+	}
 	desired := buildMemberPodSnapshot(group, rank, record, sourcePod.UID)
 	err := r.Create(ctx, desired)
 	if err == nil {

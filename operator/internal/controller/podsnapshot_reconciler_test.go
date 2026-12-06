@@ -121,7 +121,7 @@ func TestSnapshotReconciler_PodUnscheduledWaitsPending(t *testing.T) {
 	ready := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
 	require.NotNil(t, ready)
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
-	assert.Equal(t, podSnapshotReasonSourcePodUnscheduled, ready.Reason)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled, ready.Reason)
 	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 	var contents snapshotv1alpha1.PodSnapshotContentList
 	require.NoError(t, r.List(context.Background(), &contents))

@@ -52,10 +52,6 @@ const (
 	// sourcePodTerminalGrace, because a checkpoint that terminates its source produces exactly this
 	// pod state shortly before the agent writes content Ready.
 	podSnapshotReasonSourcePodGone = "SourcePodGone"
-
-	// podSnapshotReasonSourcePodUnscheduled is the Pending reason while the source pod waits for a
-	// node. The pod watch re-enqueues on spec.nodeName changes, so no requeue is needed.
-	podSnapshotReasonSourcePodUnscheduled = "SourcePodUnscheduled"
 )
 
 // errPodSnapshotPodUnscheduled signals that the source pod is not yet scheduled to a node — expected
@@ -297,7 +293,7 @@ func pendingCaptureSourceFailure(snap *snapshotv1alpha1.PodSnapshot, content *sn
 // creates the PodSnapshotContent and records the binding.
 func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) (ctrl.Result, error) {
 	ready := meta.FindStatusCondition(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
-	wasUnscheduled := ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == podSnapshotReasonSourcePodUnscheduled
+	wasUnscheduled := ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled
 	pod, err := sr.getSourcePod(ctx, snap)
 	if apierrors.IsNotFound(err) {
 		// A missing Pod fails the capture permanently, so confirm the cache miss.
@@ -315,7 +311,8 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	}
 	if err = validateSourcePod(snap.Spec.Source.PodRef, pod); err != nil {
 		if errors.Is(err, errPodSnapshotPodUnscheduled) {
-			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, podSnapshotReasonSourcePodUnscheduled,
+			// The Pod watch re-enqueues this snapshot when the source is scheduled.
+			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled,
 				fmt.Sprintf("waiting for source pod %q to be scheduled to a node", pod.Name))
 		}
 		if errors.Is(err, errPodSnapshotStalePodRef) {

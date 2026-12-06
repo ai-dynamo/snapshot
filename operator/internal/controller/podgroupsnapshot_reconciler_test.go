@@ -860,6 +860,16 @@ func TestPodGroupSnapshotReconciler_AdmissionFindsOwnedMember(t *testing.T) {
 	assert.Empty(t, drainEvents(recorder))
 }
 
+func TestPodGroupSnapshotReconciler_CreateMemberRequiresSourcePod(t *testing.T) {
+	group := pgGroup("a")
+	r, _ := makePodGroupReconciler(t)
+
+	_, err := r.createMemberPodSnapshot(t.Context(), group, 0, pgGroupContent(group), nil)
+
+	require.EqualError(t, err, `member "a" has no recorded source Pod`)
+	assert.Empty(t, listMemberPodSnapshots(t, r))
+}
+
 func TestPodGroupSnapshotReconciler_KeepsTheReadErrorAfterANameRace(t *testing.T) {
 	group := pgGroup("a")
 	r, _ := makePodGroupReconciler(t, pgBoundGroup(group)...)
