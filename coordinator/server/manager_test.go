@@ -207,7 +207,8 @@ func TestWatchStopsOnItsOwn(t *testing.T) {
 		reason  string
 	}{
 		{name: "the deadline works with a silent watch", reason: session.ReasonDeadlineExceeded},
-		{name: "the deadline works when the replacement watch fails", restart: true, refuse: true, reason: session.ReasonDeadlineExceeded},
+		{name: "the deadline works when the replacement watch fails", restart: true, refuse: true,
+			reason: session.ReasonDeadlineExceeded},
 		{name: "a replacement watch catches the end", restart: true, reason: session.ReasonRefused},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

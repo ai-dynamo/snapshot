@@ -194,7 +194,9 @@ type expiringWatch struct {
 
 func (expiringWatch) Bucket() string { return "snapshot" }
 
-func (w expiringWatch) WatchFiltered(ctx context.Context, _ []string, _ ...jetstream.WatchOpt) (jetstream.KeyWatcher, error) {
+func (w expiringWatch) WatchFiltered(
+	ctx context.Context, _ []string, _ ...jetstream.WatchOpt,
+) (jetstream.KeyWatcher, error) {
 	<-ctx.Done()
 	w.end()
 	return nil, ctx.Err()
