@@ -146,7 +146,7 @@ sequenceDiagram
     K->>API: Pod status: main runs C2
     API-->>A: Pod update
     rect rgba(46, 160, 67, 0.15)
-        Note over A: The record says C1 and the status says C2,<br/>so main started again. After an agent restart,<br/>the record comes from the annotation.
+        Note over A: The agent restored C1, but main now runs C2.<br/>So main started again.
         A->>API: Condition nvidia.com/Restored: RestoreInProgress
         A->>API: Event RestoreRepeated: main
         Note over A: Drops the record from memory
