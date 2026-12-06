@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"sync"
 
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -29,6 +30,11 @@ type AgentStoreAccess struct {
 	Namespace string
 	// RoleName is the Role of the agent. Empty turns the maintenance off.
 	RoleName string
+
+	// mu makes a call of Ensure one step. The reconciles of four stores share
+	// this value, and a call with an older list of stores must not write over a
+	// newer one.
+	mu sync.Mutex
 }
 
 // Ensure makes the rules of the Role match the stores that exist now. The
@@ -38,6 +44,8 @@ func (a *AgentStoreAccess) Ensure(ctx context.Context) error {
 	if a == nil || a.RoleName == "" {
 		return nil
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	stores := &snapshotv1alpha1.SnapshotStoreList{}
 	if err := a.Client.List(ctx, stores); err != nil {
 		return fmt.Errorf("list SnapshotStores: %w", err)
@@ -56,6 +64,16 @@ func (a *AgentStoreAccess) Ensure(ctx context.Context) error {
 		return fmt.Errorf("update Role %q: %w", a.RoleName, err)
 	}
 	return nil
+}
+
+// namesObjectForTheAgent reports whether the store names a Secret or a ConfigMap that the agent
+// reads. Only such a store needs a rule in the Role.
+func namesObjectForTheAgent(store *snapshotv1alpha1.SnapshotStore) bool {
+	if store.Spec.S3 == nil {
+		return false
+	}
+	secret, caBundle := store.Spec.S3.CredentialsSecretRef, store.Spec.S3.CABundleConfigMapRef
+	return (secret != nil && secret.Name != "") || (caBundle != nil && caBundle.Name != "")
 }
 
 // agentStoreRules returns the rules that read the Secrets and ConfigMaps of

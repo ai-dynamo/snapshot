@@ -5,7 +5,7 @@ suite: agent snapshot store RBAC
 release:
   name: snapshot
 tests:
-  - it: starts with no rules, because the operator fills them in
+  - it: sets no rules, because the operator owns them and a Helm upgrade must not reset them
     template: templates/agent-snapshot-store-rbac.yaml
     documentSelector:
       path: kind
@@ -17,9 +17,8 @@ tests:
       - equal:
           path: metadata.namespace
           value: NAMESPACE
-      - equal:
+      - notExists:
           path: rules
-          value: []
 
   - it: binds that Role to the agent service account
     template: templates/agent-snapshot-store-rbac.yaml

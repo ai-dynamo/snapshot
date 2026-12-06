@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -142,6 +143,12 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if err := r.addFinalizer(ctx, store); err != nil {
 		return ctrl.Result{}, err
 	}
+	// The Role follows the references that stores declare. It is refreshed before any exit, so a
+	// store that changed its Secret and then fails a check no longer keeps the grant of the old one.
+	roleErr := r.AgentAccess.Ensure(ctx)
+	if roleErr != nil {
+		log.FromContext(ctx).Error(roleErr, "Unable to refresh the agent Role", "store", store.Name)
+	}
 
 	storeID, err := storeIDOf(store, r.Namespace)
 	if err != nil {
@@ -169,11 +176,14 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if reason != "" {
 		return r.fail(ctx, store, storeID, reason, message, true)
 	}
-	r.forget(store.Name)
-	// The agent can read the Secret before any binding uses the store.
-	if err := r.AgentAccess.Ensure(ctx); err != nil {
-		return ctrl.Result{}, err
+	// The agent must read the Secret and the CA bundle that the store names before any binding uses
+	// the store. A store that names neither needs no grant, so a failed Role update leaves it Ready.
+	// The failure count stays until the Role works, so a persistent failure backs off.
+	if roleErr != nil && namesObjectForTheAgent(store) {
+		return r.fail(ctx, store, storeID, ReasonCredentialsUnavailable,
+			"the agent Role could not be updated, so the agent cannot read the Secret or the CA bundle of the store", true)
 	}
+	r.forget(store.Name)
 	if err := r.setReady(ctx, store, storeID, metav1.ConditionTrue, ReasonStoreReachable,
 		"a test object was written, read, listed and deleted in the store"); err != nil {
 		return ctrl.Result{}, err
