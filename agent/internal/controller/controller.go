@@ -135,6 +135,9 @@ type NodeController struct {
 	// to its mount path.
 	stores         snapshotstore.Source
 	resolveStoreFn func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
+	// clusterIDFn returns the cluster ID for the `.origin` record of a bound
+	// capture. Nil sends no record.
+	clusterIDFn func(context.Context) (string, error)
 	// readS3Fn reads the Secret and the CA bundle of an S3 store.
 	readS3Fn func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error)
 	claims   snapshotstore.Claims
@@ -349,6 +352,7 @@ func newDefaultController(
 	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 		return snapshotstore.Resolve(w.stores, binding)
 	}
+	w.clusterIDFn = (&snapshotstore.ClusterIDReader{Clientset: clientset}).Get
 	w.readS3Fn = snapshotstore.S3Reader{Clientset: clientset, Namespace: os.Getenv("POD_NAMESPACE")}.Read
 	w.claims = snapshotstore.Claims{
 		BasePath:        cfg.Storage.BasePath,

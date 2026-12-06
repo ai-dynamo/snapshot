@@ -869,7 +869,11 @@ type ArtifactTarget struct {
 	// Store that holds the artifact, resolved by the caller. A filesystem store
 	// is always named here and is served without the store check. Absent selects
 	// the configured S3 store.
-	Storage       *StorageBackend `protobuf:"bytes,3,opt,name=storage,proto3" json:"storage,omitempty"`
+	Storage *StorageBackend `protobuf:"bytes,3,opt,name=storage,proto3" json:"storage,omitempty"`
+	// The `.origin` record of the artifact directory, built by the caller.
+	// PageBroker writes it before the first object of a publication when the
+	// file is absent, and never changes it. Empty: PageBroker writes nothing.
+	Origin        []byte `protobuf:"bytes,4,opt,name=origin,proto3" json:"origin,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -921,6 +925,13 @@ func (x *ArtifactTarget) GetArtifact() *ArtifactIdentity {
 func (x *ArtifactTarget) GetStorage() *StorageBackend {
 	if x != nil {
 		return x.Storage
+	}
+	return nil
+}
+
+func (x *ArtifactTarget) GetOrigin() []byte {
+	if x != nil {
+		return x.Origin
 	}
 	return nil
 }
@@ -2623,11 +2634,12 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x13CapabilitiesRequest\"\\\n" +
 	"\x10ArtifactIdentity\x12!\n" +
 	"\fartifact_uid\x18\x01 \x01(\tR\vartifactUid\x12%\n" +
-	"\x0econtainer_name\x18\x02 \x01(\tR\rcontainerName\"\xb3\x01\n" +
+	"\x0econtainer_name\x18\x02 \x01(\tR\rcontainerName\"\xcb\x01\n" +
 	"\x0eArtifactTarget\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\tR\astoreId\x12D\n" +
 	"\bartifact\x18\x02 \x01(\v2(.snapshot.pagebroker.v1.ArtifactIdentityR\bartifact\x12@\n" +
-	"\astorage\x18\x03 \x01(\v2&.snapshot.pagebroker.v1.StorageBackendR\astorage\"\x99\x01\n" +
+	"\astorage\x18\x03 \x01(\v2&.snapshot.pagebroker.v1.StorageBackendR\astorage\x12\x16\n" +
+	"\x06origin\x18\x04 \x01(\fR\x06origin\"\x99\x01\n" +
 	"\x11PublishedArtifact\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\tR\astoreId\x12'\n" +
 	"\x0fartifact_handle\x18\x02 \x01(\tR\x0eartifactHandle\x12@\n" +

@@ -85,6 +85,10 @@ message ArtifactTarget
   // is always named here and is served without the store check. Absent selects
   // the configured S3 store.
   StorageBackend storage = 3;
+  // The `.origin` record of the artifact directory, built by the caller.
+  // PageBroker writes it before the first object of a publication when the
+  // file is absent, and never changes it. Empty: PageBroker writes nothing.
+  bytes origin = 4;
 }
 // Immutable publication descriptor, persisted by Snapshot after checkpoint Commit.
 // Handles are opaque to callers; the configured backend selects the reader.

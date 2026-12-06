@@ -28,3 +28,16 @@ tests:
             apiGroups: ["nvidia.com"]
             resources: ["snapshotstores"]
             verbs: ["get", "list", "watch"]
+
+  - it: lets the agent read only the kube-system namespace for the cluster ID
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["namespaces"]
+            resourceNames: ["kube-system"]
+            verbs: ["get"]
