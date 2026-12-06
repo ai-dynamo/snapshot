@@ -147,3 +147,23 @@ func TestSettingsDigestSeparatesTheTwoContents(t *testing.T) {
 	assert.NotEqual(t, left.SettingsDigest(), right.SettingsDigest(),
 		"a byte that moves from the credentials to the bundle changes the digest")
 }
+
+func TestS3ReaderRefusesSettingsThatDoNotFitTheRequest(t *testing.T) {
+	big := make([]byte, MaxS3SettingsBytes)
+	for i := range big {
+		big[i] = 'A'
+	}
+	reader, _ := s3Reader(
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "snapshot", Name: "creds"}, Data: map[string][]byte{"credentials": []byte("[default]\n")}},
+		&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "snapshot", Name: "ca"}, Data: map[string]string{"ca.crt": string(big)}},
+	)
+
+	_, err := reader.Read(context.Background(), &snapshotv1alpha1.S3StoreSpec{
+		CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds"},
+		CABundleConfigMapRef: &snapshotv1alpha1.ConfigMapKeyReference{Name: "ca"},
+	})
+
+	var unavailable *UnavailableError
+	require.ErrorAs(t, err, &unavailable)
+	assert.Contains(t, unavailable.Message, "limit is")
+}

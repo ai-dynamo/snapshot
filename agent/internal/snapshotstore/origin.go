@@ -50,21 +50,38 @@ func BuildOrigin(clusterID string, createdAt time.Time, snapshotNamespace, snaps
 type ClusterIDReader struct {
 	Clientset kubernetes.Interface
 
-	mu sync.Mutex
-	id string
+	once sync.Once
+	turn chan struct{}
+	mu   sync.Mutex
+	id   string
+}
+
+func (r *ClusterIDReader) cached() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.id
 }
 
 // Get returns the cluster ID. A read that fails makes the store unavailable,
 // because a directory without the record could be taken for a leftover of
-// another release.
+// another release. One read runs at a time, and a caller that waits for its
+// turn gives up when its own context ends.
 func (r *ClusterIDReader) Get(ctx context.Context) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.id != "" {
-		return r.id, nil
+	if id := r.cached(); id != "" {
+		return id, nil
 	}
 	if r.Clientset == nil {
 		return "", unavailable("the agent cannot read the cluster ID")
+	}
+	r.once.Do(func() { r.turn = make(chan struct{}, 1) })
+	select {
+	case r.turn <- struct{}{}:
+		defer func() { <-r.turn }()
+	case <-ctx.Done():
+		return "", unavailable("the cluster ID is still being read: %v", ctx.Err())
+	}
+	if id := r.cached(); id != "" {
+		return id, nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
@@ -75,6 +92,8 @@ func (r *ClusterIDReader) Get(ctx context.Context) (string, error) {
 	if namespace.UID == "" {
 		return "", unavailable("the %s namespace has no UID", clusterIDNamespace)
 	}
+	r.mu.Lock()
 	r.id = string(namespace.UID)
-	return r.id, nil
+	r.mu.Unlock()
+	return string(namespace.UID), nil
 }

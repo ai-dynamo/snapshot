@@ -85,3 +85,30 @@ func TestClusterIDReaderWithoutAClientsetIsUnavailable(t *testing.T) {
 	var unavailable *UnavailableError
 	require.ErrorAs(t, err, &unavailable)
 }
+
+func TestClusterIDReaderWaitingForAnotherReadGivesUpWhenItsContextEnds(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	clientset := clusterIDClientset(kubeSystem("uid-1"))
+	clientset.PrependReactor("get", "namespaces", func(clienttesting.Action) (bool, runtime.Object, error) {
+		close(started)
+		<-release
+		return false, nil, nil
+	})
+	reader := &ClusterIDReader{Clientset: clientset}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = reader.Get(context.Background())
+	}()
+	<-started
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := reader.Get(ctx)
+
+	var unavailable *UnavailableError
+	require.ErrorAs(t, err, &unavailable, "the waiting caller returns when its own context ends")
+	close(release)
+	<-done
+}

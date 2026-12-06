@@ -25,6 +25,11 @@ const (
 
 	// readTimeout bounds the reads of one operation.
 	readTimeout = 15 * time.Second
+
+	// MaxS3SettingsBytes bounds the credentials and the CA bundle of one store
+	// together. Both travel in every request to PageBroker, and a request must fit
+	// the 64 KiB frame, so this leaves room for the rest of it.
+	MaxS3SettingsBytes = 48 << 10
 )
 
 // S3Access is what an S3 store needs beyond its location: the contents of its
@@ -100,6 +105,10 @@ func (r S3Reader) Read(ctx context.Context, spec *snapshotv1alpha1.S3StoreSpec) 
 		if len(access.CABundle) == 0 {
 			return access, unavailable("ConfigMap %q has no value under key %q", ref.Name, key)
 		}
+	}
+	if size := len(access.Credentials) + len(access.CABundle); size > MaxS3SettingsBytes {
+		return access, unavailable("the credentials and the CA bundle of the store are %d bytes, and the limit is %d bytes",
+			size, MaxS3SettingsBytes)
 	}
 	return access, nil
 }
