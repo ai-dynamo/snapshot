@@ -81,6 +81,10 @@ Path PrepareCheckpoint(const StorageBackend& destination, const Path& storage_ro
 // lie beneath storage_root and have the form `artifacts/<uid>/containers/<name>`.
 void WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin);
 
+// Publishes the complete file temporary in directory as the origin record when the
+// name is absent, and removes temporary on every path. Never changes an existing record.
+void PublishOriginWithoutLink(int directory, const char* temporary);
+
 // Publishes by direct rename or staged copy, checking cancellation before promotion.
 void PublishCheckpoint(const Path& source, const StorageBackend& destination, const Path& storage_root,
     const CheckpointInventory& inventory, TransferMode mode, Cancellation cancellation = {});

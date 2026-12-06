@@ -309,13 +309,45 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
     throw std::system_error(EEXIST, std::generic_category(), "create origin file");
   const int linked = linkat(fd, temporary.c_str(), fd, kOriginName, 0);
   const int link_error = linked == 0 ? 0 : errno;
-  unlinkat(fd, temporary.c_str(), 0);
-  if (linked == 0 || link_error == EEXIST)
+  if (linked == 0 || link_error == EEXIST) {
+    unlinkat(fd, temporary.c_str(), 0);
     return;
-  // A filesystem without hard links gets the file in place.
-  if (link_error != EPERM && link_error != ENOTSUP && link_error != EOPNOTSUPP && link_error != ENOSYS)
+  }
+  // A filesystem without hard links publishes the complete temporary file by rename.
+  if (link_error != EPERM && link_error != ENOTSUP && link_error != EOPNOTSUPP && link_error != ENOSYS) {
+    unlinkat(fd, temporary.c_str(), 0);
     throw std::system_error(link_error, std::generic_category(), "publish origin file");
-  CreateFileExclusive(fd, kOriginName, origin);
+  }
+  PublishOriginWithoutLink(fd, temporary.c_str());
+}
+
+void
+PublishOriginWithoutLink(int directory, const char* temporary)
+{
+  const auto fail = [&](int error) {
+    unlinkat(directory, temporary, 0);
+    throw std::system_error(error, std::generic_category(), "publish origin file");
+  };
+  if (renameat2(directory, temporary, directory, kOriginName, RENAME_NOREPLACE) == 0)
+    return;
+  const int error = errno;
+  if (error == EEXIST) {
+    unlinkat(directory, temporary, 0);
+    return;
+  }
+  if (error != EINVAL && error != ENOSYS && error != ENOTSUP && error != EOPNOTSUPP)
+    fail(error);
+  // Without RENAME_NOREPLACE, rename only when the name is absent. A concurrent writer
+  // can replace the record with identical bytes at most.
+  struct stat existing {};
+  if (fstatat(directory, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    unlinkat(directory, temporary, 0);
+    return;
+  }
+  if (errno != ENOENT)
+    fail(errno);
+  if (renameat(directory, temporary, directory, kOriginName) != 0)
+    fail(errno);
 }
 
 void

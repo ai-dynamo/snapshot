@@ -1,7 +1,10 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+#include <fcntl.h>
 #include <gtest/gtest.h>
+#include <unistd.h>
+
 
 #include <filesystem>
 #include <fstream>
@@ -146,6 +149,23 @@ TEST(FilesystemStorageTest, NeverChangesAnExistingOriginRecord)
   filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "second");
   filesystem_storage::WriteOriginIfAbsent(Publication(store, "content-1", "sidecar"), root.path(), "third");
   EXPECT_EQ(Contents(store / "artifacts/content-1/.origin"), "first");
+}
+
+TEST(FilesystemStorageTest, PublishesACompleteOriginRecordWithoutHardLinks)
+{
+  test::TemporaryDirectory root;
+  std::ofstream(root.path() / ".origin.tmp") << "complete record";
+  const int fd = open(root.path().c_str(), O_RDONLY | O_DIRECTORY);
+  ASSERT_GE(fd, 0);
+  filesystem_storage::PublishOriginWithoutLink(fd, ".origin.tmp");
+  EXPECT_EQ(Contents(root.path() / ".origin"), "complete record");
+  EXPECT_FALSE(fs::exists(root.path() / ".origin.tmp"));
+
+  std::ofstream(root.path() / ".origin.tmp") << "other record";
+  filesystem_storage::PublishOriginWithoutLink(fd, ".origin.tmp");
+  EXPECT_EQ(Contents(root.path() / ".origin"), "complete record");
+  EXPECT_FALSE(fs::exists(root.path() / ".origin.tmp"));
+  close(fd);
 }
 
 TEST(FilesystemStorageTest, KeepsAnExistingOriginThatIsNotARegularFile)
