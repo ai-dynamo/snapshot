@@ -294,6 +294,27 @@ One fill follows these steps:
    replaces an existing copy.
 8. The cache controller lists the copy as `Ready`, with its size.
 
+Illustration I2 shows the steps.
+
+```mermaid
+sequenceDiagram
+    participant CC as Node cache controller
+    participant PB as PageBroker
+    participant Store as Snapshot store
+    participant Cache as Node cache
+    CC->>PB: 1. Fill the copy of this PodSnapshotContent
+    Store->>PB: 2. List of files and their sizes
+    Note over PB: 3. Refuse a copy that does not fit the size limit
+    Store->>PB: 4. Files
+    PB->>Cache: 4. Write the files into .fill/
+    Note over PB: 5. Check that every file is present with its size
+    Note over CC: 6. Check that the entry still has the source
+    PB->>Cache: 7. Rename the directory to its path under artifacts/
+    Note over CC: 8. List the copy as Ready, with its size
+```
+
+*I2: One fill.*
+
 A restore never sees a partial copy, because the copy appears under
 `artifacts/` in one step. A failed or cancelled fill deletes its temporary
 directory. If a complete copy is already under `artifacts/`, the cache
@@ -347,7 +368,7 @@ One removal follows these steps:
 3. PageBroker deletes the directory of the copy.
 4. The cache controller removes the copy from the status.
 
-Illustration I2 shows the decision and the steps.
+Illustration I3 shows the decision and the steps.
 
 ```mermaid
 flowchart TD
@@ -359,7 +380,7 @@ flowchart TD
     U -->|No| D["PageBroker deletes the copy"]
 ```
 
-*I2: The removal of one copy.*
+*I3: The removal of one copy.*
 
 The cache controller removes a copy only when it can read the cache status
 object of its node. When it cannot, it removes nothing. The coordinator
