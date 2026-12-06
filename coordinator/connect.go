@@ -445,8 +445,8 @@ func (s *client) bind(ctx context.Context, js jetstream.JetStream, name string) 
 func (s *client) readJoinMeta(ctx context.Context, meta *session.Meta) error {
 	var r record
 	read := latest(s.control, session.KeyMeta, &r)
-	return s.retry(ctx, func(ctx context.Context, connection uint64) error {
-		return s.readOnce(ctx, connection, controlRead(session.MaxMembers), func(ctx context.Context) error {
+	return s.retry(ctx, func(ctx context.Context) (uint64, error) {
+		return s.readOnce(ctx, controlRead(session.MaxMembers), func(ctx context.Context, connection uint64) error {
 			err := read(ctx)
 			if errors.Is(err, session.ErrNotFound) || err == nil && r.deleted {
 				return fmt.Errorf("the session has no meta: %w", session.ErrNotFound)

@@ -289,11 +289,17 @@ func (s *client) Fail(ctx context.Context, reason string) error {
 // before each try, as backoff.New spaces them. It never sends op once ctx is
 // done. Each try is bounded by attemptTimeout and by a disconnect.
 func (s *client) do(ctx context.Context, op func(context.Context) error) error {
-	return s.retry(ctx, func(ctx context.Context, connection uint64) error { return s.try(ctx, connection, op) })
+	return s.retry(ctx, func(ctx context.Context) (uint64, error) {
+		connection, err := s.readyConnection(ctx)
+		if err != nil {
+			return 0, err
+		}
+		return connection, s.try(ctx, connection, op)
+	})
 }
 
 // retry sends an operation through send, which tries it once, as do describes.
-func (s *client) retry(ctx context.Context, send func(context.Context, uint64) error) error {
+func (s *client) retry(ctx context.Context, send func(context.Context) (uint64, error)) error {
 	waits := backoff.New()
 	for {
 		if err := s.alive(); err != nil {
@@ -302,12 +308,10 @@ func (s *client) retry(ctx context.Context, send func(context.Context, uint64) e
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		connection, err := s.readyConnection(ctx)
-		if err != nil {
-			return err
-		}
-		err = send(ctx, connection)
-		if !s.onConnection(connection) {
+		connection, err := send(ctx)
+		// Waiting for the gate or the read budget can end before any send.
+		// In that case, report cancellation without querying the connection.
+		if (err == nil || ctx.Err() == nil && s.life.Err() == nil) && !s.onConnection(connection) {
 			err = errRetry
 		}
 		if err == nil {
@@ -388,8 +392,8 @@ type readCost struct {
 // So a read is sent again only once its connection has broken, as
 // disconnected tells.
 func (s *client) read(ctx context.Context, cost readCost, op func(context.Context) error) error {
-	return s.retry(ctx, func(ctx context.Context, connection uint64) error {
-		return s.readOnce(ctx, connection, cost, op)
+	return s.retry(ctx, func(ctx context.Context) (uint64, error) {
+		return s.readOnce(ctx, cost, func(ctx context.Context, _ uint64) error { return op(ctx) })
 	})
 }
 
@@ -397,26 +401,33 @@ func (s *client) read(ctx context.Context, cost readCost, op func(context.Contex
 // a disconnect only, and holds what it takes of the budget until it returns,
 // while readOnce returns op's error, or ctx's error or how the session ended if
 // either comes first.
-func (s *client) readOnce(ctx context.Context, connection uint64, cost readCost, op func(context.Context) error) error {
+func (s *client) readOnce(ctx context.Context, cost readCost, op func(context.Context, uint64) error) (uint64, error) {
 	if err := s.reserve(ctx, cost); err != nil {
-		return err
+		return 0, err
+	}
+	connection, err := s.readyConnection(ctx)
+	if err != nil {
+		s.unreserve(cost)
+		return 0, err
 	}
 	result := make(chan error, 1)
 	if !s.spawn(func() {
-		err := s.runInFlight(context.Background(), connection, op)
+		err := s.runInFlight(context.Background(), connection, func(ctx context.Context) error {
+			return op(ctx, connection)
+		})
 		s.unreserve(cost)
 		result <- err
 	}) {
 		s.unreserve(cost)
-		return net.ErrClosed
+		return connection, net.ErrClosed
 	}
 	select {
 	case err := <-result:
-		return err
+		return connection, err
 	case <-ctx.Done():
-		return ctx.Err()
+		return connection, ctx.Err()
 	case <-s.life.Done():
-		return s.alive()
+		return connection, s.alive()
 	}
 }
 

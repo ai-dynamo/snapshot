@@ -139,3 +139,33 @@ func TestOperationsWaitForReplay(t *testing.T) {
 		assert.True(t, called)
 	})
 }
+
+// TestReadWaitsForReplayAfterTakingBudget closes the gate on the same
+// connection while the read is waiting for room.
+func TestReadWaitsForReplayAfterTakingBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := testClient(t)
+		s.watchChanged = make(chan struct{})
+		s.budget = semaphore.NewWeighted(1)
+		require.True(t, s.budget.TryAcquire(1))
+		sent := false
+		done := make(chan error, 1)
+		go func() {
+			done <- s.read(t.Context(), readCost{bytes: 1}, func(context.Context) error {
+				sent = true
+				return nil
+			})
+		}()
+
+		synctest.Wait()
+		assert.False(t, sent, "the read is waiting for budget")
+		s.resetControlGate()
+		s.budget.Release(1)
+		synctest.Wait()
+		assert.False(t, sent, "the read is waiting for the new replay")
+
+		s.replayedControl(0, s.watchChanged)
+		require.NoError(t, <-done)
+		assert.True(t, sent)
+	})
+}
