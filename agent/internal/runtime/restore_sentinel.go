@@ -109,14 +109,15 @@ func openContainerSentinelDir(procRoot string, hostPID int, dirPath string, crea
 	return os.NewFile(uintptr(fd), filepath.Join(rootPath, dirPath)), nil
 }
 
-// RestoreSentinelExists reports whether a restore sentinel exists in dir in the
-// workload container: RestoreSentinelDirPath, or SnapshotControlMountPath,
-// where agents before v0.4.0 wrote it. A missing directory holds no sentinel.
-// It returns an error when the container's root cannot be inspected, so
-// callers do not mistake an inaccessible container for a missing sentinel.
-// Only a regular file counts; anything else under the name is an error.
-func RestoreSentinelExists(hostPID int, dir, name string) (bool, error) {
-	return restoreSentinelExists(HostProcPath, hostPID, dir, name)
+// RestoreSentinelExists reports whether a restore sentinel exists in dirPath
+// in the workload container: RestoreSentinelDirPath, or
+// SnapshotControlMountPath, where agents before v0.4.0 wrote it. A missing
+// directory holds no sentinel. It returns an error when the container's root
+// cannot be inspected, so callers do not mistake an inaccessible container for
+// a missing sentinel. Only a regular file counts; anything else under the name
+// is an error.
+func RestoreSentinelExists(hostPID int, dirPath, name string) (bool, error) {
+	return restoreSentinelExists(HostProcPath, hostPID, dirPath, name)
 }
 
 func restoreSentinelExists(procRoot string, hostPID int, dirPath, name string) (bool, error) {
