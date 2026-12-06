@@ -41,7 +41,7 @@ the local copy, as
 [SNEP-1001](../1001-local-copy-restore/README.md) describes. Each node
 reports its copies and their state. Snapshot limits the disk space that the
 copies use, limits how many nodes read the snapshot store at the same time,
-and removes a copy that is no longer wanted.
+and removes a copy when its snapshot is deleted or no policy selects it.
 
 ## Motivation
 
@@ -50,8 +50,8 @@ disk. In one measurement, a 157 GB snapshot restored in 52.6 s from S3 and in
 6.6 s from a local copy
 ([Performance and Scalability](#performance-and-scalability)).
 
-Today an administrator places and removes every copy with their own tools.
-This SNEP aims to address this and offer an in-house solution.
+Today an administrator places and removes every copy manually. This SNEP
+makes Snapshot manage the copies.
 
 ### Goals
 
@@ -74,7 +74,7 @@ This proposal has six goals:
 This proposal excludes these features:
 
 - Copying a snapshot from one node to another. A later proposal adds it.
-- Removing copies automatically to make room for new ones.
+- Removing copies automatically to free space for new ones.
 - Saving a copy during a checkpoint or a restore.
 - Preferring nodes that hold a copy when scheduling restore Pods.
 - Checksums of file contents.
@@ -141,7 +141,7 @@ coordinator reads the policy and writes the list of each node. The cache
 controller reads only the cache status object of its node, and writes its
 status.
 
-Later, the coordinator takes the copy off the list when the snapshot is
+Later, the coordinator removes the copy from the list when the snapshot is
 deleted or when no policy selects it for the node. The cache controller then
 removes the copy. It first waits for the restores that read it.
 
@@ -152,17 +152,16 @@ restores behave as SNEP-1001 describes.
 
 This proposal has these limitations:
 
-- **No automatic room:** A fill that does not fit within the size limit is
-  refused. The administrator removes copies, by a policy change, to make
-  room.
+- **No automatic eviction:** A fill that does not fit within the size limit
+  is refused. The administrator removes copies, by a policy change, to free
+  space.
 - **No content check:** A fill checks that every file is present with the
   expected size. It does not check file contents. A damaged copy can fail a
   restore.
-- **Copy deleted by hand:** Deleting a managed copy by hand is not
-  supported. Nothing scans the disk, so the cache status keeps the copy as
-  `Ready` until a restore finds no copy. That restore reads the snapshot
-  store, and the cache controller sets the copy to `Failed`. To fill the copy
-  again, the administrator deletes the cache status object of the node.
+- **Manually deleted copy:** Manually deleting a managed copy is not
+  supported. Snapshot does not scan the disk, so the cache status lists the
+  copy as `Ready` until a restore does not find it
+  ([Failure and Recovery](#failure-and-recovery)).
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -218,8 +217,8 @@ changes and when it starts. A snapshot or a node that is added later is
 therefore selected without a policy change.
 
 The coordinator creates the cache status object of a node when a policy
-first selects that node. It deletes the object when the Node is gone, or
-when no policy selects the node and its copies are removed.
+first selects that node. It deletes the object when the Node object is
+deleted, or when no policy selects the node and its copies are removed.
 
 The cache controller watches only the cache status object of its own node. A
 selected node that runs no agent gets the object, and nothing is filled
@@ -227,10 +226,10 @@ there.
 
 The coordinator changes the list of a node only after it has read all
 policies, snapshots, and Nodes. If it cannot, it changes nothing. While the
-operator is down, no copy is added or removed. Existing copies and restores
-are not affected.
+operator is not running, no copy is added or removed. Existing copies and
+restores are not affected.
 
-A copy on a node is managed or manual, never both:
+A copy on a node is either managed or manual:
 
 - **Managed:** a policy selects the copy for the node. Snapshot fills it,
   counts it, and removes it. The administrator does not change its files.
@@ -240,8 +239,8 @@ A copy on a node is managed or manual, never both:
 
 To move a copy from one kind to the other, the administrator changes the
 policy first. A fill never replaces an existing copy. If a complete copy is
-already on the node when a policy selects it, the fill takes it over without
-a download.
+already on the node when a policy selects it, the copy is listed as `Ready`
+without a download.
 
 ### Fill Queue
 
@@ -268,18 +267,18 @@ While a copy of its node is not `Ready` or `Failed`, the cache controller
 writes `status.updatedAt` at least once a minute. The coordinator removes
 the source of a node whose status is older than five minutes. Before the
 cache controller moves a copy into the node cache, it checks that the entry
-still has the source. If the source is gone, or the cache controller cannot
-read the object, it cancels the fill.
+still has the source. If the source was removed, or the cache controller
+cannot read the object, it cancels the fill.
 
 The object shows where each copy is:
 
 | Entry in `spec.snapshots` | State in `status.snapshots` | Meaning |
 | --- | --- | --- |
-| Without a source | Not listed | The copy waits for its turn. |
+| Without a source | Not listed | The copy waits for a source. |
 | With a source | Not listed | The node fills the copy. |
 | With a source | `Pending` | An attempt failed, and the node tries again. |
 | With or without a source | `Ready` | The copy is in the node cache. |
-| With or without a source | `Failed` | The node stopped, for the listed reason. |
+| With or without a source | `Failed` | No further attempt is made, for the listed reason. |
 | Not listed | Any | The node removes the copy. |
 
 ### Fill
@@ -313,10 +312,10 @@ controller lists it as `Ready` without a download.
 **Size limit.** The size in use is the total size of the `Ready` copies. The
 cache controller records the size of a copy when its fill ends. Nothing
 measures the disk. A refused copy is `Failed` with the reason `SizeLimit`.
-When a copy is removed from the node, the cache controller takes the copies
-with that reason off the status, and the coordinator queues them again. The
-limit is not a filesystem quota: other files on the same disk are not
-counted. A limit below the size in use stops new fills and keeps the
+When a copy is removed from the node, the cache controller removes the
+copies with that reason from the status, and the coordinator queues them
+again. The limit is not a filesystem quota: other files on the same disk are
+not counted. A limit below the size in use stops new fills and keeps the
 existing copies.
 
 **Timeout.** The timeout starts when the copy starts, in step 4. When it
@@ -332,14 +331,14 @@ rules apply:
   restart does not count.
 - The cache status holds the count, so an agent restart keeps it.
 - After the third failure the copy is `Failed` with the reason
-  `RetriesExhausted`, and the cache controller stops.
+  `RetriesExhausted`, and the cache controller makes no further attempt.
 - To try again, the administrator deletes the cache status object of the
   node. The coordinator creates it again, and every count starts at zero. A
   copy that is already on the node is listed as `Ready` without a download.
 
 ### Removal
 
-The coordinator takes a copy off `spec.snapshots` in two cases:
+The coordinator removes a copy from `spec.snapshots` in two cases:
 
 - The `PodSnapshotContent` of the copy no longer exists.
 - No policy selects the snapshot for the node.
@@ -356,7 +355,7 @@ One removal follows these steps:
    list in memory. A restore is in it from the choice of the source until
    the restore ends.
 3. PageBroker deletes the directory of the copy.
-4. The cache controller takes the copy off the status.
+4. The cache controller removes the copy from the status.
 
 Illustration I2 shows the decision and the steps.
 
@@ -375,7 +374,7 @@ flowchart TD
 The cache controller removes a copy only when it can read the cache status
 object of its node. When it cannot, it removes nothing. The coordinator's
 rule in [Selecting Copies](#selecting-copies) keeps a list from being
-emptied by mistake.
+emptied when the coordinator cannot read every object.
 
 A removal has no timeout. A fill of a copy that is no longer in
 `spec.snapshots` is cancelled.
@@ -404,13 +403,13 @@ times.
   last content. The coordinator deletes the object when the Node object is
   deleted.
 - **Full disk:** A fill that cannot write fails and counts as an attempt.
-- **Copy deleted by hand:** The copy stays listed as `Ready` until a restore
-  on the node finds no copy. The restore reads the snapshot store. The cache
-  controller sets the copy to `Failed` with the reason `Missing`, and emits
-  a `CopyMissing` event. The copy is not filled again by itself. To fill it
-  again, the administrator deletes the cache status object of the node.
-  Deleting a copy by hand is not a supported way to remove it. Change the
-  policy or the node labels.
+- **Manually deleted copy:** The copy stays listed as `Ready` until a
+  restore on the node does not find it. The restore reads the snapshot
+  store. The cache controller sets the copy to `Failed` with the reason
+  `Missing`, and emits a `CopyMissing` event. Snapshot does not fill the
+  copy again automatically. To fill it again, the administrator deletes the
+  cache status object of the node. To remove a copy, change the policy or
+  the node labels.
 
 ### API
 
@@ -451,8 +450,9 @@ spec:
 An entry with only a namespace selects every `PodSnapshot` in that namespace,
 including later ones.
 
-Policies add up and never conflict. The label `kubernetes.io/hostname`
-selects one node. A policy can change after it is created.
+Policies are additive: a node holds a copy when at least one policy selects
+it. The label `kubernetes.io/hostname` selects one node. A policy can change
+after it is created.
 
 **`SnapshotNodeCache`.** This is the cache status object. Short name:
 `snapnodecache`. The coordinator creates one for each node that a policy
@@ -523,7 +523,7 @@ status:
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
 | `status.snapshots[].state` | enum | `Pending`, `Ready`, or `Failed`. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
-| `status.snapshots[].message` | string | The last failure, in words. |
+| `status.snapshots[].message` | string | A description of the last failure. |
 | `status.snapshots[].attempts` | integer | Failed attempts, 0 to 3. |
 | `status.snapshots[].lastFailureTime` | time | When the last attempt failed. |
 | `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill ends. |
@@ -683,8 +683,9 @@ for an S3 store:
   information.
 - **One status object for each copy:** It makes each object small. It also
   adds one object for each snapshot on each node. One object for each node
-  is enough up to 500 copies on a node.
+  is sufficient for up to 500 copies on a node.
 - **Hide a copy by renaming it before removal:** A restore can choose the
   copy just before the rename and then fail to open it. The agent chooses
   the restore source, and its cache controller runs the removal, in one
-  process. So it can keep the two apart without a rename.
+  process. So a restore never selects a copy that is being removed, without
+  a rename.
