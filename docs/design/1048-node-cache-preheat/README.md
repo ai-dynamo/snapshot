@@ -146,7 +146,7 @@ sequenceDiagram
 
 Later, the coordinator removes the copy from the list when the snapshot is
 deleted or when no policy selects it for the node. The cache controller then
-removes the copy. It first waits for the restores that read it.
+removes the copy, after the restores that read it end.
 
 The node cache stays optional. Without a policy, no node fills a copy, and
 restores behave as SNEP-1001 describes.
@@ -191,11 +191,11 @@ Four components change:
   the copies of its node and reports them. It runs whenever the node cache
   is enabled, and does nothing until the node cache object of its node
   lists a copy. It is separate from the controller that runs checkpoints
-  and restores. The two share the list of restores that read a copy
-  ([Removal](#removal)), and the restore path reports a copy that it does
-  not find ([Failure and Recovery](#failure-and-recovery)). It runs in the
-  agent binary and Pod, and could later run from its own image
-  ([Alternatives](#alternatives)).
+  and restores. The restore path does not choose a copy that is being
+  removed ([Removal](#removal)), and reports a copy that it does not find
+  ([Failure and Recovery](#failure-and-recovery)). The node cache
+  controller runs in the agent binary and Pod, and could later run from its
+  own image ([Alternatives](#alternatives)).
 - **PageBroker:** fills and deletes copies. Today it only reads them.
 - **Operator:** gains the coordinator, which decides which copies each node
   holds and when a node may fill.
@@ -373,27 +373,10 @@ One removal follows these steps:
 1. The cache controller sees that the status reports a copy that is no
    longer in `spec.snapshots`. From now on, the agent does not select the
    copy for a new restore. New restores read the snapshot store.
-2. The cache controller waits for the restores that already selected the
-   copy. The restore path of the agent and the cache controller share one
-   list in memory. A restore enters it in the same step that chooses the
-   copy, and leaves it when the restore ends.
-3. PageBroker deletes the directory of the copy. It refuses while one of
-   its restores has the copy open, and the cache controller tries again.
-4. The cache controller removes the copy from the status.
-
-Illustration I3 shows the decision and the steps.
-
-```mermaid
-flowchart TD
-    A{"Copy is still in<br/>spec.snapshots?"} -->|Yes, or the object cannot be read| K["Keep the copy"]
-    A -->|No| R["New restores read<br/>the snapshot store"]
-    R --> U{"A restore on the node<br/>still reads the copy?"}
-    U -->|Yes| W["Wait"]
-    W --> U
-    U -->|No| D["PageBroker deletes the copy"]
-```
-
-*I3: The removal of one copy.*
+2. The cache controller asks PageBroker to delete the directory of the
+   copy. PageBroker refuses while one of its restores has the copy open,
+   and the cache controller tries again.
+3. The cache controller removes the copy from the status.
 
 The cache controller removes a copy only when it can read the node cache
 object of its node. When it cannot, or when the object does not exist, it
@@ -417,10 +400,8 @@ times.
 
 - **Agent restart:** The cache controller asks PageBroker to delete what is
   left in `.fill/`. A fill that was running starts again, and a removal that
-  was running continues. The list of restores in [Removal](#removal) is in
-  memory only, and is empty after a restart. A restore that still reads a
-  copy is protected by PageBroker, which does not delete a copy that it has
-  open.
+  was running continues. A restore that still reads a copy is not affected,
+  because PageBroker does not delete a copy that it has open.
 - **PageBroker restart:** A fill that was running starts again, and counts
   as an attempt.
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
@@ -685,9 +666,8 @@ for an S3 store:
   to read them. The operator already watches the snapshots, so the coordinator
   does the selection once.
 - **Node cache controller in its own container, now:** It would need a new
-  image, and an API between two containers for the list of restores that
-  read a copy. One process keeps that list in memory. The controller can
-  move later, once that API exists.
+  image, and a way to tell the restore path which copies are being removed.
+  One process shares that in memory. The controller can move later.
 - **A task object for each fill and removal:** The coordinator would create
   an object for each piece of work, and the cache controller would report in
   it. This adds a third kind, and objects to create and delete for every
@@ -697,7 +677,6 @@ for an S3 store:
   adds one object for each snapshot on each node. One object for each node
   is sufficient for up to 500 copies on a node.
 - **Hide a copy by renaming it before removal:** A restore can choose the
-  copy just before the rename and then fail to open it. The agent chooses
-  the restore source, and its cache controller runs the removal, in one
-  process. So a restore never selects a copy that is being removed, without
-  a rename.
+  copy just before the rename and then fail to open it. The agent stops
+  choosing a copy that is being removed, and PageBroker does not delete a
+  copy that it has open, so no rename is needed.
