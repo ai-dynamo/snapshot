@@ -249,6 +249,7 @@ class BenchmarkTests(unittest.TestCase):
                     gc=gc,
                     traceback=traceback,
                     CONTROL_DIR=control,
+                    RESTORE_COMPLETE=control / "restore-complete",
                     MODEL="test",
                     MAX_NUM_TOKENS=1024,
                     MAX_BATCH_SIZE=1,

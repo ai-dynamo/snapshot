@@ -18,26 +18,25 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// WriteControlSentinel writes a sentinel file into the workload container's
-// snapshot-control volume at SnapshotControlMountPath/<name>, accessed through
-// the agent's /host/proc/<pid>/root view of the container's mount namespace.
+// WriteRestoreResult writes a restore result file into the workload
+// container's RestoreResultDirPath, accessed through the agent's
+// /host/proc/<pid>/root view of the container's mount namespace, and creates
+// the directory when it is missing.
 //
 // hostPID must be a PID inside the container's mount namespace (the container
-// task PID is the canonical choice). The sentinel is observed by the workload
-// via inotify on the control directory; it replaces the SIGUSR1/SIGCONT
-// agent-to-workload signals that previously required the workload to run as
-// PID 1.
+// task PID is the canonical choice). The result is observed by the restore
+// proxy via inotify on the directory.
 //
-// It writes through a handle on the control directory
-// (openContainerControlDir), with WriteFileInDir.
-func WriteControlSentinel(hostPID int, name string, contents []byte) error {
-	return writeControlSentinel(HostProcPath, hostPID, name, contents)
+// It writes through a handle on the directory (openContainerResultDir), with
+// WriteFileInDir.
+func WriteRestoreResult(hostPID int, name string, contents []byte) error {
+	return writeRestoreResult(HostProcPath, hostPID, name, contents)
 }
 
-func writeControlSentinel(procRoot string, hostPID int, name string, contents []byte) error {
-	dir, err := openContainerControlDir(procRoot, hostPID)
+func writeRestoreResult(procRoot string, hostPID int, name string, contents []byte) error {
+	dir, err := openContainerResultDir(procRoot, hostPID, true)
 	if err != nil {
-		return fmt.Errorf("control sentinel %q: %w", name, err)
+		return fmt.Errorf("restore result %q: %w", name, err)
 	}
 	defer dir.Close()
 	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
@@ -46,10 +45,13 @@ func writeControlSentinel(procRoot string, hostPID int, name string, contents []
 	})
 }
 
-// openContainerControlDir opens the snapshot-control directory of the
-// container that hostPID runs in, through procRoot/<pid>/root, resolving the
-// path inside the container's root (RESOLVE_IN_ROOT).
-func openContainerControlDir(procRoot string, hostPID int) (*os.File, error) {
+// openContainerResultDir opens RestoreResultDirPath in the container that
+// hostPID runs in, through procRoot/<pid>/root. Its parent resolves inside the
+// container's root (RESOLVE_IN_ROOT), and the directory itself is opened
+// without following a symlink, since the container can plant one there. With
+// create, it makes the directory, and its parent when the image has none.
+// Without create, a missing directory is a nil file and no error.
+func openContainerResultDir(procRoot string, hostPID int, create bool) (*os.File, error) {
 	if hostPID <= 0 {
 		return nil, fmt.Errorf("invalid host PID %d", hostPID)
 	}
@@ -59,15 +61,47 @@ func openContainerControlDir(procRoot string, hostPID int) (*os.File, error) {
 		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
 	}
 	defer unix.Close(rootFD)
-	rel := strings.TrimPrefix(podcontract.SnapshotControlMountPath, "/")
-	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+	parent, base := filepath.Split(strings.TrimPrefix(podcontract.RestoreResultDirPath, "/"))
+	parent = strings.TrimSuffix(parent, "/")
+	createdParent := false
+	if create {
+		err := unix.Mkdirat(rootFD, parent, 0o755)
+		if err != nil && !errors.Is(err, unix.EEXIST) {
+			return nil, fmt.Errorf("create /%s in container root %s: %w", parent, rootPath, err)
+		}
+		createdParent = err == nil
+	}
+	parentFD, err := unix.Openat2(rootFD, parent, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
 		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
 	})
-	if err != nil {
-		return nil, fmt.Errorf("open %s in container root %s: %w", podcontract.SnapshotControlMountPath, rootPath, err)
+	if !create && errors.Is(err, unix.ENOENT) {
+		return nil, nil
 	}
-	return os.NewFile(uintptr(fd), filepath.Join(rootPath, rel)), nil
+	if err != nil {
+		return nil, fmt.Errorf("open /%s in container root %s: %w", parent, rootPath, err)
+	}
+	defer unix.Close(parentFD)
+	// Through the handle, not the path: the container could swap the path for
+	// a link, and the umask narrowed the mode Mkdirat gave it.
+	if createdParent {
+		if err := unix.Fchmod(parentFD, 0o1777); err != nil {
+			return nil, fmt.Errorf("set the mode of /%s in container root %s: %w", parent, rootPath, err)
+		}
+	}
+	if create {
+		if err := unix.Mkdirat(parentFD, base, 0o755); err != nil && !errors.Is(err, unix.EEXIST) {
+			return nil, fmt.Errorf("create %s in container root %s: %w", podcontract.RestoreResultDirPath, rootPath, err)
+		}
+	}
+	fd, err := unix.Openat(parentFD, base, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if !create && errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open %s in container root %s: %w", podcontract.RestoreResultDirPath, rootPath, err)
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(rootPath, podcontract.RestoreResultDirPath)), nil
 }
 
 // KubeletPodsDir is kubelet's per-Pod directory, seen through the node's root
@@ -181,22 +215,25 @@ func WritePodControlSentinel(podUID, containerName, name string, contents []byte
 	})
 }
 
-// ControlSentinelExists reports whether a sentinel exists in the workload
-// container's snapshot-control volume. It returns an error when the container's
-// control mount cannot be inspected, so callers do not mistake an inaccessible
-// volume for a missing sentinel. Only a regular file counts; anything else
-// under the name is an error.
-func ControlSentinelExists(hostPID int, name string) (bool, error) {
-	return controlSentinelExists(HostProcPath, hostPID, name)
+// RestoreResultExists reports whether a restore result exists in the workload
+// container's RestoreResultDirPath. A missing directory holds no result. It
+// returns an error when the container's root cannot be inspected, so callers
+// do not mistake an inaccessible container for a missing result. Only a
+// regular file counts; anything else under the name is an error.
+func RestoreResultExists(hostPID int, name string) (bool, error) {
+	return restoreResultExists(HostProcPath, hostPID, name)
 }
 
-func controlSentinelExists(procRoot string, hostPID int, name string) (bool, error) {
+func restoreResultExists(procRoot string, hostPID int, name string) (bool, error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
-		return false, fmt.Errorf("invalid control sentinel name %q", name)
+		return false, fmt.Errorf("invalid restore result name %q", name)
 	}
-	dir, err := openContainerControlDir(procRoot, hostPID)
+	dir, err := openContainerResultDir(procRoot, hostPID, false)
 	if err != nil {
-		return false, fmt.Errorf("control sentinel %q: %w", name, err)
+		return false, fmt.Errorf("restore result %q: %w", name, err)
+	}
+	if dir == nil {
+		return false, nil
 	}
 	defer dir.Close()
 	var st unix.Stat_t
@@ -204,10 +241,10 @@ func controlSentinelExists(procRoot string, hostPID int, name string) (bool, err
 		if errors.Is(err, unix.ENOENT) {
 			return false, nil
 		}
-		return false, fmt.Errorf("stat control sentinel %s in %s: %w", name, dir.Name(), err)
+		return false, fmt.Errorf("stat restore result %s in %s: %w", name, dir.Name(), err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
-		return false, fmt.Errorf("control sentinel %s in %s is not a regular file", name, dir.Name())
+		return false, fmt.Errorf("restore result %s in %s is not a regular file", name, dir.Name())
 	}
 	return true, nil
 }

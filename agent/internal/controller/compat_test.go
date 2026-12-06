@@ -505,7 +505,7 @@ func TestRunRestoreTreatsIncompatibleAsTerminal(t *testing.T) {
 	rt := &fakeRuntime{}
 	r.controller.runtime = rt
 	sentinels := 0
-	r.controller.writeControlSentinelFn = func(int, string, []byte) error {
+	r.controller.writeRestoreResultFn = func(int, string, []byte) error {
 		sentinels++
 		return nil
 	}

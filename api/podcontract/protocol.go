@@ -111,21 +111,27 @@ const (
 	// release.
 	LegacyRestoreStandbyModeEnv = "DYN_SNAPSHOT_RESTORE_STANDBY"
 
-	// RestoreCompleteFile is written by the Snapshot agent when restore has
-	// completed and the workload may resume. Its contents are key=value lines
-	// built by FormatRestoreComplete; workloads that only gate on the file's
-	// existence may ignore them.
+	// RestoreResultDirPath is the directory, in a destination container's own
+	// root filesystem, that holds RestoreCompleteFile, RestoreFailedFile and
+	// ColdStartFile. A container that starts again gets a new root filesystem,
+	// and with it no result.
+	RestoreResultDirPath = "/tmp/snapshot-restore"
+
+	// RestoreCompleteFile is written by the Snapshot agent in
+	// RestoreResultDirPath when restore has completed and the workload may
+	// resume. Its contents are key=value lines built by FormatRestoreComplete;
+	// workloads that only gate on the file's existence may ignore them.
 	RestoreCompleteFile = "restore-complete"
 
-	// RestoreFailedFile is written by the Snapshot agent before it kills a
-	// destination container whose restore failed. The failing container never
-	// acts on it; a later container in the same Pod reads it as proof that the
-	// Pod's one restore was already used.
+	// RestoreFailedFile is written by the Snapshot agent in RestoreResultDirPath
+	// before it kills a destination container whose restore failed. The failing
+	// container never acts on it.
 	RestoreFailedFile = "restore-failed"
 
-	// ColdStartFile is an empty file the Snapshot agent writes to tell a
-	// destination container's restore proxy to give up on the restore and run
-	// the container's own command in its place (an in-place cold start).
+	// ColdStartFile is an empty file the Snapshot agent writes in
+	// RestoreResultDirPath to tell a destination container's restore proxy to
+	// give up on the restore and run the container's own command in its place
+	// (an in-place cold start).
 	ColdStartFile = "cold-start"
 
 	// RestoreCompletePIDKey names the restored process's PID, relative to the
@@ -162,9 +168,9 @@ func IsReservedControlFile(name string) bool {
 // a cold start (see ColdStartFile) the proxy has become the container's own
 // command, so its code is that command's own.
 const (
-	// RestoreNotRepeatableExitCode means this Pod's one restore is spent: the
-	// proxy found RestoreCompleteFile or RestoreFailedFile at start, left by an
-	// earlier container, or RestoreFailedFile appeared while it waited.
+	// RestoreNotRepeatableExitCode means the proxy found RestoreCompleteFile or
+	// RestoreFailedFile at start, which only a volume mounted at /tmp keeps from
+	// an earlier container, or RestoreFailedFile appeared while it waited.
 	RestoreNotRepeatableExitCode = 112
 
 	// RestoreProxyErrorExitCode means the proxy could not follow the restored

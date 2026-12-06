@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
+RESTORE_COMPLETE = Path("/tmp/snapshot-restore/restore-complete")
 
 
 def parse_args() -> argparse.Namespace:
@@ -184,12 +185,12 @@ def main() -> None:
             encoding="utf-8",
         )
 
-        while not CONTROL_DIR.joinpath("restore-complete").exists():
+        while not RESTORE_COMPLETE.exists():
             time.sleep(1)
 
         # The restore connects this process's output to the restore
         # container's log. Also record a failure in the control directory,
-        # next to the success sentinel, where tools can read it.
+        # where tools can read it.
         try:
             progress = CONTROL_DIR.joinpath("sglang-restore-progress")
             with phase("wake"):
