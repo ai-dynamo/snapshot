@@ -85,18 +85,19 @@ This proposal excludes these features:
 
 ## Proposal
 
-The proposal uses four terms:
+The proposal uses five terms:
 
 - **Node cache:** the directory on a node's local disk that holds copies, as
   SNEP-1001 defines it.
 - **Copy:** one snapshot, stored in the node cache.
 - **Fill:** the work that places one copy on one node.
 - **Policy:** an object in which an administrator names snapshots and nodes.
+- **Cache status object:** one object for each selected node. It lists the
+  copies that the node should hold, and the state of each copy.
 
 ### How It Works
 
-The following steps show one copy, from the policy to a restore. Each
-component is described in detail in [Design Details](#design-details).
+The following steps show one copy, from the policy to a restore.
 
 1. The administrator creates a policy that selects a snapshot and a group of
    nodes.
@@ -137,10 +138,7 @@ sequenceDiagram
 *I1: One copy, from the policy to `Ready`.*
 
 The administrator, the cache controller, and the coordinator do not call
-each other. They read and write the policy and the cache status objects. The
-coordinator reads the policy and writes the list of each node. The cache
-controller reads only the cache status object of its node, and writes its
-status.
+each other. They read and write the policy and the cache status objects.
 
 Later, the coordinator removes the copy from the list when the snapshot is
 deleted or when no policy selects it for the node. The cache controller then
@@ -153,16 +151,14 @@ restores behave as SNEP-1001 describes.
 
 This proposal has these limitations:
 
-- **No automatic eviction:** A fill that does not fit within the size limit
-  is refused. The administrator removes copies, by a policy change, to free
-  space.
+- **No automatic eviction:** Snapshot does not remove a copy to free space
+  for another. The administrator removes copies by a policy change.
 - **No size limit by default:** Without a size limit, fills continue until
   the disk is full, and a fill that cannot write fails
   ([Failure and Recovery](#failure-and-recovery)). The administrator sets a
   limit, or makes sure that the disk has enough space.
-- **No content check:** A fill checks that every file is present with the
-  expected size. It does not check file contents. A damaged copy can fail a
-  restore.
+- **No content check:** A fill checks file sizes, not file contents
+  ([Fill](#fill)). A damaged copy can fail a restore.
 - **Manually deleted copy:** Manually deleting a copy that a policy selects
   is not supported. Snapshot does not scan the disk, so the cache status
   lists the copy as `Ready` until a restore does not find it
@@ -172,9 +168,8 @@ This proposal has these limitations:
   existing compatibility checks refuse the restore. Select nodes by a label
   that describes the hardware.
 - **Load on the node:** A fill uses the disk, the network, and PageBroker on
-  a node that can also run restores. One fill runs on a node at a time. The
-  effect on restores is not measured yet
-  ([Graduation Criteria](#graduation-criteria)).
+  a node that can also run restores. The effect on restores is not measured
+  yet ([Graduation Criteria](#graduation-criteria)).
 
 ## Design Details
 
@@ -185,17 +180,15 @@ Pods on its own node only.
 
 Four components change:
 
-- **Node agent:** gains the node cache controller. It follows the list that
-  the coordinator writes for its node, asks PageBroker to fill and delete
-  copies, and writes the status of the cache status object of its node. It
-  runs whenever the node cache is enabled, and does nothing until the cache
-  status object of its node lists a copy. It is separate from the controller
-  that runs checkpoints and restores. The two share the list of restores
-  that read a copy ([Removal](#removal)), and the restore path reports a
-  copy that it does not find ([Failure and Recovery](#failure-and-recovery)).
-  It runs in the agent binary and Pod, and could later run from its own
-  image ([Alternatives](#alternatives)). The restore path of the agent no
-  longer selects a copy that is being removed.
+- **Node agent:** gains the node cache controller, which fills and removes
+  the copies of its node and reports them. It runs whenever the node cache
+  is enabled, and does nothing until the cache status object of its node
+  lists a copy. It is separate from the controller that runs checkpoints
+  and restores. The two share the list of restores that read a copy
+  ([Removal](#removal)), and the restore path reports a copy that it does
+  not find ([Failure and Recovery](#failure-and-recovery)). It runs in the
+  agent binary and Pod, and could later run from its own image
+  ([Alternatives](#alternatives)).
 - **PageBroker:** fills and deletes copies. Today it only reads them.
 - **Operator:** gains the coordinator, which decides which copies each node
   holds and when a node may fill.
@@ -245,11 +238,11 @@ The cache status objects are the queue. The coordinator keeps no state
 outside the API objects.
 
 1. The coordinator counts the nodes that have a source in their cache status
-   object. While the count is below the limit, it writes a source into the
-   `spec.snapshots` entry of one copy that is not `Ready` or `Failed`. It
-   chooses a node that has no source, is `Ready` in Kubernetes, and has a
-   status that is newer than five minutes. The order between waiting nodes
-   is not defined.
+   object. While the count is below the store limit ([API](#api)), it writes
+   a source into the `spec.snapshots` entry of one copy that is not `Ready`
+   or `Failed`. It chooses a node that has no source, is `Ready` in
+   Kubernetes, and has a status that is newer than five minutes. The order
+   between waiting nodes is not defined.
 2. The cache controller fills a copy when its entry has a source and the
    status does not list the copy as `Ready` or `Failed`.
 3. When the fill ends, the cache controller lists the copy as `Ready` or
@@ -257,15 +250,13 @@ outside the API objects.
 4. The coordinator removes the source. Another node can then fill.
 
 A node keeps its source while it tries a fill again, so retries are inside
-the limit. A node has at most one source, so it runs one fill at a time. The
-limit does not apply to restores that read the snapshot store.
+the store limit. A node has at most one source, so it runs one fill at a
+time. The store limit does not apply to restores that read the snapshot
+store.
 
 While a copy of its node is not `Ready` or `Failed`, the cache controller
 writes `status.updatedAt` at least once a minute. The coordinator removes
-the source of a node whose status is older than five minutes. Before the
-cache controller moves a copy into the node cache, it checks that the entry
-still has the source. If the source was removed, or the cache controller
-cannot read the object, it cancels the fill.
+the source of a node whose status is older than five minutes.
 
 The object shows where each copy is:
 
@@ -296,7 +287,9 @@ One fill follows these steps:
    fill does not grow with the size of the copy.
 5. PageBroker checks that every listed file is present with the listed size,
    and writes the data to the disk.
-6. The cache controller checks that the entry still has the source.
+6. The cache controller checks that the entry still has the source. If the
+   source was removed, or the cache controller cannot read the object, it
+   cancels the fill.
 7. PageBroker renames the directory to its path under `artifacts/`. It never
    replaces an existing copy.
 8. The cache controller lists the copy as `Ready`, with its size.
@@ -331,8 +324,7 @@ rules apply:
 - After the third failure the copy is `Failed` with the reason
   `RetriesExhausted`, and the cache controller makes no further attempt.
 - To try again, the administrator deletes the cache status object of the
-  node. The coordinator creates it again, and every count starts at zero. A
-  copy that is already on the node is listed as `Ready` without a download.
+  node. The coordinator creates it again, and every count starts at zero.
 
 ### Removal
 
@@ -370,16 +362,15 @@ flowchart TD
 *I2: The removal of one copy.*
 
 The cache controller removes a copy only when it can read the cache status
-object of its node. When it cannot, it removes nothing. The coordinator's
-rule in [Selecting Copies](#selecting-copies) keeps a list from being
-emptied when the coordinator cannot read every object.
+object of its node. When it cannot, it removes nothing. The coordinator
+follows the same principle ([Selecting Copies](#selecting-copies)).
 
 A removal has no timeout. A fill of a copy that is no longer in
 `spec.snapshots` is cancelled.
 
 To remove a copy from one node only, the administrator changes the labels of
 that node, or changes the policy, so that no policy selects the copy for
-that node. A copy that a policy still selects is not removed.
+that node.
 
 ### Failure and Recovery
 
@@ -398,22 +389,18 @@ times.
   is added or removed, waiting nodes wait, and a running fill continues.
 - **Node offline:** The coordinator removes the source of the node, as
   described in [Fill Queue](#fill-queue). The cache status object keeps its
-  last content. The coordinator deletes the object when the Node object is
-  deleted.
+  last content.
 - **Full disk:** A fill that cannot write fails and counts as an attempt.
 - **Manually deleted copy:** The copy stays listed as `Ready` until a
   restore on the node does not find it. The restore reads the snapshot
   store. The cache controller sets the copy to `Failed` with the reason
   `Missing`, and emits a `CopyMissing` event. Snapshot does not fill the
   copy again automatically. To fill it again, the administrator deletes the
-  cache status object of the node. To remove a copy, change the policy or
-  the node labels.
+  cache status object of the node.
 
 ### API
 
-The public additions are two kinds, three Helm values, permissions, and
-four events. Both kinds are in `nvidia.com/v1alpha1` and are
-cluster-scoped. Existing kinds do not change.
+Both new kinds are in `nvidia.com/v1alpha1` and are cluster-scoped.
 
 **`SnapshotCachePolicy`.** Administrators write it. Short name:
 `snapcachepolicy`. It has no status. The following policy selects every
@@ -448,15 +435,13 @@ spec:
 An entry with only a namespace selects every `PodSnapshot` in that namespace,
 including later ones.
 
-Policies are additive: a node holds a copy when at least one policy selects
-it. The label `kubernetes.io/hostname` selects one node. A policy can change
+The label `kubernetes.io/hostname` selects one node. A policy can change
 after it is created.
 
 **`SnapshotNodeCache`.** This is the cache status object. Short name:
-`snapnodecache`. The coordinator creates one for each node that a policy
-selects, with the name of the Node, and writes `spec`. The cache controller
-of the node writes `status`, through the status subresource. Administrators
-read it.
+`snapnodecache`. It has the name of its Node. The coordinator writes `spec`.
+The cache controller of the node writes `status`, through the status
+subresource. Administrators read it.
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -535,7 +520,7 @@ types use these new values:
 | Value | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `storage.nodeCache.maxSize` | quantity, such as `500Gi` | none | The size limit of the copies on each node. Without it, the size of the copies is not limited. The chart rejects a value that is not a positive quantity. |
-| `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | The number of nodes that fill from the snapshot store at the same time. |
+| `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | The store limit: the number of nodes that fill from the snapshot store at the same time. |
 | `storage.nodeCache.fillTimeout` | duration, such as `2h` | `2h` | The longest time for one fill attempt. |
 
 The values apply only when `storage.nodeCache.enabled` is `true`. The number
@@ -573,7 +558,7 @@ These security rules apply:
 - **Agent permissions:** Kubernetes permissions apply to a kind, not to one
   object. Each agent writes only the status of the cache status object of
   its own node, but its permissions cover the objects of all nodes. This
-  limit is accepted. The proposal gives an agent no new permission to read
+  limitation is accepted. The proposal gives an agent no new permission to read
   policies, `PodSnapshot` objects, or Nodes.
 - **Write access:** PageBroker has write access to the node cache on every
   node where the node cache is enabled, also on a node that no policy
@@ -604,13 +589,10 @@ Each selected node stores a full copy: a 189 GB snapshot on 50 nodes uses
 about 9.5 TB of local disk. The S3 download in the measurement reached 4 to
 6.5 GB/s. A fill to the disk is not measured yet.
 
-Each selected node has one cache status object. Its cache controller writes
-the status when a state changes, and once a minute while the node has a copy
-to fill.
-
-The coordinator is the only component that watches the policies and all
-snapshots. Each cache controller adds one watch, on the cache status object
-of its own node.
+Each selected node has one cache status object. Its cache controller watches
+only that object, and writes its status when a state changes and once a
+minute while the node has a copy to fill. The coordinator is the only
+component that watches the policies and all snapshots.
 
 ### Monitoring
 
@@ -639,7 +621,7 @@ the snapshot store: the copy is being removed.
 ### Test Plan
 
 **Unit.** Operator tests cover the selection of copies and the sources
-under the limit. Agent tests cover the fill and the removal in the node
+under the store limit. Agent tests cover the fill and the removal in the node
 cache controller, with a fake PageBroker. Chart tests cover the new values,
 the mount, and the permissions.
 
