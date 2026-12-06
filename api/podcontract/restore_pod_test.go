@@ -405,7 +405,7 @@ func TestValidateRefusesLegacyRestoreProbe(t *testing.T) {
 		t.Fatalf("Build() failed: %v", err)
 	}
 	if err := Validate(valid, restoreRequest()); err != nil {
-		t.Fatalf("Validate() rejected the startup gate on the result directory: %v", err)
+		t.Fatalf("Validate() rejected the startup gate on the sentinel directory: %v", err)
 	}
 	execProbe := func(command ...string) *corev1.Probe {
 		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: command}}}

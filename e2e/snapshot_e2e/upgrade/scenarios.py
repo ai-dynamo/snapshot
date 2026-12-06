@@ -104,12 +104,12 @@ def has_restore_proxy(agent_tag: str) -> bool:
 
 # The first release whose agent writes restore-complete in the restore
 # container's own filesystem, not on the control volume.
-RESTORE_RESULT_DIR_RELEASE = (0, 4)
+RESTORE_SENTINEL_DIR_RELEASE = (0, 4)
 
 
 def restore_done_path(agent_tag: str) -> str:
     """Where the agent at agent_tag writes restore-complete."""
-    if has_feature(agent_tag, RESTORE_RESULT_DIR_RELEASE):
+    if has_feature(agent_tag, RESTORE_SENTINEL_DIR_RELEASE):
         return workloads.RESTORE_DONE
     return workloads.LEGACY_RESTORE_DONE
 
