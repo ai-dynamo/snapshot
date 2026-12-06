@@ -19,7 +19,7 @@ import (
 
 // CheckWritePath refuses a file action that would create one of the files
 // Snapshot itself writes in the container's snapshot-control volume or in its
-// restore result directory. Any other path is the application's to choose: the
+// restore sentinel directory. Any other path is the application's to choose: the
 // action runs as the container's user, so it can only write where that user
 // could.
 //
@@ -32,7 +32,7 @@ func CheckWritePath(pod *corev1.Pod, container, filePath string) error {
 	if !podcontract.IsReservedControlFile(path.Base(filePath)) {
 		return nil
 	}
-	if path.Dir(filePath) == podcontract.RestoreResultDirPath {
+	if path.Dir(filePath) == podcontract.RestoreSentinelDirPath {
 		return fmt.Errorf("path %s is a file Snapshot writes itself; use another name", filePath)
 	}
 	for _, m := range c.VolumeMounts {

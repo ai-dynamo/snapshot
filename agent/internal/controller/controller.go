@@ -59,19 +59,19 @@ import (
 // snapshot execution for checkpoint and restore requests. Both paths are workqueue
 // driven, with typed reads/writes via an uncached controller-runtime client.
 type NodeController struct {
-	config                *types.AgentConfig
-	clientset             kubernetes.Interface
-	client                client.Client
-	dynClient             dynamic.Interface
-	runtime               snapshotruntime.Runtime
-	injector              executor.RestoreMounter
-	log                   logr.Logger
-	checkpointFn          func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
-	fetchManifestFn       func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
-	restoreFn             func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
-	writeRestoreResultFn  func(int, string, []byte) error
-	restoreResultExistsFn func(int, string) (bool, error)
-	sendSignalFn          func(logr.Logger, int, syscall.Signal, string) error
+	config                  *types.AgentConfig
+	clientset               kubernetes.Interface
+	client                  client.Client
+	dynClient               dynamic.Interface
+	runtime                 snapshotruntime.Runtime
+	injector                executor.RestoreMounter
+	log                     logr.Logger
+	checkpointFn            func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error)
+	fetchManifestFn         func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error)
+	restoreFn               func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
+	writeRestoreSentinelFn  func(int, string, []byte) error
+	restoreSentinelExistsFn func(int, string) (bool, error)
+	sendSignalFn            func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
 	// nodeCacheBasePath is where node cache copies are read. Empty when off.
@@ -301,19 +301,19 @@ func newDefaultController(
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents"},
 		),
 
-		restoreFn:             executor.Restore,
-		writeRestoreResultFn:  snapshotruntime.WriteRestoreResult,
-		restoreResultExistsFn: snapshotruntime.RestoreResultExists,
-		sendSignalFn:          snapshotruntime.SendSignalToPID,
-		hostProcPath:          snapshotruntime.HostProcPath,
-		stagingCapacityFn:     snapshotruntime.StagingCapacity,
-		minimumImageSizeFn:    snapshotruntime.MinimumImageSize,
-		reviveGPUProcessesFn:  cuda.ReviveProcessTree,
-		compareFn:             compat.Compare,
-		hookExec:              rt,
-		hookHTTP:              lifecyclehooks.NewHTTPClient(),
-		nowFn:                 time.Now,
-		postRestoreWaitFn:     waitOrDone,
+		restoreFn:               executor.Restore,
+		writeRestoreSentinelFn:  snapshotruntime.WriteRestoreSentinel,
+		restoreSentinelExistsFn: snapshotruntime.RestoreSentinelExists,
+		sendSignalFn:            snapshotruntime.SendSignalToPID,
+		hostProcPath:            snapshotruntime.HostProcPath,
+		stagingCapacityFn:       snapshotruntime.StagingCapacity,
+		minimumImageSizeFn:      snapshotruntime.MinimumImageSize,
+		reviveGPUProcessesFn:    cuda.ReviveProcessTree,
+		compareFn:               compat.Compare,
+		hookExec:                rt,
+		hookHTTP:                lifecyclehooks.NewHTTPClient(),
+		nowFn:                   time.Now,
+		postRestoreWaitFn:       waitOrDone,
 	}
 	if cfg.Storage.NodeCacheEnabled {
 		w.nodeCacheBasePath = types.NodeCacheBasePath
@@ -609,7 +609,8 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	// finishRestore's record is kept in memory, so an agent restart sends every
 	// terminal restore pod here; without keeping it again the resync reports it
 	// once per interval for as long as the pod exists.
-	w.keepRestoreRecord(pod, parseRestoreContainerIDs(pod.Annotations[podcontract.RestoreContainerIDsAnnotation]))
+	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
+	w.keepRestoreRecord(pod, record)
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
 	return w.removeRestoreFinalizerWithEvent(ctx, pod)
 }
@@ -1302,7 +1303,7 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("resolve restore container before checking completion sentinel: %w", err)
 	}
-	exists, err := op.controller.restoreResultExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	exists, err := op.controller.restoreSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
 	if err != nil {
 		return false, fmt.Errorf("check restore completion sentinel: %w", err)
 	}
@@ -1381,7 +1382,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 	// Any PID inside the container mount namespace reaches the container's
 	// own root filesystem through /host/proc/<pid>/root.
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
-	if err := w.writeRestoreResultFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
+	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
 		op.markRestoreFailed(placeholderHostPID)
 		if killErr := op.killPlaceholder(placeholderHostPID, "restore sentinel failed"); killErr != nil {
@@ -1397,7 +1398,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 // not come even when the kill does not land. It is best effort: the kill must
 // happen whether or not the marker was written.
 func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
-	if err := op.controller.writeRestoreResultFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
 		op.log.Error(err, "Failed to write restore-failed sentinel")
 	}
 }
