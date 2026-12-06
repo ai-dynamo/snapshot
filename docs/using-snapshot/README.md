@@ -83,7 +83,7 @@ cache is a plain Kubernetes volume, separate from the
 installs.
 
 The PVC requests 2 TiB with `ReadWriteMany` access from the default storage class,
-which holds all four models. Set `storageClassName` in
+which is enough for the models of all the recipes. Set `storageClassName` in
 [`model-cache-pvc.yaml`](model-cache-pvc.yaml) if the default does not support
 `ReadWriteMany`, then create it once:
 
