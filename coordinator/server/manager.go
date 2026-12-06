@@ -93,7 +93,8 @@ func (s *Server) Ensure(ctx context.Context, spec Spec) error {
 
 // EnsureEnded opens a session with only its control bucket and an outcome
 // already recorded, unless the coordinator already holds that session.
-// The same lifecycle rule applies as for [Server.Ensure].
+// An expired session opens with DeadlineExceeded. The same lifecycle rule
+// applies as for [Server.Ensure].
 func (s *Server) EnsureEnded(ctx context.Context, spec Spec, reason string) error {
 	if err := session.ValidateReason(reason); err != nil {
 		return err
@@ -121,9 +122,9 @@ func (s *Server) ensure(ctx context.Context, spec Spec, reason string) error {
 	}
 	buckets, fits := s.bucketSpecs(spec)
 	switch {
-	case reason != "":
 	case !spec.Deadline.After(s.cfg.Clock.Now()):
 		reason = session.ReasonDeadlineExceeded
+	case reason != "":
 	case !fits:
 		reason = session.ReasonRefused
 	}

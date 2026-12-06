@@ -789,6 +789,33 @@ func TestTerminalSessionsReserveOnlyControl(t *testing.T) {
 	}
 }
 
+// TestEnsureEndedAtDeadline checks the deadline wins only when creating a
+// session, and a reason already stored stays recorded.
+func TestEnsureEndedAtDeadline(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		held bool
+		want string
+	}{
+		{"new session", false, session.ReasonDeadlineExceeded},
+		{"already ended", true, session.ReasonRefused},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := testclock.Within(t)
+			spec := h.spec(1)
+			if tt.held {
+				require.NoError(t, h.srv.EnsureEnded(ctx, spec, session.ReasonRefused))
+			}
+			h.clock.SetTime(spec.Deadline)
+			require.NoError(t, h.srv.EnsureEnded(ctx, spec, session.ReasonRefused))
+			reason, ok := h.ended(spec)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, reason)
+		})
+	}
+}
+
 // TestDataReservationOverflow checks a valid one-member budget whose
 // multiplication for a larger session would overflow.
 func TestDataReservationOverflow(t *testing.T) {
