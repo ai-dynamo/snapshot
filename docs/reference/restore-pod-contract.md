@@ -200,7 +200,8 @@ mount one there.
 
 When the node refuses a restore, or the restore fails before it reaches a
 container, the agent writes `restore-failed` in each destination container that
-runs. The restore proxy then ends the container with exit code 112.
+runs. The restore proxy then ends the container with exit code 112. A container
+that starts after this has no result, so the agent restores it again.
 
 ## Cold start
 
