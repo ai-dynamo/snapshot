@@ -19,6 +19,10 @@ message S3Storage
   string addressing = 6;  // "path" or "virtual"; empty means virtual.
   bool allow_http = 7;
   bytes ca_bundle = 8;    // PEM from the store's ConfigMap. Empty: system roots.
+  // Identifies the credentials and the CA bundle of this request. The caller
+  // computes it, so PageBroker can tell clients apart without hashing. Empty
+  // when the caller sends none; PageBroker then reuses no client.
+  string settings_digest = 9;
 }
 message StorageBackend
 {

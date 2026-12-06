@@ -122,3 +122,28 @@ func TestS3ReaderRefusesAnUnknownNamespace(t *testing.T) {
 	var unavailable *UnavailableError
 	assert.ErrorAs(t, err, &unavailable)
 }
+
+func TestSettingsDigestIsTheSameForTheSameContents(t *testing.T) {
+	a := S3Access{Credentials: []byte("[default]"), CABundle: []byte("PEM")}
+	b := S3Access{Credentials: []byte("[default]"), CABundle: []byte("PEM")}
+
+	assert.Equal(t, a.SettingsDigest(), b.SettingsDigest())
+	assert.Len(t, a.SettingsDigest(), 64)
+}
+
+func TestSettingsDigestChangesWithTheCredentialsAndWithTheBundle(t *testing.T) {
+	base := S3Access{Credentials: []byte("[default]"), CABundle: []byte("PEM")}
+
+	assert.NotEqual(t, base.SettingsDigest(), S3Access{Credentials: []byte("[other]"), CABundle: []byte("PEM")}.SettingsDigest())
+	assert.NotEqual(t, base.SettingsDigest(), S3Access{Credentials: []byte("[default]"), CABundle: []byte("OTHER")}.SettingsDigest())
+	assert.NotEqual(t, base.SettingsDigest(), S3Access{CABundle: []byte("PEM")}.SettingsDigest(),
+		"a store with no Secret is not the same client as one with a Secret")
+}
+
+func TestSettingsDigestSeparatesTheTwoContents(t *testing.T) {
+	left := S3Access{Credentials: []byte("ab"), CABundle: []byte("c")}
+	right := S3Access{Credentials: []byte("a"), CABundle: []byte("bc")}
+
+	assert.NotEqual(t, left.SettingsDigest(), right.SettingsDigest(),
+		"a byte that moves from the credentials to the bundle changes the digest")
+}

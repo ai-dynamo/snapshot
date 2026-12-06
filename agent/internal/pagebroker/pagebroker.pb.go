@@ -168,17 +168,21 @@ func (x *FilesystemStorage) GetDirectory() string {
 }
 
 type S3Storage struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Endpoint      string                 `protobuf:"bytes,1,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
-	Region        string                 `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
-	Bucket        string                 `protobuf:"bytes,3,opt,name=bucket,proto3" json:"bucket,omitempty"`
-	Prefix        string                 `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`
-	Credentials   []byte                 `protobuf:"bytes,5,opt,name=credentials,proto3" json:"credentials,omitempty"` // The shared-credentials content of the store's Secret. Empty: workload identity.
-	Addressing    string                 `protobuf:"bytes,6,opt,name=addressing,proto3" json:"addressing,omitempty"`   // "path" or "virtual"; empty means virtual.
-	AllowHttp     bool                   `protobuf:"varint,7,opt,name=allow_http,json=allowHttp,proto3" json:"allow_http,omitempty"`
-	CaBundle      []byte                 `protobuf:"bytes,8,opt,name=ca_bundle,json=caBundle,proto3" json:"ca_bundle,omitempty"` // PEM from the store's ConfigMap. Empty: system roots.
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Endpoint    string                 `protobuf:"bytes,1,opt,name=endpoint,proto3" json:"endpoint,omitempty"`
+	Region      string                 `protobuf:"bytes,2,opt,name=region,proto3" json:"region,omitempty"`
+	Bucket      string                 `protobuf:"bytes,3,opt,name=bucket,proto3" json:"bucket,omitempty"`
+	Prefix      string                 `protobuf:"bytes,4,opt,name=prefix,proto3" json:"prefix,omitempty"`
+	Credentials []byte                 `protobuf:"bytes,5,opt,name=credentials,proto3" json:"credentials,omitempty"` // The shared-credentials content of the store's Secret. Empty: workload identity.
+	Addressing  string                 `protobuf:"bytes,6,opt,name=addressing,proto3" json:"addressing,omitempty"`   // "path" or "virtual"; empty means virtual.
+	AllowHttp   bool                   `protobuf:"varint,7,opt,name=allow_http,json=allowHttp,proto3" json:"allow_http,omitempty"`
+	CaBundle    []byte                 `protobuf:"bytes,8,opt,name=ca_bundle,json=caBundle,proto3" json:"ca_bundle,omitempty"` // PEM from the store's ConfigMap. Empty: system roots.
+	// Identifies the credentials and the CA bundle of this request. The caller
+	// computes it, so PageBroker can tell clients apart without hashing. Empty
+	// when the caller sends none; PageBroker then reuses no client.
+	SettingsDigest string `protobuf:"bytes,9,opt,name=settings_digest,json=settingsDigest,proto3" json:"settings_digest,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *S3Storage) Reset() {
@@ -265,6 +269,13 @@ func (x *S3Storage) GetCaBundle() []byte {
 		return x.CaBundle
 	}
 	return nil
+}
+
+func (x *S3Storage) GetSettingsDigest() string {
+	if x != nil {
+		return x.SettingsDigest
+	}
+	return ""
 }
 
 type StorageBackend struct {
@@ -2561,7 +2572,7 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x11FilesystemStorage\x12!\n" +
 	"\tdirectory\x18\x01 \x01(\tH\x00R\tdirectory\x88\x01\x01B\f\n" +
 	"\n" +
-	"_directory\"\xed\x01\n" +
+	"_directory\"\x96\x02\n" +
 	"\tS3Storage\x12\x1a\n" +
 	"\bendpoint\x18\x01 \x01(\tR\bendpoint\x12\x16\n" +
 	"\x06region\x18\x02 \x01(\tR\x06region\x12\x16\n" +
@@ -2573,7 +2584,8 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"addressing\x12\x1d\n" +
 	"\n" +
 	"allow_http\x18\a \x01(\bR\tallowHttp\x12\x1b\n" +
-	"\tca_bundle\x18\b \x01(\fR\bcaBundle\"\x9a\x01\n" +
+	"\tca_bundle\x18\b \x01(\fR\bcaBundle\x12'\n" +
+	"\x0fsettings_digest\x18\t \x01(\tR\x0esettingsDigest\"\x9a\x01\n" +
 	"\x0eStorageBackend\x12K\n" +
 	"\n" +
 	"filesystem\x18\x01 \x01(\v2).snapshot.pagebroker.v1.FilesystemStorageH\x00R\n" +

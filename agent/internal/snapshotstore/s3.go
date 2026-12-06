@@ -5,6 +5,9 @@ package snapshotstore
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -33,6 +36,22 @@ type S3Access struct {
 	// CABundle is the PEM bundle of the ConfigMap. It is empty when the store
 	// names no ConfigMap, which selects the system roots.
 	CABundle []byte
+}
+
+// SettingsDigest returns a SHA-256 digest of the credentials and the CA bundle
+// of a store. PageBroker tells its S3 clients apart by it, so two requests
+// share a client only when both contents are the same. Each part is prefixed
+// with its length, so a byte that moves from one part to the other changes the
+// digest.
+func (a S3Access) SettingsDigest() string {
+	hash := sha256.New()
+	for _, part := range [][]byte{a.Credentials, a.CABundle} {
+		var length [8]byte
+		binary.BigEndian.PutUint64(length[:], uint64(len(part)))
+		hash.Write(length[:])
+		hash.Write(part)
+	}
+	return hex.EncodeToString(hash.Sum(nil))
 }
 
 // S3Reader reads the Secret and the ConfigMap of an S3 store from the Snapshot

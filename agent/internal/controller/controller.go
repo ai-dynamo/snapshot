@@ -1022,14 +1022,15 @@ func (w *NodeController) s3Storage(spec *snapshotv1alpha1.S3StoreSpec) (*pagebro
 		}
 	}
 	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_S3{S3: &pagebroker.S3Storage{
-		Endpoint:    spec.Endpoint,
-		Region:      spec.Region,
-		Bucket:      spec.Bucket,
-		Prefix:      spec.Prefix,
-		Credentials: access.Credentials,
-		Addressing:  spec.Addressing,
-		AllowHttp:   spec.AllowHTTP,
-		CaBundle:    access.CABundle,
+		Endpoint:       spec.Endpoint,
+		Region:         spec.Region,
+		Bucket:         spec.Bucket,
+		Prefix:         spec.Prefix,
+		Credentials:    access.Credentials,
+		Addressing:     spec.Addressing,
+		AllowHttp:      spec.AllowHTTP,
+		CaBundle:       access.CABundle,
+		SettingsDigest: access.SettingsDigest(),
 	}}}, nil
 }
 

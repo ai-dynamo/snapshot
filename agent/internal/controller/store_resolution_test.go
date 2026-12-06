@@ -316,6 +316,8 @@ func TestBoundContentOnAnS3StoreSendsItsLocationAndWhatItsSecretHolds(t *testing
 	assert.True(t, s3.GetAllowHttp())
 	assert.Equal(t, []byte("[default]"), s3.GetCredentials())
 	assert.Equal(t, []byte("PEM"), s3.GetCaBundle())
+	assert.Equal(t, snapshotstore.S3Access{Credentials: []byte("[default]"), CABundle: []byte("PEM")}.SettingsDigest(),
+		s3.GetSettingsDigest())
 }
 
 func TestBoundContentOnAnS3StoreWithNoSecretSendsEmptyCredentials(t *testing.T) {
