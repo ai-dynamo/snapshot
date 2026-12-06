@@ -37,51 +37,6 @@ func TestRestoreRecordOfKeepsEachReachedDestination(t *testing.T) {
 	assert.Equal(t, map[string]string{"engine-0": "abc", "engine-1": "def"}, record)
 }
 
-func TestFormatRestoreContainerIDs(t *testing.T) {
-	tests := []struct {
-		name   string
-		record map[string]string
-		want   string
-	}{
-		{name: "no destination", record: map[string]string{}, want: ""},
-		{name: "one destination", record: map[string]string{"main": "abc"}, want: "main=abc"},
-		{
-			name:   "sorted by destination",
-			record: map[string]string{"engine-1": "def", "engine-0": "abc"},
-			want:   "engine-0=abc,engine-1=def",
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			got := formatRestoreContainerIDs(test.record)
-
-			assert.Equal(t, test.want, got)
-			assert.Equal(t, test.record, parseRestoreContainerIDs(got))
-		})
-	}
-}
-
-func TestParseRestoreContainerIDsSkipsBadEntries(t *testing.T) {
-	tests := []struct {
-		name string
-		raw  string
-		want map[string]string
-	}{
-		{name: "empty", raw: "", want: map[string]string{}},
-		{name: "spaces around pairs", raw: " engine-0=abc , engine-1=def ", want: map[string]string{"engine-0": "abc", "engine-1": "def"}},
-		{name: "no separator", raw: "main,engine-0=abc", want: map[string]string{"engine-0": "abc"}},
-		{name: "no destination", raw: "=abc,engine-0=def", want: map[string]string{"engine-0": "def"}},
-		{name: "no container", raw: "main=,engine-0=def", want: map[string]string{"engine-0": "def"}},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, parseRestoreContainerIDs(test.raw))
-		})
-	}
-}
-
 func TestRestoreRecordsTheContainerBeforeTheCondition(t *testing.T) {
 	w, pod := succeedingRestore(t)
 

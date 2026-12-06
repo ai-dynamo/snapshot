@@ -346,7 +346,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if usePageBrokerGPU {
 			// Abort may stop the placeholder before the controller can write its
 			// failure marker, so it is written first.
-			if markerErr := snapshotruntime.WriteRestoreResult(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
+			if markerErr := snapshotruntime.WriteRestoreSentinel(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
 				log.Error(markerErr, "Failed to write restore-failed sentinel")
 			}
 			terminateFailedRestore = func(stopCtx context.Context) error {

@@ -502,9 +502,9 @@ func configureCheckpoint(
 	// GNU tar already skips sockets. The pattern keeps coordinator endpoints out of
 	// the rootfs diff regardless.
 	overlay.Exclusions = append(slices.Clone(overlay.Exclusions), cuda.CuInterposeSocketPattern)
-	// A restored source holds its restore result and its postRestore file. A
-	// restore of this checkpoint would take either as its own.
-	overlay.Exclusions = append(overlay.Exclusions, podcontract.RestoreResultDirPath)
+	// A restored source holds its restore sentinels and its postRestore file.
+	// A restore of this checkpoint would take either as its own.
+	overlay.Exclusions = append(overlay.Exclusions, podcontract.RestoreSentinelDirPath)
 	if req.PostRestoreFile != "" {
 		overlay.Exclusions = append(overlay.Exclusions, req.PostRestoreFile)
 	}
