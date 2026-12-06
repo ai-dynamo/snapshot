@@ -6,10 +6,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -24,8 +27,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/operator/internal/maintenance"
 )
 
 func snapshotReconcilerScheme() *runtime.Scheme {
@@ -42,11 +48,14 @@ func makeSnapshotReconciler(s *runtime.Scheme, objs ...client.Object) *PodSnapsh
 // makeSnapshotReconcilerWithInterceptor builds a reconciler whose fake client routes calls through
 // interceptor.Funcs, letting tests inject API errors or count calls on specific code paths.
 func makeSnapshotReconcilerWithInterceptor(s *runtime.Scheme, funcs interceptor.Funcs, objs ...client.Object) *PodSnapshotReconciler {
+	testClient := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
+		WithIndex(&snapshotv1alpha1.PodSnapshot{}, podSnapshotSourcePodNameField, podSnapshotSourcePodIndexValues).
+		WithStatusSubresource(&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}).
+		WithInterceptorFuncs(funcs).Build()
 	return &PodSnapshotReconciler{
-		Client: fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
-			WithStatusSubresource(&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}).
-			WithInterceptorFuncs(funcs).Build(),
-		Recorder: record.NewFakeRecorder(10),
+		Client:             testClient,
+		NonCacheReadClient: testClient,
+		Recorder:           record.NewFakeRecorder(10),
 	}
 }
 
@@ -64,18 +73,27 @@ func makeSnapshotForReconcile() *snapshotv1alpha1.PodSnapshot {
 	}
 }
 
-// scheduledPod builds a scheduled source pod named "worker-0" on node "node-a". The checkpoint ID
-// lives on the pod label (the reconciler reads it from there); pass "" to omit the label and exercise
-// the missing-id path.
-func scheduledPod(checkpointID string) *corev1.Pod {
-	pod := &corev1.Pod{
+// scheduledPod builds a scheduled source pod named "worker-0" on node "node-a".
+func scheduledPod() *corev1.Pod {
+	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid-9")},
 		Spec:       corev1.PodSpec{NodeName: "node-a"},
 	}
-	if checkpointID != "" {
-		pod.Labels = map[string]string{snapshotv1alpha1.CheckpointIDLabel: checkpointID}
+}
+
+func pendingBoundSnapshotContent() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent) {
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
+			Source: snapshotv1alpha1.PodSnapshotContentSource{
+				PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a",
+			},
+		},
 	}
-	return pod
+	return snap, content
 }
 
 func reconcileSnapshot(t *testing.T, r *PodSnapshotReconciler, name string) ctrl.Result {
@@ -86,29 +104,56 @@ func reconcileSnapshot(t *testing.T, r *PodSnapshotReconciler, name string) ctrl
 	return res
 }
 
-func TestSnapshotReconciler_PodUnscheduledBacksOff(t *testing.T) {
+func TestSnapshotReconciler_PodUnscheduledWaitsPending(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid-9")}}
 	r := makeSnapshotReconciler(s, snap, pod)
+	key := types.NamespacedName{Namespace: "inference", Name: snap.Name}
 
-	// Unscheduled pod: return the sentinel error so controller-runtime backs off and requeues; no
-	// content is created and the snapshot is not failed.
-	_, err := r.Reconcile(context.Background(),
-		ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}})
-	require.Error(t, err)
-	assert.ErrorIs(t, err, errPodSnapshotPodUnscheduled)
+	// Unscheduled is expected pending state: no error, no requeue (the pod watch wakes it on
+	// scheduling), no content, and a visible Pending reason.
+	res := reconcileSnapshot(t, r, snap.Name)
+	assert.Zero(t, res.RequeueAfter)
 
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, updated))
+	ready := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, podSnapshotReasonSourcePodUnscheduled, ready.Reason)
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 	var contents snapshotv1alpha1.PodSnapshotContentList
 	require.NoError(t, r.List(context.Background(), &contents))
 	assert.Empty(t, contents.Items)
+
+	// Re-reconciling with nothing changed writes nothing.
+	reconcileSnapshot(t, r, snap.Name)
+	second := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, second))
+	assert.Equal(t, updated.ResourceVersion, second.ResourceVersion)
+
+	// The pod watch is the only wake-up on this path, so the scheduling update must pass the
+	// predicate and map to this snapshot; reconciling that mapped request completes binding.
+	scheduled := pod.DeepCopy()
+	scheduled.Spec.NodeName = "node-a"
+	require.NoError(t, r.Update(context.Background(), scheduled))
+	require.True(t, sourcePodCapturePredicate().Update(event.UpdateEvent{ObjectOld: pod, ObjectNew: scheduled}))
+	requests := r.sourcePodToPodSnapshots(context.Background(), scheduled)
+	require.Equal(t, []reconcile.Request{{NamespacedName: key}}, requests)
+	_, err := r.Reconcile(context.Background(), requests[0])
+	require.NoError(t, err)
+	bound := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), key, bound))
+	assert.Equal(t, "podsnapshotcontent-snap-uid", ptr.Deref(bound.Status.BoundPodSnapshotContentName, ""))
 }
 
 func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
 	snap.Spec.Source.PodRef.Containers = []string{"main"}
-	r := makeSnapshotReconciler(s, snap, scheduledPod("abc123"))
+	snap.Spec.CheckpointRetryLimit = ptr.To(int32(3))
+	r := makeSnapshotReconciler(s, snap, scheduledPod())
 
 	// Creation path records the binding and returns without a requeue; conditions are mirrored on the
 	// next (bound-path) reconcile that the content watch drives.
@@ -121,13 +166,17 @@ func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
 	assert.Equal(t, types.UID("pod-uid-9"), content.Spec.Source.PodRef.UID)
 	assert.Equal(t, "node-a", content.Spec.Source.NodeName)
 	assert.Equal(t, "node-a", content.Labels[snapshotv1alpha1.SnapshotNodeLabel])
-	assert.NotContains(t, content.Labels, snapshotv1alpha1.CheckpointIDLabel)
-	assert.NotContains(t, content.Annotations, snapshotv1alpha1.CheckpointArtifactVersionAnnotation)
-	assert.Empty(t, content.Finalizers)
+	assert.Empty(t, content.Annotations)
+	assert.Equal(t, []string{maintenance.PodSnapshotContentArtifactCleanupFinalizer}, content.Finalizers)
 	assert.Equal(t, "inference", content.Spec.PodSnapshotRef.Namespace)
 	assert.Equal(t, snap.Name, content.Spec.PodSnapshotRef.Name)
 	assert.Equal(t, []string{"main"}, content.Spec.Source.PodRef.Containers,
 		"target containers propagate from PodSnapshot to PodSnapshotContent")
+	// Saved on the work order so the agent acts on what the request asked for
+	// without reading the request, which it has no cached client for.
+	require.NotNil(t, content.Spec.CheckpointRetryLimit,
+		"the request's retry limit propagates to PodSnapshotContent")
+	assert.Equal(t, int32(3), *content.Spec.CheckpointRetryLimit)
 
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
@@ -139,37 +188,109 @@ func TestSnapshotReconciler_BuildsWorkOrderAndBinds(t *testing.T) {
 	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 }
 
+func TestSnapshotReconciler_TestFailureWaitsForTargetReady(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Spec.Source.PodRef.Containers = []string{"main"}
+	pod := scheduledPod()
+	pod.Annotations = map[string]string{"snapshot-e2e.nvidia.com/fail-capture": "true"}
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "main"}}
+	r := makeSnapshotReconciler(s, snap, pod)
+	r.TestFailureAnnotation = "snapshot-e2e.nvidia.com/fail-capture"
+
+	res := reconcileSnapshot(t, r, snap.Name)
+	assert.Equal(t, testCaptureFailureReadyRequeue, res.RequeueAfter)
+
+	var contents snapshotv1alpha1.PodSnapshotContentList
+	require.NoError(t, r.List(context.Background(), &contents))
+	assert.Empty(t, contents.Items)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+
+	storedPod := &corev1.Pod{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(pod), storedPod))
+	storedPod.Status.ContainerStatuses[0].Ready = true
+	require.NoError(t, r.Status().Update(context.Background(), storedPod))
+
+	reconcileSnapshot(t, r, snap.Name)
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, metav1.ConditionTrue, failed.Status)
+	assert.Equal(t, "TestCaptureFailure", failed.Reason)
+}
+
 func TestSnapshotReconciler_BuildPodSnapshotContentCopiesContainersVerbatim(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	r := makeSnapshotReconciler(s)
 	snap := makeSnapshotForReconcile()
 	snap.Spec.Source.PodRef.Containers = []string{"engine-0"}
-	pod := scheduledPod("abc123")
+	pod := scheduledPod()
 
 	content := r.buildPodSnapshotContent(snap, "content-x", pod)
 	assert.Equal(t, []string{"engine-0"}, content.Spec.Source.PodRef.Containers,
 		"containers are copied verbatim, never defaulted to main")
 }
 
-func TestSnapshotReconciler_StalePodReferenceFails(t *testing.T) {
+func TestSnapshotReconciler_BuildPodSnapshotContentBindsTheConfiguredStore(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
-	// The PodSnapshot pins a source pod UID that does not match the live pod (pod-uid-9):
-	// a same-named recreation must not be captured as the wrong workload.
-	snap.Spec.Source.PodRef.UID = types.UID("old-pod-uid")
-	r := makeSnapshotReconciler(s, snap, scheduledPod("abc123"))
+	pod := scheduledPod()
+
+	legacy := makeSnapshotReconciler(s).buildPodSnapshotContent(snap, "content-x", pod)
+	assert.Nil(t, legacy.Spec.Storage, "no configured store keeps producing legacy content")
+
+	bound := makeSnapshotReconciler(s)
+	bound.StoreID = "store-v1-" + strings.Repeat("a", 64)
+	content := bound.buildPodSnapshotContent(snap, "content-x", pod)
+	require.NotNil(t, content.Spec.Storage)
+	assert.Equal(t, bound.StoreID, content.Spec.Storage.StoreID)
+}
+
+func TestSnapshotReconciler_CreatedContentCarriesTheStoreBinding(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	r := makeSnapshotReconciler(s, snap, scheduledPod())
+	r.StoreID = "store-v1-" + strings.Repeat("b", 64)
 
 	reconcileSnapshot(t, r, snap.Name)
 
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
-	cond := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	require.NotNil(t, cond)
-	assert.Equal(t, "StalePodReference", cond.Reason)
+	require.NotNil(t, updated.Status.BoundPodSnapshotContentName)
+	content := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Name: *updated.Status.BoundPodSnapshotContentName}, content))
+	require.NotNil(t, content.Spec.Storage)
+	assert.Equal(t, r.StoreID, content.Spec.Storage.StoreID)
+}
 
-	var contents snapshotv1alpha1.PodSnapshotContentList
-	require.NoError(t, r.List(context.Background(), &contents))
-	assert.Empty(t, contents.Items)
+func TestSnapshotReconciler_StalePodReferenceFails(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	// The PodSnapshot pins a source pod UID that does not match the live pod (pod-uid-9): a same-named
+	// recreation must not be captured as the wrong workload, whether or not it has been scheduled yet.
+	for name, nodeName := range map[string]string{"scheduled": "node-a", "unscheduled": ""} {
+		t.Run(name, func(t *testing.T) {
+			snap := makeSnapshotForReconcile()
+			snap.Spec.Source.PodRef.UID = types.UID("old-pod-uid")
+			pod := scheduledPod()
+			pod.Spec.NodeName = nodeName
+			r := makeSnapshotReconciler(s, snap, pod)
+
+			reconcileSnapshot(t, r, snap.Name)
+
+			updated := &snapshotv1alpha1.PodSnapshot{}
+			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
+			cond := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, cond)
+			assert.Equal(t, "StalePodReference", cond.Reason)
+
+			var contents snapshotv1alpha1.PodSnapshotContentList
+			require.NoError(t, r.List(context.Background(), &contents))
+			assert.Empty(t, contents.Items)
+		})
+	}
 }
 
 func TestSnapshotReconciler_MissingSourcePodFails(t *testing.T) {
@@ -189,6 +310,18 @@ func TestSnapshotReconciler_MissingSourcePodFails(t *testing.T) {
 	assert.Equal(t, metav1.ConditionTrue, failed.Status)
 	assert.Equal(t, "SourcePodNotFound", failed.Reason)
 	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+}
+
+func TestSnapshotReconciler_UnboundCacheMissWithScheduledSource(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	r := makeSnapshotReconciler(s, snap)
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(scheduledPod()).Build()
+
+	reconcileSnapshot(t, r, snap.Name)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(snap), snap))
+	assert.False(t, snapshotv1alpha1.IsPodSnapshotFailed(snap))
+	assert.Equal(t, podSnapshotContentName(snap), ptr.Deref(snap.Status.BoundPodSnapshotContentName, ""))
 }
 
 func TestSnapshotReconciler_ReadySnapReMirrorsViaBoundContent(t *testing.T) {
@@ -234,7 +367,7 @@ func TestSnapshotReconciler_ReadySnapRevertsToPendingWhenContentPending(t *testi
 			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
 		},
 	}
-	r := makeSnapshotReconciler(s, snap, content)
+	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
 
 	reconcileSnapshot(t, r, snap.Name)
 
@@ -250,7 +383,7 @@ func TestSnapshotReconciler_AlreadyFailedShortCircuits(t *testing.T) {
 	meta.SetStatusCondition(&snap.Status.Conditions, metav1.Condition{
 		Type: snapshotv1alpha1.PodSnapshotConditionFailed, Status: metav1.ConditionTrue, Reason: "SourcePodNotFound", Message: "gone"})
 	// Failed is terminal & sticky: even with a (now) live pod present, it never becomes Ready.
-	r := makeSnapshotReconciler(s, snap, scheduledPod("abc123"))
+	r := makeSnapshotReconciler(s, snap, scheduledPod())
 
 	reconcileSnapshot(t, r, snap.Name)
 
@@ -281,26 +414,237 @@ func TestSnapshotReconciler_BoundContentMissingRequeuesError(t *testing.T) {
 
 func TestSnapshotReconciler_BoundContentPendingNoRequeue(t *testing.T) {
 	s := snapshotReconcilerScheme()
-	snap := makeSnapshotForReconcile()
-	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	snap, content := pendingBoundSnapshotContent()
 	// Bound content exists but the agent hasn't written a result yet (no conditions): the dominant
-	// live steady-state. Mirror Pending, no requeue, no pod resolved.
-	content := &snapshotv1alpha1.PodSnapshotContent{
-		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
-		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: "snap-uid"},
-			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
+	// live steady-state. A live cached source keeps the capture Pending without an API-server read.
+	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
+	apiReads := 0
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			apiReads++
+			return errors.New("unexpected API-reader call")
 		},
-	}
-	r := makeSnapshotReconciler(s, snap, content) // no source pod
+	}).Build()
 
 	res := reconcileSnapshot(t, r, snap.Name)
 	assert.Zero(t, res.RequeueAfter)
+	assert.Zero(t, apiReads)
 
 	updated := &snapshotv1alpha1.PodSnapshot{}
 	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
 	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestSnapshotReconciler_SourceCompletesWithoutCaptureResult(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, content := pendingBoundSnapshotContent()
+	pod := scheduledPod()
+	pod.Status.Phase = corev1.PodSucceeded
+	r := makeSnapshotReconciler(s, snap, content, pod)
+
+	res := reconcileSnapshot(t, r, snap.Name)
+	assert.Zero(t, res.RequeueAfter)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, metav1.ConditionTrue, failed.Status)
+	assert.Equal(t, snapshotv1alpha1.ReasonSourceCompletedWithoutCapture, failed.Reason)
+	assert.Contains(t, failed.Message, "completed before")
+	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+}
+
+func TestSnapshotReconciler_FailedSourcePodWaitsForCaptureResultWithinGrace(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, content := pendingBoundSnapshotContent()
+	pod := scheduledPod()
+	pod.Status.Phase = corev1.PodFailed
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "main",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 137, FinishedAt: metav1.Now(),
+		}},
+	}}
+	r := makeSnapshotReconciler(s, snap, content, pod)
+
+	// The checkpoint terminates the source process before the agent writes
+	// content Ready, so a freshly failed pod with a pending capture must wait
+	// out the grace window instead of racing the agent's Ready write.
+	res := reconcileSnapshot(t, r, snap.Name)
+	assert.Greater(t, res.RequeueAfter, time.Duration(0))
+	assert.LessOrEqual(t, res.RequeueAfter, sourcePodTerminalGrace)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+
+	// The agent then publishes the committed artifact: the capture becomes
+	// Ready even though the source pod stays Failed.
+	storedContent := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(content), storedContent))
+	meta.SetStatusCondition(&storedContent.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Captured", Message: "done"})
+	require.NoError(t, r.Status().Update(context.Background(), storedContent))
+
+	reconcileSnapshot(t, r, snap.Name)
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestSnapshotReconciler_FailedSourcePodFailsCaptureAfterGraceExpires(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, content := pendingBoundSnapshotContent()
+	pod := scheduledPod()
+	pod.Status.Phase = corev1.PodFailed
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name: "main",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+			ExitCode: 137, FinishedAt: metav1.NewTime(time.Now().Add(-sourcePodTerminalGrace - time.Minute)),
+		}},
+	}}
+	r := makeSnapshotReconciler(s, snap, content, pod)
+
+	res := reconcileSnapshot(t, r, snap.Name)
+	assert.Zero(t, res.RequeueAfter)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed, "an agent that never publishes a result must not hold the capture pending forever")
+	assert.Equal(t, podSnapshotReasonSourcePodGone, failed.Reason)
+}
+
+func TestSnapshotReconciler_FailedSourcePodWithoutTerminalTimeFailsImmediately(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, content := pendingBoundSnapshotContent()
+	pod := scheduledPod()
+	pod.Status.Phase = corev1.PodFailed // no container statuses, no deletion stamp
+
+	r := makeSnapshotReconciler(s, snap, content, pod)
+	res := reconcileSnapshot(t, r, snap.Name)
+	assert.Zero(t, res.RequeueAfter, "an unknown terminal time must not requeue on a clock that can never expire")
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, podSnapshotReasonSourcePodGone, failed.Reason)
+}
+
+func TestSnapshotReconciler_PendingContentWithMissingSourceFails(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, content := pendingBoundSnapshotContent()
+	r := makeSnapshotReconciler(s, snap, content)
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "SourcePodNotFound", failed.Reason)
+}
+
+func TestSnapshotReconciler_CachedSourceMissingAuthoritativeSourceLiveRemainsPending(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, content := pendingBoundSnapshotContent()
+	r := makeSnapshotReconciler(s, snap, content) // source pod is absent from the cache
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(content, scheduledPod()).Build()
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+}
+
+func TestSnapshotReconciler_AuthoritativeReadyWinsSourceTerminalRace(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, pendingContent := pendingBoundSnapshotContent()
+	readyContent := pendingContent.DeepCopy()
+	meta.SetStatusCondition(&readyContent.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue,
+		Reason: "Captured", Message: "checkpoint is durable",
+	})
+	pod := scheduledPod()
+	pod.Status.Phase = corev1.PodSucceeded
+	r := makeSnapshotReconciler(s, snap, pendingContent, pod)
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(readyContent, pod).Build()
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	ready := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionTrue, ready.Status)
+	assert.Equal(t, "Captured", ready.Reason)
+	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestSnapshotReconciler_TerminalPodReadBeforeContentReadKeepsRacedCapture(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap, pendingContent := pendingBoundSnapshotContent()
+	pod := scheduledPod()
+	pod.Status.Phase = corev1.PodSucceeded
+	r := makeSnapshotReconciler(s, snap, pendingContent, pod)
+
+	// The agent commits content Ready between the two authoritative reads. Ready is
+	// persisted before the source process is released, so a pod observed terminal
+	// guarantees the Ready write is already visible — but only when the pod is read
+	// first. This interceptor makes Ready visible only after the pod read; reading
+	// the content first would see a pending capture and fail it as abandoned.
+	podObserved := false
+	authoritative := fake.NewClientBuilder().WithScheme(s).WithObjects(pendingContent, pod).Build()
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := authoritative.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			switch typed := obj.(type) {
+			case *corev1.Pod:
+				podObserved = true
+			case *snapshotv1alpha1.PodSnapshotContent:
+				if podObserved {
+					meta.SetStatusCondition(&typed.Status.Conditions, metav1.Condition{
+						Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue,
+						Reason: "Captured", Message: "checkpoint is durable",
+					})
+				}
+			}
+			return nil
+		},
+	}).Build()
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(snap), updated))
+	assert.True(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady),
+		"a capture committed between the authoritative reads must be propagated, not failed as abandoned")
+	assert.False(t, meta.IsStatusConditionTrue(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestSourcePodToPodSnapshotsUsesNamespaceAndSourceIndex(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	matching := makeSnapshotForReconcile()
+	otherSource := makeSnapshotForReconcile()
+	otherSource.Name = "other-source"
+	otherSource.UID = "other-source-uid"
+	otherSource.Spec.Source.PodRef.Name = "worker-1"
+	otherNamespace := makeSnapshotForReconcile()
+	otherNamespace.Namespace = "other"
+	otherNamespace.UID = "other-namespace-uid"
+	r := makeSnapshotReconciler(s, matching, otherSource, otherNamespace)
+
+	requests := r.sourcePodToPodSnapshots(context.Background(), scheduledPod())
+	require.Len(t, requests, 1)
+	assert.Equal(t, client.ObjectKeyFromObject(matching), requests[0].NamespacedName)
+	assert.Empty(t, r.sourcePodToPodSnapshots(context.Background(), &snapshotv1alpha1.PodSnapshot{}))
 }
 
 func TestSnapshotReconciler_ContentConflictFails(t *testing.T) {
@@ -315,7 +659,7 @@ func TestSnapshotReconciler_ContentConflictFails(t *testing.T) {
 			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: "pod-uid-9"}, NodeName: "node-a"},
 		},
 	}
-	r := makeSnapshotReconciler(s, snap, content, scheduledPod("abc123"))
+	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
 
 	reconcileSnapshot(t, r, snap.Name)
 
@@ -342,7 +686,7 @@ func TestSnapshotReconciler_AdoptsExistingContentAndMirrors(t *testing.T) {
 			Conditions: []metav1.Condition{{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "Agent", Message: "done"}},
 		},
 	}
-	r := makeSnapshotReconciler(s, snap, content, scheduledPod("abc123"))
+	r := makeSnapshotReconciler(s, snap, content, scheduledPod())
 
 	// First pass: adopt and bind, no mirroring yet (no ContentConflict).
 	reconcileSnapshot(t, r, snap.Name)
@@ -410,12 +754,11 @@ func TestSnapshotReconciler_MirrorsReadyAndFailed(t *testing.T) {
 	}
 }
 
-func TestSnapshotReconciler_ProceedsWithoutCheckpointIDLabel(t *testing.T) {
+func TestSnapshotReconciler_ProceedsWithoutCaptureAnnotations(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
-	// The source pod carries no checkpoint-id label: the content is named from the PodSnapshot
-	// UID, not the ID, so reconcile proceeds and binds rather than failing.
-	r := makeSnapshotReconciler(s, snap, scheduledPod(""))
+	// Capture identity and target selection come entirely from the snapshot API.
+	r := makeSnapshotReconciler(s, snap, scheduledPod())
 
 	reconcileSnapshot(t, r, snap.Name)
 
@@ -516,7 +859,7 @@ func TestSnapshotReconciler_EnsureFinalizerAddsThenProceeds(t *testing.T) {
 			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}},
 		},
 	}
-	r := makeSnapshotReconciler(s, snap, scheduledPod("abc123"))
+	r := makeSnapshotReconciler(s, snap, scheduledPod())
 
 	res := reconcileSnapshot(t, r, snap.Name)
 	assert.Zero(t, res.RequeueAfter)
@@ -583,6 +926,28 @@ func TestSnapshotReconciler_BoundContentConflictFails(t *testing.T) {
 	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, failed)
 	assert.Equal(t, "ContentConflict", failed.Reason)
+}
+
+func TestSnapshotReconciler_BoundContentMissingBacklinkUIDFails(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Status.BoundPodSnapshotContentName = ptr.To("podsnapshotcontent-snap-uid")
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshotcontent-snap-uid"},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: snap.Namespace, Name: snap.Name},
+		},
+	}
+	r := makeSnapshotReconciler(s, snap, content)
+
+	reconcileSnapshot(t, r, snap.Name)
+
+	updated := &snapshotv1alpha1.PodSnapshot{}
+	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: snap.Namespace, Name: snap.Name}, updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, "ContentConflict", failed.Reason)
+	assert.Contains(t, failed.Message, `uid ""`)
 }
 
 func TestSnapshotReconciler_PropagateStatusIsIdempotent(t *testing.T) {
@@ -654,7 +1019,7 @@ func TestSnapshotReconciler_SourcePodGetErrorRequeues(t *testing.T) {
 		}
 		return c.Get(ctx, key, obj, opts...)
 	}}
-	r := makeSnapshotReconcilerWithInterceptor(s, funcs, snap, scheduledPod("abc123"))
+	r := makeSnapshotReconcilerWithInterceptor(s, funcs, snap, scheduledPod())
 
 	_, err := r.Reconcile(context.Background(),
 		ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}})
@@ -668,6 +1033,7 @@ func TestSnapshotReconciler_SourcePodGetErrorRequeues(t *testing.T) {
 func TestSnapshotReconciler_ContentCreateErrorEmitsEventAndRequeues(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()
+	key := client.ObjectKeyFromObject(snap)
 	// A non-AlreadyExists Create error must requeue (returned error), record a warning event, and not
 	// fail the snapshot terminally.
 	funcs := interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
@@ -676,14 +1042,18 @@ func TestSnapshotReconciler_ContentCreateErrorEmitsEventAndRequeues(t *testing.T
 		}
 		return c.Create(ctx, obj, opts...)
 	}}
-	r := makeSnapshotReconcilerWithInterceptor(s, funcs, snap, scheduledPod("abc123"))
+	pod := scheduledPod()
+	pod.Spec.NodeName = ""
+	r := makeSnapshotReconcilerWithInterceptor(s, funcs, snap, pod)
+	reconcileSnapshot(t, r, snap.Name)
 
-	_, err := r.Reconcile(context.Background(),
-		ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: snap.Name}})
-	require.Error(t, err)
+	pod.Spec.NodeName = "node-a"
+	require.NoError(t, r.Update(t.Context(), pod))
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.ErrorContains(t, err, "apiserver rejected create")
 
 	updated := &snapshotv1alpha1.PodSnapshot{}
-	require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
+	require.NoError(t, r.Get(t.Context(), key, updated))
 	assert.Nil(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 
 	recorder := r.Recorder.(*record.FakeRecorder)
@@ -693,6 +1063,21 @@ func TestSnapshotReconciler_ContentCreateErrorEmitsEventAndRequeues(t *testing.T
 	default:
 		t.Fatal("expected a SnapshotContentCreateFailed warning event")
 	}
+
+	require.NoError(t, r.Delete(t.Context(), pod))
+	reconcileSnapshot(t, r, snap.Name)
+	require.NoError(t, r.Get(t.Context(), key, updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	const missing = `source pod "worker-0" no longer exists`
+	assert.Equal(t, missing, failed.Message)
+
+	job := &batchv1.Job{}
+	setJobFailureCondition(job, batchv1.JobFailed, batchv1.JobReasonDeadlineExceeded, "deadline expired")
+	failure := snapshotJobTerminalFailure(job, updated)
+	require.NotNil(t, failure)
+	assert.Equal(t, snapshotv1alpha1.ReasonDeadlineExceeded, failure.reason)
+	assert.EqualError(t, failure.cause, missing+": source Job exceeded activeDeadlineSeconds: deadline expired")
 }
 
 func TestSnapshotReconciler_CascadeDeleteRequeuesUntilContentGone(t *testing.T) {
@@ -742,5 +1127,27 @@ func TestSnapshotReconciler_CascadeDeleteRequeuesUntilContentGone(t *testing.T) 
 		assert.False(t, controllerutil.ContainsFinalizer(gone, podSnapshotFinalizer))
 	} else {
 		assert.True(t, apierrors.IsNotFound(err))
+	}
+}
+
+func TestSnapshotReconcilerBuildContentCopiesPodGroup(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		membership *snapshotv1alpha1.PodGroupSnapshotMembership
+	}{
+		{name: "standalone"},
+		{name: "member", membership: &snapshotv1alpha1.PodGroupSnapshotMembership{ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "group", UID: "group-uid"}, MemberID: "worker-0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := makeSnapshotForReconcile()
+			snap.Spec.PodGroup = tc.membership
+			r := makeSnapshotReconciler(snapshotReconcilerScheme())
+			content := r.buildPodSnapshotContent(snap, "content", scheduledPod())
+			assert.Equal(t, tc.membership, content.Spec.PodGroup)
+			if tc.membership != nil {
+				content.Spec.PodGroup.MemberID = "other"
+				assert.Equal(t, "worker-0", tc.membership.MemberID)
+			}
+		})
 	}
 }

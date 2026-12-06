@@ -1,0 +1,468 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: PageBroker sidecar
+templates:
+  - templates/daemonset.yaml
+tests:
+  - it: runs the PageBroker sidecar next to the agent at the agent's tag
+    template: templates/daemonset.yaml
+    set:
+      image.agent.tag: v1.2.3
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].name
+          value: agent
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/ai-dynamo/snapshot/agent:v1.2.3
+      - equal:
+          path: spec.template.spec.containers[1].name
+          value: pagebroker
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: ghcr.io/ai-dynamo/snapshot/pagebroker:v1.2.3
+      - notExists:
+          path: spec.template.spec.containers[1].command
+
+  - it: keeps the agent as the default container for exec and logs
+    template: templates/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["kubectl.kubernetes.io/default-container"]
+          value: agent
+
+  - it: does not let podAnnotations redirect the default container
+    template: templates/daemonset.yaml
+    set:
+      daemonset.podAnnotations:
+        kubectl.kubernetes.io/default-container: pagebroker
+        example.com/team: platform
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["kubectl.kubernetes.io/default-container"]
+          value: agent
+      - equal:
+          path: spec.template.metadata.annotations["example.com/team"]
+          value: platform
+
+  - it: does not let podAnnotations override the rollout checksum
+    template: templates/daemonset.yaml
+    set:
+      daemonset.podAnnotations:
+        checksum/config: hijacked
+        example.com/team: platform
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/config"]
+          value: hijacked
+      - equal:
+          path: spec.template.metadata.annotations["example.com/team"]
+          value: platform
+
+  - it: keeps the default container alongside the OpenShift SCC pin
+    template: templates/daemonset.yaml
+    set:
+      openshift.enabled: true
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["kubectl.kubernetes.io/default-container"]
+          value: agent
+      - equal:
+          path: spec.template.metadata.annotations["openshift.io/required-scc"]
+          value: privileged
+
+  - it: keeps default daemon arguments compatible with the filesystem broker
+    template: templates/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].args
+          value:
+            - /pagebroker/control/pagebroker.sock
+            - /pagebroker/staging
+            - /checkpoints
+            - --max-concurrent-requests
+            - "16"
+            - --custom-storage-staging-bytes-per-gpu
+            - "4294967296"
+
+  - it: passes store identity when the artifact backend is explicitly enabled
+    template: templates/daemonset.yaml
+    set:
+      pageBroker.artifactAddressing: true
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].args
+          value:
+            - /pagebroker/control/pagebroker.sock
+            - /pagebroker/staging
+            - /checkpoints
+            - --max-concurrent-requests
+            - "16"
+            - --custom-storage-staging-bytes-per-gpu
+            - "4294967296"
+            - --storage-config
+            - /etc/snapshot/storage.yaml
+
+  - it: mounts the checkpoint PVC in both containers at the same path
+    template: templates/daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: checkpoints
+            mountPath: /checkpoints
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: checkpoints
+            mountPath: /checkpoints
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: checkpoints
+            persistentVolumeClaim:
+              claimName: snapshot-pvc
+
+  - it: shares one memory-backed volume between the agent and the sidecar, capped below the agent memory limit by default
+    template: templates/daemonset.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content:
+            name: pagebroker
+            mountPath: /pagebroker
+      - contains:
+          path: spec.template.spec.containers[1].volumeMounts
+          content:
+            name: pagebroker
+            mountPath: /pagebroker
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: pagebroker
+            emptyDir:
+              medium: Memory
+              sizeLimit: "56Gi"
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 64Gi
+
+  - it: honours a pageBroker.staging.sizeLimit override that keeps the headroom
+    template: templates/daemonset.yaml
+    set:
+      pageBroker.staging.sizeLimit: 128Gi
+      daemonset.resources.limits.memory: 160Gi
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: pagebroker
+            emptyDir:
+              medium: Memory
+              sizeLimit: "128Gi"
+
+  - it: falls back to the chart default when reused values carry no pageBroker.staging map
+    template: templates/daemonset.yaml
+    set:
+      pageBroker.staging: null
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: pagebroker
+            emptyDir:
+              medium: Memory
+              sizeLimit: "56Gi"
+
+  - it: reserves resources for the GPU engine and staging
+    template: templates/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].resources.requests
+          value:
+            cpu: 8
+            memory: 32Gi
+
+  - it: follows image.pageBroker overrides
+    template: templates/daemonset.yaml
+    set:
+      image.agent.tag: v1.2.3
+      image.pageBroker.repository: registry.internal/snapshot/pagebroker
+      image.pageBroker.pullPolicy: IfNotPresent
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[1].image
+          value: registry.internal/snapshot/pagebroker:v1.2.3
+      - equal:
+          path: spec.template.spec.containers[1].imagePullPolicy
+          value: IfNotPresent
+
+  - it: rejects a separate PageBroker tag instead of silently ignoring it
+    set:
+      image.pageBroker.tag: candidate
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorMessage: "image.pageBroker.tag is unsupported: set image.agent.tag to select matching agent and PageBroker images"
+
+  # Helm drops an unknown value silently, so without these an upgrade from
+  # v0.3.0 would replace a tuned staging budget with the default.
+  - it: refuses the removed transferBufferCount
+    set:
+      pageBroker.transferBufferCount: 8
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageBroker.transferBufferCount was removed: set pageBroker.stagingBytesPerGPU"
+
+  - it: refuses the removed transferChunkBytes
+    set:
+      pageBroker.transferChunkBytes: 268435456
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageBroker.transferChunkBytes was removed: set pageBroker.stagingBytesPerGPU"
+
+  - it: refuses the removed maxPinnedBytes
+    set:
+      pageBroker.maxPinnedBytes: 0
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageBroker.maxPinnedBytes was removed: set pageBroker.stagingBytesPerGPU"
+
+
+  - it: embeds GPU execution in the default PageBroker sidecar
+    template: templates/daemonset.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 2
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].name
+          value: pagebroker
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].securityContext.privileged
+          value: true
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].securityContext.runAsUser
+          value: 0
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: NVIDIA_VISIBLE_DEVICES
+            value: all
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: NVIDIA_DRIVER_CAPABILITIES
+            value: compute,utility
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          value:
+            - /pagebroker/control/pagebroker.sock
+            - /pagebroker/staging
+            - /checkpoints
+            - --max-concurrent-requests
+            - "16"
+            - --custom-storage-staging-bytes-per-gpu
+            - "4294967296"
+
+
+  - it: applies the configured pinned-memory budget to the owning process
+    set:
+      pageBroker.stagingBytesPerGPU: 268435456
+    template: templates/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args[6]
+          value: "268435456"
+
+
+  - it: defaults the sidecar tag to the chart appVersion like the agent
+    chart:
+      appVersion: v9.8.7
+    template: templates/daemonset.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].image
+          value: ghcr.io/ai-dynamo/snapshot/pagebroker:v9.8.7
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "agent")].image
+          value: ghcr.io/ai-dynamo/snapshot/agent:v9.8.7
+
+
+  - it: rejects a nonnumeric staging budget
+    set:
+      pageBroker.stagingBytesPerGPU: "abc"
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a string staging budget with a fraction
+    set:
+      pageBroker.stagingBytesPerGPU: "1.5"
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a fractional staging budget
+    set:
+      pageBroker.stagingBytesPerGPU: 1.5
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a zero staging budget
+    set:
+      pageBroker.stagingBytesPerGPU: 0
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a negative staging budget
+    set:
+      pageBroker.stagingBytesPerGPU: -134217728
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a staging budget that is not a whole number of slots
+    set:
+      pageBroker.stagingBytesPerGPU: 134217729
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a staging budget above the integer range
+    set:
+      pageBroker.stagingBytesPerGPU: 1e20
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "stagingBytesPerGPU"
+
+
+  - it: rejects a zero control request limit
+    set:
+      pageBroker.maxConcurrentRequests: 0
+    template: templates/daemonset.yaml
+    asserts:
+      - failedTemplate:
+          errorPattern: "maxConcurrentRequests"
+
+  - it: points PageBroker at its own S3 configuration and drops the PVC mount
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --storage-config
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: pagebroker-s3-config
+            mountPath: /etc/snapshot-s3
+            readOnly: true
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: checkpoints
+            mountPath: /checkpoints
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: pagebroker-s3-config
+            configMap:
+              name: RELEASE-NAME-snapshot-pagebroker-storage-config
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: checkpoints
+            persistentVolumeClaim:
+              claimName: snapshot-pvc
+
+  - it: passes --storage-config exactly once when binding new S3 content requires artifactAddressing
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+      pageBroker.artifactAddressing: true
+    asserts:
+      # Not a corner case: configmap.yaml requires artifactAddressing=true
+      # whenever bindNewContents is set, so this is the combination binding
+      # new S3 content actually uses.
+      - equal:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          value:
+            - /pagebroker/control/pagebroker.sock
+            - /pagebroker/staging
+            - /var/snapshot/pagebroker-unused-storage-root
+            - --max-concurrent-requests
+            - "16"
+            - --custom-storage-staging-bytes-per-gpu
+            - "4294967296"
+            - --storage-config
+            - /etc/snapshot-s3/pagebroker-s3-config.json
+
+  - it: mounts the shared S3 credentials file into the PageBroker container only
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+      storage.s3.credentialsSecretRef: snapshot-s3-credentials
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "agent")].env
+          content:
+            name: AWS_SHARED_CREDENTIALS_FILE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "agent")].volumeMounts
+          content:
+            name: s3-credentials
+          any: true
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
+          content:
+            name: AWS_SHARED_CREDENTIALS_FILE
+            value: /etc/snapshot-s3-credentials/credentials
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: s3-credentials
+            mountPath: /etc/snapshot-s3-credentials
+            readOnly: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: s3-credentials
+            secret:
+              secretName: snapshot-s3-credentials
+              items:
+                - key: credentials
+                  path: credentials

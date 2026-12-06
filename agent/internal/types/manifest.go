@@ -5,50 +5,97 @@ package types
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gopkg.in/yaml.v3"
+
+	"github.com/ai-dynamo/snapshot/api/compat"
 )
 
 const manifestFilename = "manifest.yaml"
 
 // CheckpointManifest is saved as manifest.yaml at checkpoint time and loaded at restore.
 type CheckpointManifest struct {
-	CheckpointID string    `yaml:"checkpointId"`
-	CreatedAt    time.Time `yaml:"createdAt"`
+	Artifact  ArtifactManifest `yaml:"artifact"`
+	CreatedAt time.Time        `yaml:"createdAt"`
 
 	CRIUDump CRIUDumpManifest  `yaml:"criuDump"`
 	K8s      SourcePodManifest `yaml:"k8s"`
 	Overlay  OverlayManifest   `yaml:"overlay"`
 	CUDA     CUDAManifest      `yaml:"cudaRestore,omitempty"`
+	Host     HostManifest      `yaml:"host,omitempty"`
+	// CuInterpose identifies the libraries verified in the source processes.
+	CuInterpose *CuInterposeManifest `yaml:"cuinterpose,omitempty"`
+}
+
+// ArtifactManifest pins an on-disk checkpoint to the Kubernetes content object
+// and container whose immutable identity determines its path.
+type ArtifactManifest struct {
+	ContentUID    string `yaml:"contentUID"`
+	ContainerName string `yaml:"containerName"`
 }
 
 func NewCheckpointManifest(
-	checkpointID string,
+	contentUID string,
+	containerName string,
 	criuDump CRIUDumpManifest,
 	k8s SourcePodManifest,
 	overlay OverlayManifest,
+	host HostManifest,
 ) *CheckpointManifest {
 	return &CheckpointManifest{
-		CheckpointID: checkpointID,
-		CreatedAt:    time.Now().UTC(),
-		CRIUDump:     criuDump,
-		K8s:          k8s,
-		Overlay:      overlay,
+		Artifact: ArtifactManifest{
+			ContentUID:    contentUID,
+			ContainerName: containerName,
+		},
+		CreatedAt: time.Now().UTC(),
+		CRIUDump:  criuDump,
+		K8s:       k8s,
+		Overlay:   overlay,
+		Host:      host,
 	}
 }
 
-// CRIUDumpManifest stores the resolved dump-time CRIU mount plan used for restore.
+// HostManifest records the machine a checkpoint was captured on. A value the
+// agent could not read is left out rather than written empty, so it reads as
+// unknown instead of as a value that happens to be blank.
+type HostManifest struct {
+	KernelVersion string   `yaml:"kernelVersion,omitempty"`
+	CPUArch       string   `yaml:"cpuArch,omitempty"`
+	CPUFeatures   []string `yaml:"cpuFeatures,omitempty"`
+}
+
+// NewHostManifest takes the architecture from the agent binary rather than
+// asking the node: this binary is running on that node, so they agree.
+func NewHostManifest(kernelVersion string, cpuFeatures []string) HostManifest {
+	return HostManifest{
+		KernelVersion: kernelVersion,
+		CPUArch:       runtime.GOARCH,
+		CPUFeatures:   cpuFeatures,
+	}
+}
+
+// CRIUDumpManifest stores the resolved dump-time CRIU mount plan used for
+// restore, and what the dump recorded about security labels.
 type CRIUDumpManifest struct {
 	CRIU     CRIUSettings      `yaml:"criu"`
 	ExtMnt   map[string]string `yaml:"extMnt,omitempty"`
 	External []string          `yaml:"external,omitempty"`
 	SkipMnt  []string          `yaml:"skipMnt,omitempty"`
+	// LSMLabels is set when the dump recorded a security label for every
+	// process with credentials, as criu.RecordedLSMLabels reads the images.
+	// A checkpoint captured before it was recorded reads as unlabeled.
+	LSMLabels bool `yaml:"lsmLabels,omitempty"`
 }
 
 func NewCRIUDumpManifest(criuOpts *criurpc.CriuOpts, settings CRIUSettings) CRIUDumpManifest {
@@ -83,6 +130,12 @@ type SourcePodManifest struct {
 
 	// StdioFDs holds readlink targets for FDs 0, 1, 2 (e.g. "pipe:[12345]").
 	StdioFDs []string `yaml:"stdioFDs,omitempty"`
+
+	// ImageID is CRI ContainerStatus.image_id, not kubelet's image_ref alias.
+	Image       string `yaml:"image,omitempty"`
+	ImageID     string `yaml:"imageId,omitempty"`
+	CPULimit    string `yaml:"cpuLimit,omitempty"`
+	MemoryLimit string `yaml:"memoryLimit,omitempty"`
 }
 
 func NewSourcePodManifest(containerID string, pid int, sourceNode, podName, podNamespace, podIP string, stdioFDs []string) SourcePodManifest {
@@ -129,15 +182,39 @@ func NewOverlayManifest(exclusions OverlaySettings, upperDir string, ociSpec *sp
 
 // CUDAManifest captures CUDA state from checkpoint time for restore.
 type CUDAManifest struct {
-	PIDs           []int    `yaml:"pids"`
-	SourceGPUUUIDs []string `yaml:"sourceGpuUuids"`
+	// CustomStorage stores GPU data through the embedded PageBroker GPU engine.
+	CustomStorage        bool              `yaml:"customStorage,omitempty"`
+	PIDs                 []int             `yaml:"pids"`
+	SourceGPUUUIDs       []string          `yaml:"sourceGpuUuids"`
+	DevicePaths          map[string]string `yaml:"devicePaths,omitempty"`
+	NVIDIAVisibleDevices *string           `yaml:"nvidiaVisibleDevices,omitempty"`
+
+	// SourceGPUs describes the same GPUs as SourceGPUUUIDs, in the same order.
+	// The UUIDs stay where they are because the device map is built from them
+	// and artifacts written before this field exists still restore.
+	SourceGPUs          []GPUManifest `yaml:"sourceGpus,omitempty"`
+	SourceDriverVersion string        `yaml:"sourceDriverVersion,omitempty"`
 }
 
-func NewCUDAManifest(pids []int, sourceGPUUUIDs []string) CUDAManifest {
-	return CUDAManifest{
-		PIDs:           append([]int(nil), pids...),
-		SourceGPUUUIDs: append([]string(nil), sourceGPUUUIDs...),
+// GPUManifest is one GPU the checkpointed process could see.
+type GPUManifest struct {
+	UUID        string `yaml:"uuid"`
+	ProductName string `yaml:"productName,omitempty"`
+}
+
+func NewCUDAManifest(pids []int, gpus compat.GPUInfo) CUDAManifest {
+	m := CUDAManifest{
+		PIDs:                append([]int(nil), pids...),
+		SourceDriverVersion: gpus.DriverVersion,
 	}
+	for _, device := range gpus.Devices {
+		m.SourceGPUUUIDs = append(m.SourceGPUUUIDs, device.UUID)
+		m.SourceGPUs = append(m.SourceGPUs, GPUManifest{
+			UUID:        device.UUID,
+			ProductName: device.ProductName,
+		})
+	}
+	return m
 }
 
 func (m CUDAManifest) IsEmpty() bool {
@@ -149,8 +226,11 @@ func WriteManifest(checkpointDir string, data *CheckpointManifest) error {
 	if data == nil {
 		return fmt.Errorf("checkpoint manifest is required")
 	}
-	if strings.TrimSpace(data.CheckpointID) == "" {
-		return fmt.Errorf("checkpoint manifest is missing checkpointId")
+	if err := validateArtifactManifest(data.Artifact); err != nil {
+		return err
+	}
+	if err := data.validateCuInterpose(); err != nil {
+		return err
 	}
 
 	content, err := yaml.Marshal(data)
@@ -166,11 +246,29 @@ func WriteManifest(checkpointDir string, data *CheckpointManifest) error {
 	return nil
 }
 
+// safeReadRegularFile reads path only when it is a regular file: it does not
+// follow a symbolic link and does not block on a named pipe.
+func safeReadRegularFile(path string) ([]byte, error) {
+	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	return io.ReadAll(file)
+}
+
 // ReadManifest reads checkpoint manifest from a checkpoint directory.
 func ReadManifest(checkpointDir string) (*CheckpointManifest, error) {
 	manifestPath := filepath.Join(checkpointDir, manifestFilename)
 
-	content, err := os.ReadFile(manifestPath)
+	content, err := safeReadRegularFile(manifestPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read checkpoint manifest: %w", err)
 	}
@@ -179,9 +277,103 @@ func ReadManifest(checkpointDir string) (*CheckpointManifest, error) {
 	if err := yaml.Unmarshal(content, &data); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal checkpoint manifest: %w", err)
 	}
-	if strings.TrimSpace(data.CheckpointID) == "" {
-		return nil, fmt.Errorf("checkpoint manifest is missing checkpointId")
+	if err := validateArtifactManifest(data.Artifact); err != nil {
+		return nil, err
+	}
+
+	if err := data.validateCuInterpose(); err != nil {
+		return nil, err
 	}
 
 	return &data, nil
+}
+
+// validateCuInterpose also requires every coordinator PID to be a native CUDA
+// participant, because native CUDA restore must recreate its driver state first.
+func (m *CheckpointManifest) validateCuInterpose() error {
+	if m.CuInterpose == nil {
+		return nil
+	}
+	if err := m.CuInterpose.Validate(); err != nil {
+		return err
+	}
+	for _, pid := range m.CuInterpose.PIDs {
+		if !slices.Contains(m.CUDA.PIDs, pid) {
+			return fmt.Errorf("cuinterpose PID %d is not a CUDA participant", pid)
+		}
+	}
+	return nil
+}
+
+func validateArtifactManifest(artifact ArtifactManifest) error {
+	if strings.TrimSpace(artifact.ContentUID) == "" {
+		return fmt.Errorf("checkpoint manifest is missing artifact.contentUID")
+	}
+	if strings.TrimSpace(artifact.ContainerName) == "" {
+		return fmt.Errorf("checkpoint manifest is missing artifact.containerName")
+	}
+	return nil
+}
+
+// CompatEnvironment maps the manifest onto what the compatibility gates
+// compare. Both gates read it from here, so the two cannot disagree about what
+// the checkpoint recorded.
+func (m *CheckpointManifest) CompatEnvironment() compat.Environment {
+	gpus := m.gpuInfo()
+	return compat.Environment{
+		KernelVersion:      m.Host.KernelVersion,
+		CPUArch:            m.Host.CPUArch,
+		CPUFeatures:        m.Host.CPUFeatures,
+		Image:              m.K8s.Image,
+		ImageID:            m.K8s.ImageID,
+		CPULimit:           m.K8s.CPULimit,
+		MemoryLimit:        m.K8s.MemoryLimit,
+		DriverVersion:      gpus.DriverVersion,
+		GPUDevices:         gpus.Devices,
+		ExternalizedMounts: m.externalizedMounts(),
+	}
+}
+
+// WithPodEnvironment records what the captured container ran as. It is the inverse of
+// the pod half of CompatEnvironment, and sits next to it so the two field lists cannot
+// drift apart.
+func (m SourcePodManifest) WithPodEnvironment(env compat.Environment) SourcePodManifest {
+	m.Image = env.Image
+	m.ImageID = env.ImageID
+	m.CPULimit = env.CPULimit
+	m.MemoryLimit = env.MemoryLimit
+	return m
+}
+
+// gpuInfo prefers the described GPUs and falls back to the UUID list, so an
+// artifact captured before the models were recorded still reports its GPU count.
+func (m *CheckpointManifest) gpuInfo() compat.GPUInfo {
+	env := compat.GPUInfo{DriverVersion: m.CUDA.SourceDriverVersion}
+	if len(m.CUDA.SourceGPUs) > 0 {
+		for _, gpu := range m.CUDA.SourceGPUs {
+			env.Devices = append(env.Devices, compat.GPUDevice{
+				UUID:        gpu.UUID,
+				ProductName: gpu.ProductName,
+			})
+		}
+		return env
+	}
+	for _, uuid := range m.CUDA.SourceGPUUUIDs {
+		env.Devices = append(env.Devices, compat.GPUDevice{UUID: uuid})
+	}
+	return env
+}
+
+// externalizedMounts returns the destinations CRIU externalized at capture, in a
+// stable order so a refusal always names them the same way.
+func (m *CheckpointManifest) externalizedMounts() []string {
+	if len(m.CRIUDump.ExtMnt) == 0 {
+		return nil
+	}
+	destinations := make([]string, 0, len(m.CRIUDump.ExtMnt))
+	for destination := range m.CRIUDump.ExtMnt {
+		destinations = append(destinations, destination)
+	}
+	sort.Strings(destinations)
+	return destinations
 }

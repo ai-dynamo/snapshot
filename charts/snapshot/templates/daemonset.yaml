@@ -1,7 +1,17 @@
 {{- include "snapshot.validateRuntime" . -}}
+{{- if hasKey .Values.image.pageBroker "tag" -}}
+{{- fail "image.pageBroker.tag is unsupported: set image.agent.tag to select matching agent and PageBroker images" -}}
+{{- end -}}
+{{- range $key := list "transferBufferCount" "transferChunkBytes" "maxPinnedBytes" -}}
+{{- if hasKey $.Values.pageBroker $key -}}
+{{- fail (printf "pageBroker.%s was removed: set pageBroker.stagingBytesPerGPU, the pinned staging memory per GPU (transferBufferCount x transferChunkBytes before)" $key) -}}
+{{- end -}}
+{{- end -}}
 {{- $socket := include "snapshot.runtimeSocket" . -}}
 {{- $socketDir := $socket | dir -}}
 {{- $storageDir := include "snapshot.runtimeStorageDir" . -}}
+{{- $pageBrokerControlPath := include "snapshot.pageBrokerControlPath" . -}}
+{{- $pageBrokerStagingPath := include "snapshot.pageBrokerStagingPath" . -}}
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
@@ -26,27 +36,45 @@ spec:
         {{- with .Values.daemonset.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or .Values.openshift.enabled .Values.daemonset.podAnnotations }}
       annotations:
+        kubectl.kubernetes.io/default-container: agent
+        # Rolls PageBroker when the operator-consumed S3/storage settings
+        # change, so an upgrade doesn't leave it running on stale config.
+        # User-supplied podAnnotations cannot override this key.
+        checksum/config: {{ include "snapshot.operatorConfigChecksum" . }}
+        # Rolls the agent when the settings in its config.yaml change: it reads
+        # them once at startup, so a running agent would keep the old ones.
+        # User-supplied podAnnotations cannot override this key.
+        checksum/agent-config: {{ include "snapshot.agentConfigChecksum" . }}
         {{- if .Values.openshift.enabled }}
         # Pin this DS to the built-in "privileged" SCC even if a higher-priority
         # custom SCC is added later. See openshift/enhancements custom-scc-preemption-prevention.
-        # User-supplied podAnnotations cannot override this key.
+        # User-supplied podAnnotations cannot override this key or the checksums.
         openshift.io/required-scc: privileged
-        {{- with omit .Values.daemonset.podAnnotations "openshift.io/required-scc" }}
+        {{- with omit (.Values.daemonset.podAnnotations | default dict) "openshift.io/required-scc" "kubectl.kubernetes.io/default-container" "checksum/config" "checksum/agent-config" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- else }}
-        {{- with .Values.daemonset.podAnnotations }}
+        {{- with omit (.Values.daemonset.podAnnotations | default dict) "kubectl.kubernetes.io/default-container" "checksum/config" "checksum/agent-config" }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
         {{- end }}
-      {{- end }}
     spec:
       serviceAccountName: {{ include "snapshot.serviceAccountName" . }}
       hostPID: true
       hostIPC: true
       hostNetwork: true
+      # A host-network pod resolves names through the node unless it asks for
+      # cluster DNS, and the node does not know Service names. PageBroker needs
+      # them to reach an S3 store that runs in the cluster. Other names still
+      # resolve: cluster DNS forwards them.
+      dnsPolicy: ClusterFirstWithHostNet
+      # Labels the agent's volumes s0 rather than with this Pod's own MCS
+      # categories. CRIU hands its log on them to the process it checkpoints,
+      # and SELinux lets that process write it only at s0.
+      securityContext:
+        seLinuxOptions:
+          level: s0
       {{- with .Values.daemonset.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -57,24 +85,13 @@ spec:
         {{- with .Values.daemonset.tolerations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if and .Values.daemonset.affinity (hasKey .Values.daemonset.affinity "nodeAffinity") }}
-      {{- fail "daemonset.affinity.nodeAffinity is not supported because the chart already enforces kubernetes.io/arch=amd64; use daemonset.nodeSelector or daemonset.affinity.podAffinity/podAntiAffinity instead" }}
-      {{- end }}
       affinity:
-        # cuda-checkpoint only supports x86_64 — never schedule on arm64 nodes
-        nodeAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            nodeSelectorTerms:
-              - matchExpressions:
-                  - key: kubernetes.io/arch
-                    operator: In
-                    values:
-                      - amd64
-        {{- with .Values.daemonset.affinity }}
-        {{- toYaml . | nindent 8 }}
-        {{- end }}
-      # CUDA checkpoint/restore requires the nvidia container runtime
-      runtimeClassName: nvidia
+        {{- include "snapshot.agentAffinity" . | nindent 8 }}
+      {{- with .Values.daemonset.runtimeClassName }}
+      # CUDA checkpoint/restore requires the nvidia container runtime. Left out
+      # when empty, for nodes where that runtime is containerd's default.
+      runtimeClassName: {{ . | quote }}
+      {{- end }}
       {{- if .Values.seccomp.deploy }}
       initContainers:
         # Deploy seccomp profile to host before starting the agent
@@ -105,7 +122,7 @@ spec:
       {{- end }}
       containers:
         - name: agent
-          image: "{{ .Values.image.agent.repository }}:{{ .Values.image.agent.tag | default .Chart.AppVersion }}"
+          image: {{ include "snapshot.agentImage" . | quote }}
           imagePullPolicy: {{ .Values.image.agent.pullPolicy }}
           args:
             - "--runtime"
@@ -122,15 +139,30 @@ spec:
                   fieldPath: spec.nodeName
             - name: SNAPSHOT_LOG_LEVEL
               value: {{ .Values.daemonset.snapshotLogLevel | quote }}
+            {{- with .Values.daemonset.nriHostNamespace }}
+            - name: SNAPSHOT_NRI_HOST_NAMESPACE
+              value: {{ . | quote }}
+            {{- end }}
+            # Conventional CUDA queries need the host driver libraries.
+            {{- include "snapshot.nvidiaEnvironment" . | nindent 12 }}
           volumeMounts:
             # Mount configuration ConfigMap
             - name: config
               mountPath: /etc/snapshot
               readOnly: true
+            - name: pagebroker
+              mountPath: /pagebroker
             {{- if eq .Values.storage.type "pvc" }}
             # Every agent owns direct access to the shared checkpoint store.
             - name: checkpoints
               mountPath: {{ .Values.storage.pvc.basePath }}
+            {{- end }}
+            {{- if (.Values.storage.nodeCache | default dict).enabled }}
+            # Checkpoint copies an administrator placed on this node. Read only:
+            # Snapshot never writes to or removes from the node cache.
+            - name: node-cache
+              mountPath: {{ include "snapshot.nodeCacheMountPath" . }}
+              readOnly: true
             {{- end }}
             # Mount the runtime socket directory. Derived from runtime.socketPath
             # so overrides stay reachable inside the container.
@@ -139,6 +171,16 @@ spec:
             # Mount kubelet pods directory for volume discovery
             - name: kubelet-pods
               mountPath: /var/lib/kubelet/pods
+              readOnly: true
+            # NRI socket directory, for the plugin that makes the restore
+            # proxy PID 1 in restore containers.
+            - name: nri
+              mountPath: /var/run/nri
+            # The node's securityfs, read-only. CRIU looks here to find the
+            # node's LSM: with it, a checkpoint records each process's
+            # AppArmor label, which a restore into a labeled container needs.
+            - name: securityfs
+              mountPath: /sys/kernel/security
               readOnly: true
             # Per-container storage: agent reads overlay upperdirs from here
             # to capture the rootfs diff at checkpoint time.
@@ -161,18 +203,131 @@ spec:
               mountPath: /root/.docker
               readOnly: true
             {{- end }}
-          {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-          envFrom:
-            - secretRef:
-                name: {{ .Values.storage.s3.credentialsSecretRef }}
-          {{- end }}
           resources:
             {{- toYaml .Values.daemonset.resources | nindent 12 }}
+        - name: pagebroker
+          image: "{{ .Values.image.pageBroker.repository }}:{{ .Values.image.agent.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pageBroker.pullPolicy }}
+          # CustomStorage operates on the workload's CUDA processes and device mappings.
+          securityContext:
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+          env:
+            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
+            - name: AWS_SHARED_CREDENTIALS_FILE
+              value: {{ printf "%s/%s" (include "snapshot.s3CredentialsMountDir" .) .Values.storage.s3.credentialsSecretKey | quote }}
+            {{- end }}
+            {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
+            {{- include "snapshot.s3CredentialEndpointEnv" . | nindent 12 }}
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.addressing }}
+            # PageBroker refuses to start unless this agrees with the JSON's addressing.
+            - name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
+              value: {{ ternary "1" "0" (eq .Values.storage.s3.addressing "virtual") | quote }}
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            # PageBroker refuses to start unless this equals the JSON's caFile.
+            - name: AWS_CA_BUNDLE
+              value: {{ include "snapshot.s3CABundlePath" . | quote }}
+            {{- end }}
+            {{- include "snapshot.nvidiaEnvironment" . | nindent 12 }}
+          args:
+            - {{ printf "%s/pagebroker.sock" $pageBrokerControlPath | quote }}
+            - {{ $pageBrokerStagingPath | quote }}
+            {{- if eq .Values.storage.type "s3" }}
+            # Unused positional arg in S3 mode; still required by the CLI.
+            - /var/snapshot/pagebroker-unused-storage-root
+            {{- else }}
+            - {{ .Values.storage.pvc.basePath | quote }}
+            {{- end }}
+            - --max-concurrent-requests
+            - {{ .Values.pageBroker.maxConcurrentRequests | quote }}
+            - --custom-storage-staging-bytes-per-gpu
+            - {{ .Values.pageBroker.stagingBytesPerGPU | int64 | quote }}
+            {{- if and .Values.pageBroker.artifactAddressing (eq .Values.storage.type "pvc") }}
+            # Enable only with a broker implementing the PVC artifact backend.
+            - --storage-config
+            - /etc/snapshot/storage.yaml
+            {{- else if eq .Values.storage.type "s3" }}
+            # Resolved by the operator, not rendered by this chart: the JSON
+            # file's storeId requires the Go identity computation the chart
+            # cannot reproduce. See operator/cmd/manager/pagebroker_storage_config.go.
+            - --storage-config
+            - /etc/snapshot-s3/pagebroker-s3-config.json
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+            - --model-streamer-config
+            - {{ include "snapshot.modelStreamerConfigPath" . }}
+            {{- end }}
+            {{- if (.Values.storage.nodeCache | default dict).enabled }}
+            - --node-cache-root
+            - {{ include "snapshot.nodeCacheMountPath" . }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.pageBroker.resources | nindent 12 }}
+          volumeMounts:
+            - name: storage-config
+              mountPath: /etc/snapshot
+              readOnly: true
+            - name: pagebroker
+              mountPath: /pagebroker
+            {{- if eq .Values.storage.type "pvc" }}
+            - name: checkpoints
+              mountPath: {{ .Values.storage.pvc.basePath }}
+            {{- end }}
+            {{- if (.Values.storage.nodeCache | default dict).enabled }}
+            - name: node-cache
+              mountPath: {{ include "snapshot.nodeCacheMountPath" . }}
+              readOnly: true
+            {{- end }}
+            {{- if eq .Values.storage.type "s3" }}
+            - name: pagebroker-s3-config
+              mountPath: /etc/snapshot-s3
+              readOnly: true
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
+            - name: s3-credentials
+              mountPath: {{ include "snapshot.s3CredentialsMountDir" . }}
+              readOnly: true
+            {{- end }}
+            {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
+            {{- include "snapshot.s3IdentityTokenVolumeMount" . | nindent 12 }}
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            - name: s3-ca-bundle
+              mountPath: {{ include "snapshot.s3CABundleMountDir" . }}
+              readOnly: true
+            {{- end }}
+            {{- if and (include "snapshot.s3CredentialEndpointEnabled" .) .Values.storage.s3.caBundleConfigMapRef }}
+            - name: s3-ca-bundle
+              mountPath: {{ include "snapshot.pageBrokerSystemCABundlePath" . }}
+              subPath: {{ required "storage.s3.caBundleConfigMapKey is required with storage.s3.caBundleConfigMapRef" .Values.storage.s3.caBundleConfigMapKey | quote }}
+              readOnly: true
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+            - name: model-streamer-config
+              mountPath: {{ include "snapshot.modelStreamerMountDir" . }}
+              readOnly: true
+            {{- end }}
       volumes:
         # Configuration ConfigMap
         - name: config
           configMap:
             name: {{ include "snapshot.fullname" . }}-config
+            items:
+              - key: config.yaml
+                path: config.yaml
+        - name: storage-config
+          configMap:
+            name: {{ include "snapshot.fullname" . }}-config
+            items:
+              - key: storage.yaml
+                path: storage.yaml
+        - name: pagebroker
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ include "snapshot.stagingSizeLimit" . | quote }}
         {{- if .Values.seccomp.deploy }}
         # Seccomp profile ConfigMap (used by initContainer)
         - name: seccomp-profiles
@@ -189,6 +344,50 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Values.storage.pvc.name }}
         {{- end }}
+        {{- if (.Values.storage.nodeCache | default dict).enabled }}
+        # By default a node without the directory gets an empty one, so its
+        # agent still starts and its restores read the snapshot store.
+        - name: node-cache
+          hostPath:
+            path: {{ include "snapshot.nodeCacheHostPath" . | quote }}
+            type: {{ ternary "DirectoryOrCreate" "Directory" .Values.storage.nodeCache.createIfMissing }}
+        {{- end }}
+        {{- if eq .Values.storage.type "s3" }}
+        # Written by the operator (ensurePageBrokerS3Config), not this chart:
+        # its storeId field needs the Go identity computation. Fails closed if
+        # the operator has not written it yet, surfacing the rollout ordering
+        # rather than silently starting PageBroker without a storage config.
+        - name: pagebroker-s3-config
+          configMap:
+            name: {{ include "snapshot.pageBrokerS3ConfigName" . | quote }}
+        {{- end }}
+        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
+        - name: s3-credentials
+          secret:
+            secretName: {{ .Values.storage.s3.credentialsSecretRef }}
+            items:
+              - key: {{ .Values.storage.s3.credentialsSecretKey }}
+                path: {{ .Values.storage.s3.credentialsSecretKey }}
+        {{- end }}
+        {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
+        {{- include "snapshot.s3IdentityTokenVolume" . | nindent 8 }}
+        {{- end }}
+        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+        - name: s3-ca-bundle
+          configMap:
+            name: {{ .Values.storage.s3.caBundleConfigMapRef }}
+            items:
+              - key: {{ .Values.storage.s3.caBundleConfigMapKey }}
+                path: {{ .Values.storage.s3.caBundleConfigMapKey }}
+        {{- end }}
+        {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+        - name: model-streamer-config
+          configMap:
+            name: {{ include "snapshot.fullname" . }}-config
+            items:
+              - key: model-streamer.json
+                path: model-streamer.json
+        {{- end }}
         # Runtime socket directory (read-write for checkpoint operations).
         # Same path inside and on the host so the agent dials runtime.socketPath
         # verbatim.
@@ -200,6 +399,20 @@ spec:
         - name: kubelet-pods
           hostPath:
             path: /var/lib/kubelet/pods
+            type: Directory
+        # NRI socket directory. A directory, not the socket itself: a
+        # socket-typed hostPath would keep the Pod from starting at all, and
+        # hide the reason. On a node without NRI the agent starts, cannot
+        # register its NRI plugin, and restores without the restore proxy.
+        - name: nri
+          hostPath:
+            path: /var/run/nri
+            type: DirectoryOrCreate
+        # Securityfs. sysfs always has the directory; where securityfs is not
+        # mounted it is empty, and CRIU records no labels.
+        - name: securityfs
+          hostPath:
+            path: /sys/kernel/security
             type: Directory
         # Per-container storage (overlay upperdirs for rootfs-diff capture).
         - name: runtime-storage

@@ -6,7 +6,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -25,7 +28,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
 
 func snapshotJobReconcilerScheme() *runtime.Scheme {
@@ -43,11 +48,13 @@ func makeSnapshotJobReconciler(s *runtime.Scheme, objs ...client.Object) *Snapsh
 // makeSnapshotJobReconcilerWithInterceptor builds a reconciler whose fake client routes calls
 // through interceptor.Funcs, letting tests inject API errors on specific code paths.
 func makeSnapshotJobReconcilerWithInterceptor(s *runtime.Scheme, funcs interceptor.Funcs, objs ...client.Object) *SnapshotJobReconciler {
+	testClient := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
+		WithStatusSubresource(&snapshotv1alpha1.SnapshotJob{}).
+		WithInterceptorFuncs(funcs).Build()
 	return &SnapshotJobReconciler{
-		Client: fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
-			WithStatusSubresource(&snapshotv1alpha1.SnapshotJob{}).
-			WithInterceptorFuncs(funcs).Build(),
-		Recorder: record.NewFakeRecorder(10),
+		Client:             testClient,
+		NonCacheReadClient: testClient,
+		Recorder:           record.NewFakeRecorder(10),
 	}
 }
 
@@ -86,8 +93,13 @@ func sourcePodForJob(job *batchv1.Job) *corev1.Pod {
 func TestSnapshotJobReconcileFirstPass(t *testing.T) {
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
-	sj.UID = types.UID("sj-uid")
-	r := makeSnapshotJobReconciler(s, sj)
+	funcs := interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if job, ok := obj.(*batchv1.Job); ok {
+			job.UID = types.UID("source-job-uid")
+		}
+		return c.Create(ctx, obj, opts...)
+	}}
+	r := makeSnapshotJobReconcilerWithInterceptor(s, funcs, sj)
 
 	_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
 	require.NoError(t, err)
@@ -102,6 +114,74 @@ func TestSnapshotJobReconcileFirstPass(t *testing.T) {
 	assert.Equal(t, metav1.ConditionFalse, cond.Status)
 	assert.Equal(t, snapshotv1alpha1.ReasonPodPending, cond.Reason)
 	assert.Nil(t, updated.Status.StartedAt)
+	assert.Equal(t, types.UID("source-job-uid"), updated.Status.SourceJobUID)
+}
+
+func TestSnapshotJobReconcileAppliesTheSourcePodSeccompProfile(t *testing.T) {
+	for _, profile := range []string{podcontract.DefaultSeccompLocalhostProfile, "profiles/custom.json"} {
+		t.Run(profile, func(t *testing.T) {
+			sj := minimalSnapshotJob()
+			r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+			r.SourcePodSeccompProfile = profile
+
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+
+			sc := getSourceJob(t, r.Client, sj).Spec.Template.Spec.SecurityContext
+			require.NotNil(t, sc)
+			assert.Equal(t, &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeLocalhost, LocalhostProfile: ptr.To(profile)}, sc.SeccompProfile)
+		})
+	}
+
+	t.Run("empty", func(t *testing.T) {
+		sj := minimalSnapshotJob()
+		r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+
+		_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+		require.NoError(t, err)
+
+		assert.Nil(t, getSourceJob(t, r.Client, sj).Spec.Template.Spec.SecurityContext)
+	})
+}
+
+func TestSnapshotJobReconcileRecoversAfterSourceJobUIDStatusWriteFailure(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+
+	jobCreates := 0
+	statusPatches := 0
+	funcs := interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if job, ok := obj.(*batchv1.Job); ok {
+				jobCreates++
+				job.UID = types.UID("source-job-uid")
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResourceName string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if subResourceName == "status" {
+				statusPatches++
+				if statusPatches == 1 {
+					return errors.New("injected status write failure")
+				}
+			}
+			return c.SubResource(subResourceName).Patch(ctx, obj, patch, opts...)
+		},
+	}
+	r := makeSnapshotJobReconcilerWithInterceptor(s, funcs, sj)
+
+	_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.Error(t, err)
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	assert.Empty(t, updated.Status.SourceJobUID, "the injected failed status patch must not appear persisted")
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err)
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	assert.Equal(t, types.UID("source-job-uid"), updated.Status.SourceJobUID)
+	assert.Equal(t, 1, jobCreates, "the existing matching Job must be adopted, not recreated after the failed status write")
 }
 
 func TestSnapshotJobReconcileInvalidSpecIsTerminal(t *testing.T) {
@@ -129,7 +209,7 @@ func TestSnapshotJobReconcileInvalidSpecIsTerminal(t *testing.T) {
 	running := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
 	require.NotNil(t, running, "Running must not be entirely absent alongside a terminal Failed=True — missing is not the same as known False")
 	assert.Equal(t, metav1.ConditionFalse, running.Status)
-	assert.Equal(t, snapshotv1alpha1.ReasonPodPending, running.Reason)
+	assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, running.Reason)
 
 	captured := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionCaptured)
 	require.NotNil(t, captured, "Captured must not be entirely absent alongside a terminal Failed=True — missing is not the same as known False")
@@ -140,6 +220,117 @@ func TestSnapshotJobReconcileInvalidSpecIsTerminal(t *testing.T) {
 	require.NotNil(t, completed, "Completed must not be entirely absent alongside a terminal Failed=True — missing is not the same as known False")
 	assert.Equal(t, metav1.ConditionFalse, completed.Status)
 	assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, completed.Reason)
+}
+
+func TestSnapshotJobReconcileInvalidNonTargetContainersCreatesNoJob(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		containers []string
+	}{
+		{"duplicate", []string{"saver", "saver"}},
+		{"capture target", []string{"worker"}},
+		{"missing", []string{"missing"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := snapshotJobReconcilerScheme()
+			sj := minimalSnapshotJob()
+			sj.Spec.PodTemplate.Spec.Containers = append(sj.Spec.PodTemplate.Spec.Containers, corev1.Container{Name: "saver"})
+			sj.Spec.NonTargetArtifacts = &snapshotv1alpha1.NonTargetArtifactPolicy{Containers: tc.containers}
+			r := makeSnapshotJobReconciler(s, sj)
+
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+
+			jobs := &batchv1.JobList{}
+			require.NoError(t, r.List(context.Background(), jobs))
+			assert.Empty(t, jobs.Items, "invalid artifact writers must not create a source Job")
+
+			updated := &snapshotv1alpha1.SnapshotJob{}
+			require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+			condition := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+			require.NotNil(t, condition)
+			assert.Equal(t, metav1.ConditionTrue, condition.Status)
+			assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, condition.Reason)
+		})
+	}
+}
+
+// rejectSourceJobCreate makes every source Job create fail with rejection, the
+// way the API server refuses a Job the fake client would accept.
+func rejectSourceJobCreate(creates *int, rejection error) interceptor.Funcs {
+	return interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, ok := obj.(*batchv1.Job); ok {
+			*creates++
+			return rejection
+		}
+		return c.Create(ctx, obj, opts...)
+	}}
+}
+
+func TestSnapshotJobReconcileSourceJobRejectedAsInvalidIsTerminal(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	// What the API server answers for a pod template the SnapshotJob CRD admits
+	// but core validation refuses: a volumeMount naming no volume.
+	rejection := apierrors.NewInvalid(batchv1.SchemeGroupVersion.WithKind("Job").GroupKind(), sj.Name, field.ErrorList{
+		field.NotFound(field.NewPath("spec", "template", "spec", "containers").Index(0).Child("volumeMounts").Index(0).Child("name"), "model-cache"),
+	})
+	jobCreates := 0
+	r := makeSnapshotJobReconcilerWithInterceptor(s, rejectSourceJobCreate(&jobCreates, rejection), sj)
+
+	_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err, "the spec is immutable, so a Job the API server calls invalid can never be created: retrying would loop forever")
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+	require.NotNil(t, failed, "the rejection must be visible in status, not only in an event")
+	assert.Equal(t, metav1.ConditionTrue, failed.Status)
+	assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, failed.Reason)
+	assert.Contains(t, failed.Message, `volumeMounts[0].name: Not found: "model-cache"`,
+		"the condition must carry the API server's field error so the caller knows what to fix")
+	assert.NotNil(t, updated.Status.CompletedAt)
+	assert.Empty(t, updated.Status.SourceJobUID, "no Job was created, so none may be recorded")
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err)
+	assert.Equal(t, 1, jobCreates, "a terminal SnapshotJob must not try to create the Job again")
+}
+
+// A refusal that can clear without a new spec must stay retryable.
+func TestSnapshotJobReconcileSourceJobCreateErrorRetries(t *testing.T) {
+	jobName := minimalSnapshotJob().Name
+	// A ValidatingAdmissionPolicy denial is a Forbidden error that the API
+	// server relabels Invalid unless the policy sets another reason. Its cause
+	// names no field.
+	policyMessage := "ValidatingAdmissionPolicy 'require-ttl' with binding 'require-ttl' denied request: Jobs must set ttlSecondsAfterFinished"
+	policyDenial := apierrors.NewForbidden(batchv1.Resource("jobs"), jobName, errors.New(policyMessage))
+	policyDenial.ErrStatus.Reason = metav1.StatusReasonInvalid
+	policyDenial.ErrStatus.Code = http.StatusUnprocessableEntity
+	policyDenial.ErrStatus.Details.Causes = []metav1.StatusCause{{Message: policyMessage}}
+
+	for _, tc := range []struct {
+		name      string
+		rejection error
+	}{
+		{"quota", apierrors.NewForbidden(batchv1.Resource("jobs"), jobName, errors.New("exceeded quota"))},
+		{"admission policy", policyDenial},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := snapshotJobReconcilerScheme()
+			sj := minimalSnapshotJob()
+			jobCreates := 0
+			r := makeSnapshotJobReconcilerWithInterceptor(s, rejectSourceJobCreate(&jobCreates, tc.rejection), sj)
+
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.Error(t, err, "a create error that is not a validation rejection must be returned so controller-runtime requeues with backoff")
+			assert.Equal(t, 1, jobCreates)
+
+			updated := &snapshotv1alpha1.SnapshotJob{}
+			require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+			assert.Empty(t, updated.Status.Conditions, "no status should be written on a retryable create error")
+		})
+	}
 }
 
 func TestSnapshotJobReconcilePropagatesJobGetError(t *testing.T) {
@@ -162,6 +353,83 @@ func TestSnapshotJobReconcilePropagatesJobGetError(t *testing.T) {
 	assert.Empty(t, updated.Status.Conditions, "no status should be written on a retryable Get error")
 }
 
+func TestSnapshotJobReconcileRecordedJobCacheMissUsesNonCacheReadClient(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	sj.UID = types.UID("sj-uid")
+	sj.Status.SourceJobUID = types.UID("source-job-uid")
+
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+	require.NoError(t, err)
+	job.UID = sj.Status.SourceJobUID
+	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+
+	// The cached client deliberately lacks the Job while the direct reader sees
+	// the API-server object, reproducing informer lag after the UID status patch.
+	r := makeSnapshotJobReconciler(s, sj)
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(job).Build()
+
+	result, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err)
+	assert.Equal(t, sourcePodRequeueBackstop, result.RequeueAfter,
+		"an authoritative Job hit must continue normal reconciliation while its Pod is pending")
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated),
+		"a stale cached NotFound must not become permanent JobDeleted")
+	assert.Equal(t, job.UID, updated.Status.SourceJobUID)
+	running := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+	require.NotNil(t, running)
+	assert.Equal(t, snapshotv1alpha1.ReasonPodPending, running.Reason)
+}
+
+func TestSnapshotJobReconcileRecordedJobAuthoritativeReadErrorRetries(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	sj.Status.SourceJobUID = types.UID("source-job-uid")
+
+	r := makeSnapshotJobReconciler(s, sj) // cached Job lookup misses
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return errors.New("transient authoritative read failure")
+		},
+	}).Build()
+
+	_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.Error(t, err)
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	assert.Empty(t, updated.Status.Conditions,
+		"an incomplete authoritative observation must be retried, not persisted as terminal")
+}
+
+func TestSnapshotJobReconcileRecordedJobDirectReadRejectsReplacement(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	sj.UID = types.UID("sj-uid")
+	sj.Status.SourceJobUID = types.UID("original-job-uid")
+
+	replacement, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+	require.NoError(t, err)
+	replacement.UID = types.UID("replacement-job-uid")
+	require.NoError(t, controllerutil.SetControllerReference(sj, replacement, s))
+
+	r := makeSnapshotJobReconciler(s, sj) // cached Job lookup misses
+	r.NonCacheReadClient = fake.NewClientBuilder().WithScheme(s).WithObjects(replacement).Build()
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err)
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, snapshotv1alpha1.ReasonJobNameConflict, failed.Reason,
+		"an authoritative same-name replacement must not be accepted after a cached miss")
+}
+
 // TestSnapshotJobReconcileAdoptsJobOnAlreadyExistsRace simulates the
 // stale-informer-cache race: a prior reconcile's Create already landed the Job
 // server-side, but this reconcile's own Get misses it (returns NotFound from a
@@ -173,9 +441,10 @@ func TestSnapshotJobReconcileAdoptsJobOnAlreadyExistsRace(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+	job.UID = types.UID("source-job-uid")
 
 	getCalls := 0
 	funcs := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
@@ -200,6 +469,7 @@ func TestSnapshotJobReconcileAdoptsJobOnAlreadyExistsRace(t *testing.T) {
 	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
 	cond := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
 	require.NotNil(t, cond, "adopting the existing Job on the AlreadyExists path must still observe it for Running")
+	assert.Equal(t, job.UID, updated.Status.SourceJobUID)
 }
 
 // TestSnapshotJobReconcileFailsForeignJobOnAlreadyExistsRace is the same
@@ -264,9 +534,10 @@ func TestSnapshotJobReconcileAdoptsOwnedJob(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+	job.UID = types.UID("source-job-uid")
 
 	r := makeSnapshotJobReconciler(s, sj, job)
 
@@ -276,42 +547,68 @@ func TestSnapshotJobReconcileAdoptsOwnedJob(t *testing.T) {
 	jobs := &batchv1.JobList{}
 	require.NoError(t, r.List(context.Background(), jobs))
 	assert.Len(t, jobs.Items, 1, "an already-owned Job must not be recreated")
-}
-
-func TestSnapshotJobReconcileDoesNotRebuildExistingOwnedJob(t *testing.T) {
-	s := snapshotJobReconcilerScheme()
-	sj := minimalSnapshotJob()
-	sj.UID = types.UID("sj-uid")
-
-	job, err := buildSourceJob(sj)
-	require.NoError(t, err)
-	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
-
-	// The existing Job is the source of truth for the already-started workload.
-	// Make the current SnapshotJob impossible to rebuild to prove that the
-	// observe path does not construct an unused desired Job.
-	sj.Spec.PodSnapshotTemplate.TargetContainers = []string{"does-not-exist"}
-	r := makeSnapshotJobReconciler(s, sj, job)
-
-	result, err := r.Reconcile(context.Background(), reconcileRequest(sj))
-	require.NoError(t, err)
-	assert.Equal(t, sourcePodRequeueBackstop, result.RequeueAfter)
 
 	updated := &snapshotv1alpha1.SnapshotJob{}
 	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
-	assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated),
-		"an existing owned Job must be observed without rebuilding it")
+	assert.Equal(t, job.UID, updated.Status.SourceJobUID)
+}
+
+func TestSnapshotJobReconcileRejectsOwnedJobWithoutImmutableUIDStamp(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+	require.NoError(t, err)
+	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
+	delete(job.Spec.Template.Labels, snapshotv1alpha1.SnapshotJobOwnerUIDLabel)
+	r := makeSnapshotJobReconciler(s, sj, job)
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err)
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, snapshotv1alpha1.ReasonJobNameConflict, failed.Reason)
 
 	jobs := &batchv1.JobList{}
 	require.NoError(t, r.List(context.Background(), jobs))
-	assert.Len(t, jobs.Items, 1, "the existing owned Job must not be recreated")
+	assert.Len(t, jobs.Items, 1, "the mismatched Job must be preserved for inspection")
+}
+
+func TestSnapshotJobReconcileRejectsSameNameJobWithDifferentUID(t *testing.T) {
+	s := snapshotJobReconcilerScheme()
+	sj := minimalSnapshotJob()
+	sj.Status.SourceJobUID = types.UID("original-job-uid")
+
+	replacement, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
+	require.NoError(t, err)
+	require.NoError(t, controllerutil.SetControllerReference(sj, replacement, s))
+	replacement.UID = types.UID("replacement-job-uid")
+	r := makeSnapshotJobReconciler(s, sj, replacement)
+
+	_, err = r.Reconcile(context.Background(), reconcileRequest(sj))
+	require.NoError(t, err)
+
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
+	failed := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, snapshotv1alpha1.ReasonJobNameConflict, failed.Reason)
+	assert.Equal(t, types.UID("original-job-uid"), updated.Status.SourceJobUID,
+		"the replacement UID must never overwrite the persisted source Job identity")
+
+	snaps := &snapshotv1alpha1.PodSnapshotList{}
+	require.NoError(t, r.List(context.Background(), snaps))
+	assert.Empty(t, snaps.Items, "a replacement Job must be rejected before capture resources are created")
 }
 
 func TestSnapshotJobReconcileObservesTerminalPodSnapshotFromAlreadyExistsRace(t *testing.T) {
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	pod := sourcePodForJob(job)
@@ -350,7 +647,7 @@ func TestSnapshotJobReconcileRunningTransitionsOnJobReady(t *testing.T) {
 	sj := minimalSnapshotJob()
 	sj.UID = types.UID("sj-uid")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	job.Status.Ready = ptr.To(int32(1))
@@ -400,11 +697,9 @@ func TestSnapshotJobReconcileRunningTransitionsOnJobReady(t *testing.T) {
 }
 
 // TestSnapshotJobReconcileSetsStartedAtWhenRunningAlreadyPersisted covers a case
-// setCondition's return value alone can't catch: Running=True/PodReady is
-// already persisted (e.g. status was pre-loaded, or a prior write raced) while
-// StartedAt is still nil. setCondition would then report no change, and without
-// explicitly OR-ing in the StartedAt assignment, that timestamp would be
-// silently dropped on every reconcile from then on.
+// condition updates alone cannot catch: Running=True/PodReady is already
+// persisted (e.g. status was pre-loaded, or a prior write raced) while StartedAt
+// is still nil. The timestamp must be derived independently and persisted.
 func TestSnapshotJobReconcileSetsStartedAtWhenRunningAlreadyPersisted(t *testing.T) {
 	s := snapshotJobReconcilerScheme()
 	sj := minimalSnapshotJob()
@@ -415,7 +710,7 @@ func TestSnapshotJobReconcileSetsStartedAtWhenRunningAlreadyPersisted(t *testing
 	})
 	require.Nil(t, sj.Status.StartedAt, "precondition: StartedAt must start nil")
 
-	job, err := buildSourceJob(sj)
+	job, err := buildSourceJob(sj, podcontract.DefaultSeccompLocalhostProfile)
 	require.NoError(t, err)
 	require.NoError(t, controllerutil.SetControllerReference(sj, job, s))
 	job.Status.Ready = ptr.To(int32(1))
@@ -432,6 +727,105 @@ func TestSnapshotJobReconcileSetsStartedAtWhenRunningAlreadyPersisted(t *testing
 	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, updated))
 	require.NotNil(t, updated.Status.StartedAt,
 		"StartedAt must be persisted even though Running=True/PodReady was already set and setCondition reports no change")
+}
+
+func TestSnapshotJobConditionTracksObservedGeneration(t *testing.T) {
+	sj := minimalSnapshotJob()
+	sj.Generation = 7
+	reconciliationTime := metav1.NewTime(time.Date(2026, time.August, 23, 12, 34, 56, 0, time.UTC))
+
+	setCondition(sj, snapshotv1alpha1.SnapshotJobConditionRunning, metav1.ConditionFalse, reconciliationTime,
+		snapshotv1alpha1.ReasonPodPending, "waiting for the source pod")
+	condition := meta.FindStatusCondition(sj.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+	require.NotNil(t, condition)
+	assert.Equal(t, int64(7), condition.ObservedGeneration)
+
+	// A generation change must refresh the condition even when its state and
+	// message are otherwise unchanged.
+	sj.Generation = 8
+	setCondition(sj, snapshotv1alpha1.SnapshotJobConditionRunning, metav1.ConditionFalse, reconciliationTime,
+		snapshotv1alpha1.ReasonPodPending, "waiting for the source pod")
+	condition = meta.FindStatusCondition(sj.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+	require.NotNil(t, condition)
+	assert.Equal(t, int64(8), condition.ObservedGeneration)
+}
+
+func TestDeriveSnapshotJobStatusUsesSingleReconciliationTime(t *testing.T) {
+	reconciliationTime := metav1.NewTime(time.Date(2026, time.August, 23, 12, 34, 56, 0, time.UTC))
+
+	tests := []struct {
+		name              string
+		observed          snapshotJobObservation
+		conditionTypes    []string
+		wantStartedAt     bool
+		wantRunningStatus metav1.ConditionStatus
+		wantRunningReason string
+	}{
+		{
+			name: "successful completion",
+			observed: snapshotJobObservation{
+				job: &batchv1.Job{Status: batchv1.JobStatus{
+					Ready: ptr.To(int32(1)),
+					Conditions: []batchv1.JobCondition{{
+						Type: batchv1.JobComplete, Status: corev1.ConditionTrue,
+					}},
+				}},
+				podSnapshot: &snapshotv1alpha1.PodSnapshot{Status: snapshotv1alpha1.PodSnapshotStatus{
+					Conditions: []metav1.Condition{{
+						Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue,
+					}},
+				}},
+				sourceJobFinished: true,
+			},
+			conditionTypes: []string{
+				snapshotv1alpha1.SnapshotJobConditionRunning,
+				snapshotv1alpha1.SnapshotJobConditionCaptured,
+				snapshotv1alpha1.SnapshotJobConditionCompleted,
+			},
+			wantStartedAt:     true,
+			wantRunningStatus: metav1.ConditionFalse,
+			wantRunningReason: snapshotv1alpha1.ReasonJobCompleted,
+		},
+		{
+			name: "terminal failure",
+			observed: snapshotJobObservation{failure: &snapshotJobFailure{
+				reason: snapshotv1alpha1.ReasonInvalidSpec,
+				cause:  errors.New("invalid target container"),
+			}},
+			conditionTypes: []string{
+				snapshotv1alpha1.SnapshotJobConditionRunning,
+				snapshotv1alpha1.SnapshotJobConditionCaptured,
+				snapshotv1alpha1.SnapshotJobConditionCompleted,
+				snapshotv1alpha1.SnapshotJobConditionFailed,
+			},
+			wantRunningStatus: metav1.ConditionFalse,
+			wantRunningReason: snapshotv1alpha1.ReasonInvalidSpec,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			status := deriveSnapshotJobStatus(minimalSnapshotJob(), test.observed, reconciliationTime)
+
+			if test.wantStartedAt {
+				require.NotNil(t, status.StartedAt)
+				assert.Equal(t, reconciliationTime, *status.StartedAt)
+			} else {
+				assert.Nil(t, status.StartedAt)
+			}
+			require.NotNil(t, status.CompletedAt)
+			assert.Equal(t, reconciliationTime, *status.CompletedAt)
+			for _, conditionType := range test.conditionTypes {
+				condition := meta.FindStatusCondition(status.Conditions, conditionType)
+				require.NotNil(t, condition)
+				assert.Equal(t, reconciliationTime, condition.LastTransitionTime)
+			}
+			running := meta.FindStatusCondition(status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
+			require.NotNil(t, running)
+			assert.Equal(t, test.wantRunningStatus, running.Status)
+			assert.Equal(t, test.wantRunningReason, running.Reason)
+		})
+	}
 }
 
 func TestSnapshotJobReconcileFailsForeignJob(t *testing.T) {
@@ -470,6 +864,7 @@ func TestSnapshotJobReconcileFailsForeignJob(t *testing.T) {
 	running := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionRunning)
 	require.NotNil(t, running, "Running must not be entirely absent alongside a terminal Failed=True")
 	assert.Equal(t, metav1.ConditionFalse, running.Status)
+	require.NotNil(t, updated.Status.CompletedAt)
 
 	got := &batchv1.Job{}
 	require.NoError(t, r.Get(context.Background(), reconcileRequest(sj).NamespacedName, got))
@@ -532,4 +927,104 @@ func TestSnapshotJobReconcileSkipsTerminalAndDeleted(t *testing.T) {
 		_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "inference", Name: "gone"}})
 		require.NoError(t, err)
 	})
+}
+
+func TestSnapshotJobReconcileCuInterpose(t *testing.T) {
+	for _, value := range []string{"disabled", "enabled"} {
+		t.Run(value, func(t *testing.T) {
+			enabled := value == "enabled"
+			sj := minimalSnapshotJob()
+			sj.Spec.PodTemplate.Annotations = map[string]string{podcontract.CuInterposeAnnotation: value}
+			worker := &sj.Spec.PodTemplate.Spec.Containers[0]
+			worker.Command = []string{"python3", "-m", "worker"}
+			r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+			r.CuInterposeContainer = testCuInterposeInstaller()
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+			job := getSourceJob(t, r.Client, sj)
+			container := requireContainer(t, job.Spec.Template.Spec.Containers, "worker")
+			if enabled {
+				installer := requireContainer(t, job.Spec.Template.Spec.InitContainers, "snapshot-cuda-install")
+				assert.Equal(t, r.CuInterposeContainer.Image, installer.Image)
+				assert.Equal(t, append(podcontract.CuInterposeLauncherPrefix(), worker.Command...), container.Command)
+				// The agent's capture preflight must accept what the operator shaped.
+				require.NoError(t, podcontract.ValidateCuInterposeLauncher(container))
+			} else {
+				assert.Equal(t, worker.Command, container.Command)
+				assert.Empty(t, job.Spec.Template.Spec.InitContainers)
+				for _, mount := range container.VolumeMounts {
+					assert.NotEqual(t, podcontract.CuInterposeMountPath, mount.MountPath)
+				}
+			}
+			for _, env := range container.Env {
+				assert.NotEqual(t, "LD_PRELOAD", env.Name)
+			}
+		})
+	}
+}
+
+func testCuInterposeInstaller() operatortypes.CuInterposeContainerConfiguration {
+	return operatortypes.CuInterposeContainerConfiguration{Image: "registry.example/agent:dev", PullPolicy: corev1.PullNever}
+}
+
+// TestSnapshotJobCuInterposeAdoptsShapedJob proves adoption accepts a source Job that
+// already carries the cuinterpose installer and launcher, without reshaping it.
+func TestSnapshotJobCuInterposeAdoptsShapedJob(t *testing.T) {
+	ctx := context.Background()
+	sj := minimalSnapshotJob()
+	sj.Spec.PodTemplate.Annotations = map[string]string{podcontract.CuInterposeAnnotation: "enabled"}
+	sj.Spec.PodTemplate.Spec.Containers[0].Command = []string{"worker"}
+	r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+	r.CuInterposeContainer = testCuInterposeInstaller()
+
+	_, err := r.Reconcile(ctx, reconcileRequest(sj))
+	require.NoError(t, err)
+	job := getSourceJob(t, r.Client, sj)
+	require.Len(t, job.Spec.Template.Spec.InitContainers, 1)
+	job.UID = "source-job-uid"
+	require.NoError(t, r.Update(ctx, job))
+
+	// The fake API does not assign a UID on create. The next reconcile therefore tests
+	// adoption before status records the existing Job's identity.
+	updated := &snapshotv1alpha1.SnapshotJob{}
+	for range 2 {
+		_, err = r.Reconcile(ctx, reconcileRequest(sj))
+		require.NoError(t, err)
+		require.NoError(t, r.Get(ctx, client.ObjectKeyFromObject(sj), updated))
+		assert.False(t, snapshotv1alpha1.IsSnapshotJobFailed(updated))
+		assert.Equal(t, job.UID, updated.Status.SourceJobUID)
+		assert.Equal(t, job.Spec, getSourceJob(t, r.Client, sj).Spec)
+	}
+}
+
+func TestSnapshotJobCuInterposeInvalidSource(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		annotation string
+		command    []string
+		want       string
+	}{
+		{name: "missing command", annotation: "enabled", want: "requires container.command"},
+		{name: "empty command", annotation: "enabled", command: []string{""}, want: "requires container.command"},
+		{name: "invalid annotation", annotation: "invalid", command: []string{"worker"}, want: "expected enabled or disabled"},
+		{name: "empty annotation", annotation: "", command: []string{"worker"}, want: "expected enabled or disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sj := minimalSnapshotJob()
+			sj.Spec.PodTemplate.Annotations = map[string]string{podcontract.CuInterposeAnnotation: tc.annotation}
+			sj.Spec.PodTemplate.Spec.Containers[0].Command = tc.command
+			r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+			r.CuInterposeContainer = testCuInterposeInstaller()
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+			updated := &snapshotv1alpha1.SnapshotJob{}
+			require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(sj), updated))
+			condition := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+			require.NotNil(t, condition)
+			assert.Equal(t, metav1.ConditionTrue, condition.Status)
+			assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, condition.Reason)
+			assert.Contains(t, condition.Message, tc.want)
+			assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), client.ObjectKeyFromObject(sj), &batchv1.Job{})))
+		})
+	}
 }

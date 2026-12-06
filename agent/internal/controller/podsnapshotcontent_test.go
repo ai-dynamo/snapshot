@@ -25,29 +25,101 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshottypes "github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
+func TestPreflightCuInterpose(t *testing.T) {
+	launched := append(podcontract.CuInterposeLauncherPrefix(), "worker")
+	for _, tc := range []struct {
+		name, annotation string
+		command          []string
+		requested        bool
+		wantError        string
+	}{
+		{name: "native", command: []string{"worker"}},
+		{name: "disabled with launcher", annotation: "disabled", command: launched},
+		{name: "launcher without annotation", command: launched},
+		{name: "enabled", annotation: "enabled", command: launched, requested: true},
+		{name: "enabled without launcher", annotation: "enabled", command: []string{"worker"}, wantError: "must start with"},
+		{name: "malformed annotation", annotation: "yes", command: launched, wantError: "expected enabled or disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "main", Command: tc.command}}}}
+			if tc.annotation != "" {
+				pod.Annotations = map[string]string{podcontract.CuInterposeAnnotation: tc.annotation}
+			}
+			requested, err := preflightCuInterpose(pod, "main")
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.requested, requested)
+		})
+	}
+}
+
+// TestReconcileCapture_CuInterposeWithoutLauncherFails proves a misconfigured opt-in
+// fails without waiting for readiness and without touching the source.
+func TestReconcileCapture_CuInterposeWithoutLauncherFails(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := makeSourcePod()
+	pod.Annotations = map[string]string{podcontract.CuInterposeAnnotation: "enabled"}
+	pod.Spec.Containers = []corev1.Container{{Name: "main", Command: []string{"worker"}}}
+	pod.Status.ContainerStatuses[0].Ready = false
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.False(t, fc.wasCalled())
+	cond := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, cond)
+	assert.Equal(t, "CuInterposeMisconfigured", cond.Reason)
+}
+
+// TestReconcileCapture_CuInterposeOptInReachesCapture proves a launched opt-in
+// reaches the capture seam with the request set.
+func TestReconcileCapture_CuInterposeOptInReachesCapture(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := makeSourcePod()
+	pod.Annotations = map[string]string{podcontract.CuInterposeAnnotation: "enabled"}
+	pod.Spec.Containers = []corev1.Container{{Name: "main", Command: append(podcontract.CuInterposeLauncherPrefix(), "worker")}}
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	require.True(t, fc.wasCalled())
+	assert.True(t, fc.lastParams().CuInterposeRequested)
+}
+
 // fakeCheckpointer records calls behind the checkpointFn seam and returns a configured error.
 type fakeCheckpointer struct {
-	mu     sync.Mutex
-	called bool
-	params CheckpointParams
-	err    error
+	mu       sync.Mutex
+	called   bool
+	params   CheckpointParams
+	err      error
+	artifact *pagebroker.PublishedArtifact
 }
 
 // fn is the checkpointFn seam the NodeController invokes for the dump.
-func (fc *fakeCheckpointer) fn(_ context.Context, params CheckpointParams) error {
+func (fc *fakeCheckpointer) fn(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 	fc.mu.Lock()
 	defer fc.mu.Unlock()
 	fc.called = true
 	fc.params = params
-	return fc.err
+	return fc.artifact, fc.err
 }
 
 // wasCalled reports whether the seam was invoked.
@@ -75,73 +147,82 @@ func contentScheme(t *testing.T) *runtime.Scheme {
 
 // makeNodeController builds a NodeController wired to a fake typed client, runtime, and seam. Any
 // PodSnapshotContent in objs is also added to the podRef index (mirroring the content informer's
-// cache) so the pod-driven reconcileSourcePod can resolve it; tests that need a different index
-// state override w.contentIndexer after construction.
+// cache) so reconcileCapture can resolve which work order owns the source pod; tests that need a
+// different index state override w.contentIndexer after construction.
 func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Object) *NodeController {
 	t.Helper()
 	s := contentScheme(t)
-	idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
-	for _, o := range objs {
-		if sc, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
-			require.NoError(t, idx.Add(mustUnstructured(t, sc)))
-		}
-	}
 	w := &NodeController{
 		config:    &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}},
 		clientset: k8sfake.NewClientset(),
 		client: crfake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
 			WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).Build(),
-		runtime:        &fakeRuntime{},
-		log:            logr.Discard(),
-		holderID:       "snapshot-agent/test",
-		inFlight:       make(map[string]struct{}),
-		contentIndexer: idx,
+		runtime:      &fakeRuntime{},
+		log:          logr.Discard(),
+		captureQueue: newTestCaptureQueue(t),
+		// The capture path recovers the source on failure, which signals it.
+		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
+		hostProcPath: "/proc",
+	}
+	// Set the clock and requeue as newDefaultController does.
+	w.nowFn = time.Now
+	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
+	for _, o := range objs {
+		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
+			stored := &snapshotv1alpha1.PodSnapshotContent{}
+			require.NoError(t, w.client.Get(context.Background(), client.ObjectKeyFromObject(o), stored))
+			require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, stored)))
+		}
 	}
 	w.checkpointFn = fc.fn
-	w.releaseCheckpointFn = func(int) error { return nil }
 	return w
 }
 
-func TestArtifactPresent(t *testing.T) {
-	assert.False(t, artifactPresent(filepath.Join(t.TempDir(), "missing")))
-	assert.True(t, artifactPresent(t.TempDir()))
+// newTestCaptureQueue builds the capture workqueue with the production rate limiter, shut down at
+// test end so its delaying goroutine does not outlive the test.
+func newTestCaptureQueue(t *testing.T) workqueue.TypedRateLimitingInterface[string] {
+	t.Helper()
+	q := workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.DefaultTypedControllerRateLimiter[string](),
+		workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents-test"},
+	)
+	t.Cleanup(q.ShutDown)
+	return q
 }
 
-// makeWorkOrder builds a PodSnapshotContent work order pinned to a node and checkpoint id.
-// Capture parameters now live on the source pod, so the work order carries only the node
-// label and spec.
-func makeWorkOrder(name, node, checkpointID string) *snapshotv1alpha1.PodSnapshotContent {
+// makeWorkOrder builds a PodSnapshotContent work order pinned to a node.
+func makeWorkOrder(name, node, suffix string) *snapshotv1alpha1.PodSnapshotContent {
 	return &snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:   name,
+			UID:    types.UID(name + "-uid"),
 			Labels: map[string]string{snapshotv1alpha1.SnapshotNodeLabel: node},
 		},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-" + checkpointID},
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: "podsnapshot-" + suffix},
 			Source:         snapshotv1alpha1.PodSnapshotContentSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", UID: types.UID("pod-uid"), Containers: []string{"main"}}, NodeName: node},
 		},
 	}
 }
 
-// makeSourcePod builds a ready source pod that carries the capture parameters the agent reads:
-// the checkpoint-id label and the storage/version annotations checkpointLocationsFromPod needs.
-// The target container comes from the work order (PodReference.Containers), not the pod.
-func makeSourcePod(checkpointID string) *corev1.Pod {
+// makeSourcePod builds a ready source pod with no snapshot annotations. The
+// target and artifact identity come from the work order.
+func makeSourcePod() *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      "worker-0",
 			Namespace: "inference",
 			UID:       types.UID("pod-uid"),
-			Labels:    map[string]string{snapshotv1alpha1.CheckpointIDLabel: checkpointID},
-			Annotations: map[string]string{
-				snapshotv1alpha1.CheckpointArtifactVersionAnnotation: "1",
-			},
+			Labels:    map[string]string{},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
 			ContainerStatuses: []corev1.ContainerStatus{
-				{Name: "main", Ready: true, ContainerID: "containerd://abc123"},
+				// Kubelet reports a container Ready only while it runs.
+				{Name: "main", Ready: true, ContainerID: "containerd://abc123",
+					State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}},
 			},
 		},
 	}
@@ -164,14 +245,7 @@ func TestSingleTargetContainer(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			content := &snapshotv1alpha1.PodSnapshotContent{
-				Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-					Source: snapshotv1alpha1.PodSnapshotContentSource{
-						PodRef: snapshotv1alpha1.PodReference{Name: "worker-0", Containers: tc.containers},
-					},
-				},
-			}
-			got, err := singleTargetContainer(content)
+			got, err := singleTargetContainer(tc.containers)
 			if tc.wantErr {
 				require.Error(t, err)
 				return
@@ -182,9 +256,9 @@ func TestSingleTargetContainer(t *testing.T) {
 	}
 }
 
-// TestReconcileSourcePod_InvalidTargetContainerFails proves the capture path self-defends against a
+// TestReconcileCapture_InvalidTargetContainerFails proves the capture path self-defends against a
 // work order whose PodReference.Containers violates the exactly-one CRD cap.
-func TestReconcileSourcePod_InvalidTargetContainerFails(t *testing.T) {
+func TestReconcileCapture_InvalidTargetContainerFails(t *testing.T) {
 	cases := []struct {
 		name       string
 		containers []string
@@ -197,10 +271,10 @@ func TestReconcileSourcePod_InvalidTargetContainerFails(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 			content.Spec.Source.PodRef.Containers = tc.containers
-			pod := makeSourcePod("x")
+			pod := makeSourcePod()
 			w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
 
-			require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 			got := getContent(t, w, content.Name)
 			cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
@@ -227,66 +301,77 @@ func getPod(t *testing.T, w *NodeController, namespace, name string) *corev1.Pod
 	return p
 }
 
-func TestReconcileSnapshotContent_IgnoresOtherNode(t *testing.T) {
+func TestReconcileCapture_IgnoresOtherNode(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-b", "x")
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content)
 
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 	assert.False(t, fc.wasCalled())
 	got := getContent(t, w, content.Name)
 	assert.Empty(t, got.Status.Conditions)
 }
 
-func TestReconcileSnapshotContent_GateLabelsPodOnSuccess(t *testing.T) {
+// TestReconcileCapture_PromotesPodAndCaptures covers the happy path: a valid source pod is
+// promoted and dumped in one pass, because validation and the dump are one unit of work.
+func TestReconcileCapture_PromotesPodAndCaptures(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	// The gate promotes a valid pod by labeling it; it must NOT run the capture flow itself.
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
-	assert.False(t, fc.wasCalled(), "gate must not invoke the dump directly")
+	assert.True(t, fc.wasCalled())
 	assert.Equal(t, "true", getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel])
+	assert.NotNil(t, meta.FindStatusCondition(
+		getContent(t, w, content.Name).Status.Conditions,
+		snapshotv1alpha1.PodSnapshotConditionReady,
+	))
+}
+
+func TestReconcileCapture_DeletingContentDoesNotLabelPod(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
+	now := metav1.Now()
+	content.DeletionTimestamp = &now
+	content.Finalizers = []string{"test-finalizer"}
+	pod := makeSourcePod()
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]
+	assert.False(t, labeled)
 	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
 }
 
-func TestReconcileSourcePod_InFlightGuard(t *testing.T) {
-	// Content name differs from ID to prove the guard is keyed on the ID, not the content name.
-	content := makeWorkOrder("podsnapshotcontent-mywork", "node-a", "x")
-	pod := makeSourcePod("x")
+func TestReconcileCapture_DeletingContentDoesNotStartCapture(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
+	now := metav1.Now()
+	content.DeletionTimestamp = &now
+	content.Finalizers = []string{"test-finalizer"}
+	pod := makeSourcePod()
 	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-	// Seed the guard using the checkpoint ID ("x"), not the content name.
-	w.inFlight["x"] = struct{}{}
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	got := getContent(t, w, content.Name)
-	assert.Empty(t, got.Status.Conditions, "in-flight guard must not write any status")
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.False(t, fc.wasCalled())
+	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
+	assert.Empty(t, w.clientset.(*k8sfake.Clientset).Actions())
 }
 
-func TestReconcileSourcePod_MissingCheckpointIDFails(t *testing.T) {
+func TestReconcileCapture_ProvenanceInvalidFailsAndUnlabels(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
-	delete(pod.Labels, snapshotv1alpha1.CheckpointIDLabel)
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	got := getContent(t, w, content.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	require.NotNil(t, cond)
-	assert.Equal(t, "MissingCheckpointID", cond.Reason)
-}
-
-func TestReconcileSourcePod_ProvenanceInvalidFailsAndUnlabels(t *testing.T) {
-	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	pod.UID = types.UID("stale-uid") // UID mismatch vs the work order's pinned source UID
 	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
 	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	cond := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond)
@@ -295,100 +380,58 @@ func TestReconcileSourcePod_ProvenanceInvalidFailsAndUnlabels(t *testing.T) {
 	assert.False(t, labeled, "eligible label must be removed on cancellation")
 }
 
-func TestReconcileSourcePod_InFlightShortCircuits(t *testing.T) {
-	// Content name differs from ID to prove the guard is keyed on the ID, not the content name.
-	content := makeWorkOrder("podsnapshotcontent-mywork", "node-a", "x")
-	pod := makeSourcePod("x")
-	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-	// A dump is already in flight: tryAcquire short-circuits before any further work, so a second
-	// reconcile does nothing — no status write, no relabel. Guard keyed on ID "x".
-	w.inFlight["x"] = struct{}{}
+// TestReconcileCapture_ConcurrentTriggerCannotFailARunningCapture is the regression the capture
+// Lease used to cover: the dump turns the source terminal, so a trigger landing mid-dump would
+// read a dead pod and write a sticky SourcePodGone. The key is in progress, so it is held.
+func TestReconcileCapture_ConcurrentTriggerCannotFailARunningCapture(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := makeSourcePod()
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	dumping := make(chan struct{})
+	finish := make(chan struct{})
+	w.checkpointFn = func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		close(dumping)
+		<-finish
+		// The dump kills the source: by the time it returns, the pod is terminal.
+		terminal := makeSourcePod()
+		terminal.Status.Phase = corev1.PodFailed
+		require.NoError(t, w.client.Update(ctx, terminal))
+		return fc.fn(ctx, params)
+	}
 
-	got := getPod(t, w, "inference", "worker-0")
-	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions, "in-flight dump must not be touched")
-	assert.Equal(t, "true", got.Labels[snapshotv1alpha1.CaptureEligibleLabel], "in-flight dump must not be unlabeled")
-}
+	w.captureQueue.Add(content.Name)
+	name, _ := w.captureQueue.Get()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.processCaptureQueueItem(context.Background(), name)
+	}()
 
-func TestReconcileSourcePod_GuardSurvivesWorkOrderRecreation(t *testing.T) {
-	// A PodSnapshot delete+recreate yields a new content name but the same checkpoint ID.
-	// The in-flight guard is keyed on the ID, so the new work order must not start a second dump.
-	content := makeWorkOrder("podsnapshotcontent-recreated", "node-a", "x")
-	pod := makeSourcePod("x")
-	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-	// Seed guard with ID "x" — simulates the original work order's dump still running.
-	w.inFlight["x"] = struct{}{}
+	<-dumping
+	// Both informers fire while the dump runs; neither may reach a reconcile.
+	w.enqueueContent(mustUnstructured(t, content))
+	w.enqueueCaptureForSourcePod(pod)
+	assert.Equal(t, 0, w.captureQueue.Len(), "a work order being captured must not be handed to a second worker")
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-
-	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions, "second work order must not start a dump or write status")
-}
-
-func TestReconcileSourcePod_InvalidCheckpointIDFails(t *testing.T) {
-	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
-	// A label value must start and end with an alphanumeric character — a leading
-	// dash is invalid regardless of the rest of the content.
-	pod.Labels[snapshotv1alpha1.CheckpointIDLabel] = "-bad-id"
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	close(finish)
+	<-done
 
 	got := getContent(t, w, content.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	require.NotNil(t, cond)
-	assert.Equal(t, "InvalidCheckpointID", cond.Reason)
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 }
 
-func TestReconcileSourcePod_CheckpointIDWithInvalidLeaseNameFails(t *testing.T) {
-	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
-	// Underscores are valid in label values but invalid in DNS-1123 Lease names.
-	pod.Labels[snapshotv1alpha1.CheckpointIDLabel] = "bad_id"
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-
-	got := getContent(t, w, content.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	require.NotNil(t, cond)
-	assert.Equal(t, "InvalidCheckpointID", cond.Reason)
-	assert.Contains(t, cond.Message, "invalid Lease name")
-}
-
-func TestReconcileSourcePod_DottedCheckpointIDIsValid(t *testing.T) {
-	// A SnapshotJob name like "warm.worker" is a valid Kubernetes object name (RFC
-	// 1123 subdomain) and a valid label value, but not a valid DNS-1123 label — the
-	// checkpoint ID validation must use label-value rules, not the stricter
-	// DNS-1123-label rules, or a dotted name would be wrongly rejected here even
-	// though the operator already accepted it when creating the source Job.
-	content := makeWorkOrder("podsnapshotcontent-dotted", "node-a", "warm.worker")
-	pod := makeSourcePod("warm.worker")
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
-	// Seed the in-flight guard so reconcileSourcePod returns right after ID
-	// validation instead of proceeding into the full dump pipeline — this test
-	// only cares whether validation itself accepts the dotted ID.
-	w.inFlight["warm.worker"] = struct{}{}
-
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-
-	got := getContent(t, w, content.Name)
-	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	assert.Nil(t, cond, "a dotted checkpoint ID must not be rejected as InvalidCheckpointID")
-}
-
-func TestReconcileSnapshotContent_FailedContainerUnsticksAndFails(t *testing.T) {
+func TestReconcileCapture_FailedContainerUnsticksAndFails(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        "worker-0",
-			Namespace:   "inference",
-			UID:         types.UID("pod-uid"),
-			Labels:      map[string]string{snapshotv1alpha1.CheckpointIDLabel: "abc"},
-			Annotations: map[string]string{snapshotv1alpha1.TargetContainersAnnotation: "main"},
+			Name:      "worker-0",
+			Namespace: "inference",
+			UID:       types.UID("pod-uid"),
+			Labels:    map[string]string{},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{
@@ -404,7 +447,7 @@ func TestReconcileSnapshotContent_FailedContainerUnsticksAndFails(t *testing.T) 
 	w := makeNodeController(t, fc, content, pod)
 	w.runtime = rt
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
@@ -415,7 +458,6 @@ func TestReconcileSnapshotContent_FailedContainerUnsticksAndFails(t *testing.T) 
 	// Only the still-running sibling is resolved for the SIGKILL; the dead container is skipped.
 	assert.Equal(t, []string{"main-id"}, rt.resolvedContainerIDs)
 	assert.False(t, fc.wasCalled())
-	assert.Empty(t, w.inFlight)
 }
 
 func TestFailCheckpointOnContainerExit_IgnoresCleanExit(t *testing.T) {
@@ -425,63 +467,148 @@ func TestFailCheckpointOnContainerExit_IgnoresCleanExit(t *testing.T) {
 		{Name: "helper", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}},
 	}}}
 
-	handled := w.failCheckpointOnContainerExit(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, pod)
+	handled, err := w.failCheckpointOnContainerExit(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, pod)
+	require.NoError(t, err)
 	assert.False(t, handled)
 }
 
-func TestReconcileSnapshotContent_OpaqueNameUsesPodLabel(t *testing.T) {
-	// The work order name does not encode the pod's checkpoint id: the name is opaque and the
-	// pod label is the sole source of truth. Capture must proceed using the pod label ("abc").
+// TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource is the regression behind moving the
+// ownership guard above the unstick sweep: mid-dump the target shows a non-zero exit, and a
+// sibling reaching that sweep would SIGKILL the container the owner is still dumping.
+func TestReconcileCapture_NonOwnerNeverKillsTheOwnersSource(t *testing.T) {
+	owner := makeWorkOrder("podsnapshotcontent-old", "node-a", "abc")
+	owner.CreationTimestamp = metav1.Unix(1000, 0)
+	sibling := makeWorkOrder("podsnapshotcontent-new", "node-a", "abc")
+	sibling.CreationTimestamp = metav1.Unix(2000, 0)
+
+	// The pod as it looks while the owner's dump is terminating the target.
+	pod := makeSourcePod()
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{
+		{Name: "main", State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137}}, ContainerID: "containerd://main-id"},
+		{Name: "helper", State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}, ContainerID: "containerd://helper-id"},
+	}
+	fc := &fakeCheckpointer{}
+	rt := &fakeRuntime{}
+	w := makeNodeController(t, fc, owner, sibling, pod)
+	w.runtime = rt
+
+	require.NoError(t, w.reconcileCapture(context.Background(), sibling.Name))
+
+	assert.Empty(t, rt.resolvedContainerIDs,
+		"a non-owner must not resolve or signal containers of a pod another work order is dumping")
+	assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), "CheckpointFailed"),
+		"a non-owner must not announce a failure for the owner's pod")
+	assert.Empty(t, getContent(t, w, sibling.Name).Status.Conditions,
+		"a non-owner must not write its own terminal status from the owner's pod state")
+	assert.Empty(t, getContent(t, w, owner.Name).Status.Conditions)
+	assert.False(t, fc.wasCalled())
+}
+
+// TestReconcileCapture_ContainerExitStatusWriteErrorRequeues keeps the unstick path on the same
+// retry contract as every other terminal write: an unwritten status surfaces as an error.
+func TestReconcileCapture_ContainerExitStatusWriteErrorRequeues(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	content.CreationTimestamp = metav1.Unix(1000, 0)
+	pod := podWithFailedSibling()
+	funcs := interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			return errors.New("status patch rejected")
+		},
+	}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, pod)
+
+	err := w.reconcileCapture(context.Background(), content.Name)
+
+	require.Error(t, err, "an unwritten terminal status must requeue, not be swallowed")
+	assert.Contains(t, err.Error(), "status patch rejected")
+	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
+}
+
+func TestReconcileCapture_UsesContentUIDArtifactIdentity(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-unrelated-name", "node-a", "abc")
-	pod := makeSourcePod("abc")
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	require.Eventually(t, fc.wasCalled, time.Second, 5*time.Millisecond)
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
-	// The checkpoint id and destination come from the pod label, not the work order name.
+	require.True(t, fc.wasCalled())
 	params := fc.lastParams()
-	assert.Equal(t, "abc", params.CheckpointID)
-	assert.Equal(t, filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1"), params.HostPath)
-
-	// setSnapshotContentSucceeded runs after checkpointFn returns, so poll for the Ready condition rather than reading once.
-	require.Eventually(t, func() bool {
-		c := &snapshotv1alpha1.PodSnapshotContent{}
-		if err := w.client.Get(context.Background(), types.NamespacedName{Name: content.Name}, c); err != nil {
-			return false
-		}
-		return meta.FindStatusCondition(c.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady) != nil
-	}, time.Second, 5*time.Millisecond)
+	assert.Equal(t, string(content.UID), params.ContentUID)
+	assert.Equal(t, filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main"), params.HostPath)
+	assert.NotNil(t, meta.FindStatusCondition(
+		getContent(t, w, content.Name).Status.Conditions,
+		snapshotv1alpha1.PodSnapshotConditionReady,
+	))
 }
 
-func TestReconcileSnapshotContent_ResumeWritesReadyAndReleases(t *testing.T) {
+func TestReconcileCapture_ResumeWritesReady(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	pod := makeSourcePod("abc")
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	released := false
-	w.releaseCheckpointFn = func(containerPID int) error {
-		assert.Equal(t, 4242, containerPID)
-		released = true
-		return nil
-	}
 	// Pre-create the artifact directory at the resolved destination so the resume check fires.
-	dest := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
 	require.NoError(t, os.MkdirAll(dest, 0o755))
-	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{CheckpointID: "abc"}))
+	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"}}))
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 	assert.False(t, fc.wasCalled())
-	assert.True(t, released)
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
 	require.NotNil(t, cond)
 }
 
-func TestReconcileSourcePod_ReadyDoesNotStarveNewDump(t *testing.T) {
+// TestReconcileCapture_ArtifactRecoveryPrecedesLivenessFailures covers the crash window:
+// the dump committed the artifact and terminated the source (pod Failed, target container
+// exited 137, PID unresolvable), but the agent died before the Ready write. Recovery must
+// mark Ready instead of tripping any liveness-derived failure.
+func TestReconcileCapture_ArtifactRecoveryPrecedesLivenessFailures(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := makeSourcePod()
+	pod.Status.Phase = corev1.PodFailed
+	pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
+		Name:  "main",
+		State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "Error"}},
+	}}
+	fc := &fakeCheckpointer{}
+	rt := &fakeRuntime{} // PID 0 → ResolveContainer would error if reached
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = rt
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
+	require.NoError(t, os.MkdirAll(dest, 0o755))
+	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"}}))
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.False(t, fc.wasCalled())
+	assert.Empty(t, rt.resolvedContainerIDs, "recovery must not resolve or signal the dead container")
+	got := getContent(t, w, content.Name)
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+// TestReconcileCapture_TerminalPodWithoutArtifactFails proves the artifact-first ordering
+// does not swallow genuine failures: a dead source with no committed artifact stays terminal.
+func TestReconcileCapture_TerminalPodWithoutArtifactFails(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := makeSourcePod()
+	pod.Status.Phase = corev1.PodFailed
+	pod.Status.ContainerStatuses = nil
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	got := getContent(t, w, content.Name)
+	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, cond)
+	assert.Equal(t, "SourcePodGone", cond.Reason)
+}
+
+// TestReconcileCapture_ReadyDoesNotStarveNewDump: a finished work order does not keep ownership
+// of its source pod.
+func TestReconcileCapture_ReadyDoesNotStarveNewDump(t *testing.T) {
 	ready := makeWorkOrder("podsnapshotcontent-old", "node-a", "abc")
 	ready.CreationTimestamp = metav1.Unix(1000, 0)
 	meta.SetStatusCondition(&ready.Status.Conditions, metav1.Condition{
@@ -492,16 +619,16 @@ func TestReconcileSourcePod_ReadyDoesNotStarveNewDump(t *testing.T) {
 	})
 	pending := makeWorkOrder("podsnapshotcontent-new", "node-a", "abc")
 	pending.CreationTimestamp = metav1.Unix(2000, 0)
-	pod := makeSourcePod("abc")
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, ready, pending, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	require.Eventually(t, fc.wasCalled, time.Second, 5*time.Millisecond)
+	require.NoError(t, w.reconcileCapture(context.Background(), pending.Name))
+	assert.True(t, fc.wasCalled())
 }
 
-func TestReconcileSourcePod_InvalidReadySpecDoesNotStarveNewDump(t *testing.T) {
+func TestReconcileCapture_InvalidReadySpecDoesNotStarveNewDump(t *testing.T) {
 	ready := makeWorkOrder("podsnapshotcontent-old", "node-a", "abc")
 	ready.CreationTimestamp = metav1.Unix(1000, 0)
 	ready.Spec.Source.PodRef.Containers = nil
@@ -513,176 +640,398 @@ func TestReconcileSourcePod_InvalidReadySpecDoesNotStarveNewDump(t *testing.T) {
 	})
 	pending := makeWorkOrder("podsnapshotcontent-new", "node-a", "abc")
 	pending.CreationTimestamp = metav1.Unix(2000, 0)
-	pod := makeSourcePod("abc")
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, ready, pending, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	require.Eventually(t, fc.wasCalled, time.Second, 5*time.Millisecond)
+	require.NoError(t, w.reconcileCapture(context.Background(), pending.Name))
+	assert.True(t, fc.wasCalled())
 }
 
-func TestReconcileSourcePod_ReadyRetriesSentinel(t *testing.T) {
-	ready := makeWorkOrder("podsnapshotcontent-ready", "node-a", "abc")
-	meta.SetStatusCondition(&ready.Status.Conditions, metav1.Condition{
-		Type:    snapshotv1alpha1.PodSnapshotConditionReady,
-		Status:  metav1.ConditionTrue,
-		Reason:  "Captured",
-		Message: "Checkpoint captured and verified",
-	})
-	pod := makeSourcePod("abc")
+// TestReconcileCapture_OlderWorkOrderOwnsTheSourcePod pins one-capture-per-pod: keys are per work
+// order, so the newer sibling must stand down.
+func TestReconcileCapture_OlderWorkOrderOwnsTheSourcePod(t *testing.T) {
+	older := makeWorkOrder("podsnapshotcontent-old", "node-a", "abc")
+	older.CreationTimestamp = metav1.Unix(1000, 0)
+	newer := makeWorkOrder("podsnapshotcontent-new", "node-a", "abc")
+	newer.CreationTimestamp = metav1.Unix(2000, 0)
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
-	w := makeNodeController(t, fc, ready, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: 11}
-	released := false
-	w.releaseCheckpointFn = func(pid int) error {
-		assert.Equal(t, 11, pid)
-		released = true
-		return nil
-	}
+	w := makeNodeController(t, fc, older, newer, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	assert.False(t, fc.wasCalled())
-	assert.True(t, released)
+	require.NoError(t, w.reconcileCapture(context.Background(), newer.Name))
+
+	assert.False(t, fc.wasCalled(), "the newer work order must not dump while an older one is active")
+	assert.Empty(t, getContent(t, w, newer.Name).Status.Conditions)
 }
 
-func TestReconcileSourcePod_ReadyReleaseSkipsStalePodUID(t *testing.T) {
-	ready := makeWorkOrder("podsnapshotcontent-ready", "node-a", "abc")
-	meta.SetStatusCondition(&ready.Status.Conditions, metav1.Condition{
-		Type:    snapshotv1alpha1.PodSnapshotConditionReady,
-		Status:  metav1.ConditionTrue,
-		Reason:  "Captured",
-		Message: "Checkpoint captured and verified",
-	})
-	pod := makeSourcePod("abc")
-	pod.UID = types.UID("other-uid")
-	fc := &fakeCheckpointer{}
-	w := makeNodeController(t, fc, ready, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: 11}
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
-
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	assert.False(t, fc.wasCalled())
-	assert.False(t, released)
-}
-
-func TestReconcileSourcePod_ReadyReleaseFailureKillsTarget(t *testing.T) {
-	ready := makeWorkOrder("podsnapshotcontent-ready", "node-a", "abc")
-	meta.SetStatusCondition(&ready.Status.Conditions, metav1.Condition{
-		Type:    snapshotv1alpha1.PodSnapshotConditionReady,
-		Status:  metav1.ConditionTrue,
-		Reason:  "Captured",
-		Message: "Checkpoint captured and verified",
-	})
-	pod := makeSourcePod("abc")
-	ctx, target := startKillableTarget(t)
-	w := makeNodeController(t, &fakeCheckpointer{}, ready, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: target.Process.Pid}
-	w.releaseCheckpointFn = func(int) error { return errors.New("sentinel write rejected") }
-
-	require.Error(t, w.reconcileSourcePod(context.Background(), pod))
-	requireKilledBySIGKILL(t, ctx, target)
-}
-
-func TestRunCheckpoint_LeaseCancelledAfterDumpFailsAndKills(t *testing.T) {
-	orig := checkpointLeaseRenewInterval
-	checkpointLeaseRenewInterval = time.Millisecond
-	t.Cleanup(func() { checkpointLeaseRenewInterval = orig })
-
-	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	w := makeNodeController(t, &fakeCheckpointer{}, content)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
-	w.checkpointFn = func(ctx context.Context, params CheckpointParams) error {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(2 * time.Second):
-			t.Fatal("lease ctx was not cancelled")
-			return nil
-		}
-	}
-	ctx, target := startKillableTarget(t)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-abc"}
-	artifactPath := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
-
-	w.runCheckpoint(context.Background(), content, pod, "main", "abc123", target.Process.Pid, "abc", artifactPath, leaseKey, "abc")
-
-	assert.False(t, released)
-	requireKilledBySIGKILL(t, ctx, target)
-	got := getContent(t, w, content.Name)
-	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
-	failed := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	require.NotNil(t, failed)
-	assert.Equal(t, "LeaseCancelled", failed.Reason)
-}
-
-func TestRunCheckpoint_LeaseCancelledConflictReadyDoesNotKill(t *testing.T) {
-	orig := checkpointLeaseRenewInterval
-	checkpointLeaseRenewInterval = time.Millisecond
-	t.Cleanup(func() { checkpointLeaseRenewInterval = orig })
-
-	stored := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
-		Type:    snapshotv1alpha1.PodSnapshotConditionReady,
-		Status:  metav1.ConditionTrue,
-		Reason:  "Captured",
-		Message: "Checkpoint captured and verified",
-	})
-	funcs := interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			sc, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-			if ok {
-				if cond := meta.FindStatusCondition(sc.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed); cond != nil && cond.Status == metav1.ConditionTrue {
-					return conflictErr()
-				}
-			}
-			return c.Status().Patch(ctx, obj, patch, opts...)
+// TestReconcileCapture_RunningCaptureKeepsItsSourceContainer proves that a work order which comes
+// to sort first while a dump runs waits: one dump per container at a time.
+func TestReconcileCapture_RunningCaptureKeepsItsSourceContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// arrive changes the cached work orders while the first capture runs.
+		arrive func(t *testing.T, w *NodeController, capturing, newcomer *snapshotv1alpha1.PodSnapshotContent)
+	}{
+		{
+			// Creation times have one-second resolution, so the tie falls to the name.
+			name: "a work order created later in the same second sorts first",
+			arrive: func(*testing.T, *NodeController, *snapshotv1alpha1.PodSnapshotContent, *snapshotv1alpha1.PodSnapshotContent) {
+			},
 		},
-	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
-	releaseCalls := 0
-	w.releaseCheckpointFn = func(int) error {
-		releaseCalls++
-		return nil
-	}
-	w.checkpointFn = func(ctx context.Context, params CheckpointParams) error {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(2 * time.Second):
-			t.Fatal("lease ctx was not cancelled")
-			return nil
-		}
-	}
-	_, target := startKillableTarget(t)
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-abc"}
-	artifactPath := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
+		{
+			name: "the capturing work order is deleted",
+			arrive: func(t *testing.T, w *NodeController, capturing, newcomer *snapshotv1alpha1.PodSnapshotContent) {
+				newcomer.CreationTimestamp = metav1.Unix(2000, 0)
+				deleting := capturing.DeepCopy()
+				deleting.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+				deleting.Finalizers = []string{"test"}
+				require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, deleting)))
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capturing := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
+			capturing.CreationTimestamp = metav1.Unix(1000, 0)
+			pod := makeSourcePod()
+			w := makeNodeController(t, &fakeCheckpointer{}, capturing, pod)
+			w.runtime = &fakeRuntime{resolveContainerPID: 7}
 
-	w.runCheckpoint(context.Background(), makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc"), pod, "main", "abc123", target.Process.Pid, "abc", artifactPath, leaseKey, "abc")
+			var mu sync.Mutex
+			var dumped []string
+			dumping := make(chan struct{})
+			finish := make(chan struct{})
+			w.checkpointFn = func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				mu.Lock()
+				dumped = append(dumped, params.ContentUID)
+				first := len(dumped) == 1
+				mu.Unlock()
+				if first {
+					close(dumping)
+					<-finish
+				}
+				return nil, nil
+			}
+			dumps := func() []string {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]string(nil), dumped...)
+			}
 
-	require.NoError(t, target.Process.Signal(syscall.Signal(0)), "stale holder must not SIGKILL after another holder marked Ready")
-	require.Zero(t, releaseCalls, "stale holder must not release after Ready wins the conflict")
-	require.NotNil(t, meta.FindStatusCondition(
-		getContent(t, w, stored.Name).Status.Conditions,
-		snapshotv1alpha1.PodSnapshotConditionReady,
-	))
+			done := make(chan error, 1)
+			go func() { done <- w.reconcileCapture(context.Background(), capturing.Name) }()
+			<-dumping
+
+			newcomer := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
+			newcomer.CreationTimestamp = capturing.CreationTimestamp
+			tc.arrive(t, w, capturing, newcomer)
+			require.NoError(t, w.client.Create(context.Background(), newcomer))
+			require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, newcomer)))
+
+			require.NoError(t, w.reconcileCapture(context.Background(), newcomer.Name))
+
+			assert.Equal(t, []string{string(capturing.UID)}, dumps(),
+				"a work order must not dump a container that another work order is dumping")
+			assert.Empty(t, getContent(t, w, newcomer.Name).Status.Conditions)
+
+			close(finish)
+			require.NoError(t, <-done)
+
+			// The container is free again once the capture that held it has ended.
+			require.NoError(t, w.reconcileCapture(context.Background(), newcomer.Name))
+			assert.Equal(t, []string{string(capturing.UID), string(newcomer.UID)}, dumps())
+		})
+	}
 }
 
-func TestReconcileSnapshotContent_PodNotFoundFails(t *testing.T) {
+// TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer proves the claim lasts as long as
+// the dump, which runs on past the checkpoint deadline.
+func TestReconcileCapture_DumpPastItsDeadlineKeepsItsSourceContainer(t *testing.T) {
+	overrun := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
+	overrun.CreationTimestamp = metav1.Unix(1000, 0)
+	w := makeNodeController(t, &fakeCheckpointer{}, overrun, makeSourcePod())
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	w.config.Checkpoint = snapshottypes.CheckpointSpec{TimeoutSeconds: ptr.To(1)}
+
+	var mu sync.Mutex
+	var dumped []string
+	deadlinePassed := make(chan struct{})
+	finish := make(chan struct{})
+	w.checkpointFn = func(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		mu.Lock()
+		dumped = append(dumped, params.ContentUID)
+		first := len(dumped) == 1
+		mu.Unlock()
+		if first {
+			<-ctx.Done()
+			close(deadlinePassed)
+			<-finish
+		}
+		return nil, nil
+	}
+	dumps := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), dumped...)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- w.reconcileCapture(context.Background(), overrun.Name) }()
+	<-deadlinePassed
+
+	// Created in the same second with a name that sorts first, so the order gives it the pod.
+	waiting := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
+	waiting.CreationTimestamp = overrun.CreationTimestamp
+	require.NoError(t, w.client.Create(context.Background(), waiting))
+	require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, waiting)))
+
+	// Every redelivery finds the claim held, for as long as the dump runs.
+	for range 3 {
+		w.captureQueue.Add(waiting.Name)
+		name, _ := w.captureQueue.Get()
+		w.processCaptureQueueItem(context.Background(), name)
+	}
+	assert.Equal(t, []string{string(overrun.UID)}, dumps(),
+		"a work order must not dump a container whose dump outlived its deadline and still runs")
+	assert.Empty(t, getContent(t, w, waiting.Name).Status.Conditions)
+
+	close(finish)
+	require.NoError(t, <-done)
+
+	require.NoError(t, w.reconcileCapture(context.Background(), waiting.Name))
+	assert.Equal(t, []string{string(overrun.UID), string(waiting.UID)}, dumps())
+}
+
+// TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep proves the claim is taken
+// above the unstick sweep, which would SIGKILL the container that is being dumped.
+func TestReconcileCapture_RunningCaptureKeepsItsSourceContainerFromTheSweep(t *testing.T) {
+	capturing := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
+	capturing.CreationTimestamp = metav1.Unix(1000, 0)
+	pod := makeSourcePod()
+	pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+		Name: "helper", ContainerID: "containerd://helper-id",
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+	})
+	rt := &fakeRuntime{resolveContainerPID: 7}
+	w := makeNodeController(t, &fakeCheckpointer{}, capturing, pod)
+	w.runtime = rt
+
+	var once sync.Once
+	dumping := make(chan struct{})
+	finish := make(chan struct{})
+	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		once.Do(func() {
+			close(dumping)
+			<-finish
+		})
+		return nil, nil
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- w.reconcileCapture(context.Background(), capturing.Name) }()
+	<-dumping
+
+	failed := getPod(t, w, pod.Namespace, pod.Name)
+	failed.Status.ContainerStatuses[1].State = corev1.ContainerState{
+		Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"},
+	}
+	require.NoError(t, w.client.Status().Update(context.Background(), failed))
+	// PID 0 → ResolveContainer errors → a sweep records its containers and sends no real signal.
+	rt.mu.Lock()
+	rt.resolveContainerPID = 0
+	resolvedByTheCapture := len(rt.resolvedContainerIDs)
+	rt.mu.Unlock()
+
+	// Created in the same second with a name that sorts first, so the order gives it the pod.
+	waiting := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
+	waiting.CreationTimestamp = capturing.CreationTimestamp
+	require.NoError(t, w.client.Create(context.Background(), waiting))
+	require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, waiting)))
+
+	require.NoError(t, w.reconcileCapture(context.Background(), waiting.Name))
+
+	rt.mu.Lock()
+	swept := append([]string(nil), rt.resolvedContainerIDs[resolvedByTheCapture:]...)
+	rt.mu.Unlock()
+	assert.Empty(t, swept,
+		"a work order must not resolve or signal containers of a pod while its target container is being dumped")
+	assert.False(t, sawEventReason(w.clientset.(*k8sfake.Clientset), "CheckpointFailed"),
+		"a waiting work order must not announce a failure for a pod that is being dumped")
+	assert.Empty(t, getContent(t, w, waiting.Name).Status.Conditions)
+
+	close(finish)
+	require.NoError(t, <-done)
+}
+
+// TestReconcileCapture_RunningCaptureHoldsOnlyItsSourceContainer proves the claim covers one
+// container: a work order for another container of the pod is not held back.
+func TestReconcileCapture_RunningCaptureHoldsOnlyItsSourceContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// retarget points the newcomer at a container other than the one being dumped.
+		retarget func(newcomer *snapshotv1alpha1.PodSnapshotContent)
+	}{
+		{
+			name: "another container of the same pod",
+			retarget: func(newcomer *snapshotv1alpha1.PodSnapshotContent) {
+				newcomer.Spec.Source.PodRef.Containers = []string{"sidecar"}
+			},
+		},
+		{
+			name: "a container of the same name in another pod",
+			retarget: func(newcomer *snapshotv1alpha1.PodSnapshotContent) {
+				newcomer.Spec.Source.PodRef.Name = "worker-1"
+				newcomer.Spec.Source.PodRef.UID = types.UID("other-pod-uid")
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capturing := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
+			capturing.CreationTimestamp = metav1.Unix(1000, 0)
+			pod := makeSourcePod()
+			pod.Spec.Containers = append(pod.Spec.Containers, corev1.Container{Name: "sidecar"})
+			pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{
+				Name: "sidecar", Ready: true, ContainerID: "containerd://def456",
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+			})
+			otherPod := makeSourcePod()
+			otherPod.Name = "worker-1"
+			otherPod.UID = types.UID("other-pod-uid")
+			w := makeNodeController(t, &fakeCheckpointer{}, capturing, pod, otherPod)
+			w.runtime = &fakeRuntime{resolveContainerPID: 7}
+
+			var mu sync.Mutex
+			var dumped []string
+			dumping := make(chan struct{})
+			finish := make(chan struct{})
+			w.checkpointFn = func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				mu.Lock()
+				dumped = append(dumped, params.ContentUID)
+				first := len(dumped) == 1
+				mu.Unlock()
+				if first {
+					close(dumping)
+					<-finish
+				}
+				return nil, nil
+			}
+
+			done := make(chan error, 1)
+			go func() { done <- w.reconcileCapture(context.Background(), capturing.Name) }()
+			<-dumping
+
+			// Created in the same second with a name that sorts first, so the order lets it through.
+			newcomer := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
+			newcomer.CreationTimestamp = capturing.CreationTimestamp
+			tc.retarget(newcomer)
+			require.NoError(t, w.client.Create(context.Background(), newcomer))
+			require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, newcomer)))
+
+			require.NoError(t, w.reconcileCapture(context.Background(), newcomer.Name))
+
+			mu.Lock()
+			got := append([]string(nil), dumped...)
+			mu.Unlock()
+			assert.Equal(t, []string{string(capturing.UID), string(newcomer.UID)}, got,
+				"the claim on one container must not hold back a dump of another container")
+
+			close(finish)
+			require.NoError(t, <-done)
+		})
+	}
+}
+
+// TestReconcileCapture_EndedCaptureFreesItsSourceContainer proves a capture that ends without a
+// recorded checkpoint frees its container, so later work orders do not wait for an agent restart.
+func TestReconcileCapture_EndedCaptureFreesItsSourceContainer(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// dump is how the dump of the first work order ends.
+		dump func() (*pagebroker.PublishedArtifact, error)
+		// rejectResult fails the status write that follows the dump of the first work order.
+		rejectResult bool
+	}{
+		{
+			name: "the dump fails",
+			dump: func() (*pagebroker.PublishedArtifact, error) { return nil, errors.New("criu boom") },
+		},
+		{
+			name: "the dump panics",
+			dump: func() (*pagebroker.PublishedArtifact, error) { panic("boom") },
+		},
+		{
+			name:         "the result is not recorded",
+			dump:         func() (*pagebroker.PublishedArtifact, error) { return nil, nil },
+			rejectResult: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := makeWorkOrder("podsnapshotcontent-b", "node-a", "b")
+			first.CreationTimestamp = metav1.Unix(1000, 0)
+			var dumped []string
+			funcs := interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, _ string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					// Only a write after the dump is the result: a write before it must land.
+					if tc.rejectResult && obj.GetName() == first.Name && len(dumped) > 0 {
+						return errors.New("apiserver unavailable")
+					}
+					return c.Status().Patch(ctx, obj, patch, opts...)
+				},
+			}
+			w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, first, makeSourcePod())
+			w.runtime = &fakeRuntime{resolveContainerPID: 7}
+			w.checkpointFn = func(_ context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				dumped = append(dumped, params.ContentUID)
+				if params.ContentUID == string(first.UID) {
+					return tc.dump()
+				}
+				return nil, nil
+			}
+
+			// Through the queue worker, which is what recovers a panic.
+			w.captureQueue.Add(first.Name)
+			name, _ := w.captureQueue.Get()
+			w.processCaptureQueueItem(context.Background(), name)
+			require.Equal(t, []string{string(first.UID)}, dumped)
+
+			// Same second, a name that sorts first: only a leftover claim could stop it.
+			next := makeWorkOrder("podsnapshotcontent-a", "node-a", "a")
+			next.CreationTimestamp = first.CreationTimestamp
+			require.NoError(t, w.client.Create(context.Background(), next))
+			require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, next)))
+
+			require.NoError(t, w.reconcileCapture(context.Background(), next.Name))
+			assert.Equal(t, []string{string(first.UID), string(next.UID)}, dumped,
+				"a capture that ended must not keep its source container claimed")
+		})
+	}
+}
+
+func TestReconcileCapture_ReadyContentIsNoOp(t *testing.T) {
+	ready := makeWorkOrder("podsnapshotcontent-ready", "node-a", "abc")
+	meta.SetStatusCondition(&ready.Status.Conditions, metav1.Condition{
+		Type:    snapshotv1alpha1.PodSnapshotConditionReady,
+		Status:  metav1.ConditionTrue,
+		Reason:  "Captured",
+		Message: "Checkpoint captured and verified",
+	})
+	pod := makeSourcePod()
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, ready, pod)
+
+	// A Ready work order is terminal: nothing to dump, nothing to release —
+	// the dump already terminated the source process.
+	require.NoError(t, w.reconcileCapture(context.Background(), ready.Name))
+	assert.False(t, fc.wasCalled())
+}
+
+func TestReconcileCapture_PodNotFoundFails(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	w := makeNodeController(t, &fakeCheckpointer{}, content) // no pod
 
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond)
@@ -703,22 +1052,25 @@ func TestClassifySourcePod(t *testing.T) {
 		return p
 	}
 
-	reason, _ := classifySourcePod(content, running("pod-uid", corev1.PodRunning, false))
+	reason, _ := classifySourcePodIdentity(content, running("pod-uid", corev1.PodRunning, false))
 	assert.Equal(t, "", reason)
 
-	reason, _ = classifySourcePod(content, running("other-uid", corev1.PodRunning, false))
+	reason, _ = classifySourcePodIdentity(content, running("other-uid", corev1.PodRunning, false))
 	assert.Equal(t, "StalePodReference", reason)
 
+	reason, _ = classifySourcePodLiveness(running("pod-uid", corev1.PodRunning, false))
+	assert.Equal(t, "", reason)
+
 	for _, phase := range []corev1.PodPhase{corev1.PodFailed, corev1.PodSucceeded} {
-		reason, _ = classifySourcePod(content, running("pod-uid", phase, false))
+		reason, _ = classifySourcePodLiveness(running("pod-uid", phase, false))
 		assert.Equal(t, "SourcePodGone", reason)
 	}
 
-	reason, _ = classifySourcePod(content, running("pod-uid", corev1.PodRunning, true))
+	reason, _ = classifySourcePodLiveness(running("pod-uid", corev1.PodRunning, true))
 	assert.Equal(t, "SourcePodGone", reason)
 }
 
-func TestReconcileSnapshotContent_StalePodUIDFails(t *testing.T) {
+func TestReconcileCapture_StalePodUIDFails(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("different-uid")},
@@ -727,14 +1079,14 @@ func TestReconcileSnapshotContent_StalePodUIDFails(t *testing.T) {
 	}
 	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
 
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond)
 	assert.Equal(t, "StalePodReference", cond.Reason)
 }
 
-func TestReconcileSnapshotContent_PodFailedFails(t *testing.T) {
+func TestReconcileCapture_PodFailedFails(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")},
@@ -743,133 +1095,63 @@ func TestReconcileSnapshotContent_PodFailedFails(t *testing.T) {
 	}
 	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
 
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond)
 	assert.Equal(t, "SourcePodGone", cond.Reason)
 }
 
-func TestReconcileSnapshotContent_NotReadyQuiesceNoOp(t *testing.T) {
+func TestReconcileCapture_NotReadyQuiesceNoOp(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	pod.Status.ContainerStatuses[0].Ready = false
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content, pod)
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 	assert.False(t, fc.wasCalled())
 	got := getContent(t, w, content.Name)
 	assert.Empty(t, got.Status.Conditions)
 }
 
-func TestReconcileSnapshotContent_CapturesFromPod(t *testing.T) {
+func TestReconcileCapture_CapturesFromPod(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	pod := makeSourcePod("abc")
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 7}
-	unblocked := make(chan struct{})
-	t.Cleanup(func() {
-		select {
-		case <-unblocked:
-		default:
-			close(unblocked)
-		}
-	})
-	w.checkpointFn = func(ctx context.Context, params CheckpointParams) error {
-		err := fc.fn(ctx, params)
-		<-unblocked
-		return err
-	}
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
-	// acquireLease runs synchronously in reconcileSourcePod before the goroutine is launched.
-	// Hold the dump so releaseLease cannot delete the Lease before this assertion.
-	_, err := w.clientset.CoordinationV1().Leases("inference").Get(context.Background(), "checkpoint-lease-abc", metav1.GetOptions{})
-	require.NoError(t, err, "Lease checkpoint-lease-abc must exist in namespace inference")
-	close(unblocked)
-
-	require.Eventually(t, fc.wasCalled, time.Second, 5*time.Millisecond)
-
-	// Capture parameters are read from the source pod, not from PodSnapshotContent metadata.
+	require.True(t, fc.wasCalled())
 	params := fc.lastParams()
-	assert.Equal(t, "abc", params.CheckpointID)
+	assert.Equal(t, string(content.UID), params.ContentUID)
 	assert.Equal(t, "main", params.ContainerName)
 	assert.Equal(t, "abc123", params.ContainerID)
 	assert.Equal(t, 7, params.ContainerPID)
-	dest := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
 	assert.Equal(t, dest, params.HostPath)
-
-	// setSnapshotContentSucceeded runs after checkpointFn returns, so poll for the Ready condition rather than reading once.
-	require.Eventually(t, func() bool {
-		c := &snapshotv1alpha1.PodSnapshotContent{}
-		if err := w.client.Get(context.Background(), types.NamespacedName{Name: content.Name}, c); err != nil {
-			return false
-		}
-		return meta.FindStatusCondition(c.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady) != nil
-	}, time.Second, 5*time.Millisecond)
+	assert.NotNil(t, meta.FindStatusCondition(
+		getContent(t, w, content.Name).Status.Conditions,
+		snapshotv1alpha1.PodSnapshotConditionReady,
+	))
 }
 
-// TestReconcileSourcePod_ContainersWinsOverLegacyAnnotation proves the agent reads the capture
-// target from PodReference.Containers and ignores the legacy TargetContainersAnnotation on the pod.
-func TestReconcileSourcePod_ContainersWinsOverLegacyAnnotation(t *testing.T) {
-	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	content.Spec.Source.PodRef.Containers = []string{"engine"}
-	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "worker-0",
-			Namespace: "inference",
-			UID:       types.UID("pod-uid"),
-			Labels:    map[string]string{snapshotv1alpha1.CheckpointIDLabel: "abc"},
-			Annotations: map[string]string{
-				snapshotv1alpha1.CheckpointArtifactVersionAnnotation: "1",
-				snapshotv1alpha1.TargetContainersAnnotation:          "main",
-			},
-		},
-		Spec: corev1.PodSpec{NodeName: "node-a"},
-		Status: corev1.PodStatus{
-			Phase: corev1.PodRunning,
-			ContainerStatuses: []corev1.ContainerStatus{
-				{Name: "engine", Ready: true, ContainerID: "containerd://engine123"},
-			},
-		},
-	}
-	fc := &fakeCheckpointer{}
-	w := makeNodeController(t, fc, content, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: 7}
-
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
-	require.Eventually(t, fc.wasCalled, time.Second, 5*time.Millisecond)
-
-	assert.Equal(t, "engine", fc.lastParams().ContainerName,
-		"target must come from PodRef.Containers, not the legacy target-containers annotation")
-}
-
-func TestRunCheckpoint_WritesReadyBeforeRelease(t *testing.T) {
+func TestRunCheckpoint_WritesReady(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
 	fc := &fakeCheckpointer{}
 	w := makeNodeController(t, fc, content)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-abc"}
-	artifactPath := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
-	released := false
-	w.releaseCheckpointFn = func(containerPID int) error {
-		assert.Equal(t, 7, containerPID)
-		cond := meta.FindStatusCondition(
-			getContent(t, w, content.Name).Status.Conditions,
-			snapshotv1alpha1.PodSnapshotConditionReady,
-		)
-		require.NotNil(t, cond, "Ready must be observable before the target is released")
-		released = true
-		return nil
-	}
+	artifactPath := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
 
-	w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, "abc", artifactPath, leaseKey, "abc")
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), artifactPath))
 
 	assert.True(t, fc.wasCalled())
-	assert.True(t, released)
+	require.NotNil(t, meta.FindStatusCondition(
+		getContent(t, w, content.Name).Status.Conditions,
+		snapshotv1alpha1.PodSnapshotConditionReady,
+	), "a successful dump must end with a durable Ready condition")
 }
 
 func TestRunCheckpoint_WritesFailedOnError(t *testing.T) {
@@ -877,37 +1159,79 @@ func TestRunCheckpoint_WritesFailedOnError(t *testing.T) {
 	fc := &fakeCheckpointer{err: errors.New("criu boom")}
 	w := makeNodeController(t, fc, content)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-abc"}
-	artifactPath := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
+	artifactPath := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
 
-	w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, "abc", artifactPath, leaseKey, "abc")
+	// A recorded failure is a settled outcome, so the queue is told not to retry it.
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), artifactPath))
 
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond)
-	assert.Equal(t, "CheckpointFailed", cond.Reason)
+	assert.Equal(t, reasonCheckpointFailed, cond.Reason)
 }
 
-func TestRunCheckpoint_ReleaseFailureKillsTarget(t *testing.T) {
+func TestExecutorCheckpointInspectionFailureDoesNotKill(t *testing.T) {
+	w := makeNodeController(t, &fakeCheckpointer{})
+	w.config.PageBroker = snapshottypes.PageBrokerSpec{ControlSocketPath: filepath.Join(t.TempDir(), "pagebroker.sock")}
 	ctx, target := startKillableTarget(t)
+	defer func() {
+		_ = target.Process.Kill()
+		_ = target.Wait()
+	}()
 
-	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	w := makeNodeController(t, &fakeCheckpointer{}, content)
-	w.releaseCheckpointFn = func(int) error { return errors.New("sentinel write rejected") }
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-abc"}
-	artifactPath := filepath.Join(w.config.Storage.BasePath, "abc", "versions", "1")
-
-	w.runCheckpoint(context.Background(), content, pod, "main", "abc123", target.Process.Pid, "abc", artifactPath, leaseKey, "abc")
-
-	requireKilledBySIGKILL(t, ctx, target)
-	require.NotNil(t, meta.FindStatusCondition(
-		getContent(t, w, content.Name).Status.Conditions,
-		snapshotv1alpha1.PodSnapshotConditionReady,
-	))
+	_, err := w.executorCheckpoint(context.Background(), CheckpointParams{
+		Pod: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Name:      "worker-0",
+			Namespace: "inference",
+		}},
+		ContainerName: "main",
+		ContainerID:   "abc123",
+		ContainerPID:  target.Process.Pid,
+		ContentUID:    "content-uid",
+	})
+	require.ErrorContains(t, err, "failed to resolve container")
+	var status syscall.WaitStatus
+	waitedPID, waitErr := syscall.Wait4(target.Process.Pid, &status, syscall.WNOHANG, nil)
+	require.NoError(t, waitErr)
+	require.Zero(t, waitedPID, "preflight failure must not kill the source")
+	require.NoError(t, ctx.Err())
 }
 
-// startKillableTarget starts a short-lived sleep process the test can assert was SIGKILLed.
+// TestReconcileCapture_TerminalPodWithArtifactRecoversReady: the agent died before recording a
+// finished capture, so a terminal pod with a committed artifact recovers Ready, not SourcePodGone.
+func TestReconcileCapture_TerminalPodWithArtifactRecoversReady(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	pod := makeSourcePod()
+	pod.Status.Phase = corev1.PodFailed
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
+	require.NoError(t, os.MkdirAll(dest, 0o755))
+	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"}}))
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	got := getContent(t, w, content.Name)
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+// TestReconcileCapture_PodNotFoundWithArtifactRecoversReady is the same recovery with the source
+// pod deleted outright rather than terminal.
+func TestReconcileCapture_PodNotFoundWithArtifactRecoversReady(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	w := makeNodeController(t, &fakeCheckpointer{}, content) // no pod
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
+	require.NoError(t, os.MkdirAll(dest, 0o755))
+	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"}}))
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	got := getContent(t, w, content.Name)
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+// startKillableTarget starts a short-lived sleep process the test can assert was left alone.
 func startKillableTarget(t *testing.T) (context.Context, *exec.Cmd) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -920,16 +1244,6 @@ func startKillableTarget(t *testing.T) (context.Context, *exec.Cmd) {
 		}
 	})
 	return ctx, target
-}
-
-func requireKilledBySIGKILL(t *testing.T, ctx context.Context, target *exec.Cmd) {
-	t.Helper()
-	err := target.Wait()
-	require.NoError(t, ctx.Err(), "killCheckpointProcess did not terminate the target before the test deadline")
-	require.Error(t, err)
-	waitStatus, ok := target.ProcessState.Sys().(syscall.WaitStatus)
-	require.True(t, ok)
-	assert.Equal(t, syscall.SIGKILL, waitStatus.Signal())
 }
 
 // mustUnstructured converts a typed object to the *unstructured.Unstructured the dynamic informer
@@ -1004,6 +1318,15 @@ func TestChooseActiveContent_SkipsTerminalAndTieBreaksByName(t *testing.T) {
 	assert.Equal(t, "podsnapshotcontent-a", chooseActiveContent([]interface{}{terminal, tieB, tieA}))
 }
 
+func TestChooseActiveContent_SkipsDeletingContent(t *testing.T) {
+	deletingContent := contentForWorker0("podsnapshotcontent-old", metav1.Unix(1000, 0), "")
+	now := metav1.Now()
+	deletingContent.DeletionTimestamp = &now
+	activeContent := mustUnstructured(t, contentForWorker0("podsnapshotcontent-new", metav1.Unix(2000, 0), ""))
+
+	assert.Equal(t, "podsnapshotcontent-new", chooseActiveContent([]interface{}{mustUnstructured(t, deletingContent), activeContent}))
+}
+
 func TestChooseActiveContent_AllTerminalReturnsEmpty(t *testing.T) {
 	ready := mustUnstructured(t, contentForWorker0("podsnapshotcontent-a", metav1.Unix(1000, 0), snapshotv1alpha1.PodSnapshotConditionReady))
 	failed := mustUnstructured(t, contentForWorker0("podsnapshotcontent-b", metav1.Unix(2000, 0), snapshotv1alpha1.PodSnapshotConditionFailed))
@@ -1015,11 +1338,10 @@ func TestChooseActiveContent_AllTerminalReturnsEmpty(t *testing.T) {
 func podWithFailedSibling() *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:        "worker-0",
-			Namespace:   "inference",
-			UID:         types.UID("pod-uid"),
-			Labels:      map[string]string{snapshotv1alpha1.CheckpointIDLabel: "abc"},
-			Annotations: map[string]string{snapshotv1alpha1.TargetContainersAnnotation: "main"},
+			Name:      "worker-0",
+			Namespace: "inference",
+			UID:       types.UID("pod-uid"),
+			Labels:    map[string]string{},
 		},
 		Spec: corev1.PodSpec{NodeName: "node-a"},
 		Status: corev1.PodStatus{
@@ -1041,7 +1363,7 @@ func seedIndex(t *testing.T, contents ...*snapshotv1alpha1.PodSnapshotContent) c
 	return idx
 }
 
-func TestReconcileSourcePod_TriggersUnstick(t *testing.T) {
+func TestReconcileCapture_TriggersUnstick(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
 	content.CreationTimestamp = metav1.Unix(1000, 0)
 	pod := podWithFailedSibling()
@@ -1050,7 +1372,7 @@ func TestReconcileSourcePod_TriggersUnstick(t *testing.T) {
 	w := makeNodeController(t, fc, content, pod)
 	w.runtime = rt
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
@@ -1060,24 +1382,77 @@ func TestReconcileSourcePod_TriggersUnstick(t *testing.T) {
 	assert.False(t, fc.wasCalled())
 }
 
-func TestReconcileSourcePod_PodNotIndexedNoOp(t *testing.T) {
+// TestReconcileCapture_PodNotIndexedNoOp guards the fail-closed side of ownership: nothing
+// indexed means no owner, so no dump may start.
+func TestReconcileCapture_PodNotIndexedNoOp(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	pod := podWithFailedSibling()
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	pod := makeSourcePod()
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 	w.contentIndexer = seedIndex(t) // override: empty index
 
-	require.NoError(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.False(t, fc.wasCalled())
 	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
 }
 
-func TestReconcileSourcePod_IndexErrorReturned(t *testing.T) {
+func TestReconcileCapture_IndexErrorReturned(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
-	pod := podWithFailedSibling()
-	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	pod := makeSourcePod()
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
 	// Indexer without podRefIndex registered → ByIndex returns an error; reconcile surfaces it
-	// (the informer handler logs it) and writes no status.
+	// so the queue retries, and writes no status.
 	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, content)))
 
-	require.Error(t, w.reconcileSourcePod(context.Background(), pod))
+	require.Error(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.False(t, fc.wasCalled())
 	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
+}
+
+// TestRunCheckpoint_TimeoutFailsTheWorkOrder covers the hang guard: a dump that outlives
+// checkpoint.timeoutSeconds must end as a terminal CheckpointTimeout rather than holding its queue
+// worker until the agent restarts.
+func TestRunCheckpoint_TimeoutFailsTheWorkOrder(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content)
+	w.config.Checkpoint = snapshottypes.CheckpointSpec{TimeoutSeconds: ptr.To(1)}
+	w.checkpointFn = func(ctx context.Context, _ CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		<-ctx.Done() // a dump that honours cancellation, e.g. cuda-checkpoint
+		return nil, ctx.Err()
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
+
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), t.TempDir()))
+
+	cond := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, cond, "a timed-out dump must reach a terminal status")
+	assert.Equal(t, reasonCheckpointTimeout, cond.Reason)
+}
+
+// TestRunCheckpoint_OverrunButSuccessfulDumpIsStillReady is the CRIU case: ExecuteDump takes no
+// context, so it can return success after the deadline. The artifact is committed and the source is
+// already dead, so publishing it is the only outcome that does not throw away a usable checkpoint.
+func TestRunCheckpoint_OverrunButSuccessfulDumpIsStillReady(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	w := makeNodeController(t, &fakeCheckpointer{}, content)
+	w.config.Checkpoint = snapshottypes.CheckpointSpec{TimeoutSeconds: ptr.To(1)}
+	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		time.Sleep(1200 * time.Millisecond)
+		return nil, nil // overran the deadline but reports success
+	}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
+
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), t.TempDir()))
+
+	got := getContent(t, w, content.Name)
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady),
+		"a committed artifact must be published even if the dump overran its deadline")
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
 }

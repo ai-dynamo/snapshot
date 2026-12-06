@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include "pagebroker_types.hpp"
+#include "transfer/engine/transfer_engine.hpp"
+
+namespace snapshot::pagebroker {
+class CheckpointTransactionDescriptor {
+ public:
+  CheckpointTransactionDescriptor(
+      Path staging_directory, StorageBackend destination_storage, IoEngine engine_type,
+      TransferMode mode);
+
+  const Path& staging_directory() const;
+  const StorageBackend& destination_storage() const;
+  IoEngine engine_type() const;
+  TransferMode mode() const { return mode_; }
+
+ private:
+  Path staging_directory_;
+  StorageBackend destination_storage_;
+  IoEngine engine_type_;
+  TransferMode mode_;
+};
+}  // namespace snapshot::pagebroker

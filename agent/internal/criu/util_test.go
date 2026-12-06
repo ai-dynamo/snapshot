@@ -4,14 +4,82 @@
 package criu
 
 import (
+	"errors"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
+	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
+
+func TestGPUMountAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		deviceMap string
+		targets   map[string]string
+		want      map[string]string
+		wantErr   bool
+	}{
+		{"overlapping paths", "A=C,B=D", map[string]string{"C": "/dev/nvidia1", "D": "/dev/nvidia2"}, map[string]string{"/dev/nvidia0": "/dev/nvidia1", "/dev/nvidia1": "/dev/nvidia2"}, false},
+		{"swap", "A=C,B=D", map[string]string{"C": "/dev/nvidia1", "D": "/dev/nvidia0"}, map[string]string{"/dev/nvidia0": "/dev/nvidia1", "/dev/nvidia1": "/dev/nvidia0"}, false},
+		{"identity UUID with changed path", "", map[string]string{"A": "/dev/nvidia2", "B": "/dev/nvidia1"}, map[string]string{"/dev/nvidia0": "/dev/nvidia2"}, false},
+		{"missing target", "A=C,B=D", map[string]string{"C": "/dev/nvidia2"}, nil, true},
+		{"unknown source", "X=C", map[string]string{"C": "/dev/nvidia2"}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &types.CheckpointManifest{
+				CUDA:     types.CUDAManifest{SourceGPUUUIDs: []string{"A", "B"}, DevicePaths: map[string]string{"A": "/dev/nvidia0", "B": "/dev/nvidia1"}},
+				CRIUDump: types.CRIUDumpManifest{ExtMnt: map[string]string{"/dev/nvidia0": "/dev/nvidia0", "/dev/nvidia1": "/dev/nvidia1"}},
+			}
+			got, err := GPUMountAliases(m, tc.deviceMap, tc.targets)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v", err)
+			}
+			if !tc.wantErr && !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("aliases = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGPUMountAliasesLeavesOldCheckpointsUnchanged(t *testing.T) {
+	m := &types.CheckpointManifest{
+		CRIUDump: types.CRIUDumpManifest{ExtMnt: map[string]string{"/dev/nvidia7": "/dev/nvidia7"}},
+	}
+	got, err := GPUMountAliases(m, "", nil)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("old checkpoint aliases = %v, %v", got, err)
+	}
+}
+
+func TestGPUDeviceMountsWithoutAliases(t *testing.T) {
+	m, err := PrepareGPUDeviceMounts(nil, logr.Discard())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RestoreNativePaths(-1); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestGPUDeviceMountsRejectInvalidPaths(t *testing.T) {
+	for _, aliases := range []map[string]string{
+		{"/dev/nvidia0": "/dev/null"},
+		{"/tmp/nvidia0": "/dev/nvidia1"},
+	} {
+		if m, err := PrepareGPUDeviceMounts(aliases, logr.Discard()); err == nil {
+			_ = m.Close(false)
+			t.Fatal("accepted an invalid GPU path")
+		}
+	}
+}
 
 func TestParseManageCgroupsMode(t *testing.T) {
 	tests := []struct {
@@ -289,4 +357,122 @@ func TestBuildRestoreExtMounts(t *testing.T) {
 			t.Error("expected error for empty ExtMnt")
 		}
 	})
+}
+
+func TestRestorePreservesManifestImageIoMode(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want criurpc.CriuImageIoMode
+	}{
+		{"", criurpc.CriuImageIoMode_IMAGE_IO_DIRECT},
+		{"direct", criurpc.CriuImageIoMode_IMAGE_IO_DIRECT},
+		{"writeback", criurpc.CriuImageIoMode_IMAGE_IO_WRITEBACK},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+				CRIU:   types.CRIUSettings{ImageIoMode: tc.mode},
+				ExtMnt: map[string]string{"root": "/"},
+			}}
+			opts, err := BuildRestoreOpts(manifest, "", "", "", logr.Discard())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if opts.GetImageIoMode() != tc.want {
+				t.Fatalf("restore I/O mode = %v, want %v", opts.GetImageIoMode(), tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildRestoreOptsLSMProfile(t *testing.T) {
+	for _, profile := range []string{"", "apparmor:cri-containerd.apparmor.d"} {
+		t.Run(profile, func(t *testing.T) {
+			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+				ExtMnt: map[string]string{"root": "/"},
+			}}
+			opts, err := BuildRestoreOpts(manifest, "", profile, "", logr.Discard())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := opts.GetLsmProfile(); got != profile {
+				t.Fatalf("lsm_profile = %q, want %q", got, profile)
+			}
+			if profile == "" && opts.LsmProfile != nil {
+				t.Fatal("lsm_profile is set without a profile")
+			}
+		})
+	}
+}
+
+func TestBuildRestoreOptsLSMMountContext(t *testing.T) {
+	for _, label := range []string{"", "system_u:object_r:container_file_t:s0:c254,c373"} {
+		t.Run(label, func(t *testing.T) {
+			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+				ExtMnt: map[string]string{"root": "/"},
+			}}
+			opts, err := BuildRestoreOpts(manifest, "", "", label, logr.Discard())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := opts.GetLsmMountContext(); got != label {
+				t.Fatalf("lsm_mount_context = %q, want %q", got, label)
+			}
+			if label == "" && opts.LsmMountContext != nil {
+				t.Fatal("lsm_mount_context is set without a mount label")
+			}
+		})
+	}
+}
+
+// The hook runs before CRIU creates any process or mount; its error aborts
+// the restore.
+func TestRestoreNotifyPreRestoreRunsTheHook(t *testing.T) {
+	calls := 0
+	n := &restoreNotify{log: logr.Discard(), preRestore: func() error { calls++; return nil }}
+	if err := n.PreRestore(); err != nil {
+		t.Fatal(err)
+	}
+	if err := n.PostRestore(42); err != nil {
+		t.Fatal(err)
+	}
+	if n.restoredPID != 42 || calls != 1 {
+		t.Fatalf("restoredPID = %d, hook calls = %d", n.restoredPID, calls)
+	}
+
+	failing := &restoreNotify{log: logr.Discard(), preRestore: func() error { return errors.New("unmount failed") }}
+	if err := failing.PreRestore(); err == nil {
+		t.Fatal("expected the hook's error")
+	}
+
+	if err := (&restoreNotify{log: logr.Discard()}).PreRestore(); err != nil {
+		t.Fatalf("no hook: %v", err)
+	}
+}
+
+// The restore config comes from the manifest's settings, with the bundle's
+// libdir. A criu.conf in the checkpoint is not read, so it cannot override the
+// options passed via RPC.
+func TestWriteRestoreCRIUConf(t *testing.T) {
+	scratch := t.TempDir()
+	settings := &types.CRIUSettings{
+		LibDir:       "/usr/local/lib/snapshot/criu-plugins",
+		AllowUprobes: true,
+		SkipInFlight: true,
+	}
+	path, err := writeRestoreCRIUConf(settings, scratch, "/tmp/snapshot-binaries")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "libdir /tmp/snapshot-binaries/criu-plugins\nallow-uprobes\nskip-in-flight\n"
+	if string(got) != want {
+		t.Fatalf("restore config = %q, want %q", got, want)
+	}
+
+	if _, err := writeRestoreCRIUConf(settings, "", "/tmp/snapshot-binaries"); err == nil {
+		t.Fatal("expected an error without a scratch directory")
+	}
 }

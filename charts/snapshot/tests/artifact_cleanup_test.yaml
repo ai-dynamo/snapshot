@@ -1,0 +1,95 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: PodSnapshotContent artifact cleanup
+templates:
+  - templates/operator-deployment.yaml
+tests:
+  - it: mounts shared artifact storage and wires cleanup defaults
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].name
+          value: checkpoints
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[0].mountPath
+          value: /checkpoints
+      - equal:
+          path: spec.template.spec.volumes[0].persistentVolumeClaim.claimName
+          value: snapshot-pvc
+      - equal:
+          path: spec.template.spec.containers[0].args[1]
+          value: --artifact-cleanup-scan-interval=10m
+      - equal:
+          path: spec.template.spec.containers[0].args[2]
+          value: --artifact-cleanup-batch-size=10
+      - equal:
+          path: spec.template.spec.containers[0].args[3]
+          value: --artifact-cleanup-list-attempts=3
+      - equal:
+          path: spec.template.spec.containers[0].args[4]
+          value: --artifact-cleanup-workers=5
+      - equal:
+          path: spec.template.spec.containers[0].args[5]
+          value: --artifact-cleanup-backend-type=pvc
+      - equal:
+          path: spec.template.spec.containers[0].args[6]
+          value: --artifact-cleanup-task-timeout=10m
+
+  - it: carries every non-default cleanup setting to the operator
+    set:
+      operator.artifactCleanup.scanInterval: 37s
+      operator.artifactCleanup.batchSize: 7
+      operator.artifactCleanup.listAttempts: 4
+      operator.artifactCleanup.workers: 8
+      operator.artifactCleanup.taskTimeout: 3m
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].args[1]
+          value: --artifact-cleanup-scan-interval=37s
+      - equal:
+          path: spec.template.spec.containers[0].args[2]
+          value: --artifact-cleanup-batch-size=7
+      - equal:
+          path: spec.template.spec.containers[0].args[3]
+          value: --artifact-cleanup-list-attempts=4
+      - equal:
+          path: spec.template.spec.containers[0].args[4]
+          value: --artifact-cleanup-workers=8
+      - equal:
+          path: spec.template.spec.containers[0].args[5]
+          value: --artifact-cleanup-backend-type=pvc
+      - equal:
+          path: spec.template.spec.containers[0].args[6]
+          value: --artifact-cleanup-task-timeout=3m
+
+  - it: hardens the root-running artifact cleanup manager
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.runAsUser
+          value: 0
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.allowPrivilegeEscalation
+          value: false
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.capabilities.drop
+          value:
+            - ALL
+      - equal:
+          path: spec.template.spec.containers[0].securityContext.seccompProfile.type
+          value: RuntimeDefault
+      - equal:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+          value: 50m
+      - equal:
+          path: spec.template.spec.containers[0].resources.limits.memory
+          value: 256Mi
+
+  - it: omits the manager seccomp profile for the OpenShift anyuid SCC
+    set:
+      openshift.enabled: true
+    asserts:
+      - notExists:
+          path: spec.template.spec.containers[0].securityContext.seccompProfile
+      - equal:
+          path: spec.template.metadata.annotations["openshift.io/required-scc"]
+          value: anyuid

@@ -10,32 +10,38 @@ import (
 	"path/filepath"
 	"strings"
 
-	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"golang.org/x/sys/unix"
 )
 
 // JobFileEnv is the CUDA launch-job environment variable consumed by the driver.
 const JobFileEnv = "CUDA_CHECKPOINT_JOB_FILE"
 
-// StageJobFile copies a launch-job file into the checkpoint artifact and
-// returns the host-visible path to the source pod's live job file. Capture
-// helpers must use that live file so they join the same CUDA job as the target
-// processes; the artifact copy is only a seed for later restore pods. The
-// launch wrapper persists the driver-created file at a fixed path before
-// starting the workload.
-func StageJobFile(sourceRootPath, checkpointDir string, sourceGPUCount int) (string, error) {
-	sourcePath := filepath.Join(sourceRootPath, strings.TrimPrefix(snapshotv1alpha1.CUDAJobFilePath, string(os.PathSeparator)))
-	destinationPath := filepath.Join(checkpointDir, snapshotv1alpha1.CUDAJobFileName)
+// StageJobFile copies a launch-job file into the checkpoint artifact and returns the
+// host-visible path to the source Pod's live file, or "" when the source has none.
+// Capture helpers must use the live file to join the targets' CUDA job, while the
+// artifact copy is only for later restore Pods. The launch wrapper saves the
+// driver-created file at a fixed path before starting the workload.
+func StageJobFile(sourceRootPath, checkpointDir string) (string, error) {
+	sourcePath := filepath.Join(sourceRootPath, strings.TrimPrefix(podcontract.CUDAJobFilePath, string(os.PathSeparator)))
+	destinationPath := filepath.Join(checkpointDir, podcontract.CUDAJobFileName)
 	if err := copyJobFile(sourcePath, destinationPath); err != nil {
 		if os.IsNotExist(err) {
-			if sourceGPUCount > 1 {
-				return "", fmt.Errorf("multi-GPU CUDA source is missing %s; source must be launched under cuda-checkpoint --launch-job", snapshotv1alpha1.CUDAJobFilePath)
-			}
 			return "", nil
 		}
 		return "", fmt.Errorf("stage CUDA checkpoint job file: %w", err)
 	}
 	return sourcePath, nil
+}
+
+// CheckJobFile applies the same launch-job rule at capture and restore. Native
+// multi-GPU restore needs the file, while a cuinterpose coordinator restores shared
+// IPC and multicast state itself.
+func CheckJobFile(jobFile string, gpuCount int, usesCoordinator bool) error {
+	if jobFile == "" && gpuCount > 1 && !usesCoordinator {
+		return fmt.Errorf("multi-GPU CUDA checkpoint is missing %s; launch the source under cuda-checkpoint --launch-job", podcontract.CUDAJobFilePath)
+	}
+	return nil
 }
 
 // refreshJobFileArtifact captures the job state after every CUDA process has
@@ -45,7 +51,7 @@ func refreshJobFileArtifact(liveJobFile, checkpointDir string) error {
 	if liveJobFile == "" {
 		return nil
 	}
-	destinationPath := filepath.Join(checkpointDir, snapshotv1alpha1.CUDAJobFileName)
+	destinationPath := filepath.Join(checkpointDir, podcontract.CUDAJobFileName)
 	if err := prepareLiveJobFile(liveJobFile, destinationPath); err != nil {
 		return fmt.Errorf("refresh CUDA checkpoint job file: %w", err)
 	}
@@ -58,15 +64,15 @@ func refreshJobFileArtifact(liveJobFile, checkpointDir string) error {
 // The returned path is the per-restore working copy that CUDA helpers must use;
 // the staged artifact remains immutable so it can seed later restores.
 func PrepareLiveJobFile(stagedJobFile string) (string, error) {
-	if err := prepareLiveJobFile(stagedJobFile, snapshotv1alpha1.CUDAJobFilePath); err != nil {
+	if err := prepareLiveJobFile(stagedJobFile, podcontract.CUDAJobFilePath); err != nil {
 		return "", err
 	}
-	return snapshotv1alpha1.CUDAJobFilePath, nil
+	return podcontract.CUDAJobFilePath, nil
 }
 
 // JobFileFromCheckpoint returns the staged job file when an artifact contains one.
 func JobFileFromCheckpoint(checkpointDir string) (string, error) {
-	jobFile := filepath.Join(checkpointDir, snapshotv1alpha1.CUDAJobFileName)
+	jobFile := filepath.Join(checkpointDir, podcontract.CUDAJobFileName)
 	info, err := os.Lstat(jobFile)
 	if os.IsNotExist(err) {
 		return "", nil

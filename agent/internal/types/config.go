@@ -6,23 +6,34 @@ package types
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // CheckpointBasePath is the fixed agent-side checkpoint mount. The privileged
 // helper independently enforces the same path.
 const CheckpointBasePath = "/checkpoints"
 
-// AgentConfig holds the full agent configuration: static checkpoint settings
-// from the ConfigMap YAML, plus runtime fields from environment variables.
+// NodeCacheBasePath is the fixed agent-side mount of the node cache. The
+// privileged mount helper enforces the same path.
+const NodeCacheBasePath = "/node-cache"
+
+// AgentConfig holds static checkpoint settings plus runtime fields populated at startup.
 type AgentConfig struct {
-	NodeName string          `yaml:"-"`
-	Storage  StorageSpec     `yaml:"storage"`
-	Overlay  OverlaySettings `yaml:"overlay"`
-	Restore  RestoreSpec     `yaml:"restore"`
-	CRIU     CRIUSettings    `yaml:"criu"`
+	NodeName               string          `yaml:"-"`
+	HostKernelVersion      string          `yaml:"-"`
+	HostCPUFeatures        []string        `yaml:"-"`
+	CustomStorageAvailable bool            `yaml:"-"`
+	Storage                StorageSpec     `yaml:"storage"`
+	Overlay                OverlaySettings `yaml:"overlay"`
+	PageBroker             PageBrokerSpec  `yaml:"pageBroker"`
+	Checkpoint             CheckpointSpec  `yaml:"checkpoint"`
+	Restore                RestoreSpec     `yaml:"restore"`
+	CRIU                   CRIUSettings    `yaml:"criu"`
 }
 
 func (c *AgentConfig) LoadEnvOverrides() {
@@ -44,6 +55,17 @@ func (c *AgentConfig) Validate() error {
 		return &ConfigError{Field: "storage.basePath", Message: fmt.Sprintf("storage.basePath must be %q", CheckpointBasePath)}
 	}
 	c.Storage.BasePath = basePath
+	if strings.TrimSpace(c.PageBroker.ControlSocketPath) == "" {
+		return &ConfigError{Field: "pageBroker.controlSocketPath", Message: "pageBroker.controlSocketPath is required"}
+	}
+	c.PageBroker.RestoreMode = strings.ToLower(strings.TrimSpace(c.PageBroker.RestoreMode))
+	switch c.PageBroker.RestoreMode {
+	case "":
+		c.PageBroker.RestoreMode = "direct"
+	case "staged", "direct":
+	default:
+		return &ConfigError{Field: "pageBroker.restoreMode", Message: "pageBroker.restoreMode must be staged or direct"}
+	}
 	if c.CRIU.TcpClose && c.CRIU.TcpEstablished {
 		return &ConfigError{
 			Field:   "criu",
@@ -58,6 +80,9 @@ func (c *AgentConfig) Validate() error {
 			Message: fmt.Sprintf("unsupported imageIoMode %q; expected %q, %q, or empty", c.CRIU.ImageIoMode, "writeback", "direct"),
 		}
 	}
+	if err := c.Checkpoint.Validate(); err != nil {
+		return err
+	}
 	return c.Restore.Validate()
 }
 
@@ -65,23 +90,120 @@ func (c *AgentConfig) Validate() error {
 type StorageSpec struct {
 	Type     string `yaml:"type"`
 	BasePath string `yaml:"basePath"`
+
+	// NodeCacheEnabled turns on restores from the node cache, which is always
+	// mounted at NodeCacheBasePath.
+	NodeCacheEnabled bool `yaml:"nodeCacheEnabled"`
+}
+
+type PageBrokerSpec struct {
+	// RestoreMode selects the restore source. Empty defaults to direct.
+	RestoreMode       string `yaml:"restoreMode"`
+	ControlSocketPath string `yaml:"controlSocketPath"`
+
+	// StagingPath is the memory-backed volume CRIU writes the image into. The
+	// agent measures it to reject a capture that provably cannot fit; empty
+	// turns that check off, which is what a config predating the field does.
+	StagingPath string `yaml:"stagingPath"`
+}
+
+// DefaultCheckpointTimeoutSeconds bounds a dump for a config written before the field existed.
+const DefaultCheckpointTimeoutSeconds = 3600
+
+// DefaultCheckpointRetryLimit keeps retry opt-in, so upgrading changes no existing capture.
+const DefaultCheckpointRetryLimit = 0
+
+// maxTimeoutSeconds is the largest value that survives conversion to a time.Duration, which counts
+// nanoseconds in an int64. Past it the multiplication wraps negative, and a negative timeout reads
+// as "no timeout" at every call site — so an absurd value would silently remove the bound it asked
+// for. Roughly 292 years; nothing legitimate comes near it.
+const maxTimeoutSeconds = int64(math.MaxInt64) / int64(time.Second)
+
+// CheckpointSpec holds settings for the CRIU dump.
+type CheckpointSpec struct {
+	// A pointer so absent and zero are distinguishable: a config predating this field omits it,
+	// as does one still spelling it checkpointTimeoutSeconds, and an agent upgraded ahead of its
+	// ConfigMap has to start — with the guard on.
+	TimeoutSeconds *int `yaml:"timeoutSeconds"`
+
+	// DefaultRetryLimit is how many times a failed capture may be retried, beyond the first
+	// attempt, for a request that asks for no particular number. It is the default a request
+	// falls back to, not a ceiling on what one may ask for: a request may set its own up to
+	// MaxCheckpointRetryLimit, and so may this. Absent is read as DefaultCheckpointRetryLimit.
+	DefaultRetryLimit *int `yaml:"defaultRetryLimit"`
+}
+
+// ResolveRetryLimit reports the retries a capture may take. The request's own value wins when it
+// has one — including an explicit 0, which asks for no retry — and absent defers to the cluster
+// default. Absent and zero are different answers, which is why the request's value is a pointer.
+func (c *CheckpointSpec) ResolveRetryLimit(requested *int32) int {
+	if requested != nil {
+		return int(*requested)
+	}
+	if c.DefaultRetryLimit == nil {
+		return DefaultCheckpointRetryLimit
+	}
+	return *c.DefaultRetryLimit
+}
+
+// CheckpointTimeout bounds one dump, defaulting when the config omits it.
+func (c *CheckpointSpec) CheckpointTimeout() time.Duration {
+	if c.TimeoutSeconds == nil {
+		return DefaultCheckpointTimeoutSeconds * time.Second
+	}
+	return time.Duration(*c.TimeoutSeconds) * time.Second
+}
+
+func (c *CheckpointSpec) Validate() error {
+	// Bounded the same as the spec fields, so the cluster default cannot hand a
+	// request more attempts than the request could have asked for itself.
+	if c.DefaultRetryLimit != nil && (*c.DefaultRetryLimit < 0 || *c.DefaultRetryLimit > snapshotv1alpha1.MaxCheckpointRetryLimit) {
+		return &ConfigError{
+			Field:   "checkpoint.defaultRetryLimit",
+			Message: fmt.Sprintf("checkpoint.defaultRetryLimit must be between 0 and %d", snapshotv1alpha1.MaxCheckpointRetryLimit),
+		}
+	}
+	if c.TimeoutSeconds == nil {
+		return nil
+	}
+	if *c.TimeoutSeconds <= 0 {
+		return &ConfigError{Field: "checkpoint.timeoutSeconds", Message: "checkpoint.timeoutSeconds must be greater than zero"}
+	}
+	if int64(*c.TimeoutSeconds) > maxTimeoutSeconds {
+		return &ConfigError{
+			Field:   "checkpoint.timeoutSeconds",
+			Message: fmt.Sprintf("checkpoint.timeoutSeconds must not exceed %d", maxTimeoutSeconds),
+		}
+	}
+	return nil
 }
 
 // RestoreSpec holds settings for the CRIU restore process.
 type RestoreSpec struct {
-	RestoreTimeoutSeconds int `yaml:"restoreTimeoutSeconds"`
+	TimeoutSeconds int `yaml:"timeoutSeconds"`
+
+	// SkipCompatCheck turns the restore compatibility gate off for every
+	// restore this agent handles. It is the per-node escape hatch, for a
+	// cluster admin who would otherwise be stuck annotating pods one by one.
+	SkipCompatCheck bool `yaml:"skipCompatCheck"`
 }
 
 func (c *RestoreSpec) RestoreTimeout() time.Duration {
-	if c.RestoreTimeoutSeconds <= 0 {
+	if c.TimeoutSeconds <= 0 {
 		return 0
 	}
-	return time.Duration(c.RestoreTimeoutSeconds) * time.Second
+	return time.Duration(c.TimeoutSeconds) * time.Second
 }
 
 func (c *RestoreSpec) Validate() error {
-	if c.RestoreTimeoutSeconds <= 0 {
-		return &ConfigError{Field: "restoreTimeoutSeconds", Message: "restoreTimeoutSeconds must be greater than zero"}
+	if c.TimeoutSeconds <= 0 {
+		return &ConfigError{Field: "restore.timeoutSeconds", Message: "restore.timeoutSeconds must be greater than zero"}
+	}
+	if int64(c.TimeoutSeconds) > maxTimeoutSeconds {
+		return &ConfigError{
+			Field:   "restore.timeoutSeconds",
+			Message: fmt.Sprintf("restore.timeoutSeconds must not exceed %d", maxTimeoutSeconds),
+		}
 	}
 	return nil
 }
@@ -93,7 +215,6 @@ type CRIUSettings struct {
 	WorkDir           string `yaml:"workDir"`
 	AutoDedup         bool   `yaml:"autoDedup"`
 	LazyPages         bool   `yaml:"lazyPages"`
-	LeaveRunning      bool   `yaml:"leaveRunning"`
 	ShellJob          bool   `yaml:"shellJob"`
 	TcpClose          bool   `yaml:"tcpClose"`
 	TcpEstablished    bool   `yaml:"tcpEstablished"`

@@ -5,66 +5,44 @@ package nsmount
 
 import (
 	"fmt"
-	"path"
 	"path/filepath"
-	"strings"
 
-	snapshotprotocol "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/agent/pkg/artifact"
 )
 
-// ResolveArtifactPath returns the existing checkpoint artifact layout rooted
-// at the agent-owned base path. All variable components must be single clean
-// path elements.
-func ResolveArtifactPath(basePath, artifactID, version string) (string, error) {
-	if err := validateAbsolutePath(basePath); err != nil {
+const (
+	containersDirectory = "containers"
+)
+
+// ResolveArtifactPath returns the checkpoint artifact path owned by one
+// PodSnapshotContent and captured container. All variable components must be
+// single safe path elements.
+func ResolveArtifactPath(basePath, contentUID, containerName string) (string, error) {
+	root, err := artifact.ResolveContentRoot(basePath, contentUID)
+	if err != nil {
 		return "", err
 	}
-	if err := validatePathElement("artifact ID", artifactID); err != nil {
+	if err := artifact.ValidatePathElement("container name", containerName); err != nil {
 		return "", err
 	}
-	if version == "" {
-		version = snapshotprotocol.DefaultCheckpointArtifactVersion
-	}
-	if err := validatePathElement("artifact version", version); err != nil {
-		return "", err
-	}
-	return filepath.Join(basePath, artifactID, "versions", version), nil
+	return filepath.Join(root, containersDirectory, containerName), nil
 }
 
-func validateAbsolutePath(value string) error {
-	if value == "" || value == "/" || value[0] != '/' || path.Clean(value) != value {
-		return fmt.Errorf("invalid absolute path %q", value)
+// validateArtifactSource accepts a checkpoint artifact from the snapshot store
+// or from the published copies in the node cache, and nothing else.
+func validateArtifactSource(source string) error {
+	if err := validateWithin(NodeCacheArtifactsSrc, source); err == nil && source != NodeCacheArtifactsSrc {
+		return nil
 	}
-	for _, element := range strings.Split(value[1:], "/") {
-		if err := validatePathElement("path component", element); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func validatePathElement(label, value string) error {
-	if value == "" || value == "." || value == ".." {
-		return fmt.Errorf("%s must be a non-traversing path element: %q", label, value)
-	}
-	for _, char := range value {
-		if !((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') ||
-			(char >= '0' && char <= '9') || strings.ContainsRune("_-.", char)) {
-			return fmt.Errorf("%s contains unsupported character %q: %q", label, char, value)
-		}
+	if err := validateWithin(CheckpointSrc, source); err != nil {
+		return fmt.Errorf("%w; it is not a copy below %s either", err, NodeCacheArtifactsSrc)
 	}
 	return nil
 }
 
 func validateWithin(root, source string) error {
-	if err := validateAbsolutePath(root); err != nil {
-		return err
-	}
-	if err := validateAbsolutePath(source); err != nil {
-		return err
-	}
-	if source != root && !strings.HasPrefix(source, root+"/") {
-		return fmt.Errorf("mount source %q must be within %q", source, root)
+	if err := artifact.ValidateContainment(root, source); err != nil {
+		return fmt.Errorf("mount source containment: %w", err)
 	}
 	return nil
 }

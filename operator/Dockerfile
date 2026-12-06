@@ -1,28 +1,33 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Build context is the repository root so the api/ module (referenced via the
-# replace directive in operator/go.mod) is available inside the build.
-FROM golang:1.26-alpine AS builder
+# Build context is the repository root so the Go workspace can resolve the
+# api/ and agent/ modules used by the operator.
+# Tracks the toolchain pinned in go.work, the three go.mod files, hack/tools.mk,
+# agent/Dockerfile, and the workflows. Move them together, never this one alone.
+FROM golang:1.27-alpine@sha256:eb61c3873c97416fff0116553fff65d67a3549f72e11d9758849a689cdd8b523 AS builder
+ARG GO_BUILD_TAGS
 WORKDIR /workspace
+COPY go.work go.work.sum ./
 COPY api/ api/
+COPY agent/ agent/
 COPY operator/ operator/
 WORKDIR /workspace/operator
 # CGO_ENABLED=0 keeps the binaries free of any libc linkage, so the musl-based
 # builder can't produce something the glibc-based runtime below won't load.
-RUN CGO_ENABLED=0 go build -o bin/manager ./cmd/manager
+RUN CGO_ENABLED=0 go build -tags "${GO_BUILD_TAGS}" -o bin/manager ./cmd/manager
 RUN CGO_ENABLED=0 go build -o bin/crd-installer ./cmd/crdinstaller
 
 # The runtime image is distroless (no shell), so the source tree and the
 # attribution file are assembled here and copied in ready-made.
 FROM builder AS sources
-RUN mkdir -p /sources/go && go mod vendor -o /sources/go/vendor
+RUN mkdir -p /sources/go && go work vendor -o /sources/go/vendor
 COPY operator/compliance/README.source.txt /sources/README.txt
 COPY operator/compliance/gen-attribution.sh /tmp/gen-attribution.sh
 COPY hack/compliance/go-licenses.sh /tmp/go-licenses.sh
 RUN sh /tmp/gen-attribution.sh /sources/go/vendor /legal/THIRD-PARTY.txt /tmp/go-licenses.sh
 
-FROM nvcr.io/nvidia/distroless/go:v4.0.8@sha256:938bd28ce4ddb800118a951774203e7563c2067a72b20ae6b85d2c7da165a178
+FROM nvcr.io/nvidia/distroless/go:v4.1.8@sha256:676c150ccfb5987f58bbee9accfa506d5519d4acf4252f799d311476a0a7f1b5
 COPY --from=builder /workspace/operator/bin/manager /manager
 COPY --from=builder /workspace/operator/bin/crd-installer /crd-installer
 COPY --from=sources /sources /legal/source

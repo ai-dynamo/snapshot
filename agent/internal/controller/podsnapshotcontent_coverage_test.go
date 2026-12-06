@@ -6,7 +6,9 @@ package controller
 import (
 	"context"
 	"errors"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
@@ -31,52 +33,36 @@ import (
 func makeNodeControllerWithInterceptor(t *testing.T, fc *fakeCheckpointer, funcs interceptor.Funcs, objs ...client.Object) *NodeController {
 	t.Helper()
 	s := contentScheme(t)
-	idx := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
-	for _, o := range objs {
-		if sc, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
-			require.NoError(t, idx.Add(mustUnstructured(t, sc)))
-		}
-	}
 	w := &NodeController{
 		config:    &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}},
 		clientset: k8sfake.NewClientset(),
 		client: crfake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
 			WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).
 			WithInterceptorFuncs(funcs).Build(),
-		runtime:        &fakeRuntime{},
-		log:            logr.Discard(),
-		holderID:       "snapshot-agent/test",
-		inFlight:       make(map[string]struct{}),
-		contentIndexer: idx,
+		runtime:      &fakeRuntime{},
+		log:          logr.Discard(),
+		captureQueue: newTestCaptureQueue(t),
+		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
+		hostProcPath: "/proc",
+	}
+	// Set the clock and requeue as newDefaultController does.
+	w.nowFn = time.Now
+	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
+	for _, o := range objs {
+		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
+			stored := &snapshotv1alpha1.PodSnapshotContent{}
+			require.NoError(t, w.client.Get(context.Background(), client.ObjectKeyFromObject(o), stored))
+			require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, stored)))
+		}
 	}
 	w.checkpointFn = fc.fn
-	w.releaseCheckpointFn = func(int) error { return nil }
 	return w
 }
 
-func TestReconcilePodSnapshotContent_ContentGetErrorReturns(t *testing.T) {
+func TestReconcileCapture_SourcePodGetErrorReturns(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
-	funcs := interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
-				return errors.New("apiserver unavailable")
-			}
-			return c.Get(ctx, key, obj, opts...)
-		},
-	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, pod)
-
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
-
-	// The gate could not read the work order, so it must not have promoted the pod.
-	_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]
-	assert.False(t, labeled)
-}
-
-func TestReconcilePodSnapshotContent_SourcePodGetErrorReturns(t *testing.T) {
-	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	funcs := interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*corev1.Pod); ok {
@@ -87,51 +73,62 @@ func TestReconcilePodSnapshotContent_SourcePodGetErrorReturns(t *testing.T) {
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, pod)
 
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	require.Error(t, w.reconcileCapture(context.Background(), content.Name))
 
-	// A transient pod-Get error must be retried, not written as a terminal failure.
+	// A transient pod-Get error must be requeued, not written as a terminal failure.
 	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
 }
 
-func TestReconcilePodSnapshotContent_LabelErrorLeavesPodUnlabeled(t *testing.T) {
+func TestReconcileCapture_LabelErrorLeavesPodUnlabeled(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	funcs := interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			return errors.New("patch rejected")
 		},
 	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, pod)
+	fc := &fakeCheckpointer{}
+	w := makeNodeControllerWithInterceptor(t, fc, funcs, content, pod)
 
-	w.reconcilePodSnapshotContent(context.Background(), content.Name)
+	// The label is how pod events reach the queue, so a failed promotion is requeued rather than
+	// left for the resync — but it is not a failure of the work order.
+	require.Error(t, w.reconcileCapture(context.Background(), content.Name))
 
-	// Validation passed but the promotion patch failed: logged best-effort, pod stays unlabeled.
 	_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]
 	assert.False(t, labeled)
+	assert.False(t, fc.wasCalled())
+	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
 }
 
-func TestReconcileSourcePod_ContentGetErrorReturns(t *testing.T) {
+func TestReconcileCapture_ReadsContentFromInformerCache(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	pod := makeSourcePod("x")
-	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+	pod := makeSourcePod()
 	fc := &fakeCheckpointer{}
+	reconciling := false
 	funcs := interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
-				return errors.New("apiserver unavailable")
+			if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && reconciling {
+				return errors.New("reconcileCapture must not read PodSnapshotContent from the API server")
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},
 	}
 	w := makeNodeControllerWithInterceptor(t, fc, funcs, content, pod)
+	deleting := content.DeepCopy()
+	deleting.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+	deleting.Finalizers = []string{"test"}
+	w.contentIndexer = seedIndex(t, deleting)
+	reconciling = true
 
-	require.Error(t, w.reconcileSourcePod(context.Background(), pod))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
-	assert.False(t, fc.called, "a content Get error must abort before the dump")
+	assert.False(t, fc.wasCalled(), "a deletion observed by the informer cache must stop the dump")
+	_, labeled := getPod(t, w, "inference", "worker-0").Labels[snapshotv1alpha1.CaptureEligibleLabel]
+	assert.False(t, labeled)
 }
 
 func TestLabelCaptureEligible_AlreadyLabeledNoOp(t *testing.T) {
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
 	funcs := interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -145,7 +142,7 @@ func TestLabelCaptureEligible_AlreadyLabeledNoOp(t *testing.T) {
 }
 
 func TestLabelCaptureEligible_PatchErrorReturned(t *testing.T) {
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	funcs := interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			return errors.New("patch rejected")
@@ -158,7 +155,7 @@ func TestLabelCaptureEligible_PatchErrorReturned(t *testing.T) {
 }
 
 func TestRemoveCaptureEligibleLabel_AbsentNoOp(t *testing.T) {
-	pod := makeSourcePod("x") // no CaptureEligibleLabel
+	pod := makeSourcePod() // no CaptureEligibleLabel
 	funcs := interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			return errors.New("patch must not be called")
@@ -173,7 +170,7 @@ func TestRemoveCaptureEligibleLabel_AbsentNoOp(t *testing.T) {
 }
 
 func TestRemoveCaptureEligibleLabel_PatchErrorLeavesLabel(t *testing.T) {
-	pod := makeSourcePod("x")
+	pod := makeSourcePod()
 	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
 	funcs := interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -197,7 +194,7 @@ func TestSetSnapshotContentSucceeded_StatusPatchErrorReturnsError(t *testing.T) 
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-	err := w.setSnapshotContentSucceeded(context.Background(), content)
+	err := w.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil)
 
 	require.Error(t, err)
 	assert.Nil(t, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
@@ -212,14 +209,26 @@ func TestSetSnapshotContentSucceeded_ConflictReturnsError(t *testing.T) {
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-	err := w.setSnapshotContentSucceeded(context.Background(), content)
+	err := w.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil)
 
 	require.Error(t, err)
 	assert.True(t, apierrors.IsConflict(err))
 	assert.Nil(t, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 }
 
-func TestRunCheckpoint_ReadyPatchErrorDoesNotRelease(t *testing.T) {
+// An unreadable manifest publishes nothing, and nothing must not erase the
+// ones an earlier Ready write already published.
+func TestSetSnapshotContentSucceeded_NoSourceLeavesAPublishedOneAlone(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
+	content.Status.Source = recordedSource()
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, interceptor.Funcs{}, content)
+
+	require.NoError(t, w.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil))
+
+	assert.Equal(t, recordedSource(), getContent(t, w, content.Name).Status.Source)
+}
+
+func TestRunCheckpoint_ReadyPatchErrorLeavesNotReady(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	funcs := interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
@@ -227,33 +236,23 @@ func TestRunCheckpoint_ReadyPatchErrorDoesNotRelease(t *testing.T) {
 		},
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
 	pod := &corev1.Pod{}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-x"}
 	artifactPath := w.config.Storage.BasePath
 
-	w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, "x", artifactPath, leaseKey, "x")
+	// A Ready write that never landed is retryable: the queue redelivers and the artifact resume
+	// path picks it back up.
+	require.Error(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, "x", artifactPath))
 
-	assert.False(t, released)
 	assert.Nil(t, meta.FindStatusCondition(
 		getContent(t, w, content.Name).Status.Conditions,
 		snapshotv1alpha1.PodSnapshotConditionReady,
 	))
 }
 
-func TestMarkCheckpointReadyAndRelease_FailedBeforeReadyDoesNotRelease(t *testing.T) {
-	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
-		Type:    snapshotv1alpha1.PodSnapshotConditionFailed,
-		Status:  metav1.ConditionTrue,
-		Reason:  "SourcePodGone",
-		Message: "source pod is gone",
-	})
-	funcs := interceptor.Funcs{
+// failedBeforeReadyInterceptor rejects Ready patches with a conflict, simulating a Failed
+// condition that landed first (its optimistic lock wins).
+func failedBeforeReadyInterceptor() interceptor.Funcs {
+	return interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
 			sc, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
 			if ok {
@@ -264,28 +263,56 @@ func TestMarkCheckpointReadyAndRelease_FailedBeforeReadyDoesNotRelease(t *testin
 			return c.Status().Patch(ctx, obj, patch, opts...)
 		},
 	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
+}
+
+func TestMarkCheckpointReady_FailedBeforeReadyIsSticky(t *testing.T) {
+	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type:    snapshotv1alpha1.PodSnapshotConditionFailed,
+		Status:  metav1.ConditionTrue,
+		Reason:  "SourcePodGone",
+		Message: "source pod is gone",
+	})
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, failedBeforeReadyInterceptor(), stored)
 	stale := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	ctx, target := startKillableTarget(t)
 
-	err := w.markCheckpointReadyAndRelease(context.Background(), stale, target.Process.Pid)
+	err := w.markCheckpointReady(context.Background(), stale, "", "", nil)
 
-	require.NoError(t, err)
-	assert.False(t, released)
-	requireKilledBySIGKILL(t, ctx, target)
+	require.NoError(t, err, "a sticky Failed condition is an accepted outcome, not a retryable error")
 	got := getContent(t, w, stored.Name)
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.Nil(t, got.Status.Source, "a work order that failed never captured anything to publish")
 	failed := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, failed)
 	assert.Equal(t, "SourcePodGone", failed.Reason)
 }
 
-func TestRunCheckpoint_FailedBeforeReadyDoesNotRelease(t *testing.T) {
+// The manifest is read once, before the retry loop, so a Ready write that only
+// lands on a later attempt still carries the source.
+func TestMarkCheckpointReady_PublishesAfterAReadyConflict(t *testing.T) {
+	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
+	conflicts := 0
+	funcs := interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if conflicts == 0 {
+				conflicts++
+				return conflictErr()
+			}
+			return c.Status().Patch(ctx, obj, patch, opts...)
+		},
+	}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
+	path := committedArtifact(t, w, string(stored.UID))
+
+	require.NoError(t, w.markCheckpointReady(context.Background(), stored, path, "", nil))
+
+	assert.Equal(t, 1, conflicts, "the first Ready write has to be the rejected one")
+	got := getContent(t, w, stored.Name)
+	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
+	assert.Equal(t, recordedSource(), got.Status.Source)
+}
+
+func TestRunCheckpoint_FailedBeforeReadyDoesNotKill(t *testing.T) {
 	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
 		Type:    snapshotv1alpha1.PodSnapshotConditionFailed,
@@ -293,33 +320,17 @@ func TestRunCheckpoint_FailedBeforeReadyDoesNotRelease(t *testing.T) {
 		Reason:  "SourcePodGone",
 		Message: "source pod is gone",
 	})
-	funcs := interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			sc, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-			if ok {
-				if cond := meta.FindStatusCondition(sc.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady); cond != nil && cond.Status == metav1.ConditionTrue {
-					return conflictErr()
-				}
-			}
-			return c.Status().Patch(ctx, obj, patch, opts...)
-		},
-	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, failedBeforeReadyInterceptor(), stored)
 	stale := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	pod := &corev1.Pod{}
-	leaseKey := client.ObjectKey{Namespace: "inference", Name: "checkpoint-lease-x"}
 	artifactPath := w.config.Storage.BasePath
-	ctx, target := startKillableTarget(t)
+	_, target := startKillableTarget(t)
 
-	w.runCheckpoint(context.Background(), stale, pod, "main", "abc123", target.Process.Pid, "x", artifactPath, leaseKey, "x")
+	require.NoError(t, w.runCheckpoint(context.Background(), stale, pod, "main", "abc123", target.Process.Pid, false, "x", artifactPath))
 
-	assert.False(t, released)
-	requireKilledBySIGKILL(t, ctx, target)
+	// The dump itself terminates the source; a raced Failed condition must not
+	// trigger an extra kill of an unrelated PID.
+	require.NoError(t, target.Process.Signal(syscall.Signal(0)), "target must not be signalled on the Failed-before-Ready path")
 	got := getContent(t, w, stored.Name)
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
 	failed := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
@@ -327,59 +338,7 @@ func TestRunCheckpoint_FailedBeforeReadyDoesNotRelease(t *testing.T) {
 	assert.Equal(t, "SourcePodGone", failed.Reason)
 }
 
-func TestMarkCheckpointReadyAndRelease_FailedBeforeReadyAlreadyExited(t *testing.T) {
-	w, stale, released := setupFailedBeforeReady(t)
-	_, target := startKillableTarget(t)
-	require.NoError(t, target.Process.Kill())
-	_ = target.Wait()
-
-	err := w.markCheckpointReadyAndRelease(context.Background(), stale, target.Process.Pid)
-
-	require.NoError(t, err, "ESRCH from an already-exited target must count as successful cleanup")
-	assert.False(t, released())
-}
-
-func TestMarkCheckpointReadyAndRelease_FailedBeforeReadyKillError(t *testing.T) {
-	w, stale, released := setupFailedBeforeReady(t)
-
-	err := w.markCheckpointReadyAndRelease(context.Background(), stale, 0)
-
-	require.Error(t, err)
-	assert.False(t, released())
-}
-
-// setupFailedBeforeReady builds a controller whose Ready status patch conflicts against a
-// stored Failed condition, so markCheckpointReadyAndRelease SIGKILLs and does not write the sentinel.
-func setupFailedBeforeReady(t *testing.T) (*NodeController, *snapshotv1alpha1.PodSnapshotContent, func() bool) {
-	t.Helper()
-	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
-	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
-		Type:    snapshotv1alpha1.PodSnapshotConditionFailed,
-		Status:  metav1.ConditionTrue,
-		Reason:  "SourcePodGone",
-		Message: "source pod is gone",
-	})
-	funcs := interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			sc, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-			if ok {
-				if cond := meta.FindStatusCondition(sc.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady); cond != nil && cond.Status == metav1.ConditionTrue {
-					return conflictErr()
-				}
-			}
-			return c.Status().Patch(ctx, obj, patch, opts...)
-		},
-	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
-	return w, makeWorkOrder("podsnapshotcontent-x", "node-a", "x"), func() bool { return released }
-}
-
-func TestMarkCheckpointReadyAndRelease_AlreadyReadyReleases(t *testing.T) {
+func TestMarkCheckpointReady_AlreadyReadyNoOp(t *testing.T) {
 	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
 		Type:    snapshotv1alpha1.PodSnapshotConditionReady,
@@ -387,32 +346,15 @@ func TestMarkCheckpointReadyAndRelease_AlreadyReadyReleases(t *testing.T) {
 		Reason:  "Captured",
 		Message: "Checkpoint captured and verified",
 	})
-	funcs := interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			sc, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-			if ok {
-				if cond := meta.FindStatusCondition(sc.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady); cond != nil && cond.Status == metav1.ConditionTrue {
-					return conflictErr()
-				}
-			}
-			return c.Status().Patch(ctx, obj, patch, opts...)
-		},
-	}
-	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, failedBeforeReadyInterceptor(), stored)
 	stale := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 
-	err := w.markCheckpointReadyAndRelease(context.Background(), stale, 7)
+	err := w.markCheckpointReady(context.Background(), stale, "", "", nil)
 
-	require.NoError(t, err)
-	assert.True(t, released)
+	require.NoError(t, err, "another holder's Ready write is success, not a conflict to escalate")
 }
 
-func TestMarkCheckpointReadyAndRelease_SecondConflictObservesFailed(t *testing.T) {
+func TestMarkCheckpointReady_SecondConflictObservesFailed(t *testing.T) {
 	stored := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	readyPatches := 0
 	funcs := interceptor.Funcs{
@@ -442,19 +384,11 @@ func TestMarkCheckpointReadyAndRelease_SecondConflictObservesFailed(t *testing.T
 		},
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
-	released := false
-	w.releaseCheckpointFn = func(int) error {
-		released = true
-		return nil
-	}
-	ctx, target := startKillableTarget(t)
 
-	err := w.markCheckpointReadyAndRelease(context.Background(), makeWorkOrder("podsnapshotcontent-x", "node-a", "x"), target.Process.Pid)
+	err := w.markCheckpointReady(context.Background(), makeWorkOrder("podsnapshotcontent-x", "node-a", "x"), "", "", nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, 2, readyPatches, "Failed must be observed on the second Ready conflict")
-	assert.False(t, released)
-	requireKilledBySIGKILL(t, ctx, target)
 }
 
 func TestSetSnapshotContentFailed_StatusPatchErrorReturnsError(t *testing.T) {

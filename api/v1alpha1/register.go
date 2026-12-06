@@ -17,11 +17,24 @@ var SchemeGroupVersion = schema.GroupVersion{Group: "nvidia.com", Version: "v1al
 // typed objects (e.g. the operator setting APIVersion on a PodSnapshotContent).
 var GroupVersion = SchemeGroupVersion
 
+// Kind names, for callers that set TypeMeta explicitly when building objects.
+const (
+	KindPodSnapshot             = "PodSnapshot"
+	KindPodSnapshotContent      = "PodSnapshotContent"
+	KindPodSnapshotContentList  = "PodSnapshotContentList"
+	KindPodGroupSnapshot        = "PodGroupSnapshot"
+	KindPodGroupSnapshotContent = "PodGroupSnapshotContent"
+	KindPodGroupRestore         = "PodGroupRestore"
+)
+
 func AddToScheme(s *runtime.Scheme) error {
 	s.AddKnownTypes(SchemeGroupVersion,
 		&PodSnapshot{}, &PodSnapshotList{},
 		&PodSnapshotContent{}, &PodSnapshotContentList{},
 		&SnapshotJob{}, &SnapshotJobList{},
+		&PodGroupSnapshot{}, &PodGroupSnapshotList{},
+		&PodGroupSnapshotContent{}, &PodGroupSnapshotContentList{},
+		&PodGroupRestore{}, &PodGroupRestoreList{},
 	)
 	metav1.AddToGroupVersion(s, SchemeGroupVersion)
 	return nil

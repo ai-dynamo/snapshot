@@ -10,9 +10,12 @@ metadata:
   labels:
     {{- include "snapshot.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
+  {{- with .Values.operator.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
 ---
-# ClusterRole for the PodSnapshot reconciler. Mirrors the controller's
-# kubebuilder rbac markers.
+# ClusterRole for the operator reconcilers. Mirrors their kubebuilder RBAC markers.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -23,7 +26,7 @@ metadata:
 rules:
   - apiGroups: ["nvidia.com"]
     resources: ["podsnapshots"]
-    verbs: ["get", "list", "watch", "update", "patch"]
+    verbs: ["create", "get", "list", "watch", "update", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["podsnapshots/status"]
     verbs: ["get", "update", "patch"]
@@ -36,6 +39,18 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["podsnapshotcontents/status"]
     verbs: ["get", "update", "patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotjobs"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotjobs/status"]
+    verbs: ["patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotjobs/finalizers"]
+    verbs: ["update"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["create", "get", "list", "watch", "delete"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
@@ -43,15 +58,18 @@ rules:
     resources: ["events"]
     verbs: ["create", "patch"]
   {{- if .Values.crdUpgrade.enabled }}
-  # RBAC cannot match resourceNames on create, so only get/patch are scoped.
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
-    verbs: ["create"]
+    verbs: ["create", "list", "watch"]
   - apiGroups: ["apiextensions.k8s.io"]
     resources: ["customresourcedefinitions"]
     resourceNames:
       - podsnapshots.nvidia.com
       - podsnapshotcontents.nvidia.com
+      - snapshotjobs.nvidia.com
+      - podgroupsnapshots.nvidia.com
+      - podgroupsnapshotcontents.nvidia.com
+      - podgrouprestores.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}
 ---
@@ -88,6 +106,16 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["create", "patch"]
+  {{- if eq .Values.storage.type "s3" }}
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    # Top-level "create" cannot be scoped by resourceNames.
+    verbs: ["create"]
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: [{{ include "snapshot.pageBrokerS3ConfigName" . | quote }}]
+    verbs: ["get", "update"]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

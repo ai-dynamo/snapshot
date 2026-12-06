@@ -4,11 +4,137 @@
 package runtime
 
 import (
+	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"reflect"
+	goruntime "runtime"
 	"strconv"
+	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestResolveHostPIDsAfterManifestMapping(t *testing.T) {
+	root := t.TempDir()
+	localProc, hostProc := filepath.Join(root, "local"), filepath.Join(root, "host")
+	namespace := filepath.Join(root, "workload-namespace")
+	otherNamespace := filepath.Join(root, "other-namespace")
+	for _, path := range []string{namespace, otherNamespace} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// CRIU restores a workload namespace below the placeholder namespace.
+	// The host view includes one more PID level than nsrestore's proc view.
+	writeProcess(t, localProc, "74", "0", "74 1", namespace)
+	writeProcess(t, localProc, "80", "74", "80 750", namespace)
+	writeProcess(t, hostProc, "901", "0", "901 74 1", namespace)
+	writeProcess(t, hostProc, "902", "901", "902 80 750", namespace)
+	writeProcess(t, hostProc, "903", "0", "903 80 750", otherNamespace)
+	processes, err := ReadProcessTable(localProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, err := ResolveManifestPIDsToObservedPIDs(processes, 74, []int{750, 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directory, err := os.Open(hostProc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer directory.Close()
+	if err := os.Rename(hostProc, hostProc+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	retained := "/proc/self/fd/" + strconv.Itoa(int(directory.Fd()))
+	got, err := ResolveHostPIDs(retained, localProc, observed)
+	if err != nil || len(got) != 2 || got[0] != 902 || got[1] != 901 {
+		t.Fatalf("host PIDs = %v, %v, want [902 901]", got, err)
+	}
+	for _, pids := range [][]int{{999}, {80, 80}, {0}} {
+		if _, err := ResolveHostPIDs(retained, localProc, pids); err == nil {
+			t.Fatalf("accepted invalid targets %v", pids)
+		}
+	}
+	writeProcess(t, retained, "904", "0", "904 80 750", namespace)
+	if _, err := ResolveHostPIDs(retained, localProc, observed); err == nil {
+		t.Fatal("accepted ambiguous host PID")
+	}
+	for _, pid := range []string{"902", "904"} {
+		if err := os.RemoveAll(filepath.Join(retained, pid)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ResolveHostPIDs(retained, localProc, observed); err == nil {
+		t.Fatal("selected a process from another PID namespace")
+	}
+}
+
+func writeProcess(t *testing.T, procRoot, pid, parent, pids, ns string) {
+	t.Helper()
+	path := filepath.Join(procRoot, pid)
+	if err := os.MkdirAll(filepath.Join(path, "ns"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(ns, filepath.Join(path, "ns/pid")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(path, "status"), []byte("PPid:\t"+parent+"\nNSpid:\t"+pids+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProcessHandleSurvivesStopAndDetectsExit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, "sleep", "60")
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = child.Process.Kill()
+		_ = child.Wait()
+	}()
+	files, err := OpenProcessHandles([]int{child.Process.Pid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer files[0].Close()
+	if err := unix.PidfdSendSignal(int(files[0].Fd()), unix.SIGSTOP, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	var status unix.WaitStatus
+	if _, err := unix.Wait4(child.Process.Pid, &status, unix.WUNTRACED, nil); err != nil || !status.Stopped() {
+		t.Fatalf("child did not stop: %v, %v", status, err)
+	}
+	hostPIDs, err := ResolveHostPIDs("/proc", "/proc", []int{child.Process.Pid})
+	if err != nil || len(hostPIDs) != 1 || hostPIDs[0] != child.Process.Pid {
+		t.Fatalf("resolve stopped child: %v, %v", hostPIDs, err)
+	}
+	if err := CheckProcessHandles(files); err != nil {
+		t.Fatalf("stopped child reported as exited: %v", err)
+	}
+	if err := unix.PidfdSendSignal(int(files[0].Fd()), unix.SIGKILL, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = child.Wait()
+	if err := CheckProcessHandles(files); err == nil {
+		t.Fatal("accepted an exited and reaped target")
+	}
+	if err := files[0].Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckProcessHandles(files); err == nil {
+		t.Fatal("accepted a closed target descriptor")
+	}
+}
 
 func TestReadProcessFilesystemIDs(t *testing.T) {
 	procRoot := t.TempDir()
@@ -228,5 +354,135 @@ func TestResolveManifestPIDsToObservedPIDsFailsWhenNamespaceDepthIsNotTwo(t *tes
 	_, err := ResolveManifestPIDsToObservedPIDs(processes, 74, []int{1, 750})
 	if err == nil {
 		t.Fatal("ResolveManifestPIDsToObservedPIDs(...) unexpectedly succeeded")
+	}
+}
+
+func writeKernelRelease(t *testing.T, procPath, content string) {
+	t.Helper()
+	dir := filepath.Join(procPath, "sys", "kernel")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "osrelease"), []byte(content), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+func TestReadKernelVersion(t *testing.T) {
+	procPath := t.TempDir()
+	writeKernelRelease(t, procPath, "5.15.0-119-generic\n")
+
+	got, err := ReadKernelVersion(procPath)
+	if err != nil {
+		t.Fatalf("ReadKernelVersion: %v", err)
+	}
+	if got != "5.15.0-119-generic" {
+		t.Fatalf("ReadKernelVersion() = %q, want 5.15.0-119-generic", got)
+	}
+}
+
+// An unreadable or blank release is reported rather than passed on: a value
+// recorded as the empty string would be indistinguishable from one this agent
+// version never recorded at all.
+func TestReadKernelVersionRejectsWhatItCannotRead(t *testing.T) {
+	if _, err := ReadKernelVersion(t.TempDir()); err == nil {
+		t.Fatal("expected an error when the host proc mount has no osrelease")
+	}
+
+	procPath := t.TempDir()
+	writeKernelRelease(t, procPath, "\n")
+	if _, err := ReadKernelVersion(procPath); err == nil {
+		t.Fatal("expected an error when osrelease is blank")
+	}
+}
+
+func writeCPUInfo(t *testing.T, procPath string, flagsPerProcessor ...string) {
+	t.Helper()
+	var content strings.Builder
+	for i, flags := range flagsPerProcessor {
+		if goruntime.GOARCH == "arm64" {
+			fmt.Fprintf(&content, "processor\t: %d\nBogoMIPS\t: 50.00\nFeatures\t: %s\n\n", i, flags)
+			continue
+		}
+		fmt.Fprintf(&content, "processor\t: %d\nvendor_id\t: GenuineIntel\nflags\t\t: %s\n\n", i, flags)
+	}
+	if err := os.WriteFile(filepath.Join(procPath, "cpuinfo"), []byte(content.String()), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+}
+
+func TestReadCPUFeatures(t *testing.T) {
+	type testCase struct {
+		name  string
+		flags []string
+		want  []string
+	}
+	tests, ok := map[string][]testCase{
+		"amd64": {
+			{
+				name:  "flags that name no instruction are dropped",
+				flags: []string{"fpu sse2 hypervisor constant_tsc avx2 md_clear"},
+				want:  []string{"avx2", "fpu", "sse2"},
+			},
+			{
+				// A restored process can be scheduled onto either processor, so
+				// only what both offer is offered at all.
+				name: "a flag one processor lacks is not offered",
+				flags: []string{
+					"fpu sse2 avx2 avx512f",
+					"fpu sse2 avx2",
+				},
+				want: []string{"avx2", "fpu", "sse2"},
+			},
+		},
+		// The arm64 kernel prints the hwcaps every processor offers on each
+		// processor's Features line, so there is no per-processor case.
+		"arm64": {
+			{
+				name: "hwcaps that name no instruction are dropped",
+				flags: []string{
+					"fp asimd evtstrm aes atomics sve sve2",
+					"fp asimd evtstrm aes atomics sve sve2",
+				},
+				want: []string{"aes", "asimd", "atomics", "fp", "sve", "sve2"},
+			},
+		},
+	}[goruntime.GOARCH]
+	if !ok {
+		t.Skip("procfs parses cpuinfo per architecture, and the agent ships for amd64 and arm64 only")
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			procPath := t.TempDir()
+			writeCPUInfo(t, procPath, tc.flags...)
+
+			got, err := ReadCPUFeatures(procPath)
+			if err != nil {
+				t.Fatalf("ReadCPUFeatures: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ReadCPUFeatures() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// What cannot be read is reported rather than recorded as an empty list, which
+// would be indistinguishable from a checkpoint this agent version never
+// recorded features for.
+func TestReadCPUFeaturesRejectsWhatItCannotRead(t *testing.T) {
+	if goruntime.GOARCH != "amd64" && goruntime.GOARCH != "arm64" {
+		t.Skip("procfs parses cpuinfo per architecture, and the agent ships for amd64 and arm64 only")
+	}
+
+	if _, err := ReadCPUFeatures(t.TempDir()); err == nil {
+		t.Fatal("expected an error when the host proc mount has no cpuinfo")
+	}
+
+	procPath := t.TempDir()
+	writeCPUInfo(t, procPath, "hypervisor constant_tsc")
+	if _, err := ReadCPUFeatures(procPath); err == nil {
+		t.Fatal("expected an error when no flag is an instruction set")
 	}
 }
