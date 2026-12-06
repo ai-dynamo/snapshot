@@ -9,12 +9,24 @@ message FilesystemStorage
 {
   optional string directory = 1;
 }
+message S3Storage
+{
+  string endpoint = 1;
+  string region = 2;
+  string bucket = 3;
+  string prefix = 4;
+  bytes credentials = 5;  // The shared-credentials content of the store's Secret. Empty: workload identity.
+  string addressing = 6;  // "path" or "virtual"; empty means virtual.
+  bool allow_http = 7;
+  bytes ca_bundle = 8;    // PEM from the store's ConfigMap. Empty: system roots.
+}
 message StorageBackend
 {
   // Requests require exactly one storage kind.
   oneof kind
   {
     FilesystemStorage filesystem = 1;
+    S3Storage s3 = 2;
   }
 }
 message PosixCopyIOEngine {}
