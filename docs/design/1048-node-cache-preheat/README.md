@@ -144,9 +144,6 @@ sequenceDiagram
 
 *I1: One copy, from the policy to `Ready`.*
 
-The administrator, the cache controller, and the coordinator do not call
-each other. They read and write the policy and the node cache objects.
-
 Later, the coordinator removes the copy from the list when the snapshot is
 deleted or when no policy selects it for the node. The cache controller then
 removes the copy. It first waits for the restores that read it.
@@ -253,8 +250,7 @@ outside the API objects.
    below the store limit ([API](#api)), it picks a node that has no source,
    whose Node has a `Ready` condition with status `"True"`, and whose cache
    controller wrote its status in the last five minutes. It writes a source
-   into one of that node's copies that is not `Ready` or `Failed`. It grants
-   one source at a time. The order between waiting nodes is not defined.
+   into one of that node's copies that is not `Ready` or `Failed`.
 2. The cache controller fills a copy when its entry has a source and the
    status does not report the copy as `Ready` or `Failed`.
 3. When the fill ends, the cache controller reports the copy as `Ready` or
@@ -276,38 +272,22 @@ A cache controller that cannot read its node cache object for five minutes
 cancels its fill. Until it does, more nodes than the store limit can read
 the snapshot store.
 
-The object shows where each copy is:
-
-| Entry in `spec.snapshots` | State in `status.snapshots` | Meaning |
-| --- | --- | --- |
-| Without a source | Not reported | The copy waits for a source. |
-| With a source | Not reported | The node fills the copy. |
-| With a source | `Pending` | An attempt failed, and the node tries again. |
-| Any | `Ready` | The copy is in the node cache. |
-| Any | `Failed` | No further attempt is made, for the reported reason. |
-| Not listed | Any | The node removes the copy. |
-
 ### Fill
 
 One fill follows these steps:
 
 1. The cache controller reads the `PodSnapshotContent` that the entry names,
-   checks that its UID matches the entry, and asks PageBroker to fill the
-   copy. The request names the content UID, its storage binding, the
-   artifact of each container, and, when a size limit is set, the free
-   space under it. It names no path.
-2. PageBroker reads the list of files and their sizes. With an S3 store, the
-   list is the `index.json` of the snapshot. With a PVC store, PageBroker
-   lists the snapshot directory.
+   and asks PageBroker to fill the copy. The request identifies the content
+   and names no path.
+2. PageBroker reads the list of files and their sizes from the snapshot
+   store.
 3. If a size limit is set, PageBroker refuses the fill when the snapshot
-   does not fit in that free space.
+   does not fit in the free space under it.
 4. PageBroker copies the files, for all containers of the snapshot, into one
    temporary directory, `.fill/`, beside `artifacts/` in the node cache. It
    recreates the directories and the file modes that the snapshot records,
-   as SNEP-1001 requires for a copy. The memory of a fill does not grow with
-   the size of the copy.
-5. PageBroker checks that every listed file is present with the listed size,
-   and flushes the data to the disk.
+   as SNEP-1001 requires for a copy.
+5. PageBroker checks that every listed file is present with the listed size.
 6. The cache controller checks that the entry still has the source. If the
    source was removed, or the cache controller cannot read the object, it
    cancels the fill.
@@ -464,11 +444,10 @@ times.
 
 Both new kinds are in `nvidia.com/v1alpha1` and are cluster-scoped.
 
-**`SnapshotCachePolicy`.** Administrators write it. Short name:
-`snapcachepolicy`. It has no status: the node cache objects show what a
-policy selected. The following policy selects every snapshot of `team-a`,
-one snapshot of `team-b`, and the labeled snapshots of `team-c`, for the
-nodes of one pool:
+**`SnapshotCachePolicy`.** Administrators write it. It has no status: the
+node cache objects show what a policy selected. The following policy
+selects every snapshot of `team-a`, one snapshot of `team-b`, and the
+labeled snapshots of `team-c`, for the nodes of one pool:
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -501,9 +480,9 @@ including later ones.
 The label `kubernetes.io/hostname` selects one node. A policy can change
 after it is created.
 
-**`SnapshotNodeCache`.** This is the node cache object. Short name:
-`snapnodecache`. It has the name of its Node. The coordinator writes `spec`.
-The cache controller of the node writes `status`. Administrators read it.
+**`SnapshotNodeCache`.** This is the node cache object. It has the name of
+its Node. The coordinator writes `spec`. The cache controller of the node
+writes `status`. Administrators read it.
 
 ```yaml
 apiVersion: nvidia.com/v1alpha1
@@ -522,10 +501,6 @@ spec:
       contentName: snapcontent-3c9e2b74
       source:
         from: Store
-    - namespace: team-b
-      name: llm-warm
-      contentUID: 9a1d7c42-6e2f-4d0b-8a37-0c5b6e4f2d90
-      contentName: snapcontent-9a1d7c42
 status:
   updatedAt: "2026-11-29T14:00:00Z"
   used: 157Gi
@@ -544,17 +519,11 @@ status:
       attempts: 1
       lastFailureTime: "2026-11-29T13:58:00Z"
       message: "attempt 1 failed: the snapshot store did not answer"
-    - namespace: team-b
-      name: llm-warm
-      contentUID: 9a1d7c42-6e2f-4d0b-8a37-0c5b6e4f2d90
-      state: Failed
-      reason: SizeLimit
-      message: "needs 189Gi, 143Gi are free under the limit"
 ```
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `spec.snapshots` | list, at most 500 entries | The copies that the node should hold. When more than 500 are selected, the entries that are already listed stay. |
+| `spec.snapshots` | list, at most 500 entries | The copies that the node should hold. |
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot`. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
@@ -565,7 +534,7 @@ status:
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. Absent when no limit is set. |
 | `status.available` | quantity | The free space on the disk that holds the node cache, read when the status was last written (`status.updatedAt`). For information only. |
-| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node tried to fill, with `contentUID` as the key. A copy that is being removed keeps its entry until it is deleted. |
+| `status.snapshots` | list, at most 500 entries | One entry for each copy that the node tried to fill, with `contentUID` as the key. |
 | `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot`. |
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
 | `status.snapshots[].state` | enum | `Pending`, `Ready`, or `Failed`. |
@@ -575,15 +544,12 @@ status:
 | `status.snapshots[].lastFailureTime` | time | When the last attempt failed. |
 | `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill ends. |
 
-`kubectl get snapshotnodecache` shows the name, `used`, `maxSize`,
-`available`, `updatedAt`, and the age.
-
 **Helm values.** The three values of SNEP-1001 do not change. Both store
 types use these new values:
 
 | Value | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `storage.nodeCache.maxSize` | quantity, such as `500Gi` | none | The size limit of the copies on each node. Without it, the size of the copies is not limited. The chart rejects a value that is not a positive quantity. |
+| `storage.nodeCache.maxSize` | quantity, such as `500Gi` | none | The size limit of the copies on each node. Without it, the size of the copies is not limited. |
 | `storage.nodeCache.maxStoreFills` | integer, 1 or more | `2` | The store limit: the number of nodes that fill from the snapshot store at the same time. |
 | `storage.nodeCache.fillTimeout` | duration, such as `2h` | `2h` | The longest time for one fill attempt. |
 
@@ -594,16 +560,10 @@ of attempts, the delays, the 500 entries, and the two intervals in
 **Mount.** PageBroker mounts the node cache at `/node-cache` with write
 access. Today this mount is read-only. The agent keeps its read-only mount.
 
-**Permissions.** The chart adds these rules for the group `nvidia.com`,
-except where another group is named:
-
-| ClusterRole | Resource | Verbs |
-| --- | --- | --- |
-| Agent | `snapshotnodecaches` | `get`, `list`, `watch` |
-| Agent | `snapshotnodecaches/status` | `update`, `patch` |
-| Operator | `snapshotcachepolicies` | `get`, `list`, `watch` |
-| Operator | `snapshotnodecaches` | `get`, `list`, `watch`, `create`, `update`, `patch`, `delete` |
-| Operator | `nodes` (core group) | `get`, `list`, `watch` |
+**Permissions.** The chart gives the agent read access to
+`snapshotnodecaches` and write access to their status. It gives the operator
+read access to `snapshotcachepolicies` and Nodes, and full access to
+`snapshotnodecaches`.
 
 The chart gives administrators no role. The cluster administrator grants
 write access to `SnapshotCachePolicy`, and delete access to
@@ -627,10 +587,9 @@ These security rules apply:
   its own node, but its permissions cover the objects of all nodes. This
   limitation is accepted. The proposal gives an agent no new permission to read
   policies, `PodSnapshot` objects, or Nodes.
-- **Write access:** PageBroker has write access to the node cache on every
-  node where the node cache is enabled, also on a node that no policy
-  selects. PageBroker already runs as a privileged container, so the
-  read-only mount was not a security boundary.
+- **Write access:** PageBroker can write to the node cache on every node
+  where it is enabled. PageBroker already runs as a privileged container,
+  so the read-only mount was not a security boundary.
 - **File operations:** PageBroker writes only under `.fill/` and
   `artifacts/` in the node cache, and receives identities, not paths. A
   deletion does not follow symbolic links.
@@ -649,12 +608,8 @@ measured runs:
 | 1 GPU, 157 GB | 52.6 s | 6.6 s |
 | 4 GPUs, 189 GB | 51.5 s | 8.5 s |
 
-From S3, most of the time is the download into memory (29 to 34 s) and the
-release of that memory (7.6 to 8.8 s). A restore from a copy needs neither.
-
 Each selected node stores a full copy: a 189 GB snapshot on 50 nodes uses
-about 9.5 TB of local disk. The S3 download in the measurement reached 4 to
-6.5 GB/s.
+about 9.5 TB of local disk.
 
 Each selected node has one node cache object. Its cache controller watches
 only that object, and writes its status when a state changes and once a
