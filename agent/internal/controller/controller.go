@@ -135,7 +135,9 @@ type NodeController struct {
 	// to its mount path.
 	stores         snapshotstore.Source
 	resolveStoreFn func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
-	claims         snapshotstore.Claims
+	// readS3Fn reads the Secret and the CA bundle of an S3 store.
+	readS3Fn func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error)
+	claims   snapshotstore.Claims
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
 	// (podRefIndex). The source-pod informer uses it to map a pod event back to its work order.
@@ -347,6 +349,7 @@ func newDefaultController(
 	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 		return snapshotstore.Resolve(w.stores, binding)
 	}
+	w.readS3Fn = snapshotstore.S3Reader{Clientset: clientset, Namespace: os.Getenv("POD_NAMESPACE")}.Read
 	w.claims = snapshotstore.Claims{
 		BasePath:        cfg.Storage.BasePath,
 		ListedDirectory: types.ListedClaimsDirectory,
@@ -983,8 +986,8 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 
 // resolveStorage returns the store of a binding as PageBroker addresses it. It
 // fails with a StoreUnavailable error when the store cannot be used on this
-// node. A PVC store is the directory of the store on its claim. An S3 store
-// has no backend here: PageBroker uses the store it started with.
+// node. A PVC store is the directory of the store on its claim. An S3 store is
+// its location with the contents of its Secret and CA bundle, read now.
 func (w *NodeController) resolveStorage(binding *snapshotv1alpha1.CheckpointStorageBinding) (*pagebroker.StorageBackend, error) {
 	if w.resolveStoreFn == nil {
 		return nil, nil
@@ -992,6 +995,9 @@ func (w *NodeController) resolveStorage(binding *snapshotv1alpha1.CheckpointStor
 	store, err := w.resolveStoreFn(binding)
 	if err != nil {
 		return nil, err
+	}
+	if s3Spec := store.Spec.S3; s3Spec != nil {
+		return w.s3Storage(s3Spec)
 	}
 	if store.Spec.PVC == nil {
 		return nil, nil
@@ -1003,6 +1009,28 @@ func (w *NodeController) resolveStorage(binding *snapshotv1alpha1.CheckpointStor
 	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_Filesystem{
 		Filesystem: &pagebroker.FilesystemStorage{Directory: &directory},
 	}}, nil
+}
+
+// s3Storage returns an S3 store as PageBroker addresses it. The credentials
+// and the CA bundle go in every request, because PageBroker keeps neither.
+func (w *NodeController) s3Storage(spec *snapshotv1alpha1.S3StoreSpec) (*pagebroker.StorageBackend, error) {
+	var access snapshotstore.S3Access
+	if w.readS3Fn != nil {
+		var err error
+		if access, err = w.readS3Fn(context.Background(), spec); err != nil {
+			return nil, err
+		}
+	}
+	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_S3{S3: &pagebroker.S3Storage{
+		Endpoint:    spec.Endpoint,
+		Region:      spec.Region,
+		Bucket:      spec.Bucket,
+		Prefix:      spec.Prefix,
+		Credentials: access.Credentials,
+		Addressing:  spec.Addressing,
+		AllowHttp:   spec.AllowHTTP,
+		CaBundle:    access.CABundle,
+	}}}, nil
 }
 
 // restorePodContainers owns one restore pass for the Pod. Workers never write
