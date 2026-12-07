@@ -218,17 +218,16 @@ CPU checkpoint/restore job does not set the variable, so the tests skip there.
 
 The tests create their own stores, named after the test run, each in its own
 directory of a claim. They remove them at the end. The tests that change chart
-values with `helm upgrade --reuse-values` (the default store, binding off, an
-agent rollout) or wait for the operator's sweep are `serial`. The default store
+values with `helm upgrade --reuse-values` (the default store, binding off) or
+wait for the operator's sweep are `serial`. The default store
 is `default`; set `SNAPSHOT_E2E_DEFAULT_STORE_NAME` when the install names it
 differently. `SNAPSHOT_E2E_CHART_REF` and `SNAPSHOT_E2E_CHART_VERSION` name the
 chart that those upgrades use, the same as for the installer. When the installer
 ran with `--chart-ref`, the upgrades use that chart.
 
-The test of an agent rollout that stops at an unmountable claim skips in vCluster
-mode. The vCluster syncs tenant volumes to the host only when a model cache is
-set, so the claim of the test cannot fail to mount there. It runs in the
-`CPU / Snapshot stores` job.
+No test checks that an agent rollout stops at the first pod when a listed claim
+cannot mount. The check needs a cluster with more than one agent node, because
+on one node the first pod is the only pod.
 
 The E2E install sets `operator.artifactCleanup.scanInterval=5s`. A content
 deletion removes the recorded artifacts and leaves the rest of the directory to
@@ -265,14 +264,17 @@ The `e2e-s3-stores` job of `e2e.yaml` installs Snapshot against the in-cluster S
 store, like the `vllm-s3` job, and also sets `SNAPSHOT_E2E_MULTI_STORE=true`.
 It runs `tests/test_snapshot_stores_s3.py`, which skips unless
 `SNAPSHOT_E2E_STORAGE=s3`. The tests create stores in prefixes of the bucket of
-the default store. The job lists both tests as required.
+the default store. The job lists the first test as required.
 
-- `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores,
-  one with the Secret of the install and one with a copy under another name, and a
-  PVC store on the second claim. Each takes a checkpoint, and each restores on
-  another node when the cluster has one.
-- `test_s3_stores_with_different_addressing_are_ready`: a path-style and a
-  virtual-hosted store both become `Ready`.
+- `test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore`: two S3 stores
+  and a PVC store on the second claim. One S3 store uses the bucket and the
+  Secret of the install. The other uses a bucket and a MinIO user of its own, so
+  its restores need another session of the native reader. Each store takes a
+  checkpoint and restores on another node when the cluster has one. Then each
+  snapshot is deleted, and the test waits until its data is gone from its store.
+- `test_s3_stores_with_different_addressing_are_ready`: skipped. Stores with
+  different addressing restore through separate sessions only when the native
+  engine takes the addressing per session. The test becomes a restore test then.
 
 The S3 store of the fixture has no workload identity and no credential endpoint,
 so a store without a Secret is not tested here. The CA bundle check does not

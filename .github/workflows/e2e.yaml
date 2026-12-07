@@ -168,7 +168,9 @@ jobs:
         timeout-minutes: 55
         run: |
           set -euo pipefail
-          tests=(e2e/tests/test_snapshot_lifecycle.py e2e/tests/test_snapshotjob.py e2e/tests/test_snapshot_stores.py)
+          # Of the store tests, only the one that restores on another node gains from a cluster with
+          # several nodes. The CPU job runs the others.
+          tests=(e2e/tests/test_snapshot_lifecycle.py e2e/tests/test_snapshotjob.py e2e/tests/test_snapshot_stores.py::test_two_pvc_stores_each_hold_and_restore_their_snapshots)
           rc=0
           # Each test owns its Pods and snapshot roots. Keep GPU and shared
           # storage load bounded while overlapping independent waits.
@@ -357,7 +359,7 @@ jobs:
           set -euo pipefail
           # The cases this job exists to prove: a skip would leave it green
           # while it tested no store.
-          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore,test_s3_stores_with_different_addressing_are_ready" \
+          SNAPSHOT_E2E_REQUIRED_TESTS="test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore" \
             uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores_s3.py -vv -s \
             --junitxml="${RUNNER_TEMP}/s3-stores-e2e-junit.xml"
 

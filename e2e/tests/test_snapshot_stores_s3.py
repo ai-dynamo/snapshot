@@ -25,6 +25,7 @@ from test_snapshot_stores import (  # noqa: F401  (the fixtures are used by name
     another_node,
     assert_bound_to,
     checkpoint,
+    delete_snapshot_and_content,
     multi_store,
     restore,
     scope,
@@ -44,12 +45,13 @@ def test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore(
     run: snap.TestRun,
     scope: StoreScope,
 ) -> None:
-    # One S3 store uses the Secret of the install, the other a Secret of its
-    # own. Each restore runs on another node than its checkpoint when the
-    # cluster has one.
+    # One S3 store uses the bucket and the Secret of the install, the other a bucket and a user of
+    # its own, so the two restores need different sessions. Each restore runs on another node than
+    # its checkpoint when the cluster has one.
     try:
         first_store = scope.s3("a")
-        second_store = scope.s3("b", secret=scope.secret_copy("creds"))
+        bucket, secret = scope.s3_account("creds")
+        second_store = scope.s3("b", secret=secret, bucket=bucket)
         claim_store = scope.pvc("c", claim=config.extra_pvc_name)
         ready = {
             store.name: stores.get_store(store.name)
@@ -76,11 +78,33 @@ def test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore(
 
         for saved, _ in taken:
             restore(config, saved, node=another_node(config, saved.node))
+
+        # A deletion removes the data of a snapshot from each store, the default one or not.
+        for saved, _ in taken:
+            delete_snapshot_and_content(config, saved)
+        for saved, store in taken:
+            if store.pvc is None:
+                stores.wait_for_s3_prefix_empty(
+                    config, store.s3_bucket, f"{store.s3_prefix}/artifacts/{saved.uid}"
+                )
+            else:
+                stores.wait_for_path(
+                    config,
+                    saved.node,
+                    stores.artifact_root(config, store.pvc, saved.uid),
+                    present=False,
+                    timeout=120,
+                )
     except Exception:
         snap.debug_dump(config, run)
         raise
 
 
+@pytest.mark.skip(
+    reason="Two stores with different addressing restore through separate sessions only once the "
+    "native engine takes the addressing per session. Until then PageBroker refuses the restore, "
+    "and a readback of the spec proves nothing. Turn this into a restore test then."
+)
 @pytest.mark.cpu
 @pytest.mark.snapshot_success
 def test_s3_stores_with_different_addressing_are_ready(

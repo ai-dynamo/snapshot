@@ -261,9 +261,16 @@ def agent_exec(config: k8s.E2EConfig, node: str, command: str) -> str:
 
 
 def path_exists(config: k8s.E2EConfig, node: str, path: str) -> bool:
-    marker = "__snapshot_path_exists__"
-    output = agent_exec(config, node, f"test -e {shlex.quote(path)} && printf '%s' {marker}")
-    return output == marker
+    """Says whether the path exists. Any answer but present or absent raises."""
+    output = k8s.exec_payload(
+        config.namespace,
+        lifecycle.checkpoint_agent_pod(config, node),
+        f"if test -e {shlex.quote(path)}; then echo present; else echo absent; fi",
+        container=lifecycle.AGENT_CONTAINER,
+    ).strip()
+    if output not in ("present", "absent"):
+        raise AssertionError(f"cannot tell whether {path} exists: {output!r}")
+    return output == "present"
 
 
 def read_file(config: k8s.E2EConfig, node: str, path: str) -> str:
@@ -412,3 +419,71 @@ def wait_for_operator_rollout(config: k8s.E2EConfig, timeout: int = 180) -> None
         return None
 
     lifecycle.wait_for("the operator rollout", rolled_out, timeout)
+
+
+S3_STORE_LABEL = "app.kubernetes.io/name=snapshot-s3"
+S3_STORE_CONTAINER = "store"
+MINIO_CLIENT = "/opt/bitnami/minio-client/bin/mc"
+# The login of the store is in its environment, so no secret passes through the test.
+MINIO_ALIAS = (
+    f'{MINIO_CLIENT} alias set e2e "http://127.0.0.1:${{MINIO_API_PORT_NUMBER}}" '
+    '"$MINIO_ROOT_USER" "$MINIO_ROOT_PASSWORD" >/dev/null'
+)
+
+
+def s3_store_pod(config: k8s.E2EConfig) -> str:
+    pods = client.CoreV1Api().list_namespaced_pod(
+        config.namespace, label_selector=S3_STORE_LABEL
+    ).items
+    for pod in pods:
+        if pod.status.phase == "Running":
+            return pod.metadata.name
+    raise LookupError(f"no running S3 store pod in {config.namespace}")
+
+
+def s3_store_exec(config: k8s.E2EConfig, script: str, *args: str) -> str:
+    """Runs a shell script in the S3 store pod, with the alias `e2e` for its client set.
+
+    The arguments are $1, $2 and so on, so a value never becomes part of the script.
+    """
+    return k8s.exec_argv(
+        config.namespace,
+        s3_store_pod(config),
+        ["/bin/sh", "-c", f"set -e; {MINIO_ALIAS}; {script}", "sh", *args],
+        container=S3_STORE_CONTAINER,
+    )
+
+
+def create_s3_account(config: k8s.E2EConfig, bucket: str, user: str, password: str) -> None:
+    """Creates a bucket and a user of its own, with read and write access to all buckets."""
+    s3_store_exec(
+        config,
+        f'{MINIO_CLIENT} mb --ignore-existing "e2e/$1" >/dev/null; '
+        f'{MINIO_CLIENT} admin user add e2e "$2" "$3" >/dev/null; '
+        f'{MINIO_CLIENT} admin policy attach e2e readwrite --user "$2" >/dev/null',
+        bucket,
+        user,
+        password,
+    )
+
+
+def remove_s3_account(config: k8s.E2EConfig, user: str) -> None:
+    s3_store_exec(config, f'{MINIO_CLIENT} admin user rm e2e "$1" >/dev/null || true', user)
+
+
+def s3_objects(config: k8s.E2EConfig, bucket: str, prefix: str) -> list[str]:
+    """The keys below the prefix of a bucket of the S3 store."""
+    output = s3_store_exec(
+        config, f'{MINIO_CLIENT} ls --recursive "e2e/$1/$2" 2>/dev/null || true', bucket, prefix
+    )
+    return [line.split()[-1] for line in output.splitlines() if line.strip()]
+
+
+def wait_for_s3_prefix_empty(
+    config: k8s.E2EConfig, bucket: str, prefix: str, *, timeout: int = 120
+) -> None:
+    lifecycle.wait_for(
+        f"no object below {bucket}/{prefix}",
+        lambda: True if not s3_objects(config, bucket, prefix) else None,
+        timeout,
+    )

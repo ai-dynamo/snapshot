@@ -32,7 +32,6 @@ from test_snapshot_lifecycle import create_ready_source
 
 
 OTHER_CLUSTER_ID = "00000000-0000-4000-8000-0000000000c1"
-UNMOUNTABLE_CLASS = "snapshot-e2e-unmountable"
 MERGE_PATCH = "application/merge-patch+json"
 
 
@@ -40,6 +39,8 @@ MERGE_PATCH = "application/merge-patch+json"
 class Store:
     name: str
     pvc: dict[str, Any] | None = None
+    s3_prefix: str = ""
+    s3_bucket: str = ""
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,7 @@ class StoreScope:
     directories: list[str] = field(default_factory=list)
     secrets: list[str] = field(default_factory=list)
     config_maps: list[str] = field(default_factory=list)
+    accounts: list[str] = field(default_factory=list)
 
     def pvc(
         self,
@@ -95,9 +97,10 @@ class StoreScope:
         secret: str | None = None,
         addressing: str | None = None,
         ca_bundle_config_map: str | None = None,
+        bucket: str | None = None,
         wait: bool = True,
     ) -> Store:
-        """Creates a store in its own prefix of the bucket of the default S3 store."""
+        """Creates a store in its own prefix of the bucket of the default S3 store, or of `bucket`."""
         base = stores.get_store(self.config.default_store_name)["spec"]["s3"]
         name = f"{self.suffix}-{label}"
         reference = base.get("credentialsSecretRef") or {}
@@ -105,7 +108,7 @@ class StoreScope:
             name,
             endpoint=base["endpoint"],
             region=base["region"],
-            bucket=base["bucket"],
+            bucket=bucket or base["bucket"],
             prefix="/".join(part for part in (base.get("prefix", ""), name) if part),
             secret=secret or reference.get("name"),
             # A Secret of the caller's own keeps the default key.
@@ -117,7 +120,31 @@ class StoreScope:
         self.created.append(name)
         if wait:
             stores.wait_for_store_ready(name)
-        return Store(name)
+        return Store(name, s3_prefix=body["spec"]["s3"].get("prefix", ""), s3_bucket=body["spec"]["s3"]["bucket"])
+
+    def s3_account(self, label: str) -> tuple[str, str]:
+        """A bucket and a user of their own in the S3 store, and a Secret that holds the login.
+
+        A store with this Secret differs from the default store in its bucket and its credentials,
+        so a restore from it needs another session of the native reader.
+        """
+        suffix = uuid.uuid4().hex[:10]
+        bucket = f"e2e-{suffix}"
+        user, password = f"user{suffix}", f"pass{uuid.uuid4().hex}"
+        stores.create_s3_account(self.config, bucket, user, password)
+        self.accounts.append(user)
+        name = f"{self.suffix}-{label}"
+        client.CoreV1Api().create_namespaced_secret(
+            self.config.namespace,
+            client.V1Secret(
+                metadata=client.V1ObjectMeta(name=name),
+                string_data={
+                    "credentials": f"[default]\naws_access_key_id = {user}\naws_secret_access_key = {password}\n"
+                },
+            ),
+        )
+        self.secrets.append(name)
+        return bucket, name
 
     def secret_copy(self, label: str) -> str:
         """A Secret with the credentials of the default S3 store, under another name."""
@@ -131,7 +158,7 @@ class StoreScope:
             client.V1Secret(
                 metadata=client.V1ObjectMeta(name=name),
                 # The derived store reads the key that the CRD defaults.
-            data={"credentials": source.data[key]},
+                data={"credentials": source.data[key]},
             ),
         )
         self.secrets.append(name)
@@ -183,6 +210,11 @@ def scope(config: k8s.E2EConfig, run: snap.TestRun, multi_store: None):
         ignore_missing(lambda: core.delete_namespaced_secret(name, config.namespace))
     for name in value.config_maps:
         ignore_missing(lambda: core.delete_namespaced_config_map(name, config.namespace))
+    for user in value.accounts:
+        try:
+            stores.remove_s3_account(config, user)
+        except Exception as exc:  # the store pod can be gone with the cluster
+            print(f"cleanup warning: {exc}")
 
 
 def ignore_missing(delete) -> None:
@@ -297,6 +329,18 @@ def test_two_pvc_stores_each_hold_and_restore_their_snapshots(
 
         restore(config, first)
         restore(config, second, node=another_node(config, second.node))
+
+        # A deletion removes the data of a snapshot from a store that is not the default store too.
+        for saved in (first, second):
+            delete_snapshot_and_content(config, saved)
+        for saved, store in ((first, first_store), (second, second_store)):
+            stores.wait_for_path(
+                config,
+                saved.node,
+                stores.artifact_root(config, store.pvc, saved.uid),
+                present=False,
+                timeout=120,
+            )
     except Exception:
         snap.debug_dump(config, run)
         raise
@@ -525,123 +569,6 @@ def test_a_request_for_another_store_waits_while_binding_is_off(
         if off:
             stores.helm_set_values(config, ["operator.bindNewContents=true"])
             stores.wait_for_operator_rollout(config)
-
-
-def unmountable_claim(config: k8s.E2EConfig, name: str) -> None:
-    """A bound claim whose volume the kubelet cannot mount: the host path is absent."""
-    core = client.CoreV1Api()
-    core.create_persistent_volume(
-        {
-            "apiVersion": "v1",
-            "kind": "PersistentVolume",
-            "metadata": {"name": name},
-            "spec": {
-                "capacity": {"storage": "1Mi"},
-                "accessModes": [config.pvc_access_mode],
-                "storageClassName": UNMOUNTABLE_CLASS,
-                "persistentVolumeReclaimPolicy": "Retain",
-                "claimRef": {"namespace": config.namespace, "name": name},
-                "hostPath": {"path": f"/snapshot-e2e-absent/{name}", "type": "Directory"},
-            },
-        }
-    )
-    core.create_namespaced_persistent_volume_claim(
-        config.namespace,
-        {
-            "apiVersion": "v1",
-            "kind": "PersistentVolumeClaim",
-            "metadata": {"name": name},
-            "spec": {
-                "accessModes": [config.pvc_access_mode],
-                "storageClassName": UNMOUNTABLE_CLASS,
-                "volumeName": name,
-                "resources": {"requests": {"storage": "1Mi"}},
-            },
-        },
-    )
-    snap.wait_for(
-        f"claim {name} Bound",
-        lambda: True if k8s.read_pvc(config.namespace, name).status.phase == "Bound" else None,
-        60,
-    )
-
-
-def remove_unmountable_claim(config: k8s.E2EConfig, name: str) -> None:
-    core = client.CoreV1Api()
-    for delete in (
-        lambda: core.delete_namespaced_persistent_volume_claim(name, config.namespace),
-        lambda: core.delete_persistent_volume(name),
-    ):
-        try:
-            delete()
-        except ApiException as exc:
-            if exc.status != 404:
-                raise
-
-
-def agent_pods_with_claim(config: k8s.E2EConfig, claim: str) -> list[client.V1Pod]:
-    return [
-        pod
-        for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
-        if any(
-            volume.persistent_volume_claim and volume.persistent_volume_claim.claim_name == claim
-            for volume in pod.spec.volumes or []
-        )
-    ]
-
-
-@pytest.mark.cpu
-@pytest.mark.serial  # rolls the agent DaemonSet
-@pytest.mark.snapshot_failure
-def test_an_agent_rollout_stops_at_the_first_pod_when_a_listed_claim_cannot_mount(
-    config: k8s.E2EConfig,
-    run: snap.TestRun,
-    scope: StoreScope,
-) -> None:
-    if os.environ.get("SNAPSHOT_E2E_MODE") == "vcluster":
-        pytest.skip(
-            "the vCluster syncs tenant volumes to the host only with a model cache, "
-            "so the claim of this test cannot fail to mount"
-        )
-    bad = f"{run.suffix}-bad"[:63]
-    listed = f"storage.pvc.claimNames={{{config.extra_pvc_name}}}"
-    changed = False
-    try:
-        unmountable_claim(config, bad)
-        changed = True
-        stores.helm_set_values(
-            config, [f"storage.pvc.claimNames={{{config.extra_pvc_name},{bad}}}"]
-        )
-        snap.wait_for(
-            "an agent pod that lists the claim",
-            lambda: True if agent_pods_with_claim(config, bad) else None,
-            120,
-        )
-        deadline = time.monotonic() + 45
-        while time.monotonic() < deadline:
-            updated = agent_pods_with_claim(config, bad)
-            assert len(updated) <= 1, f"the rollout went past the first pod: {len(updated)}"
-            assert not any(k8s.pod_containers_ready(pod) for pod in updated)
-            time.sleep(5)
-    except Exception:
-        snap.debug_dump(config, run)
-        raise
-    finally:
-        if changed:
-            stores.helm_set_values(config, [listed])
-            snap.wait_for(
-                "the agent DaemonSet ready",
-                lambda: True
-                if all(
-                    k8s.daemonset_ready(ds)
-                    for ds in k8s.list_snapshot_daemonsets(
-                        config.namespace, config.release, "snapshot-agent"
-                    )
-                )
-                else None,
-                300,
-            )
-        remove_unmountable_claim(config, bad)
 
 
 @pytest.mark.cpu

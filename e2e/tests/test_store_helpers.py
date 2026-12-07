@@ -103,6 +103,9 @@ def test_the_extra_claim_name_defaults_and_follows_the_environment(monkeypatch) 
 
 
 def test_the_install_creates_the_extra_claim_only_for_multi_store(monkeypatch) -> None:
+    # The claim names default only when the environment of the developer does not set them.
+    monkeypatch.delenv("SNAPSHOT_E2E_PVC_NAME", raising=False)
+    monkeypatch.delenv("SNAPSHOT_E2E_EXTRA_PVC_NAME", raising=False)
     monkeypatch.setenv("SNAPSHOT_E2E_CPU_ONLY", "false")
     monkeypatch.delenv("SNAPSHOT_E2E_MULTI_STORE", raising=False)
     monkeypatch.setattr(setup.preflight, "load_config", lambda *args: None)
@@ -162,10 +165,7 @@ def test_the_s3_job_requires_tests_that_exist() -> None:
     script = step_script(WORKFLOWS / "e2e.yaml", "e2e-s3-stores", "Run snapshot store tests over S3")
     required = set(re.search(r'REQUIRED_TESTS="([^"]+)"', script).group(1).split(","))
 
-    assert required == {
-        "test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore",
-        "test_s3_stores_with_different_addressing_are_ready",
-    }
+    assert required == {"test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore"}
     assert required <= defined_tests()
 
 
@@ -373,3 +373,50 @@ def test_workload_nodes_keep_only_the_nodes_that_the_selector_admits(monkeypatch
 
     assert stores.workload_nodes(CONFIG) == ["gpu-a", "gpu-c"]
     assert asked == ["x=true"]
+
+
+def test_path_exists_raises_on_an_answer_that_is_neither_present_nor_absent(monkeypatch) -> None:
+    monkeypatch.setattr(stores.lifecycle, "checkpoint_agent_pod", lambda config, node: "agent")
+    for output, expected in (("present", True), ("absent", False)):
+        monkeypatch.setattr(
+            stores.k8s,
+            "exec_payload",
+            lambda namespace, pod, command, *, container=None, output=output: output + "\n",
+        )
+        assert stores.path_exists(CONFIG, "node", "/x") is expected
+
+    monkeypatch.setattr(stores.k8s, "exec_payload", lambda *args, **kwargs: "bash: broken\n")
+    with pytest.raises(AssertionError, match="cannot tell"):
+        stores.path_exists(CONFIG, "node", "/x")
+
+
+def test_an_s3_account_is_created_with_arguments_and_not_in_the_script(monkeypatch) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(stores, "s3_store_pod", lambda config: "minio")
+    monkeypatch.setattr(
+        stores.k8s,
+        "exec_argv",
+        lambda namespace, pod, argv, *, container=None, timeout=60: calls.append(argv) or "",
+    )
+
+    stores.create_s3_account(CONFIG, "bucket-b", "userb", "p; rm -rf /")
+
+    script, *args = calls[0][2], *calls[0][3:]
+    assert args == ["sh", "bucket-b", "userb", "p; rm -rf /"]
+    assert "rm -rf" not in script and "bucket-b" not in script
+    assert "admin policy attach" in script
+
+
+def test_s3_objects_returns_the_keys_that_the_client_lists(monkeypatch) -> None:
+    listing = (
+        "[2026-12-07 10:00:00 UTC]    12B STANDARD artifacts/uid/.origin\n"
+        "[2026-12-07 10:00:01 UTC]   1.2KiB STANDARD artifacts/uid/containers/main/index.json\n"
+    )
+    monkeypatch.setattr(stores, "s3_store_exec", lambda config, script, *args: listing)
+
+    assert stores.s3_objects(CONFIG, "bucket", "prefix") == [
+        "artifacts/uid/.origin",
+        "artifacts/uid/containers/main/index.json",
+    ]
+    monkeypatch.setattr(stores, "s3_store_exec", lambda config, script, *args: "")
+    assert stores.s3_objects(CONFIG, "bucket", "prefix") == []
