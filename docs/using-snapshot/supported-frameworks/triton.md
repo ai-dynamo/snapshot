@@ -130,9 +130,16 @@ manifest. The `model_warmup` entry is specific to DenseNet-121: its input key is
 `data_0` and its dims are `[ 1, 3, 224, 224 ]`. Change them to the input name
 and dims of your model.
 
-Give the new model its own directory. The init container skips the download
-when the directory already has a `1/model.onnx` file, so a new URL with the old
-directory still serves DenseNet-121.
+For each model revision, use a separate model repository directory, such as
+`/models/triton-r2`. Set the init container's model directory to
+`/models/triton-r2/densenet_onnx`. Set the source server's argument to
+`--model-repository=/models/triton-r2`. Keep the previous repository directory
+and its files unchanged while snapshots reference them for serving or rollback.
+
+The init container skips the download when `1/model.onnx` already exists.
+Reusing a directory with a new model URL can therefore serve the previous
+model. It also overwrites `config.pbtxt`, which can affect the previous
+revision.
 
 ### Engine Sizing
 

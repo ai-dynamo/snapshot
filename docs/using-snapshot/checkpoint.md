@@ -169,9 +169,32 @@ spec:
      --output jsonpath='{.status.podSnapshotName}'
    ```
 
-The `PodSnapshot` has the same name as its `SnapshotJob`. The source replica is
-deleted, so every serving replica, including the first, is brought up via
-[restore](restore.md).
+The `PodSnapshot` has the same name as its `SnapshotJob`. On success, Snapshot
+deletes the source replica. Every serving replica, including the first, starts
+through [Restore a Pod](restore.md).
+
+### Recover a Failed SnapshotJob
+
+After `Failed=True`, Snapshot preserves the source Job for investigation.
+Its Pods can still run and hold GPUs. The source Job has the same name as the
+`SnapshotJob`. If it exists, inspect its status and Pod logs with these
+commands.
+
+```bash
+kubectl --namespace "$WORKLOAD_NAMESPACE" get job "$SNAPSHOT_NAME" --output yaml
+kubectl --namespace "$WORKLOAD_NAMESPACE" logs job/"$SNAPSHOT_NAME" --all-containers=true
+```
+
+After inspection, delete the source Job and wait for its Pods to terminate.
+Keep the `SnapshotJob` for investigation. A terminally failed `SnapshotJob`
+does not recreate its source Job. Use the following command.
+
+```bash
+kubectl --namespace "$WORKLOAD_NAMESPACE" delete job "$SNAPSHOT_NAME" \
+  --ignore-not-found --cascade=foreground --wait=true
+```
+
+Retry with a new `SnapshotJob` name after the source Pods terminate.
 
 ## Next Steps
 

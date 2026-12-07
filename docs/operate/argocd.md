@@ -58,6 +58,23 @@ The health script checks failure first, regardless of condition order.
 | `Completed=True`, without `Failed=True`              | Healthy     |
 | `Failed=True`, including alongside `Completed=True` | Degraded    |
 
+### Check Resource Differences
+
+These recipes need no `ignoreDifferences` rule for Snapshot's changes. The
+[SnapshotJob builder](../../operator/internal/controller/snapshotjob_job.go)
+copies the pod template before configuring the child Job. It leaves
+`SnapshotJob.spec.podTemplate` unchanged. The
+[NRI plugin](../../agent/internal/nri/plugin.go) adjusts runtime container
+arguments and mounts; it leaves the Deployment template unchanged.
+
+The ConfigMap's `knownTypeFields` entry normalizes equivalent PodSpec values,
+such as resource quantities. See
+[Known Kubernetes Types in CRDs](https://argo-cd.readthedocs.io/en/release-3.0/user-guide/diffing/#known-kubernetes-types-in-crds-resource-limits-volume-mounts-etc).
+Admission webhooks that change a managed `SnapshotJob` or Deployment template
+can still cause diff noise. Inspect those changes with `argocd app diff`
+before configuring field-specific exceptions. These recipes add no such
+webhook.
+
 ## 2. Create the Application
 
 Put the ConfigMap and model-cache PVC in wave `-1`. Put the `SnapshotJob` in
@@ -171,10 +188,27 @@ kubectl --namespace "$WORKLOAD_NAMESPACE" port-forward \
 From another terminal, send an inference request using your framework's API.
 
 A failed checkpoint shows Degraded health and leaves the restore Deployment
-absent. To retry after `Failed=True`, remove the failed job from the
-Application's desired manifests. Its `Prune=false` annotation preserves the
-live job for investigation. Create a `SnapshotJob` with a new name and update
-the restore reference to use that name.
+absent. Before retrying, inspect and delete the source Job as described in
+[Recover a Failed SnapshotJob](../using-snapshot/checkpoint.md#recover-a-failed-snapshotjob).
+Keep the `SnapshotJob` while you investigate.
+
+Remove the failed `SnapshotJob` from the Application's desired manifests.
+Commit and push that removal before deleting the live object.
+`Prune=false` preserves the live object, which remains tracked. Its
+`Failed=True` condition keeps the Application Degraded.
+`IgnoreExtraneous` changes sync status only; it does not change health. See
+[Compare Options](https://argo-cd.readthedocs.io/en/release-3.0/user-guide/compare-options/).
+
+After investigation, delete the retained `SnapshotJob` with these commands.
+Refresh the Application first so Argo CD reads the committed removal.
+
+```bash
+argocd app get "$APP" --hard-refresh
+kubectl --namespace "$WORKLOAD_NAMESPACE" delete snapshotjob "$SNAPSHOT_NAME"
+```
+
+Create a `SnapshotJob` with a new name and update the restore reference to use
+that name. Commit the changes and sync the whole Application.
 
 Each restore Pod restores once. To restore again, replace the Pod.
 
@@ -191,8 +225,20 @@ for that checkpoint.
 Keep the completed `SnapshotJob` unchanged. For a new image or model, create a
 job with a new name. Update the restore reference to use that name. If the
 source image changes, set the restore Deployment's container `image` to the
-same image. A model-only change keeps the existing image. Commit the new
-revision to Git and sync the whole Application again.
+same image. A model-only change keeps the existing image.
+
+For Triton model revisions, use a separate model repository directory and
+retain the previous directory for rollback. Follow
+[Run Another Model](../using-snapshot/supported-frameworks/triton.md#run-another-model).
+
+The recipe Deployment uses `Recreate`. It terminates old Pods before creating
+new ones, which interrupts serving even when spare checkpoint GPUs are
+available. For continuous serving, use a separate rollout strategy, such as
+blue-green Deployments. Keep the old Deployment serving until the new restore
+Pods are Ready, then switch the Service selector to the new Deployment.
+See [Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#strategy).
+
+Commit and push the new revision, then sync the whole Application again.
 
 A recreated `SnapshotJob` with the same name encounters the existing snapshot
 and fails with `PodSnapshotNameConflict`. The `PodSnapshot` has no
