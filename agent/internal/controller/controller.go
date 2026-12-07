@@ -558,19 +558,20 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	}
 	pod = pod.DeepCopy()
 	panicked = pod
+	// Read before restartedDestinations, which can keep the annotation's record in memory.
+	handled := w.restoreHandled(pod)
 	if w.skipRequestedAfterRefusal(pod) {
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))
-	} else if handled := w.restoreHandled(pod); handled || isRestoreTerminal(pod) {
-		switch {
-		case len(w.restartedDestinations(pod)) > 0:
-			requeue = w.setRestoreInProgress(ctx, pod) != nil
-		case handled:
-			requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
-		default:
-			requeue = w.handleTerminalRestorePod(ctx, pod)
-		}
+	} else if (handled || isRestoreTerminal(pod)) && len(w.restartedDestinations(pod)) > 0 {
+		requeue = w.setRestoreInProgress(ctx, pod) != nil
+		return
+	} else if handled {
+		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
+		return
+	} else if isRestoreTerminal(pod) {
+		requeue = w.handleTerminalRestorePod(ctx, pod)
 		return
 	}
 	if pod.DeletionTimestamp != nil {
