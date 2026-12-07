@@ -148,10 +148,20 @@ must do for each hook is in the
 | `lifecycle.postRestore.periodSeconds`          | int32         | `1`     | Seconds between attempts.                                                                    |
 | `lifecycle.postRestore.timeoutSeconds`         | int32         | `1`     | Seconds each attempt may take.                                                               |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:420f785eda3fd65afc2c9d88bf1b33122503c6b8347ee46b4101f2aea0605085 -->
+
 A probe sets exactly one of `file` or `httpGet`, and `postRestore` exactly one
 of `file` or `httpPost`. A file path is absolute and clean (no empty, `.` or
 `..` parts) and at most 4096 characters, and the two hooks' file paths must
 differ.
+
+A `postRestore` file path cannot name a file that Snapshot writes in the
+control volume, such as
+[`restore-environment`](workload-contract.md#the-restore-pods-environment).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Without a `checkpointReadinessProbe`, the node agent checkpoints once the
 container is Ready, as before. With one, the probe decides instead, and a
@@ -342,13 +352,25 @@ or the reason for the wait or failure.
 
 ## Restore
 
-The caller sets these annotations on the new pod to trigger a restore:
+<!-- coderabbit-ai-generated:v1 -->
 
-| Annotation                              | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-|-----------------------------------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `nvidia.com/restore-from`               | Names the `PodSnapshot`, in the pod's namespace, to restore into the pod.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
-| `nvidia.com/restore-container-map`      | Optional. Comma-separated `source=destination` pairs mapping the single checkpointed container to one or more restore containers. When absent, the checkpointed container name is the destination.                                                                                                                                                                                                                                                                                                                                                                       |
-| `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Adding it to a pod whose restore was already refused reopens that restore in place, so this is the one case that needs no new pod. A restore that was attempted and failed still does. |
+<!-- coderabbit-ai-generated-section:v1:4f6ad497863770a06fa6cca15e16005c4f9e926e18b805269911f3f918a4f163 -->
+
+The caller sets these annotations on the new Pod to trigger a restore:
+
+| Annotation                             | Description |
+| -------------------------------------- | ----------- |
+| `nvidia.com/restore-from`              | Names the `PodSnapshot` to restore. It must be in the same namespace as the restore Pod. |
+| `nvidia.com/restore-container-map`     | Optional. Comma-separated `source=destination` pairs mapping the single checkpointed container to one or more restore containers. When absent, the checkpointed container name is the destination. |
+| `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to bypass eligible compatibility checks for debugging. Values that do not parse as true, such as `"yes"`, leave the checks in place. |
+
+This annotation does not bypass the `lsm-labels` or `user-namespace` checks.
+See [Troubleshoot Restores](../troubleshooting/restores.md#inspecting-placeholder-container).
+If a check that the annotation bypasses refused the restore, you can add the
+annotation to retry in the same Pod. If the restore ran and failed, create a
+new Pod.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Snapshot then reports restore progress with a pod status condition, written by
 the node agent and not set by the caller:
