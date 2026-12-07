@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"testing"
 	"time"
@@ -234,6 +235,7 @@ func TestPodGroupControllerFlows(t *testing.T) {
 			t.Log("Wait for the manager to release the manually deleted attempt")
 			waitForGroupObjectDeletion(t, cl, abandoned)
 		})
+		t.Run("replace abandoned attempt", func(t *testing.T) { testReplaceAbandonedRestore(t, cl) })
 	})
 }
 
@@ -420,4 +422,38 @@ func testDeleteFormingRestore(t *testing.T, cl client.Client) {
 	t.Log("Delete the claimed Pod and wait for finalization")
 	require.NoError(t, cl.Delete(t.Context(), pod, client.GracePeriodSeconds(0)))
 	waitForGroupObjectDeletion(t, cl, attempt)
+}
+
+// testReplaceAbandonedRestore proves that watch events register a late Pod in
+// a new attempt after the manager deletes the empty one under the same name.
+func testReplaceAbandonedRestore(t *testing.T, cl client.Client) {
+	group, _ := checkpointGroup(t, cl, "restore-abandoned")
+	keyHash := sha256.Sum256([]byte(string(group.UID) + "\nreplica=" + group.Name))
+	attempt := &v1alpha1.PodGroupRestore{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  group.Namespace,
+			Name:       fmt.Sprintf("%s-%x", group.Name, keyHash[:10]),
+			Finalizers: []string{v1alpha1.PodGroupInUseFinalizer},
+		},
+		Spec: v1alpha1.PodGroupRestoreSpec{
+			SnapshotRef:             v1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
+			Selector:                metav1.LabelSelector{MatchLabels: map[string]string{"replica": group.Name}},
+			FormationTimeoutSeconds: 60,
+			DeadlineSeconds:         60,
+		},
+	}
+
+	t.Log("Create an empty attempt and observe its automatic deletion")
+	require.NoError(t, cl.Create(t.Context(), attempt))
+	require.NotEmpty(t, attempt.UID)
+	previousUID := attempt.UID
+	waitForGroupObjectDeletion(t, cl, attempt)
+
+	t.Log("Create a late Pod and verify it was recorded by the successor")
+	pod := restoreFlowPod(t, cl, group.Name, "a")
+	next := waitForRestoreAttempt(t, cl, pod)
+	assert.Equal(t, attempt.Name, next.Name)
+	assert.NotEqual(t, previousUID, next.UID)
+	require.Len(t, next.Status.Pods, 1)
+	assert.Equal(t, pod.UID, next.Status.Pods[0].UID)
 }

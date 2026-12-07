@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -609,4 +610,76 @@ func TestRestorePodWatchStartsClockForRecordedPodWithoutDeclaration(t *testing.T
 	assert.NotNil(t, got.Status.FormationStartTime)
 	assert.Nil(t, got.Status.FormedTime)
 	assert.Equal(t, attempt.Status.Pods, got.Status.Pods)
+}
+
+// TestRestoreAbandonmentRecoversUnseenPod proves that deleting an empty
+// attempt from the cache view leaves a live candidate free to join its successor.
+func TestRestoreAbandonmentRecoversUnseenPod(t *testing.T) {
+	attempt, objects := restoreRegistrationFixtures(t, "a")
+	pod := restoreRegistrationPod(t, "a")
+	key := client.ObjectKeyFromObject(attempt)
+	podKey := client.ObjectKeyFromObject(pod)
+	r, recorder := registrationReconciler(append(objects, attempt, pod)...)
+	api := r.Client
+	cache, _ := registrationReconciler()
+	r.Client = interceptor.NewClient(api.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				return cache.Get(ctx, key, obj, opts...)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*corev1.PodList); ok {
+				return cache.List(ctx, list, opts...)
+			}
+			return c.List(ctx, list, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if next, ok := obj.(*snapshotv1alpha1.PodGroupRestore); ok {
+				next.UID = "new-attempt-uid"
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	creator := &PodGroupRestoreCreator{
+		Client: r.Client, NonCacheReadClient: api, Recorder: recorder,
+		RestoreDeadline: time.Hour, FormationTimeout: 30 * time.Minute,
+	}
+
+	t.Log("Observe the Pod through the API before the cache can list it")
+	live := &corev1.Pod{}
+	require.NoError(t, api.Get(t.Context(), podKey, live))
+	require.True(t, apierrors.IsNotFound(r.Get(t.Context(), podKey, &corev1.Pod{})))
+	assert.NotContains(t, live.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	require.NoError(t, api.Get(t.Context(), key, attempt))
+	require.Empty(t, attempt.Status.Pods)
+
+	t.Log("Reconcile the empty attempt and release its finalizer")
+	deleting := reconcileRegistration(t, r, attempt)
+	require.False(t, deleting.DeletionTimestamp.IsZero())
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.True(t, apierrors.IsNotFound(api.Get(t.Context(), key, &snapshotv1alpha1.PodGroupRestore{})))
+	require.NoError(t, api.Get(t.Context(), podKey, live))
+	assert.Equal(t, pod.UID, live.UID)
+	assert.NotContains(t, live.Annotations, podcontract.RestoreGroupUIDAnnotation)
+
+	t.Log("Let the cache see the Pod and verify both watch paths")
+	cachedPod := live.DeepCopy()
+	cachedPod.ResourceVersion = ""
+	require.NoError(t, cache.Create(t.Context(), cachedPod))
+	req := ctrl.Request{NamespacedName: podKey}
+	require.Equal(t, []reconcile.Request{req}, creator.restoreDeleted(t.Context(), deleting))
+	require.True(t, groupRestorePodPredicate().Create(event.CreateEvent{Object: live}))
+
+	t.Log("Create the successor and record the Pod")
+	_, err = creator.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	next := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, api.Get(t.Context(), key, next))
+	require.NotEqual(t, attempt.UID, next.UID)
+	next = reconcileRegistration(t, r, next)
+	require.Len(t, next.Status.Pods, 1)
+	assert.Equal(t, pod.UID, next.Status.Pods[0].UID)
 }
