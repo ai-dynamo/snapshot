@@ -150,6 +150,11 @@ func TestRestoreRecordsBeforeClaim(t *testing.T) {
 	assert.False(t, got.Status.Pods[0].Claimed)
 	claimed := &corev1.Pod{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), claimed))
+	assert.NotContains(t, claimed.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	assert.Zero(t, patches, "the recording pass defers the claim")
+
+	reconcileRegistration(t, r, attempt)
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), claimed))
 	assert.Equal(t, string(attempt.UID), claimed.Annotations[podcontract.RestoreGroupUIDAnnotation])
 	assert.Equal(t, pod.Spec, claimed.Spec)
 
@@ -202,6 +207,8 @@ func TestRestoreRegistrationExactKeys(t *testing.T) {
 
 	reconcileRegistration(t, r, attempt)
 	reconcileRegistration(t, r, other)
+	reconcileRegistration(t, r, attempt)
+	reconcileRegistration(t, r, other)
 	main := reconcileRegistration(t, r, attempt)
 	extra := reconcileRegistration(t, r, other)
 	require.Len(t, main.Status.Pods, 1)
@@ -220,6 +227,7 @@ func TestRestoreRegistrationMemberLabels(t *testing.T) {
 	delete(b.Labels, "member")
 	b.Labels["role"] = "b"
 	r, _ := registrationReconciler(append(objs, attempt, a, b)...)
+	reconcileRegistration(t, r, attempt)
 	reconcileRegistration(t, r, attempt)
 	got := reconcileRegistration(t, r, attempt)
 	require.Len(t, got.Status.Pods, 2)
@@ -303,6 +311,7 @@ func TestRestoreRegistrationValidatesMapping(t *testing.T) {
 				pod.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=main"
 				require.NoError(t, r.Update(t.Context(), pod))
 				reconcileRegistration(t, r, attempt)
+				reconcileRegistration(t, r, attempt)
 				got = reconcileRegistration(t, r, attempt)
 				require.Len(t, got.Status.Pods, 1)
 				assert.True(t, got.Status.Pods[0].Claimed)
@@ -334,6 +343,7 @@ func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
+	reconcileRegistration(t, r, attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(attempt)})
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	assert.Empty(t, drainEvents(recorder), "a claim conflict only requeues")
@@ -359,6 +369,7 @@ func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
 		},
 	})
 	key := client.ObjectKeyFromObject(attempt)
+	reconcileRegistration(t, r, attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 
 	require.True(t, apierrors.IsNotFound(err), "%v", err)
@@ -386,6 +397,7 @@ func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
 			return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, obj.GetName(), errors.New("claim denied"))
 		},
 	})
+	reconcileRegistration(t, r, attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(attempt)})
 	require.True(t, apierrors.IsForbidden(err), "%v", err)
 	events := drainEvents(recorder)

@@ -71,18 +71,7 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		desired = deriveRestoreFormationStatus(restore, observed, time.Now())
 	}
-	if err := r.recordStatus(ctx, restore, desired); err != nil {
-		return ctrl.Result{}, err
-	}
-	if observed.incompleteErr != nil {
-		return ctrl.Result{}, observed.incompleteErr
-	}
-	if restoreAcceptsPods(restore) {
-		if err := r.claimPods(ctx, restore, observed.pods); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
-	if err := r.cleanupRestore(ctx, restore); err != nil {
+	if err := r.recordOrClaimPods(ctx, restore, desired, observed.pods, observed.incompleteErr); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
@@ -136,9 +125,35 @@ func restoreAcceptsPods(restore *snapshotv1alpha1.PodGroupRestore) bool {
 		!meta.IsStatusConditionTrue(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 }
 
-// claimPods applies each prepared patch after status is recorded. If the
-// status needed no write, the live check still fences a claim on the current
-// attempt. A conflict or a missing Pod requeues for a fresh observation.
+// recordOrClaimPods waits for the status watch before using a newly recorded
+// entry to claim its Pod. Cleanup uses its own conditional writes.
+func (r *PodGroupRestoreReconciler) recordOrClaimPods(
+	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, desired snapshotv1alpha1.PodGroupRestoreStatus,
+	pods []restorePodObservation, incompleteErr error,
+) error {
+	if !apiequality.Semantic.DeepEqual(restore.Status, desired) {
+		if err := r.recordStatus(ctx, restore, desired); err != nil {
+			return err
+		}
+		if incompleteErr != nil {
+			return incompleteErr
+		}
+		return r.cleanupRestore(ctx, restore)
+	}
+	if incompleteErr != nil {
+		return incompleteErr
+	}
+	if err := r.cleanupRestore(ctx, restore); err != nil {
+		return err
+	}
+	if restoreAcceptsPods(restore) {
+		return r.claimPods(ctx, restore, pods)
+	}
+	return nil
+}
+
+// claimPods applies each prepared patch after checking the attempt still
+// accepts work. A conflict or missing Pod requeues for a fresh observation.
 func (r *PodGroupRestoreReconciler) claimPods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, pods []restorePodObservation,
 ) error {
@@ -146,11 +161,9 @@ func (r *PodGroupRestoreReconciler) claimPods(
 		return nil
 	}
 	live := &snapshotv1alpha1.PodGroupRestore{}
-	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(restore), live); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if live.UID != restore.UID || live.ResourceVersion != restore.ResourceVersion || !restoreAcceptsPods(live) {
-		return nil
+	confirmed, err := confirmPodGroupWork(ctx, r.NonCacheReadClient, restore, live, restoreAcceptsPods)
+	if err != nil || !confirmed {
+		return err
 	}
 	var errs []error
 	for _, pod := range pods {

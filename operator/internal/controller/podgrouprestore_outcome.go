@@ -76,19 +76,8 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 			desired = derivePodGroupRestoreStatus(restore, records, observed, pinTime)
 		}
 	}
-	if err := r.recordStatus(ctx, restore, desired); err != nil {
+	if err := r.recordOrClaimPods(ctx, restore, desired, pods.pods, incompleteErr); err != nil {
 		return ctrl.Result{}, err
-	}
-	if incompleteErr != nil {
-		return ctrl.Result{}, incompleteErr
-	}
-	if err := r.cleanupRestore(ctx, restore); err != nil {
-		return ctrl.Result{}, err
-	}
-	if restoreAcceptsPods(restore) {
-		if err := r.claimPods(ctx, restore, pods.pods); err != nil {
-			return ctrl.Result{}, err
-		}
 	}
 	wait := podGroupRequeue(observed.admission, observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
 	return ctrl.Result{RequeueAfter: wait}, nil
