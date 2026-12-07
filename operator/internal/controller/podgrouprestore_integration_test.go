@@ -1,0 +1,167 @@
+//go:build integration
+
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/ai-dynamo/snapshot/api/podcontract"
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+)
+
+// TestRestoreClaimConflictsWithKubeletStatus checks the conditional Pod patch
+// on the API server, including retrying from a fresh Pod.
+func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	ctx := t.Context()
+	restore, _ := restoreRegistrationFixtures(t, "a")
+	restore.Namespace = "default"
+	restore.UID = ""
+	require.NoError(t, cl.Create(ctx, restore))
+	pod := restoreRegistrationPod(t, "a")
+	pod.Namespace = restore.Namespace
+	pod.UID = ""
+	require.NoError(t, cl.Create(ctx, pod))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), pod))
+
+	entry := snapshotv1alpha1.PodGroupRestorePod{
+		Name: pod.Name, UID: pod.UID, MemberID: "a",
+		ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
+	}
+	recorder := record.NewFakeRecorder(10)
+	r := &PodGroupRestoreReconciler{Client: cl, NonCacheReadClient: cl, Recorder: recorder}
+	require.NoError(t, r.recordStatus(ctx, restore, snapshotv1alpha1.PodGroupRestoreStatus{Pods: []snapshotv1alpha1.PodGroupRestorePod{entry}}))
+	observed := restorePodObservation{pod: pod, entry: entry}
+	r.prepareClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
+	require.NotNil(t, observed.claim)
+
+	kubelet := pod.DeepCopy()
+	kubelet.Status.Phase = corev1.PodRunning
+	require.NoError(t, cl.Status().Update(ctx, kubelet))
+	err := r.claimPods(ctx, restore, []restorePodObservation{observed})
+	require.True(t, apierrors.IsConflict(err), "%v", err)
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), kubelet))
+	assert.NotContains(t, kubelet.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	assert.Equal(t, corev1.PodRunning, kubelet.Status.Phase)
+	assert.Empty(t, drainEvents(recorder), "a claim conflict only requeues")
+
+	observed = restorePodObservation{pod: kubelet, entry: entry}
+	r.prepareClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
+	require.NotNil(t, observed.claim)
+	require.NoError(t, r.claimPods(ctx, restore, []restorePodObservation{observed}))
+	got := &corev1.Pod{}
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), got))
+	want := pod.DeepCopy()
+	want.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(restore.UID)
+	assert.Equal(t, want.Annotations, got.Annotations)
+	assert.Equal(t, pod.Spec, got.Spec)
+	assert.Equal(t, corev1.PodRunning, got.Status.Phase)
+}
+
+// TestRestoreFormationStatusWritesTogether checks that the formation status
+// patch meets the API server's write-once rules.
+func TestRestoreFormationStatusWritesTogether(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	ctx := t.Context()
+	restore, objects, _, _ := formationFixtures(t, "b", "a")
+	cached, _ := registrationReconciler(objects...)
+	observed, err := cached.observeFormation(ctx, restore, true, nil)
+	require.NoError(t, err)
+	require.Len(t, observed.members, 2)
+
+	restore.Namespace = "default"
+	restore.UID, restore.ResourceVersion = "", ""
+	restore.Status = snapshotv1alpha1.PodGroupRestoreStatus{}
+	require.NoError(t, cl.Create(ctx, restore))
+	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	// Report progress before any Pod has joined.
+	waiting := restoreFormationObservation{
+		restorePodsObservation: restorePodsObservation{source: observed.source},
+	}
+	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, waiting, time.Now())))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+	assert.Equal(t, int32(2), restore.Status.TotalMembers)
+	require.NotNil(t, restore.Status.JoinedMembers)
+	assert.Zero(t, *restore.Status.JoinedMembers)
+
+	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, observed, time.Now())))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+
+	assert.True(t, meta.IsStatusConditionTrue(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed))
+	assert.Nil(t, meta.FindStatusCondition(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted))
+	assert.NotNil(t, restore.Status.FormationStartTime)
+	require.NotNil(t, restore.Status.FormedTime)
+	assert.NotNil(t, restore.Status.GroupContentRef)
+	require.Len(t, restore.Status.Members, 2)
+	assert.Equal(t, "b", restore.Status.Members[0].ID)
+	assert.Equal(t, "a", restore.Status.Members[1].ID)
+	assert.Equal(t, int32(2), restore.Status.TotalMembers)
+	assert.Equal(t, ptr.To(int32(2)), restore.Status.JoinedMembers)
+	require.NotNil(t, restore.Status.ReleasedMembers)
+	assert.Zero(t, *restore.Status.ReleasedMembers)
+
+	pins := podGroupRestoreObservation{
+		admission: podGroupAdmission{state: podGroupAdmissionPassed},
+		deadline:  restore.Status.FormedTime.Add(time.Hour),
+	}
+	for _, member := range observed.members {
+		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: member.pod})
+	}
+	require.NoError(t, r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, time.Now())))
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+	require.Len(t, restore.Status.Members, 2)
+	for i, member := range restore.Status.Members {
+		assert.True(t, restoreMemberPinned(&member))
+		assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, member.Phase)
+		assert.Equal(t, observed.members[i].entry.UID, member.Pod.UID)
+	}
+
+	later := metav1.NewTime(restore.Status.FormedTime.Add(time.Second))
+	restore.Status.FormedTime = &later
+	err = cl.Status().Update(ctx, restore)
+	require.True(t, apierrors.IsInvalid(err), "%v", err)
+	require.ErrorContains(t, err, "formedTime is write-once")
+}
+
+// TestRestoreCleanupConflictsWithNewRecord checks that the API server refuses
+// cleanup based on a version that predates a Pod registration.
+func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	ctx := t.Context()
+	restore, _ := restoreRegistrationFixtures(t, "a")
+	restore.Namespace = "default"
+	restore.UID = ""
+	require.NoError(t, cl.Create(ctx, restore))
+	stale := restore.DeepCopy()
+
+	pod := restoreRegistrationPod(t, "a")
+	pod.Namespace = restore.Namespace
+	pod.UID = ""
+	require.NoError(t, cl.Create(ctx, pod))
+	next := snapshotv1alpha1.PodGroupRestoreStatus{Pods: []snapshotv1alpha1.PodGroupRestorePod{{
+		Name: pod.Name, UID: pod.UID, MemberID: "a",
+	}}}
+	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	require.NoError(t, r.recordStatus(ctx, restore, next))
+	err := r.cleanupRestore(ctx, stale)
+	require.True(t, apierrors.IsConflict(err), "%v", err)
+
+	got := &snapshotv1alpha1.PodGroupRestore{}
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), got))
+	assert.True(t, got.DeletionTimestamp.IsZero())
+	assert.Equal(t, next.Pods, got.Status.Pods)
+}

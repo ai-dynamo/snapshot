@@ -12,6 +12,8 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   object and must fit the cluster's object size limit (1.5 MiB with etcd's
   defaults). If every member has a template and failure message at their
   maximum lengths, the object can exceed that limit.
+- A group restore Pod keeps its claim for its lifetime. To retry a failed
+  group restore, the workload owner replaces every Pod in the group.
 - vGPU is not supported.
 - Runs only on NVIDIA GPUs supported by the required CUDA driver.
 - The checkpointed workload must not have tools that intercept `libcuda.so`

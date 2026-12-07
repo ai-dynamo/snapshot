@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -44,8 +45,9 @@ func makePodGroupReconciler(t *testing.T, objs ...client.Object) (*PodGroupSnaps
 	t.Helper()
 	c := fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(objs...).
 		WithStatusSubresource(&snapshotv1alpha1.PodGroupSnapshot{}, &snapshotv1alpha1.PodGroupSnapshotContent{},
-			&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}).
+			&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}, &snapshotv1alpha1.PodGroupRestore{}).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupBoundContentField, podGroupBoundContentIndex).
+		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 				if obj.GetUID() == "" {
@@ -1875,6 +1877,107 @@ func TestPodGroupSnapshotReconciler_RemovesRecordBeforeFinalizer(t *testing.T) {
 			assert.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKeyFromObject(group), group)))
 		})
 	}
+}
+
+// TestPodGroupRestoreHoldEvents wakes the snapshot only when a restore can
+// release its hold, including if it is deleted before reaching an outcome.
+func TestPodGroupRestoreHoldEvents(t *testing.T) {
+	running := &snapshotv1alpha1.PodGroupRestore{}
+	running.Status.Members = []snapshotv1alpha1.PodGroupRestoreMemberStatus{
+		{ID: "a", Phase: snapshotv1alpha1.RestorePhaseRestoring},
+	}
+	failed := running.DeepCopy()
+	failed.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")}
+	finished := failed.DeepCopy()
+	finished.Status.Members[0].Phase = snapshotv1alpha1.RestorePhaseReleased
+
+	p := podGroupRestoreHoldEvents()
+	assert.False(t, p.Create(event.CreateEvent{Object: running}))
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: running, ObjectNew: failed}), "failed peers can still be running")
+	assert.True(t, p.Update(event.UpdateEvent{ObjectOld: failed, ObjectNew: finished}))
+	assert.False(t, p.Update(event.UpdateEvent{ObjectOld: finished, ObjectNew: finished.DeepCopy()}))
+	assert.True(t, p.Delete(event.DeleteEvent{Object: running}))
+}
+
+// TestPodGroupSnapshotReconciler_ConfirmsRestoreHold keeps the snapshot and
+// its record when the cache misses a restore, then releases both on the last
+// member's report. Only the exact snapshot reference keeps the hold.
+func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
+	ctx := t.Context()
+	group := pgGroup("a")
+	group.DeletionTimestamp = ptr.To(metav1.Now())
+	group.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
+	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed)}
+	objects := pgBoundGroup(group)
+	record := objects[1].(*snapshotv1alpha1.PodGroupSnapshotContent)
+	record.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+		ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: "content-a", UID: "content-uid-a"},
+	}}
+	objects = append(objects, pgMemberObjects(group, 0, []metav1.Condition{pgReady}, []metav1.Condition{pgReady})...)
+
+	restore := &snapshotv1alpha1.PodGroupRestore{
+		ObjectMeta: metav1.ObjectMeta{Namespace: group.Namespace, Name: "restore"},
+		Spec: snapshotv1alpha1.PodGroupRestoreSpec{
+			SnapshotRef: snapshotv1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
+		},
+		Status: snapshotv1alpha1.PodGroupRestoreStatus{
+			Conditions: []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")},
+			Members: []snapshotv1alpha1.PodGroupRestoreMemberStatus{
+				{ID: "a", Phase: snapshotv1alpha1.RestorePhaseFailed},
+				{ID: "b", Phase: snapshotv1alpha1.RestorePhaseRestoring},
+			},
+		},
+	}
+	wrongUID, wrongName, wrongNamespace := restore.DeepCopy(), restore.DeepCopy(), restore.DeepCopy()
+	wrongUID.Name, wrongUID.Spec.SnapshotRef.UID = "earlier-restore", "earlier-snapshot-uid"
+	wrongName.Name, wrongName.Spec.SnapshotRef.Name = "other-restore", "other-snapshot"
+	wrongNamespace.Namespace = "other-namespace"
+	unrelated := []client.Object{wrongUID, wrongName, wrongNamespace}
+	r, _ := makePodGroupReconciler(t, pgObjects(objects, unrelated)...)
+	live, _ := makePodGroupReconciler(t, pgObjects(unrelated, []client.Object{restore})...)
+	store := r.Client.(client.WithWatch)
+	cacheLists, liveLists := 0, 0
+	r.Client = interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*snapshotv1alpha1.PodGroupRestoreList); ok {
+				cacheLists++
+				options := (&client.ListOptions{}).ApplyOptions(opts)
+				assert.Equal(t, group.Namespace, options.Namespace)
+				require.NotNil(t, options.FieldSelector)
+				assert.Equal(t, podGroupRestoreSnapshotUIDField+"="+string(group.UID), options.FieldSelector.String())
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	r.NonCacheReadClient = interceptor.NewClient(store, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*snapshotv1alpha1.PodGroupRestoreList); ok {
+				liveLists++
+				options := (&client.ListOptions{}).ApplyOptions(opts)
+				assert.Equal(t, group.Namespace, options.Namespace)
+				assert.Nil(t, options.FieldSelector, "the UID index only exists in the cache")
+				return live.List(ctx, list, opts...)
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+
+	res := reconcileGroup(t, r)
+	assert.Contains(t, getGroup(t, r).Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
+	assert.Equal(t, record.UID, getGroupContent(t, r).UID)
+	assert.Zero(t, res.RequeueAfter, "the restore watch wakes the snapshot")
+
+	require.NoError(t, live.Get(ctx, client.ObjectKeyFromObject(restore), restore))
+	restore.Status.Members[1].Phase = snapshotv1alpha1.RestorePhaseReleased
+	require.NoError(t, live.Status().Update(ctx, restore))
+	requests := podGroupRestoreToPodGroupSnapshot(ctx, restore)
+	require.Equal(t, []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(group)}}, requests)
+	_, err := r.Reconcile(ctx, requests[0])
+	require.NoError(t, err)
+	assert.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(record), record)))
+	assert.True(t, apierrors.IsNotFound(r.Get(ctx, client.ObjectKeyFromObject(group), group)))
+	assert.Equal(t, 2, cacheLists)
+	assert.Equal(t, 2, liveLists)
 }
 
 func TestPodGroupSnapshotReconciler_KeepsFinalizerOnRecordDeleteConflict(t *testing.T) {
