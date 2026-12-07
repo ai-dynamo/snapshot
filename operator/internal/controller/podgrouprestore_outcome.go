@@ -19,13 +19,13 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// podGroupRestoreObservation holds the fixed members' reports and the
-// admission decision for an attempt whose members are not pinned yet.
+// podGroupRestoreObservation holds the fixed members' reports, the complete
+// runtime pins when available, and any refusal before pinning.
 type podGroupRestoreObservation struct {
-	members   []podGroupRestoreMemberObservation
-	pins      []restoreRuntimePin
-	admission podGroupAdmission
-	deadline  time.Time
+	members  []podGroupRestoreMemberObservation
+	pins     []restoreRuntimePin
+	refusal  podGroupAdmission
+	deadline time.Time
 }
 
 // podGroupRestoreMemberObservation holds a bound Pod, its report, and any
@@ -76,10 +76,10 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 			desired = derivePodGroupRestoreStatus(restore, records, observed, pinTime)
 		}
 	}
-	if err := r.recordOrClaimPods(ctx, restore, desired, pods.pods, incompleteErr); err != nil {
+	if err := r.applyRestoreProgress(ctx, restore, desired, pods.pods, incompleteErr); err != nil {
 		return ctrl.Result{}, err
 	}
-	wait := podGroupRequeue(observed.admission, observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
+	wait := podGroupRequeue(observed.refusal, observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
 	return ctrl.Result{RequeueAfter: wait}, nil
 }
 
@@ -100,7 +100,7 @@ func observeRestoreMembers(
 			return out, err
 		}
 		if admission.state == podGroupAdmissionRefused {
-			out.admission = admission
+			out.refusal = admission
 			return out, nil
 		}
 	}
@@ -123,12 +123,12 @@ func observeRestoreMembers(
 		if restoreMemberPinned(member) && err == nil && claimed && uid == restore.UID {
 			observed.report = podGroupRestoreReportOf(pod)
 		}
-		released := observed.report.restored != nil && observed.report.restored.Status == corev1.ConditionTrue
+		released := observed.report.outcome() == podcontract.RestoreOutcomeSucceeded
 		observed.podDeleted = !released && (!pod.DeletionTimestamp.IsZero() ||
 			pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded)
 	}
 	if canPin {
-		out.admission, out.pins = restorePinAdmission(restore, out.members)
+		out.pins, out.refusal = observeRestorePins(restore, out.members)
 	}
 	return out, nil
 }
@@ -160,26 +160,26 @@ type restoreRuntimePin struct {
 	container       snapshotv1alpha1.PodGroupRestoreContainerStatus
 }
 
-// restorePinAdmission checks every bound Pod before approving any pin.
-// A confirmed loss before pinning prevents the fixed group from starting.
-func restorePinAdmission(
+// observeRestorePins returns pins only once every member can be pinned.
+// A confirmed Pod loss refuses admission.
+func observeRestorePins(
 	restore *snapshotv1alpha1.PodGroupRestore, observed []podGroupRestoreMemberObservation,
-) (podGroupAdmission, []restoreRuntimePin) {
+) ([]restoreRuntimePin, podGroupAdmission) {
 	pins := make([]restoreRuntimePin, 0, len(observed))
 	for i, member := range restore.Status.Members {
 		pod := observed[i]
 		if pod.podDeleted {
-			return podGroupAdmission{podGroupAdmissionRefused, snapshotv1alpha1.PodGroupReasonTargetPodDeleted,
-				fmt.Sprintf("Pod %q for member %q was lost before it could be pinned", member.Pod.Name, member.ID)}, nil
+			return nil, podGroupAdmission{podGroupAdmissionRefused, snapshotv1alpha1.PodGroupReasonTargetPodDeleted,
+				fmt.Sprintf("Pod %q for member %q was lost before it could be pinned", member.Pod.Name, member.ID)}
 		}
 		if pin, ok := observeRuntimePin(restore, member, pod.pod); ok {
 			pins = append(pins, pin)
 		}
 	}
 	if len(pins) == len(observed) && len(pins) != 0 {
-		return podGroupAdmission{state: podGroupAdmissionPassed}, pins
+		return pins, podGroupAdmission{}
 	}
-	return podGroupAdmission{}, nil
+	return nil, podGroupAdmission{}
 }
 
 // observeRuntimePin checks the claim and the values needed by a pin. A

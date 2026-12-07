@@ -44,7 +44,9 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	}
 	recorder := record.NewFakeRecorder(10)
 	r := &PodGroupRestoreReconciler{Client: cl, NonCacheReadClient: cl, Recorder: recorder}
-	require.NoError(t, r.recordStatus(ctx, restore, snapshotv1alpha1.PodGroupRestoreStatus{Pods: []snapshotv1alpha1.PodGroupRestorePod{entry}}))
+	wrote, err := r.recordStatus(ctx, restore, snapshotv1alpha1.PodGroupRestoreStatus{Pods: []snapshotv1alpha1.PodGroupRestorePod{entry}})
+	require.NoError(t, err)
+	require.True(t, wrote)
 	observed := restorePodObservation{pod: pod, entry: entry}
 	r.prepareClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
 	require.NotNil(t, observed.claim)
@@ -52,7 +54,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	kubelet := pod.DeepCopy()
 	kubelet.Status.Phase = corev1.PodRunning
 	require.NoError(t, cl.Status().Update(ctx, kubelet))
-	err := r.claimPods(ctx, restore, []restorePodObservation{observed})
+	err = r.claimPods(ctx, restore, []restorePodObservation{observed})
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), kubelet))
 	assert.NotContains(t, kubelet.Annotations, podcontract.RestoreGroupUIDAnnotation)
@@ -92,13 +94,17 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	waiting := restoreFormationObservation{
 		restorePodsObservation: restorePodsObservation{source: observed.source},
 	}
-	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, waiting, time.Now())))
+	wrote, err := r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, waiting, time.Now()))
+	require.NoError(t, err)
+	require.True(t, wrote)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
 	assert.Equal(t, int32(2), restore.Status.TotalMembers)
 	require.NotNil(t, restore.Status.JoinedMembers)
 	assert.Zero(t, *restore.Status.JoinedMembers)
 
-	require.NoError(t, r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, observed, time.Now())))
+	wrote, err = r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, observed, time.Now()))
+	require.NoError(t, err)
+	require.True(t, wrote)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
 
 	assert.True(t, meta.IsStatusConditionTrue(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed))
@@ -120,9 +126,12 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(restore.UID)
 		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: pod})
 	}
-	pins.admission, pins.pins = restorePinAdmission(restore, pins.members)
-	require.Equal(t, podGroupAdmissionPassed, pins.admission.state)
-	require.NoError(t, r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, time.Now())))
+	pins.pins, pins.refusal = observeRestorePins(restore, pins.members)
+	require.Len(t, pins.pins, len(restore.Status.Members))
+	require.Equal(t, podGroupAdmission{}, pins.refusal)
+	wrote, err = r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, time.Now()))
+	require.NoError(t, err)
+	require.True(t, wrote)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
 	require.Len(t, restore.Status.Members, 2)
 	for i, member := range restore.Status.Members {
@@ -157,8 +166,10 @@ func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
 		Name: pod.Name, UID: pod.UID, MemberID: "a",
 	}}}
 	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
-	require.NoError(t, r.recordStatus(ctx, restore, next))
-	err := r.cleanupRestore(ctx, stale)
+	wrote, err := r.recordStatus(ctx, restore, next)
+	require.NoError(t, err)
+	require.True(t, wrote)
+	err = r.cleanupRestore(ctx, stale)
 	require.True(t, apierrors.IsConflict(err), "%v", err)
 
 	got := &snapshotv1alpha1.PodGroupRestore{}
@@ -194,8 +205,9 @@ func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
 				}})
 		}},
 		{name: "restore status", obj: restore, edit: func(t *testing.T, obj client.Object) error {
-			return restores.recordStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupRestore),
+			_, err := restores.recordStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupRestore),
 				snapshotv1alpha1.PodGroupRestoreStatus{TotalMembers: 1})
+			return err
 		}},
 		{name: "finalizer", obj: finalizing, edit: func(t *testing.T, obj client.Object) error {
 			_, err := addPodGroupFinalizer(t.Context(), cl, obj)

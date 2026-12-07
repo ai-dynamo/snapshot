@@ -44,8 +44,8 @@ type PodGroupRestoreReconciler struct {
 	AgentSelector      labels.Selector
 }
 
-// Reconcile observes the attempt, confirms formation decisions live, records
-// the result, then sends claims.
+// Reconcile observes the attempt and records any progress. Only a pass with
+// unchanged status can claim Pods, after confirming the attempt still accepts work.
 func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	restore := &snapshotv1alpha1.PodGroupRestore{}
 	if err := r.Get(ctx, req.NamespacedName, restore); err != nil {
@@ -71,7 +71,7 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 		desired = deriveRestoreFormationStatus(restore, observed, time.Now())
 	}
-	if err := r.recordOrClaimPods(ctx, restore, desired, observed.pods, observed.incompleteErr); err != nil {
+	if err := r.applyRestoreProgress(ctx, restore, desired, observed.pods, observed.incompleteErr); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
@@ -86,7 +86,7 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupRestoreKind.cancelledMessage}, time.Now())
 	}
-	if err := r.recordStatus(ctx, restore, *next); err != nil {
+	if _, err := r.recordStatus(ctx, restore, *next); err != nil {
 		return err
 	}
 	if observed.incompleteErr != nil {
@@ -95,8 +95,9 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 	return r.cleanupRestore(ctx, restore)
 }
 
-// cleanupRestore deletes an ended or abandoned attempt after its recorded Pods
-// are confirmed gone. The preconditions protect records added since observation.
+// cleanupRestore deletes a finished or abandoned attempt once all its recorded
+// Pods are gone. The same rule releases the finalizer during deletion.
+// Both writes are conditional on the observed version.
 func (r *PodGroupRestoreReconciler) cleanupRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
 	status := &restore.Status
 	if len(status.Pods) != 0 || (!podGroupRestoreFinished(status) && !restoreAbandoned(status)) {
@@ -125,20 +126,15 @@ func restoreAcceptsPods(restore *snapshotv1alpha1.PodGroupRestore) bool {
 		!meta.IsStatusConditionTrue(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 }
 
-// recordOrClaimPods waits for the status watch before using a newly recorded
-// entry to claim its Pod. Cleanup uses its own conditional writes.
-func (r *PodGroupRestoreReconciler) recordOrClaimPods(
+// applyRestoreProgress records the observation before handling errors or cleanup.
+// Claims based on new status wait for the next pass through the watch.
+func (r *PodGroupRestoreReconciler) applyRestoreProgress(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, desired snapshotv1alpha1.PodGroupRestoreStatus,
 	pods []restorePodObservation, incompleteErr error,
 ) error {
-	if !apiequality.Semantic.DeepEqual(restore.Status, desired) {
-		if err := r.recordStatus(ctx, restore, desired); err != nil {
-			return err
-		}
-		if incompleteErr != nil {
-			return incompleteErr
-		}
-		return r.cleanupRestore(ctx, restore)
+	wrote, err := r.recordStatus(ctx, restore, desired)
+	if err != nil {
+		return err
 	}
 	if incompleteErr != nil {
 		return incompleteErr
@@ -146,10 +142,10 @@ func (r *PodGroupRestoreReconciler) recordOrClaimPods(
 	if err := r.cleanupRestore(ctx, restore); err != nil {
 		return err
 	}
-	if restoreAcceptsPods(restore) {
-		return r.claimPods(ctx, restore, pods)
+	if wrote || !restoreAcceptsPods(restore) {
+		return nil
 	}
-	return nil
+	return r.claimPods(ctx, restore, pods)
 }
 
 // claimPods applies each prepared patch after checking the attempt still
@@ -183,16 +179,18 @@ func (r *PodGroupRestoreReconciler) claimPods(
 }
 
 // recordStatus patches changed status with an optimistic lock and emits the
-// shared transition events. On success restore holds the patched object.
+// shared transition events. A successful patch returns true and updates restore
+// with the persisted object.
 func (r *PodGroupRestoreReconciler) recordStatus(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, desired snapshotv1alpha1.PodGroupRestoreStatus,
-) error {
+) (wrote bool, err error) {
 	if apiequality.Semantic.DeepEqual(restore.Status, desired) {
-		return nil
+		return false, nil
 	}
 	original := restore.DeepCopy()
 	restore.Status = desired
-	return patchPodGroupStatus(ctx, r.Client, r.Recorder, original, restore, original.Status.Conditions, desired.Conditions)
+	err = patchPodGroupStatus(ctx, r.Client, r.Recorder, original, restore, original.Status.Conditions, desired.Conditions)
+	return err == nil, err
 }
 
 // SetupWithManager watches each attempt, the Pods it records, claims or matches,

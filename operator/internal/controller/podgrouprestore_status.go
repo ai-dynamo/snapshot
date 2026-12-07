@@ -60,6 +60,14 @@ type podGroupRestoreReport struct {
 	started, restored, groupFailed *corev1.PodCondition
 }
 
+// outcome classifies the agent's Restored condition.
+func (report podGroupRestoreReport) outcome() podcontract.RestoreOutcome {
+	if report.restored == nil {
+		return podcontract.RestoreOutcomePending
+	}
+	return podcontract.ClassifyRestoreOutcome([]corev1.PodCondition{*report.restored})
+}
+
 // podGroupRestoreReportOf reads the three conditions written by the agent
 // on the claimed Pod.
 func podGroupRestoreReportOf(pod *corev1.Pod) podGroupRestoreReport {
@@ -100,19 +108,18 @@ func derivePodGroupRestoreStatus(
 	next := restore.Status.DeepCopy()
 	next.Pods = records
 	pastDeadline := !now.Before(observed.deadline)
-	admission := observed.admission
-	if pastDeadline && admission.state == podGroupAdmissionPassed {
-		admission = podGroupAdmission{}
-	}
-	for i := range next.Members {
-		member, report := &next.Members[i], observed.members[i]
-		if admission.state == podGroupAdmissionPassed {
-			pin := observed.pins[i]
+	admission := observed.refusal
+	if len(observed.pins) != 0 && !pastDeadline {
+		admission = podGroupAdmission{state: podGroupAdmissionPassed}
+		for i, pin := range observed.pins {
+			member := &next.Members[i]
 			member.NodeName = pin.nodeName
 			member.Containers = []snapshotv1alpha1.PodGroupRestoreContainerStatus{pin.container}
 			member.TargetPodIP = pin.podIP
 		}
-		derivePodGroupRestoreMemberStatus(member, report)
+	}
+	for i := range next.Members {
+		derivePodGroupRestoreMemberStatus(&next.Members[i], observed.members[i])
 	}
 
 	attempt := newPodGroupAttempt(&podGroupRestoreKind, restore.Spec.DeadlineSeconds, admission,
@@ -151,10 +158,7 @@ func derivePodGroupRestoreMemberStatus(m *snapshotv1alpha1.PodGroupRestoreMember
 	}
 	m.Reason, m.Message = "", ""
 	restored := report.restored
-	outcome := podcontract.RestoreOutcomePending
-	if restored != nil {
-		outcome = podcontract.ClassifyRestoreOutcome([]corev1.PodCondition{*restored})
-	}
+	outcome := report.outcome()
 
 	switch {
 	case outcome == podcontract.RestoreOutcomeFailed || outcome == podcontract.RestoreOutcomePartiallySucceeded:

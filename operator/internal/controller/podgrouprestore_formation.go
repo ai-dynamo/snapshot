@@ -130,7 +130,7 @@ func claimedFormationMembers(observed restorePodsObservation) ([]restorePodObser
 				invalid = pod.blocker
 			}
 		}
-		if pod.pod != nil && pod.entry.Claimed && len(pod.entry.ContainerMappings) == 1 {
+		if pod.entry.Claimed && len(pod.entry.ContainerMappings) == 1 {
 			joined[member] = pod
 		}
 	}
