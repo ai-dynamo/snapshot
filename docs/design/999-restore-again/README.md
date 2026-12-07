@@ -311,6 +311,8 @@ N/A
 
 **Remove the result files and use the Pod status only.** One change could remove `restore-complete` and `restore-failed`, and have every reader use the `nvidia.com/Restored` condition and the `postRestore` action instead. The restore proxy, the startup gate, the recovery check and every image that waits on `restore-complete` would change together. That is a larger refactor than restoring again needs. This design moves the files instead, and deprecates the wait on `restore-complete`.
 
+**Use the results in the container alone, with no record.** Once a Pod's restore has ended, a running destination container with no result in `/tmp/snapshot-restore` would have started again, and the agent would restore it again. This drops the annotation and the record in memory, but leaves a gap from today. A restore can end before it writes a result in any container, as when its preflight fails on a deleted `PodSnapshot` or the node refuses it ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1544-L1553)). Today the agent tries such a restore once, and the container waits until its startup gate times out. With the results alone, the next controller run would find no result and restore the container again at once, and the restore would fail the same way, without end. The agent would have to write `restore-failed` on each path that ends a restore early, and even then the failure would repeat at each container start. This design keeps the record.
+
 ## Appendix
 
 - [#999](https://github.com/ai-dynamo/snapshot/issues/999), the tracking issue.
