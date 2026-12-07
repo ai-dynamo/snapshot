@@ -109,7 +109,15 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 	if op.postRestore == nil {
 		return nil
 	}
-	return op.retryNotify(logr.NewContext(ctx, op.log), op.postRestoreTarget())
+	target := op.postRestoreTarget()
+	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
+		func(ctx context.Context) error {
+			err := op.postRestore.Notify(ctx, target)
+			if err != nil && op.containerReplaced() {
+				return fmt.Errorf("%w; last error: %w", errContainerReplaced, err)
+			}
+			return err
+		})
 }
 
 // containerReplaced reports whether the cached Pod status shows the
@@ -132,23 +140,28 @@ func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget
 	}
 }
 
-// retryNotify notifies target every postRestorePeriod until it succeeds, until
-// the destination runs another container, or until the wait fails because ctx
-// ended. Every failure is retried: a 404 or a missing directory may be an
+// retryNotify runs notifyFn every period until it succeeds, until notifyFn
+// fails with errContainerReplaced, or until waitFn fails because ctx ended.
+// Every other failure is retried: a 404 or a missing directory may be an
 // application that is still starting.
-func (op *restoreOperation) retryNotify(ctx context.Context, target lifecyclehooks.PostRestoreTarget) error {
+func retryNotify(
+	ctx context.Context,
+	log logr.Logger,
+	period time.Duration,
+	waitFn func(context.Context, time.Duration) error,
+	notifyFn func(context.Context) error,
+) error {
 	for n := 1; ; n++ {
-		err := op.postRestore.Notify(ctx, target)
+		err := notifyFn(ctx)
 		if err == nil {
-			op.log.Info("Post-restore action succeeded", "attempts", n)
+			log.Info("Post-restore action succeeded", "attempts", n)
 			return nil
 		}
-		if op.containerReplaced() {
-			return postRestoreStepError(executor.StepPostRestore,
-				fmt.Errorf("%w after %d attempt(s); last error: %w", errContainerReplaced, n, err))
+		if errors.Is(err, errContainerReplaced) {
+			return postRestoreStepError(executor.StepPostRestore, fmt.Errorf("after %d attempt(s): %w", n, err))
 		}
-		op.log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
-		if waitErr := op.controller.postRestoreWaitFn(ctx, op.postRestorePeriod); waitErr != nil {
+		log.V(1).Info("Post-restore action failed; retrying", "attempt", n, "error", err.Error())
+		if waitErr := waitFn(ctx, period); waitErr != nil {
 			return postRestoreStepError(executor.StepPostRestore,
 				fmt.Errorf("no success before the restore deadline after %d attempt(s); last error: %w", n, err))
 		}
