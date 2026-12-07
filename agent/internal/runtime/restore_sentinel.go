@@ -60,6 +60,7 @@ func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.Fi
 		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
 	}
 	defer unix.Close(rootFD)
+	// Two parts: a link at the parent resolves inside the root, and a link at the directory is refused.
 	parent, base := filepath.Split(strings.TrimPrefix(podcontract.RestoreSentinelDirPath, "/"))
 	parent = strings.TrimSuffix(parent, "/")
 	createdParent := false
