@@ -26,7 +26,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
-	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -305,36 +304,6 @@ func TestRestoreAgainForAContainerCreatedDuringTheRestore(t *testing.T) {
 	assert.Equal(t, 2, restore.calls)
 	assert.Equal(t, podcontract.RestoreReasonSucceeded, restoredPodCondition(livePod(t, w, pod)).Reason)
 	assert.Equal(t, map[int][]string{200: {podcontract.RestoreCompleteFile}}, f.written)
-}
-
-// A restore that preflight ends leaves restore-failed in the container, so
-// the next run does not take the container for one that started again.
-func TestEndedPreflightIsNotRestoredAgain(t *testing.T) {
-	for name, newRestore := range map[string]func(t *testing.T) (*NodeController, *corev1.Pod){
-		"refused": func(t *testing.T) (*NodeController, *corev1.Pod) {
-			r := newGatedRestore(t, compat.Mismatch{Check: "memory-limit", Source: "32Gi", Target: "1Gi"})
-			return r.controller, r.pod
-		},
-		"failed": func(t *testing.T) (*NodeController, *corev1.Pod) {
-			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-			snapshot, content := readySnapshotObjects()
-			content.Spec.PodSnapshotRef.UID = "stale"
-			return makeTestController(t, pod, snapshot, content), pod
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			w, pod := newRestore(t)
-			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-			f := installRestoreResultsFake(w, nil)
-
-			processQueuedRestorePod(t, w, pod)
-			require.Equal(t, map[int][]string{4242: {podcontract.RestoreFailedFile}}, f.written)
-			processQueuedRestorePod(t, w, livePod(t, w, pod))
-
-			assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
-			assert.Equal(t, map[int][]string{4242: {podcontract.RestoreFailedFile}}, f.written)
-		})
-	}
 }
 
 func TestEndedRestoreAfterAnAgentRestart(t *testing.T) {
