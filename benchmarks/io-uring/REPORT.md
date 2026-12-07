@@ -178,9 +178,9 @@ component's profiling-sample interval. Serving CPU cost includes the worker and,
 for Dynamo, the frontend. It excludes ingress and mesh sidecars. This
 approximates steady-state CPU cost rather than whole-system resource use.
 
-The analysis recalculates the 27B measurements with this method. All CPU
-comparisons use completed requests as the denominator rather than comparing CPU
-utilization alone. The table reports primary-workload point estimates.
+The saved 27B per-run metrics use this same method. All CPU comparisons use
+completed requests as the denominator rather than comparing CPU utilization
+alone. The table reports primary-workload point estimates.
 
 | Model | Serving system | CPU time/request, blocked versus allowed | CPU time/request, restored-blocked versus blocked |
 |---|---|---:|---:|
