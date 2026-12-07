@@ -145,15 +145,11 @@ func claimedFormationMembers(observed restorePodsObservation) ([]restorePodObser
 				fmt.Sprintf("Pods %q and %q both name member %q", first, pod.entry.Name, member)}
 		}
 		firstPodByID[member] = pod.entry.Name
-		if pod.blocker != nil {
-			switch {
-			case pod.blocker.reason == snapshotv1alpha1.PodGroupReasonSnapshotNotReady:
-				if unavailable == nil {
-					unavailable = pod.blocker
-				}
-			case invalid == nil:
-				invalid = pod.blocker
-			}
+		if pod.artifactMissing && unavailable == nil {
+			unavailable = artifactBlocker(member)
+		}
+		if pod.contractErr != nil && invalid == nil {
+			invalid = contractBlocker(pod.pod, pod.contractErr)
 		}
 		if pod.entry.Claimed && len(pod.entry.ContainerMappings) == 1 {
 			joined[member] = pod
@@ -218,9 +214,7 @@ func deriveRestoreFormationStatus(
 	if next.FormedTime != nil {
 		return *next
 	}
-	if next.FormationStartTime == nil && slices.ContainsFunc(pods, func(pod restorePodObservation) bool {
-		return pod.pod != nil && pod.pod.Spec.NodeName != ""
-	}) {
+	if next.FormationStartTime == nil && recordedRestorePodIsScheduled(recorded, pods) {
 		start := metav1.NewTime(now.Truncate(time.Second))
 		next.FormationStartTime = &start
 	}
@@ -249,6 +243,22 @@ func deriveRestoreFormationStatus(
 			podGroupCause{snapshotv1alpha1.PodGroupReasonGroupFormed, fmt.Sprintf("all %d members have joined", len(next.Members))}, now)
 	}
 	return *next
+}
+
+// recordedRestorePodIsScheduled starts the clock only for a Pod that the
+// operator can retain in the registry, including a pass with read errors.
+func recordedRestorePodIsScheduled(records []snapshotv1alpha1.PodGroupRestorePod, observed []restorePodObservation) bool {
+	uids := make(map[types.UID]struct{}, len(records))
+	for _, record := range records {
+		uids[record.UID] = struct{}{}
+	}
+	return slices.ContainsFunc(observed, func(facts restorePodObservation) bool {
+		if facts.pod == nil {
+			return false
+		}
+		_, recorded := uids[facts.pod.UID]
+		return recorded && facts.pod.Spec.NodeName != ""
+	})
 }
 
 // formationDeadline is measured from the first observed scheduled Pod.

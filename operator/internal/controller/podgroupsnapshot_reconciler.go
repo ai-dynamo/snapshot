@@ -39,6 +39,7 @@ import (
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshots/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents/status,verbs=patch
+// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshotcontents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
@@ -283,17 +284,18 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointMemberLosses(ctx context.C
 // confirmCheckpointContent backs write-once member bindings and changes to
 // published readiness with the specific current contents that decide them.
 func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed *podGroupSnapshotObservation, now time.Time) error {
-	// A missing bound record can withdraw the request's published Ready.
-	if observed.groupContent == nil && group.Status.BoundGroupContentRef != nil &&
-		meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
+	groupReady := meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	// The request and record use separate watches. A Ready request may
+	// outpace the record cache, including the record's write-once bindings.
+	if groupReady && group.Status.BoundGroupContentRef != nil && !checkpointRecordReady(observed.groupContent) {
 		record, err := readGroupContent(ctx, r.NonCacheReadClient, group)
 		if err != nil {
 			return err
 		}
+		observed.groupContent = record
 		if record == nil {
 			return nil
 		}
-		observed.groupContent = record
 		bindings := podGroupContentBindings(record.Status.Members)
 		for rank, member := range group.Spec.Members {
 			content, err := resolveCheckpointMemberContent(ctx, r.Client, observed.members[rank].podSnapshot, bindings[member.ID], member.ID)
@@ -309,16 +311,18 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 	}
 	previous := observed.groupContent.Status
 	nextReady := meta.IsStatusConditionTrue(next.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	previousReady := meta.IsStatusConditionTrue(previous.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	recordReady := checkpointRecordReady(observed.groupContent)
+	groupFailed := meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+	publishing := nextReady && (!recordReady || (!groupReady && !groupFailed))
 	fixed := podGroupContentBindings(previous.Members)
 	proposed := podGroupContentBindings(next.Members)
 	for rank, member := range group.Spec.Members {
 		binding := fixed[member.ID]
 		facts := &observed.members[rank]
 		newBinding := binding.UID == "" && proposed[member.ID].UID != ""
-		withdrawing := previousReady && !nextReady &&
+		withdrawing := (recordReady || groupReady) && !nextReady &&
 			(facts.content == nil || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(facts.content))
-		if !newBinding && !(nextReady && !previousReady) && !withdrawing {
+		if !newBinding && !publishing && !withdrawing {
 			continue
 		}
 		content, err := resolveCheckpointMemberContent(ctx, r.NonCacheReadClient, facts.podSnapshot, binding, member.ID)
@@ -328,6 +332,11 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 		facts.content = content
 	}
 	return nil
+}
+
+// checkpointRecordReady reports whether the bound record published Ready.
+func checkpointRecordReady(record *snapshotv1alpha1.PodGroupSnapshotContent) bool {
+	return record != nil && meta.IsStatusConditionTrue(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 }
 
 // resolveCheckpointMember reads a member request and its content.

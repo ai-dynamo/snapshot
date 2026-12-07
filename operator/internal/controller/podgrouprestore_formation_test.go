@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -17,6 +18,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -360,204 +362,134 @@ func TestRestoreFormationTimesOut(t *testing.T) {
 	assert.Equal(t, got.Status.FormationStartTime, later.Status.FormationStartTime)
 }
 
-func TestRestoreFormationKeepsRecordWhenPodLookupFails(t *testing.T) {
-	t.Log("Restore Formation Keeps Record When Pod Lookup Fails")
-	for _, clockStarted := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ClockStarted=%t", clockStarted), func(t *testing.T) {
-			fixture := newRestoreFixture(t, []string{"a"})
-			attempt := fixture.attempt
-			objects := fixture.objects()
-			entry := snapshotv1alpha1.PodGroupRestorePod{
-				Name: "restore-a", UID: "uid-a", MemberID: "a", Claimed: true,
-				ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
-			}
-			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{entry}
-			if clockStarted {
-				start := metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
-				attempt.Status.FormationStartTime = &start
-			}
-			r, _ := registrationReconciler(append(objects, attempt)...)
-			readErr := errors.New("live Pod lookup failed")
-			failLivePodRead(r, client.ObjectKey{Namespace: attempt.Namespace, Name: entry.Name}, readErr)
-
-			key := client.ObjectKeyFromObject(attempt)
-			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-
-			require.ErrorIs(t, err, readErr)
-			got := &snapshotv1alpha1.PodGroupRestore{}
-			require.NoError(t, r.Get(t.Context(), key, got))
-			assert.Equal(t, attempt.Status.Pods, got.Status.Pods)
-			assert.Equal(t, attempt.Status.FormationStartTime, got.Status.FormationStartTime)
-			if clockStarted {
-				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
-			} else {
-				assert.Equal(t, attempt.Status.Conditions, got.Status.Conditions)
-				assert.Nil(t, got.Status.FormedTime)
-			}
-		})
-	}
-}
-
-func TestRestoreFormationStartsClockWhenLiveAgentListFails(t *testing.T) {
-	t.Log("Restore Formation Starts Clock When Live Agent List Fails")
-	fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
-	attempt := fixture.attempt
-	objects := fixture.objects()
-	setPodGroupCondition(&attempt.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse,
-		podGroupCause{snapshotv1alpha1.PodGroupReasonPodNotScheduled, "waiting for the Pod to be scheduled"},
-		time.Now().Truncate(time.Second))
-	r, _ := registrationReconciler(objects...)
-	readErr := errors.New("agent list unavailable")
-	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			options := (&client.ListOptions{}).ApplyOptions(opts)
-			if _, ok := list.(*corev1.PodList); ok && options.Namespace == r.AgentNamespace {
-				return readErr
-			}
-			return c.List(ctx, list, opts...)
-		},
-	})
-	podPatches := 0
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			if _, ok := obj.(*corev1.Pod); ok {
-				podPatches++
-			}
-			return c.Patch(ctx, obj, patch, opts...)
-		},
-	})
-
-	key := client.ObjectKeyFromObject(attempt)
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-
-	require.ErrorIs(t, err, readErr)
-	assert.Zero(t, podPatches, "an incomplete observation must not patch a Pod")
-	got := &snapshotv1alpha1.PodGroupRestore{}
-	require.NoError(t, r.Get(t.Context(), key, got))
-	require.NotNil(t, got.Status.FormationStartTime)
-	assert.Equal(t, attempt.Status.Conditions, got.Status.Conditions)
-	assert.Equal(t, attempt.Status.Pods, got.Status.Pods)
-	assert.Nil(t, got.Status.FormedTime)
-	assert.Nil(t, got.Status.GroupContentRef)
-	assert.Empty(t, got.Status.Members)
-}
-
-func TestRestoreFormationTimesOutWhenArtifactReadKeepsFailing(t *testing.T) {
-	t.Log("Restore Formation Times Out When Artifact Read Keeps Failing")
+func TestRestoreFormationReadFailures(t *testing.T) {
+	type readPoint int
+	const (
+		recordedPod readPoint = iota
+		agents
+		groupContent
+		memberContent
+		snapshot
+		candidates
+	)
 	for _, tc := range []struct {
-		name         string
-		groupContent bool
+		name                          string
+		point                         readPoint
+		newPod, clockRunning, expired bool
 	}{
-		{name: "member content"},
-		{name: "group content", groupContent: true},
+		{name: "recorded Pod lookup before the clock", point: recordedPod},
+		{name: "recorded Pod lookup at timeout", point: recordedPod, expired: true},
+		{name: "agent list starts the clock", point: agents},
+		{name: "member content starts the clock", point: memberContent, newPod: true},
+		{name: "member content at timeout", point: memberContent, newPod: true, expired: true},
+		{name: "group content starts the clock", point: groupContent, newPod: true},
+		{name: "group content at timeout", point: groupContent, newPod: true, expired: true},
+		{name: "snapshot identity for a new Pod", point: snapshot, newPod: true},
+		{name: "snapshot identity for a recorded Pod", point: snapshot, clockRunning: true},
+		{name: "snapshot identity leaves the outcome undecided at timeout", point: snapshot, expired: true},
+		{name: "candidate list at timeout", point: candidates, expired: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
-			restore := fixture.attempt
-			objects := fixture.objects()
-			pods := fixture.pods
-			pod := pods[0]
-			restore.Status.Pods = nil
-			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			t.Log("Seed the attempt and choose the one read that will fail")
+			f := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			attempt, pod := f.attempt, f.pods[0]
+			if tc.newPod || tc.point == snapshot {
+				delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			}
+			if tc.newPod {
+				attempt.Status.Pods = nil
+			}
+			if tc.point == recordedPod {
+				f.pods, f.agents = nil, nil
+			}
 			now := time.Now().Truncate(time.Second)
-			setPodGroupCondition(&restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse,
+			if tc.expired {
+				attempt.Status.FormationStartTime = ptr.To(metav1.NewTime(now.Add(-time.Hour)))
+			} else if tc.clockRunning {
+				attempt.Status.FormationStartTime = ptr.To(metav1.NewTime(now))
+			}
+			setPodGroupCondition(&attempt.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse,
 				podGroupCause{snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a"}, now)
-			r, _ := registrationReconciler(objects...)
-			readErr := errors.New("artifact read unavailable")
+			r, _ := registrationReconciler(f.objects()...)
+			readErr := errors.New("formation input unavailable")
+			podPatches, liveLists := 0, 0
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					_, groupContent := obj.(*snapshotv1alpha1.PodGroupSnapshotContent)
-					_, memberContent := obj.(*snapshotv1alpha1.PodSnapshotContent)
-					if (tc.groupContent && groupContent) || (!tc.groupContent && memberContent) {
-						return readErr
-					}
-					return c.Get(ctx, key, obj, opts...)
-				},
-			})
-
-			key := client.ObjectKeyFromObject(restore)
-			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-			require.ErrorIs(t, err, readErr)
-			got := &snapshotv1alpha1.PodGroupRestore{}
-			require.NoError(t, r.Get(t.Context(), key, got))
-			require.NotNil(t, got.Status.FormationStartTime)
-			assert.Nil(t, got.Status.FormedTime)
-			requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a")
-			want := []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
-			assert.Equal(t, want, got.Status.Pods)
-			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
-			assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
-
-			start := metav1.NewTime(now.Add(-time.Hour))
-			got.Status.FormationStartTime = &start
-			require.NoError(t, r.Status().Update(t.Context(), got))
-			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-			require.ErrorIs(t, err, readErr)
-			require.NoError(t, r.Get(t.Context(), key, got))
-			requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
-			requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a")
-			assert.Equal(t, want, got.Status.Pods)
-		})
-	}
-}
-
-func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *testing.T) {
-	t.Log("Restore Formation Preserves Identities When Snapshot Confirmation Fails")
-	for _, tc := range []struct {
-		name     string
-		recorded bool
-	}{
-		{name: "live snapshot read fails for a new Pod"},
-		{name: "live snapshot read fails for a recorded Pod", recorded: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
-			restore := fixture.attempt
-			objects := fixture.objects()
-			pods := fixture.pods
-			if tc.recorded {
-				start := metav1.NewTime(time.Now().Truncate(time.Second))
-				restore.Status.FormationStartTime = &start
-			} else {
-				restore.Status.Pods = nil
-			}
-			pod := pods[0]
-			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
-			r, _ := registrationReconciler(objects...)
-			readErr := errors.New("Pod verification unavailable")
-			lists := 0
-			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, snapshotRead := obj.(*snapshotv1alpha1.PodGroupSnapshot); snapshotRead {
+					_, isGroupContent := obj.(*snapshotv1alpha1.PodGroupSnapshotContent)
+					_, isMemberContent := obj.(*snapshotv1alpha1.PodSnapshotContent)
+					if (tc.point == groupContent && isGroupContent) || (tc.point == memberContent && isMemberContent) {
 						return readErr
 					}
 					return c.Get(ctx, key, obj, opts...)
 				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					lists++
+					options := (&client.ListOptions{}).ApplyOptions(opts)
+					if tc.point == candidates && options.Namespace == attempt.Namespace {
+						return readErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						podPatches++
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			})
+			r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					_, isPod := obj.(*corev1.Pod)
+					_, isSnapshot := obj.(*snapshotv1alpha1.PodGroupSnapshot)
+					if (tc.point == recordedPod && isPod && key.Name == pod.Name) || (tc.point == snapshot && isSnapshot) {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					liveLists++
+					options := (&client.ListOptions{}).ApplyOptions(opts)
+					if tc.point == agents && options.Namespace == r.AgentNamespace {
+						return readErr
+					}
 					return c.List(ctx, list, opts...)
 				},
 			})
 
-			key := client.ObjectKeyFromObject(restore)
+			t.Log("Keep recorded identities and advance only the state supported by the reads")
+			key := client.ObjectKeyFromObject(attempt)
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 			require.ErrorIs(t, err, readErr)
-			assert.Zero(t, lists, "an incomplete observation alone must not force live confirmation")
 			got := &snapshotv1alpha1.PodGroupRestore{}
 			require.NoError(t, r.Get(t.Context(), key, got))
-			assert.True(t, got.DeletionTimestamp.IsZero(), "cleanup is deferred on error")
-			want := restore.Status.Pods
-			if !tc.recorded {
-				want = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+			wantPods := attempt.Status.Pods
+			if tc.newPod {
+				wantPods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+				assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
 			}
-			assert.Equal(t, want, got.Status.Pods)
-			require.NotNil(t, got.Status.FormationStartTime)
-			if tc.recorded {
-				assert.Equal(t, restore.Status.FormationStartTime, got.Status.FormationStartTime)
-			}
+			assert.Equal(t, wantPods, got.Status.Pods)
+			assert.Nil(t, got.Status.GroupContentRef)
 			assert.Nil(t, got.Status.FormedTime)
-			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
-			assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			assert.Empty(t, got.Status.Members)
+			assert.Zero(t, podPatches)
+			assert.True(t, got.DeletionTimestamp.IsZero(), "cleanup waits for a complete pass")
+			requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for a")
+			if tc.point != agents {
+				assert.Zero(t, liveLists, "the incomplete pass does not try to form the group")
+			}
+			switch {
+			case attempt.Status.FormationStartTime != nil:
+				assert.Equal(t, attempt.Status.FormationStartTime, got.Status.FormationStartTime)
+			case tc.point == recordedPod:
+				assert.Nil(t, got.Status.FormationStartTime)
+			default:
+				require.NotNil(t, got.Status.FormationStartTime)
+			}
+			if tc.expired && tc.point != snapshot {
+				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
+			} else {
+				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+			}
 		})
 	}
 }
@@ -602,6 +534,123 @@ func TestRestoreFormationCancelsAfterRegistrationError(t *testing.T) {
 	require.NoError(t, r.Get(t.Context(), key, got))
 	requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonCancelled, `PodGroupSnapshot "group" is gone`)
 	assert.Equal(t, restore.Status.Pods, got.Status.Pods)
+}
+
+func TestRestoreFormationFullRegistrySurvivesReadError(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expired bool
+	}{
+		{name: "do not start the clock for an unrecorded Pod"},
+		{name: "record the already running clock's timeout", expired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Fill the saved registry with gone Pods and fail an artifact read for a new scheduled Pod")
+			fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			restore := fixture.attempt
+			delete(fixture.pods[0].Annotations, podcontract.RestoreGroupUIDAnnotation)
+			restore.Status.Pods = nil
+			for i := range maxRestorePods {
+				name := fmt.Sprintf("gone-%d", i)
+				restore.Status.Pods = append(restore.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
+					Name: name, UID: types.UID(name), MemberID: "a",
+				})
+			}
+			if tc.expired {
+				restore.Status.FormationStartTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Hour)))
+			}
+			r, _ := registrationReconciler(fixture.objects()...)
+			readErr := errors.New("member content unavailable")
+			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			t.Log("Preserve saved records and keep the timeout independent of the read error")
+			key := client.ObjectKeyFromObject(restore)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.Equal(t, restore.Status.Pods, got.Status.Pods)
+			assert.Nil(t, got.Status.FormedTime)
+			if tc.expired {
+				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
+			} else {
+				assert.Nil(t, got.Status.FormationStartTime)
+			}
+		})
+	}
+}
+
+func TestRestoreFormationConfirmationCrossesDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		agentReadError error
+		forms          bool
+	}{
+		{name: "a complete group"},
+		{name: "confirmation completes within budget", forms: true},
+		{name: "agent list fails", agentReadError: errors.New("agent list unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Log("Confirm a fully scheduled group just before the formation deadline")
+				fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+				restore := fixture.attempt
+				deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
+				start := metav1.NewTime(deadline.Add(-time.Duration(restore.Spec.FormationTimeoutSeconds) * time.Second))
+				restore.Status.FormationStartTime = &start
+				r, _ := registrationReconciler(fixture.objects()...)
+				var firstAgentRead time.Time
+				r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+					List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+						options := (&client.ListOptions{}).ApplyOptions(opts)
+						if _, ok := list.(*corev1.PodList); ok && options.Namespace == r.AgentNamespace {
+							firstAgentRead = time.Now()
+							delay := time.Until(deadline) + time.Millisecond
+							if tc.forms {
+								delay = 2 * time.Second
+							}
+							time.Sleep(delay)
+							if tc.agentReadError != nil {
+								return tc.agentReadError
+							}
+						}
+						return c.List(ctx, list, opts...)
+					},
+				})
+
+				key := client.ObjectKeyFromObject(restore)
+				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+				if tc.agentReadError == nil {
+					require.NoError(t, err)
+				} else {
+					require.ErrorIs(t, err, tc.agentReadError)
+				}
+				require.False(t, firstAgentRead.IsZero())
+				assert.True(t, firstAgentRead.Before(deadline))
+
+				t.Log("Measure the restore budget from completed confirmation")
+				got := &snapshotv1alpha1.PodGroupRestore{}
+				require.NoError(t, r.Get(t.Context(), key, got))
+				if tc.forms {
+					require.NotNil(t, got.Status.FormedTime)
+					assert.Equal(t, time.Now().Truncate(time.Second), got.Status.FormedTime.Time)
+					assert.Greater(t, int64(got.Status.FormedTime.Sub(firstAgentRead)/time.Second), int64(1))
+					return
+				}
+				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonFormationTimeout, "within 1800 seconds")
+				assert.Nil(t, got.Status.FormedTime)
+				assert.Empty(t, got.Status.Members)
+				assert.Equal(t, restore.Status.Pods, got.Status.Pods)
+			})
+		})
+	}
 }
 
 // TestRestoreFormationConfirmsLiveState checks the API server confirmation

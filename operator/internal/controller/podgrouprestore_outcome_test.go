@@ -162,23 +162,53 @@ func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
 // deleting snapshots at the pinning boundary.
 func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
 	for _, tc := range []struct {
-		name, reason string
-		change       func(*restoreFixture)
+		name, reason          string
+		change                func(*restoreFixture)
+		cacheUnready, latePod bool
 	}{
-		{"gone", snapshotv1alpha1.PodGroupReasonRefused, func(f *restoreFixture) { f.snapshot = nil }},
-		{"replaced", snapshotv1alpha1.PodGroupReasonRefused, func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
-		{"unready", snapshotv1alpha1.PodGroupReasonArtifactUnavailable, func(f *restoreFixture) { f.snapshot.Status.Conditions = nil }},
-		{"deleting but held", "", func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
+		{name: "gone", reason: snapshotv1alpha1.PodGroupReasonRefused, change: func(f *restoreFixture) { f.snapshot = nil }},
+		{name: "replaced", reason: snapshotv1alpha1.PodGroupReasonRefused, change: func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
+		{name: "unready", reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, change: func(f *restoreFixture) { f.snapshot.Status.Conditions = nil }},
+		{name: "deleting but held", reason: "", change: func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
+		{name: "cached refusal clears", cacheUnready: true},
+		{name: "reuse registration identity", latePod: true},
+		{name: "deleting source with late registration", latePod: true,
+			change: func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
+		{name: "missing source with late registration", latePod: true, reason: snapshotv1alpha1.PodGroupReasonRefused,
+			change: func(f *restoreFixture) { f.snapshot = nil }},
+		{name: "replaced source with late registration", latePod: true, reason: snapshotv1alpha1.PodGroupReasonRefused,
+			change: func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Compare a formed restore with the current source snapshot before pinning")
 			cached := newRestoreFixture(t, []string{"a"}, withFormedRestore)
 			live := newRestoreFixture(t, []string{"a"}, withFormedRestore)
-			tc.change(&live)
+			if tc.change != nil {
+				tc.change(&live)
+			}
+			if tc.cacheUnready {
+				cached.snapshot.Status.Conditions = nil
+			}
 			restore := cached.attempt
-			r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
+			cachedObjects := cached.objects()
+			if tc.latePod {
+				late := restoreRegistrationPod(t, "a")
+				late.Name, late.UID = "restore-a-late", "late-uid"
+				cachedObjects = append(cachedObjects, late)
+			}
+			r, _ := restoreReconcilerWithAPIServer(cachedObjects, live.objects())
+			reads := 0
+			r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+						reads++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
 
 			got := reconcileRegistration(t, r, restore)
+			assert.Equal(t, 1, reads, "one current snapshot is enough before pins")
 			require.Len(t, got.Status.Members, 1)
 			if tc.reason == "" {
 				assert.True(t, restoreHasPins(&got.Status))
@@ -237,15 +267,21 @@ func TestRestoreOutcomeAfterPinsUsesMemberReports(t *testing.T) {
 // TestRestoreLosesBoundPod checks loss before pins and eviction after pins.
 func TestRestoreLosesBoundPod(t *testing.T) {
 	t.Log("Restore Loses Bound Pod")
-	for _, state := range []string{"lost", "replaced"} {
-		t.Run(state+" before pinning", func(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		replacement bool
+	}{
+		{name: "lost"},
+		{name: "replaced", replacement: true},
+	} {
+		t.Run(tc.name+" before pinning", func(t *testing.T) {
 			fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
 			restore := fixture.attempt
 			objects := fixture.objects()
 			pods := fixture.pods
 			r, _ := registrationReconciler(objects...)
 			require.NoError(t, r.Delete(t.Context(), pods[0]))
-			if state == "replaced" {
+			if tc.replacement {
 				replacement := pods[0].DeepCopy()
 				replacement.UID, replacement.ResourceVersion = "replacement", ""
 				delete(replacement.Annotations, podcontract.RestoreGroupUIDAnnotation)
@@ -341,7 +377,11 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 					switch key.Name {
 					case pods[0].Name:
 						// A releases after its report was read, but before the deadline.
-						writeRestoreReport(t, cache, pods[0], restoreStartedReport(), restoreReleasedReport())
+						released := obj.(*corev1.Pod).DeepCopy()
+						released.Status.Conditions = []corev1.PodCondition{restoreStartedReport(), restoreReleasedReport()}
+						if err := c.Status().Update(ctx, released); err != nil {
+							return err
+						}
 						releasedAt = time.Now()
 					case pods[1].Name:
 						time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
@@ -351,7 +391,12 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 			},
 		})
 
-		got := reconcileRegistration(t, r, attempt)
+		key := client.ObjectKeyFromObject(attempt)
+		result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+		require.NoError(t, err)
+		assert.Equal(t, time.Nanosecond, result.RequeueAfter, "the next pass can observe the release immediately")
+		got := &snapshotv1alpha1.PodGroupRestore{}
+		require.NoError(t, r.Get(t.Context(), key, got))
 
 		require.False(t, releasedAt.IsZero())
 		require.True(t, releasedAt.Before(deadline), "A's release lands before the deadline")

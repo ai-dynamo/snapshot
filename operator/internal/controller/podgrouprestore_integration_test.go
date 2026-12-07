@@ -50,9 +50,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	wrote, err := r.recordStatus(ctx, restore, snapshotv1alpha1.PodGroupRestoreStatus{Pods: []snapshotv1alpha1.PodGroupRestorePod{entry}})
 	require.NoError(t, err)
 	require.True(t, wrote)
-	observed := restorePodObservation{pod: pod, entry: entry}
-	renderClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
-	require.NotNil(t, observed.claim)
+	observed := restorePodObservation{pod: pod, entry: entry, candidate: true}
 
 	kubelet := pod.DeepCopy()
 	kubelet.Status.Phase = corev1.PodRunning
@@ -63,9 +61,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	assert.Equal(t, corev1.PodRunning, kubelet.Status.Phase)
 	assert.Empty(t, drainEvents(recorder), "a claim conflict only requeues")
 
-	observed = restorePodObservation{pod: kubelet, entry: entry}
-	renderClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
-	require.NotNil(t, observed.claim)
+	observed = restorePodObservation{pod: kubelet, entry: entry, candidate: true}
 	require.NoError(t, r.claimPods(ctx, restore, []restorePodObservation{observed}))
 	got := &corev1.Pod{}
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), got))

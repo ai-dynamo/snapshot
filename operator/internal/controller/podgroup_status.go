@@ -361,6 +361,7 @@ func (a *podGroupAttempt) deadlineMessage(conditions []metav1.Condition) string 
 func isPodGroupAdmissionWaitReason(reason string) bool {
 	switch reason {
 	case snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup,
+		snapshotv1alpha1.ReasonPodSnapshotNameConflict,
 		snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled,
 		snapshotv1alpha1.PodGroupReasonAgentNotReady:
 		return true

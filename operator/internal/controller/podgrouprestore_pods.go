@@ -25,11 +25,15 @@ const maxRestorePods = 512
 // restorePodObservation holds a Pod's record and any proposed claim.
 // The Pod is absent when its recorded identity could not be verified.
 type restorePodObservation struct {
-	pod       *corev1.Pod
-	entry     snapshotv1alpha1.PodGroupRestorePod
-	candidate bool
-	blocker   *podGroupCause
-	claim     *corev1.Pod
+	pod             *corev1.Pod
+	entry           snapshotv1alpha1.PodGroupRestorePod
+	candidate       bool
+	artifactMissing bool
+	contractErr     error
+}
+
+func (p restorePodObservation) needsClaim() bool {
+	return p.candidate && !p.entry.Claimed && len(p.entry.ContainerMappings) == 1 && p.contractErr == nil
 }
 
 // restorePodsObservation contains the observations used to derive registration status.
@@ -57,6 +61,9 @@ func restoreIdentitiesAfterReadError(previous []snapshotv1alpha1.PodGroupRestore
 		savedUIDs[entry.UID] = struct{}{}
 	}
 	for _, pod := range observed.pods {
+		if len(records) == maxRestorePods {
+			break
+		}
 		entry := pod.entry
 		if _, saved := savedUIDs[entry.UID]; saved {
 			continue
@@ -79,7 +86,7 @@ func restoreRegistrationNeedsConfirmation(previous []snapshotv1alpha1.PodGroupRe
 	}
 	for _, pod := range observed.pods {
 		_, alreadyMapped := mapped[pod.entry.UID]
-		if pod.claim != nil || (!alreadyMapped && len(pod.entry.ContainerMappings) != 0) {
+		if pod.needsClaim() || (!alreadyMapped && len(pod.entry.ContainerMappings) != 0) {
 			return true
 		}
 	}
@@ -97,13 +104,20 @@ type restoreSource struct {
 func resolveRestoreSnapshot(
 	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore,
 ) (*snapshotv1alpha1.PodGroupSnapshot, error) {
+	snapshot, err := readRestoreSnapshot(ctx, reader, restore)
+	if snapshot == nil || snapshot.UID != restore.Spec.SnapshotRef.UID || !snapshot.DeletionTimestamp.IsZero() {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+// readRestoreSnapshot preserves the observed identity and deletion state for
+// callers deciding whether it can still supply an existing restore.
+func readRestoreSnapshot(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (*snapshotv1alpha1.PodGroupSnapshot, error) {
 	snapshot := &snapshotv1alpha1.PodGroupSnapshot{}
 	key := client.ObjectKey{Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name}
 	if err := reader.Get(ctx, key, snapshot); err != nil {
 		return nil, client.IgnoreNotFound(err)
-	}
-	if snapshot.UID != restore.Spec.SnapshotRef.UID || !snapshot.DeletionTimestamp.IsZero() {
-		return nil, nil
 	}
 	return snapshot, nil
 }
@@ -318,8 +332,8 @@ func restorePodDeclaration(
 	return declaration, err == nil && (!claimed || claim == restore.UID)
 }
 
-// resolveRestorePod resolves only unsaved mappings and prepares claims from
-// the observed Pod. A recorded Pod stays visible even when it stops matching.
+// resolveRestorePod validates unsaved mappings and observations of still
+// unclaimed Pods. A recorded Pod stays visible even when it stops matching.
 func resolveRestorePod(
 	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, source restoreSource,
 	pod *corev1.Pod, entry snapshotv1alpha1.PodGroupRestorePod,
@@ -335,7 +349,7 @@ func resolveRestorePod(
 	if entry.UID != "" && len(entry.ContainerMappings) == 0 && source.bindings[entry.MemberID].UID == "" {
 		// A recorded Pod without a bound artifact cannot be validated yet.
 		if source.hasMember(entry.MemberID) {
-			out.blocker = artifactBlocker(entry.MemberID)
+			out.artifactMissing = true
 		}
 		return out, nil
 	}
@@ -343,7 +357,7 @@ func resolveRestorePod(
 		out.entry.Name, out.entry.UID, out.entry.MemberID = pod.Name, pod.UID, declaration.MemberID
 	}
 	if len(entry.ContainerMappings) != 0 {
-		renderClaim(restore, &out, podcontract.ContainerMapping(entry.ContainerMappings[0]))
+		out.contractErr = podcontract.ValidateGroupTarget(pod, podcontract.ContainerMapping(entry.ContainerMappings[0]))
 		return out, nil
 	}
 
@@ -355,16 +369,16 @@ func resolveRestorePod(
 		return out, err
 	}
 	if captured == "" {
-		out.blocker = artifactBlocker(out.entry.MemberID)
+		out.artifactMissing = true
 		return out, nil
 	}
 	mapping, err := podcontract.ResolveGroupRestoreMapping(pod.Annotations, captured)
 	if err != nil {
-		out.blocker = contractBlocker(pod, err)
+		out.contractErr = err
 		return out, nil
 	}
-	renderClaim(restore, &out, mapping)
-	if out.blocker == nil {
+	out.contractErr = podcontract.ValidateGroupTarget(pod, mapping)
+	if out.contractErr == nil {
 		out.entry.ContainerMappings = []snapshotv1alpha1.PodGroupRestoreContainerMapping{snapshotv1alpha1.PodGroupRestoreContainerMapping(mapping)}
 	}
 	return out, nil
@@ -392,23 +406,9 @@ func resolveCapturedContainer(
 	return containers[0], nil
 }
 
-// renderClaim validates the full destination. ClaimGroupTarget validates the
-// same contract for an unclaimed Pod and returns its patch object.
-func renderClaim(
-	restore *snapshotv1alpha1.PodGroupRestore, out *restorePodObservation, mapping podcontract.ContainerMapping,
-) {
-	if out.entry.Claimed {
-		if err := podcontract.ValidateGroupTarget(out.pod, mapping); err != nil {
-			out.blocker = contractBlocker(out.pod, err)
-		}
-		return
-	}
-	claimed, err := podcontract.ClaimGroupTarget(out.pod, restore.UID, mapping)
-	if err != nil {
-		out.blocker = contractBlocker(out.pod, err)
-		return
-	}
-	out.claim = claimed
+// renderClaim builds the Pod patch target from the validated mapping.
+func renderClaim(restore *snapshotv1alpha1.PodGroupRestore, observed restorePodObservation) (*corev1.Pod, error) {
+	return podcontract.ClaimGroupTarget(observed.pod, restore.UID, podcontract.ContainerMapping(observed.entry.ContainerMappings[0]))
 }
 
 // contractBlocker names the Pod whose contract needs correction.

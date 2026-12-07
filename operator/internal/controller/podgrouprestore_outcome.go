@@ -9,7 +9,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,13 +48,17 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	}
 	records := restore.Status.Pods
 	var claims []restorePodObservation
+	var confirmedSnapshot *restoreSnapshotConfirmation
 	if registrationErr == nil {
 		records = registered.podRecords()
 		claims = registered.pods
 		if restoreRegistrationNeedsConfirmation(restore.Status.Pods, registered) {
-			snapshot, err := confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
+			current, err := confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
 			registrationErr = err
-			if snapshot == nil {
+			if err == nil {
+				confirmedSnapshot = &current
+			}
+			if !current.active {
 				records, claims = restore.Status.Pods, nil
 			}
 		}
@@ -72,7 +75,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	case !now.Before(observed.deadline):
 		err = confirmRestoreDeadline(ctx, r.NonCacheReadClient, restore, observed.members)
 	case !restoreHasPins(&restore.Status) && restoreAcceptsPods(restore):
-		refusal, err = r.resolveRestorePinning(ctx, restore, &observed)
+		refusal, err = r.resolveRestorePinning(ctx, restore, &observed, confirmedSnapshot)
 	default:
 		err = confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members)
 	}
@@ -95,6 +98,11 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 		return ctrl.Result{}, err
 	}
 	wait := podGroupRequeue(observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
+	if wait > 0 {
+		// Timers use time elapsed since observation, while outcomes use the
+		// read-start time to avoid missing a concurrent release.
+		wait = max(time.Nanosecond, time.Until(observed.deadline))
+	}
 	return ctrl.Result{RequeueAfter: wait}, nil
 }
 
@@ -173,16 +181,25 @@ func confirmRestoreDeadline(ctx context.Context, reader client.Reader, restore *
 
 // resolveRestorePinning confirms a snapshot refusal, a lost member, or the
 // first runtime pins. Ordinary waits rely on their watches.
-func (r *PodGroupRestoreReconciler) resolveRestorePinning(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, observed *podGroupRestoreObservation) (podGroupAdmission, error) {
-	refusal, err := restoreSourceRefusal(ctx, r.Client, restore)
-	if err != nil {
-		return refusal, err
-	}
-	if refusal.state == podGroupAdmissionRefused {
-		refusal, err = restoreSourceRefusal(ctx, r.NonCacheReadClient, restore)
-		if err != nil || refusal.state == podGroupAdmissionRefused {
-			return refusal, err
+func (r *PodGroupRestoreReconciler) resolveRestorePinning(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, observed *podGroupRestoreObservation,
+	confirmed *restoreSnapshotConfirmation,
+) (podGroupAdmission, error) {
+	var refusal podGroupAdmission
+	var err error
+	if confirmed == nil {
+		cached, err := readRestoreSnapshot(ctx, r.Client, restore)
+		if err != nil {
+			return podGroupAdmission{}, err
 		}
+		if restoreSourceRefusal(restore, cached).state == podGroupAdmissionRefused {
+			current, refusal, err := confirmRestorePinSource(ctx, r.NonCacheReadClient, restore)
+			if err != nil || refusal.state == podGroupAdmissionRefused {
+				return refusal, err
+			}
+			confirmed = &restoreSnapshotConfirmation{snapshot: current}
+		}
+	} else if refusal := restoreSourceRefusal(restore, confirmed.snapshot); refusal.state == podGroupAdmissionRefused {
+		return refusal, nil
 	}
 	if err := confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members); err != nil {
 		return podGroupAdmission{}, err
@@ -191,47 +208,51 @@ func (r *PodGroupRestoreReconciler) resolveRestorePinning(ctx context.Context, r
 	if refusal.state == podGroupAdmissionRefused || len(candidatePins) == 0 {
 		return refusal, nil
 	}
+	if confirmed == nil {
+		_, refusal, err = confirmRestorePinSource(ctx, r.NonCacheReadClient, restore)
+		if err != nil || refusal.state == podGroupAdmissionRefused {
+			return refusal, err
+		}
+	}
 	current, refusal, err := confirmRestorePins(ctx, r.NonCacheReadClient, restore)
-	if err == nil && current.members != nil {
+	if err == nil {
 		observed.members, observed.pins = current.members, current.pins
 	}
 	return refusal, err
 }
 
-// confirmRestorePins checks the snapshot's readiness for the last time and
-// reads the runtime identities that admission is about to pin.
-func confirmRestorePins(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (podGroupRestoreObservation, podGroupAdmission, error) {
-	refusal, err := restoreSourceRefusal(ctx, reader, restore)
-	if err != nil || refusal.state == podGroupAdmissionRefused {
-		return podGroupRestoreObservation{}, refusal, err
+// confirmRestorePinSource reads the snapshot before a source refusal or the first pins.
+func confirmRestorePinSource(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (*snapshotv1alpha1.PodGroupSnapshot, podGroupAdmission, error) {
+	snapshot, err := readRestoreSnapshot(ctx, reader, restore)
+	if err != nil {
+		return nil, podGroupAdmission{}, err
 	}
+	return snapshot, restoreSourceRefusal(restore, snapshot), nil
+}
+
+// confirmRestorePins reads the runtime identities that admission is about to pin.
+func confirmRestorePins(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (podGroupRestoreObservation, podGroupAdmission, error) {
 	observed, err := resolveRestoreMembers(ctx, reader, restore)
 	if err != nil {
 		return observed, podGroupAdmission{}, err
 	}
+	var refusal podGroupAdmission
 	observed.pins, refusal = observeRestorePins(restore, observed.members)
 	return observed, refusal, nil
 }
 
 // restoreSourceRefusal checks the snapshot before the first pin. A deleting
 // snapshot can still supply its artifacts while its finalizer holds them.
-func restoreSourceRefusal(
-	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore,
-) (podGroupAdmission, error) {
+func restoreSourceRefusal(restore *snapshotv1alpha1.PodGroupRestore, snapshot *snapshotv1alpha1.PodGroupSnapshot) podGroupAdmission {
 	ref := restore.Spec.SnapshotRef
-	snapshot := &snapshotv1alpha1.PodGroupSnapshot{}
-	err := reader.Get(ctx, client.ObjectKey{Namespace: restore.Namespace, Name: ref.Name}, snapshot)
-	if client.IgnoreNotFound(err) != nil {
-		return podGroupAdmission{}, err
-	}
-	if apierrors.IsNotFound(err) || snapshot.UID != ref.UID {
-		return podGroupRefusal(fmt.Sprintf("PodGroupSnapshot %q is gone or replaced", ref.Name)), nil
+	if snapshot == nil || snapshot.UID != ref.UID {
+		return podGroupRefusal(fmt.Sprintf("PodGroupSnapshot %q is gone or replaced", ref.Name))
 	}
 	if !meta.IsStatusConditionTrue(snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
 		return podGroupAdmission{podGroupAdmissionRefused, snapshotv1alpha1.PodGroupReasonArtifactUnavailable,
-			fmt.Sprintf("PodGroupSnapshot %q is no longer Ready", ref.Name)}, nil
+			fmt.Sprintf("PodGroupSnapshot %q is no longer Ready", ref.Name)}
 	}
-	return podGroupAdmission{}, nil
+	return podGroupAdmission{}
 }
 
 // restoreRuntimePin holds the runtime values checked before the first pin.

@@ -546,34 +546,39 @@ func TestRestoreRegistrationPrunesOnlyLiveLoss(t *testing.T) {
 // still observe confirmed losses after new registration has stopped.
 func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 	t.Log("Restore Registration Prunes Finished Or Deleting")
-	for _, state := range []string{snapshotv1alpha1.PodGroupConditionReady, snapshotv1alpha1.PodGroupConditionFailed, "Deleting"} {
-		t.Run(state, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		deleting bool
+	}{
+		{name: snapshotv1alpha1.PodGroupConditionReady},
+		{name: snapshotv1alpha1.PodGroupConditionFailed},
+		{name: "Deleting", deleting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fixture := newRestoreFixture(t, []string{"a", "b"})
 			attempt := fixture.attempt
-			objs := fixture.objects()
 			pod, replacement := restoreRegistrationPod(t, "a"), restoreRegistrationPod(t, "b")
-			if state == "Deleting" {
+			if tc.deleting {
 				now := metav1.Now()
 				attempt.DeletionTimestamp = &now
 				attempt.Finalizers = append(attempt.Finalizers, "example.com/hold")
 			} else {
-				attempt.Status.Conditions = []metav1.Condition{pgCondition(state, "Terminal")}
+				attempt.Status.Conditions = []metav1.Condition{pgCondition(tc.name, "Terminal")}
 			}
 			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
-			r, _ := registrationReconciler(append(objs, attempt, replacement)...)
-			live, _ := registrationReconciler(append(objs, attempt, replacement, pod)...)
-			r.NonCacheReadClient = live.Client
+			cached := append(fixture.objects(), attempt, replacement)
+			r, _ := restoreReconcilerWithAPIServer(cached, append(pgObjects(cached), pod))
 
 			got := reconcileRegistration(t, r, attempt)
 			assert.Equal(t, attempt.Status.Pods, got.Status.Pods, "the live unclaimed Pod survives a cache miss")
 			assert.Equal(t, attempt.DeletionTimestamp.IsZero(), got.DeletionTimestamp.IsZero())
 			conditions := got.Status.Conditions
-			require.NoError(t, live.Delete(t.Context(), pod))
+			require.NoError(t, r.NonCacheReadClient.(client.Client).Delete(t.Context(), pod))
 			got = reconcileRegistration(t, r, attempt)
 			assert.Empty(t, got.Status.Pods, "the gone record is pruned and the new Pod is skipped")
 			assert.Equal(t, conditions, got.Status.Conditions)
 			assert.False(t, got.DeletionTimestamp.IsZero(), "cleanup requests deletion once all recorded Pods are gone")
-			if state != "Deleting" {
+			if !tc.deleting {
 				key := client.ObjectKeyFromObject(attempt)
 				_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 				require.NoError(t, err)
