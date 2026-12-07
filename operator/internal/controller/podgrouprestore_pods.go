@@ -131,8 +131,8 @@ func resolveRestoreSource(
 	if snapshot == nil || snapshot.Status.BoundGroupContentRef == nil {
 		return source, nil
 	}
-	content, err := readGroupContent(ctx, reader, snapshot)
-	if err != nil || content == nil {
+	content, err := resolveGroupContentName(ctx, reader, snapshot)
+	if err != nil || content == nil || !groupContentIsOurs(snapshot, content) {
 		return source, err
 	}
 	source.content = content

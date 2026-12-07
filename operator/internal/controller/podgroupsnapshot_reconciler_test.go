@@ -2150,10 +2150,10 @@ func TestPodGroupSnapshotReconciler_MapsContentToGroup(t *testing.T) {
 		PodGroup:       groupContentMembership(record, "a"),
 	}}
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(group)}}
-	assert.Equal(t, want, r.podSnapshotContentToPodGroupSnapshot(t.Context(), content))
+	assert.Equal(t, want, r.groupContentToPodGroupSnapshot(t.Context(), content))
 	assert.Equal(t, want, r.groupContentToPodGroupSnapshot(t.Context(), record))
 	content.Spec.PodGroup = nil
-	assert.Empty(t, r.podSnapshotContentToPodGroupSnapshot(t.Context(), content))
+	assert.Empty(t, r.groupContentToPodGroupSnapshot(t.Context(), content))
 }
 
 // pgObjects joins groups of objects, copying each, so that two fake clients

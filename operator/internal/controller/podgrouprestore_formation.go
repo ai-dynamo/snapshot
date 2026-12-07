@@ -59,17 +59,17 @@ func (r *PodGroupRestoreReconciler) evaluateFormation(
 // confirmRestoreFormation confirms the fixed membership from a single live
 // List. A new duplicate must block formation even when it has no saved entry.
 func (r *PodGroupRestoreReconciler) confirmRestoreFormation(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
-	snapshot *snapshotv1alpha1.PodGroupSnapshot, registered *restorePodsObservation,
-) ([]restorePodObservation, *podGroupCause, error) {
+	snapshot *snapshotv1alpha1.PodGroupSnapshot, registered restorePodsObservation,
+) (members, discovered []restorePodObservation, blocker *podGroupCause, err error) {
 	ref := snapshot.Status.BoundGroupContentRef
 	content := registered.source.content
 	if ref == nil || content == nil || ref.Name != content.Name || ref.UID != content.UID ||
 		!meta.IsStatusConditionTrue(snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
-		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot and its bound content"}, nil
+		return nil, nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot and its bound content"}, nil
 	}
 	listed, err := listRestoreCandidates(ctx, r.NonCacheReadClient, restore)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	byUID := make(map[types.UID]snapshotv1alpha1.PodGroupRestorePod, len(registered.pods))
 	for _, pod := range registered.pods {
@@ -99,12 +99,13 @@ func (r *PodGroupRestoreReconciler) confirmRestoreFormation(ctx context.Context,
 		entry.Claimed = uid == restore.UID
 		item := restorePodObservation{pod: pod, entry: entry, candidate: true}
 		live.pods = append(live.pods, item)
-		if !saved && len(registered.pods) < maxRestorePods {
-			registered.pods = append(registered.pods, item)
+		if !saved && len(registered.pods)+len(discovered) < maxRestorePods {
+			discovered = append(discovered, item)
 		}
 	}
 	// Placement depends on the agents on the confirmed member nodes.
-	return r.evaluateFormation(ctx, r.NonCacheReadClient, live)
+	members, blocker, err = r.evaluateFormation(ctx, r.NonCacheReadClient, live)
+	return members, discovered, blocker, err
 }
 
 // resolveFormationMembers returns claimed, validated Pods in the content's

@@ -94,15 +94,11 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		return ctrl.Result{}, err
 	}
 
-	admission, sources, admissionErr := r.resolveCheckpointAdmission(ctx, group, observed, recordAtName, now)
-	var progressErr error
-	if now.Before(observed.deadline) {
-		progressErr = errors.Join(r.confirmCheckpointCancellation(ctx, group, &observed),
-			r.confirmCheckpointMemberLosses(ctx, group, &observed))
-	} else {
-		progressErr = r.confirmCheckpointDeadline(ctx, group, &observed)
-	}
-	readErr := errors.Join(admissionErr, progressErr, r.confirmCheckpointContent(ctx, group, &observed, now))
+	admission, sources, admissionErr := r.admitCheckpoint(ctx, group, observed, recordAtName, now)
+	members, memberErr := r.confirmCheckpointMembers(ctx, group, observed, now)
+	observed.members = members
+	observed, contentErr := r.confirmCheckpointContent(ctx, group, observed, now)
+	readErr := errors.Join(admissionErr, memberErr, contentErr)
 	observed.incomplete = readErr != nil
 	contentStatus := derivePodGroupSnapshotContentStatus(observed, group.Status, now)
 	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, group.Status, admission, now)
@@ -235,103 +231,85 @@ func confirmCheckpointRestoreHold(ctx context.Context, reader client.Reader, gro
 	}), nil
 }
 
-// confirmCheckpointCancellation finds children created before deletion that
-// the cache may not have delivered. Only the persisted binding and source
-// pins can authorize adoption in this pass.
-func (r *PodGroupSnapshotReconciler) confirmCheckpointCancellation(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed *podGroupSnapshotObservation) error {
-	ref := group.Status.BoundGroupContentRef
-	if !observed.deleting || ref == nil ||
-		meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted) {
-		return nil
-	}
-	var errs []error
+// confirmCheckpointMembers confirms the member facts that could trigger
+// cancellation, loss, or deadline outcomes. Other observations stay cached.
+func (r *PodGroupSnapshotReconciler) confirmCheckpointMembers(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
+	observed podGroupSnapshotObservation, now time.Time,
+) ([]podGroupMemberObservation, error) {
+	members := slices.Clone(observed.members)
 	bindings, previous := checkpointMemberReferences(group, observed.groupContent)
-	for rank, member := range group.Spec.Members {
-		prior := previous[member.ID]
-		if prior == nil || prior.PodSnapshot != nil || isCheckpointPhaseFinal(prior.Phase) {
-			continue
-		}
-		snap, err := readCheckpointMemberSnapshot(ctx, r.NonCacheReadClient, group, &member)
-		if err != nil {
-			observed.members[rank].unconfirmed = true
-			errs = append(errs, err)
-			continue
-		}
-		facts := podGroupMemberObservation{occupied: snap}
-		if checkpointMemberMatches(group, &member, *ref, prior.SourcePod, snap) {
-			facts.podSnapshot = snap
-			facts.content, err = resolveCheckpointMemberContent(ctx, r.Client, snap, bindings[member.ID], member.ID)
-			facts.unconfirmed = err != nil
-			errs = append(errs, err)
-		}
-		observed.members[rank] = facts
-	}
-	return errors.Join(errs...)
-}
-
-// confirmCheckpointDeadline reads only unfinished members before a deadline
-// decision. The caller sampled the clock before these reads.
-func (r *PodGroupSnapshotReconciler) confirmCheckpointDeadline(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed *podGroupSnapshotObservation) error {
+	expired := !now.Before(observed.deadline)
+	uncommittedDeletion := observed.deleting && group.Status.BoundGroupContentRef != nil &&
+		!meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	var errs []error
-	bindings, previous := checkpointMemberReferences(group, observed.groupContent)
 	for rank, member := range group.Spec.Members {
 		prior := previous[member.ID]
 		if prior != nil && isCheckpointPhaseFinal(prior.Phase) {
 			continue
 		}
-		facts, err := resolveCheckpointMember(ctx, r.NonCacheReadClient, group, rank, observed.groupContent, bindings[member.ID], prior)
+		binding := bindings[member.ID]
+		var facts podGroupMemberObservation
+		var err error
+		switch {
+		case expired:
+			// Read unfinished outcomes at the deadline using the caller's
+			// read-start time so a concurrent report is not missed.
+			facts, err = resolveCheckpointMember(ctx, r.NonCacheReadClient, group, rank, observed.groupContent, binding, prior)
+		case members[rank].podSnapshotDeleted:
+			// A cached loss needs confirmation. Content is observed separately.
+			facts, err = resolveCheckpointMemberSnapshot(ctx, r.NonCacheReadClient, group, rank, observed.groupContent, prior)
+			if err == nil {
+				facts.content, err = resolveCheckpointMemberContent(ctx, r.Client, facts.podSnapshot, binding, member.ID)
+			}
+		case uncommittedDeletion && prior != nil && prior.PodSnapshot == nil:
+			facts, err = r.confirmCheckpointCancellation(ctx, group, &member, prior, binding)
+		default:
+			continue
+		}
 		if err != nil {
-			observed.members[rank].unconfirmed = true
+			members[rank].unconfirmed = true
 			errs = append(errs, err)
 			continue
 		}
-		observed.members[rank] = facts
+		members[rank] = facts
 	}
-	return errors.Join(errs...)
+	return members, errors.Join(errs...)
 }
 
-// confirmCheckpointMemberLosses checks an absent or replaced pinned PodSnapshot
-// before its member fails. The content remains a separate observation.
-func (r *PodGroupSnapshotReconciler) confirmCheckpointMemberLosses(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed *podGroupSnapshotObservation) error {
-	var errs []error
-	bindings, previous := checkpointMemberReferences(group, observed.groupContent)
-	for rank, facts := range observed.members {
-		if !facts.podSnapshotDeleted {
-			continue
-		}
-		id := group.Spec.Members[rank].ID
-		resolved, err := resolveCheckpointMemberSnapshot(ctx, r.NonCacheReadClient, group, rank, observed.groupContent, previous[id])
-		if err != nil {
-			observed.members[rank].unconfirmed = true
-			errs = append(errs, err)
-			continue
-		}
-		resolved.content, err = resolveCheckpointMemberContent(ctx, r.Client, resolved.podSnapshot, bindings[id], id)
-		if err != nil {
-			observed.members[rank].unconfirmed = true
-			errs = append(errs, err)
-			continue
-		}
-		observed.members[rank] = resolved
+// confirmCheckpointCancellation finds a child created before deletion that
+// the cache has not delivered. Only durable pins can authorize its adoption.
+func (r *PodGroupSnapshotReconciler) confirmCheckpointCancellation(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
+	member *snapshotv1alpha1.PodGroupSnapshotMember, prior *snapshotv1alpha1.PodGroupSnapshotMemberStatus, binding snapshotv1alpha1.ObjectIdentity,
+) (podGroupMemberObservation, error) {
+	snap, err := readCheckpointMemberSnapshot(ctx, r.NonCacheReadClient, group, member)
+	facts := podGroupMemberObservation{occupied: snap}
+	if ref := group.Status.BoundGroupContentRef; err == nil && ref != nil &&
+		checkpointMemberMatches(group, member, *ref, prior.SourcePod, snap) {
+		facts.podSnapshot = snap
+		facts.content, err = resolveCheckpointMemberContent(ctx, r.Client, snap, binding, member.ID)
 	}
-	return errors.Join(errs...)
+	return facts, err
 }
 
 // confirmCheckpointContent backs write-once member bindings and changes to
 // published readiness with the specific current contents that decide them.
-func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed *podGroupSnapshotObservation, now time.Time) error {
+func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed podGroupSnapshotObservation, now time.Time) (podGroupSnapshotObservation, error) {
+	if group.Status.BoundGroupContentRef == nil {
+		return observed, nil
+	}
+	observed.members = slices.Clone(observed.members)
 	var errs []error
 	groupReady := meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	// The request and record use separate watches. A Ready request may
 	// outpace the record cache, including the record's write-once bindings.
-	if groupReady && group.Status.BoundGroupContentRef != nil && !checkpointRecordReady(observed.groupContent) {
-		record, err := readGroupContent(ctx, r.NonCacheReadClient, group)
+	if groupReady && !checkpointRecordReady(observed.groupContent) {
+		record, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
 		observed.groupContent = record
 		if err != nil {
-			return err
+			return observed, err
 		}
 		if record == nil {
-			return nil
+			return observed, nil
 		}
 		bindings := podGroupContentBindings(record.Status.Members)
 		for rank, member := range group.Spec.Members {
@@ -344,9 +322,9 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 			observed.members[rank].content = content
 		}
 	}
-	next := derivePodGroupSnapshotContentStatus(*observed, group.Status, now)
+	next := derivePodGroupSnapshotContentStatus(observed, group.Status, now)
 	if next == nil {
-		return nil
+		return observed, nil
 	}
 	previous := observed.groupContent.Status
 	nextReady := meta.IsStatusConditionTrue(next.Conditions, snapshotv1alpha1.PodGroupConditionReady)
@@ -375,7 +353,7 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 		}
 		facts.content = content
 	}
-	return errors.Join(errs...)
+	return observed, errors.Join(errs...)
 }
 
 // checkpointRecordReady reports whether the bound record published Ready.
@@ -686,8 +664,8 @@ func groupContentIsOurs(group *snapshotv1alpha1.PodGroupSnapshot, record *snapsh
 	return groupContentMatches(group, record)
 }
 
-// readGroupContent selects only the record that belongs to the request.
-func readGroupContent(
+// confirmCheckpointRecord selects only the record that belongs to the request.
+func confirmCheckpointRecord(
 	ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot,
 ) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
 	record, err := resolveGroupContentName(ctx, reader, group)
@@ -749,7 +727,7 @@ func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, gro
 		record = &snapshotv1alpha1.PodGroupSnapshotContent{ObjectMeta: metav1.ObjectMeta{Name: ref.Name, UID: ref.UID}}
 	} else {
 		var err error
-		record, err = readGroupContent(ctx, r.NonCacheReadClient, group)
+		record, err = confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
 		if err != nil || record == nil {
 			return err
 		}
@@ -769,7 +747,7 @@ func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, gro
 // confirmCheckpointRecordGone distinguishes a replacement from a retryable
 // conflict while deleting the bound record.
 func confirmCheckpointRecordGone(ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot) (bool, error) {
-	record, err := readGroupContent(ctx, reader, group)
+	record, err := confirmCheckpointRecord(ctx, reader, group)
 	return record == nil, err
 }
 
@@ -828,7 +806,7 @@ func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}), builder.WithPredicates(podGroupAgentEvents(r.AgentNamespace, r.AgentSelector))).
 		Watches(
 			&snapshotv1alpha1.PodSnapshotContent{},
-			handler.EnqueueRequestsFromMapFunc(r.podSnapshotContentToPodGroupSnapshot),
+			handler.EnqueueRequestsFromMapFunc(r.groupContentToPodGroupSnapshot),
 		).
 		Watches(
 			&snapshotv1alpha1.PodGroupSnapshotContent{},
@@ -865,18 +843,6 @@ func podGroupRestoreToPodGroupSnapshot(_ context.Context, obj client.Object) []r
 	}}}
 }
 
-// podSnapshotContentToPodGroupSnapshot follows the member content's group
-// reference to the request that tracks its progress.
-func (r *PodGroupSnapshotReconciler) podSnapshotContentToPodGroupSnapshot(
-	ctx context.Context, obj client.Object,
-) []reconcile.Request {
-	content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-	if !ok || content.Spec.PodGroup == nil {
-		return nil
-	}
-	return r.groupsBoundToContent(ctx, content.Spec.PodGroup.Name)
-}
-
 // memberToPodGroupSnapshot wakes the request when a member name is occupied or freed.
 func memberToPodGroupSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
 	name := obj.GetName()
@@ -893,53 +859,35 @@ func memberToPodGroupSnapshot(_ context.Context, obj client.Object) []reconcile.
 func (r *PodGroupSnapshotReconciler) sourcePodToPodGroupSnapshots(
 	ctx context.Context, obj client.Object,
 ) []reconcile.Request {
-	groups := listPodGroupSnapshots(ctx, r.Client, client.InNamespace(obj.GetNamespace()),
+	return listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupSnapshotList{}, client.InNamespace(obj.GetNamespace()),
 		client.MatchingFields{podGroupSnapshotSourceField: obj.GetName()})
-	var requests []reconcile.Request
-	for i := range groups {
-		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&groups[i])})
-	}
-	return requests
 }
 
 // groupContentToPodGroupSnapshot wakes bound requests and the request that
 // can adopt a record at the name derived from its UID.
-func (r *PodGroupSnapshotReconciler) groupContentToPodGroupSnapshot(
-	ctx context.Context, obj client.Object,
-) []reconcile.Request {
-	requests := r.groupsBoundToContent(ctx, obj.GetName())
-	uid, derived := strings.CutPrefix(obj.GetName(), "podgroupsnapshotcontent-")
-	if !derived || uid == "" {
-		return requests
-	}
-	groups := listPodGroupSnapshots(ctx, r.Client, client.MatchingFields{podGroupSnapshotUIDField: uid})
-	for i := range groups {
-		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&groups[i])}
-		if !slices.Contains(requests, req) {
-			requests = append(requests, req)
+func (r *PodGroupSnapshotReconciler) groupContentToPodGroupSnapshot(ctx context.Context, obj client.Object) []reconcile.Request {
+	switch content := obj.(type) {
+	case *snapshotv1alpha1.PodSnapshotContent:
+		if content.Spec.PodGroup == nil {
+			return nil
 		}
+		return r.groupsBoundToContent(ctx, content.Spec.PodGroup.Name)
+	case *snapshotv1alpha1.PodGroupSnapshotContent:
+		requests := r.groupsBoundToContent(ctx, content.Name)
+		uid, derived := strings.CutPrefix(content.Name, "podgroupsnapshotcontent-")
+		if !derived || uid == "" {
+			return requests
+		}
+		return appendDistinctRequests(requests, listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupSnapshotList{},
+			client.MatchingFields{podGroupSnapshotUIDField: uid})...)
+	default:
+		return nil
 	}
-	return requests
 }
 
 // groupsBoundToContent searches across namespaces for the cluster-scoped record.
 func (r *PodGroupSnapshotReconciler) groupsBoundToContent(ctx context.Context, name string) []reconcile.Request {
-	groups := listPodGroupSnapshots(ctx, r.Client, client.MatchingFields{podGroupBoundContentField: name})
-	var requests []reconcile.Request
-	for i := range groups {
-		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&groups[i])})
-	}
-	return requests
-}
-
-// listPodGroupSnapshots reads the indexed requests for a watch event.
-func listPodGroupSnapshots(ctx context.Context, reader client.Reader, options ...client.ListOption) []snapshotv1alpha1.PodGroupSnapshot {
-	var groups snapshotv1alpha1.PodGroupSnapshotList
-	if err := reader.List(ctx, &groups, options...); err != nil {
-		log.FromContext(ctx).Error(err, "List PodGroupSnapshots for a dependency")
-		return nil
-	}
-	return groups.Items
+	return listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupSnapshotList{}, client.MatchingFields{podGroupBoundContentField: name})
 }
 
 // isPodGroupSnapshotOwner reports whether an owner reference names a

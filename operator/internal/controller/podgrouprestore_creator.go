@@ -21,7 +21,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
-	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -196,15 +195,6 @@ func (r *PodGroupRestoreCreator) restoreToPods(ctx context.Context, obj client.O
 
 // podsRestoringSnapshot uses the cache index to look up Pods in a snapshot's namespace.
 func (r *PodGroupRestoreCreator) podsRestoringSnapshot(ctx context.Context, key client.ObjectKey) []reconcile.Request {
-	var pods corev1.PodList
-	if err := r.List(ctx, &pods, client.InNamespace(key.Namespace),
-		client.MatchingFields{podGroupRestoreSourceField: key.Name}); err != nil {
-		log.FromContext(ctx).Error(err, "List restore Pods for PodGroupSnapshot", "snapshot", key)
-		return nil
-	}
-	requests := make([]reconcile.Request, 0, len(pods.Items))
-	for i := range pods.Items {
-		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&pods.Items[i])})
-	}
-	return requests
+	return listRequests(ctx, r.Client, &corev1.PodList{}, client.InNamespace(key.Namespace),
+		client.MatchingFields{podGroupRestoreSourceField: key.Name})
 }

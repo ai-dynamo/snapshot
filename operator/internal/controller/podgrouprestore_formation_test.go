@@ -687,8 +687,15 @@ func TestRestoreFormationConfirmsLiveState(t *testing.T) {
 				requireFormationReason(t, got, tc.blocker, tc.message)
 				assert.Nil(t, got.Status.FormedTime)
 			case tc.changeCache != nil:
-				require.NotNil(t, got.Status.FormedTime)
+				assert.Nil(t, got.Status.FormedTime)
+				requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for")
 				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+
+				t.Log("Deliver the snapshot watch before forming")
+				watchSnapshot := live.snapshot.DeepCopy()
+				watchSnapshot.ResourceVersion = ""
+				require.NoError(t, r.Create(t.Context(), watchSnapshot))
+				require.NotNil(t, reconcileRegistration(t, r, cached.attempt).Status.FormedTime)
 			default:
 				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonCancelled, "PodGroupSnapshot \"group\"")
 			}
@@ -727,4 +734,50 @@ func TestRestoreFormationSnapshotWatch(t *testing.T) {
 	r, _ := registrationReconciler(append(objects, old)...)
 	assert.Equal(t, []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(restore)}},
 		r.snapshotToGroupRestores(t.Context(), snapshot))
+}
+
+func TestRestoreFormationConfirmsCacheMissAtTimeout(t *testing.T) {
+	readErr := errors.New("snapshot read unavailable")
+	for _, tc := range []struct {
+		name, reason string
+		missing      bool
+		err          error
+	}{
+		{name: "active snapshot", reason: snapshotv1alpha1.PodGroupReasonFormationTimeout},
+		{name: "gone snapshot", reason: snapshotv1alpha1.PodGroupReasonCancelled, missing: true},
+		{name: "read fails", err: readErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cached := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			live := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			cached.attempt.Status.FormationStartTime = ptr.To(metav1.NewTime(time.Now().Add(-time.Hour)))
+			cached.snapshot = nil
+			if tc.missing {
+				live.snapshot = nil
+			}
+			r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
+			if tc.err != nil {
+				r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+							return tc.err
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				})
+			}
+
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			key := client.ObjectKeyFromObject(cached.attempt)
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, tc.err)
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.Nil(t, got.Status.FormedTime)
+			if tc.reason == "" {
+				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+			} else {
+				requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, tc.reason)
+			}
+		})
+	}
 }

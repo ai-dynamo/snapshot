@@ -156,8 +156,13 @@ func podGroupAgentEvents(namespace string, selector labels.Selector) predicate.P
 
 // podGroupsWaitingForAgents finds groups blocked by their node agents.
 func podGroupsWaitingForAgents(ctx context.Context, reader client.Reader, list client.ObjectList) []reconcile.Request {
-	if err := reader.List(ctx, list, client.MatchingFields{podGroupAgentWaitField: "true"}); err != nil {
-		log.FromContext(ctx).Error(err, "List pod groups waiting for agents")
+	return listRequests(ctx, reader, list, client.MatchingFields{podGroupAgentWaitField: "true"})
+}
+
+// listRequests maps an indexed cache list to reconcile keys.
+func listRequests(ctx context.Context, reader client.Reader, list client.ObjectList, opts ...client.ListOption) []reconcile.Request {
+	if err := reader.List(ctx, list, opts...); err != nil {
+		log.FromContext(ctx).Error(err, "List watch dependents", "kind", fmt.Sprintf("%T", list))
 		return nil
 	}
 	var requests []reconcile.Request
@@ -165,8 +170,17 @@ func podGroupsWaitingForAgents(ctx context.Context, reader client.Reader, list c
 		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj.(client.Object))})
 		return nil
 	}); err != nil {
-		log.FromContext(ctx).Error(err, "Read pod groups waiting for agents")
+		log.FromContext(ctx).Error(err, "Read watch dependents", "kind", fmt.Sprintf("%T", list))
 		return nil
+	}
+	return requests
+}
+
+func appendDistinctRequests(requests []reconcile.Request, extra ...reconcile.Request) []reconcile.Request {
+	for _, req := range extra {
+		if !slices.Contains(requests, req) {
+			requests = append(requests, req)
+		}
 	}
 	return requests
 }

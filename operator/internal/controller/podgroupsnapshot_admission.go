@@ -22,9 +22,9 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// resolveCheckpointAdmission uses the member names already read. A source
+// admitCheckpoint uses the member names already read. A source
 // refusal or a first binding requires the current source identities.
-func (r *PodGroupSnapshotReconciler) resolveCheckpointAdmission(
+func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, observed podGroupSnapshotObservation,
 	recordAtName *snapshotv1alpha1.PodGroupSnapshotContent, now time.Time,
 ) (podGroupAdmission, []*snapshotv1alpha1.PodGroupMemberSourcePod, error) {
@@ -79,12 +79,11 @@ func (r *PodGroupSnapshotReconciler) resolveCheckpointAdmission(
 		return refusal, nil, err
 	}
 
-	// Refuse invalid sources before reporting ordinary scheduling or agent waits.
+	// Resolve refusal before ordinary scheduling and agent waits.
 	admission, sources, err := resolveCheckpointSources(ctx, r.Client, group)
-	confirmed := false
+	var liveSources []*snapshotv1alpha1.PodGroupMemberSourcePod
 	if err == nil && admission.state == podGroupAdmissionRefused {
-		admission, sources, err = confirmCheckpointSources(ctx, r.NonCacheReadClient, group)
-		confirmed = true
+		admission, liveSources, err = confirmCheckpointSources(ctx, r.NonCacheReadClient, group)
 	}
 	if err != nil || admission.state == podGroupAdmissionRefused {
 		return admission, nil, err
@@ -95,32 +94,20 @@ func (r *PodGroupSnapshotReconciler) resolveCheckpointAdmission(
 	if admission.state == podGroupAdmissionWaiting {
 		return admission, nil, nil
 	}
-	if wait, err := r.checkCheckpointAgents(ctx, sources); err != nil || wait != nil {
-		if wait != nil {
-			return *wait, nil, err
+	if liveSources == nil {
+		if wait, err := r.resolveCheckpointAgents(ctx, sources); err != nil || wait.state == podGroupAdmissionWaiting {
+			return wait, nil, err
 		}
-		return podGroupAdmission{}, nil, err
-	}
-	if !confirmed {
-		cachedSources := sources
-		admission, sources, err = confirmCheckpointSources(ctx, r.NonCacheReadClient, group)
+		admission, liveSources, err = confirmCheckpointSources(ctx, r.NonCacheReadClient, group)
 		if err != nil || admission.state != podGroupAdmissionPassed {
 			return admission, nil, err
 		}
-		// Source Pods without a named UID can have changed nodes while the
-		// cache lagged. Admission uses cached agents on the confirmed nodes.
-		if !slices.EqualFunc(cachedSources, sources, func(a, b *snapshotv1alpha1.PodGroupMemberSourcePod) bool {
-			return a.NodeName == b.NodeName
-		}) {
-			if wait, err := r.checkCheckpointAgents(ctx, sources); err != nil || wait != nil {
-				if wait != nil {
-					return *wait, nil, err
-				}
-				return podGroupAdmission{}, nil, err
-			}
-		}
 	}
-	return admission, sources, nil
+	// A source with no specified UID may have moved while the cache lagged.
+	if wait, err := r.resolveCheckpointAgents(ctx, liveSources); err != nil || wait.state == podGroupAdmissionWaiting {
+		return wait, nil, err
+	}
+	return admission, liveSources, nil
 }
 
 // confirmCheckpointRecordConflict confirms a cached foreign occupant before refusal.
@@ -185,12 +172,16 @@ func resolveCheckpointSources(ctx context.Context, reader client.Reader, group *
 	return podGroupAdmission{state: podGroupAdmissionPassed}, sources, nil
 }
 
-func (r *PodGroupSnapshotReconciler) checkCheckpointAgents(ctx context.Context, sources []*snapshotv1alpha1.PodGroupMemberSourcePod) (*podGroupAdmission, error) {
+func (r *PodGroupSnapshotReconciler) resolveCheckpointAgents(ctx context.Context, sources []*snapshotv1alpha1.PodGroupMemberSourcePod) (podGroupAdmission, error) {
 	nodes := make(map[string]struct{}, len(sources))
 	for _, source := range sources {
 		nodes[source.NodeName] = struct{}{}
 	}
-	return waitForPodGroupAgents(ctx, r.Client, r.AgentNamespace, r.AgentSelector, nodes)
+	wait, err := waitForPodGroupAgents(ctx, r.Client, r.AgentNamespace, r.AgentSelector, nodes)
+	if wait == nil {
+		return podGroupAdmission{}, err
+	}
+	return *wait, err
 }
 
 // sourcePodEnded returns why pod can never be checkpointed: it has finished,
