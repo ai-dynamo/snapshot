@@ -215,6 +215,29 @@ kubectl logs $agent -n <snapshot-ns> -c pagebroker
 The agent bind-mounts the staged or directly mapped checkpoint into the
 placeholder for nsrestore to read. Causes are the same as for the bundle mount.
 
+### forwarding the Pod IP at capture to the IP now
+
+The restored processes still hold the IP that this Pod had at capture, for
+example in NCCL's bootstrap addresses. Before CRIU runs, the agent attaches two
+eBPF programs to the restore container's cgroup. They rewrite the address of
+each `bind()` and `connect()` of the restored processes from the IP at capture
+to the Pod's IP now, and keep the port. The programs stay until the cgroup is
+removed. An IPv6 Pod IP is not forwarded, and the agent logs `Not forwarding
+the Pod IP at capture, which is not IPv4`. A restore whose processes are not in
+the container's cgroup gets no forward, and the agent logs `Not forwarding the
+Pod IP at capture to the IP now` with the reason: the node does not use cgroup
+v2, or the capture used `manageCgroupsMode: ignore`. The same message without a
+reason means that the checkpoint manifest has no Pod IP.
+
+**Likely causes:**
+
+- The agent could not load the programs or attach them to the restore container's cgroup. The agent needs `CAP_BPF` and `CAP_NET_ADMIN`
+- The Pod IP in the checkpoint manifest is not a valid IP address
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i forward
+```
+
 ### keeping the connections to the pod group's other members
 
 A member of a pod group keeps its TCP connections to the other members. Before

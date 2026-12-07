@@ -11,7 +11,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -252,12 +254,13 @@ func TestCleanupRestoreMountsRetainsLibrariesOnlyAfterSuccess(t *testing.T) {
 	}
 }
 
-// TestMain reports the restore proxy as every container's PID 1, and drops
-// the restore environment: the fake runtimes return PIDs that do not exist on
-// the test machine.
+// TestMain reports the restore proxy as every container's PID 1, drops the
+// restore environment and installs no IP forward: the fake runtimes return
+// PIDs that do not exist on the test machine.
 func TestMain(m *testing.M) {
 	readInitCmdline = func(int) (string, error) { return podcontract.RestoreProxyPath, nil }
 	writeRestoreEnvironmentFunc = func(int, *specs.Process) error { return nil }
+	installForwardFunc = func(string, map[netip.Addr]netip.Addr) ([]netip.Addr, error) { return nil, nil }
 	os.Exit(m.Run())
 }
 
@@ -2427,5 +2430,51 @@ func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 	}
 	if mounts.staged != "/pagebroker/staging/restore/test" || mounts.artifact != "" {
 		t.Fatalf("bound restore must mount via MountPageBroker, not MountArtifact: %+v", mounts)
+	}
+}
+
+// stubInstallForward replaces the install of a forward with one that records
+// where it was installed and what it forwards.
+func stubInstallForward(t *testing.T) (cgroupPath *string, forwarded *map[netip.Addr]netip.Addr) {
+	t.Helper()
+	original := installForwardFunc
+	t.Cleanup(func() { installForwardFunc = original })
+	cgroupPath, forwarded = new(string), new(map[netip.Addr]netip.Addr)
+	installForwardFunc = func(path string, ipMap map[netip.Addr]netip.Addr) ([]netip.Addr, error) {
+		*cgroupPath, *forwarded = path, ipMap
+		return nil, nil
+	}
+	return cgroupPath, forwarded
+}
+
+func TestForwardPodIPForwardsTheSourcePodsIPOnThePlaceholdersCgroup(t *testing.T) {
+	const cgroupRoot = "/kubepods.slice/kubepods-pod0f2c.slice/cri-containerd-5256.scope"
+	for _, tc := range []struct {
+		name, sourcePodIP, cgroupRoot, mode string
+		wantPath                            string
+		want                                map[netip.Addr]netip.Addr
+	}{
+		{
+			name: "a restore into the placeholder's cgroup", sourcePodIP: "10.0.0.1", cgroupRoot: cgroupRoot, mode: "soft",
+			wantPath: "/sys/fs/cgroup" + cgroupRoot,
+			want:     map[netip.Addr]netip.Addr{netip.MustParseAddr("10.0.0.1"): netip.MustParseAddr("10.0.1.1")},
+		},
+		{name: "a capture that leaves the restored processes in the agent's cgroup", sourcePodIP: "10.0.0.1", cgroupRoot: cgroupRoot, mode: "ignore"},
+		{name: "a placeholder whose cgroup is not known", sourcePodIP: "10.0.0.1", mode: "soft"},
+		{name: "a capture that recorded no Pod IP", cgroupRoot: cgroupRoot, mode: "soft"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cgroupPath, forwarded := stubInstallForward(t)
+			manifest := &types.CheckpointManifest{}
+			manifest.K8s.PodIP = tc.sourcePodIP
+			manifest.CRIUDump.CRIU.ManageCgroupsMode = tc.mode
+
+			if err := forwardPodIP(testr.New(t), manifest, "10.0.1.1", tc.cgroupRoot); err != nil {
+				t.Fatal(err)
+			}
+			if *cgroupPath != tc.wantPath || !maps.Equal(*forwarded, tc.want) {
+				t.Errorf("forwarded %v on %q, want %v on %q", *forwarded, *cgroupPath, tc.want, tc.wantPath)
+			}
+		})
 	}
 }

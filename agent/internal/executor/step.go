@@ -25,6 +25,7 @@ const (
 	StepMountCuInterpose      Step = "mounting cuinterpose into placeholder"
 	StepPrepareRestore        Step = "preparing PageBroker restore"
 	StepMountRestoreSource    Step = "mounting PageBroker restore source"
+	StepForwardPodIP          Step = "forwarding the Pod IP at capture to the IP now"
 	StepRunNSRestore          Step = "running nsrestore"
 	StepCheckStagedCheckpoint Step = "checking the staged checkpoint"
 	StepPrepareCRIURestore    Step = "preparing CRIU restore"

@@ -6,7 +6,8 @@ include $(REPO_HACK_DIR)/tools.mk
 
 .DEFAULT_GOAL := build
 
-.PHONY: build go-build cuinterpose-build cuinterpose-test cuda-checkpoint-helper test test-go test-pagebroker tidy lint fmt pagebroker-generate pagebroker-check-generated
+.PHONY: build go-build cuinterpose-build cuinterpose-test cuda-checkpoint-helper test test-go test-pagebroker tidy lint fmt pagebroker-generate pagebroker-check-generated \
+        bpf-generate bpf-check-generated
 
 PROTOC_GEN_GO := $(TOOLS_BIN_DIR)/protoc-gen-go
 CUDA_ROOT ?= /usr/local/cuda
@@ -54,6 +55,19 @@ pagebroker-generate: protoc $(PROTOC_GEN_GO)
 
 pagebroker-check-generated: pagebroker-generate
 	git diff --exit-code -- internal/pagebroker/pagebroker.pb.go
+
+# The BPF objects of internal/cgroupforward and their Go bindings are committed,
+# so that a Go build needs neither clang nor Docker. This compiles them again,
+# in the bpf-generate stage of the Dockerfile, and always on one platform, so
+# that an object does not depend on the machine that generates it.
+BPF_GENERATED := internal/cgroupforward/forward_bpfel.go internal/cgroupforward/forward_bpfel.o
+
+bpf-generate:
+	docker buildx build --platform linux/amd64 --target bpf-export \
+		--build-context api=../api --output type=local,dest=. .
+
+bpf-check-generated: bpf-generate
+	git diff --exit-code -- $(BPF_GENERATED)
 
 
 $(PROTOC_GEN_GO): go.mod

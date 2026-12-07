@@ -653,7 +653,9 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	if err := w.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
 		return nil, err
 	}
-	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
+	// Every restore forwards the Pod's IP at capture to this one: see
+	// cgroupforward.
+	if pod.Status.PodIP == "" {
 		return nil, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s/%s to receive an IP address", pod.Namespace, pod.Name))
 	}
 	// The post-restore action is checked against the Pod spec here, so an

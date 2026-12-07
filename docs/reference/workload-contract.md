@@ -317,6 +317,13 @@ custom image still has to meet these:
 - **All device mappings must be restorable.** Turn off transports CRIU cannot
   restore, for example TensorRT-LLM's `TLLM_NCCL_SYMMETRIC_ZERO_COPY=0` and
   `UCX_TLS=tcp,self`.
+- **The old Pod IP keeps working inside the restored Pod.** A restore moves the
+  workload to a Pod with a new IP. Libraries keep the IP they saw before the
+  checkpoint, such as NCCL's bootstrap address. The agent rewrites each bind
+  and connect of the restored processes from the Pod's IP at capture to its IP
+  now. Nothing outside the restored Pod is rewritten, so services must find the
+  workload by name or by the Pod IP it has now. The rewrite covers IPv4 Pod
+  IPs, and needs cgroup v2 nodes and a `manageCgroupsMode` other than `ignore`.
 - **`spawn`, not `fork`.** Multiprocess engines start workers with `spawn` (for
   example `VLLM_WORKER_MULTIPROC_METHOD=spawn`). This is a CUDA limitation:
   forking a process that already holds a CUDA context produces a child with an

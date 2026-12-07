@@ -98,6 +98,24 @@ FROM go-base AS tester
 RUN CGO_ENABLED=0 go test ./... -v
 
 # =============================================================================
+# Stage: bpf generate - Compile the BPF programs of internal/cgroupforward
+# =============================================================================
+# `make bpf-generate` copies this stage's output into the source tree, where
+# the BPF objects and their Go bindings are committed, so that no Go build
+# needs clang. clang and the libbpf headers are those of the Go image's Debian
+# release.
+FROM go-base AS bpf-generate
+
+RUN apt-get update && apt-get install -y --no-install-recommends clang llvm libbpf-dev \
+    && rm -rf /var/lib/apt/lists/*
+# Debian keeps the kernel's asm headers in a directory per architecture, which
+# clang does not search when it compiles for BPF.
+RUN BPF2GO_CFLAGS="-I/usr/include/$(uname -m)-linux-gnu" go generate ./internal/cgroupforward
+
+FROM scratch AS bpf-export
+COPY --from=bpf-generate /workspace/internal/cgroupforward/forward_bpfel.go /workspace/internal/cgroupforward/forward_bpfel.o /internal/cgroupforward/
+
+# =============================================================================
 # Stage: Builder - Build Go binaries
 # =============================================================================
 FROM go-base AS builder

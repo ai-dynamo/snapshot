@@ -271,6 +271,7 @@ func restorePod(annotations map[string]string) *corev1.Pod {
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,
+			PodIP: "10.0.0.20",
 			Conditions: []corev1.PodCondition{{
 				Type:   corev1.PodReady,
 				Status: corev1.ConditionFalse,
@@ -1049,11 +1050,11 @@ func TestDeletingContentDependencyFailsRestoreBeforeLaunch(t *testing.T) {
 	assert.Contains(t, payload, "PodSnapshotContent "+content.Name+" is deleting")
 }
 
-func TestPreflightRestoreWaitsForPodIPBeforeTCPRestore(t *testing.T) {
+func TestPreflightRestoreWaitsForPodIP(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	pod.Status.PodIP = ""
 	snapshot, content := readySnapshotObjects()
 	w := makeTestController(t, pod, snapshot, content)
-	w.config.CRIU.TcpEstablished = true
 	path, pathErr := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
 	require.NoError(t, pathErr)
 	require.NoError(t, os.MkdirAll(path, 0o700))

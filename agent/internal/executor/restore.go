@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cgroupforward"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
@@ -49,6 +51,10 @@ var writeRestoreEnvironmentFunc = snapshotruntime.WriteRestoreEnvironment
 // hostProcPath is overridden in tests: GPU listing reads the host's driver
 // procfs, which only exists on a real node.
 var hostProcPath = snapshotruntime.HostProcPath
+
+// installForwardFunc is overridden in tests: cgroupforward.Install attaches
+// programs to a container's cgroup, which takes the agent's capabilities.
+var installForwardFunc = cgroupforward.Install
 
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
@@ -351,6 +357,9 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		point:  sourceMount,
 	})
 
+	if err := forwardPodIP(log, manifest, req.TargetPodIP, snap.CgroupRoot); err != nil {
+		return RestoreResult{}, failStep(StepForwardPodIP, err)
+	}
 	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
 	if err != nil {
 		if usePageBrokerGPU {
@@ -443,6 +452,59 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	)
 
 	return RestoreResult{PlaceholderHostPID: snap.PlaceholderPID, RestoredPID: result.RestoredPID}, nil
+}
+
+// forwardPodIP forwards the binds and connects of the restored processes from
+// this Pod's IP at capture to its IP now, targetPodIP. The processes keep the
+// IP at capture in their memory, where CRIU's INET remap does not reach. The
+// forward is on the placeholder's cgroup, at cgroupRoot, and a restore whose
+// processes CRIU does not put in that cgroup gets none.
+func forwardPodIP(log logr.Logger, manifest *types.CheckpointManifest, targetPodIP, cgroupRoot string) error {
+	sourcePodIP := strings.TrimSpace(manifest.K8s.PodIP)
+	targetPodIP = strings.TrimSpace(targetPodIP)
+	if sourcePodIP == "" || targetPodIP == "" {
+		log.Info("Not forwarding the Pod IP at capture to the IP now",
+			"source_pod_ip_present", sourcePodIP != "",
+			"target_pod_ip_present", targetPodIP != "",
+		)
+		return nil
+	}
+	sourceAddr, err := netip.ParseAddr(sourcePodIP)
+	if err != nil {
+		return fmt.Errorf("invalid source pod IP %q in checkpoint manifest: %w", sourcePodIP, err)
+	}
+	targetAddr, err := netip.ParseAddr(targetPodIP)
+	if err != nil {
+		return fmt.Errorf("invalid target pod IP %q: %w", targetPodIP, err)
+	}
+	cgroupPath, err := restoredCgroup(manifest, cgroupRoot)
+	if err != nil {
+		log.Info("Not forwarding the Pod IP at capture to the IP now", "reason", err.Error())
+		return nil
+	}
+	left, err := installForwardFunc(cgroupPath, map[netip.Addr]netip.Addr{sourceAddr: targetAddr})
+	if err != nil {
+		return err
+	}
+	if len(left) > 0 {
+		log.Info("Not forwarding the Pod IP at capture, which is not IPv4", "source_pod_ip", sourceAddr, "target_pod_ip", targetAddr)
+	}
+	return nil
+}
+
+// restoredCgroup returns the directory of the cgroup into which CRIU puts the
+// processes of a restore from manifest, and with them their sockets: the one
+// at cgroupRoot, the placeholder's, in every manageCgroupsMode but ignore. The
+// agent attaches the programs that act on the restored sockets to it.
+func restoredCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, error) {
+	if cgroupRoot == "" {
+		return "", errors.New("the cgroup of the restore Pod's container is not known: check that the node uses cgroup v2")
+	}
+	if mode := manifest.CRIUDump.CRIU.ManageCgroupsMode; !criu.RestoresIntoCgroupRoot(mode) {
+		return "", fmt.Errorf("the capture's manageCgroupsMode %q leaves the restored processes out of the "+
+			"container's cgroup: capture with manageCgroupsMode soft", mode)
+	}
+	return filepath.Join(snapshotruntime.HostCgroupPath, cgroupRoot), nil
 }
 
 // prepareRestoreSource starts the PageBroker transaction that stages (or, for legacy
