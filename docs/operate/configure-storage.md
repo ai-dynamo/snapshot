@@ -771,8 +771,8 @@ and one location has one `Ready` store.
   ```
 
   The endpoint, region, bucket and prefix must equal the `storage.s3` values.
-  Write the prefix without a leading or trailing `/`, and leave `prefix` out
-  when `storage.s3.prefix` is empty. Give the store the credentials Secret, CA
+  Write the prefix in its cleaned form: no leading or trailing `/`, no `//`,
+  and no `.` segment. Leave `prefix` out when `storage.s3.prefix` is empty. Give the store the credentials Secret, CA
   bundle, addressing and `allowHTTP` of `storage.s3` too.
 
 - **Another name at the same location:** delete the snapshots that use the old
