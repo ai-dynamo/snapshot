@@ -791,22 +791,23 @@ node-level signal only. It does not show that staging uses huge pages.
 > kernel documents `force` as an option for testing. Set it only on nodes where
 > you have tested those workloads with it.
 
-Each staged file uses at least one huge page, and its last page can be partly
-empty. The huge page size is the node's PMD size, shown in
-`/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`. It is 2 MiB on x86-64
+A staged file can use up to one huge page more than its size, because its last
+huge page can be partly empty. The huge page size is the node's PMD size, shown
+in `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`. It is 2 MiB on x86-64
 and on arm64 with 4 KiB base pages, and 512 MiB on arm64 with 64 KiB base
 pages. PageBroker admits a restore by the sum of its file sizes, not by the
 pages they use. All transfers in flight share one `stagingBytes` budget. When
 `stagingBytes` is omitted, it is the rendered `sizeLimit`, capped at 1 TiB, as
 [S3 Transfer Limits](../reference/helm-values.md#s3-transfer-limits)
 describes. Raising `sizeLimit` alone then raises the budget by the same amount
-and leaves no room for the empty page space. Set
-`pageBroker.s3.limits.stagingBytes` to the budget you need, at most 1 TiB.
-Then set `sizeLimit` above it by up to one huge page for each file of all the
-transfers that can be staged at the same time. Checkpoints also write to the
-staging volume, and `stagingBytes` does not count their data until they are
-published, so leave room in `sizeLimit` for checkpoints that can run during a
-restore. The chart can lower `sizeLimit`, as
+and leaves no room for the empty page space. Checkpoints also write to the
+staging volume. `stagingBytes` does not count their data until they publish,
+and then a checkpoint fails with `INSUFFICIENT_STORAGE` if its size does not
+fit in the budget left by the other transfers in progress. Set
+`pageBroker.s3.limits.stagingBytes` to cover the restores and checkpoints that
+can run at the same time, at most 1 TiB in total. Then set `sizeLimit` above it
+by up to one huge page for each file of those transfers. The chart can lower
+`sizeLimit`, as
 [How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so compare the
 rendered value with `stagingBytes`.
 
