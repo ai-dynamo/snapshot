@@ -35,11 +35,9 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Summary
 
-Each destination container's sentinel files will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts without them.
+A restore Pod's destination container will be restored again from the same `PodSnapshot` each time it starts again after the Pod's restore ended, on every node. The agent will keep the container each destination's restore ran in, in memory, and copy it to the `nvidia.com/restore-container-ids` annotation for an agent that restarts. A destination whose running container is not the recorded one will be restored again.
 
-The agent will restore the destination container each time it starts again, whatever the result of its last restore.
-
-Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
+Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem. A new container then starts with no result. Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
 
 ## Motivation
 
@@ -58,23 +56,23 @@ While discussing [SNEP-247](https://github.com/ai-dynamo/snapshot/pull/836), whi
 
 ## Proposal
 
-Each container will keep its results in its own `/tmp`, so a new one begins with none. Once the Pod's restore has ended, a destination container with no result has started again, and the agent will restore it again from the same `PodSnapshot`. The flow starts when kubelet reports a destination container as running, and the parts in green are new.
+The agent will record the container that each destination's restore ran in. Once the Pod's restore has ended, a destination whose running container is not the recorded one has started again, and the agent will restore it again. Each container keeps its results in its own `/tmp`, so the new one begins with none. The flow starts when kubelet reports a destination container as running, and the parts in green are new.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 400}}}%%
 flowchart TD
     Run["kubelet runs a destination container"] --> State{"The Pod's restore"}
     State -->|"not started"| Restore["The agent restores the container<br/>into an empty /tmp/snapshot-restore"]
-    State -->|"ended, and the container<br/>has no result"| Again["The restore is set back in progress,<br/>with a RestoreRepeated event"]
+    State -->|"ended, and this is not<br/>the recorded container"| Again["The restore is set back in progress,<br/>with a RestoreRepeated event"]
     Again --> Restore
-    Restore -->|"restored or failed"| Result["The agent writes the result in the container,<br/>then ends the restore"]
-    Result -.->|"the container starts again"| Run
+    Restore -->|"restored or failed"| Record["The agent records the container,<br/>then ends the restore"]
+    Record -.->|"the container starts again"| Run
 
     classDef new fill:#dafbe1,stroke:#1a7f37,stroke-width:2px,color:#0f3d1f
-    class Restore,Again,Result new
+    class Restore,Again,Record new
 ```
 
-Today both results live on the Pod's `snapshot-control` volume, which every container of the Pod sees and which outlives each of them.
+Today both results live on the Pod's `snapshot-control` volume, which every container of the Pod sees and which outlives each of them. The agent keeps no record of the containers it restored.
 
 With this proposal:
 
@@ -101,7 +99,7 @@ Today the container that starts again exits with code 112 and crash-loops. With 
 
 A team runs restored replicas on nodes with containerd 2.1, and gives each a liveness probe on the server's API, as the contract asks for such nodes. One restored server stops answering, and the probe kills its container.
 
-Today the container that starts again runs its inert command with nothing restored, and the probe keeps killing it until someone deletes the Pod. With this proposal, the agent finds no result in the new container and restores it again in the same Pod.
+Today the container that starts again runs its inert command with nothing restored, and the probe keeps killing it until someone deletes the Pod. With this proposal, the agent sees a container it did not restore and restores it again in the same Pod.
 
 ### Limitations, Risks, and Mitigations
 
@@ -111,11 +109,11 @@ Today the container that starts again runs its inert command with nothing restor
 
 **`/tmp` can outlive the container.** If a Pod mounts a volume at `/tmp`, the results on it are not deleted with the container. The next container then finds the earlier result and is not restored again. This is accepted.
 
-**A restore that fails every time repeats.** With no limit, it runs again at each container start, at kubelet's back-off of up to 5 minutes, on the node and GPUs the Pod holds. A restore that the node refuses as incompatible also repeats, where today its container waits. This is accepted.
+**A restore that fails every time repeats.** With no limit, it runs again at each container start, at kubelet's back-off of up to 5 minutes, on the node and GPUs the Pod holds. This is accepted.
 
 ## Design Details
 
-Each restore will leave its result in the container's own filesystem. Once the Pod's restore has ended, a destination container with no result has started again. The agent's restore controller will restore it, as it already does after an agent restart.
+Each restore will leave two things behind: its results, in the container's own filesystem, and the agent's record of the container it ran in. A destination whose running container is not the recorded one has started again. The agent's restore controller will restore it, as it already does after an agent restart.
 
 The sequence below follows one destination, `main`, through its first restore and one start again. The steps in green are new.
 
@@ -135,22 +133,34 @@ sequenceDiagram
     else Failed
         A->>C: Write restore-failed, then kill C1
     end
+    rect rgba(46, 160, 67, 0.15)
+        A->>API: Annotation nvidia.com/restore-container-ids: main=C1
+    end
     A->>API: Condition nvidia.com/Restored: True or False
+    rect rgba(46, 160, 67, 0.15)
+        Note over A: Keeps main=C1 in memory
+    end
 
     Note over C: C1 exits, or the agent killed it
     K->>C: Start container C2
     K->>API: Pod status: main runs C2
     API-->>A: Pod update
     rect rgba(46, 160, 67, 0.15)
-        A->>C: Look for a result in /tmp/snapshot-restore
-        Note over A: No result in C2.<br/>Restore "main" starts again.
+        Note over A: Restored C1, but "main" now runs C2.<br/>Restore "main" starts again.
         A->>API: Condition nvidia.com/Restored: RestoreInProgress
         A->>API: Event RestoreRepeated: main
+        Note over A: Drops the record from memory
     end
     API-->>A: Pod update, the restore is in progress
     A->>C: Restore C2 into its own empty /tmp/snapshot-restore
     A->>C: Finish as in the first restore
+    rect rgba(46, 160, 67, 0.15)
+        A->>API: Annotation nvidia.com/restore-container-ids: main=C2
+    end
     A->>API: Condition nvidia.com/Restored: True or False
+    rect rgba(46, 160, 67, 0.15)
+        Note over A: Keeps main=C2 in memory
+    end
 ```
 
 ### Where the results live
@@ -160,8 +170,8 @@ Each destination container's `restore-complete` and `restore-failed` will live i
 - **Write through the container's root.** The agent opens `/snapshot-control` through `/host/proc/<pid>/root`, resolved inside the container's root ([control.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/runtime/control.go#L48-L71)). It will open the new directory the same way, and create it when it is missing.
 - **Wait on it in the restore proxy.** The proxy will read the fixed path, instead of the directory it takes from `SNAPSHOT_CONTROL_DIR` today ([proxy.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/restoreproxy/proxy.go#L49-L56)).
 - **Gate on it at startup.** `podcontract.Build` will point the startup gate at the new path ([restore_pod.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/api/podcontract/restore_pod.go#L440-L450)).
-- **Check it after an agent restart.** Each destination's `restore-complete` decides whether the agent restores the container again, or only runs its `lifecycle.postRestore` action ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1284-L1304)). The check will read the new directory. A container with `cold-start` gets neither.
-- **Write nothing for a container that is gone.** Today, when the agent cannot resolve a failed restore's container, it writes `restore-failed` through the node's path of the control volume ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1355-L1373)). That path cannot reach `/tmp`, so the agent will only log the failure. If the container still runs, a later controller run restores it again.
+- **Check it after an agent restart.** Each destination's `restore-complete` decides whether CRIU runs again ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1187-L1207)). The check will read the new directory.
+- **Write nothing for a container that is gone.** When a failed restore's container cannot be resolved, the agent writes `restore-failed` through the node's path of the control volume today ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1258-L1276)). That path does not reach the container's own filesystem. The agent will log the failure, and a container that still runs waits until its startup gate ends it.
 
 ### Starting each restore without an earlier result
 
@@ -178,30 +188,31 @@ if req.PostRestoreFile != "" {
 
 ### Finding a container that started again
 
-- **Look for a result in each container.** Once a Pod's restore has ended, the controller will look in `/tmp/snapshot-restore` of each running destination container. It finds the destinations as the restore does ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L779-L787)), and reads through the container's root as the agent restart check does ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1284-L1304)).
-- **A container with no result started again.** `restore-complete`, `restore-failed` or `cold-start` shows that a restore ran there. With none of them, the controller restores the container again.
-- **Skip a container it cannot check.** If the controller cannot read `/tmp/snapshot-restore`, it will skip the container.
-- **Keep the `cold-start` request.** The restore proxy of [#1035](https://github.com/ai-dynamo/snapshot/pull/1035) removes `cold-start` after it reads it. In `/tmp/snapshot-restore` the file ends with its container, so the proxy will keep it, and the agent does not restore a cold-started container again.
-- **Leave a result when a restore ends early.** A restore that fails its preflight, or that the node refuses, leaves no result today ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1544-L1553), [controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1240-L1247)). The agent will write `restore-failed` in each running destination container, unless it requests a cold start, and the proxy ends the container. Without a result, the controller would restore the same container again at once, without end.
-- **Check the old location until the next release.** When `/tmp/snapshot-restore` has no result, the controller will also look in `/snapshot-control`, where an older agent left its results. With a result there, it leaves the destination alone. A code note marks this check for removal in the next release.
+- **Record the restored containers.** When a Pod's restore ends, `recordRestoreResults` ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L887-L901)) will write `nvidia.com/restore-container-ids` before the `Restored` condition. It holds `<destination>=<container ID>` pairs, one for each destination the controller run reached.
+- **Keep the record in memory.** After the condition, the agent will keep the same pairs in memory, as [SNEP-247](https://github.com/ai-dynamo/snapshot/pull/836) keeps its attempt records. They take the place of the agent's in-memory mark that the Pod's ended restore was handled ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1489-L1496)). An ended restore then stays handled only while each destination runs its recorded container. The Pod cache can lag the agent's own writes, so the agent reads only its memory while it runs.
+- **When the controller runs:**
+  - It will take the Pod's record from memory. An agent with none, as after a restart, will read it from `nvidia.com/restore-container-ids` once the `nvidia.com/Restored` condition shows a final outcome.
+  - It will read each destination's running container ID from the Pod status ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1604-L1615)).
+  - When the running and recorded IDs differ, the destination runs a new container, and the controller will restore it again.
+  - It will leave a Pod without `nvidia.com/restore-container-ids` alone, since an agent older than this change restored it.
 
 ```go
-// startedAgain lists the destinations whose running container has no restore result.
-func (w *NodeController) startedAgain(ctx context.Context, pod *corev1.Pod) []string {
+// startedAgain lists the destinations whose running container the record does not name.
+func (w *NodeController) startedAgain(pod *corev1.Pod) []string {
+    recorded, ok := w.restoreRecord(pod) // the record in memory
+    if !ok {
+        // After an agent restart. It skips an entry that does not parse.
+        if recorded, ok = podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations); !ok {
+            return nil // restored by an agent older than this change
+        }
+        w.keepRestoreRecord(pod, recorded)
+    }
     var started []string
-    for _, destination := range w.restoreDestinations(ctx, pod) { // as the restore finds them
-        root, ok := w.runningContainerRoot(ctx, pod, destination) // through /host/proc/<pid>/root
-        if !ok {
-            continue // not running, or not resolved: a later run checks it again
+    for destination, restoredIn := range recorded {
+        running := restoreContainerIDFromStatus(pod, destination)
+        if running != "" && running != restoredIn {
+            started = append(started, destination)
         }
-        if hasRestoreResult(root, podcontract.RestoreSentinelDirPath) { // restore-complete, restore-failed or cold-start
-            continue
-        }
-        // TODO: remove in the release after this change. An older agent left its results on the control volume.
-        if hasRestoreResult(root, podcontract.SnapshotControlMountPath) {
-            continue
-        }
-        started = append(started, destination)
     }
     return started
 }
@@ -209,17 +220,17 @@ func (w *NodeController) startedAgain(ctx context.Context, pod *corev1.Pod) []st
 
 ### Restoring the container again
 
-The agent will restore the containers that started again with the controller run that follows an agent restart. That run restores a destination with no result, and only repeats the `lifecycle.postRestore` action of one with `restore-complete`. A sibling whose restored process still runs keeps it.
+The agent will restore the containers that started again with the controller run that follows an agent restart. That run restores a destination with no `restore-complete`, and only repeats the `lifecycle.postRestore` action of one that has it. A sibling whose restored process still runs keeps it.
 
-- **Set the restore back in progress.** The controller will set `nvidia.com/Restored` to `RestoreInProgress`, with a `RestoreRepeated` event naming each container that started again. It will also clear its in-memory mark that the Pod's restore was handled ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1488-L1496)).
-- **Read the Pod from the API server.** Until the cached Pod shows the restore in progress, it still shows the ended restore. The controller will then read the Pod from the API server, so it does not set the restore back in progress twice.
-- **Continue as a new restore.** The next controller run restores the Pod as it does any restore in progress, and writes the new container's result when it ends.
+- **Set the restore back in progress.** The controller will set `nvidia.com/Restored` to `RestoreInProgress`, with a `RestoreRepeated` event naming each container that started again, and drop the Pod's record from memory.
+- **Read the Pod from the API server.** Until the cached Pod shows the restore in progress, it still shows the ended restore and its record. The controller will then read the Pod from the API server, so it does not set the restore back in progress twice.
+- **Continue as a new restore.** The next controller run restores the Pod as it does any restore in progress, and records the new container when it ends.
 
 ```go
 // The restore controller's run on a Pod, where it skips an ended restore today.
-if w.restoreHandled(pod) || isRestoreTerminal(pod) { // handled in memory, or an ended restore after an agent restart
-    if started := w.startedAgain(ctx, pod); len(started) > 0 {
-        requeue = w.setRestoreInProgress(ctx, pod, started) != nil // clears the mark, and a RestoreRepeated event
+if w.restoreHandled(pod) || isRestoreTerminal(pod) { // a record in memory, or an ended restore after an agent restart
+    if started := w.startedAgain(pod); len(started) > 0 {
+        requeue = w.setRestoreInProgress(ctx, pod, started) != nil // drops the record, and a RestoreRepeated event
         return
     }
 }
@@ -250,23 +261,27 @@ The `lifecycle.postRestore` action will be the recommended way for a restored pr
 
 ### API
 
+- **A new annotation.** `nvidia.com/restore-container-ids`, the copy of the agent's record that a restarted agent reads ([Finding a container that started again](#finding-a-container-that-started-again)). The restore Pod contract will name it as the agent's, which callers must not set.
 - **The [Workload Contract](../../reference/workload-contract.md).** Step 9 will wait on `/tmp/snapshot-restore/restore-complete`, deprecated in favor of an HTTP `lifecycle.postRestore` action. A `postRestore` file will go in the container's own filesystem, not an `emptyDir` ([Lifecycle Hooks](../../reference/workload-contract.md#lifecycle-hooks)).
 - **The [Restore Pod Contract](../../reference/restore-pod-contract.md).** It will drop its `restartPolicy: Never` advice and use the new gate in its examples. Exit code 112 will also mean an earlier result was in place. Its cold start section will give the new path of `cold-start`.
 - **The [API Reference](../../reference/api.md#the-snapshot-control-volume).** Its control volume section will list `restore-complete` under `/tmp/snapshot-restore`, marked deprecated.
 
 ### Security
 
-N/A
+The results will have the same security properties as today's results on the control volume, which the container also controls.
+
+Anyone who can update the restore Pod can rewrite `nvidia.com/restore-container-ids`. After an agent restart, a rewrite can make the agent restore a running container again, or miss one that started again. It affects only that Pod.
 
 ### Performance and Scalability
 
-A controller run on a Pod whose restore has ended looks up each destination container in the container runtime, and checks one directory in its filesystem. The restore Pod informer resyncs every 30 seconds ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L347-L349)), so the check runs at least that often for each destination. With the agent's containerd client, on a kind node with 102 running containers, a check took 0.4 ms on average, and less than 1 ms for 99% of checks. Almost all of that time is the runtime lookup. Each new restore is a full restore on the node and GPUs the Pod holds, at most once per kubelet back-off.
+A controller run on a Pod whose restore has ended compares the record in memory with the container IDs in the Pod status, with no call to the container runtime. Each new restore is a full restore on the node and GPUs the Pod holds, at most once per kubelet back-off. Ending a restore adds one Pod update for the record.
 
 ### Monitoring
 
 - **The `RestoreRepeated` event** on the Pod when its restore starts again, naming each container that started again.
 - **The `nvidia.com/Restored` condition**, which returns to `RestoreInProgress`.
-- **Logs.** The agent will log each container that started again, with its container ID.
+- **The `nvidia.com/restore-container-ids` annotation**, which shows the container each destination's last restore ran in.
+- **Logs.** The agent will log each container that started again, with its recorded and running IDs.
 
 ### Dependencies
 
@@ -278,8 +293,9 @@ N/A
 
 **Integration.** Agent controller tests, alongside `TestRunRestoreFailureKillsPlaceholder` ([controller_test.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller_test.go#L1782)):
 
-- A controller run that finds a container with no result sets the restore back in progress and restores it. A sibling with a result keeps its restored process and gets its action again.
+- A controller run that finds a container other than the recorded one sets the restore back in progress and restores it. A sibling keeps its restored process and gets its action again.
 - A container created during a restore is restored once that restore ends.
+- A Pod restored before an agent upgrade, with no record, that the controller run leaves alone.
 
 **End-to-end.** In the lifecycle suite ([test_snapshot_lifecycle.py](../../../e2e/tests/test_snapshot_lifecycle.py)), on CPU and GPU nodes, a restore Pod with `restartPolicy: Always` whose restored process exits is restored again in the same Pod. Its container waits on `/tmp/snapshot-restore/restore-complete`. The condition shows `RestoreRepeated`, and the restored process matches the source.
 
@@ -287,7 +303,7 @@ N/A
 
 **GA.** Restoring again will ship straight to GA, once unit and end-to-end tests show a container restored again in the same Pod.
 
-**Deprecation.** Waiting on `restore-complete` will be deprecated from the release that ships this change. Removing it is left to a later change. The check for an older agent's results on the control volume will be removed in the release after this change.
+**Deprecation.** Waiting on `restore-complete` will be deprecated from the release that ships this change. Removing it is left to a later change.
 
 ## Alternatives
 
@@ -295,12 +311,10 @@ N/A
 
 **Remove the result files and use the Pod status only.** One change could remove `restore-complete` and `restore-failed`, and have every reader use the `nvidia.com/Restored` condition and the `postRestore` action instead. The restore proxy, the startup gate, the recovery check and every image that waits on `restore-complete` would change together. That is a larger refactor than restoring again needs. This design moves the files instead, and deprecates the wait on `restore-complete`.
 
-**Record the container each restore ran in.** The agent would keep each destination's container ID in memory, and in a `nvidia.com/restore-container-ids` annotation for an agent that restarts. A destination that runs another container would be restored again. This adds a Pod update to each restore, and a second record of the restore next to the results in the container. This design uses the results alone.
-
 ## Appendix
 
 - [#999](https://github.com/ai-dynamo/snapshot/issues/999), the tracking issue.
 - [#971](https://github.com/ai-dynamo/snapshot/pull/971), restoring again with the results on the control volume, and its [earlier design](https://github.com/ai-dynamo/snapshot/blob/8004ac700de3a70fa5b7167f3b99fb79e0af8cf7/docs/design/247-restore-again/README.md).
 - [#247](https://github.com/ai-dynamo/snapshot/issues/247), restore retry with a limit, and its SNEP in [#836](https://github.com/ai-dynamo/snapshot/pull/836).
-- [SNEP-883](https://github.com/ai-dynamo/snapshot/pull/884), by [@mohammedabdulwahhab](https://github.com/mohammedabdulwahhab), a similar design for Pods that opt in, after a successful restore. This design takes ideas from it: a restore from the same `PodSnapshot` in the same Pod, and healthy siblings left running.
+- [SNEP-883](https://github.com/ai-dynamo/snapshot/pull/884), by [@mohammedabdulwahhab](https://github.com/mohammedabdulwahhab), a similar design for Pods that opt in, after a successful restore. This design takes ideas from it: a Pod annotation that records each destination's container ID, a restore from the same `PodSnapshot` in the same Pod, and healthy siblings left running.
 - [Restore Pod Contract](../../reference/restore-pod-contract.md) and [Workload Contract](../../reference/workload-contract.md).
