@@ -130,13 +130,19 @@ the source and restore Pods. The volume hides the copy, so Triton loads the
 library of the node, the same as PageBroker and `cuda-checkpoint-helper`. On a
 node with a newer kernel-mode driver, the volume has no effect.
 
-The eight-GPU recipe requires the user-mode driver minimum of
-[Multi-GPU Workloads](../get-started/prerequisites.md#multi-gpu-workloads). On a
-node with an older driver, the volume gives Triton that older driver, so the
-eight-GPU recipe does not meet the minimum. Give Triton, PageBroker, and the
-`agent` container the same newer user-mode driver, as
-[Select a Newer User-Mode Driver](#select-a-newer-user-mode-driver) describes.
-This is not validated with Triton.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b5b2adfd580fe78623fe64080176f51ad73348fe826e87c115624fba783b6959 -->
+
+The eight-GPU recipe requires the user-mode driver minimum in
+[Prerequisites](../get-started/prerequisites.md#multi-gpu-workloads). Check the
+node's `libcuda` against that minimum, since the volume hides the copy in the
+Triton image. If the node's library is below the minimum, give Triton,
+PageBroker, and the `agent` container the same newer user-mode driver. See
+[Select a Newer User-Mode Driver](#select-a-newer-user-mode-driver).
+This driver override is not validated with Triton.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 If only PageBroker gets the newer user-mode driver, the checkpoint of Triton
 stops responding, on one GPU or on eight. See [If It Fails](#if-it-fails).

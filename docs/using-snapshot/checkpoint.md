@@ -91,18 +91,30 @@ serving.
 
 ## Option 2 - `SnapshotJob` (Checkpoint a Throwaway Pod)
 
-A `SnapshotJob` runs a replica from a pod template and checkpoints it once the
-replica is ready. When the resulting `PodSnapshot` is ready, the job completes and
-removes the source replica. There is no long-running replica to manage, which fits
-pipeline use cases.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:86ad8ee9b543452a65aaece90f600e3e1ee310cb8e7f2eb8c23cf892ca767026 -->
+
+A `SnapshotJob` runs a replica from a pod template and checkpoints it when the
+checkpoint readiness check passes. When the resulting `PodSnapshot` is Ready,
+the job completes and removes the source replica.
 
 ### What the Job Contains
 
-- **You provide** the workload's own container spec, in `spec.podTemplate`: the
-  image, command, resources and any volumes it mounts.
-- **The controller adds** the rest before it creates the source pod: the
-  `/snapshot-control` volume and mount, `SNAPSHOT_CONTROL_DIR`, the
-  `ready-for-snapshot` readiness probe and the seccomp profile.
+- **You provide** the workload's container spec in `spec.podTemplate`: the
+  image, command, resources, and any volumes it mounts.
+- **The controller adds** the `/snapshot-control` volume and mount,
+  `SNAPSHOT_CONTROL_DIR`, and, by default, the seccomp profile.
+
+If you set `checkpointReadinessProbe` in
+`spec.podSnapshotTemplate.containers`, the node agent uses that probe. The
+controller keeps any readiness probe from the pod template. If you omit the
+checkpoint probe, the controller adds a readiness probe that checks for
+`ready-for-snapshot`. The
+[Triton SnapshotJob manifest](triton/capture/densenet-onnx-snapshotjob.yaml)
+uses an HTTP checkpoint probe.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The framework recipes do not need `/dev/net/tun`. If the device is absent, CRIU can
 log a nonfatal TUN capability-probe error. See

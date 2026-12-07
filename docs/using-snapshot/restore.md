@@ -35,16 +35,17 @@ Snapshot replaces the container's command with its restore proxy, as the
 application does not start from scratch. The proxy waits for the restore, then
 follows the restored process. The container ends when the restored process does.
 
-The restored pod also becomes Ready differently from the source pod. The source pod
-is Ready when the workload writes the `ready-for-snapshot` file. The restored pod is
-Ready when the framework writes its post-restore file, such as `vllm-restore-ready`
-for vLLM. Each framework page lists its own under After the Restore:
-[vLLM](supported-frameworks/vllm.md#after-the-restore),
-[SGLang](supported-frameworks/sglang.md#after-the-restore),
-[TensorRT-LLM](supported-frameworks/tensorrt-llm.md#after-the-restore), and
-[Triton](supported-frameworks/triton.md#after-the-restore). Triton writes no
-file. Its restored pod is Ready when the restore is complete and its readiness
-endpoint answers.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ecbe7d918369a92bce3b54d97707123d451968fffacd874039f05b9abed4bee8 -->
+
+The restore profile defines when the restored pod becomes Ready. The vLLM,
+SGLang, and TensorRT-LLM profiles check a file that the workload writes after
+the restore. The [Triton profiles](triton/restore/) wait for Snapshot to write
+`restore-complete`, then check Triton's HTTP readiness endpoint. See
+[Prepare a Triton Inference Server Workload](supported-frameworks/triton.md#after-the-restore).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Choose the Restore Profile
 

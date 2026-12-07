@@ -55,9 +55,20 @@ one rule:
 > Raise a sentinel only once its precondition is true, and do not proceed past a
 > wait until the agent's signal is observed.
 
-Steps marked **MUST** are load-bearing for correctness. Violating one produces a
-wrong, oversized, or failed snapshot. Steps marked **SHOULD** keep a correct
-workload useful and operable.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:70f0a600283517970fab47dcb6be94110c3229b64390f6fcc716ac75da6abd45 -->
+
+Steps marked **MUST** are required for correctness. Steps marked **SHOULD**
+keep a correct workload useful and operable.
+
+The file instructions apply when the workload uses those files to signal or
+wait. A workload with its own readiness endpoint still needs a safe
+[checkpoint gate](#pod-requirements) and must wait for the restore before
+serving. The [Triton recipe](../using-snapshot/supported-frameworks/triton.md#after-the-restore)
+uses a startup probe to hold readiness until the restore is complete.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Checkpoint (Source Workload)
 
@@ -181,14 +192,26 @@ checkpointing needs. The framework capture manifests referenced from the
 framework pages in [Using Snapshot](../using-snapshot/README.md) are the complete reference; the load-bearing
 fields are:
 
-- the `snapshot-control` `emptyDir`, mounted at `/snapshot-control` with `subPath`
-  equal to the container name, and `SNAPSHOT_CONTROL_DIR` set to that mount;
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:30824f6c7189798312d2107b276450d9f330614f19c76223273e26a07c712a19 -->
+
+- the `snapshot-control` `emptyDir`, mounted at `/snapshot-control` with
+  `subPath` equal to the container name. Set `SNAPSHOT_CONTROL_DIR` to that
+  mount for a source workload that reads the control directory; and
 - a seccomp profile that blocks io_uring (`profiles/block-iouring.json`), which
-  CRIU cannot checkpoint (see [Security](../get-started/installation.md#allow-the-privileged-node-agent)); and
-- without a `checkpointReadinessProbe`, a readiness gate on
-  `/snapshot-control/ready-for-snapshot`, so the pod reports Ready only once it
-  is safe to checkpoint. With one, the probe decides when to checkpoint, and the
-  pod keeps its own readiness probe; see [Lifecycle Hooks](#lifecycle-hooks).
+  CRIU cannot checkpoint (see [Security](../get-started/installation.md#allow-the-privileged-node-agent)).
+
+With a `checkpointReadinessProbe`, that probe determines when it is safe to
+checkpoint. See [Lifecycle Hooks](#lifecycle-hooks). Without one, the source
+container must report Ready only when it is safe to checkpoint. For workloads
+that signal readiness with a file, use a readiness probe that checks
+`/snapshot-control/ready-for-snapshot`. The
+[Triton source Deployment](../using-snapshot/triton/capture/densenet-onnx.yaml)
+uses an HTTP readiness probe. Keep that source out of inference traffic
+during checkpointing so that the endpoint can serve as the checkpoint gate.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Restore pods carry different requirements: the `nvidia.com/restore-from`
 annotation, the source's command (Snapshot replaces it with its restore proxy),
