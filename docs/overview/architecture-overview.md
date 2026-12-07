@@ -176,6 +176,10 @@ A pod gets exactly one restore. On failure the agent writes `restore-failed`,
 kills the destination container, and reports the reason on the pod condition;
 restoring again means creating a new pod.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:bd4a5a8ea6ddb6fa8ad9a169cf81dcfb8b72d0090f3c385af6c3e63abe2f102d -->
+
 ```mermaid
 sequenceDiagram
     participant U as Caller
@@ -192,8 +196,9 @@ sequenceDiagram
     Note over A,D: Agent setup
     A->>A: Preflight snapshot and content, run compatibility gates
     A->>D: Write restore-environment
+    A->>D: Mount binary bundle
     A->>P: Open restore transaction, direct or staged
-    A->>D: Mount binary bundle and checkpoint source into its namespaces
+    A->>D: Mount checkpoint source
     Note over A,D: CRIU restore
     A->>D: exec nsrestore
     D->>D: Apply rootfs diff, prepare GPU device mounts
@@ -210,6 +215,8 @@ sequenceDiagram
     A->>U: nvidia.com/Restored = True
 ```
 
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Compatibility Gates
 
 A restore only runs on a node that resembles the one the snapshot was taken on,
@@ -219,8 +226,14 @@ to a restore, at **preflight** (manifest and pod only) and again at **inspect**
 architecture, kernel version, image digest, CPU and memory limits, mounts, GPU
 model and count, and driver version. A mismatch refuses the restore with the
 check name, instead of failing unattributably somewhere inside CRIU.
-`nvidia.com/snapshot-skip-compat-check` bypasses them; it is a debugging escape
-hatch.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:61b427683a799478613454f16551a77528760e909d12dbf0c0aaae3cb08a7e6f -->
+
+See [Restore](../reference/api.md#restore) for the checks that
+`nvidia.com/snapshot-skip-compat-check` can bypass.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Storage
 

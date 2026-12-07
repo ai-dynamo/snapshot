@@ -184,9 +184,20 @@ by hand can leave the cluster-scoped `PodGroupSnapshotContent` in the cluster.
 
 ## Agent Config (`config.*`)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e40d741efcc88c90cbf348d61fcb5adcd25251a9d5db6d0c12546192ad59f623 -->
+
 `config.*` renders into the agent ConfigMap. The agent reads it at startup, so
 a `helm upgrade` that changes a `config.*` value or `pageBroker.restoreMode`
 restarts the agent pod on each node.
+
+For debugging, set `config.restore.skipCompatCheck` to `true` to bypass
+eligible compatibility checks for every restore the agent handles. The default
+is `false`. See [Restore](api.md#restore) for the checks that neither this
+setting nor the per-Pod annotation can bypass.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - `config.overlay.exclusions` - Rootfs-diff tar exclusions. Default: `/proc`, `/sys`, `/dev`, `*/.cache/huggingface`, `*/__pycache__`, `*.pyc`. A file the checkpointed processes hold open or mapped at dump time is archived even when an exclusion matches it, so CRIU can reopen it. Other excluded files are not restored; the workload must recreate them if needed.
 - `config.checkpoint.timeoutSeconds` - Maximum seconds for a checkpoint before the agent marks it failed. Default `3600`.
