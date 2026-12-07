@@ -773,14 +773,21 @@ and one location has one `Ready` store.
   The endpoint, region, bucket and prefix must equal the `storage.s3` values.
   Write the prefix in its cleaned form: no leading or trailing `/`, no `//`,
   and no `.` segment. Leave `prefix` out when `storage.s3.prefix` is empty. Give the store the credentials Secret, CA
-  bundle, addressing and `allowHTTP` of `storage.s3` too.
+  bundle, addressing and `allowHTTP` of `storage.s3` too. Set
+  `credentialsSecretRef.key` to `storage.s3.credentialsSecretKey` and
+  `caBundleConfigMapRef.key` to `storage.s3.caBundleConfigMapKey`. A store that
+  omits a key uses the default key, and the check fails when the object has no
+  such key.
 
 - **Another name at the same location:** delete the snapshots that use the old
   store, delete the old store, create the new store at the same location,
   change `storage.defaultStoreName`, and run `helm upgrade`. The old store is
   removed only when no snapshot uses it, and the new store becomes `Ready` only
   after that. Deleting a snapshot removes its data, so do this only when the
-  snapshots are no longer needed
+  snapshots are no longer needed. If the operator restarts after you delete the
+  old store and before the new store exists, it creates a store with the old
+  name at the same location again. The new store is then `DuplicateStore`.
+  Delete the store that has the old name, and the new store becomes `Ready`
 
 A change of only `storage.defaultStoreName` restarts the operator and not the
 agents.
@@ -822,7 +829,9 @@ kubectl patch snapshotstore default --type merge \
 A `PodSnapshot` or a `SnapshotJob` in another namespace waits with
 `NamespaceNotAllowed` and continues when its namespace is added. The list can
 be edited. A snapshot that is already taken is not affected by an edit: its
-restore and its deletion do not read the list.
+restore and its deletion do not read the list. The list applies to new content.
+A `PodSnapshot` that already has content continues with it when its namespace
+is removed from the list.
 
 ### How PageBroker Addresses Artifacts
 
