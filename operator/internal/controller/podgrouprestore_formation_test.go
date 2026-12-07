@@ -128,12 +128,8 @@ func TestRestoreFormationBlockers(t *testing.T) {
 			assert.Nil(t, restore.Status.FormedTime)
 			assert.Empty(t, restore.Status.Members)
 			assert.Nil(t, meta.FindStatusCondition(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted))
-			if tc.reason == snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable {
-				assert.Equal(t, podGroupAdmissionRequeue, res.RequeueAfter)
-			} else {
-				assert.Greater(t, res.RequeueAfter, podGroupAdmissionRequeue)
-				assert.LessOrEqual(t, res.RequeueAfter, 30*time.Minute)
-			}
+			assert.Greater(t, res.RequeueAfter, 10*time.Second)
+			assert.LessOrEqual(t, res.RequeueAfter, 30*time.Minute)
 		})
 	}
 }

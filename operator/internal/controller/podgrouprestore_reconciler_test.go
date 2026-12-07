@@ -86,7 +86,9 @@ func registrationReconciler(objs ...client.Object) (*PodGroupRestoreReconciler, 
 	c := fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(objs...).
 		WithStatusSubresource(&snapshotv1alpha1.PodGroupRestore{}, &snapshotv1alpha1.PodGroupSnapshot{}).
 		WithIndex(&corev1.Pod{}, podGroupRestoreSourceField, podGroupRestoreSourceIndex).
-		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreUIDField, podGroupRestoreUIDIndex).
+		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupBoundContentField, podGroupBoundContentIndex).
+		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupAgentWaitField, podGroupRestoreAgentWaitIndex).
+		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreUIDField, podGroupUIDIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreRecordedPodUIDField, podGroupRestoreRecordedPodUIDIndex).
 		Build()

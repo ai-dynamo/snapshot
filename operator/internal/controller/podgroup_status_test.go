@@ -5,7 +5,6 @@ package controller
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -178,24 +177,6 @@ func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, conditions[1].Reason)
 		assert.Equal(t, "the first cause", conditions[1].Message)
 	})
-}
-
-func TestPodGroupRequeuePollsOnlyForUnwatchedWaits(t *testing.T) {
-	unfinished := []podGroupMemberView{{id: "a"}}
-	deadline := pgNow.Add(time.Hour)
-	for _, tc := range []struct {
-		reason string
-		want   time.Duration
-	}{
-		{snapshotv1alpha1.PodGroupReasonAgentNotReady, podGroupAdmissionRequeue},
-		{snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled, podGroupAdmissionRequeue},
-		{snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup, time.Hour},
-	} {
-		t.Run(tc.reason, func(t *testing.T) {
-			admission := podGroupAdmission{podGroupAdmissionWaiting, tc.reason, ""}
-			assert.Equal(t, tc.want, podGroupRequeue(admission, deadline, pgNow, unfinished))
-		})
-	}
 }
 
 func TestIsIrreversiblePodGroupChange(t *testing.T) {

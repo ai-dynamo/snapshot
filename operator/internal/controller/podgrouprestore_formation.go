@@ -257,15 +257,9 @@ func formationExpired(restore *snapshotv1alpha1.PodGroupRestore, now time.Time) 
 }
 
 // restoreFormationRequeue wakes an unfinished forming attempt at its timeout.
-// Agent readiness needs polling because agent Pods do not map to attempts.
 func restoreFormationRequeue(restore *snapshotv1alpha1.PodGroupRestore, now time.Time) time.Duration {
 	if !restoreAcceptsPods(restore) || restore.Status.FormedTime != nil || restore.Status.FormationStartTime == nil {
 		return 0
 	}
-	remaining := max(time.Nanosecond, formationDeadline(restore.Status.FormationStartTime, restore.Spec.FormationTimeoutSeconds).Sub(now))
-	formed := meta.FindStatusCondition(restore.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed)
-	if formed != nil && formed.Reason == snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable {
-		return min(remaining, podGroupAdmissionRequeue)
-	}
-	return remaining
+	return max(time.Nanosecond, formationDeadline(restore.Status.FormationStartTime, restore.Spec.FormationTimeoutSeconds).Sub(now))
 }

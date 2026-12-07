@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -202,7 +203,12 @@ func (r *PodGroupRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupRestore{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+			return podGroupsWaitingForAgents(ctx, r.Client, &snapshotv1alpha1.PodGroupRestoreList{})
+		}), builder.WithPredicates(podGroupAgentEvents(r.AgentNamespace, r.AgentSelector))).
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.snapshotToGroupRestores)).
+		Watches(&snapshotv1alpha1.PodGroupSnapshotContent{}, handler.EnqueueRequestsFromMapFunc(r.contentToGroupRestores)).
+		Watches(&snapshotv1alpha1.PodSnapshotContent{}, handler.EnqueueRequestsFromMapFunc(r.contentToGroupRestores)).
 		Complete(r)
 }
 
@@ -217,6 +223,23 @@ func (r *PodGroupRestoreReconciler) snapshotToGroupRestores(ctx context.Context,
 	requests := make([]reconcile.Request, 0, len(list.Items))
 	for i := range list.Items {
 		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&list.Items[i])})
+	}
+	return requests
+}
+
+// contentToGroupRestores wakes attempts when the group or a member's content changes.
+func (r *PodGroupRestoreReconciler) contentToGroupRestores(ctx context.Context, obj client.Object) []reconcile.Request {
+	name := obj.GetName()
+	if member, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
+		if member.Spec.PodGroup == nil {
+			return nil
+		}
+		name = member.Spec.PodGroup.Name
+	}
+	groups := listPodGroupSnapshots(ctx, r.Client, client.MatchingFields{podGroupBoundContentField: name})
+	var requests []reconcile.Request
+	for i := range groups {
+		requests = append(requests, r.snapshotToGroupRestores(ctx, &groups[i])...)
 	}
 	return requests
 }

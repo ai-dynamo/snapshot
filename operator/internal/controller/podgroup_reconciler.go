@@ -14,12 +14,17 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -33,13 +38,6 @@ const (
 	// podGroupProtocolVersion is the group protocol version this operator
 	// speaks. Admission requires the agent on every member's node to list it.
 	podGroupProtocolVersion = "v1"
-
-	// podGroupAdmissionRequeue is how often admission looks again while it
-	// waits for something that no watch reports: an agent, or a source Pod to
-	// be scheduled. It polls instead of watching them: mapping a Pod event back
-	// to the groups that wait on its node would need an index of waiting
-	// groups by node, and the deadline bounds the wait anyway.
-	podGroupAdmissionRequeue = 10 * time.Second
 )
 
 // addPodGroupFinalizer adds the in-use finalizer to a group when absent,
@@ -116,38 +114,53 @@ func confirmPodGroupWork[T client.Object](
 	return false, nil
 }
 
-// podGroupRequeue is when to look at a group again without an event, given its
-// members' views from the status just recorded. A group whose members are all
-// final has ended, Ready or Failed, and one past its deadline needs nothing
-// more. Otherwise it polls while admission waits for something that no watch
-// reports, and looks again at the deadline, since the deadline is no event
-// either.
-func podGroupRequeue(admission podGroupAdmission, deadline, now time.Time, members []podGroupMemberView) time.Duration {
-	untilDeadline := deadline.Sub(now)
-	unfinished := false
-	for _, m := range members {
-		unfinished = unfinished || (!m.done && !m.failed)
+// podGroupRequeue schedules the deadline for unfinished work. Dependency
+// watches requeue waits before the deadline.
+func podGroupRequeue(deadline, now time.Time, members []podGroupMemberView) time.Duration {
+	for _, member := range members {
+		if !member.done && !member.failed {
+			return max(0, deadline.Sub(now))
+		}
 	}
-	if !unfinished || untilDeadline <= 0 {
-		return 0
-	}
-	if admission.state == podGroupAdmissionWaiting && !isWatchedPodGroupAdmissionWait(admission.reason) {
-		return min(podGroupAdmissionRequeue, untilDeadline)
-	}
-	return untilDeadline
+	return 0
 }
 
-// isWatchedPodGroupAdmissionWait reports whether a watch reports the end of an
-// admission wait, so admission need not poll for it:
-//
-//   - PreviousGroupCleanup: the PodGroupSnapshot controller owns its members'
-//     PodSnapshots, and the owner handler maps an owned object's events by its
-//     owner's kind and name, not its UID, so the deletion of an earlier
-//     group's PodSnapshot reconciles the group of the same name.
-//
-// Admission polls for every other wait: AgentNotReady and SourcePodUnscheduled.
-func isWatchedPodGroupAdmissionWait(reason string) bool {
-	return reason == snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup
+// podGroupAgentEvents wakes waiting groups when an agent can change admission.
+func podGroupAgentEvents(namespace string, selector labels.Selector) predicate.Predicate {
+	matches := func(obj client.Object) bool {
+		return obj.GetNamespace() == namespace && selector.Matches(labels.Set(obj.GetLabels()))
+	}
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldPod, pod := e.ObjectOld.(*corev1.Pod), e.ObjectNew.(*corev1.Pod)
+			wasAgent, isAgent := matches(oldPod), matches(pod)
+			return wasAgent != isAgent || (isAgent &&
+				(oldPod.Spec.NodeName != pod.Spec.NodeName ||
+					isPodReady(oldPod) != isPodReady(pod) ||
+					!maps.Equal(oldPod.Annotations, pod.Annotations) ||
+					oldPod.DeletionTimestamp.IsZero() != pod.DeletionTimestamp.IsZero()))
+		},
+	}
+}
+
+// podGroupsWaitingForAgents finds groups blocked by their node agents.
+func podGroupsWaitingForAgents(ctx context.Context, reader client.Reader, list client.ObjectList) []reconcile.Request {
+	if err := reader.List(ctx, list, client.MatchingFields{podGroupAgentWaitField: "true"}); err != nil {
+		log.FromContext(ctx).Error(err, "List pod groups waiting for agents")
+		return nil
+	}
+	var requests []reconcile.Request
+	if err := meta.EachListItem(list, func(obj runtime.Object) error {
+		requests = append(requests, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(obj.(client.Object))})
+		return nil
+	}); err != nil {
+		log.FromContext(ctx).Error(err, "Read pod groups waiting for agents")
+		return nil
+	}
+	return requests
 }
 
 // validatePodGroupAgents refuses a reconciler set up without the node agent

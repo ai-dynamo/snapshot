@@ -439,6 +439,12 @@ func podGroupTransitions(previous, next []metav1.Condition) []podGroupEvent {
 			events = append(events, podGroupEvent{t.eventType, cond.Reason, cond.Message})
 		case was && cond.Status != metav1.ConditionTrue && t.condType == snapshotv1alpha1.PodGroupConditionReady:
 			events = append(events, podGroupEvent{corev1.EventTypeWarning, cond.Reason, cond.Message})
+		case t.condType == snapshotv1alpha1.PodGroupConditionAdmitted && cond.Status == metav1.ConditionFalse &&
+			cond.Reason == snapshotv1alpha1.ReasonPodSnapshotNameConflict:
+			before := meta.FindStatusCondition(previous, t.condType)
+			if before == nil || before.Reason != cond.Reason {
+				events = append(events, podGroupEvent{corev1.EventTypeWarning, cond.Reason, cond.Message})
+			}
 		}
 	}
 	return events

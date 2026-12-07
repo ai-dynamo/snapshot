@@ -79,7 +79,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if err := r.applyRestoreProgress(ctx, restore, desired, pods.pods, incompleteErr); err != nil {
 		return ctrl.Result{}, err
 	}
-	wait := podGroupRequeue(observed.refusal, observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
+	wait := podGroupRequeue(observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
 	return ctrl.Result{RequeueAfter: wait}, nil
 }
 

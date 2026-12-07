@@ -80,14 +80,8 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
 	}
 	restore := r.newRestore(snapshot, declaration)
-	if err := r.Create(ctx, restore); !apierrors.IsAlreadyExists(err) {
-		return ctrl.Result{}, err
-	}
-	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(restore), existing); err != nil {
-		return ctrl.Result{}, err
-	}
-	r.warnOnRestoreConflict(pod, existing, snapshot.UID, declaration.MatchLabels)
-	return ctrl.Result{}, nil
+	// A racing create is delivered by the attempt watch.
+	return ctrl.Result{}, client.IgnoreAlreadyExists(r.Create(ctx, restore))
 }
 
 // readRestoreInputs returns a Pod only if it is unclaimed, not terminating,
@@ -117,10 +111,12 @@ func readRestoreInputs(
 }
 
 // warnOnRestoreConflict checks the full identity behind the attempt's name.
+// The creator has no status to record a transition on the Pod.
 func (r *PodGroupRestoreCreator) warnOnRestoreConflict(
 	pod *corev1.Pod, existing *snapshotv1alpha1.PodGroupRestore, snapshotUID types.UID, matchLabels map[string]string,
 ) {
-	if existing.Spec.SnapshotRef.UID != snapshotUID || !maps.Equal(existing.Spec.Selector.MatchLabels, matchLabels) {
+	if existing.Spec.SnapshotRef.Name != strings.TrimSpace(pod.Annotations[podcontract.RestoreFromGroupAnnotation]) ||
+		existing.Spec.SnapshotRef.UID != snapshotUID || !maps.Equal(existing.Spec.Selector.MatchLabels, matchLabels) {
 		r.Recorder.Eventf(pod, corev1.EventTypeWarning, "PodGroupRestoreConflict",
 			"PodGroupRestore %q already exists for a different snapshot or group key", existing.Name)
 	}
@@ -182,7 +178,7 @@ func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
 		Named("podgrouprestore-creator").
 		For(&corev1.Pod{}, builder.WithPredicates(groupRestorePodPredicate())).
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.Funcs{CreateFunc: snapshotEvents.Create}).
-		Watches(&snapshotv1alpha1.PodGroupRestore{}, handler.Funcs{DeleteFunc: restoreEvents.Delete}).
+		Watches(&snapshotv1alpha1.PodGroupRestore{}, handler.Funcs{CreateFunc: restoreEvents.Create, DeleteFunc: restoreEvents.Delete}).
 		Complete(r)
 }
 
@@ -191,10 +187,17 @@ func (r *PodGroupRestoreCreator) snapshotCreated(ctx context.Context, obj client
 	return r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(obj))
 }
 
-// restoreDeleted wakes Pods that may now reuse the attempt's name.
+// restoreDeleted wakes Pods on creation or deletion, including a foreign
+// attempt that occupies a name derived from another snapshot.
 func (r *PodGroupRestoreCreator) restoreDeleted(ctx context.Context, obj client.Object) []reconcile.Request {
 	restore := obj.(*snapshotv1alpha1.PodGroupRestore)
-	return r.podsRestoringSnapshot(ctx, client.ObjectKey{Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name})
+	name := restore.Spec.SnapshotRef.Name
+	if split := strings.LastIndexByte(restore.Name, '-'); split > 0 && len(restore.Name)-split-1 == 20 {
+		if _, err := hex.DecodeString(restore.Name[split+1:]); err == nil {
+			name = restore.Name[:split]
+		}
+	}
+	return r.podsRestoringSnapshot(ctx, client.ObjectKey{Namespace: restore.Namespace, Name: name})
 }
 
 // podsRestoringSnapshot uses the cache index to look up Pods in a snapshot's namespace.

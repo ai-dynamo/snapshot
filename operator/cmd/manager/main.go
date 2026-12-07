@@ -232,8 +232,8 @@ func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agent
 	if !podGroups.enabled {
 		return nil
 	}
-	if err := controller.IndexPodGroupRestores(context.Background(), mgr.GetFieldIndexer()); err != nil {
-		return fmt.Errorf("index PodGroupRestores: %w", err)
+	if err := controller.IndexPodGroups(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index pod groups: %w", err)
 	}
 	podGroupSnapshotReconciler := &controller.PodGroupSnapshotReconciler{
 		Client:             mgr.GetClient(),

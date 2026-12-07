@@ -17,6 +17,8 @@ import (
 
 // podGroupMemberObservation is what one reconcile saw of one member.
 type podGroupMemberObservation struct {
+	// occupied is the object at the derived name, even when it belongs elsewhere.
+	occupied *snapshotv1alpha1.PodSnapshot
 	// podSnapshot is the member's PodSnapshot: the one at the member's name
 	// that this group controls and whose source is the member's. Nil when
 	// there is none.
