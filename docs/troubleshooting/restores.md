@@ -70,12 +70,13 @@ Re-take the checkpoint with the agent version that will restore it.
 The artifact's content UID and container name must match what the restore
 annotation asked for, and a GPU checkpoint taken through PageBroker
 CustomStorage can only be restored on a node whose agent has CustomStorage
-available.
+available. A checkpoint of a pod group's member restores only with its group.
 
 **Likely causes:**
 
 - The restore mapping names a container that was not the one checkpointed
 - The restore pod landed on a node without CustomStorage support
+- The checkpoint was captured as a member of a pod group, and the restore pod restores it on its own
 
 Check the container mapping on the restore pod against the `PodSnapshot`, and
 the node's agent configuration.
@@ -114,23 +115,6 @@ kubectl describe pod <restore-pod> -n <ns>
 kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 ```
 
-### admitting the pod group
-
-For a member of a pod group, the agent checks that the checkpoint is the
-member's own part of a group capture. It publishes the restore Pod's IP and the
-capture it restores, then waits for every other member's and for every member
-to accept. Nothing has been restored yet, so the attempt ends as `Refused`. A
-member that fails at any step fails the attempt for every other member. Each of
-them then fails at the step it was waiting in, with the reason the first member
-gave, such as `Refused` or `MemberFailed`.
-
-**Likely causes:**
-
-- The checkpoint was captured on its own, or by another member of the group
-- The members restore different captures
-- Another member refused first
-- The attempt's deadline passed before every member arrived
-
 ### building GPU context
 
 The agent builds the mapping PageBroker uses to place checkpointed GPU memory
@@ -147,6 +131,79 @@ A checkpoint reports the same step when the agent builds the context from the
 source container's CUDA processes and GPUs. Check that the source pod still
 holds its GPU allocation and that its CUDA processes are running; a process
 that exited between the checkpoint request and the dump leaves nothing to map.
+
+### admitting the pod group
+
+For a member of a pod group, the agent checks that the checkpoint is the
+member's own part of a group capture. It publishes the restore Pod's IP and the
+capture it restores, then waits for every other member's. It checks that it can
+keep its connections to the other members, and waits for every member to
+accept. Nothing has been restored yet. If a member refuses during admission,
+the attempt ends as `Refused`. If the attempt is still open when its deadline
+expires, it ends as `DeadlineExceeded`. Either way it ends for every member,
+and each other member fails at the step it was waiting in, with the attempt's
+reason.
+
+**Likely causes:**
+
+- The checkpoint was captured on its own, or by another member of the group
+- The checkpoint's pod group section has a version this agent does not restore (`pod group section has version`). Restore with the agent version that took the checkpoint
+- The restore has a different number of members than the capture had (`the capture had <n> members, the restore has <m>`)
+- The members restore different captures, which the message names
+- The restore Pod's IP, or a Pod IP the checkpoint recorded, is not IPv4 (`is not an IPv4 address` or `maps IPv4 addresses only`), which a pod group needs
+- Two members had one Pod IP at capture, or have one now, or the checkpoint records a Pod IP that does not parse. The message names the IPs
+- The agent keeps TCP connections (`tcpEstablished`), and the node's kernel lacks nf_tables or the agent cannot use it in the restore Pod's network namespace (`can hold connections`). The agent checks this for every pod group restore while `tcpEstablished` is on, even when the checkpoint kept no connection to another member
+- The message contains `must be restored onto GPUs in one NVLink clique:` and then names a rank, one of its GPUs, and what differs: the GPU's clique or cluster and the GPU of another rank that it differs from, or the state and status of a GPU that is not ready on its NVLink fabric. Members linked by GPU memory they shared over NVLink at checkpoint, directly or through other members, must be restored onto ready GPUs in one NVLink clique of one cluster. Separate sets of members, which share no memory with each other directly or through other members, may be in different cliques. Compare the GPUs of the restore Pods' nodes with the `nvidia-smi` command below, and move the named member to a node in the other members' clique
+- The same message ends with `shared a multicast object, and their GPUs have no multicast clique in common:` and then lists, for each GPU of the named ranks, the multicast cliques it is in, or that it reported no cliques by type. Members that shared a multicast object, directly or through other members, need GPUs with one `Multicast Pointer` clique common to all of them, which the last column of the `nvidia-smi` command below shows. A GPU that lists none is in an NVLink partition without multicast teams. Restore those members onto GPUs of a partition that has them
+- Another member refused first (`Refused`). Its own restore Pod carries the original error, as shown below
+- A member never arrived, so the attempt's deadline passed (`DeadlineExceeded`)
+- The restore Pod sets `hostNetwork`, and its checkpoint kept TCP connections (`a pod group does not keep the TCP connections of a hostNetwork Pod`). Run the restore Pod on the Pod network, without `hostNetwork`
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.podIP}'
+```
+
+To see where a node's GPUs are in their NVLink fabric, run on that node, or in
+its agent's container:
+
+```bash
+nvidia-smi --query-gpu=uuid,fabric.state,fabric.status,fabric.clusterUuid,fabric.cliqueId,fabric.cliques.entries --format=csv
+```
+
+An `nvidia-smi` older than v615 does not know `fabric.cliques.entries`. Leave
+that field out there. The agent then checks `fabric.cliqueId` alone.
+
+To find the member that refused first, read the `nvidia.com/Restored` message
+of each restore Pod. A member that failed because another one refused carries
+`session failed: Refused`. The member that refused carries the original error:
+
+```bash
+kubectl get pods -n <ns> -o custom-columns='POD:.metadata.name,NODE:.spec.nodeName,MESSAGE:.status.conditions[?(@.type=="nvidia.com/Restored")].message'
+```
+
+Then read the log of the agent on that Pod's node:
+
+```bash
+agent=$(kubectl get pods -n <snapshot-ns> -l app.kubernetes.io/component=snapshot-agent \
+  --field-selector spec.nodeName=<node> -o name)
+kubectl logs $agent -n <snapshot-ns> -c agent | grep '"step"'
+```
+
+### recording that the member started
+
+Once every member of a pod group has accepted, the attempt commits, and the
+agent sets the `nvidia.com/RestoreStarted` condition on the restore Pod before
+it restores anything. If it cannot, the member fails the attempt with
+`MemberFailed`. Other members that had already started fail with it.
+
+**Likely causes:**
+
+- The API server was unreachable or refused the status write
+- The restore Pod was deleted or replaced after the operator pinned it
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions}'
+```
 
 ### mounting agent bundle into placeholder
 
@@ -190,21 +247,31 @@ placeholder for nsrestore to read. Causes are the same as for the bundle mount.
 
 ### keeping the connections to the pod group's other members
 
-A member of a pod group keeps its TCP connections to the other members. Before
-CRIU runs, the agent drops the packets of those connections in the restore
-Pod's network namespace. CRIU then restores the member and waits, before any
-of its processes runs, until every member has restored its sockets
-(`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
-on for the connections that had it, and lets CRIU continue.
+A member of a pod group keeps its direct IPv4 TCP connections to the other
+members' Pod IPs. Before CRIU runs, the agent drops the packets of those
+connections in the restore Pod's network namespace. CRIU then restores the
+member and waits, before any of its processes runs, until every member has
+restored its sockets (`sockets-restored`). The agent then lifts the hold, turns
+`SO_KEEPALIVE` back on for the connections that had it, and lets CRIU continue.
 
 **Likely causes:**
 
-- Another member failed, or the attempt's deadline passed before every member restored its sockets
-- The agent could not write the hold's nftables table in the Pod's network namespace, for example on a node whose kernel lacks nf_tables
+- Another member failed (`MemberFailed`), or the attempt's deadline passed before every member restored its sockets (`DeadlineExceeded`)
+- The agent could not write the hold's nftables table in the Pod's network namespace
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
+A connection through a Kubernetes Service's virtual IP is not kept, even when
+the Service forwards to a member. The member that opened it is restored with
+that socket unconnected. To keep such a connection, connect to the member's Pod
+IP, for example through a headless Service, which gives clients the Pod IPs
+directly. For a headless Service, this command prints `None`:
+
+```bash
+kubectl get service <service> -n <ns> -o jsonpath='{.spec.clusterIP}'
 ```
 
 ### running nsrestore
@@ -370,8 +437,8 @@ first, and the agent then terminates the restored processes.
 
 **Likely causes:**
 
-- Another member failed, and its agent's log carries the step
-- The attempt's deadline passed
+- Another member failed (`MemberFailed`), and its agent's log carries the step
+- The attempt's deadline passed (`DeadlineExceeded`)
 - The coordinator was lost (`CoordinatorLost`)
 
 ```bash

@@ -182,24 +182,6 @@ answer before the checkpoint becomes destructive.
 - The delivery mount is writable
 - The coordinator is not running
 
-### admitting the pod group
-
-For a member of a pod group, the agent publishes the Pod's IP, then waits for
-every other member's and for every member to accept. The cuInterpose coordinator
-of every Pod that runs one inspects as its Pod's relay in the group, and the
-lowest-ranked relay checks the group's topology. Nothing has changed in any
-workload yet, so the attempt ends as `Refused` and every member is left as
-Snapshot found it. A member that fails at any step fails the attempt for every
-other member. Each of them then fails at the step it was waiting in, with the
-reason the first member gave, such as `Refused` or `MemberFailed`.
-
-**Likely causes:**
-
-- The Pod has no IP yet
-- Another member refused first
-- The attempt's deadline passed before every member arrived
-- The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
-
 ### staging CUDA job file
 
 For a driver-managed GPU checkpoint, the agent copies the CUDA checkpoint job
@@ -220,6 +202,49 @@ The agent builds CRIU's dump options from the inspected container and writes
 - A mount layout CRIU options cannot express
 - A staging directory that is not writable
 
+### admitting the pod group
+
+For a member of a pod group, the agent publishes the Pod's IP, then waits for
+every other member's and for every member to accept. The cuInterpose coordinator
+of every Pod that runs one inspects as its Pod's relay in the group, and the
+lowest-ranked relay checks the group's topology. Nothing has changed in any
+workload yet, so however the attempt ends in this step, every member is left as
+Snapshot found it. If a member refuses during admission, the attempt ends as
+`Refused`. If the attempt is still open when its deadline expires, it ends as
+`DeadlineExceeded`. Either way it ends for every member, and each other member
+fails at the step it was waiting in, with the attempt's reason.
+
+**Likely causes:**
+
+- The Pod has no IP yet
+- The Pod's IP is not IPv4 (`is not an IPv4 address`), which a pod group needs
+- The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported. Its error follows `inspect cuinterpose:`
+- The agent and its cuInterpose come from different builds, so the relays' leader wrote no `inspect.fabric-peers` record at all (`recorded no inspect.fabric-peers`), or wrote it in a form this agent does not read (`decode inspect.fabric-peers`). A record that lists no peers is valid and does not cause this. Use the agent image's own cuInterpose
+- Another member refused first (`Refused`), and its agent's log carries the step
+- A member never arrived, for example one whose `checkpointReadinessProbe` never passed, so the attempt's deadline passed (`DeadlineExceeded`)
+- The source Pod sets `hostNetwork` while the agent keeps TCP connections (`a pod group does not keep the TCP connections of a hostNetwork Pod`). Run the Pod on the Pod network, without `hostNetwork`
+
+```bash
+kubectl get pod <source-pod> -n <ns> -o jsonpath='{.status.podIP}'
+```
+
+### recording that the member started
+
+Once every member of a pod group has accepted, the attempt commits, and the
+agent sets the `Started` condition on the member's `PodSnapshotContent` before
+it changes the source. If it cannot, the member fails the attempt with
+`MemberFailed`, and its own source is left as Snapshot found it. Other members
+that had already started fail with it.
+
+**Likely causes:**
+
+- The API server was unreachable or refused the status write
+- The `PodSnapshotContent` was deleted or already failed
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
 ### checkpointing GPU state
 
 The agent checkpoints GPU memory for each CUDA process, through the driver's
@@ -239,16 +264,22 @@ it.
 Once its GPU state is checkpointed, a member of a pod group waits at the
 `net-freeze` barrier until every other member arrives, so no member's network
 freezes while another member still needs it. The step fails when the attempt
-ends first. The source has stopped by then.
+ends first. CRIU has not started yet, so the source has not been dumped. A
+member whose source uses no GPU can still be running, so check the source
+container's state before you capture it again. The state shows `running` while
+the source still runs. The Pod's phase is not enough, since a Pod can stay
+`Running` while one of its containers has stopped.
 
 **Likely causes:**
 
-- Another member failed, and its agent's log carries the step
-- The attempt's deadline passed
+- Another member failed (`MemberFailed`), and its agent's log carries the step
+- The attempt's deadline passed (`DeadlineExceeded`)
 - The coordinator was lost (`CoordinatorLost`)
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+kubectl get pod <source-pod> -n <ns> \
+  -o jsonpath='{.status.containerStatuses[?(@.name=="<container>")].state}{"\n"}'
 ```
 
 ### dumping with CRIU
@@ -263,6 +294,10 @@ CRIU logged.
 
 The agent log carries the CRIU error. Check the source pod against the
 [supported frameworks](../using-snapshot/README.md).
+
+A member of a pod group does not repeat a failed dump, whatever the
+checkpoint's retry limit. The failure ends the attempt for every member, and
+the next capture needs a new `PodGroupSnapshot`.
 
 ### capturing rootfs diff
 
