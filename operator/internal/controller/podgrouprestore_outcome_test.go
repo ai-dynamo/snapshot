@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -319,13 +320,27 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 		r, _ := registrationReconciler(objects...)
 		pinned := reconcileRegistration(t, r, attempt)
 		require.True(t, restoreHasPins(&pinned.Status))
-		// B's release makes the reconcile confirm both reports live.
+		// The cache misses both fixed Pods, so the loss confirmation reads their reports.
 		writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, restoreReleasedReport)
 		deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
 		formed := metav1.NewTime(deadline.Add(-time.Duration(pinned.Spec.DeadlineSeconds) * time.Second))
 		pinned.Status.FormationStartTime, pinned.Status.FormedTime = &formed, &formed
 		require.NoError(t, r.Status().Update(t.Context(), pinned))
-		r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		cache := r.Client
+		podReads := make(map[string]int)
+		var releasedAt time.Time
+		r.Client = interceptor.NewClient(cache.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					podReads[key.Name]++
+					if podReads[key.Name] > 1 {
+						return apierrors.NewNotFound(corev1.Resource("pods"), key.Name)
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+		r.NonCacheReadClient = interceptor.NewClient(cache.(client.WithWatch), interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if err := c.Get(ctx, key, obj, opts...); err != nil {
 					return err
@@ -334,8 +349,8 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 					switch key.Name {
 					case pods[0].Name:
 						// A releases after its report was read, but before the deadline.
-						writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
-						require.True(t, time.Now().Before(deadline), "A's release lands before the deadline")
+						writeRestoreReport(t, cache, pods[0], restoreStartedReport, restoreReleasedReport)
+						releasedAt = time.Now()
 					case pods[1].Name:
 						time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
 					}
@@ -346,12 +361,14 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 
 		got := reconcileRegistration(t, r, attempt)
 
+		require.False(t, releasedAt.IsZero())
+		require.True(t, releasedAt.Before(deadline), "A's release lands before the deadline")
 		require.False(t, time.Now().Before(deadline), "the live confirmation crossed the deadline")
 		assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 		assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, got.Status.Members[0].Phase)
 		assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[1].Phase)
 
-		r.NonCacheReadClient = r.Client
+		r.Client, r.NonCacheReadClient = cache, cache
 		got = reconcileRegistration(t, r, attempt)
 		assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
 		requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionReady, string(snapshotv1alpha1.RestorePhaseReleased))

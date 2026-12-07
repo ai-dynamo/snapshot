@@ -246,11 +246,10 @@ func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agent
 		return fmt.Errorf("set up PodGroupSnapshot controller: %w", err)
 	}
 	restoreCreator := &controller.PodGroupRestoreCreator{
-		Client:             mgr.GetClient(),
-		NonCacheReadClient: mgr.GetAPIReader(),
-		Recorder:           mgr.GetEventRecorderFor("podgrouprestore-creator"),
-		RestoreDeadline:    podGroups.restoreDeadline,
-		FormationTimeout:   podGroups.formationTimeout,
+		Client:           mgr.GetClient(),
+		Recorder:         mgr.GetEventRecorderFor("podgrouprestore-creator"),
+		RestoreDeadline:  podGroups.restoreDeadline,
+		FormationTimeout: podGroups.formationTimeout,
 	}
 	if err := restoreCreator.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("set up PodGroupRestore creator: %w", err)

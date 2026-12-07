@@ -48,7 +48,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, wrote)
 	observed := restorePodObservation{pod: pod, entry: entry}
-	r.prepareClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
+	renderClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
 	require.NotNil(t, observed.claim)
 
 	kubelet := pod.DeepCopy()
@@ -61,7 +61,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	assert.Empty(t, drainEvents(recorder), "a claim conflict only requeues")
 
 	observed = restorePodObservation{pod: kubelet, entry: entry}
-	r.prepareClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
+	renderClaim(restore, &observed, podcontract.ContainerMapping(entry.ContainerMappings[0]))
 	require.NotNil(t, observed.claim)
 	require.NoError(t, r.claimPods(ctx, restore, []restorePodObservation{observed}))
 	got := &corev1.Pod{}
@@ -80,9 +80,16 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	ctx := t.Context()
 	restore, objects, _, _ := formationFixtures(t, "b", "a")
 	cached, _ := registrationReconciler(objects...)
-	observed, err := cached.observeFormation(ctx, restore, true, nil)
+	snapshot, err := resolveRestoreSnapshot(ctx, cached.Client, restore)
 	require.NoError(t, err)
-	require.Len(t, observed.members, 2)
+	candidates, err := cached.restoreCandidates(ctx, restore)
+	require.NoError(t, err)
+	observed, err := cached.resolveRestoreRegistrations(ctx, restore, snapshot, candidates)
+	require.NoError(t, err)
+	members, blocker, err := cached.evaluateFormation(ctx, cached.Client, observed)
+	require.NoError(t, err)
+	require.Nil(t, blocker)
+	require.Len(t, members, 2)
 
 	restore.Namespace = "default"
 	restore.UID, restore.ResourceVersion = "", ""
@@ -90,10 +97,9 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, restore))
 	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
 	// Report progress before any Pod has joined.
-	waiting := restoreFormationObservation{
-		restorePodsObservation: restorePodsObservation{source: observed.source},
-	}
-	wrote, err := r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, waiting, time.Now()))
+	waiting := deriveRestoreFormationStatus(restore, nil, nil, nil, nil, nil, nil, time.Now())
+	countFormingRestoreMembers(&waiting, restorePodsObservation{source: observed.source})
+	wrote, err := r.recordStatus(ctx, restore, waiting)
 	require.NoError(t, err)
 	require.True(t, wrote)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
@@ -101,7 +107,8 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.NotNil(t, restore.Status.JoinedMembers)
 	assert.Zero(t, *restore.Status.JoinedMembers)
 
-	wrote, err = r.recordStatus(ctx, restore, deriveRestoreFormationStatus(restore, observed, time.Now()))
+	formed := deriveRestoreFormationStatus(restore, observed.podRecords(), observed.pods, members, nil, nil, observed.source.content, time.Now())
+	wrote, err = r.recordStatus(ctx, restore, formed)
 	require.NoError(t, err)
 	require.True(t, wrote)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
@@ -120,15 +127,16 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	assert.Zero(t, *restore.Status.ReleasedMembers)
 
 	pins := podGroupRestoreObservation{deadline: restore.Status.FormedTime.Add(time.Hour)}
-	for _, member := range observed.members {
+	for _, member := range members {
 		pod := member.pod.DeepCopy()
 		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(restore.UID)
 		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: pod})
 	}
-	pins.pins, pins.refusal = observeRestorePins(restore, pins.members)
+	var refusal podGroupAdmission
+	pins.pins, refusal = observeRestorePins(restore, pins.members)
 	require.Len(t, pins.pins, len(restore.Status.Members))
-	require.Equal(t, podGroupAdmission{}, pins.refusal)
-	wrote, err = r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, time.Now()))
+	require.Equal(t, podGroupAdmission{}, refusal)
+	wrote, err = r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, refusal, time.Now()))
 	require.NoError(t, err)
 	require.True(t, wrote)
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
@@ -136,7 +144,7 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	for i, member := range restore.Status.Members {
 		assert.True(t, restoreMemberPinned(&member))
 		assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, member.Phase)
-		assert.Equal(t, observed.members[i].entry.UID, member.Pod.UID)
+		assert.Equal(t, members[i].entry.UID, member.Pod.UID)
 	}
 
 	later := metav1.NewTime(restore.Status.FormedTime.Add(time.Second))

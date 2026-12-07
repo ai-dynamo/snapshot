@@ -103,12 +103,11 @@ var podGroupRestoreKind = podGroupKind{
 // members. Admission writes their runtime pins together in one status update.
 func derivePodGroupRestoreStatus(
 	restore *snapshotv1alpha1.PodGroupRestore, records []snapshotv1alpha1.PodGroupRestorePod,
-	observed podGroupRestoreObservation, now time.Time,
+	observed podGroupRestoreObservation, admission podGroupAdmission, now time.Time,
 ) snapshotv1alpha1.PodGroupRestoreStatus {
 	next := restore.Status.DeepCopy()
 	next.Pods = records
 	pastDeadline := !now.Before(observed.deadline)
-	admission := observed.refusal
 	if len(observed.pins) != 0 && !pastDeadline {
 		admission = podGroupAdmission{state: podGroupAdmissionPassed}
 		for i, pin := range observed.pins {
@@ -218,19 +217,6 @@ func restoreHasPins(status *snapshotv1alpha1.PodGroupRestoreStatus) bool {
 		}
 	}
 	return false
-}
-
-// podGroupRestoreChangeIsIrreversible requires a live observation before
-// pinning, recording a final phase or outcome, or releasing the finalizer.
-func podGroupRestoreChangeIsIrreversible(restore *snapshotv1alpha1.PodGroupRestore, desired *snapshotv1alpha1.PodGroupRestoreStatus) bool {
-	if !restoreHasPins(&restore.Status) && restoreHasPins(desired) {
-		return true
-	}
-	return isIrreversiblePodGroupChange(
-		podGroupRestoreMemberViews(restore.Status.Members), podGroupRestoreMemberViews(desired.Members),
-		restore.Status.Conditions, desired.Conditions,
-		!restore.DeletionTimestamp.IsZero() && podGroupRestoreFinished(desired),
-	)
 }
 
 // podGroupRestoreMemberViews presents the members in the rank order saved

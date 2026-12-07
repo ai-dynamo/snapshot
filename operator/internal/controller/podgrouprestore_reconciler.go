@@ -59,41 +59,114 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		return r.reconcileFormedRestore(ctx, restore)
 	}
 
-	observed, err := r.observeFormation(ctx, restore, false, nil)
-	if err != nil {
-		return ctrl.Result{}, err
+	now := time.Now()
+	snapshot, snapshotErr := resolveRestoreSnapshot(ctx, r.Client, restore)
+	// A cache miss can lead to cancellation, so check the current identity
+	// before using the snapshot to resolve candidates.
+	confirmedIdentity := snapshot == nil && snapshotErr == nil
+	if confirmedIdentity {
+		var err error
+		snapshot, err = confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
+		snapshotErr = errors.Join(snapshotErr, err)
 	}
-	desired := deriveRestoreFormationStatus(restore, observed, time.Now())
-	if formationNeedsConfirmation(restore.Status, desired) {
-		// A clean live read does not clear an error from this pass.
-		observed, err = r.observeFormation(ctx, restore, true, observed.incompleteErr)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		desired = deriveRestoreFormationStatus(restore, observed, time.Now())
+	candidates, listErr := r.restoreCandidates(ctx, restore)
+	var observed restorePodsObservation
+	var readErr error
+	if listErr == nil {
+		observed, readErr = r.resolveRestoreRegistrations(ctx, restore, snapshot, candidates)
 	}
-	if err := r.applyRestoreProgress(ctx, restore, desired, observed.pods, observed.incompleteErr); err != nil {
+	readErr = errors.Join(snapshotErr, listErr, readErr)
+
+	expired := formationExpired(restore, now)
+	var members []restorePodObservation
+	var blocker, failure *podGroupCause
+	if readErr == nil && !expired {
+		members, blocker, readErr = r.evaluateFormation(ctx, r.Client, observed)
+	}
+
+	// One snapshot GET serves cancellation, timeout, formation, and any
+	// new mapping or claim that relies on this snapshot incarnation.
+	if !confirmedIdentity && (expired ||
+		(readErr == nil && (len(members) != 0 || restoreRegistrationNeedsConfirmation(restore.Status.Pods, observed)))) {
+		snapshot, snapshotErr = confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
+		readErr = errors.Join(readErr, snapshotErr)
+	}
+	switch {
+	case snapshotErr != nil:
+		// Without the current snapshot, cancellation and expiry are undecided.
+	case snapshot == nil:
+		observed.pods = nil
+		failure = &podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled,
+			fmt.Sprintf("PodGroupSnapshot %q is gone, replaced, or being deleted", restore.Spec.SnapshotRef.Name)}
+		blocker = &podGroupCause{snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot and its bound content"}
+	case expired:
+		failure = &podGroupCause{snapshotv1alpha1.PodGroupReasonFormationTimeout,
+			fmt.Sprintf("the group did not form within %d seconds", restore.Spec.FormationTimeoutSeconds)}
+	case readErr == nil && len(members) != 0:
+		members, blocker, readErr = r.confirmRestoreFormation(ctx, restore, snapshot, &observed)
+	}
+	records := observed.podRecords()
+	if failure != nil && failure.reason == snapshotv1alpha1.PodGroupReasonCancelled {
+		records = restore.Status.Pods
+	}
+
+	if readErr != nil {
+		records = restoreIdentitiesAfterReadError(restore.Status.Pods, observed)
+		members, blocker = nil, nil
+	}
+	desired := deriveRestoreFormationStatus(restore, records, observed.pods, members, blocker,
+		failure, observed.source.content, now)
+	if desired.FormedTime == nil && readErr == nil && (failure == nil || failure.reason != snapshotv1alpha1.PodGroupReasonCancelled) {
+		countFormingRestoreMembers(&desired, observed)
+	}
+	if readErr != nil {
+		return ctrl.Result{}, r.recordRestoreReadError(ctx, restore, desired, readErr)
+	}
+	if err := r.applyRestoreProgress(ctx, restore, desired, observed.pods); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
 }
 
+// confirmRestoreSnapshotIdentity checks the snapshot before forming, ending
+// formation, recording mappings, or claiming Pods for this incarnation.
+func confirmRestoreSnapshotIdentity(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (*snapshotv1alpha1.PodGroupSnapshot, error) {
+	key := client.ObjectKey{Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name}
+	var snapshot snapshotv1alpha1.PodGroupSnapshot
+	err := reader.Get(ctx, key, &snapshot)
+	var reason string
+	switch {
+	case apierrors.IsNotFound(err):
+		reason = "snapshot not found"
+	case err != nil:
+		return nil, fmt.Errorf("confirm PodGroupSnapshot %s for restore: %w", key, err)
+	case snapshot.UID != restore.Spec.SnapshotRef.UID:
+		reason = "snapshot UID changed"
+	case !snapshot.DeletionTimestamp.IsZero():
+		reason = "snapshot is being deleted"
+	default:
+		return &snapshot, nil
+	}
+	log.FromContext(ctx).V(1).Info("Skip pod group work", "restore", client.ObjectKeyFromObject(restore), "reason", reason)
+	return nil, nil
+}
+
 // reconcileInactiveRestore prunes recorded Pods and cleans up an ended attempt.
 func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
-	observed := r.observeRecordedRestorePods(ctx, restore)
+	observed, readErr := r.resolveRecordedRestorePods(ctx, restore)
 	next := restore.Status.DeepCopy()
-	next.Pods = observed.podRecords(restore.Status.Pods)
+	next.Pods = observed.podRecords()
+	if readErr != nil {
+		next.Pods = restoreIdentitiesAfterReadError(restore.Status.Pods, observed)
+	}
 	if !restore.DeletionTimestamp.IsZero() && !podGroupRestoreFinished(next) && !restoreAbandoned(next) {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupRestoreKind.cancelledMessage}, time.Now())
 	}
-	if _, err := r.recordStatus(ctx, restore, *next); err != nil {
-		return err
+	if readErr != nil {
+		return r.recordRestoreReadError(ctx, restore, *next, readErr)
 	}
-	if observed.incompleteErr != nil {
-		return observed.incompleteErr
-	}
-	return r.cleanupRestore(ctx, restore)
+	return r.applyRestoreProgress(ctx, restore, *next, nil)
 }
 
 // cleanupRestore deletes a finished or abandoned attempt once all its recorded
@@ -131,14 +204,14 @@ func restoreAcceptsPods(restore *snapshotv1alpha1.PodGroupRestore) bool {
 // Claims based on new status wait for the next pass through the watch.
 func (r *PodGroupRestoreReconciler) applyRestoreProgress(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, desired snapshotv1alpha1.PodGroupRestoreStatus,
-	pods []restorePodObservation, incompleteErr error,
+	pods []restorePodObservation,
 ) error {
 	wrote, err := r.recordStatus(ctx, restore, desired)
 	if err != nil {
+		if apierrors.IsConflict(err) {
+			return nil
+		}
 		return err
-	}
-	if incompleteErr != nil {
-		return incompleteErr
 	}
 	if err := r.cleanupRestore(ctx, restore); err != nil {
 		return err
@@ -147,6 +220,17 @@ func (r *PodGroupRestoreReconciler) applyRestoreProgress(
 		return nil
 	}
 	return r.claimPods(ctx, restore, pods)
+}
+
+// recordRestoreReadError saves status derived from verified information. An
+// incomplete pass makes no claims or cleanup decisions.
+func (r *PodGroupRestoreReconciler) recordRestoreReadError(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
+	desired snapshotv1alpha1.PodGroupRestoreStatus, readErr error,
+) error {
+	if _, err := r.recordStatus(ctx, restore, desired); err != nil && !apierrors.IsConflict(err) {
+		return errors.Join(readErr, err)
+	}
+	return readErr
 }
 
 // claimPods applies prepared patches after checking the attempt accepts work.

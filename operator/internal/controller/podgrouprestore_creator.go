@@ -38,15 +38,13 @@ import (
 // for its snapshot and group key.
 type PodGroupRestoreCreator struct {
 	client.Client
-	NonCacheReadClient client.Reader
-	Recorder           record.EventRecorder
-	RestoreDeadline    time.Duration
-	FormationTimeout   time.Duration
+	Recorder         record.EventRecorder
+	RestoreDeadline  time.Duration
+	FormationTimeout time.Duration
 }
 
-// Reconcile checks for an existing attempt in the cache. Live reads confirm
-// that a Pod still needs an attempt before creation or a pending Event.
-// Concurrent creates use the same name.
+// Reconcile derives the attempt from the cached declaration and snapshot.
+// Concurrent creates use the same name. Their watch resolves a name race.
 func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	pod, snapshot, declaration, err := readRestoreInputs(ctx, r.Client, req.NamespacedName)
 	if err != nil || pod == nil {
@@ -64,10 +62,6 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
-	pod, snapshot, declaration, err = readRestoreInputs(ctx, r.NonCacheReadClient, req.NamespacedName)
-	if err != nil || pod == nil {
-		return ctrl.Result{}, err
-	}
 	if snapshot == nil || !snapshot.DeletionTimestamp.IsZero() {
 		key := client.ObjectKey{Namespace: pod.Namespace, Name: declaration.SnapshotName}
 		suffix := ""
@@ -76,7 +70,7 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		r.Recorder.Eventf(pod, corev1.EventTypeNormal, podcontract.RestoreReasonSnapshotPending,
 			"Waiting for PodGroupSnapshot %s%s", key, suffix)
-		// Recheck and try to refresh the Event while the Pod waits.
+		// Re-emit before the Event expires while the Pod is still waiting.
 		return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
 	}
 	restore := r.newRestore(snapshot, declaration)
@@ -173,7 +167,7 @@ func groupRestorePodPredicate() predicate.Predicate {
 // releases its name.
 func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
 	snapshotEvents := handler.EnqueueRequestsFromMapFunc(r.snapshotCreated)
-	restoreEvents := handler.EnqueueRequestsFromMapFunc(r.restoreDeleted)
+	restoreEvents := handler.EnqueueRequestsFromMapFunc(r.restoreToPods)
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("podgrouprestore-creator").
 		For(&corev1.Pod{}, builder.WithPredicates(groupRestorePodPredicate())).
@@ -187,9 +181,9 @@ func (r *PodGroupRestoreCreator) snapshotCreated(ctx context.Context, obj client
 	return r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(obj))
 }
 
-// restoreDeleted wakes Pods on creation or deletion, including a foreign
+// restoreToPods wakes Pods on creation or deletion, including a foreign
 // attempt that occupies a name derived from another snapshot.
-func (r *PodGroupRestoreCreator) restoreDeleted(ctx context.Context, obj client.Object) []reconcile.Request {
+func (r *PodGroupRestoreCreator) restoreToPods(ctx context.Context, obj client.Object) []reconcile.Request {
 	restore := obj.(*snapshotv1alpha1.PodGroupRestore)
 	name := restore.Spec.SnapshotRef.Name
 	if split := strings.LastIndexByte(restore.Name, '-'); split > 0 && len(restore.Name)-split-1 == 20 {

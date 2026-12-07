@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,36 +37,53 @@ type restorePodsObservation struct {
 	source       restoreSource
 	pods         []restorePodObservation
 	limitReached bool
-
-	// With incompleteErr set, the pass can still record verified identities and
-	// outcomes. New mappings, claims, formation, and cleanup wait for a
-	// successful pass. The reconcile returns the error after recording status.
-	incompleteErr error
 }
 
-// podRecords returns the observed identities. An incomplete observation
-// keeps saved entries and defers new mappings until a clean reconcile.
-func (o restorePodsObservation) podRecords(previous []snapshotv1alpha1.PodGroupRestorePod) []snapshotv1alpha1.PodGroupRestorePod {
-	var saved map[types.UID]snapshotv1alpha1.PodGroupRestorePod
-	if o.incompleteErr != nil {
-		saved = make(map[types.UID]snapshotv1alpha1.PodGroupRestorePod, len(previous))
-		for _, entry := range previous {
-			saved[entry.UID] = entry
-		}
-	}
+// podRecords returns the observed records in registration order.
+func (o restorePodsObservation) podRecords() []snapshotv1alpha1.PodGroupRestorePod {
 	var records []snapshotv1alpha1.PodGroupRestorePod
 	for _, pod := range o.pods {
+		records = append(records, pod.entry)
+	}
+	return records
+}
+
+// restoreIdentitiesAfterReadError preserves saved records and adds only the
+// identities that were verified before a registration read failed.
+func restoreIdentitiesAfterReadError(previous []snapshotv1alpha1.PodGroupRestorePod, observed restorePodsObservation) []snapshotv1alpha1.PodGroupRestorePod {
+	records := slices.Clone(previous)
+	savedUIDs := make(map[types.UID]struct{}, len(previous))
+	for _, entry := range previous {
+		savedUIDs[entry.UID] = struct{}{}
+	}
+	for _, pod := range observed.pods {
 		entry := pod.entry
-		if o.incompleteErr != nil {
-			if old, ok := saved[entry.UID]; ok {
-				entry = old
-			} else {
-				entry.ContainerMappings = nil
-			}
+		if _, saved := savedUIDs[entry.UID]; saved {
+			continue
 		}
+		entry.ContainerMappings = nil
 		records = append(records, entry)
 	}
 	return records
+}
+
+// restoreRegistrationNeedsConfirmation finds the writes that rest on the
+// snapshot's current identity. Saved mappings and observations of existing
+// claims do not require a confirmation.
+func restoreRegistrationNeedsConfirmation(previous []snapshotv1alpha1.PodGroupRestorePod, observed restorePodsObservation) bool {
+	mapped := make(map[types.UID]struct{}, len(previous))
+	for _, entry := range previous {
+		if len(entry.ContainerMappings) != 0 {
+			mapped[entry.UID] = struct{}{}
+		}
+	}
+	for _, pod := range observed.pods {
+		_, alreadyMapped := mapped[pod.entry.UID]
+		if pod.claim != nil || (!alreadyMapped && len(pod.entry.ContainerMappings) != 0) {
+			return true
+		}
+	}
+	return false
 }
 
 // restoreSource is the expected snapshot and its bound content, when available.
@@ -75,24 +91,30 @@ type restoreSource struct {
 	snapshot *snapshotv1alpha1.PodGroupSnapshot
 	content  *snapshotv1alpha1.PodGroupSnapshotContent
 	bindings map[string]snapshotv1alpha1.ObjectIdentity
-	live     bool
 }
 
-// readRestoreSource reads the snapshot and its bound record by their UIDs.
-// If reading the content fails, the returned source still has the snapshot.
-func readRestoreSource(
+// resolveRestoreSnapshot looks up the snapshot incarnation from the cache.
+func resolveRestoreSnapshot(
 	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore,
-) (restoreSource, error) {
+) (*snapshotv1alpha1.PodGroupSnapshot, error) {
 	snapshot := &snapshotv1alpha1.PodGroupSnapshot{}
 	key := client.ObjectKey{Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name}
 	if err := reader.Get(ctx, key, snapshot); err != nil {
-		return restoreSource{}, client.IgnoreNotFound(err)
+		return nil, client.IgnoreNotFound(err)
 	}
 	if snapshot.UID != restore.Spec.SnapshotRef.UID || !snapshot.DeletionTimestamp.IsZero() {
-		return restoreSource{}, nil
+		return nil, nil
 	}
+	return snapshot, nil
+}
+
+// resolveRestoreSource reads the bound record from the cache. The source still
+// carries the snapshot if the record lookup fails.
+func resolveRestoreSource(
+	ctx context.Context, reader client.Reader, snapshot *snapshotv1alpha1.PodGroupSnapshot,
+) (restoreSource, error) {
 	source := restoreSource{snapshot: snapshot}
-	if snapshot.Status.BoundGroupContentRef == nil {
+	if snapshot == nil || snapshot.Status.BoundGroupContentRef == nil {
 		return source, nil
 	}
 	content, err := readGroupContent(ctx, reader, snapshot)
@@ -111,95 +133,90 @@ func (s restoreSource) hasMember(id string) bool {
 	})
 }
 
-// observePods keeps each recorded UID until the API server confirms it is
-// gone. The cache index limits ordinary discovery to declared Pods. The live
-// pass also discovers new Pods through the API server before fixing membership.
-// Mapping errors still allow the pass to observe Pod identities.
-func (r *PodGroupRestoreReconciler) observePods(
-	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool,
-) (restorePodsObservation, error) {
-	var out restorePodsObservation
-	var reader client.Reader = r.Client
+// listRestoreCandidates uses the attempt's selector. Candidate resolution
+// separately checks the whole group key.
+func listRestoreCandidates(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, extra ...client.ListOption) ([]corev1.Pod, error) {
+	var candidates corev1.PodList
 	options := []client.ListOption{
 		client.InNamespace(restore.Namespace), client.MatchingLabels(restore.Spec.Selector.MatchLabels),
 	}
-	if confirm {
-		reader = r.NonCacheReadClient
-	} else {
-		options = append(options, client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
+	if err := reader.List(ctx, &candidates, append(options, extra...)...); err != nil {
+		return nil, err
 	}
-	var candidates corev1.PodList
-	if err := reader.List(ctx, &candidates, options...); err != nil {
-		return out, err
-	}
-	if restore.Status.FormedTime != nil && !restoreRegistrationNeedsSource(restore, candidates.Items) {
-		return r.observeRecordedRestorePods(ctx, restore), nil
-	}
-	source, err := readRestoreSource(ctx, reader, restore)
-	source.live = confirm
-	// The snapshot and its content have different watches. A Ready snapshot
-	// can reach the cache before its content or bindings.
-	if err == nil && !confirm && source.snapshot != nil &&
-		meta.IsStatusConditionTrue(source.snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) &&
-		(source.content == nil || len(source.bindings) < len(source.content.Spec.Members)) {
-		source, err = readRestoreSource(ctx, r.NonCacheReadClient, restore)
-		source.live = true
-	}
-	// A snapshot read error prevents cancellation or expiry decisions
-	// before formation. Content reads only affect registration.
-	if err != nil && source.snapshot == nil && restore.Status.FormedTime == nil {
-		return out, err
-	}
-	out.source, out.incompleteErr = source, err
 	slices.SortFunc(candidates.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
-	byName := make(map[string]*corev1.Pod, len(candidates.Items))
-	for i := range candidates.Items {
-		pod := &candidates.Items[i]
+	return candidates.Items, nil
+}
+
+// resolveRestorePods observes late registrations independently of the fixed members.
+func (r *PodGroupRestoreReconciler) resolveRestorePods(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) (restorePodsObservation, error) {
+	candidates, err := r.restoreCandidates(ctx, restore)
+	if err != nil {
+		return restorePodsObservation{}, err
+	}
+	if !restoreRegistrationNeedsSource(restore, candidates) {
+		return r.resolveRecordedRestorePods(ctx, restore)
+	}
+	snapshot, err := resolveRestoreSnapshot(ctx, r.Client, restore)
+	if err != nil {
+		return restorePodsObservation{}, err
+	}
+	return r.resolveRestoreRegistrations(ctx, restore, snapshot, candidates)
+}
+
+func (r *PodGroupRestoreReconciler) restoreCandidates(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) ([]corev1.Pod, error) {
+	return listRestoreCandidates(ctx, r.Client, restore, client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
+}
+
+// resolveRestoreRegistrations uses the cache for registration. A recorded Pod
+// is pruned only when its name and UID check confirms it is gone.
+func (r *PodGroupRestoreReconciler) resolveRestoreRegistrations(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
+	snapshot *snapshotv1alpha1.PodGroupSnapshot, candidates []corev1.Pod,
+) (restorePodsObservation, error) {
+	source, sourceErr := resolveRestoreSource(ctx, r.Client, snapshot)
+	out := restorePodsObservation{source: source}
+
+	// Handle saved identities first so new Pods cannot displace them at the cap.
+	byName := make(map[string]*corev1.Pod, len(candidates))
+	for i := range candidates {
+		pod := &candidates[i]
 		byName[pod.Name] = pod
 	}
-
+	errs := []error{sourceErr}
 	for _, entry := range restore.Status.Pods {
-		pod, err := r.recordedPod(ctx, restore.Namespace, entry, byName[entry.Name], confirm)
+		pod, err := r.resolveRecordedPod(ctx, restore.Namespace, entry, byName[entry.Name])
 		if err != nil {
-			out.incompleteErr = errors.Join(out.incompleteErr, err)
+			errs = append(errs, err)
 			out.pods = append(out.pods, restorePodObservation{entry: entry})
-			continue
-		}
-		if pod == nil {
-			continue
-		}
-		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, entry)
-		if err != nil {
-			out.incompleteErr = errors.Join(out.incompleteErr, err)
-		}
-		if observed.entry.UID != "" {
+		} else if pod != nil {
+			observed, err := resolveRestorePod(ctx, r.Client, restore, source, pod, entry)
+			errs = append(errs, err)
 			out.pods = append(out.pods, observed)
 		}
 		if candidate := byName[entry.Name]; candidate != nil && candidate.UID == entry.UID {
 			delete(byName, entry.Name)
 		}
 	}
-	for i := range candidates.Items {
-		pod := &candidates.Items[i]
+
+	// Keep verified identities even when artifact reads cannot supply a mapping.
+	for i := range candidates {
+		pod := &candidates[i]
 		if byName[pod.Name] == nil {
 			continue
 		}
 		if len(out.pods) >= maxRestorePods {
-			if _, ok := restorePodDeclaration(pod, restore, out.source); ok {
+			if _, ok := restorePodDeclaration(pod, restore, source); ok {
 				out.limitReached = true
 				break
 			}
 			continue
 		}
-		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, snapshotv1alpha1.PodGroupRestorePod{})
-		if err != nil {
-			out.incompleteErr = errors.Join(out.incompleteErr, err)
-		}
+		observed, err := resolveRestorePod(ctx, r.Client, restore, source, pod, snapshotv1alpha1.PodGroupRestorePod{})
+		errs = append(errs, err)
 		if observed.entry.UID != "" {
 			out.pods = append(out.pods, observed)
 		}
 	}
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // restoreRegistrationNeedsSource checks whether a candidate still needs to
@@ -220,16 +237,17 @@ func restoreRegistrationNeedsSource(restore *snapshotv1alpha1.PodGroupRestore, c
 	return false
 }
 
-// observeRecordedRestorePods keeps the registered identities that still
+// resolveRecordedRestorePods keeps the registered identities that still
 // exist, even after an attempt stops taking new registrations.
-func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
+func (r *PodGroupRestoreReconciler) resolveRecordedRestorePods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
-) restorePodsObservation {
+) (restorePodsObservation, error) {
 	var out restorePodsObservation
+	var errs []error
 	for _, entry := range restore.Status.Pods {
-		pod, err := r.recordedPod(ctx, restore.Namespace, entry, nil, false)
+		pod, err := r.resolveRecordedPod(ctx, restore.Namespace, entry, nil)
 		if err != nil {
-			out.incompleteErr = errors.Join(out.incompleteErr, err)
+			errs = append(errs, err)
 			out.pods = append(out.pods, restorePodObservation{entry: entry})
 			continue
 		}
@@ -241,19 +259,19 @@ func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
 			out.pods = append(out.pods, restorePodObservation{pod: pod, entry: entry})
 		}
 	}
-	return out
+	return out, errors.Join(errs...)
 }
 
-// recordedPod returns the recorded UID. A listed Pod comes from the live list
-// during confirmation. If it is absent or has another UID, look up the exact name.
-func (r *PodGroupRestoreReconciler) recordedPod(
-	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, listed *corev1.Pod, confirm bool,
+// resolveRecordedPod uses the cache on the steady path. A missing cached
+// identity needs confirmation before its saved entry can be removed.
+func (r *PodGroupRestoreReconciler) resolveRecordedPod(
+	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, listed *corev1.Pod,
 ) (*corev1.Pod, error) {
 	if listed != nil && listed.UID == entry.UID {
 		return listed, nil
 	}
 	key := client.ObjectKey{Namespace: namespace, Name: entry.Name}
-	if !confirm && listed == nil {
+	if listed == nil {
 		cached, err := readRestorePod(ctx, r.Client, key)
 		if err != nil {
 			return nil, err
@@ -262,11 +280,16 @@ func (r *PodGroupRestoreReconciler) recordedPod(
 			return cached, nil
 		}
 	}
-	live, err := readRestorePod(ctx, r.NonCacheReadClient, key)
-	if err != nil || live == nil || live.UID != entry.UID {
+	return confirmRecordedPod(ctx, r.NonCacheReadClient, key, entry.UID)
+}
+
+// confirmRecordedPod verifies a cache miss or replacement before pruning.
+func confirmRecordedPod(ctx context.Context, reader client.Reader, key client.ObjectKey, uid types.UID) (*corev1.Pod, error) {
+	pod, err := readRestorePod(ctx, reader, key)
+	if err != nil || pod == nil || pod.UID != uid {
 		return nil, err
 	}
-	return live, nil
+	return pod, nil
 }
 
 // readRestorePod returns nil when the named Pod is absent.
@@ -295,16 +318,16 @@ func restorePodDeclaration(
 	return declaration, err == nil && (!claimed || claim == restore.UID)
 }
 
-// observeRestorePod resolves only unsaved mappings and prepares claims from
+// resolveRestorePod resolves only unsaved mappings and prepares claims from
 // the observed Pod. A recorded Pod stays visible even when it stops matching.
-func (r *PodGroupRestoreReconciler) observeRestorePod(
-	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, source *restoreSource,
+func resolveRestorePod(
+	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, source restoreSource,
 	pod *corev1.Pod, entry snapshotv1alpha1.PodGroupRestorePod,
 ) (restorePodObservation, error) {
 	out := restorePodObservation{pod: pod, entry: entry}
 	claimUID, _, _ := podcontract.RestoreGroupClaimOf(pod.Annotations)
 	out.entry.Claimed = claimUID == restore.UID
-	declaration, matches := restorePodDeclaration(pod, restore, *source)
+	declaration, matches := restorePodDeclaration(pod, restore, source)
 	out.candidate = matches && (entry.UID == "" || entry.MemberID == declaration.MemberID)
 	if !out.candidate || (entry.UID != "" && out.entry.Claimed && len(entry.ContainerMappings) != 0) {
 		return out, nil
@@ -316,38 +339,18 @@ func (r *PodGroupRestoreReconciler) observeRestorePod(
 		}
 		return out, nil
 	}
-	var contentErr error
-	if !source.live {
-		live, err := readRestoreSource(ctx, r.NonCacheReadClient, restore)
-		if err != nil && live.snapshot == nil {
-			return out, err
-		}
-		live.live = true
-		*source = live
-		contentErr = err
-	}
-	declaration, matches = restorePodDeclaration(pod, restore, *source)
-	claimUID, _, _ = podcontract.RestoreGroupClaimOf(pod.Annotations)
-	out.pod, out.entry.Claimed = pod, claimUID == restore.UID
-	out.candidate = matches && (entry.UID == "" || entry.MemberID == declaration.MemberID)
-	if !out.candidate {
-		return out, contentErr
-	}
 	if entry.UID == "" {
 		out.entry.Name, out.entry.UID, out.entry.MemberID = pod.Name, pod.UID, declaration.MemberID
 	}
-	if contentErr != nil {
-		return out, contentErr
-	}
 	if len(entry.ContainerMappings) != 0 {
-		r.prepareClaim(restore, &out, podcontract.ContainerMapping(entry.ContainerMappings[0]))
+		renderClaim(restore, &out, podcontract.ContainerMapping(entry.ContainerMappings[0]))
 		return out, nil
 	}
 
 	if !source.hasMember(out.entry.MemberID) {
 		return out, nil
 	}
-	captured, err := r.capturedContainer(ctx, *source, out.entry.MemberID)
+	captured, err := resolveCapturedContainer(ctx, reader, source, out.entry.MemberID)
 	if err != nil {
 		return out, err
 	}
@@ -360,24 +363,24 @@ func (r *PodGroupRestoreReconciler) observeRestorePod(
 		out.blocker = contractBlocker(pod, err)
 		return out, nil
 	}
-	r.prepareClaim(restore, &out, mapping)
+	renderClaim(restore, &out, mapping)
 	if out.blocker == nil {
 		out.entry.ContainerMappings = []snapshotv1alpha1.PodGroupRestoreContainerMapping{snapshotv1alpha1.PodGroupRestoreContainerMapping(mapping)}
 	}
 	return out, nil
 }
 
-// capturedContainer reads the member content by its bound identity. An absent
+// resolveCapturedContainer reads the member content by its bound identity. An absent
 // or replaced artifact cannot supply a mapping.
-func (r *PodGroupRestoreReconciler) capturedContainer(
-	ctx context.Context, source restoreSource, memberID string,
+func resolveCapturedContainer(
+	ctx context.Context, reader client.Reader, source restoreSource, memberID string,
 ) (string, error) {
 	binding := source.bindings[memberID]
 	if binding.UID == "" {
 		return "", nil
 	}
 	content := &snapshotv1alpha1.PodSnapshotContent{}
-	if err := r.NonCacheReadClient.Get(ctx, client.ObjectKey{Name: binding.Name}, content); err != nil {
+	if err := reader.Get(ctx, client.ObjectKey{Name: binding.Name}, content); err != nil {
 		return "", client.IgnoreNotFound(err)
 	}
 	membership := content.Spec.PodGroup
@@ -389,9 +392,9 @@ func (r *PodGroupRestoreReconciler) capturedContainer(
 	return containers[0], nil
 }
 
-// prepareClaim validates the full destination. ClaimGroupTarget validates the
+// renderClaim validates the full destination. ClaimGroupTarget validates the
 // same contract for an unclaimed Pod and returns its patch object.
-func (r *PodGroupRestoreReconciler) prepareClaim(
+func renderClaim(
 	restore *snapshotv1alpha1.PodGroupRestore, out *restorePodObservation, mapping podcontract.ContainerMapping,
 ) {
 	if out.entry.Claimed {

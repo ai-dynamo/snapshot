@@ -5,7 +5,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -20,11 +19,10 @@ import (
 )
 
 // podGroupRestoreObservation holds the fixed members' reports, the complete
-// runtime pins when available, and any refusal before pinning.
+// runtime pins when available, and the restore deadline.
 type podGroupRestoreObservation struct {
 	members  []podGroupRestoreMemberObservation
 	pins     []restoreRuntimePin
-	refusal  podGroupAdmission
 	deadline time.Time
 }
 
@@ -42,95 +40,177 @@ type podGroupRestoreMemberObservation struct {
 func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
 ) (ctrl.Result, error) {
-	var pods restorePodsObservation
-	var err error
+	var registered restorePodsObservation
+	var registrationErr error
 	if restoreAcceptsPods(restore) {
-		pods, err = r.observePods(ctx, restore, false)
+		registered, registrationErr = r.resolveRestorePods(ctx, restore)
 	} else {
-		pods = r.observeRecordedRestorePods(ctx, restore)
+		registered, registrationErr = r.resolveRecordedRestorePods(ctx, restore)
 	}
-	// Registration is independent of the fixed members' outcomes.
-	incompleteErr := errors.Join(err, pods.incompleteErr)
 	records := restore.Status.Pods
-	if incompleteErr == nil {
-		records = pods.podRecords(records)
+	var claims []restorePodObservation
+	if registrationErr == nil {
+		records = registered.podRecords()
+		claims = registered.pods
+		if restoreRegistrationNeedsConfirmation(restore.Status.Pods, registered) {
+			snapshot, err := confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
+			registrationErr = err
+			if snapshot == nil {
+				records, claims = restore.Status.Pods, nil
+			}
+		}
 	}
-	// A read that crosses the deadline may miss an earlier member's release.
+	// Sample the clock before observing reports. A read that crosses the
+	// deadline may miss a release that happened during that read.
 	now := time.Now()
-	observed, err := observeRestoreMembers(ctx, r.Client, restore, now)
+	observed, err := resolveRestoreMembers(ctx, r.Client, restore)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	desired := derivePodGroupRestoreStatus(restore, records, observed, now)
-	if podGroupRestoreChangeIsIrreversible(restore, &desired) {
-		now = time.Now()
-		observed, err = observeRestoreMembers(ctx, r.NonCacheReadClient, restore, now)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-		desired = derivePodGroupRestoreStatus(restore, records, observed, now)
+	var refusal podGroupAdmission
+	switch {
+	case !now.Before(observed.deadline):
+		err = confirmRestoreDeadline(ctx, r.NonCacheReadClient, restore, observed.members)
+	case !restoreHasPins(&restore.Status) && restoreAcceptsPods(restore):
+		refusal, err = r.resolveRestorePinning(ctx, restore, &observed)
+	default:
+		err = confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members)
 	}
-	if !restoreHasPins(&restore.Status) && restoreHasPins(&desired) {
-		// With no saved pins, no member has started work or reported release.
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+
+	// Before pins exist, no member can have reported a release. Recheck the
+	// clock before admitting newly confirmed pins.
+	if len(observed.pins) != 0 {
 		if pinTime := time.Now(); !pinTime.Before(observed.deadline) {
-			desired = derivePodGroupRestoreStatus(restore, records, observed, pinTime)
+			now = pinTime
 		}
 	}
-	if err := r.applyRestoreProgress(ctx, restore, desired, pods.pods, incompleteErr); err != nil {
+	desired := derivePodGroupRestoreStatus(restore, records, observed, refusal, now)
+	if registrationErr != nil {
+		return ctrl.Result{}, r.recordRestoreReadError(ctx, restore, desired, registrationErr)
+	}
+	if err := r.applyRestoreProgress(ctx, restore, desired, claims); err != nil {
 		return ctrl.Result{}, err
 	}
 	wait := podGroupRequeue(observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
 	return ctrl.Result{RequeueAfter: wait}, nil
 }
 
-// observeRestoreMembers reads the fixed Pods by name and UID. Once the pins
-// exist, only member reports and the attempt's own deadline decide outcomes.
-func observeRestoreMembers(
-	ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, now time.Time,
-) (podGroupRestoreObservation, error) {
+// resolveRestoreMembers reads the current reports of the fixed members.
+func resolveRestoreMembers(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (podGroupRestoreObservation, error) {
 	out := podGroupRestoreObservation{
 		members:  make([]podGroupRestoreMemberObservation, len(restore.Status.Members)),
 		deadline: restore.Status.FormedTime.Add(time.Duration(restore.Spec.DeadlineSeconds) * time.Second),
-	}
-	pinned := restoreHasPins(&restore.Status)
-	canPin := !pinned && restoreAcceptsPods(restore) && now.Before(out.deadline)
-	if canPin {
-		admission, err := restoreSourceRefusal(ctx, reader, restore)
-		if err != nil {
-			return out, err
-		}
-		if admission.state == podGroupAdmissionRefused {
-			out.refusal = admission
-			return out, nil
-		}
 	}
 	for i := range restore.Status.Members {
 		member := &restore.Status.Members[i]
 		if isRestorePhaseFinal(member.Phase) && (member.StartedAt != nil || !restoreMemberPinned(member)) {
 			continue
 		}
-		pod, err := readRestorePod(ctx, reader, client.ObjectKey{Namespace: restore.Namespace, Name: member.Pod.Name})
+		facts, err := resolveRestoreMember(ctx, reader, restore, member)
 		if err != nil {
-			return out, fmt.Errorf("get Pod %q of member %q: %w", member.Pod.Name, member.ID, err)
+			return out, err
 		}
-		if pod == nil || pod.UID != member.Pod.UID {
-			out.members[i].podDeleted = true
-			continue
-		}
-		observed := &out.members[i]
-		observed.pod = pod
-		uid, claimed, err := podcontract.RestoreGroupClaimOf(pod.Annotations)
-		if restoreMemberPinned(member) && err == nil && claimed && uid == restore.UID {
-			observed.report = podGroupRestoreReportOf(pod)
-		}
-		released := observed.report.outcome() == podcontract.RestoreOutcomeSucceeded
-		observed.podDeleted = !released && (!pod.DeletionTimestamp.IsZero() ||
-			pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded)
-	}
-	if canPin {
-		out.pins, out.refusal = observeRestorePins(restore, out.members)
+		out.members[i] = facts
 	}
 	return out, nil
+}
+
+// resolveRestoreMember checks the identity before using the agent's report.
+func resolveRestoreMember(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, member *snapshotv1alpha1.PodGroupRestoreMemberStatus) (podGroupRestoreMemberObservation, error) {
+	pod, err := readRestorePod(ctx, reader, client.ObjectKey{Namespace: restore.Namespace, Name: member.Pod.Name})
+	if err != nil {
+		return podGroupRestoreMemberObservation{}, fmt.Errorf("get Pod %q of member %q: %w", member.Pod.Name, member.ID, err)
+	}
+	if pod == nil || pod.UID != member.Pod.UID {
+		return podGroupRestoreMemberObservation{podDeleted: true}, nil
+	}
+	facts := podGroupRestoreMemberObservation{pod: pod}
+	uid, claimed, err := podcontract.RestoreGroupClaimOf(pod.Annotations)
+	if restoreMemberPinned(member) && err == nil && claimed && uid == restore.UID {
+		facts.report = podGroupRestoreReportOf(pod)
+	}
+	released := facts.report.outcome() == podcontract.RestoreOutcomeSucceeded
+	facts.podDeleted = !released && (!pod.DeletionTimestamp.IsZero() ||
+		pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded)
+	return facts, nil
+}
+
+// confirmRestoreMemberLosses checks absence or replacement before a pinned
+// member fails. Terminal state on the same UID is monotonic and needs no GET.
+func confirmRestoreMemberLosses(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, members []podGroupRestoreMemberObservation) error {
+	for i, member := range members {
+		if member.pod != nil || !member.podDeleted || isRestorePhaseFinal(restore.Status.Members[i].Phase) {
+			continue
+		}
+		facts, err := resolveRestoreMember(ctx, reader, restore, &restore.Status.Members[i])
+		if err != nil {
+			return err
+		}
+		members[i] = facts
+	}
+	return nil
+}
+
+// confirmRestoreDeadline refreshes unfinished reports before recording a
+// deadline failure. The caller sampled the clock before the reads.
+func confirmRestoreDeadline(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore, members []podGroupRestoreMemberObservation) error {
+	for i := range members {
+		member := &restore.Status.Members[i]
+		if isRestorePhaseFinal(member.Phase) {
+			continue
+		}
+		facts, err := resolveRestoreMember(ctx, reader, restore, member)
+		if err != nil {
+			return err
+		}
+		members[i] = facts
+	}
+	return nil
+}
+
+// resolveRestorePinning confirms a snapshot refusal, a lost member, or the
+// first runtime pins. Ordinary waits rely on their watches.
+func (r *PodGroupRestoreReconciler) resolveRestorePinning(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, observed *podGroupRestoreObservation) (podGroupAdmission, error) {
+	refusal, err := restoreSourceRefusal(ctx, r.Client, restore)
+	if err != nil {
+		return refusal, err
+	}
+	if refusal.state == podGroupAdmissionRefused {
+		refusal, err = restoreSourceRefusal(ctx, r.NonCacheReadClient, restore)
+		if err != nil || refusal.state == podGroupAdmissionRefused {
+			return refusal, err
+		}
+	}
+	if err := confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members); err != nil {
+		return podGroupAdmission{}, err
+	}
+	candidatePins, refusal := observeRestorePins(restore, observed.members)
+	if refusal.state == podGroupAdmissionRefused || len(candidatePins) == 0 {
+		return refusal, nil
+	}
+	current, refusal, err := confirmRestorePins(ctx, r.NonCacheReadClient, restore)
+	if err == nil && current.members != nil {
+		observed.members, observed.pins = current.members, current.pins
+	}
+	return refusal, err
+}
+
+// confirmRestorePins checks the snapshot's readiness for the last time and
+// reads the runtime identities that admission is about to pin.
+func confirmRestorePins(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (podGroupRestoreObservation, podGroupAdmission, error) {
+	refusal, err := restoreSourceRefusal(ctx, reader, restore)
+	if err != nil || refusal.state == podGroupAdmissionRefused {
+		return podGroupRestoreObservation{}, refusal, err
+	}
+	observed, err := resolveRestoreMembers(ctx, reader, restore)
+	if err != nil {
+		return observed, podGroupAdmission{}, err
+	}
+	observed.pins, refusal = observeRestorePins(restore, observed.members)
+	return observed, refusal, nil
 }
 
 // restoreSourceRefusal checks the snapshot before the first pin. A deleting

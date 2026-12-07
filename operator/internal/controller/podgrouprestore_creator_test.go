@@ -46,7 +46,7 @@ func makeRestoreCreator(objs ...client.Object) (*PodGroupRestoreCreator, *record
 		}).Build()
 	recorder := record.NewFakeRecorder(10)
 	return &PodGroupRestoreCreator{
-		Client: c, NonCacheReadClient: c, Recorder: recorder,
+		Client: c, Recorder: recorder,
 		RestoreDeadline: 2 * time.Hour, FormationTimeout: 45 * time.Minute,
 	}, recorder
 }
@@ -114,7 +114,7 @@ func TestPodGroupRestoreCreatorFirstPod(t *testing.T) {
 	assert.Equal(t, "group-84e5274843cd4ed01163", podGroupRestoreName("group", "replacement-uid", "app=decode,replica=one"))
 }
 
-// TestPodGroupRestoreCreatorExistingAttemptUsesCache forbids direct reads
+// TestPodGroupRestoreCreatorExistingAttemptUsesCache checks convergence
 // when the cache already contains the attempt.
 func TestPodGroupRestoreCreatorExistingAttemptUsesCache(t *testing.T) {
 	pod := declaredRestorePod("a")
@@ -125,38 +125,11 @@ func TestPodGroupRestoreCreatorExistingAttemptUsesCache(t *testing.T) {
 
 	attempts := restoreAttempts(t, r)
 	require.Len(t, attempts, 1)
-	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
-			t.Fatalf("unexpected live GET of %T %v", obj, key)
-			return nil
-		},
-		List: func(_ context.Context, _ client.WithWatch, list client.ObjectList, _ ...client.ListOption) error {
-			t.Fatalf("unexpected live LIST of %T", list)
-			return nil
-		},
-	})
+
 	_, err = r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
 	assert.Equal(t, attempts, restoreAttempts(t, r))
 	assert.Empty(t, drainEvents(recorder))
-}
-
-// TestPodGroupRestoreCreatorCacheMissUsesLiveSnapshot checks that creation
-// uses the replacement snapshot's UID even if the cache holds the old UID.
-func TestPodGroupRestoreCreatorCacheMissUsesLiveSnapshot(t *testing.T) {
-	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
-	r, _ := makeRestoreCreator(snapshot, pod)
-	replacement := snapshot.DeepCopy()
-	replacement.UID = "replacement-uid"
-	live, _ := makeRestoreCreator(replacement, pod)
-	r.NonCacheReadClient = live.Client
-
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
-	require.NoError(t, err)
-	attempts := restoreAttempts(t, r)
-	require.Len(t, attempts, 1)
-	assert.Equal(t, "group-84e5274843cd4ed01163", attempts[0].Name)
-	assert.Equal(t, replacement.UID, attempts[0].Spec.SnapshotRef.UID)
 }
 
 // TestPodGroupRestoreCreatorConcurrent checks that concurrent creates share one name.
@@ -234,58 +207,37 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 }
 
 // TestPodGroupRestoreCreatorReportsUnavailableSnapshot checks the pending
-// diagnostic and confirms that it depends on the live Pod and snapshot.
+// diagnostic when the cached snapshot is absent or deleting.
 func TestPodGroupRestoreCreatorReportsUnavailableSnapshot(t *testing.T) {
 	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
 	deleting := snapshot.DeepCopy()
 	now := metav1.Now()
 	deleting.DeletionTimestamp = &now
-	claimed := pod.DeepCopy()
-	claimed.Annotations[podcontract.RestoreGroupUIDAnnotation] = "existing-attempt"
 	pendingEvent := fmt.Sprintf("Normal SnapshotPending Waiting for PodGroupSnapshot %s/%s", snapshot.Namespace, snapshot.Name)
 
 	for _, tc := range []struct {
-		name         string
-		cached, live []client.Object
-		wantEvent    string
-		wantAttempts int
+		name      string
+		cached    []client.Object
+		wantEvent string
 	}{
 		{
-			name: "missing snapshot", cached: []client.Object{pod}, live: []client.Object{pod},
+			name: "missing snapshot", cached: []client.Object{pod},
 			wantEvent: pendingEvent,
 		},
 		{
-			name: "deleting snapshot", cached: []client.Object{pod, deleting}, live: []client.Object{pod, deleting},
+			name: "deleting snapshot", cached: []client.Object{pod, deleting},
 			wantEvent: pendingEvent + ", which is being deleted",
-		},
-		{
-			name: "snapshot gone after cache read", cached: []client.Object{pod, snapshot}, live: []client.Object{pod},
-			wantEvent: pendingEvent,
-		},
-		{
-			name: "snapshot missing only in cache", cached: []client.Object{pod}, live: []client.Object{pod, snapshot},
-			wantAttempts: 1,
-		},
-		{
-			name: "Pod claimed after cache read", cached: []client.Object{pod}, live: []client.Object{claimed},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, recorder := makeRestoreCreator(tc.cached...)
-			live, _ := makeRestoreCreator(tc.live...)
-			r.NonCacheReadClient = live.Client
 
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
 			require.NoError(t, err)
-			assert.Len(t, restoreAttempts(t, r), tc.wantAttempts)
+			assert.Empty(t, restoreAttempts(t, r))
 			events := drainEvents(recorder)
-			if tc.wantEvent == "" {
-				assert.Equal(t, ctrl.Result{}, result)
-				assert.Empty(t, events)
-			} else {
-				assert.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Minute}, result)
-				assert.Equal(t, []string{tc.wantEvent}, events)
-			}
+			assert.Equal(t, ctrl.Result{RequeueAfter: 10 * time.Minute}, result)
+			assert.Equal(t, []string{tc.wantEvent}, events)
 		})
 	}
 }
@@ -293,42 +245,32 @@ func TestPodGroupRestoreCreatorReportsUnavailableSnapshot(t *testing.T) {
 // TestPodGroupRestoreCreatorSkipsClaimedPod keeps a Pod claimed for an older
 // snapshot incarnation from creating an attempt, even when cleanup wakes it.
 func TestPodGroupRestoreCreatorSkipsClaimedPod(t *testing.T) {
-	for _, claimInCache := range []bool{false, true} {
-		t.Run(fmt.Sprintf("ClaimInCache=%t", claimInCache), func(t *testing.T) {
-			pod, snapshot := declaredRestorePod("a"), pgGroup("a")
-			snapshot.UID = "replacement-uid"
-			const previousUID = "previous-attempt"
-			if claimInCache {
-				pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = previousUID
-			}
-			r, recorder := makeRestoreCreator(snapshot, pod)
-			if !claimInCache {
-				claimed := pod.DeepCopy()
-				claimed.Annotations[podcontract.RestoreGroupUIDAnnotation] = previousUID
-				live, _ := makeRestoreCreator(snapshot, claimed)
-				r.NonCacheReadClient = live.Client
-			}
-			declaration, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
-			require.NoError(t, err)
-			oldSnapshot := pgGroup("a")
-			previous := r.newRestore(oldSnapshot, declaration)
-			previous.UID, previous.Finalizers = previousUID, nil
+	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
+	snapshot.UID = "replacement-uid"
+	const previousUID = "previous-attempt"
+	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = previousUID
+	r, recorder := makeRestoreCreator(snapshot, pod)
+	declaration, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
+	require.NoError(t, err)
+	oldSnapshot := pgGroup("a")
+	previous := r.newRestore(oldSnapshot, declaration)
+	previous.UID, previous.Finalizers = previousUID, nil
 
-			ctx := t.Context()
-			require.NoError(t, r.Create(ctx, previous))
-			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
-			_, err = r.Reconcile(ctx, req)
-			require.NoError(t, err)
-			assert.Equal(t, []snapshotv1alpha1.PodGroupRestore{*previous}, restoreAttempts(t, r))
+	t.Log("Keep the claimed Pod on its previous attempt")
+	ctx := t.Context()
+	require.NoError(t, r.Create(ctx, previous))
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, []snapshotv1alpha1.PodGroupRestore{*previous}, restoreAttempts(t, r))
 
-			require.NoError(t, r.Delete(ctx, previous))
-			require.Equal(t, []reconcile.Request{req}, r.restoreDeleted(ctx, previous))
-			_, err = r.Reconcile(ctx, req)
-			require.NoError(t, err)
-			assert.Empty(t, restoreAttempts(t, r))
-			assert.Empty(t, drainEvents(recorder))
-		})
-	}
+	t.Log("Do not create a successor for a still-claimed Pod")
+	require.NoError(t, r.Delete(ctx, previous))
+	require.Equal(t, []reconcile.Request{req}, r.restoreToPods(ctx, previous))
+	_, err = r.Reconcile(ctx, req)
+	require.NoError(t, err)
+	assert.Empty(t, restoreAttempts(t, r))
+	assert.Empty(t, drainEvents(recorder))
 }
 
 // TestPodGroupRestoreCreatorCollision checks both parts of the attempt's identity.
@@ -410,7 +352,7 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 	_, err = cleanup.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(finished)})
 	require.NoError(t, err)
 	assert.Empty(t, restoreAttempts(t, r))
-	assert.Equal(t, []reconcile.Request{req}, r.restoreDeleted(ctx, got))
+	assert.Equal(t, []reconcile.Request{req}, r.restoreToPods(ctx, got))
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	next := restoreAttempts(t, r)

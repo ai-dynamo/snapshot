@@ -5,7 +5,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -15,71 +14,97 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// restoreFormationObservation adds the first formation blocker or the complete
-// set of members in the group content's order to the Pod observations.
-type restoreFormationObservation struct {
-	restorePodsObservation
-	blocker *podGroupCause
-	members []restorePodObservation
-}
-
-// observeFormation checks the formation prerequisites in order. Only a group
-// with a complete, scheduled membership needs a node-agent lookup.
-func (r *PodGroupRestoreReconciler) observeFormation(
-	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, confirm bool, incompleteErr error,
-) (restoreFormationObservation, error) {
-	pods, err := r.observePods(ctx, restore, confirm)
-	if incompleteErr != nil {
-		pods.incompleteErr = errors.Join(incompleteErr, pods.incompleteErr)
-	}
-	out := restoreFormationObservation{restorePodsObservation: pods}
-	if err != nil || pods.incompleteErr != nil || restore.Status.FormedTime != nil {
-		return out, err
-	}
+// evaluateFormation checks the selected candidates, their nodes and the
+// destinations in the declared blocker order.
+func (r *PodGroupRestoreReconciler) evaluateFormation(
+	ctx context.Context, agents client.Reader, pods restorePodsObservation,
+) ([]restorePodObservation, *podGroupCause, error) {
 	members, blocker := resolveFormationMembers(pods)
-	out.blocker = blocker
-	if blocker != nil || formationExpired(restore, time.Now()) {
-		return out, nil
+	if blocker != nil {
+		return nil, blocker, nil
 	}
 
 	nodes := make(map[string]struct{}, len(members))
 	for _, member := range members {
 		node := member.pod.Spec.NodeName
 		if node == "" {
-			out.blocker = &podGroupCause{snapshotv1alpha1.PodGroupReasonPodNotScheduled,
-				fmt.Sprintf("Pod %q for member %q is not scheduled", member.entry.Name, member.entry.MemberID)}
-			return out, nil
+			return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonPodNotScheduled,
+				fmt.Sprintf("Pod %q for member %q is not scheduled", member.entry.Name, member.entry.MemberID)}, nil
 		}
 		nodes[node] = struct{}{}
 	}
-
-	var reader client.Reader = r.Client
-	if confirm {
-		reader = r.NonCacheReadClient
-	}
-	wait, err := waitForPodGroupAgents(ctx, reader, r.AgentNamespace, r.AgentSelector, nodes)
+	wait, err := waitForPodGroupAgents(ctx, agents, r.AgentNamespace, r.AgentSelector, nodes)
 	if err != nil {
-		out.incompleteErr = err
-		return out, nil
+		return nil, nil, err
 	}
 	if wait != nil {
-		out.blocker = &podGroupCause{snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, wait.message}
-		return out, nil
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, wait.message}, nil
 	}
 	for _, member := range members {
 		if _, blocker := restoreDestination(member); blocker != nil {
-			out.blocker = blocker
-			return out, nil
+			return nil, blocker, nil
 		}
 	}
-	out.members = members
-	return out, nil
+	return members, nil, nil
+}
+
+// confirmRestoreFormation confirms the fixed membership from a single live
+// List. A new duplicate must block formation even when it has no saved entry.
+func (r *PodGroupRestoreReconciler) confirmRestoreFormation(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
+	snapshot *snapshotv1alpha1.PodGroupSnapshot, registered *restorePodsObservation,
+) ([]restorePodObservation, *podGroupCause, error) {
+	ref := snapshot.Status.BoundGroupContentRef
+	content := registered.source.content
+	if ref == nil || content == nil || ref.Name != content.Name || ref.UID != content.UID ||
+		!meta.IsStatusConditionTrue(snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot and its bound content"}, nil
+	}
+	listed, err := listRestoreCandidates(ctx, r.NonCacheReadClient, restore)
+	if err != nil {
+		return nil, nil, err
+	}
+	byUID := make(map[types.UID]snapshotv1alpha1.PodGroupRestorePod, len(registered.pods))
+	for _, pod := range registered.pods {
+		byUID[pod.entry.UID] = pod.entry
+	}
+	source := registered.source
+	source.snapshot = snapshot
+	live := restorePodsObservation{source: source}
+	for i := range listed {
+		pod := &listed[i]
+		declaration, ok := restorePodDeclaration(pod, restore, source)
+		if !ok {
+			continue
+		}
+		entry, saved := byUID[pod.UID]
+		if saved && entry.MemberID != declaration.MemberID {
+			continue
+		}
+		if len(live.pods) == maxRestorePods {
+			live.limitReached = true
+			break
+		}
+		if !saved {
+			entry = snapshotv1alpha1.PodGroupRestorePod{Name: pod.Name, UID: pod.UID, MemberID: declaration.MemberID}
+		}
+		uid, _, _ := podcontract.RestoreGroupClaimOf(pod.Annotations)
+		entry.Claimed = uid == restore.UID
+		item := restorePodObservation{pod: pod, entry: entry, candidate: true}
+		live.pods = append(live.pods, item)
+		if !saved && len(registered.pods) < maxRestorePods {
+			registered.pods = append(registered.pods, item)
+		}
+	}
+	// Placement depends on the agents on the confirmed member nodes.
+	return r.evaluateFormation(ctx, r.NonCacheReadClient, live)
 }
 
 // resolveFormationMembers returns claimed, validated Pods in the content's
@@ -185,42 +210,32 @@ func podContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
 // deriveRestoreFormationStatus records the observed Pods and advances the
 // formation clock or outcome. Formation writes all the fixed fields together.
 func deriveRestoreFormationStatus(
-	restore *snapshotv1alpha1.PodGroupRestore, observed restoreFormationObservation, now time.Time,
+	restore *snapshotv1alpha1.PodGroupRestore, recorded []snapshotv1alpha1.PodGroupRestorePod,
+	pods, members []restorePodObservation, blocker, failure *podGroupCause, content *snapshotv1alpha1.PodGroupSnapshotContent, now time.Time,
 ) snapshotv1alpha1.PodGroupRestoreStatus {
 	next := restore.Status.DeepCopy()
-	next.Pods = observed.podRecords(restore.Status.Pods)
+	next.Pods = recorded
 	if next.FormedTime != nil {
 		return *next
 	}
-	if observed.incompleteErr == nil {
-		countFormingRestoreMembers(next, observed.restorePodsObservation)
-	}
-
-	if next.FormationStartTime == nil && slices.ContainsFunc(observed.pods, func(pod restorePodObservation) bool {
+	if next.FormationStartTime == nil && slices.ContainsFunc(pods, func(pod restorePodObservation) bool {
 		return pod.pod != nil && pod.pod.Spec.NodeName != ""
 	}) {
 		start := metav1.NewTime(now.Truncate(time.Second))
 		next.FormationStartTime = &start
 	}
-	if observed.blocker != nil {
-		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse, *observed.blocker, now)
+	if blocker != nil {
+		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse, *blocker, now)
 	}
 	switch {
-	case observed.source.snapshot == nil:
-		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
-			podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled,
-				fmt.Sprintf("PodGroupSnapshot %q is gone, replaced, or being deleted", restore.Spec.SnapshotRef.Name)}, now)
-	case next.FormationStartTime != nil && !now.Before(formationDeadline(next.FormationStartTime, restore.Spec.FormationTimeoutSeconds)):
-		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue,
-			podGroupCause{snapshotv1alpha1.PodGroupReasonFormationTimeout,
-				fmt.Sprintf("the group did not form within %d seconds", restore.Spec.FormationTimeoutSeconds)}, now)
-	case len(observed.members) != 0:
+	case failure != nil:
+		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue, *failure, now)
+	case len(members) != 0:
 		formed := metav1.NewTime(now.Truncate(time.Second))
 		next.FormedTime = &formed
-		content := observed.source.content
 		next.GroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
-		next.Members = make([]snapshotv1alpha1.PodGroupRestoreMemberStatus, 0, len(observed.members))
-		for _, pod := range observed.members {
+		next.Members = make([]snapshotv1alpha1.PodGroupRestoreMemberStatus, 0, len(members))
+		for _, pod := range members {
 			next.Members = append(next.Members, snapshotv1alpha1.PodGroupRestoreMemberStatus{
 				ID:                pod.entry.MemberID,
 				Pod:               snapshotv1alpha1.ObjectIdentity{Name: pod.entry.Name, UID: pod.entry.UID},
@@ -234,15 +249,6 @@ func deriveRestoreFormationStatus(
 			podGroupCause{snapshotv1alpha1.PodGroupReasonGroupFormed, fmt.Sprintf("all %d members have joined", len(next.Members))}, now)
 	}
 	return *next
-}
-
-// formationNeedsConfirmation identifies formation decisions that cannot be
-// based on a stale cache.
-func formationNeedsConfirmation(previous, next snapshotv1alpha1.PodGroupRestoreStatus) bool {
-	return (previous.FormationStartTime == nil && next.FormationStartTime != nil) ||
-		(previous.FormedTime == nil && next.FormedTime != nil) ||
-		(!meta.IsStatusConditionTrue(previous.Conditions, snapshotv1alpha1.PodGroupConditionFailed) &&
-			meta.IsStatusConditionTrue(next.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 }
 
 // formationDeadline is measured from the first observed scheduled Pod.

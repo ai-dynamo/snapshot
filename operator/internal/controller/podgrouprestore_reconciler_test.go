@@ -732,7 +732,7 @@ func TestRestoreAbandonmentRecoversUnseenPod(t *testing.T) {
 		},
 	})
 	creator := &PodGroupRestoreCreator{
-		Client: r.Client, NonCacheReadClient: api, Recorder: recorder,
+		Client: r.Client, Recorder: recorder,
 		RestoreDeadline: time.Hour, FormationTimeout: 30 * time.Minute,
 	}
 
@@ -759,7 +759,7 @@ func TestRestoreAbandonmentRecoversUnseenPod(t *testing.T) {
 	cachedPod.ResourceVersion = ""
 	require.NoError(t, cache.Create(t.Context(), cachedPod))
 	req := ctrl.Request{NamespacedName: podKey}
-	require.Equal(t, []reconcile.Request{req}, creator.restoreDeleted(t.Context(), deleting))
+	require.Equal(t, []reconcile.Request{req}, creator.restoreToPods(t.Context(), deleting))
 	require.True(t, groupRestorePodPredicate().Create(event.CreateEvent{Object: live}))
 
 	t.Log("Create the successor and record the Pod")
