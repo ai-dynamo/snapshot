@@ -113,7 +113,7 @@ func sharedCheckpointClients(objects ...client.Object) (client.WithWatch, client
 }
 
 // checkpointClients starts the cache and API server from independent objects.
-// Group status writes and newly created records reach both stores.
+// Group status writes reach the API and any cached copy. New records reach both stores.
 func checkpointClients(cached, live []client.Object) (client.WithWatch, client.WithWatch) {
 	api := checkpointStore(live...)
 	cache := interceptor.NewClient(checkpointStore(cached...), interceptor.Funcs{
@@ -134,6 +134,7 @@ func checkpointClients(cached, live []client.Object) (client.WithWatch, client.W
 					if err := api.Status().Patch(ctx, obj.DeepCopyObject().(client.Object), patch, opts...); err != nil {
 						return err
 					}
+					return client.IgnoreNotFound(c.SubResource(subResource).Patch(ctx, obj, patch, opts...))
 				}
 			}
 			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)

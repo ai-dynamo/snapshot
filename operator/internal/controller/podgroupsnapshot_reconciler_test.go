@@ -2518,6 +2518,42 @@ func TestCheckpointRequiresEveryAgentOnTheNode(t *testing.T) {
 	require.Len(t, listMemberPodSnapshots(t, r), 1)
 }
 
+func TestCheckpointConfirmsNamesAndAgentsBeforeBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name, condition, reason, message string
+		change                           func(*checkpointFixture) []client.Object
+	}{
+		{"foreign child", snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonRefused, "group.b",
+			func(f *checkpointFixture) []client.Object {
+				child := checkpointChild(f.group, 1)
+				child.OwnerReferences = nil
+				return []client.Object{child}
+			}},
+		{"terminating agent", snapshotv1alpha1.PodGroupConditionAdmitted, snapshotv1alpha1.PodGroupReasonAgentNotReady, "is terminating",
+			func(f *checkpointFixture) []client.Object {
+				f.agent.DeletionTimestamp = ptr.To(metav1.Now())
+				f.agent.Finalizers = []string{"example.com/hold"}
+				return nil
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := checkpointRequest("a", "b")
+			cached := newCheckpointFixture(group, withReadyCheckpointSources)
+			live := newCheckpointFixture(group, withReadyCheckpointSources)
+			extra := tc.change(&live)
+			r, _ := checkpointReconciler(checkpointClients(cached.objects(), append(live.objects(), extra...)))
+
+			reconcileGroup(t, r)
+			got := getGroup(t, r)
+			condition := requirePodGroupCondition(t, got.Status.Conditions, tc.condition)
+			assert.Equal(t, tc.reason, condition.Reason)
+			assert.Contains(t, condition.Message, tc.message)
+			assert.Nil(t, got.Status.BoundGroupContentRef)
+			assert.Empty(t, listMemberPodSnapshots(t, r))
+		})
+	}
+}
+
 func TestCheckpointCancellationConfirmsUnpinnedChild(t *testing.T) {
 	originalRecordUID := checkpointRecord(checkpointRequest("a")).UID
 	pin := &snapshotv1alpha1.ObjectIdentity{Name: "group.a", UID: "snap-uid-a"}
@@ -2810,6 +2846,76 @@ func TestCheckpointDeadlinePinsChildWhileRecordCacheLags(t *testing.T) {
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, member.Reason)
 }
 
+func TestCheckpointDeadlineUsesLiveBindings(t *testing.T) {
+	for _, failRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("recordReadFails=%t", failRead), func(t *testing.T) {
+			group := expiredCheckpointRequest(checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing))
+			f := newCheckpointFixture(group, withCheckpointBinding)
+			member := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{checkpointReadyReport()})
+			f.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+				ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: member.content.Name, UID: member.content.UID},
+			}}
+			cache, api := checkpointClients([]client.Object{f.group, member.snapshot}, append(f.objects(), member.objects()...))
+			readErr := errors.New("bound record read failed")
+			reads := 0
+			reader := interceptor.NewClient(api, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
+						reads++
+						if failRead {
+							return readErr
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			r, _ := checkpointReconciler(cache, reader)
+
+			before := getGroup(t, r).Status
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.group)})
+			assert.Equal(t, 1, reads)
+			got := getGroup(t, r)
+			assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+			if failRead {
+				require.ErrorIs(t, err, readErr)
+				assert.Equal(t, before, got.Status)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, got.Status.Members[0].Phase)
+				assert.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+			}
+		})
+	}
+}
+
+func TestCheckpointConfirmsFirstFinalMemberPhase(t *testing.T) {
+	for _, artifactGone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("artifactGone=%t", artifactGone), func(t *testing.T) {
+			f := newCheckpointFixture(checkpointRequest("a", "b"), withCheckpointBinding)
+			member := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{checkpointReadyReport()})
+			f.group.Status.Members[0].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: member.snapshot.Name, UID: member.snapshot.UID}
+			f.group.Status.Members[0].Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
+			f.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+				ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: member.content.Name, UID: member.content.UID},
+			}}
+			live := append(f.objects(), member.snapshot)
+			want := snapshotv1alpha1.CheckpointPhaseAdmitted
+			if !artifactGone {
+				live = append(live, member.content)
+				want = snapshotv1alpha1.CheckpointPhaseCheckpointed
+			}
+			r, _ := checkpointReconciler(checkpointClients(append(f.objects(), member.objects()...), live))
+
+			reconcileGroup(t, r)
+			got := getGroup(t, r)
+			require.Len(t, got.Status.Members, 2)
+			assert.Equal(t, want, got.Status.Members[0].Phase)
+			assert.Equal(t, snapshotv1alpha1.CheckpointPhasePending, got.Status.Members[1].Phase)
+			assert.False(t, meta.IsStatusConditionTrue(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+		})
+	}
+}
+
 func TestCheckpointCancellationDiscardsStaleCachedChild(t *testing.T) {
 	f := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
 	f.group.DeletionTimestamp = ptr.To(metav1.Now())
@@ -2836,6 +2942,7 @@ func TestCheckpointReadyPublicationConfirmsEveryArtifact(t *testing.T) {
 		member.Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
 		member.PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: child.snapshot.Name, UID: child.snapshot.UID}
 	}
+	f.group.Status.Members[1].Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
 	aBinding := snapshotv1alpha1.ObjectIdentity{Name: a.content.Name, UID: a.content.UID}
 	bBinding := snapshotv1alpha1.ObjectIdentity{Name: b.content.Name, UID: b.content.UID}
 	f.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{ID: "b", Content: bBinding}}

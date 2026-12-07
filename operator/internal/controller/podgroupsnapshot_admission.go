@@ -66,15 +66,13 @@ func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 		if snap == nil {
 			continue
 		}
-		id := group.Spec.Members[rank].ID
-		if isPreviousIncarnationPodSnapshot(group, snap) {
-			owner := metav1.GetControllerOf(snap)
-			leftovers = append(leftovers, fmt.Sprintf("member %q: PodSnapshot %q of an earlier PodGroupSnapshot %q (uid %q) is being deleted",
-				id, snap.Name, owner.Name, owner.UID))
+		member := &group.Spec.Members[rank]
+		if conflict := checkpointMemberNameConflict(group, member.ID, snap); conflict.state == podGroupAdmissionWaiting {
+			leftovers = append(leftovers, conflict.message)
 			continue
 		}
-		refusal, err := confirmCheckpointMemberConflict(ctx, r.NonCacheReadClient, group, id, snap.Name)
-		return refusal, nil, err
+		current, err := readCheckpointMemberSnapshot(ctx, r.NonCacheReadClient, group, member)
+		return checkpointMemberNameConflict(group, member.ID, current), nil, err
 	}
 
 	// Resolve refusal before ordinary scheduling and agent waits.
@@ -93,7 +91,7 @@ func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 		return admission, nil, nil
 	}
 	if liveSources == nil {
-		if wait, err := r.resolveCheckpointAgents(ctx, sources); err != nil || wait.state == podGroupAdmissionWaiting {
+		if wait, err := r.resolveCheckpointAgents(ctx, r.Client, sources); err != nil || wait.state == podGroupAdmissionWaiting {
 			return wait, nil, err
 		}
 		admission, liveSources, err = confirmCheckpointSources(ctx, r.NonCacheReadClient, group)
@@ -101,8 +99,10 @@ func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 			return admission, nil, err
 		}
 	}
-	// A source with no specified UID may have moved while the cache lagged.
-	if wait, err := r.resolveCheckpointAgents(ctx, liveSources); err != nil || wait.state == podGroupAdmissionWaiting {
+	if names, err := confirmCheckpointMemberNames(ctx, r.NonCacheReadClient, group); err != nil || names.state != podGroupAdmissionPassed {
+		return names, nil, err
+	}
+	if wait, err := r.resolveCheckpointAgents(ctx, r.NonCacheReadClient, liveSources); err != nil || wait.state == podGroupAdmissionWaiting {
 		return wait, nil, err
 	}
 	return admission, liveSources, nil
@@ -117,16 +117,39 @@ func confirmCheckpointRecordConflict(ctx context.Context, reader client.Reader, 
 	return podGroupRefusal(fmt.Sprintf("PodGroupSnapshotContent %q already exists with different members", record.Name)), nil
 }
 
-// confirmCheckpointMemberConflict confirms a cached foreign member name before refusal.
-func confirmCheckpointMemberConflict(ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot, id, name string) (podGroupAdmission, error) {
-	var snap snapshotv1alpha1.PodSnapshot
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: group.Namespace, Name: name}, &snap); err != nil {
-		return podGroupAdmission{}, client.IgnoreNotFound(err)
+// confirmCheckpointMemberNames checks every expected child before the first binding.
+func confirmCheckpointMemberNames(ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot) (podGroupAdmission, error) {
+	var leftovers []string
+	for i := range group.Spec.Members {
+		member := &group.Spec.Members[i]
+		snap, err := readCheckpointMemberSnapshot(ctx, reader, group, member)
+		if err != nil || (snap != nil && metav1.IsControlledBy(snap, group)) {
+			return podGroupAdmission{}, err
+		}
+		conflict := checkpointMemberNameConflict(group, member.ID, snap)
+		switch conflict.state {
+		case podGroupAdmissionRefused:
+			return conflict, nil
+		case podGroupAdmissionWaiting:
+			leftovers = append(leftovers, conflict.message)
+		}
 	}
-	if metav1.IsControlledBy(&snap, group) || isPreviousIncarnationPodSnapshot(group, &snap) {
-		return podGroupAdmission{}, nil
+	if len(leftovers) != 0 {
+		return podGroupAdmission{podGroupAdmissionWaiting, snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup, strings.Join(leftovers, "; ")}, nil
 	}
-	return podGroupRefusal(fmt.Sprintf("member %q: PodSnapshot %q already exists and does not belong to this PodGroupSnapshot", id, name)), nil
+	return podGroupAdmission{state: podGroupAdmissionPassed}, nil
+}
+
+func checkpointMemberNameConflict(group *snapshotv1alpha1.PodGroupSnapshot, id string, snap *snapshotv1alpha1.PodSnapshot) podGroupAdmission {
+	if snap == nil || metav1.IsControlledBy(snap, group) {
+		return podGroupAdmission{}
+	}
+	if isPreviousIncarnationPodSnapshot(group, snap) {
+		owner := metav1.GetControllerOf(snap)
+		return podGroupAdmission{podGroupAdmissionWaiting, snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup,
+			fmt.Sprintf("member %q: PodSnapshot %q of an earlier PodGroupSnapshot %q (uid %q) is being deleted", id, snap.Name, owner.Name, owner.UID)}
+	}
+	return podGroupRefusal(fmt.Sprintf("member %q: PodSnapshot %q already exists and does not belong to this PodGroupSnapshot", id, snap.Name))
 }
 
 // confirmCheckpointSources reads the Pods before recording a refusal or source pins.
@@ -170,12 +193,12 @@ func resolveCheckpointSources(ctx context.Context, reader client.Reader, group *
 	return podGroupAdmission{state: podGroupAdmissionPassed}, sources, nil
 }
 
-func (r *PodGroupSnapshotReconciler) resolveCheckpointAgents(ctx context.Context, sources []*snapshotv1alpha1.PodGroupMemberSourcePod) (podGroupAdmission, error) {
+func (r *PodGroupSnapshotReconciler) resolveCheckpointAgents(ctx context.Context, reader client.Reader, sources []*snapshotv1alpha1.PodGroupMemberSourcePod) (podGroupAdmission, error) {
 	nodes := make(map[string]struct{}, len(sources))
 	for _, source := range sources {
 		nodes[source.NodeName] = struct{}{}
 	}
-	wait, err := waitForPodGroupAgents(ctx, r.Client, r.AgentNamespace, r.AgentSelector, nodes)
+	wait, err := waitForPodGroupAgents(ctx, reader, r.AgentNamespace, r.AgentSelector, nodes)
 	if wait == nil {
 		return podGroupAdmission{}, err
 	}

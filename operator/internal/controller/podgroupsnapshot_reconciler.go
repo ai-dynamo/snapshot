@@ -88,7 +88,7 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	}
 
 	now := time.Now()
-	observed, recordAtName, err := r.resolveCheckpoint(ctx, group)
+	observed, recordAtName, err := r.resolveCheckpoint(ctx, group, now)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -161,9 +161,10 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	return ctrl.Result{RequeueAfter: podGroupDeadlineRequeue(observed.deadline, now, podGroupSnapshotMemberViews(group.Status.Members))}, nil
 }
 
-// resolveCheckpoint reads the request's dependencies from the cache.
+// resolveCheckpoint selects the record before reading member dependencies.
+// Deadline decisions use live bindings, even when the record watch lags.
 func (r *PodGroupSnapshotReconciler) resolveCheckpoint(
-	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, now time.Time,
 ) (podGroupSnapshotObservation, *snapshotv1alpha1.PodGroupSnapshotContent, error) {
 	observed := podGroupSnapshotObservation{
 		members:  make([]podGroupMemberObservation, len(group.Spec.Members)),
@@ -176,6 +177,13 @@ func (r *PodGroupSnapshotReconciler) resolveCheckpoint(
 	}
 	if recordAtName != nil && groupContentIsOurs(group, recordAtName) {
 		observed.groupContent = recordAtName
+	}
+	if checkpointProgressNeedsLiveRecord(group, observed.groupContent, !now.Before(observed.deadline)) {
+		record, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
+		if err != nil {
+			return observed, nil, err
+		}
+		observed.groupContent, observed.recordConfirmed = record, true
 	}
 	bindings, previous := checkpointMemberReferences(&group.Status, observed.groupContent)
 	for rank, member := range group.Spec.Members {
@@ -231,8 +239,23 @@ func confirmCheckpointRestoreHold(ctx context.Context, reader client.Reader, gro
 	}), nil
 }
 
-// confirmCheckpointMembers confirms the member facts that could trigger
-// cancellation, loss, or deadline outcomes. Other observations stay cached.
+// checkpointProgressNeedsLiveRecord selects the record read before evaluating
+// unfinished members at expiry or withdrawing a previously Ready request.
+func checkpointProgressNeedsLiveRecord(group *snapshotv1alpha1.PodGroupSnapshot, record *snapshotv1alpha1.PodGroupSnapshotContent, expired bool) bool {
+	if group.Status.BoundGroupContentRef == nil {
+		return false
+	}
+	if meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) && !checkpointRecordReady(record) {
+		return true
+	}
+	return expired && (len(group.Status.Members) != len(group.Spec.Members) ||
+		slices.ContainsFunc(group.Status.Members, func(member snapshotv1alpha1.PodGroupSnapshotMemberStatus) bool {
+			return !isCheckpointPhaseFinal(member.Phase)
+		}))
+}
+
+// confirmCheckpointMembers confirms prospective final phases, cancellation
+// and deadline outcomes. Other observations stay cached.
 func (r *PodGroupSnapshotReconciler) confirmCheckpointMembers(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
 	observed podGroupSnapshotObservation, now time.Time,
 ) ([]podGroupMemberObservation, error) {
@@ -248,12 +271,15 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointMembers(ctx context.Contex
 			continue
 		}
 		binding := bindings[member.ID]
+		cached := members[rank]
+		canCheckpoint := observed.groupContent != nil && cached.content != nil &&
+			checkpointArtifactProblem(cached.contentBinding(observed.groupContent, member.ID, prior, binding), cached.content) == ""
 		var facts podGroupMemberObservation
 		var err error
 		switch {
-		case expired:
-			// Read unfinished outcomes at the deadline using the caller's
-			// read-start time so a concurrent report is not missed.
+		case expired, canCheckpoint:
+			// At expiry the caller sampled the clock before reading the
+			// record and the still-unfinished members.
 			facts, err = resolveCheckpointMember(ctx, r.NonCacheReadClient, group, rank, binding, prior)
 			facts.contentConfirmed = err == nil
 		case members[rank].podSnapshotDeleted, uncommittedDeletion && prior != nil && prior.PodSnapshot == nil:
@@ -286,33 +312,6 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 	}
 	var errs []error
 	groupReady := meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	// The request and record use separate watches. A Ready request may
-	// outpace the record cache, including the record's write-once bindings.
-	if groupReady && !checkpointRecordReady(observed.groupContent) {
-		record, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
-		observed.groupContent = record
-		if err != nil {
-			return err
-		}
-		if record == nil {
-			observed.recordGone = true
-			return nil
-		}
-		bindings := podGroupContentBindings(record.Status.Members)
-		for rank, member := range group.Spec.Members {
-			facts := &observed.members[rank]
-			if facts.unconfirmed {
-				continue
-			}
-			content, err := resolveCheckpointMemberContent(ctx, r.Client, facts.podSnapshot, bindings[member.ID], member.ID)
-			if err != nil {
-				facts.unconfirmed = true
-				errs = append(errs, err)
-				continue
-			}
-			facts.content, facts.contentConfirmed = content, false
-		}
-	}
 	record := observed.groupContent
 	if record == nil || len(record.Spec.Members) != len(observed.members) {
 		return errors.Join(errs...)
@@ -349,15 +348,15 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 
 	// An already-Ready record may need no status patch, so it needs its own
 	// live identity check before the request can publish Ready.
-	if recordReady && !groupReady && !groupFailed && !slices.ContainsFunc(observed.members, func(member podGroupMemberObservation) bool {
-		return !member.contentConfirmed || member.unconfirmed || member.content == nil || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(member.content)
-	}) {
+	if !observed.recordConfirmed && recordReady && !groupReady && !groupFailed &&
+		!slices.ContainsFunc(observed.members, func(member podGroupMemberObservation) bool {
+			return !member.contentConfirmed || member.unconfirmed || member.content == nil || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(member.content)
+		}) {
 		current, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
 		if err != nil {
 			errs = append(errs, err)
 		} else {
-			observed.groupContent = current
-			observed.recordGone = current == nil
+			observed.groupContent, observed.recordConfirmed = current, true
 		}
 	}
 	return errors.Join(errs...)

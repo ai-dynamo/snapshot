@@ -43,8 +43,8 @@ type podGroupSnapshotObservation struct {
 	// members holds one entry per spec member, in rank order.
 	members      []podGroupMemberObservation
 	groupContent *snapshotv1alpha1.PodGroupSnapshotContent
-	// recordGone is set only when a live read cannot find the bound UID.
-	recordGone bool
+	// recordConfirmed distinguishes a live lookup, including absence, from the cache.
+	recordConfirmed bool
 	// incomplete defers group outcomes and readiness publication on read errors.
 	incomplete bool
 	// deleting is true once the group has a deletion timestamp.
@@ -238,7 +238,7 @@ func deriveMemberStatus(
 	case observed.podSnapshotDeleted && m.PodSnapshot != nil:
 		m.Phase, m.Reason = snapshotv1alpha1.CheckpointPhaseFailed, snapshotv1alpha1.ReasonPodSnapshotDeleted
 		m.Message = fmt.Sprintf("PodSnapshot %q was deleted before the member was checkpointed", m.PodSnapshot.Name)
-	case content != nil && binding.UID != "" && content.UID == binding.UID &&
+	case observed.contentConfirmed && content != nil && binding.UID != "" && content.UID == binding.UID &&
 		content.Name == binding.Name && snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
 		m.Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
 	case m.StartedAt != nil:
@@ -275,7 +275,7 @@ func derivePodGroupSnapshotContentStatus(
 	}
 	groupReady := meta.IsStatusConditionTrue(previous.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	if record == nil || record.Name != ref.Name || record.UID != ref.UID || len(record.Spec.Members) != len(observed.members) {
-		if observed.recordGone || (!observed.incomplete && !groupReady) {
+		if observed.recordConfirmed || (!observed.incomplete && !groupReady) {
 			return nil, &metav1.Condition{Status: metav1.ConditionFalse,
 				Reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, Message: "the PodGroupSnapshotContent is gone"}
 		}
