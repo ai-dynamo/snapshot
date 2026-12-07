@@ -591,3 +591,37 @@ func TestPodEnvironmentLeavesWhatThePodDoesNotSayUnknown(t *testing.T) {
 	assert.Equal(t, compat.Environment{Image: "busybox:1.36", MemoryLimit: "16Gi"}, podEnvironment(pod, "main"))
 	assert.Equal(t, compat.Environment{}, podEnvironment(pod, "absent"), "a container not in the pod")
 }
+
+// The restore environment can hold Secret values. The agent warns, once per
+// restore, when the control volume keeps them on the node's disk.
+func TestRestoreWarnsAboutAControlVolumeOnDisk(t *testing.T) {
+	tests := []struct {
+		name   string
+		medium corev1.StorageMedium
+		want   int
+	}{
+		{name: "in memory", medium: corev1.StorageMediumMemory},
+		{name: "on disk", medium: corev1.StorageMediumDefault, want: 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newGatedRestore(t)
+			for i := range r.pod.Spec.Volumes {
+				if r.pod.Spec.Volumes[i].Name == podcontract.SnapshotControlVolumeName {
+					r.pod.Spec.Volumes[i].EmptyDir.Medium = tc.medium
+				}
+			}
+			r.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
+			}
+
+			r.runRestore(t)
+
+			events := r.events(t, controlVolumeOnDiskReason)
+			require.Len(t, events, tc.want)
+			if tc.want != 0 {
+				assert.Equal(t, corev1.EventTypeWarning, events[0].Type)
+			}
+		})
+	}
+}
