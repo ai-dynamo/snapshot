@@ -748,6 +748,45 @@ Before you set it to `false`, check that:
 - The node has that much RAM available. The staging volume is memory, and its
   `sizeLimit` caps the volume without reserving the RAM.
 
+### Stage on Huge Pages
+
+The kubelet mounts the staging `emptyDir` as a tmpfs with default options, and
+that tmpfs uses 4 KiB pages. A staged S3 restore writes every page of the
+checkpoint to staging and frees it when the restore commits. On 4 KiB pages,
+that work takes most of the time of a large restore.
+
+In one 338 GB restore, staging on 2 MiB transparent huge pages gave these
+results:
+
+| Staging pages | Download  | Commit | Restore |
+|---------------|-----------|--------|---------|
+| 4 KiB         | 8.2 GB/s  | 28 s   | 101 s   |
+| 2 MiB         | 20.5 GB/s | 1.1 s  | 38 s    |
+
+The chart cannot pass `huge=` to the `emptyDir`. On a node dedicated to
+snapshot workloads, turn on huge pages for every tmpfs on the node instead:
+
+```bash
+echo force > /sys/kernel/mm/transparent_hugepage/shmem_enabled
+```
+
+The setting does not survive a reboot. Set it from the node's boot
+configuration, for example a systemd unit or your node image. The kernel reads
+it when it allocates a page, and it applies to the existing staging volume
+without a restart. To check that staging uses huge pages, watch
+`ShmemHugePages` in `/proc/meminfo` grow during a restore.
+
+> [!WARNING]
+> `force` applies to every tmpfs on the node, including the memory `emptyDir`
+> volumes and `/dev/shm` of other Pods. It also applies to System V shared
+> memory, memfds, shared anonymous mappings, and GPU driver (DRM) objects. The
+> kernel documents `force` as an option for testing. Set it only on nodes where
+> you have tested those workloads with it.
+
+Each staged file uses at least one 2 MiB page. PageBroker admits a restore by
+the sum of its file sizes, not by the pages they use. For a checkpoint with
+many small files, add up to 2 MiB per file to `sizeLimit`.
+
 ### Upgrade from a Chart Without PageBroker
 
 When upgrading from a chart that shipped without PageBroker, do not use
