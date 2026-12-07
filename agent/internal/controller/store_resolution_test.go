@@ -160,6 +160,25 @@ func TestStoreUnavailableFailsRestoreInProgressAfterTheWait(t *testing.T) {
 	assert.True(t, isRestoreTerminal(pod))
 }
 
+func TestTheWaitForTheStoreEndsWhenTheStoreResolvesAndTheArtifactIsPending(t *testing.T) {
+	pod := restorePodInProgress()
+	w := makeTestController(t, pod)
+	now := time.Now()
+	w.nowFn = func() time.Time { return now }
+	gone := &snapshotstore.UnavailableError{Message: `SnapshotStore "gold" does not exist`}
+	require.True(t, w.handleRestorePreflightError(context.Background(), pod, gone))
+
+	// The store is back, and the restore waits for its artifact.
+	now = now.Add(restoreStoreWaitTimeout - time.Second)
+	require.True(t, w.handleRestorePreflightError(context.Background(), pod,
+		newRestorePendingError(artifactPendingReason, "Waiting for a published artifact")))
+	// A new outage, later than the first timeout after the first failure, starts a new wait.
+	now = now.Add(2 * time.Second)
+
+	assert.True(t, w.handleRestorePreflightError(context.Background(), pod, gone))
+	assert.False(t, isRestoreTerminal(pod), "the restore is not failed by the old wait")
+}
+
 func TestTheWaitForTheStoreStartsAgainAfterTheStoreIsUsable(t *testing.T) {
 	pod := restorePodInProgress()
 	w := makeTestController(t, pod)

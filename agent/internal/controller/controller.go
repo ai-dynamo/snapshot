@@ -925,7 +925,7 @@ func (w *NodeController) resolveStoreArtifact(
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) {
 			w.log.Error(err, "Unable to inspect restore artifact", "pod", podKey, "artifact_path", path)
-			return nil, newRestorePendingError("ArtifactPending", fmt.Sprintf("Unable to inspect artifact %s; retrying", path))
+			return nil, newRestorePendingError(artifactPendingReason, fmt.Sprintf("Unable to inspect artifact %s; retrying", path))
 		}
 		return nil, err
 	}
@@ -964,7 +964,7 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 			}, nil
 		}
 	}
-	return nil, newRestorePendingError("ArtifactPending",
+	return nil, newRestorePendingError(artifactPendingReason,
 		fmt.Sprintf("Waiting for a published artifact for container %s", target.SourceContainerName))
 }
 
@@ -1658,6 +1658,11 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	if !errors.As(cause, &pending) {
 		return w.failRestorePod(ctx, pod, cause)
 	}
+	if pending.reason == artifactPendingReason {
+		// The store lookup passed before the artifact was missing, so the wait for the store ends here
+		// and a later outage starts a new one.
+		w.restoresWithoutStore.Delete(string(pod.UID))
+	}
 
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	if restoreInProgress(pod) {
@@ -1884,6 +1889,10 @@ func hasFinalizer(pod *corev1.Pod, finalizer string) bool {
 	}
 	return false
 }
+
+// artifactPendingReason is the reason of a restore that waits for its artifact. The store lookup
+// comes first, so a restore that reaches it has found its store.
+const artifactPendingReason = "ArtifactPending"
 
 func newRestorePendingError(reason, message string) error {
 	return &restorePendingError{reason: reason, message: message}

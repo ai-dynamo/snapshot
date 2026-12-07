@@ -36,8 +36,9 @@ backing store can differ; only the path inside the container has to match.
 ## A Restore Fails with `StoreUnavailable`
 
 The snapshot is bound to a `SnapshotStore`, and the agent on the restore Pod's
-node cannot use that store. The agent fails the restore before it reads
-anything; nothing was restored. The message names the cause:
+node cannot use that store. For a restore that has not started, the agent fails
+it before it reads anything, so nothing was restored. A restore that is already
+in progress is handled at the end of this section. The message names the cause:
 
 | Message | Cause | What to do |
 | --- | --- | --- |
@@ -54,7 +55,9 @@ kubectl get podsnapshotcontent <name> -o jsonpath='{.spec.storage}'
 The failure is final for that Pod. Recreate the restore Pod once the store is
 usable. A restore that is already in progress when the store becomes unusable
 is not failed at once: the agent retries it for 10 minutes, and fails it with
-`StoreUnavailable` when the store is still unusable after that.
+`StoreUnavailable` when the store is still unusable after that. Some containers
+can already be restored when that happens, so check the restored state before
+you recreate the Pod.
 
 ## Restore Fails at a Step
 
