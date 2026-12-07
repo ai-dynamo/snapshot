@@ -602,8 +602,8 @@ func TestRestoreDeadlineStartsAtFormation(t *testing.T) {
 	}
 }
 
-// TestRestoreDeletionFinalizer waits for a peer after failure and releases
-// unpinned attempts once cancellation has been recorded.
+// TestRestoreDeletionFinalizer waits for active members to finish and holds
+// pinned and unpinned attempts until their recorded Pods are gone.
 func TestRestoreDeletionFinalizer(t *testing.T) {
 	for _, pin := range []bool{false, true} {
 		restore, objects, pods := formedRestoreFixtures(t, "a", "b")
@@ -630,6 +630,11 @@ func TestRestoreDeletionFinalizer(t *testing.T) {
 			requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonCancelled)
 			assert.False(t, restoreHasPins(&got.Status))
 		}
+		assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
+		for _, pod := range pods {
+			require.NoError(t, r.Delete(t.Context(), pod))
+		}
+		got = reconcileRegistration(t, r, restore)
 		assert.Equal(t, []string{"example.com/hold"}, got.Finalizers)
 	}
 }

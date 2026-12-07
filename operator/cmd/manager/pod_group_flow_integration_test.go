@@ -36,7 +36,7 @@ import (
 const groupFlowNode = "node-a"
 
 // startPodGroupManager runs the production controller setup against a real API server.
-func startPodGroupManager(t *testing.T) client.Client {
+func startPodGroupManager(t *testing.T, prepare func(client.Client)) client.Client {
 	t.Helper()
 	env := &envtest.Environment{}
 	for _, manifest := range crds.All() {
@@ -61,6 +61,10 @@ func startPodGroupManager(t *testing.T) client.Client {
 		formationTimeout: time.Minute, restoreDeadline: time.Minute,
 	}, labels.SelectorFromSet(agentLabels)))
 
+	cl, err := client.New(cfg, client.Options{Scheme: scheme})
+	require.NoError(t, err)
+	prepare(cl)
+
 	done := make(chan error, 1)
 	go func() { done <- mgr.Start(t.Context()) }()
 	t.Cleanup(func() { assert.NoError(t, <-done) })
@@ -68,8 +72,6 @@ func startPodGroupManager(t *testing.T) client.Client {
 	defer cancel()
 	require.True(t, mgr.GetCache().WaitForCacheSync(syncCtx))
 
-	cl, err := client.New(cfg, client.Options{Scheme: scheme})
-	require.NoError(t, err)
 	agent := groupFlowPod("snapshot-agent")
 	agent.Labels = agentLabels
 	agent.Annotations = map[string]string{v1alpha1.PodGroupProtocolsAnnotation: "v1"}
@@ -205,9 +207,34 @@ func reportCheckpointCondition(t *testing.T, cl client.Client, content *v1alpha1
 // TestPodGroupControllerFlows runs the capture and restore lifecycles through
 // the operator's watches and the API server's CRD validation.
 func TestPodGroupControllerFlows(t *testing.T) {
-	cl := startPodGroupManager(t)
+	abandoned := &v1alpha1.PodGroupRestore{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace:  metav1.NamespaceDefault,
+			Name:       "manually-deleted-abandoned",
+			Finalizers: []string{v1alpha1.PodGroupInUseFinalizer},
+		},
+		Spec: v1alpha1.PodGroupRestoreSpec{
+			SnapshotRef:             v1alpha1.ObjectIdentity{Name: "source", UID: "source-uid"},
+			Selector:                metav1.LabelSelector{MatchLabels: map[string]string{"replica": "abandoned"}},
+			FormationTimeoutSeconds: 60,
+			DeadlineSeconds:         60,
+		},
+	}
+	cl := startPodGroupManager(t, func(cl client.Client) {
+		// Delete manually before the controller can see the empty attempt.
+		require.NoError(t, cl.Create(t.Context(), abandoned))
+		require.NoError(t, cl.Delete(t.Context(), abandoned))
+	})
 	t.Run("capture", func(t *testing.T) { testPodGroupSnapshotFlow(t, cl) })
-	t.Run("restore", func(t *testing.T) { testPodGroupRestoreFlow(t, cl) })
+	t.Run("restore", func(t *testing.T) {
+		t.Run("automatic cleanup", func(t *testing.T) { testPodGroupRestoreFlow(t, cl, "restore-auto", false) })
+		t.Run("delete after start", func(t *testing.T) { testPodGroupRestoreFlow(t, cl, "restore-started", true) })
+		t.Run("delete before formation", func(t *testing.T) { testDeleteFormingRestore(t, cl) })
+		t.Run("delete abandoned attempt", func(t *testing.T) {
+			t.Log("Wait for the manager to release the manually deleted attempt")
+			waitForGroupObjectDeletion(t, cl, abandoned)
+		})
+	})
 }
 
 func testPodGroupSnapshotFlow(t *testing.T, cl client.Client) {
@@ -285,8 +312,8 @@ func waitForRestoreAttempt(t *testing.T, cl client.Client, pod *corev1.Pod) *v1a
 	return attempt
 }
 
-func testPodGroupRestoreFlow(t *testing.T, cl client.Client) {
-	group, _ := checkpointGroup(t, cl, "restore-source")
+func testPodGroupRestoreFlow(t *testing.T, cl client.Client, name string, deleteStarted bool) {
+	group, _ := checkpointGroup(t, cl, name)
 
 	t.Log("Create two restore Pods and wait for them to be recorded and claimed")
 	pods := []*corev1.Pod{restoreFlowPod(t, cl, group.Name, "a"), restoreFlowPod(t, cl, group.Name, "b")}
@@ -334,6 +361,16 @@ func testPodGroupRestoreFlow(t *testing.T, cl client.Client) {
 		assert.True(c, meta.IsStatusConditionTrue(attempt.Status.Conditions, v1alpha1.PodGroupConditionAdmitted))
 	})
 
+	if deleteStarted {
+		t.Log("Delete the attempt while the members are restoring")
+		require.NoError(t, cl.Delete(t.Context(), attempt))
+		waitForGroupObject(t, cl, key, attempt, func(c *assert.CollectT) {
+			assert.False(c, attempt.DeletionTimestamp.IsZero())
+			assert.Contains(c, attempt.Finalizers, v1alpha1.PodGroupInUseFinalizer)
+			assert.False(c, meta.IsStatusConditionTrue(attempt.Status.Conditions, v1alpha1.PodGroupConditionFailed))
+		})
+	}
+
 	t.Log("Report one release and one member failure")
 	pods[0].Status.Conditions = append(pods[0].Status.Conditions, corev1.PodCondition{
 		Type: podcontract.RestoredCondition, Status: corev1.ConditionTrue, Reason: podcontract.RestoreReasonSucceeded,
@@ -350,6 +387,7 @@ func testPodGroupRestoreFlow(t *testing.T, cl client.Client) {
 			assert.Equal(c, v1alpha1.PodGroupReasonMemberFailed, failed.Reason)
 			assert.Equal(c, v1alpha1.RestorePhaseReleased, attempt.Status.Members[0].Phase)
 			assert.Equal(c, v1alpha1.RestorePhaseFailed, attempt.Status.Members[1].Phase)
+			assert.Contains(c, attempt.Finalizers, v1alpha1.PodGroupInUseFinalizer)
 		}
 	})
 
@@ -357,5 +395,29 @@ func testPodGroupRestoreFlow(t *testing.T, cl client.Client) {
 	for _, pod := range pods {
 		require.NoError(t, cl.Delete(t.Context(), pod, client.GracePeriodSeconds(0)))
 	}
+	waitForGroupObjectDeletion(t, cl, attempt)
+}
+
+// testDeleteFormingRestore checks that a cancelled attempt stays visible while
+// its recorded Pod exists.
+func testDeleteFormingRestore(t *testing.T, cl client.Client) {
+	group, _ := checkpointGroup(t, cl, "restore-forming")
+	pod := restoreFlowPod(t, cl, group.Name, "a")
+	attempt := waitForRestoreAttempt(t, cl, pod)
+
+	t.Log("Delete the attempt and wait for cancellation with the claim still present")
+	require.NoError(t, cl.Delete(t.Context(), attempt))
+	waitForGroupObject(t, cl, client.ObjectKeyFromObject(attempt), attempt, func(c *assert.CollectT) {
+		failed := meta.FindStatusCondition(attempt.Status.Conditions, v1alpha1.PodGroupConditionFailed)
+		if assert.NotNil(c, failed) {
+			assert.Equal(c, metav1.ConditionTrue, failed.Status)
+			assert.Equal(c, v1alpha1.PodGroupReasonCancelled, failed.Reason)
+			assert.Contains(c, attempt.Finalizers, v1alpha1.PodGroupInUseFinalizer)
+			assert.False(c, attempt.DeletionTimestamp.IsZero())
+		}
+	})
+
+	t.Log("Delete the claimed Pod and wait for finalization")
+	require.NoError(t, cl.Delete(t.Context(), pod, client.GracePeriodSeconds(0)))
 	waitForGroupObjectDeletion(t, cl, attempt)
 }

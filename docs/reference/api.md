@@ -260,7 +260,7 @@ The attempt's name is the snapshot name followed by a hash of the snapshot
 UID and group key. The hash is at least 80 bits. The attempt has no owner
 reference. The operator deletes a finished attempt, or one
 abandoned before its formation clock starts, once none of its recorded Pods
-exists.
+exists. The same rule applies when an attempt is deleted explicitly.
 
 The operator sets these fields in `spec`.
 

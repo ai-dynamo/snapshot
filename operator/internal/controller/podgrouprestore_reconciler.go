@@ -110,15 +110,13 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 // are confirmed gone. The preconditions protect records added since observation.
 func (r *PodGroupRestoreReconciler) cleanupRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
 	status := &restore.Status
-	finished := podGroupRestoreFinished(status)
-	abandoned := restoreAbandoned(status)
-	if !restore.DeletionTimestamp.IsZero() {
-		if (finished || abandoned) && controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
-			return removePodGroupFinalizer(ctx, r.Client, restore)
-		}
+	if len(status.Pods) != 0 || (!podGroupRestoreFinished(status) && !restoreAbandoned(status)) {
 		return nil
 	}
-	if len(status.Pods) != 0 || (!finished && !abandoned) {
+	if !restore.DeletionTimestamp.IsZero() {
+		if controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
+			return removePodGroupFinalizer(ctx, r.Client, restore)
+		}
 		return nil
 	}
 	return client.IgnoreNotFound(r.Delete(ctx, restore, client.Preconditions{
