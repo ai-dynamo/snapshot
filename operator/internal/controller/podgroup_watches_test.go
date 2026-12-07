@@ -49,32 +49,20 @@ func TestSnapshotDependencyWatches(t *testing.T) {
 // TestRestoreDependencyWatches verifies that late member content wakes
 // a forming attempt even when the snapshot's Ready status stays unchanged.
 func TestRestoreDependencyWatches(t *testing.T) {
-	attempt, objects := restoreRegistrationFixtures(t, "a")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
 	attempt.Status.Conditions = []metav1.Condition{{
 		Type: snapshotv1alpha1.PodGroupConditionFormed, Status: metav1.ConditionFalse,
 		Reason: snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable,
 	}}
-	var initial []client.Object
-	var member *snapshotv1alpha1.PodSnapshotContent
-	var record *snapshotv1alpha1.PodGroupSnapshotContent
-	for _, obj := range objects {
-		switch obj := obj.(type) {
-		case *snapshotv1alpha1.PodSnapshotContent:
-			member = obj
-		case *snapshotv1alpha1.PodGroupSnapshotContent:
-			record = obj
-			initial = append(initial, obj)
-		default:
-			initial = append(initial, obj)
-		}
-	}
-	require.NotNil(t, member)
-	require.NotNil(t, record)
+	member := fixture.memberContents[0]
+	fixture.memberContents = nil
+	record := fixture.content
 	other := attempt.DeepCopy()
 	other.Name, other.UID, other.Spec.SnapshotRef.UID = "other-restore", "other-uid", "another-snapshot"
 	other.Status.Conditions = nil
 	pod := restoreRegistrationPod(t, "a")
-	r, _ := registrationReconciler(append(initial, attempt, other, pod)...)
+	r, _ := registrationReconciler(append(fixture.objects(), attempt, other, pod)...)
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(attempt)}}
 
 	t.Log("Select only the attempt waiting for this snapshot and the agents")

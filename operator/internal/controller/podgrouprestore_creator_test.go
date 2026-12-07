@@ -75,6 +75,7 @@ func restoreAttempts(t *testing.T, r *PodGroupRestoreCreator) []snapshotv1alpha1
 
 // TestPodGroupRestoreCreatorFirstPod checks the attempt from either arrival order.
 func TestPodGroupRestoreCreatorFirstPod(t *testing.T) {
+	t.Log("First Pod")
 	for _, first := range []string{"a", "b"} {
 		t.Run(first, func(t *testing.T) {
 			snapshot, a, b := pgGroup("a", "b"), declaredRestorePod("a"), declaredRestorePod("b")
@@ -117,6 +118,7 @@ func TestPodGroupRestoreCreatorFirstPod(t *testing.T) {
 // TestPodGroupRestoreCreatorExistingAttemptUsesCache checks convergence
 // when the cache already contains the attempt.
 func TestPodGroupRestoreCreatorExistingAttemptUsesCache(t *testing.T) {
+	t.Log("Existing Attempt Uses Cache")
 	pod := declaredRestorePod("a")
 	r, recorder := makeRestoreCreator(pgGroup("a"), pod)
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
@@ -134,6 +136,7 @@ func TestPodGroupRestoreCreatorExistingAttemptUsesCache(t *testing.T) {
 
 // TestPodGroupRestoreCreatorConcurrent checks that concurrent creates share one name.
 func TestPodGroupRestoreCreatorConcurrent(t *testing.T) {
+	t.Log("Concurrent")
 	a, b := declaredRestorePod("a"), declaredRestorePod("b")
 	r, recorder := makeRestoreCreator(pgGroup("a", "b"), a, b)
 
@@ -178,6 +181,7 @@ func TestPodGroupRestoreCreatorConcurrent(t *testing.T) {
 // TestPodGroupRestoreCreatorSkips checks that invalid or terminating Pods
 // are ignored.
 func TestPodGroupRestoreCreatorSkips(t *testing.T) {
+	t.Log("Skips")
 	for _, tc := range []struct {
 		name   string
 		change func(*corev1.Pod, *snapshotv1alpha1.PodGroupSnapshot) []client.Object
@@ -209,6 +213,7 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 // TestPodGroupRestoreCreatorReportsUnavailableSnapshot checks the pending
 // diagnostic when the cached snapshot is absent or deleting.
 func TestPodGroupRestoreCreatorReportsUnavailableSnapshot(t *testing.T) {
+	t.Log("Reports Unavailable Snapshot")
 	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
 	deleting := snapshot.DeepCopy()
 	now := metav1.Now()
@@ -275,6 +280,7 @@ func TestPodGroupRestoreCreatorSkipsClaimedPod(t *testing.T) {
 
 // TestPodGroupRestoreCreatorCollision checks both parts of the attempt's identity.
 func TestPodGroupRestoreCreatorCollision(t *testing.T) {
+	t.Log("Collision")
 	for _, tc := range []struct {
 		name   string
 		change func(*snapshotv1alpha1.PodGroupRestore)
@@ -303,6 +309,7 @@ func TestPodGroupRestoreCreatorCollision(t *testing.T) {
 // TestPodGroupRestoreCreatorWakeups checks that snapshot creation and attempt
 // deletion wake waiting Pods in the snapshot's namespace.
 func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
+	t.Log("Wakeups")
 	pod, other, elsewhere := declaredRestorePod("a"), declaredRestorePod("b"), declaredRestorePod("c")
 	pod.Annotations[podcontract.RestoreFromGroupAnnotation] = " group "
 	pod.UID = "previous-pod"
@@ -364,6 +371,7 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 
 // TestGroupRestorePodPredicate checks that status churn does not wake creation.
 func TestGroupRestorePodPredicate(t *testing.T) {
+	t.Log("Group Restore Pod Predicate")
 	pod := declaredRestorePod("a")
 	predicate := groupRestorePodPredicate()
 	assert.True(t, predicate.Create(event.CreateEvent{Object: pod}))

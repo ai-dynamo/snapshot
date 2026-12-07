@@ -28,41 +28,6 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// formedRestoreFixtures adds the fixed bindings to claimed, running Pods.
-func formedRestoreFixtures(
-	t *testing.T, ids ...string,
-) (*snapshotv1alpha1.PodGroupRestore, []client.Object, []*corev1.Pod) {
-	t.Helper()
-	restore, objects, pods, _ := formationFixtures(t, ids...)
-	now := metav1.Now()
-	restore.Status.FormedTime = now.DeepCopy()
-	restore.Status.FormationStartTime = now.DeepCopy()
-	content := objects[1].(*snapshotv1alpha1.PodGroupSnapshotContent)
-	restore.Status.GroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
-	restore.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFormed,
-		snapshotv1alpha1.PodGroupReasonGroupFormed)}
-	for _, entry := range restore.Status.Pods {
-		restore.Status.Members = append(restore.Status.Members, snapshotv1alpha1.PodGroupRestoreMemberStatus{
-			ID: entry.MemberID, Pod: snapshotv1alpha1.ObjectIdentity{Name: entry.Name, UID: entry.UID},
-			ContainerMappings: entry.ContainerMappings, Phase: snapshotv1alpha1.RestorePhasePending,
-		})
-	}
-	return restore, objects, pods
-}
-
-var (
-	restoreStartedReport = corev1.PodCondition{
-		Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, LastTransitionTime: pgStartedAt,
-	}
-	restoreReleasedReport = corev1.PodCondition{
-		Type: podcontract.RestoredCondition, Status: corev1.ConditionTrue, Reason: podcontract.RestoreReasonSucceeded,
-	}
-	restoreFailedReport = corev1.PodCondition{
-		Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonFailed,
-		Message: "agent restore failed",
-	}
-)
-
 // writeRestoreReport updates the member's conditions on the status subresource.
 func writeRestoreReport(t *testing.T, c client.Client, pod *corev1.Pod, conditions ...corev1.PodCondition) {
 	t.Helper()
@@ -83,12 +48,18 @@ func requireRestoreOutcome(t *testing.T, restore *snapshotv1alpha1.PodGroupResto
 // TestRestorePinsAllMembersInOneWrite verifies all pins come from the live
 // Pods and appear together in one status patch.
 func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
-	restore, objects, _, _ := formationFixtures(t, "b", "a")
+	t.Log("Restore Pins All Members In One Write")
+	fixture := newRestoreFixture(t, []string{"b", "a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
 	r, _ := registrationReconciler(objects...)
 	formed := reconcileRegistration(t, r, restore)
 
 	// Use an independent live reader with different addresses and IDs.
-	liveRestore, liveObjects, livePods := formedRestoreFixtures(t, "b", "a")
+	liveFixture := newRestoreFixture(t, []string{"b", "a"}, withFormedRestore)
+	liveRestore := liveFixture.attempt
+	liveObjects := liveFixture.objects()
+	livePods := liveFixture.pods
 	for i, pod := range livePods {
 		pod.Status.PodIP = fmt.Sprintf("192.0.2.%d", i+1)
 		pod.Status.ContainerStatuses[0].ContainerID = "containerd://live-" + pod.Name
@@ -114,23 +85,27 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 
 	live, _ := registrationReconciler(liveObjects...)
 	r.NonCacheReadClient = live.Client
-	patches := 0
+	var statusWrites [][]byte
+	var subresources []string
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object,
 			patch client.Patch, opts ...client.SubResourcePatchOption,
 		) error {
-			patches++
-			assert.Equal(t, "status", subresource)
 			data, err := patch.Data(obj)
-			require.NoError(t, err)
-			var write snapshotv1alpha1.PodGroupRestore
-			require.NoError(t, json.Unmarshal(data, &write))
-			checkPins(write.Status.Members)
+			if err != nil {
+				return err
+			}
+			statusWrites = append(statusWrites, data)
+			subresources = append(subresources, subresource)
 			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
 		},
 	})
 	pinned := reconcileRegistration(t, r, formed)
-	require.Equal(t, 1, patches)
+	require.Equal(t, []string{"status"}, subresources)
+	require.Len(t, statusWrites, 1)
+	var write snapshotv1alpha1.PodGroupRestore
+	require.NoError(t, json.Unmarshal(statusWrites[0], &write))
+	checkPins(write.Status.Members)
 	checkPins(pinned.Status.Members)
 	assert.Equal(t, formed.Status.FormedTime, pinned.Status.FormedTime)
 	cond := meta.FindStatusCondition(pinned.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
@@ -140,19 +115,24 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 }
 
 func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
+	t.Log("Restore First Pins Refused When Live Read Crosses Deadline")
 	synctest.Test(t, func(t *testing.T) {
-		restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+		fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+		restore := fixture.attempt
+		objects := fixture.objects()
+		pods := fixture.pods
 		deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
 		formed := metav1.NewTime(deadline.Add(-time.Duration(restore.Spec.DeadlineSeconds) * time.Second))
 		restore.Status.FormationStartTime, restore.Status.FormedTime = &formed, &formed
 		r, _ := registrationReconciler(objects...)
 		podReads := 0
+		var firstRead time.Time
 		r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*corev1.Pod); ok {
 					podReads++
 					if podReads == 1 {
-						require.True(t, time.Now().Before(deadline), "live confirmation starts before expiry")
+						firstRead = time.Now()
 					}
 					if key.Name == pods[1].Name {
 						time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
@@ -165,6 +145,7 @@ func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
 		got := reconcileRegistration(t, r, restore)
 
 		require.Equal(t, len(pods), podReads)
+		assert.True(t, firstRead.Before(deadline), "live confirmation starts before expiry")
 		require.False(t, time.Now().Before(deadline), "live confirmation crosses the deadline")
 		for _, member := range got.Status.Members {
 			assert.Empty(t, member.NodeName)
@@ -180,32 +161,22 @@ func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
 // TestRestoreSnapshotCheckedBeforePins covers missing, replaced, unready and
 // deleting snapshots at the pinning boundary.
 func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
-	for _, tc := range []struct{ state, reason string }{
-		{"gone", snapshotv1alpha1.PodGroupReasonRefused},
-		{"replaced", snapshotv1alpha1.PodGroupReasonRefused},
-		{"unready", snapshotv1alpha1.PodGroupReasonArtifactUnavailable},
-		{"deleting but held", ""},
+	for _, tc := range []struct {
+		name, reason string
+		change       func(*restoreFixture)
+	}{
+		{"gone", snapshotv1alpha1.PodGroupReasonRefused, func(f *restoreFixture) { f.snapshot = nil }},
+		{"replaced", snapshotv1alpha1.PodGroupReasonRefused, func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
+		{"unready", snapshotv1alpha1.PodGroupReasonArtifactUnavailable, func(f *restoreFixture) { f.snapshot.Status.Conditions = nil }},
+		{"deleting but held", "", func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
 	} {
-		t.Run(tc.state, func(t *testing.T) {
-			restore, objects, _ := formedRestoreFixtures(t, "a")
-			r, _ := registrationReconciler(objects...)
-			snapshot := objects[0].(*snapshotv1alpha1.PodGroupSnapshot).DeepCopy()
-			switch tc.state {
-			case "gone":
-				objects = objects[1:]
-			case "replaced":
-				snapshot.UID = "replacement"
-				objects[0] = snapshot
-			case "unready":
-				snapshot.Status.Conditions = nil
-				objects[0] = snapshot
-			case "deleting but held":
-				now := metav1.Now()
-				snapshot.DeletionTimestamp = &now
-				objects[0] = snapshot
-			}
-			live, _ := registrationReconciler(objects...)
-			r.NonCacheReadClient = live.Client
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Compare a formed restore with the current source snapshot before pinning")
+			cached := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+			live := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+			tc.change(&live)
+			restore := cached.attempt
+			r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
 
 			got := reconcileRegistration(t, r, restore)
 			require.Len(t, got.Status.Members, 1)
@@ -224,20 +195,25 @@ func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
 // TestRestoreOutcomeAfterPinsUsesMemberReports exercises a late source change
 // and a member that starts and fails before either report is observed.
 func TestRestoreOutcomeAfterPinsUsesMemberReports(t *testing.T) {
-	restore, objects, pods := formedRestoreFixtures(t, "a")
+	t.Log("Restore Outcome After Pins Uses Member Reports")
+	fixture := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	r, _ := registrationReconciler(objects...)
 	pinned := reconcileRegistration(t, r, restore)
 	require.True(t, restoreHasPins(&pinned.Status))
-	snapshot := objects[0].(*snapshotv1alpha1.PodGroupSnapshot)
+	snapshot := fixture.snapshot
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(snapshot), snapshot))
 	snapshot.Status.Conditions = nil
 	require.NoError(t, r.Status().Update(t.Context(), snapshot))
 
+	var sourceReads []client.ObjectKey
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			switch obj.(type) {
 			case *snapshotv1alpha1.PodGroupSnapshot, *snapshotv1alpha1.PodGroupSnapshotContent:
-				t.Fatalf("unexpected snapshot lookup after pins: %T %v", obj, key)
+				sourceReads = append(sourceReads, key)
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},
@@ -247,21 +223,26 @@ func TestRestoreOutcomeAfterPinsUsesMemberReports(t *testing.T) {
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 	assert.Equal(t, pinned.Status.Members, got.Status.Members)
 
-	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreFailedReport)
+	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport(), restoreFailedReport())
 	got = reconcileRegistration(t, r, restore)
 	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionAdmitted, snapshotv1alpha1.PodGroupReasonCommitted)
 	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonMemberFailed)
 	assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, got.Status.Members[0].Phase)
 	assert.Equal(t, podcontract.RestoreReasonFailed, got.Status.Members[0].Reason)
 	require.NotNil(t, got.Status.Members[0].StartedAt)
-	assert.True(t, pgStartedAt.Equal(got.Status.Members[0].StartedAt))
+	assert.True(t, ptr.To(pgStartedAt()).Equal(got.Status.Members[0].StartedAt))
+	assert.Empty(t, sourceReads, "status is derived from member reports after pins")
 }
 
 // TestRestoreLosesBoundPod checks loss before pins and eviction after pins.
 func TestRestoreLosesBoundPod(t *testing.T) {
+	t.Log("Restore Loses Bound Pod")
 	for _, state := range []string{"lost", "replaced"} {
 		t.Run(state+" before pinning", func(t *testing.T) {
-			restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+			fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+			restore := fixture.attempt
+			objects := fixture.objects()
+			pods := fixture.pods
 			r, _ := registrationReconciler(objects...)
 			require.NoError(t, r.Delete(t.Context(), pods[0]))
 			if state == "replaced" {
@@ -278,11 +259,14 @@ func TestRestoreLosesBoundPod(t *testing.T) {
 		})
 	}
 	t.Run("evicted after pinning", func(t *testing.T) {
-		restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+		fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+		restore := fixture.attempt
+		objects := fixture.objects()
+		pods := fixture.pods
 		r, _ := registrationReconciler(objects...)
 		pinned := reconcileRegistration(t, r, restore)
 		require.True(t, restoreHasPins(&pinned.Status))
-		writeRestoreReport(t, r.Client, pods[1], restoreStartedReport)
+		writeRestoreReport(t, r.Client, pods[1], restoreStartedReport())
 		require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pods[0]), pods[0]))
 		pods[0].Status.Phase, pods[0].Status.Reason = corev1.PodFailed, "Evicted"
 		require.NoError(t, r.Status().Update(t.Context(), pods[0]))
@@ -298,11 +282,15 @@ func TestRestoreLosesBoundPod(t *testing.T) {
 // TestRestoreOutcomeConfirmsLiveReport checks that a cache miss cannot
 // discard the release already reported by the bound Pod at the API server.
 func TestRestoreOutcomeConfirmsLiveReport(t *testing.T) {
-	restore, objects, pods := formedRestoreFixtures(t, "a")
+	t.Log("Restore Outcome Confirms Live Report")
+	fixture := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	live, _ := registrationReconciler(objects...)
 	pinned := reconcileRegistration(t, live, restore)
 	require.True(t, restoreHasPins(&pinned.Status))
-	writeRestoreReport(t, live.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+	writeRestoreReport(t, live.Client, pods[0], restoreStartedReport(), restoreReleasedReport())
 	cache, _ := registrationReconciler(pinned)
 	cache.NonCacheReadClient = live.Client
 
@@ -311,17 +299,21 @@ func TestRestoreOutcomeConfirmsLiveReport(t *testing.T) {
 	require.Len(t, got.Status.Pods, 1)
 	assert.Equal(t, pods[0].UID, got.Status.Pods[0].UID)
 	require.NotNil(t, got.Status.Members[0].StartedAt)
-	assert.True(t, pgStartedAt.Equal(got.Status.Members[0].StartedAt))
+	assert.True(t, ptr.To(pgStartedAt()).Equal(got.Status.Members[0].StartedAt))
 }
 
 func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
+	t.Log("Restore Outcome Live Read Crosses Deadline")
 	synctest.Test(t, func(t *testing.T) {
-		attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+		fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+		attempt := fixture.attempt
+		objects := fixture.objects()
+		pods := fixture.pods
 		r, _ := registrationReconciler(objects...)
 		pinned := reconcileRegistration(t, r, attempt)
 		require.True(t, restoreHasPins(&pinned.Status))
 		// The cache misses both fixed Pods, so the loss confirmation reads their reports.
-		writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, restoreReleasedReport)
+		writeRestoreReport(t, r.Client, pods[1], restoreStartedReport(), restoreReleasedReport())
 		deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
 		formed := metav1.NewTime(deadline.Add(-time.Duration(pinned.Spec.DeadlineSeconds) * time.Second))
 		pinned.Status.FormationStartTime, pinned.Status.FormedTime = &formed, &formed
@@ -349,7 +341,7 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 					switch key.Name {
 					case pods[0].Name:
 						// A releases after its report was read, but before the deadline.
-						writeRestoreReport(t, cache, pods[0], restoreStartedReport, restoreReleasedReport)
+						writeRestoreReport(t, cache, pods[0], restoreStartedReport(), restoreReleasedReport())
 						releasedAt = time.Now()
 					case pods[1].Name:
 						time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
@@ -375,41 +367,62 @@ func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
 	})
 }
 
-func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {
+func TestRestoreOutcomeSurvivesRegistrationReadErrors(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		expired bool
+		name                                                          string
+		expired, latePod, snapshotRead, retiredPodRead, candidateList bool
 	}{
-		{name: "record a member release"},
-		{name: "record a member release and the deadline", expired: true},
+		{name: "late registration snapshot read", latePod: true, snapshotRead: true},
+		{name: "late registration snapshot read at deadline", expired: true, latePod: true, snapshotRead: true},
+		{name: "recorded Pod read at deadline", expired: true, retiredPodRead: true},
+		{name: "recorded Pod read with a new candidate at deadline", expired: true, latePod: true, retiredPodRead: true},
+		{name: "candidate list at deadline", expired: true, latePod: true, candidateList: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			restore, objects, pods := formedRestoreFixtures(t, "a", "b")
-			r, _ := registrationReconciler(objects...)
+			t.Log("Pin two members and report that the first member has released")
+			fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+			restore := fixture.attempt
+			r, _ := registrationReconciler(fixture.objects()...)
 			pinned := reconcileRegistration(t, r, restore)
 			require.True(t, restoreHasPins(&pinned.Status))
+			writeRestoreReport(t, r.Client, fixture.pods[0], restoreStartedReport(), restoreReleasedReport())
+
 			if tc.expired {
 				past := metav1.NewTime(time.Now().Add(-2 * time.Hour))
 				pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
-				require.NoError(t, r.Status().Update(t.Context(), pinned))
 			}
-			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+			retired := snapshotv1alpha1.PodGroupRestorePod{Name: "restore-b-retired", UID: "uid-b-retired", MemberID: "b"}
+			if tc.retiredPodRead {
+				pinned.Status.Pods = append(pinned.Status.Pods, retired)
+			}
+			require.NoError(t, r.Status().Update(t.Context(), pinned))
 			late := restoreRegistrationPod(t, "b")
 			late.Name, late.UID = "restore-b-late", "uid-b-late"
-			require.NoError(t, r.Create(t.Context(), late))
-			readErr := errors.New("read the snapshot for a late Pod")
+			if tc.latePod {
+				require.NoError(t, r.Create(t.Context(), late))
+			}
+			readErr := errors.New("registration read unavailable")
+			if tc.retiredPodRead {
+				failLivePodRead(r, client.ObjectKey{Namespace: restore.Namespace, Name: retired.Name}, readErr)
+			}
 			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && tc.snapshotRead {
 						return readErr
 					}
 					return c.Get(ctx, key, obj, opts...)
 				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok && tc.candidateList {
+						return readErr
+					}
+					return c.List(ctx, list, opts...)
+				},
 			})
 
+			t.Log("Preserve registrations and record the fixed members' outcomes despite the error")
 			key := client.ObjectKeyFromObject(restore)
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-
 			require.ErrorIs(t, err, readErr)
 			got := &snapshotv1alpha1.PodGroupRestore{}
 			require.NoError(t, r.Get(t.Context(), key, got))
@@ -419,60 +432,13 @@ func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {
 			assert.Equal(t, ptr.To(int32(1)), got.Status.ReleasedMembers)
 			if tc.expired {
 				requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
+				assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, got.Status.Members[1].Phase)
 				assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
 			} else {
 				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 				assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, got.Status.Members[1].Phase)
 			}
-			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
-			assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
-		})
-	}
-}
-
-func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
-	for _, tc := range []struct {
-		name          string
-		lateCandidate bool
-	}{
-		{name: "observe recorded Pods only"},
-		{name: "observe a new candidate", lateCandidate: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
-			r, _ := registrationReconciler(objects...)
-			pinned := reconcileRegistration(t, r, attempt)
-			require.True(t, restoreHasPins(&pinned.Status))
-			past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
-			pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
-			entry := snapshotv1alpha1.PodGroupRestorePod{Name: "restore-b-retired", UID: "uid-b-retired", MemberID: "b"}
-			pinned.Status.Pods = append(pinned.Status.Pods, entry)
-			require.NoError(t, r.Status().Update(t.Context(), pinned))
-			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
-			readErr := errors.New("live Pod lookup failed")
-			failLivePodRead(r, client.ObjectKey{Namespace: attempt.Namespace, Name: entry.Name}, readErr)
-
-			var late *corev1.Pod
-			if tc.lateCandidate {
-				late = restoreRegistrationPod(t, "b")
-				late.Name, late.UID = "restore-b-late", "uid-b-late"
-				require.NoError(t, r.Create(t.Context(), late))
-			}
-
-			key := client.ObjectKeyFromObject(attempt)
-			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-
-			require.ErrorIs(t, err, readErr)
-			got := &snapshotv1alpha1.PodGroupRestore{}
-			require.NoError(t, r.Get(t.Context(), key, got))
-			assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
-			require.Len(t, got.Status.Members, 2)
-			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
-			assert.Equal(t, ptr.To(int32(1)), got.Status.ReleasedMembers)
-			requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
-			assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, got.Status.Members[1].Phase)
-			assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
-			if late != nil {
+			if tc.latePod {
 				require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
 				assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
 			}
@@ -480,53 +446,19 @@ func TestRestoreOutcomeSurvivesRecordedPodReadError(t *testing.T) {
 	}
 }
 
-func TestRestoreOutcomeSurvivesCandidateListError(t *testing.T) {
-	attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
-	r, _ := registrationReconciler(objects...)
-	pinned := reconcileRegistration(t, r, attempt)
-	require.True(t, restoreHasPins(&pinned.Status))
-	past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
-	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
-	require.NoError(t, r.Status().Update(t.Context(), pinned))
-	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
-	late := restoreRegistrationPod(t, "b")
-	late.Name, late.UID = "restore-b-late", "uid-b-late"
-	require.NoError(t, r.Create(t.Context(), late))
-	listErr := errors.New("list restore candidates")
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*corev1.PodList); ok {
-				return listErr
-			}
-			return c.List(ctx, list, opts...)
-		},
-	})
-
-	key := client.ObjectKeyFromObject(attempt)
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-
-	require.ErrorIs(t, err, listErr)
-	got := &snapshotv1alpha1.PodGroupRestore{}
-	require.NoError(t, r.Get(t.Context(), key, got))
-	assert.Equal(t, pinned.Status.Pods, got.Status.Pods)
-	require.Len(t, got.Status.Members, 2)
-	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
-	assert.Equal(t, ptr.To(int32(1)), got.Status.ReleasedMembers)
-	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
-	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
-	assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
-}
-
 func TestRestoreOutcomeRequiresAllFixedMemberReads(t *testing.T) {
-	attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+	t.Log("Restore Outcome Requires All Fixed Member Reads")
+	fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+	attempt := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	r, _ := registrationReconciler(objects...)
 	pinned := reconcileRegistration(t, r, attempt)
 	require.True(t, restoreHasPins(&pinned.Status))
 	past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
 	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
 	require.NoError(t, r.Status().Update(t.Context(), pinned))
-	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport(), restoreReleasedReport())
 	readErr := errors.New("read fixed member from API server")
 	failLivePodRead(r, client.ObjectKeyFromObject(pods[1]), readErr)
 
@@ -543,28 +475,32 @@ func TestRestoreOutcomeRequiresAllFixedMemberReads(t *testing.T) {
 // TestRestoreTerminalOutcomeSurvivesScaleDown keeps Ready or the first
 // failure when members disappear, including a peer released before failure.
 func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
+	t.Log("Restore Terminal Outcome Survives Scale Down")
 	for _, peerFails := range []bool{false, true} {
 		name := "Ready"
 		if peerFails {
 			name = "Failed"
 		}
 		t.Run(name, func(t *testing.T) {
-			restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+			fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+			restore := fixture.attempt
+			objects := fixture.objects()
+			pods := fixture.pods
 			r, _ := registrationReconciler(objects...)
 			pinned := reconcileRegistration(t, r, restore)
 			require.True(t, restoreHasPins(&pinned.Status))
-			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport(), restoreReleasedReport())
 			partial := reconcileRegistration(t, r, restore)
 			assert.Equal(t, int32(2), partial.Status.TotalMembers)
 			assert.Equal(t, ptr.To(int32(2)), partial.Status.JoinedMembers)
 			assert.Equal(t, ptr.To(int32(1)), partial.Status.ReleasedMembers)
 			assert.False(t, podGroupRestoreFinished(&partial.Status))
 
-			peer := restoreReleasedReport
+			peer := restoreReleasedReport()
 			if peerFails {
-				peer = restoreFailedReport
+				peer = restoreFailedReport()
 			}
-			writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, peer)
+			writeRestoreReport(t, r.Client, pods[1], restoreStartedReport(), peer)
 			finished := reconcileRegistration(t, r, restore)
 			assert.True(t, podGroupRestoreFinished(&finished.Status))
 			assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, finished.Status.Members[0].Phase)
@@ -595,8 +531,11 @@ func TestRestoreTerminalOutcomeSurvivesScaleDown(t *testing.T) {
 // TestRestoreDeadlineStartsAtFormation uses an old creation time and
 // verifies that expiry is governed solely by the persisted formedTime.
 func TestRestoreDeadlineStartsAtFormation(t *testing.T) {
+	t.Log("Restore Deadline Starts At Formation")
 	for _, expired := range []bool{false, true} {
-		restore, objects, _ := formedRestoreFixtures(t, "a")
+		fixture := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+		restore := fixture.attempt
+		objects := fixture.objects()
 		restore.CreationTimestamp = metav1.NewTime(time.Now().Add(-24 * time.Hour))
 		restore.Spec.DeadlineSeconds = 60
 		if expired {
@@ -623,14 +562,17 @@ func TestRestoreDeadlineStartsAtFormation(t *testing.T) {
 // pinned and unpinned attempts until their recorded Pods are gone.
 func TestRestoreDeletionFinalizer(t *testing.T) {
 	for _, pin := range []bool{false, true} {
-		restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+		fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
+		restore := fixture.attempt
+		objects := fixture.objects()
+		pods := fixture.pods
 		restore.Finalizers = append(restore.Finalizers, "example.com/hold")
 		r, _ := registrationReconciler(objects...)
 		if pin {
 			pinned := reconcileRegistration(t, r, restore)
 			require.True(t, restoreHasPins(&pinned.Status))
-			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreFailedReport)
-			writeRestoreReport(t, r.Client, pods[1], restoreStartedReport)
+			writeRestoreReport(t, r.Client, pods[0], restoreStartedReport(), restoreFailedReport())
+			writeRestoreReport(t, r.Client, pods[1], restoreStartedReport())
 			failed := reconcileRegistration(t, r, restore)
 			requireRestoreOutcome(t, failed, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonMemberFailed)
 			assert.False(t, podGroupRestoreFinished(&failed.Status))
@@ -641,7 +583,7 @@ func TestRestoreDeletionFinalizer(t *testing.T) {
 		if pin {
 			assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
 			assert.Equal(t, snapshotv1alpha1.RestorePhaseRestoring, got.Status.Members[1].Phase)
-			writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, restoreFailedReport)
+			writeRestoreReport(t, r.Client, pods[1], restoreStartedReport(), restoreFailedReport())
 			got = reconcileRegistration(t, r, restore)
 			requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonMemberFailed)
 		} else {
@@ -660,6 +602,7 @@ func TestRestoreDeletionFinalizer(t *testing.T) {
 
 // TestRestoreMemberTable checks the reports that advance or end a member.
 func TestRestoreMemberTable(t *testing.T) {
+	t.Log("Restore Member Table")
 	const (
 		pending   = snapshotv1alpha1.RestorePhasePending
 		admitted  = snapshotv1alpha1.RestorePhaseAdmitted
@@ -685,20 +628,20 @@ func TestRestoreMemberTable(t *testing.T) {
 	}{
 		{name: "waiting for pins", previous: pending, want: pending},
 		{name: "no report", previous: admitted, want: admitted},
-		{name: "start", previous: admitted, conditions: []corev1.PodCondition{restoreStartedReport}, want: restoring},
-		{name: "release", previous: restoring, conditions: []corev1.PodCondition{restoreReleasedReport}, want: released},
-		{name: "failure", previous: admitted, conditions: []corev1.PodCondition{restoreFailedReport},
+		{name: "start", previous: admitted, conditions: []corev1.PodCondition{restoreStartedReport()}, want: restoring},
+		{name: "release", previous: restoring, conditions: []corev1.PodCondition{restoreReleasedReport()}, want: released},
+		{name: "failure", previous: admitted, conditions: []corev1.PodCondition{restoreFailedReport()},
 			want: failed, reason: podcontract.RestoreReasonFailed},
 		{name: "incompatible", previous: admitted, conditions: []corev1.PodCondition{{
 			Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonIncompatible,
 		}}, want: failed, reason: podcontract.RestoreReasonIncompatible},
-		{name: "group failure detail", previous: admitted, conditions: []corev1.PodCondition{restoreFailedReport, groupFailure},
+		{name: "group failure detail", previous: admitted, conditions: []corev1.PodCondition{restoreFailedReport(), groupFailure},
 			want: failed, reason: groupFailure.Reason},
 		{name: "group detail alone", previous: admitted, conditions: []corev1.PodCondition{groupFailure}, want: admitted},
 		{name: "waiting report", previous: admitted, conditions: []corev1.PodCondition{{
 			Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonGroupPending,
 		}, groupFailure}, want: admitted},
-		{name: "in progress", previous: admitted, conditions: append(restored(podcontract.RestoreReasonInProgress), restoreStartedReport), want: restoring},
+		{name: "in progress", previous: admitted, conditions: append(restored(podcontract.RestoreReasonInProgress), restoreStartedReport()), want: restoring},
 		{name: "snapshot pending", previous: admitted, conditions: restored(podcontract.RestoreReasonSnapshotPending), want: admitted},
 		{name: "content pending", previous: admitted, conditions: restored(podcontract.RestoreReasonContentPending), want: admitted},
 		{name: "partial success", previous: admitted, conditions: restored(podcontract.RestoreReasonPartiallySucceeded),
@@ -755,8 +698,9 @@ func TestRestoreMemberClearsUnknownReport(t *testing.T) {
 // TestRestoreMemberReportFitsCRD verifies a disallowed agent reason falls
 // back to the public reason and a long message is bounded.
 func TestRestoreMemberReportFitsCRD(t *testing.T) {
+	t.Log("Restore Member Report Fits CRD")
 	report := podGroupRestoreReport{
-		restored: &restoreFailedReport,
+		restored: ptr.To(restoreFailedReport()),
 		groupFailed: &corev1.PodCondition{Status: corev1.ConditionTrue,
 			Reason: "invalid reason", Message: strings.Repeat("a", 2*maxMemberMessageLength)},
 	}

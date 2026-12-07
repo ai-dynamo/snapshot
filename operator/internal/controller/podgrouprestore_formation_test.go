@@ -27,38 +27,10 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// formationFixtures provides claimed, running Pods and a capable agent on
-// each of their nodes. The returned objects share these fixture pointers.
-func formationFixtures(
-	t *testing.T, ids ...string,
-) (*snapshotv1alpha1.PodGroupRestore, []client.Object, []*corev1.Pod, []*corev1.Pod) {
-	t.Helper()
-	attempt, objects := restoreRegistrationFixtures(t, ids...)
-	objects = append(objects, attempt)
-	pods, agents := make([]*corev1.Pod, 0, len(ids)), make([]*corev1.Pod, 0, len(ids))
-	for i, id := range ids {
-		pod := restoreRegistrationPod(t, id)
-		pod.Spec.NodeName = "node-" + id
-		pod.Status.PodIP = fmt.Sprintf("10.0.0.%d", i+1)
-		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
-			Name: "main", ContainerID: "containerd://" + id,
-			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
-		}}
-		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
-		attempt.Status.Pods = append(attempt.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
-			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true,
-			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
-		})
-		agent := pgAgent(pod.Spec.NodeName, true, ptr.To("v1"))
-		objects = append(objects, pod, agent)
-		pods, agents = append(pods, pod), append(agents, agent)
-	}
-	return attempt, objects, pods, agents
-}
-
 // TestRestoreFormationBlockers checks the first blocker for each condition,
 // and a primary IPv6 address even when the Pod has another IPv4 address.
 func TestRestoreFormationBlockers(t *testing.T) {
+	t.Log("Restore Formation Blockers")
 	for _, tc := range []struct {
 		name, reason, message string
 		change                func(*snapshotv1alpha1.PodGroupRestore, *snapshotv1alpha1.PodGroupSnapshot, *corev1.Pod, *corev1.Pod)
@@ -117,8 +89,12 @@ func TestRestoreFormationBlockers(t *testing.T) {
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			restore, objects, pods, agents := formationFixtures(t, "a", "b")
-			tc.change(restore, objects[0].(*snapshotv1alpha1.PodGroupSnapshot), pods[1], agents[1])
+			fixture := newRestoreFixture(t, []string{"a", "b"}, withRunningRestorePods)
+			restore := fixture.attempt
+			objects := fixture.objects()
+			pods := fixture.pods
+			agents := fixture.agents
+			tc.change(restore, fixture.snapshot, pods[1], agents[1])
 			r, _ := registrationReconciler(objects...)
 			res, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)})
 			require.NoError(t, err)
@@ -134,25 +110,74 @@ func TestRestoreFormationBlockers(t *testing.T) {
 	}
 }
 
-// TestRestoreFormationUndeclaredMemberPrecedesUnscheduled gives the two
-// blockers to distinct Pods and checks that registration wins.
-func TestRestoreFormationUndeclaredMemberPrecedesUnscheduled(t *testing.T) {
-	restore, objects, pods, _ := formationFixtures(t, "a", "b")
-	restore.Status.Pods[0].MemberID = "unknown"
-	pods[0].Labels["member"] = "unknown"
-	pods[1].Spec.NodeName = ""
-	r, _ := registrationReconciler(objects...)
-
-	got := reconcileRegistration(t, r, restore)
-	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "Pod \"restore-a\" names member \"unknown\"")
-	assert.Nil(t, got.Status.FormedTime)
-	assert.Equal(t, ptr.To(int32(1)), got.Status.JoinedMembers, "an undeclared ID does not count")
+// TestRestoreFormationBlockerOrder verifies that each blocker wins over the next one.
+func TestRestoreFormationBlockerOrder(t *testing.T) {
+	notReady := func(f *restoreFixture) {
+		f.snapshot.Status.Conditions = nil
+	}
+	unavailable := func(f *restoreFixture) {
+		f.attempt.Status.Pods[0].ContainerMappings = nil
+		f.memberContents = f.memberContents[1:]
+	}
+	unknown := func(f *restoreFixture) {
+		f.attempt.Status.Pods[2].MemberID = "unknown"
+		f.pods[2].Labels["member"] = "unknown"
+	}
+	duplicate := func(f *restoreFixture) {
+		f.attempt.Status.Pods[1].MemberID = "a"
+		f.pods[1].Labels["member"] = "a"
+	}
+	invalid := func(f *restoreFixture) {
+		f.attempt.Status.Pods[0].ContainerMappings = nil
+		f.pods[0].Spec.Containers[0].StartupProbe = nil
+		delete(f.pods[0].Annotations, podcontract.RestoreGroupUIDAnnotation)
+	}
+	missing := func(f *restoreFixture) {
+		f.pods[1].Annotations[podcontract.RestoreGroupUIDAnnotation] = "another-attempt"
+	}
+	unscheduled := func(f *restoreFixture) { f.pods[2].Spec.NodeName = "" }
+	agent := func(f *restoreFixture) { delete(f.agents[1].Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation) }
+	destination := func(f *restoreFixture) { f.pods[2].Status.PodIP = "" }
+	for _, tc := range []struct {
+		name, reason, message string
+		first, second         func(*restoreFixture)
+		wantJoined            *int32
+	}{
+		{"source before artifacts", snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot", notReady, unavailable, nil},
+		{"artifacts before undeclared member", snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "member \"a\"", unavailable, unknown, nil},
+		{"undeclared member before duplicate", snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "unknown", unknown, duplicate, ptr.To(int32(1))},
+		{"duplicate before invalid", snapshotv1alpha1.PodGroupReasonDuplicateMember, "both name member", duplicate, invalid, nil},
+		{"invalid before missing", snapshotv1alpha1.PodGroupReasonPodContractInvalid, "startup gate", invalid, missing, nil},
+		{"missing before unscheduled", snapshotv1alpha1.PodGroupReasonMembersMissing, "b", missing, unscheduled, nil},
+		{"unscheduled before agent", snapshotv1alpha1.PodGroupReasonPodNotScheduled, "restore-c", unscheduled, agent, nil},
+		{"agent before destination", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, "node-b", agent, destination, nil},
+		{"undeclared member before unscheduled peer", snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "unknown", unknown,
+			func(f *restoreFixture) { f.pods[1].Spec.NodeName = "" }, ptr.To(int32(2))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Introduce two independent blockers and check which one controls formation")
+			fixture := newRestoreFixture(t, []string{"a", "b", "c"}, withRunningRestorePods)
+			tc.first(&fixture)
+			tc.second(&fixture)
+			r, _ := registrationReconciler(fixture.objects()...)
+			got := reconcileRegistration(t, r, fixture.attempt)
+			requireFormationReason(t, got, tc.reason, tc.message)
+			assert.Nil(t, got.Status.FormedTime)
+			if tc.wantJoined != nil {
+				assert.Equal(t, tc.wantJoined, got.Status.JoinedMembers, "an undeclared ID does not count")
+			}
+		})
+	}
 }
 
 // TestRestoreFormationCountsUniqueClaims checks that two Pods claiming the
 // same declared ID count as one, while the duplicate still blocks formation.
 func TestRestoreFormationCountsUniqueClaims(t *testing.T) {
-	restore, objects, pods, _ := formationFixtures(t, "a", "b")
+	t.Log("Restore Formation Counts Unique Claims")
+	fixture := newRestoreFixture(t, []string{"a", "b"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	restore.Status.Pods[1].MemberID, pods[1].Labels["member"] = "a", "a"
 	r, _ := registrationReconciler(objects...)
 
@@ -166,8 +191,10 @@ func TestRestoreFormationCountsUniqueClaims(t *testing.T) {
 // TestRestoreFormationCountsBeforeContent checks that the total comes from
 // the snapshot even before it binds its group content.
 func TestRestoreFormationCountsBeforeContent(t *testing.T) {
-	restore, objects := restoreRegistrationFixtures(t, "a", "b")
-	snapshot := objects[0].(*snapshotv1alpha1.PodGroupSnapshot)
+	t.Log("Restore Formation Counts Before Content")
+	fixture := newRestoreFixture(t, []string{"a", "b"})
+	restore := fixture.attempt
+	snapshot := fixture.snapshot
 	snapshot.Status = snapshotv1alpha1.PodGroupSnapshotStatus{}
 	r, _ := registrationReconciler(snapshot, restore, restoreRegistrationPod(t, "a"))
 
@@ -180,13 +207,17 @@ func TestRestoreFormationCountsBeforeContent(t *testing.T) {
 }
 
 func TestRestoreFormationIgnoresReplacementGroupContent(t *testing.T) {
-	restore, objects, pods, _ := formationFixtures(t, "a")
+	t.Log("Restore Formation Ignores Replacement Group Content")
+	fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	restore.Status.Pods = nil
 	pod := pods[0]
 	delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
-	replacement := objects[1].(*snapshotv1alpha1.PodGroupSnapshotContent)
+	replacement := fixture.content
 	replacement.UID = "replacement-record-uid"
-	content := objects[2].(*snapshotv1alpha1.PodSnapshotContent)
+	content := fixture.memberContents[0]
 	content.Spec.PodGroup = groupContentMembership(replacement, "a")
 	r, _ := registrationReconciler(objects...)
 
@@ -209,14 +240,18 @@ func TestRestoreFormationIgnoresReplacementGroupContent(t *testing.T) {
 // TestRestoreFormationBindsOnce checks the capture's rank order and the
 // stability of formation once later Pod events arrive.
 func TestRestoreFormationBindsOnce(t *testing.T) {
-	restore, objects, pods, _ := formationFixtures(t, "b", "a")
+	t.Log("Restore Formation Binds Once")
+	fixture := newRestoreFixture(t, []string{"b", "a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	slices.Reverse(restore.Status.Pods)
 	r, _ := registrationReconciler(objects...)
 
 	formed := reconcileRegistration(t, r, restore)
 	require.NotNil(t, formed.Status.FormationStartTime)
 	require.NotNil(t, formed.Status.FormedTime)
-	content := objects[1].(*snapshotv1alpha1.PodGroupSnapshotContent)
+	content := fixture.content
 	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}, formed.Status.GroupContentRef)
 	require.Len(t, formed.Status.Members, 2)
 	for i, pod := range pods {
@@ -248,7 +283,11 @@ func TestRestoreFormationBindsOnce(t *testing.T) {
 // TestRestoreFormationClockSurvivesScaleDown checks that queued and
 // replacement Pods cannot start or reset the clock before a member has a node.
 func TestRestoreFormationClockSurvivesScaleDown(t *testing.T) {
-	restore, objects, pods, _ := formationFixtures(t, "a", "b")
+	t.Log("Restore Formation Clock Survives Scale Down")
+	fixture := newRestoreFixture(t, []string{"a", "b"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	pods[0].Spec.NodeName, pods[1].Spec.NodeName = "", ""
 	r, _ := registrationReconciler(objects...)
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(restore)}
@@ -301,7 +340,11 @@ func requireFormationFailure(t *testing.T, restore *snapshotv1alpha1.PodGroupRes
 // TestRestoreFormationTimesOut checks that a ready group cannot form at or
 // after its deadline and later Pod events preserve the failure.
 func TestRestoreFormationTimesOut(t *testing.T) {
-	restore, objects, pods, _ := formationFixtures(t, "a")
+	t.Log("Restore Formation Times Out")
+	fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	pods := fixture.pods
 	restore.Spec.FormationTimeoutSeconds = 30
 	start := metav1.NewTime(time.Now().Add(-time.Minute))
 	restore.Status.FormationStartTime = &start
@@ -318,9 +361,12 @@ func TestRestoreFormationTimesOut(t *testing.T) {
 }
 
 func TestRestoreFormationKeepsRecordWhenPodLookupFails(t *testing.T) {
+	t.Log("Restore Formation Keeps Record When Pod Lookup Fails")
 	for _, clockStarted := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ClockStarted=%t", clockStarted), func(t *testing.T) {
-			attempt, objects := restoreRegistrationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"})
+			attempt := fixture.attempt
+			objects := fixture.objects()
 			entry := snapshotv1alpha1.PodGroupRestorePod{
 				Name: "restore-a", UID: "uid-a", MemberID: "a", Claimed: true,
 				ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
@@ -353,7 +399,10 @@ func TestRestoreFormationKeepsRecordWhenPodLookupFails(t *testing.T) {
 }
 
 func TestRestoreFormationStartsClockWhenLiveAgentListFails(t *testing.T) {
-	attempt, objects, _, _ := formationFixtures(t, "a")
+	t.Log("Restore Formation Starts Clock When Live Agent List Fails")
+	fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	attempt := fixture.attempt
+	objects := fixture.objects()
 	setPodGroupCondition(&attempt.Status.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse,
 		podGroupCause{snapshotv1alpha1.PodGroupReasonPodNotScheduled, "waiting for the Pod to be scheduled"},
 		time.Now().Truncate(time.Second))
@@ -368,10 +417,11 @@ func TestRestoreFormationStartsClockWhenLiveAgentListFails(t *testing.T) {
 			return c.List(ctx, list, opts...)
 		},
 	})
+	podPatches := 0
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			if _, ok := obj.(*corev1.Pod); ok {
-				t.Error("an incomplete observation must not patch a Pod")
+				podPatches++
 			}
 			return c.Patch(ctx, obj, patch, opts...)
 		},
@@ -381,6 +431,7 @@ func TestRestoreFormationStartsClockWhenLiveAgentListFails(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 
 	require.ErrorIs(t, err, readErr)
+	assert.Zero(t, podPatches, "an incomplete observation must not patch a Pod")
 	got := &snapshotv1alpha1.PodGroupRestore{}
 	require.NoError(t, r.Get(t.Context(), key, got))
 	require.NotNil(t, got.Status.FormationStartTime)
@@ -392,6 +443,7 @@ func TestRestoreFormationStartsClockWhenLiveAgentListFails(t *testing.T) {
 }
 
 func TestRestoreFormationTimesOutWhenArtifactReadKeepsFailing(t *testing.T) {
+	t.Log("Restore Formation Times Out When Artifact Read Keeps Failing")
 	for _, tc := range []struct {
 		name         string
 		groupContent bool
@@ -400,7 +452,10 @@ func TestRestoreFormationTimesOutWhenArtifactReadKeepsFailing(t *testing.T) {
 		{name: "group content", groupContent: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			restore, objects, pods, _ := formationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			restore := fixture.attempt
+			objects := fixture.objects()
+			pods := fixture.pods
 			pod := pods[0]
 			restore.Status.Pods = nil
 			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
@@ -447,6 +502,7 @@ func TestRestoreFormationTimesOutWhenArtifactReadKeepsFailing(t *testing.T) {
 }
 
 func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *testing.T) {
+	t.Log("Restore Formation Preserves Identities When Snapshot Confirmation Fails")
 	for _, tc := range []struct {
 		name     string
 		recorded bool
@@ -455,7 +511,10 @@ func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *tes
 		{name: "live snapshot read fails for a recorded Pod", recorded: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			restore, objects, pods, _ := formationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			restore := fixture.attempt
+			objects := fixture.objects()
+			pods := fixture.pods
 			if tc.recorded {
 				start := metav1.NewTime(time.Now().Truncate(time.Second))
 				restore.Status.FormationStartTime = &start
@@ -466,6 +525,7 @@ func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *tes
 			delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
 			r, _ := registrationReconciler(objects...)
 			readErr := errors.New("Pod verification unavailable")
+			lists := 0
 			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, snapshotRead := obj.(*snapshotv1alpha1.PodGroupSnapshot); snapshotRead {
@@ -474,7 +534,7 @@ func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *tes
 					return c.Get(ctx, key, obj, opts...)
 				},
 				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					t.Error("an incomplete observation alone must not force live confirmation")
+					lists++
 					return c.List(ctx, list, opts...)
 				},
 			})
@@ -482,6 +542,7 @@ func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *tes
 			key := client.ObjectKeyFromObject(restore)
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 			require.ErrorIs(t, err, readErr)
+			assert.Zero(t, lists, "an incomplete observation alone must not force live confirmation")
 			got := &snapshotv1alpha1.PodGroupRestore{}
 			require.NoError(t, r.Get(t.Context(), key, got))
 			assert.True(t, got.DeletionTimestamp.IsZero(), "cleanup is deferred on error")
@@ -502,7 +563,10 @@ func TestRestoreFormationPreservesIdentitiesWhenSnapshotConfirmationFails(t *tes
 }
 
 func TestRestoreFormationCancelsAfterRegistrationError(t *testing.T) {
-	restore, objects, _, _ := formationFixtures(t, "a")
+	t.Log("Restore Formation Cancels After Registration Error")
+	fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
 	start := metav1.NewTime(time.Now().Add(-time.Hour))
 	restore.Status.FormationStartTime = &start
 	extra := restoreRegistrationPod(t, "a")
@@ -543,46 +607,37 @@ func TestRestoreFormationCancelsAfterRegistrationError(t *testing.T) {
 // TestRestoreFormationConfirmsLiveState checks the API server confirmation
 // when the cache could form or cancel using stale information.
 func TestRestoreFormationConfirmsLiveState(t *testing.T) {
-	for _, state := range []string{"destination stopped", "agent loses protocol", "snapshot gone", "snapshot replaced", "snapshot deleting", "snapshot cache miss"} {
-		t.Run(state, func(t *testing.T) {
-			restore, objects, pods, agents := formationFixtures(t, "a")
-			cache, _ := registrationReconciler(objects...)
-			liveObjects := slices.Clone(objects)
-			snapshot := objects[0].(*snapshotv1alpha1.PodGroupSnapshot)
-			switch state {
-			case "destination stopped":
-				pod := pods[0].DeepCopy()
-				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{}
-				liveObjects[len(liveObjects)-2] = pod
-			case "agent loses protocol":
-				agent := agents[0].DeepCopy()
-				delete(agent.Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation)
-				liveObjects[len(liveObjects)-1] = agent
-			case "snapshot gone":
-				liveObjects = liveObjects[1:]
-			case "snapshot replaced":
-				snapshot := snapshot.DeepCopy()
-				snapshot.UID = "replacement"
-				liveObjects[0] = snapshot
-			case "snapshot deleting":
-				snapshot := snapshot.DeepCopy()
-				now := metav1.Now()
-				snapshot.DeletionTimestamp = &now
-				liveObjects[0] = snapshot
-			case "snapshot cache miss":
-				cache, _ = registrationReconciler(objects[1:]...)
+	for _, tc := range []struct {
+		name, blocker, message string
+		changeCache, changeAPI func(*restoreFixture)
+	}{
+		{name: "destination stopped", blocker: snapshotv1alpha1.PodGroupReasonDestinationNotRunning, message: "not running",
+			changeAPI: func(f *restoreFixture) { f.pods[0].Status.ContainerStatuses[0].State = corev1.ContainerState{} }},
+		{name: "agent loses protocol", blocker: snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, message: "does not support pod groups",
+			changeAPI: func(f *restoreFixture) { delete(f.agents[0].Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation) }},
+		{name: "snapshot gone", changeAPI: func(f *restoreFixture) { f.snapshot = nil }},
+		{name: "snapshot replaced", changeAPI: func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
+		{name: "snapshot deleting", changeAPI: func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
+		{name: "snapshot cache miss", changeCache: func(f *restoreFixture) { f.snapshot = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Reconcile an attempt against different cache and API server observations")
+			cached := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			live := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			if tc.changeCache != nil {
+				tc.changeCache(&cached)
 			}
-			live, _ := registrationReconciler(liveObjects...)
-			cache.NonCacheReadClient = live.Client
-			got := reconcileRegistration(t, cache, restore)
-			switch state {
-			case "destination stopped":
-				requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonDestinationNotRunning, "not running")
+			if tc.changeAPI != nil {
+				tc.changeAPI(&live)
+			}
+			r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
+
+			got := reconcileRegistration(t, r, cached.attempt)
+			switch {
+			case tc.blocker != "":
+				requireFormationReason(t, got, tc.blocker, tc.message)
 				assert.Nil(t, got.Status.FormedTime)
-			case "agent loses protocol":
-				requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, "does not support pod groups")
-				assert.Nil(t, got.Status.FormedTime)
-			case "snapshot cache miss":
+			case tc.changeCache != nil:
 				require.NotNil(t, got.Status.FormedTime)
 				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 			default:
@@ -595,13 +650,14 @@ func TestRestoreFormationConfirmsLiveState(t *testing.T) {
 // TestRestoreFormationConfirmsCandidateSet checks for a duplicate Pod that
 // exists on the API server before the cache observes its creation.
 func TestRestoreFormationConfirmsCandidateSet(t *testing.T) {
-	restore, objects, _, _ := formationFixtures(t, "a", "b")
+	t.Log("Restore Formation Confirms Candidate Set")
+	fixture := newRestoreFixture(t, []string{"a", "b"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
 	restore.Status.FormationStartTime = ptr.To(metav1.Now())
 	duplicate := restoreRegistrationPod(t, "a")
 	duplicate.Name, duplicate.UID = "restore-a-duplicate", "duplicate-uid"
-	cache, _ := registrationReconciler(objects...)
-	live, _ := registrationReconciler(pgObjects(objects, []client.Object{duplicate})...)
-	cache.NonCacheReadClient = live.Client
+	cache, _ := restoreReconcilerWithAPIServer(objects, append(pgObjects(objects), duplicate))
 
 	got := reconcileRegistration(t, cache, restore)
 	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonDuplicateMember, "restore-a-duplicate")
@@ -612,8 +668,11 @@ func TestRestoreFormationConfirmsCandidateSet(t *testing.T) {
 }
 
 func TestRestoreFormationSnapshotWatch(t *testing.T) {
-	restore, objects, _, _ := formationFixtures(t, "a")
-	snapshot := objects[0].(*snapshotv1alpha1.PodGroupSnapshot)
+	t.Log("Restore Formation Snapshot Watch")
+	fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
+	snapshot := fixture.snapshot
 	old := restore.DeepCopy()
 	old.Name, old.Spec.SnapshotRef.UID = "old", "old-uid"
 	r, _ := registrationReconciler(append(objects, old)...)

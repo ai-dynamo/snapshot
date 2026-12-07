@@ -34,39 +34,6 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// restoreRegistrationFixtures returns a Ready snapshot, its bound member
-// contents, and an empty attempt that references that snapshot.
-func restoreRegistrationFixtures(t *testing.T, ids ...string) (*snapshotv1alpha1.PodGroupRestore, []client.Object) {
-	t.Helper()
-	snapshot := pgGroup(ids...)
-	record := pgGroupContent(snapshot)
-	snapshot.Status.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
-	snapshot.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
-	objs := []client.Object{snapshot, record}
-	for _, id := range ids {
-		content := &snapshotv1alpha1.PodSnapshotContent{
-			ObjectMeta: metav1.ObjectMeta{Name: "content-" + id, UID: types.UID("content-uid-" + id)},
-			Spec: snapshotv1alpha1.PodSnapshotContentSpec{
-				PodGroup: groupContentMembership(record, id),
-				Source: snapshotv1alpha1.PodSnapshotContentSource{
-					PodRef: snapshotv1alpha1.PodReference{Containers: []string{"main"}},
-				},
-			},
-		}
-		record.Status.Members = append(record.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
-			ID: id, Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
-		})
-		objs = append(objs, content)
-	}
-	pod := declaredRestorePod("a")
-	declaration, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
-	require.NoError(t, err)
-	creator := PodGroupRestoreCreator{RestoreDeadline: time.Hour, FormationTimeout: 30 * time.Minute}
-	attempt := creator.newRestore(snapshot, declaration)
-	attempt.UID = "attempt-uid"
-	return attempt, objs
-}
-
 // restoreRegistrationPod builds a valid unscheduled destination with a distinct UID.
 func restoreRegistrationPod(t *testing.T, id string) *corev1.Pod {
 	t.Helper()
@@ -95,7 +62,7 @@ func registrationReconciler(objs ...client.Object) (*PodGroupRestoreReconciler, 
 	recorder := record.NewFakeRecorder(10)
 	return &PodGroupRestoreReconciler{
 		Client: c, NonCacheReadClient: c, Recorder: recorder,
-		AgentNamespace: pgAgentNamespace, AgentSelector: labels.SelectorFromSet(pgAgentLabels),
+		AgentNamespace: pgAgentNamespace, AgentSelector: labels.SelectorFromSet(pgAgentLabels()),
 	}, recorder
 }
 
@@ -134,26 +101,25 @@ func requireFormationReason(t *testing.T, attempt *snapshotv1alpha1.PodGroupRest
 
 // TestRestoreRecordsBeforeClaim checks the write order and restart recovery.
 func TestRestoreRecordsBeforeClaim(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	r, _ := registrationReconciler(append(objs, attempt, pod)...)
 	patches := 0
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
 			patches++
-			saved := &snapshotv1alpha1.PodGroupRestore{}
-			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(attempt), saved))
-			require.Len(t, saved.Status.Pods, 1)
-			assert.Equal(t, snapshotv1alpha1.PodGroupRestorePod{
-				Name: pod.Name, UID: pod.UID, MemberID: "a",
-				ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
-			}, saved.Status.Pods[0])
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
 	t.Log("Record the Pod and defer its claim")
 	got := reconcileRegistration(t, r, attempt)
 	require.Len(t, got.Status.Pods, 1)
+	assert.Equal(t, snapshotv1alpha1.PodGroupRestorePod{
+		Name: pod.Name, UID: pod.UID, MemberID: "a",
+		ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
+	}, got.Status.Pods[0])
 	assert.False(t, got.Status.Pods[0].Claimed)
 	claimed := &corev1.Pod{}
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), claimed))
@@ -179,7 +145,9 @@ func TestRestoreRecordsBeforeClaim(t *testing.T) {
 func TestRestoreClaimFenceRejectsStaleAttempt(t *testing.T) {
 	for _, verbosity := range []int{0, 1} {
 		t.Run(fmt.Sprintf("verbosity %d", verbosity), func(t *testing.T) {
-			attempt, objects := restoreRegistrationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"})
+			attempt := fixture.attempt
+			objects := fixture.objects()
 			pod := restoreRegistrationPod(t, "a")
 			r, _ := registrationReconciler(append(objects, attempt, pod)...)
 
@@ -222,7 +190,10 @@ func TestRestoreClaimFenceRejectsStaleAttempt(t *testing.T) {
 // TestRestoreRegistrationRecoversClaim checks a restart after the Pod patch
 // succeeded but before the attempt observed the claim.
 func TestRestoreRegistrationRecoversClaim(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Recovers Claim")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{
@@ -230,13 +201,15 @@ func TestRestoreRegistrationRecoversClaim(t *testing.T) {
 		ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 	}}
 	r, recorder := registrationReconciler(append(objs, attempt, pod)...)
+	var patches []client.ObjectKey
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
-			t.Fatalf("unexpected second patch of %T %q", obj, obj.GetName())
-			return nil
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches = append(patches, client.ObjectKeyFromObject(obj))
+			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
 	got := reconcileRegistration(t, r, attempt)
+	assert.Empty(t, patches, "recovering a claim does not patch the Pod again")
 	require.Len(t, got.Status.Pods, 1)
 	assert.True(t, got.Status.Pods[0].Claimed)
 	assert.Empty(t, drainEvents(recorder))
@@ -245,13 +218,16 @@ func TestRestoreRegistrationRecoversClaim(t *testing.T) {
 // TestRestoreRegistrationExactKeys checks a composite key, different member
 // label names, and the two incomplete attempts created by different key lists.
 func TestRestoreRegistrationExactKeys(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a", "b")
+	t.Log("Restore Registration Exact Keys")
+	fixture := newRestoreFixture(t, []string{"a", "b"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	a, b := restoreRegistrationPod(t, "a"), restoreRegistrationPod(t, "b")
 	b.Annotations[podcontract.RestoreGroupLabelsAnnotation] = "app,replica,extra"
 	b.Annotations[podcontract.RestoreMemberLabelAnnotation] = "role"
 	delete(b.Labels, "member")
 	b.Labels["role"] = "b"
-	snapshot := objs[0].(*snapshotv1alpha1.PodGroupSnapshot)
+	snapshot := fixture.snapshot
 	declaration, err := podcontract.ParseGroupRestoreDeclaration(b.Annotations, b.Labels)
 	require.NoError(t, err)
 	creator := PodGroupRestoreCreator{RestoreDeadline: time.Hour, FormationTimeout: 30 * time.Minute}
@@ -275,7 +251,10 @@ func TestRestoreRegistrationExactKeys(t *testing.T) {
 
 // TestRestoreRegistrationMemberLabels checks that the member ID comes from each Pod's own label.
 func TestRestoreRegistrationMemberLabels(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a", "b")
+	t.Log("Restore Registration Member Labels")
+	fixture := newRestoreFixture(t, []string{"a", "b"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	a, b := restoreRegistrationPod(t, "a"), restoreRegistrationPod(t, "b")
 	b.Annotations[podcontract.RestoreMemberLabelAnnotation] = "role"
 	delete(b.Labels, "member")
@@ -293,7 +272,10 @@ func TestRestoreRegistrationMemberLabels(t *testing.T) {
 
 // TestRestoreRegistrationSkipsIneligiblePods checks the namespace, UID, and claim fences.
 func TestRestoreRegistrationSkipsIneligiblePods(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a", "b", "c", "d")
+	t.Log("Restore Registration Skips Ineligible Pods")
+	fixture := newRestoreFixture(t, []string{"a", "b", "c", "d"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	a, b := restoreRegistrationPod(t, "a"), restoreRegistrationPod(t, "b")
 	c, d := restoreRegistrationPod(t, "c"), restoreRegistrationPod(t, "d")
 	b.Annotations[podcontract.RestoreGroupUIDAnnotation] = "another-attempt"
@@ -320,13 +302,14 @@ func TestRestoreRegistrationSkipsIneligiblePods(t *testing.T) {
 // TestRestoreRegistrationConfirmsSnapshotUID checks that a stale cache cannot
 // register or claim a Pod after its snapshot is replaced at the API server.
 func TestRestoreRegistrationConfirmsSnapshotUID(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Confirms Snapshot UID")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
-	cached, _ := registrationReconciler(append(objs, attempt, pod)...)
-	replacement := objs[0].(*snapshotv1alpha1.PodGroupSnapshot).DeepCopy()
+	replacement := fixture.snapshot.DeepCopy()
 	replacement.UID = "replacement"
-	live, _ := registrationReconciler(replacement, pod)
-	cached.NonCacheReadClient = live.Client
+	cached, _ := restoreReconcilerWithAPIServer(append(objs, attempt, pod), []client.Object{replacement, pod})
 
 	got := reconcileRegistration(t, cached, attempt)
 	assert.Empty(t, got.Status.Pods)
@@ -338,18 +321,22 @@ func TestRestoreRegistrationConfirmsSnapshotUID(t *testing.T) {
 // TestRestoreRegistrationValidatesMapping checks that invalid destinations stay
 // visible but unclaimed and that correcting the annotation picks up the Pod.
 func TestRestoreRegistrationValidatesMapping(t *testing.T) {
+	t.Log("Restore Registration Validates Mapping")
 	for _, tc := range []struct {
-		name   string
-		change func(*corev1.Pod)
-		want   string
+		name       string
+		change     func(*corev1.Pod)
+		want       string
+		canCorrect bool
 	}{
-		{"without startup probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe = nil }, "conflicting restore startup gate"},
+		{"without startup probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe = nil }, "conflicting restore startup gate", false},
 		{"with two destinations", func(p *corev1.Pod) {
 			p.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=main,main=extra"
-		}, "names 2 destinations"},
+		}, "names 2 destinations", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			attempt, objs := restoreRegistrationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"})
+			attempt := fixture.attempt
+			objs := fixture.objects()
 			pod := restoreRegistrationPod(t, "a")
 			tc.change(pod)
 			r, _ := registrationReconciler(append(objs, attempt, pod)...)
@@ -361,7 +348,7 @@ func TestRestoreRegistrationValidatesMapping(t *testing.T) {
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
 			assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
 
-			if tc.name == "with two destinations" {
+			if tc.canCorrect {
 				pod.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=main"
 				require.NoError(t, r.Update(t.Context(), pod))
 				reconcileRegistration(t, r, attempt)
@@ -381,7 +368,9 @@ func TestRestoreRegistrationValidatesMapping(t *testing.T) {
 func TestRestoreRegistrationValidatesCachedPods(t *testing.T) {
 	for _, valid := range []bool{true, false} {
 		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
-			attempt, objects := restoreRegistrationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"})
+			attempt := fixture.attempt
+			objects := fixture.objects()
 			pod := restoreRegistrationPod(t, "a")
 			if !valid {
 				pod.Spec.Containers[0].StartupProbe = nil
@@ -417,7 +406,10 @@ func TestRestoreRegistrationValidatesCachedPods(t *testing.T) {
 // TestRestoreRegistrationPreservesSavedMapping checks that a conflict is retried
 // after observing the newer Pod and annotation edits cannot change a saved mapping.
 func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Preserves Saved Mapping")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	r, recorder := registrationReconciler(append(objs, attempt, pod)...)
 	patched := false
@@ -426,11 +418,17 @@ func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 			if !patched {
 				patched = true
 				current := &corev1.Pod{}
-				require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(obj), current))
+				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), current); err != nil {
+					return err
+				}
 				current.Status.Phase = corev1.PodRunning
-				require.NoError(t, c.Status().Update(ctx, current))
+				if err := c.Status().Update(ctx, current); err != nil {
+					return err
+				}
 				current.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=other"
-				require.NoError(t, c.Update(ctx, current))
+				if err := c.Update(ctx, current); err != nil {
+					return err
+				}
 			}
 			return c.Patch(ctx, obj, patch, opts...)
 		},
@@ -449,14 +447,20 @@ func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 }
 
 func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Prunes Pod Deleted During Claim")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	pod.Spec.NodeName = "node-a"
 	r, recorder := registrationReconciler(append(objs, attempt, pod)...)
+	var patchKey client.ObjectKey
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
-			require.Equal(t, client.ObjectKeyFromObject(pod), client.ObjectKeyFromObject(obj))
-			require.NoError(t, c.Delete(ctx, pod))
+			patchKey = client.ObjectKeyFromObject(obj)
+			if err := c.Delete(ctx, pod); err != nil {
+				return err
+			}
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
@@ -465,6 +469,7 @@ func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 
 	require.True(t, apierrors.IsNotFound(err), "%v", err)
+	assert.Equal(t, client.ObjectKeyFromObject(pod), patchKey)
 	assert.Empty(t, drainEvents(recorder))
 	recorded := &snapshotv1alpha1.PodGroupRestore{}
 	require.NoError(t, r.Get(t.Context(), key, recorded))
@@ -481,7 +486,10 @@ func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
 // TestRestoreRegistrationReportsClaimRefusal checks the error returned for a
 // forbidden claim patch.
 func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Reports Claim Refusal")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	r, recorder := registrationReconciler(append(objs, attempt, pod)...)
 	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -499,7 +507,10 @@ func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
 // TestRestoreRegistrationPrunesOnlyLiveLoss checks a cache miss and then
 // removal of the recorded UID at the API server.
 func TestRestoreRegistrationPrunesOnlyLiveLoss(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Prunes Only Live Loss")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	started := metav1.Now()
 	attempt.Status.FormationStartTime = &started
 	pod := restoreRegistrationPod(t, "a")
@@ -534,9 +545,12 @@ func TestRestoreRegistrationPrunesOnlyLiveLoss(t *testing.T) {
 // TestRestoreRegistrationPrunesFinishedOrDeleting checks that cleanup can
 // still observe confirmed losses after new registration has stopped.
 func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
+	t.Log("Restore Registration Prunes Finished Or Deleting")
 	for _, state := range []string{snapshotv1alpha1.PodGroupConditionReady, snapshotv1alpha1.PodGroupConditionFailed, "Deleting"} {
 		t.Run(state, func(t *testing.T) {
-			attempt, objs := restoreRegistrationFixtures(t, "a", "b")
+			fixture := newRestoreFixture(t, []string{"a", "b"})
+			attempt := fixture.attempt
+			objs := fixture.objects()
 			pod, replacement := restoreRegistrationPod(t, "a"), restoreRegistrationPod(t, "b")
 			if state == "Deleting" {
 				now := metav1.Now()
@@ -572,7 +586,10 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 }
 
 func TestRestoreCleanupKeepsFinalizerWhenRecordedPodReadFails(t *testing.T) {
-	attempt, objects := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Cleanup Keeps Finalizer When Recorded Pod Read Fails")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objects := fixture.objects()
 	now := metav1.Now()
 	attempt.DeletionTimestamp = &now
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: "restore-a", UID: "uid-a", MemberID: "a"}}
@@ -595,9 +612,12 @@ func TestRestoreCleanupKeepsFinalizerWhenRecordedPodReadFails(t *testing.T) {
 // TestRestoreCleanupAbandoned checks that a forming attempt with no remaining
 // Pods can be deleted only before its clock starts.
 func TestRestoreCleanupAbandoned(t *testing.T) {
+	t.Log("Restore Cleanup Abandoned")
 	for _, started := range []bool{false, true} {
 		t.Run(fmt.Sprintf("ClockStarted=%t", started), func(t *testing.T) {
-			attempt, objs := restoreRegistrationFixtures(t, "a")
+			fixture := newRestoreFixture(t, []string{"a"})
+			attempt := fixture.attempt
+			objs := fixture.objects()
 			pod := restoreRegistrationPod(t, "a")
 			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
 			if started {
@@ -626,30 +646,53 @@ func TestRestoreCleanupAbandoned(t *testing.T) {
 
 // TestRestoreRegistrationCap checks that a full status reports and skips further candidates.
 func TestRestoreRegistrationCap(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
-	for i := range maxRestorePods {
-		pod := declaredRestorePod("a")
-		pod.Name = fmt.Sprintf("existing-%d", i)
-		pod.UID = types.UID(pod.Name)
-		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
-		attempt.Status.Pods = append(attempt.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
-			Name: pod.Name, UID: pod.UID, MemberID: "a", Claimed: true,
-			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
+	for _, tc := range []struct {
+		name, reason string
+		keepMatching bool
+	}{
+		{"limit adds to the blocker", snapshotv1alpha1.PodGroupReasonDuplicateMember, true},
+		{"limit is the only blocker", snapshotv1alpha1.PodGroupReasonMembersMissing, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Fill the attempt's saved registry, then introduce another Pod")
+			fixture := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+			attempt := fixture.attempt
+			objects := fixture.objects()
+			for i := 1; i < maxRestorePods; i++ {
+				pod := restoreRegistrationPod(t, "a")
+				pod.Name = fmt.Sprintf("existing-%d", i)
+				pod.UID = types.UID(pod.Name)
+				pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
+				if !tc.keepMatching {
+					delete(pod.Annotations, podcontract.RestoreFromGroupAnnotation)
+				}
+				attempt.Status.Pods = append(attempt.Status.Pods, snapshotv1alpha1.PodGroupRestorePod{
+					Name: pod.Name, UID: pod.UID, MemberID: "a", Claimed: true,
+					ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
+				})
+				objects = append(objects, pod)
+			}
+			extra := restoreRegistrationPod(t, "a")
+			extra.Name = "extra"
+			extra.UID = "extra-uid"
+			r, _ := registrationReconciler(append(objects, extra)...)
+
+			t.Log("Keep the existing records and diagnose the cap without claiming the extra Pod")
+			got := reconcileRegistration(t, r, attempt)
+			require.Len(t, got.Status.Pods, maxRestorePods)
+			requireFormationReason(t, got, tc.reason, "the attempt can record at most 512 Pods")
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(extra), extra))
+			assert.NotContains(t, extra.Annotations, podcontract.RestoreGroupUIDAnnotation)
 		})
-		objs = append(objs, pod)
 	}
-	extra := restoreRegistrationPod(t, "a")
-	r, _ := registrationReconciler(append(objs, attempt, extra)...)
-	got := reconcileRegistration(t, r, attempt)
-	require.Len(t, got.Status.Pods, maxRestorePods)
-	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonDuplicateMember, "the attempt can record at most 512 Pods")
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(extra), extra))
-	assert.NotContains(t, extra.Annotations, podcontract.RestoreGroupUIDAnnotation)
 }
 
 // TestRestoreRegistrationPodWatch checks all three ways a Pod event maps to an attempt.
 func TestRestoreRegistrationPodWatch(t *testing.T) {
-	attempt, objs := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Registration Pod Watch")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objs := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
 	r, _ := registrationReconciler(append(objs, attempt, pod)...)
@@ -664,7 +707,9 @@ func TestRestoreRegistrationPodWatch(t *testing.T) {
 }
 
 func TestRestorePodWatchUsesRecordedUID(t *testing.T) {
-	attempt, _ := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Pod Watch Uses Recorded UID")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
 	pod := restoreRegistrationPod(t, "a")
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
 	r, _ := registrationReconciler(attempt)
@@ -677,7 +722,10 @@ func TestRestorePodWatchUsesRecordedUID(t *testing.T) {
 }
 
 func TestRestorePodWatchStartsClockForRecordedPodWithoutDeclaration(t *testing.T) {
-	attempt, objects := restoreRegistrationFixtures(t, "a")
+	t.Log("Restore Pod Watch Starts Clock For Recorded Pod Without Declaration")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objects := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
 	r, _ := registrationReconciler(append(objects, attempt, pod)...)
@@ -704,7 +752,9 @@ func TestRestorePodWatchStartsClockForRecordedPodWithoutDeclaration(t *testing.T
 // TestRestoreAbandonmentRecoversUnseenPod proves that deleting an empty
 // attempt from the cache view leaves a live candidate free to join its successor.
 func TestRestoreAbandonmentRecoversUnseenPod(t *testing.T) {
-	attempt, objects := restoreRegistrationFixtures(t, "a")
+	fixture := newRestoreFixture(t, []string{"a"})
+	attempt := fixture.attempt
+	objects := fixture.objects()
 	pod := restoreRegistrationPod(t, "a")
 	key := client.ObjectKeyFromObject(attempt)
 	podKey := client.ObjectKeyFromObject(pod)

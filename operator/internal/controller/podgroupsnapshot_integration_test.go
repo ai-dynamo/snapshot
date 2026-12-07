@@ -123,6 +123,7 @@ func longestPodGroupMembers(n int) []snapshotv1alpha1.PodGroupSnapshotMember {
 // TestPodGroupFinalizersPreserveEmptySpecFields checks that a metadata patch
 // preserves valid spec fields omitted when a typed client encodes the group.
 func TestPodGroupFinalizersPreserveEmptySpecFields(t *testing.T) {
+	t.Log("group Finalizers Preserve Empty Spec Fields")
 	cl := startPodGroupEnvtest(t)
 	const snapshotSpec = `{"deadlineSeconds":600,"members":[{"id":"a","source":{"podRef":{"name":"pod-a","containers":["main"]%s}}%s}]%s}`
 

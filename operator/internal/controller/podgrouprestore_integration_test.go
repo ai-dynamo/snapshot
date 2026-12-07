@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -26,9 +27,11 @@ import (
 // TestRestoreClaimConflictsWithKubeletStatus checks the conditional Pod patch
 // on the API server, including retrying from a fresh Pod.
 func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
+	t.Log("Restore Claim Conflicts With Kubelet Status")
 	cl := startPodGroupEnvtest(t)
 	ctx := t.Context()
-	restore, _ := restoreRegistrationFixtures(t, "a")
+	fixture := newRestoreFixture(t, []string{"a"})
+	restore := fixture.attempt
 	restore.Namespace = "default"
 	restore.UID = ""
 	require.NoError(t, cl.Create(ctx, restore))
@@ -73,12 +76,36 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	assert.Equal(t, corev1.PodRunning, got.Status.Phase)
 }
 
+// TestRestoreRegistrationCapMatchesCRD ties the registration budget to the installed schema.
+func TestRestoreRegistrationCapMatchesCRD(t *testing.T) {
+	t.Log("Read the installed PodGroupRestore CRD and its registered Pod limit")
+	cl := startPodGroupEnvtest(t)
+	crd := &unstructured.Unstructured{}
+	crd.SetAPIVersion("apiextensions.k8s.io/v1")
+	crd.SetKind("CustomResourceDefinition")
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKey{Name: "podgrouprestores.nvidia.com"}, crd))
+	versions, ok, err := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NotEmpty(t, versions)
+	for _, version := range versions {
+		maxItems, found, err := unstructured.NestedInt64(version.(map[string]any),
+			"schema", "openAPIV3Schema", "properties", "status", "properties", "pods", "maxItems")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.Equal(t, int64(maxRestorePods), maxItems)
+	}
+}
+
 // TestRestoreFormationStatusWritesTogether checks that the formation status
 // patch meets the API server's write-once rules.
 func TestRestoreFormationStatusWritesTogether(t *testing.T) {
+	t.Log("Restore Formation Status Writes Together")
 	cl := startPodGroupEnvtest(t)
 	ctx := t.Context()
-	restore, objects, _, _ := formationFixtures(t, "b", "a")
+	fixture := newRestoreFixture(t, []string{"b", "a"}, withRunningRestorePods)
+	restore := fixture.attempt
+	objects := fixture.objects()
 	cached, _ := registrationReconciler(objects...)
 	snapshot, err := resolveRestoreSnapshot(ctx, cached.Client, restore)
 	require.NoError(t, err)
@@ -157,9 +184,11 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 // TestRestoreCleanupConflictsWithNewRecord checks that the API server refuses
 // cleanup based on a version that predates a Pod registration.
 func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
+	t.Log("Restore Cleanup Conflicts With New Record")
 	cl := startPodGroupEnvtest(t)
 	ctx := t.Context()
-	restore, _ := restoreRegistrationFixtures(t, "a")
+	fixture := newRestoreFixture(t, []string{"a"})
+	restore := fixture.attempt
 	restore.Namespace = "default"
 	restore.UID = ""
 	require.NoError(t, cl.Create(ctx, restore))
@@ -190,7 +219,8 @@ func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
 func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
 	cl := startPodGroupEnvtest(t)
 	group := pgGroup("a")
-	restore, _ := restoreRegistrationFixtures(t, "a")
+	fixture := newRestoreFixture(t, []string{"a"})
+	restore := fixture.attempt
 	finalizing := group.DeepCopy()
 	finalizing.Name = "finalizing"
 	finalizing.Finalizers = nil

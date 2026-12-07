@@ -13,18 +13,9 @@ tests:
   - it: leaves the pod-group controllers off by default
     template: templates/operator-deployment.yaml
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --enable-pod-groups=true
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --agent-namespace=snapshot-system
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --pod-group-restore-deadline=1h
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --pod-group-formation-timeout=30m
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--(enable-pod-groups|agent-namespace|pod-group-restore-deadline|pod-group-formation-timeout)(=|$)"
 
   - it: grants no PodGroupSnapshot or PodGroupRestore access by default
     template: templates/operator-rbac.yaml
@@ -32,27 +23,18 @@ tests:
       path: kind
       value: ClusterRole
     asserts:
-      - notContains:
-          path: rules
-          content:
-            apiGroups: ["nvidia.com"]
-            resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "patch"]
-      - notContains:
-          path: rules
-          content:
-            apiGroups: ["nvidia.com"]
-            resources: ["podgrouprestores"]
-            verbs: ["get", "list", "watch", "create", "patch", "delete"]
+      - notMatchRegex:
+          path: rules[*].resources[*]
+          pattern: "^podgroup(snapshots|snapshotcontents|restores)(/.*)?$"
 
   - it: leaves pod groups off with values without a podGroups key
     template: templates/operator-deployment.yaml
     set:
       podGroups: null
     asserts:
-      - notContains:
-          path: spec.template.spec.containers[0].args
-          content: --enable-pod-groups=true
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--enable-pod-groups(=|$)"
 
   - it: grants no group access with values without a podGroups key
     template: templates/operator-rbac.yaml
@@ -62,12 +44,9 @@ tests:
     set:
       podGroups: null
     asserts:
-      - notContains:
-          path: rules
-          content:
-            apiGroups: ["nvidia.com"]
-            resources: ["podgroupsnapshots"]
-            verbs: ["get", "list", "watch", "patch"]
+      - notMatchRegex:
+          path: rules[*].resources[*]
+          pattern: "^podgroup(snapshots|snapshotcontents|restores)(/.*)?$"
 
   - it: grants no patch on Pods by default
     template: templates/operator-rbac.yaml

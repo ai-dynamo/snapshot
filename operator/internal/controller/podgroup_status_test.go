@@ -24,6 +24,7 @@ func failedView(id string, rank int32, started bool, reason string) podGroupMemb
 }
 
 func TestPodGroupAttemptPassesRestoreReasons(t *testing.T) {
+	t.Log("group Attempt Passes Restore Reasons")
 	running := podGroupMemberView{id: "b", rank: 1, started: true, hasWork: true}
 	for _, tc := range []struct {
 		name    string
@@ -58,7 +59,7 @@ func TestPodGroupAttemptPassesRestoreReasons(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var conditions []metav1.Condition
 			newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, tc.members).
-				updateConditions(&conditions, pgNow)
+				updateConditions(&conditions, pgNow())
 
 			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			require.NotNil(t, failed)
@@ -68,6 +69,7 @@ func TestPodGroupAttemptPassesRestoreReasons(t *testing.T) {
 }
 
 func TestPodGroupAttemptCancelsOnlyMembersWithoutWork(t *testing.T) {
+	t.Log("group Attempt Cancels Only Members Without Work")
 	cancelled := &podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupSnapshotKind.cancelledMemberMessage}
 	for _, tc := range []struct {
 		name                         string
@@ -95,6 +97,7 @@ func TestPodGroupAttemptCancelsOnlyMembersWithoutWork(t *testing.T) {
 }
 
 func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
+	t.Log("group Attempt Failure With Members Without Work")
 	cancelled := podGroupMemberView{
 		id: "a", failed: true, reason: snapshotv1alpha1.PodGroupReasonCancelled,
 		message: podGroupSnapshotKind.cancelledMemberMessage,
@@ -140,7 +143,7 @@ func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var conditions []metav1.Condition
 			newPodGroupAttempt(&podGroupSnapshotKind, 600, tc.admission, tc.deleting, tc.pastDeadline, tc.members).
-				updateConditions(&conditions, pgNow)
+				updateConditions(&conditions, pgNow())
 
 			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			require.NotNil(t, failed)
@@ -152,12 +155,13 @@ func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
 }
 
 func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
+	t.Log("group Attempt Admitted Takes The Failure")
 	members := []podGroupMemberView{failedView("a", 0, false, "Own"), failedView("b", 1, false, "Own")}
 
 	t.Run("the failure it just decided", func(t *testing.T) {
 		var conditions []metav1.Condition
 		newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, members).
-			updateConditions(&conditions, pgNow)
+			updateConditions(&conditions, pgNow())
 
 		admitted := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		require.NotNil(t, admitted)
@@ -170,7 +174,7 @@ func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 		conditions := []metav1.Condition{{Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue,
 			Reason: snapshotv1alpha1.PodGroupReasonDeadlineExceeded, Message: "the first cause"}}
 		newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, members).
-			updateConditions(&conditions, pgNow)
+			updateConditions(&conditions, pgNow())
 
 		require.Len(t, conditions, 2)
 		assert.Equal(t, "the first cause", conditions[0].Message)
