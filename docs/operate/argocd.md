@@ -181,7 +181,8 @@ Each restore Pod restores once. To restore again, replace the Pod.
 ## 4. Roll Out a New Revision
 
 Reserve spare compatible GPUs for the new `SnapshotJob` while the existing
-revision serves requests. For a one-GPU recipe, reserve one additional compatible GPU.
+revision serves requests. For a one-GPU recipe, reserve one additional
+compatible GPU.
 For an eight-GPU recipe, reserve eight compatible GPUs on one additional node.
 The wave-`0` checkpoint must complete before wave `1` updates the restore
 Deployment. Setting replicas to zero only in wave `1` does not release GPUs
