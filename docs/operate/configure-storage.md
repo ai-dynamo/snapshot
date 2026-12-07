@@ -763,6 +763,10 @@ results:
 | 4 KiB         | 8.2 GB/s  | 28 s   | 101 s   |
 | 2 MiB         | 20.5 GB/s | 1.1 s  | 38 s    |
 
+The 2 MiB results come from a staging tmpfs mounted with `huge=always`. They
+were not measured with the `shmem_enabled=force` setting below, which applies
+the same huge page policy to every tmpfs on the node.
+
 The chart cannot pass `huge=` to the `emptyDir`. On a node dedicated to
 snapshot workloads, turn on huge pages for every tmpfs on the node instead:
 
@@ -773,8 +777,10 @@ echo force > /sys/kernel/mm/transparent_hugepage/shmem_enabled
 The setting does not survive a reboot. Set it from the node's boot
 configuration, for example a systemd unit or your node image. The kernel reads
 it when it allocates a page, and it applies to the existing staging volume
-without a restart. To check that staging uses huge pages, watch
-`ShmemHugePages` in `/proc/meminfo` grow during a restore.
+without a restart. To check the setting, read the same file: the active value
+is shown in brackets, as `[force]`. `ShmemHugePages` in `/proc/meminfo` counts
+huge pages for every shmem user on the node. Its growth during a restore is a
+node-level signal only. It does not show that staging uses huge pages.
 
 > [!WARNING]
 > `force` applies to every tmpfs on the node, including the memory `emptyDir`
@@ -783,9 +789,16 @@ without a restart. To check that staging uses huge pages, watch
 > kernel documents `force` as an option for testing. Set it only on nodes where
 > you have tested those workloads with it.
 
-Each staged file uses at least one 2 MiB page. PageBroker admits a restore by
-the sum of its file sizes, not by the pages they use. For a checkpoint with
-many small files, add up to 2 MiB per file to `sizeLimit`.
+Each staged file uses at least one 2 MiB page, and its last page can be partly
+empty. PageBroker admits transfers by the sum of their file sizes, not by the
+pages they use, and all transfers in flight share one `stagingBytes` budget.
+When `stagingBytes` is omitted, it equals `sizeLimit`. Raising `sizeLimit`
+alone then raises the budget by the same amount and leaves no room for the
+empty page space. Set `pageBroker.s3.limits.stagingBytes` to the budget you
+need. Then set `sizeLimit` above it by up to 2 MiB for each file of all the
+transfers that can be staged at the same time. The chart can lower
+`sizeLimit`, as [How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so
+compare the rendered value with `stagingBytes`.
 
 ### Upgrade from a Chart Without PageBroker
 
