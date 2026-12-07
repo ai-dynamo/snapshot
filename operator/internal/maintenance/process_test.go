@@ -287,6 +287,7 @@ func emptyMetadataPage(list *metav1.PartialObjectMetadataList, resourceVersion, 
 
 func TestProcessSweepDeletesOnFirstAuthoritativeAbsence(t *testing.T) {
 	base, root := prepareTestArtifactRoot(t, testUID(1))
+	writeTestOrigin(t, root)
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, options *client.ListOptions) error {
 		require.Equal(t, int64(500), options.Limit)
 		require.Empty(t, options.Continue)
@@ -294,7 +295,7 @@ func TestProcessSweepDeletesOnFirstAuthoritativeAbsence(t *testing.T) {
 		emptyMetadataPage(list, "10", "")
 		return nil
 	}}
-	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
+	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3, ClusterID: thisCluster}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
 	require.NoError(t, q.processSweep(context.Background(), log.Log))
 	_, err := os.Lstat(root)
 	require.True(t, os.IsNotExist(err))
@@ -339,12 +340,13 @@ func TestProcessSweepProcessesBoundedBatch(t *testing.T) {
 		root, err := artifact.ResolveContentRoot(base, fmtUID(i))
 		require.NoError(t, err)
 		require.NoError(t, os.MkdirAll(root, 0o750))
+		writeTestOrigin(t, root)
 	}
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, _ *client.ListOptions) error {
 		emptyMetadataPage(list, "30", "")
 		return nil
 	}}
-	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
+	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3, ClusterID: thisCluster}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
 	require.NoError(t, q.processSweep(context.Background(), log.Log))
 	artifactsRoot, err := artifact.ResolveRoot(base)
 	require.NoError(t, err)
@@ -499,4 +501,11 @@ func fixedHex() string {
 		out[i] = hex[i%len(hex)]
 	}
 	return string(out)
+}
+
+// writeTestOrigin marks a directory as one of this cluster, as the operator does at binding.
+func writeTestOrigin(t *testing.T, root string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(root, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(root, backends.MarkerOrigin), origin(t, thisCluster), 0o600))
 }

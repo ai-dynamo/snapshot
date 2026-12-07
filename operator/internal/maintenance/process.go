@@ -325,18 +325,22 @@ func (q *Queue) sweepStore(ctx context.Context, logger logr.Logger, target sweep
 // reclaimOrphan deletes the directory of uid when it is an orphan of this
 // cluster that nothing keeps. It reads `.retained` right before the deletion,
 // after the content check, because a deletion writes the file when it
-// retains a directory.
+// retains a directory. A directory is deleted only when its `.origin` names this
+// cluster, so an operator with no cluster ID deletes nothing.
 func (q *Queue) reclaimOrphan(ctx context.Context, logger logr.Logger, target sweepTarget, uid string) (bool, error) {
-	if q.config.ClusterID != "" {
-		origin, found, err := target.backend.ReadMarker(ctx, uid, backends.MarkerOrigin)
-		if err != nil {
-			return false, err
-		}
-		if !found || !originNamesCluster(origin, q.config.ClusterID) {
-			logger.V(1).Info("Keeping an artifact root that does not name this cluster",
-				"store", target.name, "content_uid", uid)
-			return false, nil
-		}
+	if q.config.ClusterID == "" {
+		logger.V(1).Info("Keeping an artifact root because the cluster ID is unknown",
+			"store", target.name, "content_uid", uid)
+		return false, nil
+	}
+	origin, found, err := target.backend.ReadMarker(ctx, uid, backends.MarkerOrigin)
+	if err != nil {
+		return false, err
+	}
+	if !found || !originNamesCluster(origin, q.config.ClusterID) {
+		logger.V(1).Info("Keeping an artifact root that does not name this cluster",
+			"store", target.name, "content_uid", uid)
+		return false, nil
 	}
 	_, retained, err := target.backend.ReadMarker(ctx, uid, backends.MarkerRetained)
 	if err != nil {

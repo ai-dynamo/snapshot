@@ -401,8 +401,10 @@ func TestSweepRetainsCompletedAndCanaryArtifactRoots(t *testing.T) {
 		root, err := artifact.ResolveContentRoot(base, uid)
 		require.NoError(t, err)
 		require.NoError(t, os.MkdirAll(root, 0o750))
+		writeTestOrigin(t, root)
 	}
 	q, _ := newTestQueue(t, base)
+	q.config.ClusterID = thisCluster
 	q.apiReader = &metadataReader{list: func(list *metav1.PartialObjectMetadataList, _ *client.ListOptions) error {
 		emptyMetadataPage(list, "1", "")
 		list.Items = []metav1.PartialObjectMetadata{

@@ -33,7 +33,7 @@ func managerCacheOptions(namespace string) cache.Options {
 // namespace the controller is off and the cluster ID is empty.
 func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.SnapshotStoreReconciler) string {
 	if reconciler.Namespace == "" {
-		ctrl.Log.Info("SnapshotStore controller is disabled: POD_NAMESPACE is not set")
+		ctrl.Log.Info("SnapshotStore controller is disabled, and the orphan sweep deletes nothing: POD_NAMESPACE is not set")
 		return ""
 	}
 	clusterID, err := kubeSystemUID(context.Background(), mgr.GetAPIReader())

@@ -527,3 +527,20 @@ func TestDeleteContentEmitsAnEventWhenTheStoreCannotCreateAMarker(t *testing.T) 
 		})
 	}
 }
+
+func TestSweepDeletesNothingWhenTheClusterIDIsUnknown(t *testing.T) {
+	base := t.TempDir()
+	// A directory that no content uses, with each kind of `.origin`, in a store that clusters share.
+	ours := writeDirectory(t, base, testUID(1), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	foreign := writeDirectory(t, base, testUID(2), map[string][]byte{backends.MarkerOrigin: origin(t, otherCluster)})
+	unmarked := writeDirectory(t, base, testUID(3), nil)
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"))
+	q.config.ClusterID = ""
+	listContent(q)
+
+	require.NoError(t, q.processSweep(context.Background(), log.Log))
+
+	for _, kept := range []string{ours, foreign, unmarked} {
+		assert.DirExists(t, kept, "without a cluster ID no directory can be shown to belong to this cluster")
+	}
+}
