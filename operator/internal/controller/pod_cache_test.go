@@ -7,6 +7,9 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -111,5 +114,44 @@ func TestTrimPodForCacheLeavesOtherObjects(t *testing.T) {
 	out, err := TrimPodForCache(node)
 	if err != nil || out != node {
 		t.Fatalf("got %v, %v", out, err)
+	}
+}
+
+// TestTrimRestorePodPreservesValidation checks the destination contract against
+// the same valid and invalid Pods before and after the cache transform.
+func TestTrimRestorePodPreservesValidation(t *testing.T) {
+	for _, row := range []struct {
+		name          string
+		breakContract func(*corev1.Pod)
+	}{
+		{name: "valid"},
+		{name: "no volume", breakContract: func(p *corev1.Pod) { p.Spec.Volumes = nil }},
+		{name: "no mount", breakContract: func(p *corev1.Pod) { p.Spec.Containers[0].VolumeMounts = nil }},
+		{name: "no environment", breakContract: func(p *corev1.Pod) { p.Spec.Containers[0].Env = nil }},
+		{name: "no probe", breakContract: func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe = nil }},
+		{name: "short probe", breakContract: func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.FailureThreshold-- }},
+		{name: "wrong probe interval", breakContract: func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.PeriodSeconds = 2 }},
+		{name: "no destination", breakContract: func(p *corev1.Pod) { p.Spec.Containers = nil }},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Log("Set up a restore pod and validate the full object")
+			pod := restoreRegistrationPod(t, "a")
+			mapping := podcontract.ContainerMapping{Source: "main", Destination: "main"}
+			if row.breakContract != nil {
+				row.breakContract(pod)
+			}
+			before := podcontract.ValidateGroupTarget(pod, mapping)
+
+			t.Log("Compare validation after trimming")
+			obj, err := TrimPodForCache(pod.DeepCopy())
+			require.NoError(t, err)
+			trimmed := obj.(*corev1.Pod)
+			assert.Equal(t, pod.Spec, trimmed.Spec)
+			if before != nil {
+				require.EqualError(t, podcontract.ValidateGroupTarget(trimmed, mapping), before.Error())
+			} else {
+				require.NoError(t, podcontract.ValidateGroupTarget(trimmed, mapping))
+			}
+		})
 	}
 }

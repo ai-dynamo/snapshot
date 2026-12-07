@@ -10,9 +10,11 @@ import (
 )
 
 // TrimPodForCache keeps the fields the controllers read when they watch Pods.
-// The operator writes a Pod only to claim it, using the whole Pod read from
-// the API server. The cache keeps the node name, phase, primary IP, container
-// statuses, agent Ready condition, and conditions for reporting restore results.
+// Restore Pods retain their full spec for contract validation. Other Pods
+// retain the node name. All Pods retain phase, primary IP, container statuses,
+// agent readiness, and restore conditions. The operator claims a cached Pod
+// with an optimistic MergeFrom patch between copies of the same object.
+// Cached Pods are never sent to Update or Apply.
 func TrimPodForCache(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -29,7 +31,9 @@ func TrimPodForCache(obj any) (any, error) {
 		}
 	}
 	pod.ManagedFields = nil
-	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	if _, restore := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; !restore {
+		pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	}
 	pod.Status = corev1.PodStatus{
 		Phase:                 pod.Status.Phase,
 		Conditions:            conditions,

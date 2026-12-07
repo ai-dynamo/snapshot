@@ -159,7 +159,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 	}
 
 	for _, entry := range restore.Status.Pods {
-		pod, live, err := r.recordedPod(ctx, restore.Namespace, entry, byName[entry.Name], confirm)
+		pod, err := r.recordedPod(ctx, restore.Namespace, entry, byName[entry.Name], confirm)
 		if err != nil {
 			out.incompleteErr = errors.Join(out.incompleteErr, err)
 			out.pods = append(out.pods, restorePodObservation{entry: entry})
@@ -168,7 +168,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 		if pod == nil {
 			continue
 		}
-		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, live, entry)
+		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, entry)
 		if err != nil {
 			out.incompleteErr = errors.Join(out.incompleteErr, err)
 		}
@@ -191,7 +191,7 @@ func (r *PodGroupRestoreReconciler) observePods(
 			}
 			continue
 		}
-		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, confirm, snapshotv1alpha1.PodGroupRestorePod{})
+		observed, err := r.observeRestorePod(ctx, restore, &out.source, pod, snapshotv1alpha1.PodGroupRestorePod{})
 		if err != nil {
 			out.incompleteErr = errors.Join(out.incompleteErr, err)
 		}
@@ -227,7 +227,7 @@ func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
 ) restorePodsObservation {
 	var out restorePodsObservation
 	for _, entry := range restore.Status.Pods {
-		pod, _, err := r.recordedPod(ctx, restore.Namespace, entry, nil, false)
+		pod, err := r.recordedPod(ctx, restore.Namespace, entry, nil, false)
 		if err != nil {
 			out.incompleteErr = errors.Join(out.incompleteErr, err)
 			out.pods = append(out.pods, restorePodObservation{entry: entry})
@@ -248,25 +248,25 @@ func (r *PodGroupRestoreReconciler) observeRecordedRestorePods(
 // during confirmation. If it is absent or has another UID, look up the exact name.
 func (r *PodGroupRestoreReconciler) recordedPod(
 	ctx context.Context, namespace string, entry snapshotv1alpha1.PodGroupRestorePod, listed *corev1.Pod, confirm bool,
-) (*corev1.Pod, bool, error) {
+) (*corev1.Pod, error) {
 	if listed != nil && listed.UID == entry.UID {
-		return listed, confirm, nil
+		return listed, nil
 	}
 	key := client.ObjectKey{Namespace: namespace, Name: entry.Name}
 	if !confirm && listed == nil {
 		cached, err := readRestorePod(ctx, r.Client, key)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if cached != nil && cached.UID == entry.UID {
-			return cached, false, nil
+			return cached, nil
 		}
 	}
 	live, err := readRestorePod(ctx, r.NonCacheReadClient, key)
 	if err != nil || live == nil || live.UID != entry.UID {
-		return nil, true, err
+		return nil, err
 	}
-	return live, true, nil
+	return live, nil
 }
 
 // readRestorePod returns nil when the named Pod is absent.
@@ -296,10 +296,10 @@ func restorePodDeclaration(
 }
 
 // observeRestorePod resolves only unsaved mappings and prepares claims from
-// live Pods. A recorded Pod stays visible even when it stops matching.
+// the observed Pod. A recorded Pod stays visible even when it stops matching.
 func (r *PodGroupRestoreReconciler) observeRestorePod(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, source *restoreSource,
-	pod *corev1.Pod, isLive bool, entry snapshotv1alpha1.PodGroupRestorePod,
+	pod *corev1.Pod, entry snapshotv1alpha1.PodGroupRestorePod,
 ) (restorePodObservation, error) {
 	out := restorePodObservation{pod: pod, entry: entry}
 	claimUID, _, _ := podcontract.RestoreGroupClaimOf(pod.Annotations)
@@ -315,16 +315,6 @@ func (r *PodGroupRestoreReconciler) observeRestorePod(
 			out.blocker = artifactBlocker(entry.MemberID)
 		}
 		return out, nil
-	}
-	if !isLive {
-		live, err := readRestorePod(ctx, r.NonCacheReadClient, client.ObjectKeyFromObject(pod))
-		if err != nil {
-			return out, err
-		}
-		if live == nil || live.UID != pod.UID {
-			return restorePodObservation{}, nil
-		}
-		pod = live
 	}
 	var contentErr error
 	if !source.live {

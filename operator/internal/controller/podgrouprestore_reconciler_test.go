@@ -376,8 +376,46 @@ func TestRestoreRegistrationValidatesMapping(t *testing.T) {
 	}
 }
 
-// TestRestoreRegistrationPreservesSavedMapping checks the conflict retry's live
-// read and confirms that later annotation edits cannot replace a saved mapping.
+// TestRestoreRegistrationValidatesCachedPods covers a claim and a contract
+// refusal without bypassing the Pod cache.
+func TestRestoreRegistrationValidatesCachedPods(t *testing.T) {
+	for _, valid := range []bool{true, false} {
+		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
+			attempt, objects := restoreRegistrationFixtures(t, "a")
+			pod := restoreRegistrationPod(t, "a")
+			if !valid {
+				pod.Spec.Containers[0].StartupProbe = nil
+			}
+			obj, err := TrimPodForCache(pod.DeepCopy())
+			require.NoError(t, err)
+			r, _ := registrationReconciler(append(objects, attempt, obj.(client.Object))...)
+			var reads int
+			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Pod); ok {
+						reads++
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+
+			t.Log("Record and validate the cached Pod, then let the claim pass run")
+			reconcileRegistration(t, r, attempt)
+			reconcileRegistration(t, r, attempt)
+			got := reconcileRegistration(t, r, attempt)
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			_, claimed := pod.Annotations[podcontract.RestoreGroupUIDAnnotation]
+			assert.Equal(t, valid, claimed)
+			if !valid {
+				requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonPodContractInvalid, "startup gate")
+			}
+			assert.Zero(t, reads)
+		})
+	}
+}
+
+// TestRestoreRegistrationPreservesSavedMapping checks that a conflict is retried
+// after observing the newer Pod and annotation edits cannot change a saved mapping.
 func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 	attempt, objs := restoreRegistrationFixtures(t, "a")
 	pod := restoreRegistrationPod(t, "a")
@@ -399,8 +437,8 @@ func TestRestoreRegistrationPreservesSavedMapping(t *testing.T) {
 	})
 	reconcileRegistration(t, r, attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(attempt)})
-	require.True(t, apierrors.IsConflict(err), "%v", err)
-	assert.Empty(t, drainEvents(recorder), "a claim conflict only requeues")
+	require.NoError(t, err)
+	assert.Empty(t, drainEvents(recorder), "the Pod watch retries a claim conflict")
 	got := reconcileRegistration(t, r, attempt)
 	require.Len(t, got.Status.Pods, 1)
 	assert.Equal(t, []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}}, got.Status.Pods[0].ContainerMappings)
@@ -440,7 +478,7 @@ func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
 	assert.Empty(t, drainEvents(recorder))
 }
 
-// TestRestoreRegistrationReportsClaimRefusal checks the Warning Event for a
+// TestRestoreRegistrationReportsClaimRefusal checks the error returned for a
 // forbidden claim patch.
 func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
 	attempt, objs := restoreRegistrationFixtures(t, "a")
@@ -454,10 +492,8 @@ func TestRestoreRegistrationReportsClaimRefusal(t *testing.T) {
 	reconcileRegistration(t, r, attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(attempt)})
 	require.True(t, apierrors.IsForbidden(err), "%v", err)
-	events := drainEvents(recorder)
-	require.Len(t, events, 1)
-	assert.Contains(t, events[0], "Warning ClaimFailed claim Pod")
-	assert.Contains(t, events[0], "claim denied")
+	assert.ErrorContains(t, err, "claim denied")
+	assert.Empty(t, drainEvents(recorder), "the controller logs the returned API error")
 }
 
 // TestRestoreRegistrationPrunesOnlyLiveLoss checks a cache miss and then

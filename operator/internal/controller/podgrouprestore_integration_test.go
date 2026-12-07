@@ -54,8 +54,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	kubelet := pod.DeepCopy()
 	kubelet.Status.Phase = corev1.PodRunning
 	require.NoError(t, cl.Status().Update(ctx, kubelet))
-	err = r.claimPods(ctx, restore, []restorePodObservation{observed})
-	require.True(t, apierrors.IsConflict(err), "%v", err)
+	require.NoError(t, r.claimPods(ctx, restore, []restorePodObservation{observed}))
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(pod), kubelet))
 	assert.NotContains(t, kubelet.Annotations, podcontract.RestoreGroupUIDAnnotation)
 	assert.Equal(t, corev1.PodRunning, kubelet.Status.Phase)

@@ -559,14 +559,11 @@ func TestRestoreFormationTimesOutWhenArtifactReadKeepsFailing(t *testing.T) {
 
 func TestRestoreFormationKeepsSavedIdentityWhenPodVerificationFails(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		recorded   bool
-		sourceRead bool
+		name     string
+		recorded bool
 	}{
-		{name: "live Pod read fails for a new Pod"},
-		{name: "live Pod read fails for a recorded Pod", recorded: true},
-		{name: "live snapshot read fails for a new Pod", sourceRead: true},
-		{name: "live snapshot read fails for a recorded Pod", recorded: true, sourceRead: true},
+		{name: "live snapshot read fails for a new Pod"},
+		{name: "live snapshot read fails for a recorded Pod", recorded: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			restore, objects, pods, _ := formationFixtures(t, "a")
@@ -582,9 +579,7 @@ func TestRestoreFormationKeepsSavedIdentityWhenPodVerificationFails(t *testing.T
 			readErr := errors.New("Pod verification unavailable")
 			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					_, podRead := obj.(*corev1.Pod)
-					_, snapshotRead := obj.(*snapshotv1alpha1.PodGroupSnapshot)
-					if (!tc.sourceRead && podRead) || (tc.sourceRead && snapshotRead) {
+					if _, snapshotRead := obj.(*snapshotv1alpha1.PodGroupSnapshot); snapshotRead {
 						return readErr
 					}
 					return c.Get(ctx, key, obj, opts...)

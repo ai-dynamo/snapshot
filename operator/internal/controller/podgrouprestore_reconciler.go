@@ -149,8 +149,8 @@ func (r *PodGroupRestoreReconciler) applyRestoreProgress(
 	return r.claimPods(ctx, restore, pods)
 }
 
-// claimPods applies each prepared patch after checking the attempt still
-// accepts work. A conflict or missing Pod requeues for a fresh observation.
+// claimPods applies prepared patches after checking the attempt accepts work.
+// A conflict is resolved when the Pod watch delivers the newer version.
 func (r *PodGroupRestoreReconciler) claimPods(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, pods []restorePodObservation,
 ) error {
@@ -168,12 +168,8 @@ func (r *PodGroupRestoreReconciler) claimPods(
 			continue
 		}
 		patch := client.MergeFromWithOptions(pod.pod, client.MergeFromWithOptimisticLock{})
-		if err := r.Patch(ctx, pod.claim, patch); err != nil {
-			err = fmt.Errorf("claim Pod %q: %w", pod.pod.Name, err)
-			if !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
-				r.Recorder.Event(restore, corev1.EventTypeWarning, "ClaimFailed", err.Error())
-			}
-			errs = append(errs, err)
+		if err := r.Patch(ctx, pod.claim, patch); err != nil && !apierrors.IsConflict(err) {
+			errs = append(errs, fmt.Errorf("claim Pod %q: %w", pod.pod.Name, err))
 		}
 	}
 	return errors.Join(errs...)
