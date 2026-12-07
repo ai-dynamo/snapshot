@@ -267,6 +267,11 @@ Pods keep their claims until they are deleted.
 An unclaimed Pod waiting for the previous attempt to be removed gets a
 `GroupPending` Event that names that attempt.
 
+If the name is already in use by an attempt with a different snapshot
+reference or selector, the operator reports a `PodGroupRestoreConflict`
+Warning Event on the Pod. The Pod waits for the conflicting attempt to be
+removed.
+
 The operator sets these fields in `spec`.
 
 | Field                     | Type          | Description |

@@ -309,6 +309,11 @@ The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's
 `resourceVersion`. A claimed Pod serves one restore attempt.
 
+If the agent reports a group-level failure, it writes
+`nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
+Pod status update. The operator uses the group reason in the member status.
+See [Pod Group Conditions](api.md#pod-group-conditions).
+
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
 - Let each destination start independently. An init container that waits for

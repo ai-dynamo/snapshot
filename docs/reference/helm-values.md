@@ -155,6 +155,11 @@ Pod groups are alpha. See
 | `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
 | `podGroups.formationTimeout` | `30m`   | Time a group restore has to form, from when the operator first sees one of its Pods on a node. A duration in whole seconds, from `1s` to `24h`. |
 
+With `rbac.create: true`, enabling pod groups grants the operator access to
+`PodGroupRestore` objects and permission to patch Pods across namespaces to
+claim restore targets. Grant users or workload controllers read access to
+`podgrouprestores` in the workload namespace if they need to observe attempts.
+
 ### Turn Pod Groups Off
 
 Each `PodGroupSnapshot` and `PodGroupRestore` holds a finalizer that only the
