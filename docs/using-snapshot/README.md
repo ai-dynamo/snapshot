@@ -188,3 +188,5 @@ export SNAPSHOT_AGENT_IMAGE=$(kubectl get daemonset snapshot-agent \
   framework
 - [Checkpoint a Pod](checkpoint.md) - Create a snapshot of the source replica
 - [Restore a Pod](restore.md) - Start a new pod from the snapshot
+- [Deploy Model Revisions With Argo CD](../operate/argocd.md) - Checkpoint each
+  revision once and restore its replicas from the snapshot

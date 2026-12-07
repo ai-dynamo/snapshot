@@ -91,6 +91,9 @@ navigation:
   - section: Operate
     slug: operate
     contents:
+      - page: Deploy Model Revisions With Argo CD
+        path: ../docs/operate/argocd.md
+        slug: argocd
       - page: Configure Storage
         path: ../docs/operate/configure-storage.md
         slug: configure-storage

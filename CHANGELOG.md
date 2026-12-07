@@ -65,6 +65,10 @@ commit-level history for each release is on its
   and shared admission bytes. The default remains 10 GB; restart PageBroker
   after changing it.
 
+- [Deploy Model Revisions With Argo CD](docs/operate/argocd.md): checkpoint each
+  revision once and restore replicas from its snapshot using the existing
+  recipe manifests.
+
 - `SnapshotJob.spec.nonTargetArtifacts` lets callers declare shared-PVC writers
   and opt into cleanup after failure; omission or `Retain` preserves output.
   CRD change: deploy the matching CRD and operator together.

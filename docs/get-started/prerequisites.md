@@ -29,6 +29,13 @@ listed per feature. If a feature is not listed, the baseline is all it needs.
 
 ## Prerequisites by Feature
 
+### Argo CD Guide
+
+The [Deploy Model Revisions With Argo CD](../operate/argocd.md) guide requires
+Argo CD 3.0 or newer. Use `argocd version` to check the server version.
+Configure a [custom health check](https://argo-cd.readthedocs.io/en/release-3.0/operator-manual/health/#custom-health-checks)
+for `SnapshotJob` before syncing the workload Application.
+
 ### S3 Snapshot Store
 
 Requires a Snapshot release newer than v0.2.0, with the chart, agent, and

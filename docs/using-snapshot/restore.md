@@ -147,3 +147,6 @@ serving platform, implement the
 [Restore Pod Contract](../reference/restore-pod-contract.md). It specifies the
 required annotations, control volume and `SNAPSHOT_CONTROL_DIR`, plus the optional
 startup gate and seccomp profile a restored pod may carry.
+
+To deploy model revisions through Argo CD, follow
+[Deploy Model Revisions With Argo CD](../operate/argocd.md).
