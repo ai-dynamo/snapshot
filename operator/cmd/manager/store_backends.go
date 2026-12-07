@@ -45,7 +45,10 @@ func newMaintenanceQueue(mgr ctrl.Manager, cfg *operatortypes.ArtifactCleanupCon
 		return nil, err
 	}
 	if snapshotNamespace != "" {
-		factory := storeBackendFactory{reader: mgr.GetAPIReader(), namespace: snapshotNamespace, mountPath: mountPath}
+		factory := storeBackendFactory{
+			reader: mgr.GetAPIReader(), namespace: snapshotNamespace, mountPath: mountPath,
+			isMountPoint: processMountPointChecker(),
+		}
 		if cfg.S3 != nil {
 			factory.caBundlePath = cfg.S3.CABundlePath
 		}
@@ -65,6 +68,10 @@ type storeBackendFactory struct {
 	namespace string
 	// mountPath returns where the operator mounts a claim.
 	mountPath func(claimName string) (string, bool)
+	// isMountPoint checks that the path of a claim is a mount point, as the agent does. Without it,
+	// a claim that the pod spec lists but the kernel did not mount would be an ordinary directory
+	// below another volume. A nil function skips the check.
+	isMountPoint func(path string) (bool, error)
 	// caBundlePath is the CA bundle of the operator process. A store with no
 	// CA bundle of its own uses it.
 	caBundlePath string
@@ -85,6 +92,15 @@ func (f storeBackendFactory) pvc(spec *snapshotv1alpha1.PVCStoreSpec) (maintenan
 	mount, ok := f.mountPath(spec.ClaimName)
 	if !ok {
 		return nil, fmt.Errorf("claim %q is not mounted by the operator", spec.ClaimName)
+	}
+	if f.isMountPoint != nil {
+		mounted, err := f.isMountPoint(mount)
+		if err != nil {
+			return nil, fmt.Errorf("check the mount of claim %q at %s: %w", spec.ClaimName, mount, err)
+		}
+		if !mounted {
+			return nil, fmt.Errorf("claim %q is not mounted at %s in the operator", spec.ClaimName, mount)
+		}
 	}
 	if slices.Contains(strings.Split(spec.SubPath, "/"), "..") {
 		return nil, fmt.Errorf("subPath %q leaves the claim", spec.SubPath)

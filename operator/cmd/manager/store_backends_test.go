@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -87,4 +88,38 @@ func TestStoreBackendFactoryBuildsAnS3StoreWithAndWithoutASecret(t *testing.T) {
 			assert.Equal(t, backends.NameS3, backend.Name())
 		})
 	}
+}
+
+func TestStoreBackendFactoryRefusesAClaimThatIsNotAMountPoint(t *testing.T) {
+	mount := t.TempDir()
+	factory := testStoreBackendFactory(t, map[string]string{"team-a": mount})
+	store := &snapshotv1alpha1.SnapshotStore{Spec: snapshotv1alpha1.SnapshotStoreSpec{
+		PVC: &snapshotv1alpha1.PVCStoreSpec{ClaimName: "team-a"},
+	}}
+
+	factory.isMountPoint = func(path string) (bool, error) { return path == "/somewhere/else", nil }
+	_, err := factory.BackendFor(context.Background(), store)
+	require.ErrorContains(t, err, "is not mounted")
+
+	factory.isMountPoint = func(path string) (bool, error) { return path == mount, nil }
+	_, err = factory.BackendFor(context.Background(), store)
+	require.NoError(t, err)
+
+	factory.isMountPoint = func(string) (bool, error) { return false, assert.AnError }
+	_, err = factory.BackendFor(context.Background(), store)
+	require.ErrorIs(t, err, assert.AnError, "a mount table that cannot be read is not taken as a mount")
+}
+
+func TestParseMountPointsReadsTheMountPointOfEachLine(t *testing.T) {
+	table := "36 35 98:0 /mnt1 /checkpoints rw,noatime master:1 - ext3 /dev/root rw\n" +
+		"37 35 98:1 / /checkpoints/.claims/my\\040claim rw - nfs4 server:/ rw\n"
+
+	points, err := parseMountPoints(strings.NewReader(table))
+
+	require.NoError(t, err)
+	assert.True(t, points["/checkpoints"])
+	assert.True(t, points["/checkpoints/.claims/my claim"], "an escaped space is decoded")
+	assert.False(t, points["/checkpoints/.claims"])
+	_, err = parseMountPoints(strings.NewReader("1 2 3\n"))
+	assert.Error(t, err)
 }
