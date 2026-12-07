@@ -2647,19 +2647,18 @@ func TestCheckpointDeadlineRequeueAccountsForTimeSpentReading(t *testing.T) {
 
 func TestCheckpointDeadlineRetryKeepsItsCause(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		phase      snapshotv1alpha1.CheckpointPhase
-		conditions []metav1.Condition
+		name                        string
+		phase                       snapshotv1alpha1.CheckpointPhase
+		conditions, groupConditions []metav1.Condition
 	}{
 		{name: "before commit", phase: snapshotv1alpha1.CheckpointPhaseAdmitted},
 		{name: "after commit", phase: snapshotv1alpha1.CheckpointPhaseCheckpointing,
-			conditions: []metav1.Condition{checkpointStartedReport()}},
+			conditions:      []metav1.Condition{checkpointStartedReport()},
+			groupConditions: []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionAdmitted, snapshotv1alpha1.PodGroupReasonCommitted)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			group := expiredCheckpointRequest(checkpointMemberStatus("a", 0, tc.phase), checkpointMemberStatus("b", 1, tc.phase))
-			if len(tc.conditions) == 0 {
-				group.Status.Conditions = nil
-			}
+			group.Status.Conditions = tc.groupConditions
 			f := newCheckpointFixture(group, withCheckpointBinding)
 			a := newCheckpointMemberFixture(f.group, 0, nil, tc.conditions)
 			b := newCheckpointMemberFixture(f.group, 1, nil, tc.conditions)
@@ -2705,18 +2704,18 @@ func TestCheckpointDeadlineRetryKeepsItsCause(t *testing.T) {
 
 func TestCheckpointReadinessSurvivesPartialObservation(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		conditions []metav1.Condition
-		uid        types.UID
-		want       metav1.ConditionStatus
-		problem    string
+		name        string
+		conditions  []metav1.Condition
+		uid         types.UID
+		want        metav1.ConditionStatus
+		wantMessage string
 	}{
-		{name: "artifact gone", want: metav1.ConditionFalse, problem: "its PodSnapshotContent is gone"},
+		{name: "artifact gone", want: metav1.ConditionFalse, wantMessage: "its PodSnapshotContent is gone"},
 		{name: "artifact replaced", uid: "replacement", conditions: []metav1.Condition{checkpointReadyReport()},
-			want: metav1.ConditionFalse, problem: "its PodSnapshotContent is gone"},
+			want: metav1.ConditionFalse, wantMessage: "its PodSnapshotContent is gone"},
 		{name: "artifact unready", uid: "content-uid-a", conditions: []metav1.Condition{checkpointStartedReport()},
-			want: metav1.ConditionFalse, problem: `PodSnapshotContent "content-a" is not Ready`},
-		{name: "artifact ready", uid: "content-uid-a", conditions: []metav1.Condition{checkpointReadyReport()}, want: metav1.ConditionTrue, problem: "Checkpointed message"},
+			want: metav1.ConditionFalse, wantMessage: `PodSnapshotContent "content-a" is not Ready`},
+		{name: "artifact ready", uid: "content-uid-a", conditions: []metav1.Condition{checkpointReadyReport()}, want: metav1.ConditionTrue, wantMessage: "Checkpointed message"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newCheckpointFixture(checkpointRequest("a", "b", "c"), withCheckpointBinding)
@@ -2758,7 +2757,7 @@ func TestCheckpointReadinessSurvivesPartialObservation(t *testing.T) {
 			for _, conditions := range [][]metav1.Condition{got.Status.Conditions, getGroupContent(t, r).Status.Conditions} {
 				condition := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionReady)
 				assert.Equal(t, tc.want, condition.Status)
-				assert.Contains(t, condition.Message, tc.problem)
+				assert.Contains(t, condition.Message, tc.wantMessage)
 				assert.NotContains(t, condition.Message, `member "b"`)
 			}
 			assert.NotNil(t, got.Status.Members[2].StartedAt, "verified peer progress is recorded")

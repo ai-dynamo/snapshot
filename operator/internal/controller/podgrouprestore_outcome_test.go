@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -158,17 +159,22 @@ func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
 // TestRestoreSnapshotCheckedBeforePins covers missing, replaced, unready and
 // deleting snapshots at the pinning boundary.
 func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
+	lateRecord := snapshotv1alpha1.PodGroupRestorePod{
+		Name: "restore-a-late", UID: "late-uid", MemberID: "a",
+		ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
+	}
 	for _, tc := range []struct {
 		name, reason          string
 		change                func(*restoreFixture)
 		cacheUnready, latePod bool
+		wantLatePods          []snapshotv1alpha1.PodGroupRestorePod
 	}{
 		{name: "gone", reason: snapshotv1alpha1.PodGroupReasonRefused, change: func(f *restoreFixture) { f.snapshot = nil }},
 		{name: "replaced", reason: snapshotv1alpha1.PodGroupReasonRefused, change: func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
 		{name: "unready", reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, change: func(f *restoreFixture) { f.snapshot.Status.Conditions = nil }},
 		{name: "deleting but held", reason: "", change: func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
 		{name: "cached refusal clears", cacheUnready: true},
-		{name: "reuse registration identity", latePod: true},
+		{name: "reuse registration identity", latePod: true, wantLatePods: []snapshotv1alpha1.PodGroupRestorePod{lateRecord}},
 		{name: "deleting source with late registration", latePod: true,
 			change: func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
 		{name: "missing source with late registration", latePod: true, reason: snapshotv1alpha1.PodGroupReasonRefused,
@@ -190,7 +196,7 @@ func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
 			cachedObjects := cached.objects()
 			if tc.latePod {
 				late := restoreTargetPod(t, "a")
-				late.Name, late.UID = "restore-a-late", "late-uid"
+				late.Name, late.UID = lateRecord.Name, lateRecord.UID
 				cachedObjects = append(cachedObjects, late)
 			}
 			reads := 0
@@ -207,6 +213,8 @@ func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
 
 			got := reconcileRegistration(t, r, restore)
 			assert.Equal(t, 1, reads, "one current snapshot is enough before pins")
+			wantPods := slices.Concat(restore.Status.Pods, tc.wantLatePods)
+			assert.ElementsMatch(t, wantPods, got.Status.Pods)
 			require.Len(t, got.Status.Members, 1)
 			if tc.reason == "" {
 				assert.True(t, restoreHasPins(&got.Status))

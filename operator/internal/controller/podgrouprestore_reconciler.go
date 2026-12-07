@@ -119,7 +119,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context,
 	if readErr != nil {
 		records = restoreIdentitiesAfterReadError(restore.Status.Pods, observed)
 		members, blocker = nil, nil
-		// Keep the last counts until the source and the membership are fully observed.
+		// A nil snapshot skips recounting, so the status copy keeps the last counts.
 		observed.source = restoreSource{}
 	}
 	desired := deriveRestoreFormationStatus(restore, records, observed, members, blocker, failure, now)

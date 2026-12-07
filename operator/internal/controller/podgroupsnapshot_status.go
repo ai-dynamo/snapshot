@@ -110,11 +110,14 @@ var podGroupSnapshotKind = podGroupKind{
 // The group's Failed and Admitted conditions follow the rules both kinds share
 // (see podGroupAttempt.updateConditions), and Ready is the PodGroupSnapshot's
 // own: once every member is Checkpointed, it follows the record's Ready
-// condition. A missing record withdraws Ready. The group is never recaptured.
+// condition. A live confirmation that the bound record is gone withdraws
+// Ready. A nil ready means the member contents supplied no new readiness
+// decision. The group is never recaptured.
 func derivePodGroupSnapshotStatus(
 	spec *snapshotv1alpha1.PodGroupSnapshotSpec,
 	observed podGroupSnapshotObservation,
-	contentStatus *snapshotv1alpha1.PodGroupSnapshotContentStatus, ready *metav1.Condition,
+	contentStatus *snapshotv1alpha1.PodGroupSnapshotContentStatus,
+	ready *metav1.Condition,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus,
 	admission podGroupAdmission,
 	now time.Time,
