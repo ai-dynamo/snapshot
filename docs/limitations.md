@@ -19,6 +19,13 @@ roadmap.
   agent restores without the proxy: restore Pods need an inert command there,
   and the container does not follow the restored workload. See
   [Nodes without the restore proxy](reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+- Snapshot supports Pods in the node's user namespace only. A Pod that sets
+  `hostUsers: false` can be checkpointed, but its snapshot cannot be restored.
+  The node agent refuses a restore into a container that has its own user
+  namespace, with reason `RestoreIncompatible` (check `user-namespace`). A
+  restore of such a snapshot into a Pod without `hostUsers: false` fails in
+  CRIU, which cannot join the restore Pod's network namespace from the source
+  Pod's user namespace.
 - A Pod gets one restore. If a restored container starts again, for example
   under `restartPolicy: Always` after the restored process exits, it ends in
   `CrashLoopBackOff`. Delete the Pod to restore again. Retrying a restore in

@@ -9,9 +9,9 @@ GPU cluster minutes into a run. These checks pin the contract cheaply, on every
 pull request, without a cluster:
 
 - the source and restore pods carry the restore-pod contract pieces the agent
-  relies on (control volume at /snapshot-control with subPath main,
-  the apps' default control directory, io_uring seccomp profile, nvidia
-  RuntimeClass, one GPU);
+  relies on (control volume at /snapshot-control with subPath main, in memory
+  on the restore pod, the apps' default control directory, io_uring seccomp
+  profile, nvidia RuntimeClass, one GPU);
 - the restore pod keeps the source's command, which the restore proxy
   replaces, or idles on nodes without the proxy, and restores this run's
   PodSnapshot;
@@ -112,7 +112,10 @@ def test_guide_pods_satisfy_restore_pod_contract(spec: frameworks.FrameworkSpec)
             volume["persistentVolumeClaim"]["claimName"] for volume in volumes.values()
             if "persistentVolumeClaim" in volume
         } <= cache_claims
-        assert volumes["snapshot-control"] == {"name": "snapshot-control", "emptyDir": {}}
+        # The restore pod's control volume receives restore-environment, which
+        # can hold Secret values, so the guides keep it in memory.
+        control = {"medium": "Memory"} if pod is restore else {}
+        assert volumes["snapshot-control"] == {"name": "snapshot-control", "emptyDir": control}
         assert not any(v.get("hostPath", {}).get("path") == "/dev/net/tun" for v in volumes.values())
         for container in pod_spec.get("initContainers", []):
             assert container["image"] == IMAGE
