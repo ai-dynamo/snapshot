@@ -152,6 +152,22 @@ TEST_F(BrokerFilesystemArtifactTest, MissingPublicationIsNotFound)
   EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::ARTIFACT_NOT_FOUND);
 }
 
+TEST_F(BrokerFilesystemArtifactTest, AManifestThatCannotBeReadIsAStorageErrorAndNotAbsence)
+{
+  Broker broker(staging_, storage_);
+  fs::create_directories(Store() / kHandle);
+  // A symbolic link that points to itself cannot be resolved, and it is not a missing file.
+  fs::create_symlink("manifest.yaml", Store() / kHandle / "manifest.yaml");
+
+  auto metadata = RequestFor("lookup");
+  *metadata.mutable_get_artifact_metadata()->mutable_target() = Target();
+  EXPECT_EQ(broker.HandleRequest(metadata).failure().code(), Failure::STORAGE_ERROR);
+
+  auto restore = RequestFor("load");
+  *restore.mutable_staged_restore()->mutable_artifact() = Artifact();
+  EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::STORAGE_ERROR);
+}
+
 TEST_F(BrokerFilesystemArtifactTest, RefusesAPublicationOutsideTheStorageRootBeforeLookingForIt)
 {
   Broker broker(staging_, storage_);

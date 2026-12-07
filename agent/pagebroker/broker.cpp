@@ -98,13 +98,18 @@ FilesystemArtifactDirectory(const PublishedArtifact& artifact)
 }
 
 // Reports whether a publication exists: its directory holds a manifest.
-// Refuses a directory outside the storage root of the engine.
+// Refuses a directory outside the storage root of the engine. Only an absent
+// manifest means that the publication is not there: another error says nothing
+// about it, and the caller must not take it for authoritative absence.
 bool
 FilesystemArtifactPublished(const TransferEngine& engine, const StorageBackend& directory)
 {
   engine.ValidateCheckpointDestination(directory);
   std::error_code error;
-  return fs::is_regular_file(Path(directory.filesystem().directory()) / kManifestName, error);
+  const auto status = fs::status(Path(directory.filesystem().directory()) / kManifestName, error);
+  if (error && status.type() != fs::file_type::not_found)
+    throw TransferError(Failure::STORAGE_ERROR, ("cannot read the manifest of the publication: " + error.message()).c_str());
+  return fs::is_regular_file(status);
 }
 
 Response
