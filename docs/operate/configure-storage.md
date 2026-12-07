@@ -763,9 +763,11 @@ results:
 | 4 KiB         | 8.2 GB/s  | 28 s   | 101 s   |
 | 2 MiB         | 20.5 GB/s | 1.1 s  | 38 s    |
 
-The 2 MiB results come from a staging tmpfs mounted with `huge=always`. They
-were not measured with the `shmem_enabled=force` setting below, which applies
-the same huge page policy to every tmpfs on the node.
+The 2 MiB results come from a staging tmpfs mounted with `huge=always`. With
+the `shmem_enabled=force` setting below and a staging tmpfs without `huge=`,
+the same restore also staged on 2 MiB pages, and commit took 2 s to 5 s
+instead of 28 s. On a node with fragmented memory, some pages can stay at
+4 KiB.
 
 The chart cannot pass `huge=` to the `emptyDir`. On a node dedicated to
 snapshot workloads, turn on huge pages for every tmpfs on the node instead:
