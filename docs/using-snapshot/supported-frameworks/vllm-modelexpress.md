@@ -72,8 +72,9 @@ manifests set these variables, and the restore profile does not.
 
 ### Eight-GPU Recipes
 
-The JSON argument sets `tensor_parallel_size` to the GPU count. After the
-restore, each worker reloads its part of the weights.
+The JSON argument sets `tensor_parallel_size` to the GPU count. Qwen3-Next 80B
+is a MoE model, so it also sets `enable_expert_parallel`, as the MoE recipes of
+vLLM do. After the restore, each worker reloads its part of the weights.
 
 ## Check the RDMA Resource
 

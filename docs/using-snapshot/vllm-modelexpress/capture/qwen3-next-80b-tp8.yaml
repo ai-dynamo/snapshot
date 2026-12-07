@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# One-node Qwen3-Next 80B example on 8 B200 GPUs, with tensor parallelism.
+# One-node Qwen3-Next 80B example on 8 B200 GPUs, with tensor and expert
+# parallelism.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -105,7 +106,8 @@ spec:
                 "model": "Qwen/Qwen3-Next-80B-A3B-Instruct",
                 "revision": "9c7f2fbe84465e40164a94cc16cd30b6999b0cc7",
                 "load_format": "modelexpress",
-                "tensor_parallel_size": 8
+                "tensor_parallel_size": 8,
+                "enable_expert_parallel": true
               }
           env:
             - name: HF_HUB_DISABLE_XET
