@@ -3,192 +3,201 @@ SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All 
 SPDX-License-Identifier: Apache-2.0
 -->
 
-# Gate restore on checkpoint completion with Argo CD
+# Deploy Model Revisions With Argo CD
 
-Put a `SnapshotJob` in an earlier Argo CD sync wave and a restoring
-`Deployment` in a later wave. A custom health check holds restore until
-`Completed=True`. `Captured=True` is insufficient: non-target containers may
-still be running, and their failure must block restore.
+When you ship a model through Argo CD, checkpoint each revision once. Every
+replica, scale-up, and replacement restores from that snapshot instead of
+loading the model from scratch. See [Performance](../overview/performance.md)
+for restore times.
 
-Use ordinary Sync resources in **one Application**. Waves do not coordinate
-separate Applications, and selective sync bypasses this ordering. See
-[Argo CD sync waves](https://argo-cd.readthedocs.io/en/release-3.0/user-guide/sync-waves/).
+Put every resource in one Application and sync it as a whole. Argo CD creates
+resources in numbered sync waves and waits for each wave to become healthy
+before starting the next. A custom health check makes the `SnapshotJob` healthy
+only after `Completed=True`, so restore waits for checkpoint completion.
 
-## Prerequisites
+## Before You Start
 
-Install [Snapshot](../get-started/installation.md), configure the
-[snapshot store](configure-storage.md), and meet the
-[vLLM guide prerequisites](../get-started/prerequisites.md).
-The examples use vLLM with Qwen3-0.6B, one NVIDIA GPU, and a model-cache PVC.
-The restore command stays inert on nodes without the restore proxy. Readiness
-and liveness check `/health`, which calls the vLLM engine's health check. The
-startup probe waits for restore completion and API readiness before those
-checks begin. See the
-[Restore Pod contract](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy)
-for the differences in process exit and signal handling.
+This guide builds on
+[Prepare a vLLM Workload](../using-snapshot/supported-frameworks/vllm.md) and
+reuses the recipe manifests from [Using Snapshot](../using-snapshot/README.md).
+Install Snapshot and configure the snapshot store as described in
+[Configure Storage](configure-storage.md). Install Argo CD as specified in
+[Prerequisites](../get-started/prerequisites.md#argo-cd-guide).
+Use an Argo administrator account to configure resource health.
 
-Use an existing [Argo CD installation](https://argo-cd.readthedocs.io/en/stable/operator-manual/installation/).
-An Argo administrator must configure the health check before the Application
-syncs.
+Use a clean workload namespace. A previous recipe run leaves the same resource
+names behind. Run the commands from `docs/using-snapshot`.
 
-Validated with Argo CD 3.0.6 and Snapshot commit
-`67664dfa43f08f1f9f92a2e9ec00668f00c7b476`. Cross-node restore, shared-store HA,
-other GPU/driver/Argo CD combinations, and cascading deletion were not tested.
-The no-proxy path was smoke-tested for engine health and startup gating. It has
-not been validated end to end through restore and inference.
+Select a recipe and set its variables as described in
+[Choose Your Recipe](../using-snapshot/README.md#choose-your-recipe).
+Set `WORKLOAD_NAMESPACE` to the clean namespace. Argo CD creates the model
+cache, workload resources, and the recipe ConfigMap when the recipe uses one.
 
-## Configure health
+## 1. Configure the Health Check
 
 Merge the `data` entries from [argocd-cm.yaml](argocd/argocd-cm.yaml) into the
-administrator-owned `argocd-cm`, preserving its other keys. If Helm or GitOps
-owns that ConfigMap, update its source. Keep this fragment outside the workload
-Application.
-
-The health script checks failure first, regardless of condition order:
-
-| `SnapshotJob` conditions                            | Argo health   |
-| --------------------------------------------------- | ------------- |
-| No terminal condition, including `Captured=True`    | Progressing   |
-| `Completed=True`, without `Failed=True`             | Healthy       |
-| `Failed=True`, including alongside `Completed=True` | Degraded      |
-
-Condition statuses are strings (`"True"`). The failure diagnostic uses the
-condition message, then reason, then a fallback. See
-[custom health checks](https://argo-cd.readthedocs.io/en/release-3.0/operator-manual/health/).
-
-Inspect the `SnapshotJob` health through the UI or `argocd app get`. In Argo CD
-3.0, resource health is absent from the Application CR by default; the overall
-Application may show Missing while the later-wave `Deployment` is absent. See
-[Argo CD 3.0 health status](https://argo-cd.readthedocs.io/en/release-3.0/operator-manual/upgrading/2.14-3.0/#health-status-in-the-application-cr).
-
-The fragment also maps `spec.podTemplate.spec` to `core/v1/PodSpec` through
-`resource.customizations.knownTypeFields.nvidia.com_SnapshotJob`. This
-normalizes equivalent PodSpec values, such as resource quantities; it does not
-control health. See
-[known Kubernetes types in CRDs](https://argo-cd.readthedocs.io/en/release-3.0/user-guide/diffing/#known-kubernetes-types-in-crds-resource-limits-volume-mounts-etc).
-
-## Prepare the Application
-
-The [checkpoint manifest](argocd/capture.yaml) creates `worker-r1` in wave `0`.
-The [restore manifest](argocd/restore.yaml) creates `worker-r1-restored` in wave
-`1`. From this repository's root, prepare their files and dependencies:
+administrator-owned `argocd-cm`, preserving its other keys. The following
+command patches the existing ConfigMap in the `argocd` namespace.
 
 ```bash
-mkdir -p /tmp/snapshot-argocd-workload
-cp docs/operate/argocd/capture.yaml docs/operate/argocd/restore.yaml \
-  /tmp/snapshot-argocd-workload/
-kubectl annotate --local -f docs/using-snapshot/model-cache-pvc.yaml \
-  argocd.argoproj.io/sync-wave=-1 -o yaml \
-  > /tmp/snapshot-argocd-workload/model-cache.yaml
-kubectl create configmap vllm-app \
-  --from-file=app.py=docs/using-snapshot/vllm/app.py --dry-run=client -o yaml \
-  | kubectl annotate --local -f - argocd.argoproj.io/sync-wave=-1 -o yaml \
-  > /tmp/snapshot-argocd-workload/app.yaml
+kubectl patch configmap argocd-cm --namespace argocd --type merge \
+  --patch-file ../operate/argocd/argocd-cm.yaml
+kubectl get configmap argocd-cm --namespace argocd \
+  --output go-template='{{index .data "resource.customizations.health.nvidia.com_SnapshotJob"}}{{"\n"}}'
 ```
 
-The ConfigMap and model-cache PVC use wave `-1`. Adjust the PVC's size and
-storage class; the copied claim requests 2 TiB RWX. Its binding must finish
-without a consumer Pod: `WaitForFirstConsumer` can block this wave.
+The second command prints the installed health script. If Helm or GitOps owns
+that ConfigMap, apply the same entries to its source so subsequent updates
+preserve them. Keep this configuration outside the workload Application.
 
-Commit these four files to an Argo-readable Git repository. Configure a
-directory Application targeting a pre-created namespace. Disable automatic
-pruning for the first verification. Configure any serving Service to select
-`app: worker-r1-restored`, excluding source Pods. Disable injected sidecars or
-configure them to finish with the checkpoint workload.
+The health script checks failure first, regardless of condition order.
 
-The restore annotation belongs on the `Deployment` pod template and names the
-same-namespace `PodSnapshot`, `worker-r1`. Keep it consistent with the
-`SnapshotJob` name. Both manifests use container name `main` and follow the
-[Restore Pod contract](../reference/restore-pod-contract.md).
+| `SnapshotJob` conditions                            | Argo Health |
+| -------------------------------------------------- | ----------- |
+| No terminal condition, including `Captured=True`     | Progressing |
+| `Completed=True`, without `Failed=True`              | Healthy     |
+| `Failed=True`, including alongside `Completed=True` | Degraded    |
 
-A `Deployment` requires `restartPolicy: Always`, but a Pod gets only one
-restore. If its restored process exits, replace the Pod; container restart
-cannot repeat the restore and may enter `CrashLoopBackOff`.
+## 2. Create the Application
 
-## Verify success and failure
+Put the ConfigMap and model-cache PVC in wave `-1`. Put the `SnapshotJob` in
+wave `0` and the restore Deployment in wave `1`. The following commands write
+the recipe files to a new temporary directory.
+The ConfigMap command runs only for recipes with an `app.py`; Triton needs none.
 
-Set `APP` to the Application name and `WORKLOAD_NAMESPACE` to its destination
-namespace. Start a full sync:
+```bash
+WORKLOAD_DIR=$(mktemp -d /tmp/snapshot-argocd-workload.XXXXXX)
+kubectl annotate --local --filename "$SNAPSHOTJOB_MANIFEST" \
+  argocd.argoproj.io/sync-wave=0 \
+  argocd.argoproj.io/sync-options=Prune=false,Delete=false --output yaml \
+  > "$WORKLOAD_DIR/checkpoint.yaml"
+kubectl patch --local --filename "$RESTORE_MANIFEST" --type merge \
+  --patch "{\"spec\":{\"template\":{\"metadata\":{\"annotations\":{\"nvidia.com/restore-from\":\"$SNAPSHOT_NAME\"}}}}}" \
+  --output yaml \
+  | kubectl annotate --local --filename - \
+    argocd.argoproj.io/sync-wave=1 --output yaml \
+  > "$WORKLOAD_DIR/restore.yaml"
+kubectl annotate --local --filename model-cache-pvc.yaml \
+  argocd.argoproj.io/sync-wave=-1 --output yaml \
+  > "$WORKLOAD_DIR/model-cache.yaml"
+if [ -f "$FRAMEWORK/app.py" ]; then
+  kubectl create configmap "$FRAMEWORK-app" \
+    --from-file="app.py=$FRAMEWORK/app.py" --dry-run=client --output yaml \
+    | kubectl annotate --local --filename - \
+      argocd.argoproj.io/sync-wave=-1 --output yaml \
+    > "$WORKLOAD_DIR/app.yaml"
+fi
+printf '%s\n' "$WORKLOAD_DIR"
+```
+
+Adjust the model-cache PVC's size and storage class; the recipe requests 2 TiB
+RWX. Use a storage class that binds without a consumer Pod. This lets wave `-1`
+finish before the workload starts.
+
+The restore reference names the same-namespace `PodSnapshot` created by the
+`SnapshotJob`. For nodes without the restore proxy, edit the generated restore
+manifest as
+[Nodes Without the Restore Proxy](../using-snapshot/restore.md#nodes-without-the-restore-proxy)
+describes. Configure injected non-target containers to finish with the source
+workload. Set the serving Service selector to `app: <restored-name>`.
+Replace `<restored-name>` with the value of `RESTORED_NAME`.
+This routes requests to restore Pods.
+
+Commit the generated files from `$WORKLOAD_DIR` to a directory named
+`snapshot-argocd-workload` in an Argo-readable Git repository.
+Replace `<repository-url>` and `<namespace>` in the Application below.
+Save it as `application.yaml` outside that directory.
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: snapshot-workload
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: <repository-url>
+    targetRevision: HEAD
+    path: snapshot-argocd-workload
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: <namespace>
+```
+
+Create the clean namespace and the Application with the following commands.
+
+```bash
+kubectl create namespace "$WORKLOAD_NAMESPACE"
+kubectl apply --filename application.yaml
+export APP=snapshot-workload
+```
+
+## 3. Sync and Check the Restore
+
+Start a full sync with the following command.
 
 ```bash
 argocd app sync "$APP"
 ```
 
-From another terminal, inspect the checkpoint and restore:
+From another terminal with the same recipe values, inspect resource health and
+checkpoint completion with the following commands.
 
 ```bash
 argocd app get "$APP"
-kubectl --namespace "$WORKLOAD_NAMESPACE" get snapshotjob worker-r1 -o yaml
-kubectl --namespace "$WORKLOAD_NAMESPACE" get deployment worker-r1-restored
+kubectl --namespace "$WORKLOAD_NAMESPACE" get snapshotjob "$SNAPSHOT_NAME" --output yaml
+kubectl --namespace "$WORKLOAD_NAMESPACE" get deployment "$RESTORED_NAME"
 ```
 
-Before completion, expect Progressing health and no restore `Deployment` in a
-fresh Application. After `Completed=True`, expect Healthy and creation of the
-`Deployment`. Confirm the restore Pod has `nvidia.com/Restored=True` and is
-Ready, then test inference:
+Before completion, the `SnapshotJob` shows Progressing and the restore
+Deployment is absent. After `Completed=True`, it shows Healthy and Argo CD
+creates the Deployment. Inspect resource health with `argocd app get`.
+Argo CD 3.0 omits resource health from the Application CR by default. See
+[Health Status in the Application CR](https://argo-cd.readthedocs.io/en/release-3.0/operator-manual/upgrading/2.14-3.0/#health-status-in-the-application-cr).
+
+Check that the restore Pod has `nvidia.com/Restored=True` and becomes Ready.
+Then forward the API port with the following commands.
 
 ```bash
-kubectl --namespace "$WORKLOAD_NAMESPACE" get pods -l app=worker-r1-restored -o yaml
+kubectl --namespace "$WORKLOAD_NAMESPACE" get pods \
+  --selector "app=$RESTORED_NAME" --output yaml
 kubectl --namespace "$WORKLOAD_NAMESPACE" rollout status \
-  deployment/worker-r1-restored --timeout=30m
+  deployment/"$RESTORED_NAME" --timeout="$WAIT"
 kubectl --namespace "$WORKLOAD_NAMESPACE" port-forward \
-  deployment/worker-r1-restored 8000:8000
+  deployment/"$RESTORED_NAME" 8000:8000
 ```
 
-From another terminal:
+From another terminal, send an inference request using your framework's API.
 
-```bash
-curl --fail http://localhost:8000/generate \
-  -H 'Content-Type: application/json' \
-  -d '{"prompt":"Explain GPU checkpointing in one sentence."}'
-```
+A failed checkpoint shows Degraded health and leaves the restore Deployment
+absent. To retry after `Failed=True`, create a `SnapshotJob` with a new name.
+Update the restore reference to use that name.
 
-Test failure in a separate Application and namespace with new resource names
-and a matching restore reference. In its checkpoint manifest:
+Each restore Pod restores once. To restore again, replace the Pod.
 
-- Set `spec.activeDeadlineSeconds: 60`.
-- Remove the model-download init container.
-- Set `main.command` to `["/bin/sh", "-c", "exit 1"]` and `main.args` to `[]`.
+## 4. Roll Out a New Revision
 
-Sync and verify `Failed=True`, Degraded health, and no later-wave `Deployment`.
-Inspect the source Job and Pods if these differ. Degraded health may precede
-sync-operation failure; inspect both in `argocd app get`.
+Keep the completed `SnapshotJob` unchanged. For a new image or model, create a
+job with a new name. Update the restore reference to use that name. Commit the
+new revision to Git and sync the whole Application again.
 
-After terminal `Failed=True`, retry with a new `SnapshotJob` name and restore
-reference. Snapshot manages checkpoint retries before that terminal state. Argo
-self-heal does not take a new snapshot after completion or repair missing
-artifacts.
+A recreated `SnapshotJob` with the same name encounters the existing snapshot
+and fails with `PodSnapshotNameConflict`. The `PodSnapshot` has no
+`ownerReference` to the `SnapshotJob`, so deleting the job does not delete the
+snapshot.
 
-## Reuse and retain snapshots
+Resyncing, scaling to zero and back, and replacing restore Pods reuse the
+snapshot. The `Prune=false,Delete=false` annotation retains the `SnapshotJob`
+during pruning and Application deletion. Removing a retained job from Git leaves
+the Application OutOfSync.
 
-Keep `worker-r1` when resyncing, scaling to zero and back, or replacing a
-restore Pod. Use a new name, such as `worker-r2`, for a new image, model, or
-checkpoint configuration, and update the restore reference. Do not edit a
-completed `SnapshotJob`'s pod template or use checkpoint hooks recreated on each
-sync.
+For Application retirement, use non-cascading deletion. Keep snapshots needed
+for serving or rollback, along with their ConfigMaps, model-cache data, and
+snapshot artifacts. Non-cascading deletion preserves these resources; namespace,
+PVC, and direct API deletion bypass Argo retention.
 
-The checkpoint manifest uses `Prune=false,Delete=false` to retain the
-`SnapshotJob` during pruning and Application deletion. Keep revisions needed
-for serving or rollback in Git, along with their ConfigMaps and model-cache
-data. Removing a retained `SnapshotJob` from Git leaves the Application OutOfSync.
+## Next Steps
 
-For Application retirement, use non-cascading deletion. Retain the
-`SnapshotJob`, generated `PodSnapshot`, bound `PodSnapshotContent`, and
-snapshot artifacts until no serving or rollback reference needs them.
-Namespace, PVC, and direct API deletion bypass Argo retention. Follow
-[storage retention](configure-storage.md#retention) for cleanup.
-
-On disposable resources, compare snapshot resource UIDs and content binding
-after resync, scale to zero/back, and restore Pod replacement. Confirm reuse
-with an inference request. Test pruning and non-cascading Application deletion
-separately before relying on retention.
-
-## Inspect differences
-
-The examples need no `ignoreDifferences` rule. Inspect the desired/live diff
-before adding one; scope it to the observed field and named resource, and
-explain the drift it hides. Do not ignore an entire pod template.
-`RespectIgnoreDifferences=true` also changes sync behavior. See
-[diff customization](https://argo-cd.readthedocs.io/en/release-3.0/user-guide/diffing/)
-and
-[respecting ignored differences during sync](https://argo-cd.readthedocs.io/en/release-3.0/user-guide/sync-options/#respect-ignore-differences-configs).
+- [Restore a Pod](../using-snapshot/restore.md) - Review restore profiles and Pod requirements
+- [Troubleshoot Restores](../troubleshooting/restores.md) - Diagnose a restore that does not become Ready

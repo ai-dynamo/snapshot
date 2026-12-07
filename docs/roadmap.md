@@ -140,9 +140,8 @@ These items are planned. Scope and order may shift as Q4 work lands.
   see durations and failures
   ([#665](https://github.com/ai-dynamo/snapshot/issues/665),
   [#879](https://github.com/ai-dynamo/snapshot/issues/879)).
-- **More guides.** Walkthroughs for llm-d, Argo CD, vCluster, and DGX Spark
+- **More guides.** Walkthroughs for llm-d, vCluster, and DGX Spark
   ([#990](https://github.com/ai-dynamo/snapshot/issues/990),
-  [#654](https://github.com/ai-dynamo/snapshot/issues/654),
   [#840](https://github.com/ai-dynamo/snapshot/issues/840),
   [#624](https://github.com/ai-dynamo/snapshot/issues/624); some are good first
   issues).
