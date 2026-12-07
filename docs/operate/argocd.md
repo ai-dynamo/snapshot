@@ -171,16 +171,27 @@ kubectl --namespace "$WORKLOAD_NAMESPACE" port-forward \
 From another terminal, send an inference request using your framework's API.
 
 A failed checkpoint shows Degraded health and leaves the restore Deployment
-absent. To retry after `Failed=True`, create a `SnapshotJob` with a new name.
-Update the restore reference to use that name.
+absent. To retry after `Failed=True`, remove the failed job from the
+Application's desired manifests. Its `Prune=false` annotation preserves the
+live job for investigation. Create a `SnapshotJob` with a new name and update
+the restore reference to use that name.
 
 Each restore Pod restores once. To restore again, replace the Pod.
 
 ## 4. Roll Out a New Revision
 
+Reserve spare compatible GPUs for the new `SnapshotJob` while the existing
+revision serves requests. For a one-GPU recipe, reserve one additional compatible GPU.
+For an eight-GPU recipe, reserve eight compatible GPUs on one additional node.
+The wave-`0` checkpoint must complete before wave `1` updates the restore
+Deployment. Setting replicas to zero only in wave `1` does not release GPUs
+for that checkpoint.
+
 Keep the completed `SnapshotJob` unchanged. For a new image or model, create a
-job with a new name. Update the restore reference to use that name. Commit the
-new revision to Git and sync the whole Application again.
+job with a new name. Update the restore reference to use that name. If the
+source image changes, set the restore Deployment's container `image` to the
+same image. A model-only change keeps the existing image. Commit the new
+revision to Git and sync the whole Application again.
 
 A recreated `SnapshotJob` with the same name encounters the existing snapshot
 and fails with `PodSnapshotNameConflict`. The `PodSnapshot` has no
