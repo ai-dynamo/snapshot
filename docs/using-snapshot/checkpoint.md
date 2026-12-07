@@ -185,9 +185,25 @@ kubectl --namespace "$WORKLOAD_NAMESPACE" get job "$SNAPSHOT_NAME" --output yaml
 kubectl --namespace "$WORKLOAD_NAMESPACE" logs job/"$SNAPSHOT_NAME" --all-containers=true
 ```
 
-After inspection, delete the source Job and wait for its Pods to terminate.
-Keep the `SnapshotJob` for investigation. A terminally failed `SnapshotJob`
-does not recreate its source Job. Use the following command.
+Before cleanup, read the `SnapshotJob` identity with the following command.
+Compare it with the Job YAML printed above.
+
+```bash
+kubectl --namespace "$WORKLOAD_NAMESPACE" get snapshotjob "$SNAPSHOT_NAME" --output yaml
+```
+
+Verify both ownership checks before deleting the Job:
+
+- The Job's `metadata.ownerReferences` must contain a controlling reference
+  (`controller: true`) whose `uid` matches the `SnapshotJob`'s `metadata.uid`.
+- If the `SnapshotJob` records `status.sourceJobUID`, it must match the Job's
+  `metadata.uid`.
+
+If either check fails, leave the Job untouched. Matching names alone do not
+prove ownership. After both checks pass, delete the source Job and wait for
+its Pods to terminate. Keep the `SnapshotJob` for investigation. A terminally
+failed `SnapshotJob` does not recreate its source Job. Use the following
+command.
 
 ```bash
 kubectl --namespace "$WORKLOAD_NAMESPACE" delete job "$SNAPSHOT_NAME" \
