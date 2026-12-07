@@ -215,22 +215,38 @@ Check `spec.nonTargetArtifacts.onFailure` before deleting an owned source Job:
 These policies cover managed non-target output on the shared PVC. They do
 not delete snapshot images or model-cache files.
 
-For `Cleanup`, let all source containers terminate while retaining their Job
-and Pod records. Then record the failed attempt's UID and check for
-reclamation with these commands. Keep this UID until cleanup is complete.
+After a failed dump with no retry, the agent tries to terminate the target
+process. Non-target writers must also stop before reclamation. A source Job
+has a time limit only when `spec.activeDeadlineSeconds` is set on the
+`SnapshotJob`; the operator supplies no default. See
+[After a Failed Checkpoint, Is the Workload Still Running?](../troubleshooting/checkpoints.md#after-a-failed-checkpoint-is-the-workload-still-running)
+for source Pod events, including `SourcePodTerminationFailed`.
+
+If containers remain running or suspended, ask the node administrator to stop
+the original runtime containers. Use their IDs from the source Pod's
+`status.containerStatuses` and `status.initContainerStatuses`. Keep the Job
+and Pod objects. Confirm all source containers report termination before
+waiting for reclamation. If a Job deadline or another action removes the Pod
+records, use the manual cleanup procedure below after confirming the
+original processes have stopped.
+
+For `Cleanup`, preserve the Job and Pod records while checking reclamation.
+Record the failed attempt's UID and inspect its events with these commands.
+Keep this UID until cleanup is complete.
 
 ```bash
 FAILED_SNAPSHOT_JOB_UID=$(kubectl --namespace "$WORKLOAD_NAMESPACE" \
   get snapshotjob "$SNAPSHOT_NAME" --output jsonpath='{.metadata.uid}')
 kubectl --namespace "$WORKLOAD_NAMESPACE" get events \
-  --field-selector "involvedObject.uid=$FAILED_SNAPSHOT_JOB_UID,reason=NonTargetArtifactsReclaimed"
+  --field-selector "involvedObject.uid=$FAILED_SNAPSHOT_JOB_UID"
 ```
 
 In the paths below, `<failed-uid>` is the recorded `FAILED_SNAPSHOT_JOB_UID`.
 Confirm a `NonTargetArtifactsReclaimed` event for that UID, or verify that
 `non-target-artifacts/<failed-uid>` is absent from the same PVC. No cleanup is
 needed if the attempt wrote no files. An empty event list alone does not
-confirm reclamation. See
+confirm reclamation. A `NonTargetArtifactsRetained` event directs you to the
+manual cleanup procedure below. See
 [Advanced: Non-Target Artifacts](../reference/api.md#advanced-non-target-artifacts)
 for the storage contract.
 
@@ -261,7 +277,9 @@ and files kept under `Retain` remain caller-managed.
 After source Pods terminate, update all three attempt references:
 
 1. Copy the `SnapshotJob` manifest and give its `metadata.name` a new, unique
-   value. Set `SNAPSHOTJOB_MANIFEST` to the edited copy.
+   value. Set `SNAPSHOTJOB_MANIFEST` to the edited copy. Set
+   `spec.activeDeadlineSeconds` to bound initialization, checkpointing, and
+   writer shutdown.
 2. Set and export `SNAPSHOT_NAME` to that exact `metadata.name` value.
 3. In `$RESTORE_MANIFEST`, set
    `spec.template.metadata.annotations["nvidia.com/restore-from"]` to the new

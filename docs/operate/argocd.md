@@ -82,6 +82,12 @@ wave `0` and the restore Deployment in wave `1`. The following commands write
 the recipe files to a new temporary directory.
 The ConfigMap command runs only for recipes with an `app.py`; Triton needs none.
 
+For nodes without the restore proxy, edit the input `$RESTORE_MANIFEST`
+before generating files. Follow
+[Nodes Without the Restore Proxy](../using-snapshot/restore.md#nodes-without-the-restore-proxy).
+Keep the inert command and liveness probe in that input profile. Regeneration
+then preserves those changes for retries and new revisions.
+
 ```bash
 WORKLOAD_DIR=$(mktemp -d /tmp/snapshot-argocd-workload.XXXXXX)
 kubectl annotate --local --filename "$SNAPSHOTJOB_MANIFEST" \
@@ -112,11 +118,8 @@ RWX. Use a storage class that binds without a consumer Pod. This lets wave `-1`
 finish before the workload starts.
 
 The restore reference names the same-namespace `PodSnapshot` created by the
-`SnapshotJob`. For nodes without the restore proxy, edit the generated restore
-manifest as
-[Nodes Without the Restore Proxy](../using-snapshot/restore.md#nodes-without-the-restore-proxy)
-describes. Configure injected non-target containers to finish with the source
-workload. Set the serving Service selector to `app: <restored-name>`.
+`SnapshotJob`. Configure injected non-target containers to finish with the
+source workload. Set the serving Service selector to `app: <restored-name>`.
 Replace `<restored-name>` with the value of `RESTORED_NAME`.
 This routes requests to restore Pods.
 
