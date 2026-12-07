@@ -248,7 +248,7 @@ const (
 	restoreSafetyRequeueInterval       = 30 * time.Second
 	// restoreStoreWaitTimeout is how long a restore in progress is retried
 	// while its store cannot be used.
-	restoreStoreWaitTimeout = time.Minute
+	restoreStoreWaitTimeout = 5 * time.Minute
 
 	// snapshotContentResyncInterval re-drives every PodSnapshotContent work order so a
 	// not-yet-Ready source pod is re-checked for quiesce without a busy loop.

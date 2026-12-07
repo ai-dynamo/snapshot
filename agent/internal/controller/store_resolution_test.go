@@ -156,7 +156,7 @@ func TestStoreUnavailableFailsRestoreInProgressAfterTheWait(t *testing.T) {
 	condition := restoredPodCondition(pod)
 	require.NotNil(t, condition)
 	assert.Equal(t, podcontract.RestoreReasonStoreUnavailable, condition.Reason)
-	assert.Contains(t, condition.Message, `SnapshotStore "gold" does not exist for 1m0s`)
+	assert.Contains(t, condition.Message, `SnapshotStore "gold" does not exist for 5m0s`)
 	assert.True(t, isRestoreTerminal(pod))
 }
 

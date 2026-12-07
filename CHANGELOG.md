@@ -82,7 +82,7 @@ commit-level history for each release is on its
   checkpoint or a restore. When it cannot use the store, the operation fails
   with reason `StoreUnavailable` before any I/O. A restore that finds a usable
   copy in the node cache does not need the store. A restore that is already in
-  progress waits one minute before it fails with `StoreUnavailable`. Content
+  progress waits five minutes before it fails with `StoreUnavailable`. Content
   without a store binding is not affected. See
   [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
 
@@ -122,7 +122,7 @@ commit-level history for each release is on its
   [Keep Snapshots with Retain](docs/operate/configure-storage.md#keep-snapshots-with-retain).
 
 - The node agent retries a checkpoint whose store is unavailable, with the
-  retries of its `PodSnapshot`. A restore in progress waits one minute, then
+  retries of its `PodSnapshot`. A restore in progress waits five minutes, then
   fails with `StoreUnavailable`. The agent reads the Secret and the CA bundle of
   an S3 store from the Snapshot namespace and sends them to PageBroker with each
   request, so several S3 stores can differ in endpoint, region and credentials.
