@@ -31,6 +31,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	clocktesting "k8s.io/utils/clock/testing"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -394,6 +395,24 @@ func assertNoContainerRecorded(t *testing.T, w *NodeController, pod *corev1.Pod)
 	record, handled := w.restoreRecord(pod)
 	assert.True(t, handled)
 	assert.Empty(t, record)
+}
+
+// startContainerAgain makes the API server show pod's main container
+// running as containerID, as kubelet does when the container starts again.
+func startContainerAgain(t *testing.T, w *NodeController, pod *corev1.Pod, containerID string) *corev1.Pod {
+	t.Helper()
+	live := livePod(t, w, pod)
+	live.Status.ContainerStatuses = []corev1.ContainerStatus{runningContainerStatus("main", containerID)}
+	live, err := w.clientset.CoreV1().Pods(live.Namespace).UpdateStatus(context.Background(), live, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	return live
+}
+
+func livePod(t *testing.T, w *NodeController, pod *corev1.Pod) *corev1.Pod {
+	t.Helper()
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	return live
 }
 
 func readySnapshotObjects() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent) {
@@ -1400,6 +1419,63 @@ func TestTerminalRestorePodKeepsItsRecordAfterAnAgentRestart(t *testing.T) {
 			assert.Equal(t, test.want, record)
 		})
 	}
+}
+
+func TestEndedRestoreAfterAnAgentRestart(t *testing.T) {
+	tests := []struct {
+		name         string
+		recorded     *string
+		wantRepeated bool
+	}{
+		{name: "recorded container started again", recorded: ptr.To("main=first"), wantRepeated: true},
+		{name: "early end", recorded: ptr.To("")},
+		{name: "restored by an older agent"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pod := endedRestorePod("", "second")
+			delete(pod.Annotations, podcontract.RestoreContainerIDsAnnotation)
+			if test.recorded != nil {
+				pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = *test.recorded
+			}
+			w := makeTestController(t, pod)
+
+			processQueuedRestorePod(t, w, pod)
+
+			clientset := w.clientset.(*fake.Clientset)
+			assert.Equal(t, test.wantRepeated, sawEventReason(clientset, restoreRepeatedReason))
+			assert.Equal(t, !test.wantRepeated, sawEventReason(clientset, restoreAlreadyCompletedReason))
+		})
+	}
+}
+
+func TestRestoreAgainWhenTheContainerStartsAgain(t *testing.T) {
+	w, pod := succeedingRestore(t)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	restoreCalls := 0
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		restoreCalls++
+		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+	}
+	processQueuedRestorePod(t, w, pod)
+	require.Equal(t, 1, restoreCalls)
+
+	live := startContainerAgain(t, w, pod, "second")
+	processQueuedRestorePod(t, w, live)
+	assert.Equal(t, 1, restoreCalls, "setting the restore back in progress must not restore")
+	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+	assert.False(t, w.restoreHandled(live))
+
+	live = livePod(t, w, pod)
+	require.Equal(t, podcontract.RestoreReasonInProgress, restoredPodCondition(live).Reason)
+	processQueuedRestorePod(t, w, live)
+	assert.Equal(t, 2, restoreCalls)
+	live = livePod(t, w, pod)
+	assert.Equal(t, podcontract.RestoreReasonSucceeded, restoredPodCondition(live).Reason)
+	assert.Equal(t, "main=second", live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+	record, _ := w.restoreRecord(live)
+	assert.Equal(t, map[string]string{"main": "second"}, record)
 }
 
 func TestProcessRestoreQueueItemIgnoresFailedRestoreDuringPreflight(t *testing.T) {
