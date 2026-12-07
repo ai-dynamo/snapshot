@@ -546,16 +546,23 @@ func TestSweepDeletesNothingWhenTheClusterIDIsUnknown(t *testing.T) {
 }
 
 func TestContentBoundToAStoreThatNoStoreHasIsInactiveEvenWithAConfiguredStore(t *testing.T) {
-	content := storeContent("content", "uid-1", "", "id-gone", snapshotv1alpha1.ReclaimPolicyDelete)
-	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
-		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/uid-1/containers/main"}},
+	// The configured store can have another ID than the content, or the same one: no store serves the
+	// content in either case, and the content never falls back to the configured store.
+	for _, configuredStoreID := range []string{"", "id-other", "id-gone"} {
+		t.Run("configured store ID "+configuredStoreID, func(t *testing.T) {
+			content := storeContent("content", "uid-1", "", "id-gone", snapshotv1alpha1.ReclaimPolicyDelete)
+			content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
+				Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/uid-1/containers/main"}},
+			}
+			q, _ := storeQueue(t, pvcStores{}, content)
+			q.config.StoreID = configuredStoreID
+
+			err := q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1"))
+
+			require.ErrorIs(t, err, errStoreInactive)
+			assert.Contains(t, finalizers(t, q, "content"), PodSnapshotContentArtifactCleanupFinalizer)
+		})
 	}
-	q, _ := storeQueue(t, pvcStores{}, content)
-
-	err := q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1"))
-
-	require.ErrorIs(t, err, errStoreInactive)
-	assert.Contains(t, finalizers(t, q, "content"), PodSnapshotContentArtifactCleanupFinalizer)
 }
 
 func TestSweepTargetsAreTheStoresAloneWhenTheConfiguredBackendHasNoImplementation(t *testing.T) {
