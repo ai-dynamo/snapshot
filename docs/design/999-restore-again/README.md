@@ -209,7 +209,7 @@ func (w *NodeController) startedAgain(ctx context.Context, pod *corev1.Pod) []st
 
 ### Restoring the container again
 
-The agent will restore the containers that started again with the controller run that follows an agent restart. That run restores a destination with no result, and only repeats the `lifecycle.postRestore` action of one with `restore-complete`. A sibling whose restored process still runs keeps it. A sibling that cold started also keeps its process, with no action.
+The agent will restore the containers that started again with the controller run that follows an agent restart. That run restores a destination with no result, and only repeats the `lifecycle.postRestore` action of one with `restore-complete`. A sibling whose restored process still runs keeps it.
 
 - **Set the restore back in progress.** The controller will set `nvidia.com/Restored` to `RestoreInProgress`, with a `RestoreRepeated` event naming each container that started again. It will also clear its in-memory mark that the Pod's restore was handled ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1488-L1496)).
 - **Read the Pod from the API server.** Until the cached Pod shows the restore in progress, it still shows the ended restore. The controller will then read the Pod from the API server, so it does not set the restore back in progress twice.
