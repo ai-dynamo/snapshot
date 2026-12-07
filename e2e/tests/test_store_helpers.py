@@ -355,3 +355,25 @@ def test_read_file_returns_a_json_file_as_written(monkeypatch) -> None:
     )
 
     assert stores.read_file(CONFIG, "node", "/x/.origin") == text
+
+
+def test_workload_nodes_keep_only_the_nodes_that_the_selector_admits(monkeypatch) -> None:
+    class Node:
+        def __init__(self, name: str) -> None:
+            self.metadata = type("Meta", (), {"name": name})()
+
+    asked: list[str | None] = []
+
+    class Core:
+        def list_node(self, label_selector=None):
+            asked.append(label_selector)
+            return type("Nodes", (), {"items": [Node("gpu-a"), Node("gpu-c")]})()
+
+    monkeypatch.setattr(stores.client, "CoreV1Api", Core)
+    monkeypatch.setattr(stores, "agent_nodes", lambda config: ["gpu-a", "gpu-b", "gpu-c"])
+    monkeypatch.setattr(
+        stores.workloads, "workload_scheduling", lambda: {"nodeSelector": {"x": "true"}}
+    )
+
+    assert stores.workload_nodes(CONFIG) == ["gpu-a", "gpu-c"]
+    assert asked == ["x=true"]

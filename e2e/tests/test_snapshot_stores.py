@@ -234,7 +234,7 @@ def restore(config: k8s.E2EConfig, saved: Checkpoint, *, node: str | None = None
 
 
 def another_node(config: k8s.E2EConfig, node: str) -> str:
-    others = [name for name in stores.agent_nodes(config) if name != node]
+    others = [name for name in stores.workload_nodes(config) if name != node]
     return others[0] if others else node
 
 

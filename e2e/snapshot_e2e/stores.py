@@ -16,6 +16,7 @@ from kubernetes.client import ApiException
 
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle
+from snapshot_e2e import workloads
 from snapshot_e2e.infra import setup
 
 
@@ -319,6 +320,21 @@ def hold_path(
 def agent_nodes(config: k8s.E2EConfig) -> list[str]:
     pods = k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
     return sorted({pod.spec.node_name for pod in pods if pod.spec.node_name})
+
+
+def workload_nodes(config: k8s.E2EConfig) -> list[str]:
+    """The agent nodes that a workload pod can run on.
+
+    A workload pod carries the node selector of `workload_scheduling`, so a node that the selector
+    excludes cannot take a restore pod, even when an agent runs on it.
+    """
+    selector = workloads.workload_scheduling().get("nodeSelector", {})
+    label_selector = ",".join(f"{key}={value}" for key, value in selector.items()) or None
+    allowed = {
+        node.metadata.name
+        for node in client.CoreV1Api().list_node(label_selector=label_selector).items
+    }
+    return [name for name in agent_nodes(config) if name in allowed]
 
 
 def helm_set_values_command(
