@@ -81,9 +81,6 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["podgrouprestores/status"]
     verbs: ["patch"]
-  - apiGroups: ["nvidia.com"]
-    resources: ["podgrouprestores/finalizers"]
-    verbs: ["update"]
   # The operator claims a restore Pod with one patch conditional on the
   # Pod's resourceVersion. The patch writes only nvidia.com/restore-group-uid.
   - apiGroups: [""]

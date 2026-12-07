@@ -31,7 +31,6 @@ import (
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/status,verbs=patch
-// +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshotcontents;podsnapshotcontents,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
@@ -265,21 +264,19 @@ func (r *PodGroupRestoreReconciler) claimPods(
 func (r *PodGroupRestoreReconciler) recordStatus(
 	ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, desired snapshotv1alpha1.PodGroupRestoreStatus,
 ) (wrote bool, err error) {
+	setPodGroupObservedGeneration(desired.Conditions, restore.Generation)
 	if apiequality.Semantic.DeepEqual(restore.Status, desired) {
 		return false, nil
 	}
 	original := restore.DeepCopy()
 	restore.Status = desired
-	err = patchPodGroupStatus(ctx, r.Client, r.Recorder, original, restore, original.Status.Conditions, desired.Conditions)
+	err = patchPodGroupStatus(ctx, r.Status(), r.Recorder, original, restore, original.Status.Conditions, desired.Conditions)
 	return err == nil, err
 }
 
 // SetupWithManager watches each attempt, the Pods it records, claims or matches,
 // and the snapshot whose readiness or deletion affects formation.
 func (r *PodGroupRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if err := validatePodGroupAgents(r.AgentNamespace, r.AgentSelector); err != nil {
-		return err
-	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupRestore{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)).

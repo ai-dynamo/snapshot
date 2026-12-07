@@ -98,7 +98,7 @@ func pgGroupContent(group *snapshotv1alpha1.PodGroupSnapshot) *snapshotv1alpha1.
 }
 
 func pgMemberSnapshot(group *snapshotv1alpha1.PodGroupSnapshot, rank int) *snapshotv1alpha1.PodSnapshot {
-	return buildMemberPodSnapshot(group, rank, pgGroupContent(group), group.Spec.Members[rank].Source.PodRef.UID)
+	return renderMemberPodSnapshot(group, rank, pgGroupContent(group), group.Spec.Members[rank].Source.PodRef.UID)
 }
 
 func pgBoundGroup(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
@@ -2534,5 +2534,38 @@ func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testin
 			assert.Len(t, listMemberPodSnapshots(t, r), tc.wantMembers)
 			assert.Equal(t, tc.wantReads, reads, "one confirmation before each batch of creates")
 		})
+	}
+}
+
+// TestPodGroupSnapshotReconciler_KeepsPinnedOrphan observes an existing
+// child after orphan deletion removes its owner reference.
+func TestPodGroupSnapshotReconciler_KeepsPinnedOrphan(t *testing.T) {
+	t.Log("Bind a member and orphan its PodSnapshot while the group is deleting")
+	group := pgGroup("a", "b")
+	bound := pgBoundGroup(group)
+	child := pgMemberSnapshot(group, 0)
+	child.UID = "child-a"
+	child.OwnerReferences = nil
+	group.Generation = 1
+	group.DeletionTimestamp = ptr.To(metav1.Now())
+	group.Status.Members[0].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: child.Name, UID: child.UID}
+	group.Status.Members[0].Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
+	child.Status.Conditions = []metav1.Condition{pgFailed("AgentFailure")}
+	other := pgMemberSnapshot(group, 1)
+	other.UID = "child-b"
+	group.Status.Members[1].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: other.Name, UID: other.UID}
+	group.Status.Members[1].Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
+	r, _ := makePodGroupReconciler(t, append(bound, child, other)...)
+
+	t.Log("Record the orphan's failure and hold the group while the other member finishes")
+	reconcileGroup(t, r)
+	got := getGroup(t, r)
+	require.Len(t, got.Status.Members, 2)
+	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[0].Phase)
+	assert.Equal(t, "AgentFailure", got.Status.Members[0].Reason)
+	assert.Equal(t, group.Status.Members[0].PodSnapshot, got.Status.Members[0].PodSnapshot)
+	assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
+	for _, condition := range got.Status.Conditions {
+		assert.Equal(t, group.Generation, condition.ObservedGeneration, condition.Type)
 	}
 }

@@ -5,7 +5,6 @@ package controller
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -43,13 +42,13 @@ const (
 // addPodGroupFinalizer adds the in-use finalizer to a group when absent,
 // reporting added=true when it updated the group; the resulting watch event
 // reconciles it again.
-func addPodGroupFinalizer(ctx context.Context, c client.Client, group client.Object) (bool, error) {
+func addPodGroupFinalizer(ctx context.Context, writer client.Writer, group client.Object) (bool, error) {
 	if controllerutil.ContainsFinalizer(group, snapshotv1alpha1.PodGroupInUseFinalizer) {
 		return false, nil
 	}
 	original := group.DeepCopyObject().(client.Object)
 	controllerutil.AddFinalizer(group, snapshotv1alpha1.PodGroupInUseFinalizer)
-	if err := c.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := writer.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("add finalizer %s: %w", snapshotv1alpha1.PodGroupInUseFinalizer, err)
 	}
 	return true, nil
@@ -57,10 +56,10 @@ func addPodGroupFinalizer(ctx context.Context, c client.Client, group client.Obj
 
 // removePodGroupFinalizer removes the in-use finalizer from a group being
 // deleted, once its kind's rules release it.
-func removePodGroupFinalizer(ctx context.Context, c client.Client, group client.Object) error {
+func removePodGroupFinalizer(ctx context.Context, writer client.Writer, group client.Object) error {
 	original := group.DeepCopyObject().(client.Object)
 	controllerutil.RemoveFinalizer(group, snapshotv1alpha1.PodGroupInUseFinalizer)
-	if err := c.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := writer.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("remove finalizer %s: %w", snapshotv1alpha1.PodGroupInUseFinalizer, err)
 	}
 	return nil
@@ -74,12 +73,12 @@ func removePodGroupFinalizer(ctx context.Context, c client.Client, group client.
 // group holds the patched object.
 func patchPodGroupStatus(
 	ctx context.Context,
-	c client.Client,
+	writer client.SubResourceWriter,
 	recorder record.EventRecorder,
 	original, group client.Object,
 	previous, next []metav1.Condition,
 ) error {
-	if err := c.Status().Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
+	if err := writer.Patch(ctx, group, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("patch the status of %q: %w", group.GetName(), err)
 	}
 	for _, e := range podGroupTransitions(previous, next) {
@@ -163,13 +162,12 @@ func podGroupsWaitingForAgents(ctx context.Context, reader client.Reader, list c
 	return requests
 }
 
-// validatePodGroupAgents refuses a reconciler set up without the node agent
-// Pods that admission checks.
-func validatePodGroupAgents(namespace string, selector labels.Selector) error {
-	if namespace == "" || selector == nil || selector.Empty() {
-		return errors.New("pod group reconcilers require the agent namespace and a non-empty agent selector")
+// setPodGroupObservedGeneration associates derived conditions with the spec
+// generation used to compute them. All three pod-group specs are immutable.
+func setPodGroupObservedGeneration(conditions []metav1.Condition, generation int64) {
+	for i := range conditions {
+		conditions[i].ObservedGeneration = generation
 	}
-	return nil
 }
 
 // waitForPodGroupAgents returns admission's AgentNotReady wait, naming in node

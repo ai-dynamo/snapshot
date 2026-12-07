@@ -182,7 +182,7 @@ tests:
             resources: ["podgroupsnapshotcontents/status"]
             verbs: ["patch"]
 
-  - it: grants the operator access to PodGroupRestores, their status and finalizers
+  - it: grants the operator access to PodGroupRestores and their status
     template: templates/operator-rbac.yaml
     documentSelector:
       path: kind
@@ -202,12 +202,9 @@ tests:
             apiGroups: ["nvidia.com"]
             resources: ["podgrouprestores/status"]
             verbs: ["patch"]
-      - contains:
-          path: rules
-          content:
-            apiGroups: ["nvidia.com"]
-            resources: ["podgrouprestores/finalizers"]
-            verbs: ["update"]
+      - notMatchRegex:
+          path: rules[*].resources[*]
+          pattern: "^podgrouprestores/finalizers$"
 
   - it: grants the operator patch on Pods, to claim restore targets, and no update
     template: templates/operator-rbac.yaml

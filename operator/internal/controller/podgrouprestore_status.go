@@ -99,6 +99,8 @@ var podGroupRestoreKind = podGroupKind{
 	admittingMessage:       "every member is pinned to its restore Pod; waiting for the agents to pass their admitted barrier",
 }
 
+const podGroupReasonReleased = "Released"
+
 // derivePodGroupRestoreStatus applies the shared attempt rules to the fixed
 // members. Admission writes their runtime pins together in one status update.
 func derivePodGroupRestoreStatus(
@@ -138,7 +140,7 @@ func derivePodGroupRestoreStatus(
 	attempt.updateConditions(&next.Conditions, now)
 	if attempt.outcomes.allDone && !meta.IsStatusConditionTrue(next.Conditions, snapshotv1alpha1.PodGroupConditionFailed) {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionTrue,
-			podGroupCause{string(snapshotv1alpha1.RestorePhaseReleased),
+			podGroupCause{podGroupReasonReleased,
 				fmt.Sprintf("all %d members are released", len(next.Members))}, now)
 	}
 	return *next

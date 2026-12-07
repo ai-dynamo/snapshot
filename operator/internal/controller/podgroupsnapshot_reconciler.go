@@ -111,7 +111,7 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, group.Status, admission, now)
 
 	if admission.state == podGroupAdmissionPassed {
-		record, err := r.ensureGroupContent(ctx, group, observed.groupContent)
+		record, err := r.reconcileGroupContent(ctx, group, observed.groupContent)
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -121,6 +121,10 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		observed.groupContent = record
 		desired = bindPodGroupSnapshotContent(desired, record, sources)
 		contentStatus = derivePodGroupSnapshotContentStatus(observed, desired, now)
+	}
+	setPodGroupObservedGeneration(desired.Conditions, group.Generation)
+	if contentStatus != nil {
+		setPodGroupObservedGeneration(contentStatus.Conditions, observed.groupContent.Generation)
 	}
 	if !apiequality.Semantic.DeepEqual(group.Status, desired) ||
 		(contentStatus != nil && !apiequality.Semantic.DeepEqual(observed.groupContent.Status, *contentStatus)) {
@@ -366,7 +370,7 @@ func resolveCheckpointMemberSnapshot(
 		snap = nil
 	case err != nil:
 		return observed, fmt.Errorf("get PodSnapshot %q of member %q: %w", key.Name, member.ID, err)
-	case matchesPodSnapshotPin(previousPin, snap) && metav1.IsControlledBy(snap, group):
+	case matchesPodSnapshotPin(previousPin, snap):
 		observed.podSnapshot = snap
 	case previousPin == nil && isMemberPodSnapshot(group, rank, record, sourcePod, snap):
 		observed.podSnapshot = snap
@@ -497,7 +501,7 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshot(
 	if sourcePod == nil {
 		return fmt.Errorf("member %q has no recorded source Pod", group.Spec.Members[rank].ID)
 	}
-	desired := buildMemberPodSnapshot(group, rank, record, sourcePod.UID)
+	desired := renderMemberPodSnapshot(group, rank, record, sourcePod.UID)
 	if err := r.Create(ctx, desired); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create PodSnapshot %q: %w", desired.Name, err)
 	}
@@ -511,10 +515,10 @@ func podGroupMemberPodSnapshotName(group *snapshotv1alpha1.PodGroupSnapshot, mem
 	return group.Name + "." + member.ID
 }
 
-// buildMemberPodSnapshot builds the PodSnapshot of the member at rank. It
+// renderMemberPodSnapshot builds the PodSnapshot of the member at rank. It
 // sets the group's metadata and the member's container settings. The
 // controller sets the name, owner reference, membership, and source.
-func buildMemberPodSnapshot(
+func renderMemberPodSnapshot(
 	group *snapshotv1alpha1.PodGroupSnapshot, rank int, record *snapshotv1alpha1.PodGroupSnapshotContent, uid types.UID,
 ) *snapshotv1alpha1.PodSnapshot {
 	member := &group.Spec.Members[rank]
@@ -629,8 +633,8 @@ func readGroupContent(
 	return record, err
 }
 
-// ensureGroupContent adopts an observed record or creates one at its free name.
-func (r *PodGroupSnapshotReconciler) ensureGroupContent(
+// reconcileGroupContent adopts an observed record or creates one at its free name.
+func (r *PodGroupSnapshotReconciler) reconcileGroupContent(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, existing *snapshotv1alpha1.PodGroupSnapshotContent,
 ) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
 	if existing != nil {
@@ -720,7 +724,7 @@ func (r *PodGroupSnapshotReconciler) recordStatus(ctx context.Context, group *sn
 	}
 	original := group.DeepCopy()
 	group.Status = desired
-	return patchPodGroupStatus(ctx, r.Client, r.Recorder, original, group, original.Status.Conditions, desired.Conditions)
+	return patchPodGroupStatus(ctx, r.Status(), r.Recorder, original, group, original.Status.Conditions, desired.Conditions)
 }
 
 const podGroupBoundContentField = "status.boundGroupContentRef.name"
@@ -739,9 +743,6 @@ func podGroupBoundContentIndex(obj client.Object) []string {
 func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.NonCacheReadClient == nil {
 		return errors.New("pod group snapshot reconciler requires a non-cache read client")
-	}
-	if err := validatePodGroupAgents(r.AgentNamespace, r.AgentSelector); err != nil {
-		return err
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupSnapshot{}).
@@ -784,10 +785,7 @@ func podGroupRestoreHoldEvents() predicate.Predicate {
 // podGroupRestoreToPodGroupSnapshot wakes the referenced snapshot when a
 // restore changes, so deletion can resume after its last restore finishes.
 func podGroupRestoreToPodGroupSnapshot(_ context.Context, obj client.Object) []reconcile.Request {
-	restore, ok := obj.(*snapshotv1alpha1.PodGroupRestore)
-	if !ok {
-		return nil
-	}
+	restore := obj.(*snapshotv1alpha1.PodGroupRestore)
 	return []reconcile.Request{{NamespacedName: client.ObjectKey{
 		Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name,
 	}}}
