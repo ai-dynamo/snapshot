@@ -564,7 +564,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		w.handledRestores.Delete(string(pod.UID))
 	} else if handled := w.restoreHandled(pod); handled || isRestoreTerminal(pod) {
 		switch {
-		case len(w.startedAgain(pod)) > 0:
+		case len(w.restartedDestinations(pod)) > 0:
 			requeue = w.setRestoreInProgress(ctx, pod) != nil
 		case handled:
 			requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
