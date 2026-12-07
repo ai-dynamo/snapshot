@@ -79,11 +79,12 @@ mirrored automatically; any other needs a maintainer's `/ok to test <sha>`.
 
 On each mirror push the workflow first checks whether the pull request touches
 the images, chart, CRDs, harness, or these workflows, comparing against where it
-branched from `main`. If it does, the CPU suite runs while the operator, agent,
-and pagebroker images are built from the mirrored commit and pushed to GHCR as
-`v0.0.0-pull-request-<number>-g<sha8>`. The GPU suite in `e2e.yaml` and the
-framework suites in `e2e-frameworks.yaml` run only once both succeed, and
-install those images rather than main's. They install them under a tag that
+branched from `main`. If it does, the operator, agent, and pagebroker images
+are built from the mirrored commit and pushed to GHCR as
+`v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
+rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
+`e2e-frameworks.yaml` run only once the CPU suite succeeds, and install the
+same images. The suites install them under a tag that
 the `Verify candidate images` job adds for each run attempt,
 `v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
 new images under the per-commit tag, and a node that resolved that tag in an
@@ -99,9 +100,11 @@ pull request images seven days after they are pushed.
 
 ### CPU Mode (k3d)
 
-`e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart and running `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candidate agent and PageBroker images from GHCR, and the installer checks their digests. The CPU tests need an operator with the test hooks, which the candidate operator does not have. The `Build operator image with test hooks` job of `e2e-pr.yaml` builds it from the start of the run and passes it as a workflow artifact. The CPU job imports that image into the node. The job that builds the agent image checks the restore bundle against an older userspace.
 
-`hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
+A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
+
+Both kinds of run then execute `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
 explicit mode requires direct setup and exactly one ready, schedulable node.
