@@ -59,14 +59,17 @@ results, and both watch what the other wrote.
 
 ## Resources
 
-All three custom resources are in `nvidia.com/v1alpha1`, and every `spec` is
-immutable after creation.
+The custom resources use the `nvidia.com/v1alpha1` API. Each `spec` is immutable
+after creation.
 
 | Resource | Scope | Created by | Role |
 |---|---|---|---|
 | `PodSnapshot` | Namespaced | Caller | The request and the handle. Names the source pod and the single container to checkpoint; later, the thing a restore points at. |
 | `PodSnapshotContent` | Cluster | Operator | The work order *and* the artifact of record. Pins the source pod UID and its node, and carries the store binding. |
 | `SnapshotJob` | Namespaced | Caller | Runs a pod from a template and checkpoints it once ready, producing a `PodSnapshot`. A self-contained checkpoint job. |
+| `PodGroupSnapshot` | Namespaced | Caller | Requests a coordinated checkpoint of a group of Pods. |
+| `PodGroupSnapshotContent` | Cluster | Operator | Records the member artifacts of a group checkpoint. |
+| `PodGroupRestore` | Namespaced | Operator | Tracks the member Pods, claims, and progress of a group restore attempt. |
 
 `PodSnapshotContent` is cluster-scoped because the artifact outlives the
 namespace that requested it, and because its `nvidia.com/snapshot-node` label is
@@ -75,10 +78,15 @@ binding in `status.boundSnapshotContentName`; both objects share one `Ready` /
 `Failed` condition vocabulary, and the operator mirrors the content's terminal
 result onto the snapshot.
 
-Restore has no resource of its own. A pod requests one with the
-`nvidia.com/restore-from` annotation naming a `PodSnapshot` in its namespace,
-plus the rest of the [Restore Pod Contract](../reference/restore-pod-contract.md). The
-agent reports progress on the `nvidia.com/Restored` pod condition.
+For single-Pod restore, the Pod names a `PodSnapshot` in its namespace with
+`nvidia.com/restore-from`. See the
+[Restore Pod Contract](../reference/restore-pod-contract.md). The agent reports
+progress on the `nvidia.com/Restored` Pod condition.
+
+For group restore, the operator creates a
+[PodGroupRestore](../reference/api.md#podgrouprestore) when the first
+[group restore Pod](../reference/restore-pod-contract.md#group-restore-targets)
+declares an existing `PodGroupSnapshot`.
 
 ## Checkpoint Flow
 

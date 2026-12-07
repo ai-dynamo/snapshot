@@ -153,7 +153,7 @@ Pod groups are alpha. See
 |------------------------------|---------|-------------|
 | `podGroups.enabled`          | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
 | `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
-| `podGroups.formationTimeout` | `30m`   | Time a group restore has to form, from when the operator first sees one of its Pods on a node. A duration in whole seconds, from `1s` to `24h`. |
+| `podGroups.formationTimeout` | `30m`   | Time allowed to form the group after the operator first sees a recorded Pod on a node. A duration in whole seconds, from `1s` to `24h`. |
 
 With `rbac.create: true`, enabling pod groups grants the operator access to
 `PodGroupRestore` objects and permission to patch Pods across namespaces to
