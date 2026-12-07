@@ -20,7 +20,9 @@ To use them in a checkpoint and restore, follow
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
 
-Each resource's `spec` is immutable after creation.
+Each resource's `spec` is immutable after creation, except that of a
+`SnapshotStore`. The location fields and the backend of a store are immutable.
+`reclaimPolicy`, `allowedNamespaces` and the S3 access settings can be edited.
 
 ### PodSnapshot
 

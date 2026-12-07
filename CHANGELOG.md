@@ -90,7 +90,7 @@ commit-level history for each release is on its
   describes a place for snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
   names a store in `snapshotStoreName`; without a name it uses the store named by
   `storage.defaultStoreName`, which the operator creates from the `storage.*`
-  values. Without `operator.bindNewContents`, a request that names no store
+  values when no `SnapshotStore` exists. Without `operator.bindNewContents`, a request that names no store
   creates unbound content, and no store policy applies to it; see
   [Enable Artifact Addressing](docs/operate/configure-storage.md#enable-artifact-addressing).
   A store sets `reclaimPolicy`: `Retain` keeps the data of a snapshot
@@ -136,9 +136,10 @@ commit-level history for each release is on its
   S3 credentials Secret in the operator or in PageBroker. An operator that starts
   with either flag fails with an unknown-flag error, so remove them from
   hand-edited arguments. `storage.s3.credentialsSecretRef` still names the Secret
-  of the default store. `storage.s3.addressing` and
-  `storage.s3.caBundleConfigMapRef` now apply to S3 stores when the default store
-  is a PVC.
+  of the default store. `storage.s3.caBundleConfigMapRef` now applies to S3
+  stores when the default store is a PVC. Set `spec.s3.addressing` on each S3
+  store: `storage.s3.addressing` applies to the default store only, and a store
+  that omits the field uses `virtual`.
 
 - A cluster supports one Snapshot installation. Non-target artifacts are not
   supported when the default store is S3.

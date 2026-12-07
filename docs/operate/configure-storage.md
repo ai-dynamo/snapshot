@@ -181,9 +181,10 @@ including the key prefix and the credentials key.
 
 PageBroker, the node agent container that reads and writes the snapshot store,
 uses these settings to connect to the buckets and tune transfers.
-`storage.s3.addressing` and `storage.s3.caBundleConfigMapRef` apply to every S3
-store, also when the default store is a PVC. The other settings apply only to
-`storage.type: s3`.
+`storage.s3.caBundleConfigMapRef` applies to every S3 store, also when the
+default store is a PVC. `storage.s3.addressing` applies to the default store
+only; set `spec.s3.addressing` on every other S3 store. The other settings apply
+only to `storage.type: s3`.
 
 | Value | Effect | Default |
 |-------|--------|---------|
@@ -915,16 +916,12 @@ too, for cleanup. The chart does not mount the Secret in any container. The
 operator keeps the agent's Role limited to the Secrets and ConfigMaps that stores
 name. Every agent can read the credentials of every store.
 
-`storage.s3.addressing` and `storage.s3.caBundleConfigMapRef` set the addressing
-mode and the CA bundle that PageBroker uses to restore from S3. They apply when
-the default store is a PVC too. The operator copies the addressing mode to the
-default store only. Every other S3 store must set `spec.s3.addressing` to the
-same mode as PageBroker. A store that omits it gets `virtual`, and a restore
-from it fails with `S3 store addressing differs from the PageBroker restore
-settings` when PageBroker uses `path`. The access check of the store does not
-compare the mode, so the store can be `Ready` and still fail a restore. Two S3
-stores can differ in endpoint, region and credentials. A store whose CA bundle
-differs from the one of PageBroker is `RestoreSettingsMismatch`.
+`storage.s3.caBundleConfigMapRef` sets the CA bundle that PageBroker starts with.
+It applies when the default store is a PVC too. A store whose CA bundle differs
+from it is `RestoreSettingsMismatch`. Each S3 store sets its own addressing mode
+in `spec.s3.addressing`, and a store that omits it uses `virtual`. The operator
+copies `storage.s3.addressing` to the default store only. Two S3 stores can
+differ in endpoint, region, addressing mode and credentials.
 
 ### Keep Snapshots with Retain
 
@@ -995,8 +992,11 @@ rules, the stores fail after the upgrade. Create them yourself:
   `get` on the namespace `kube-system`.
 - **Agent, in the Snapshot namespace:** a Role named
   `<release>-agent-snapshot-stores`, bound to the service account of the agent.
-  Create it with no rules. The operator adds `get` on the Secrets and
-  ConfigMaps that stores name, and removes a rule when no store names an object.
+  With `rbac.create: false` the chart does not pass the name of this Role to the
+  operator, so the operator does not change it. Add a rule with `get` on each
+  Secret and ConfigMap that a store names, with `resourceNames`, and change the
+  rules when the stores change. Without a rule, the agent gets `Forbidden`, and
+  a checkpoint or restore fails with `StoreUnavailable`.
 
 ### One Installation per Cluster
 

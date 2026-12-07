@@ -134,8 +134,8 @@ Whether the workload is still running after any of these: see
 
 The content is bound to a `SnapshotStore`, and the agent on the source Pod's
 node cannot use that store. The agent stops the attempt before it writes
-anything, and tries again until the retries of the `PodSnapshot` are used. The
-causes and fixes are the ones of a restore: see
+anything, and tries again until the retries of the `PodSnapshot` are used or the
+checkpoint deadline passes. The causes and fixes are the ones of a restore: see
 [A Restore Fails with `StoreUnavailable`](restores.md#a-restore-fails-with-storeunavailable).
 When the retries are used, the checkpoint fails with `RetriesExhausted`; see
 [A Checkpoint Fails with `RetriesExhausted`](#a-checkpoint-fails-with-retriesexhausted).
@@ -161,8 +161,8 @@ A content that records no artifact does not wait for a store that no
 because its claim is not mounted, still blocks the deletion. A sweep removes
 the directory of such a content. Sweeps run every `operator.artifactCleanup.scanInterval`, which is
 10 minutes by default, and each sweep removes a limited number of directories.
-The removal needs an accessible store and a `.origin` file that names this
-cluster, so it can take several sweeps. See
+The removal needs an accessible store, a `.origin` file that names this
+cluster, and no `.retained` file, so it can take several sweeps. See
 [Keep Snapshots with Retain](../operate/configure-storage.md#keep-snapshots-with-retain).
 
 ## After a Failed Checkpoint, Is the Workload Still Running?
