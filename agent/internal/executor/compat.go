@@ -74,7 +74,7 @@ func refuseUserNamespaceRestore(spec *specs.Spec) error {
 	}
 	return compat.NewIncompatibleError(compat.GateInspect, []compat.Mismatch{{
 		Check:  compat.CheckUserNamespace,
-		Source: "node user namespace",
+		Source: "any user namespace",
 		Target: "own user namespace",
 	}})
 }

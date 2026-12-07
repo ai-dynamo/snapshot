@@ -144,7 +144,7 @@ func TestRefuseUnlabeledRestore(t *testing.T) {
 }
 
 func TestRefuseUserNamespaceRestore(t *testing.T) {
-	const want = "restore refused as incompatible: user-namespace: source node user namespace, target own user namespace"
+	const want = "restore refused as incompatible: user-namespace: source any user namespace, target own user namespace"
 	tests := []struct {
 		name  string
 		linux *specs.Linux
