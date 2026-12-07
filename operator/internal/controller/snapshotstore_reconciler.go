@@ -47,6 +47,9 @@ const (
 	defaultStoreCheckTimeout  = 2 * time.Minute
 	storeRetryBase            = 10 * time.Second
 	storeRetryMax             = 5 * time.Minute
+	// agentRoleRetryInterval is the wait after a failed Role update on a store
+	// that is Ready.
+	agentRoleRetryInterval = 30 * time.Second
 	// storeTerminatingRecheck is a backstop; a deleted content wakes the
 	// store at once.
 	storeTerminatingRecheck = 5 * time.Minute
@@ -188,7 +191,13 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		"a test object was written, read, listed and deleted in the store"); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: r.checkInterval()}, nil
+	// A failed Role update can leave a grant that no store needs, so the next
+	// refresh does not wait for a full check interval.
+	requeue := r.checkInterval()
+	if roleErr != nil {
+		requeue = min(requeue, agentRoleRetryInterval)
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 func (r *SnapshotStoreReconciler) reconciled(name string) bool {

@@ -116,6 +116,17 @@ func TestStoresThatNameNoSecretOrConfigMapStayReadyWhenTheAgentRulesCannotBeWrit
 	}
 }
 
+func TestAReadyStoreWithNoGrantRetriesAFailedRoleUpdateSoon(t *testing.T) {
+	f := newStoreFixture(t, s3Referencing("identity", "", "")) // the Role does not exist
+	withAgentAccess(f)
+
+	result, err := f.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "identity"}})
+
+	require.NoError(t, err)
+	assert.Equal(t, metav1.ConditionTrue, f.ready(t, "identity").Status)
+	assert.Equal(t, agentRoleRetryInterval, result.RequeueAfter, "the Role is refreshed before the next full check")
+}
+
 func TestAPersistentRoleFailureBacksOffTheStoreCheck(t *testing.T) {
 	f := newStoreFixture(t, s3Referencing("gold", "creds", ""), credentialsSecret("creds"))
 	withAgentAccess(f) // the Role does not exist
