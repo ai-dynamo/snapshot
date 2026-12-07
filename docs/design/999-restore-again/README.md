@@ -35,7 +35,9 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Summary
 
-Each destination container's sentinel files will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts without them. The agent will restore the destination container each time it starts again, whatever the result of its last restore.
+Each destination container's sentinel files will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts without them.
+
+The agent will restore the destination container each time it starts again, whatever the result of its last restore.
 
 Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
 
