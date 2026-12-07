@@ -472,41 +472,6 @@ func hasValidControlEnv(container *corev1.Container, name string) (bool, error) 
 	return found, nil
 }
 
-// legacyRestoreCompletePath is where agents before v0.4.0 wrote
-// RestoreCompleteFile, on the control volume.
-const legacyRestoreCompletePath = SnapshotControlMountPath + "/" + RestoreCompleteFile
-
-// validateNoLegacyRestoreProbe refuses a probe that reads
-// legacyRestoreCompletePath. Nothing writes it any more, so the restore fails
-// here with a reason instead of the container failing its probe. Remove it in
-// v0.5.0, a release after the path moved.
-func validateNoLegacyRestoreProbe(container *corev1.Container) error {
-	probes := []struct {
-		kind  string
-		probe *corev1.Probe
-	}{
-		{"startup", container.StartupProbe},
-		{"readiness", container.ReadinessProbe},
-		{"liveness", container.LivenessProbe},
-	}
-	for _, p := range probes {
-		if p.probe == nil || p.probe.Exec == nil {
-			continue
-		}
-		for _, arg := range p.probe.Exec.Command {
-			if strings.Contains(arg, legacyRestoreCompletePath) {
-				return fmt.Errorf(
-					"container %q has a %s probe that reads %s, which Snapshot no longer writes; "+
-						"rebuild the restore Pod to read %s",
-					container.Name, p.kind, legacyRestoreCompletePath,
-					path.Join(RestoreSentinelDirPath, RestoreCompleteFile),
-				)
-			}
-		}
-	}
-	return nil
-}
-
 func ensureRestoreStartupProbe(container *corev1.Container, failureThreshold int32) {
 	container.StartupProbe = canonicalRestoreStartupProbe(failureThreshold)
 }
