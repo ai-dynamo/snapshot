@@ -162,9 +162,9 @@ ModelStreamerRestore::StreamerEntry::TryAddFile(const CheckpointFile& file, cons
     if (allocation_error != 0)
       throw std::system_error(allocation_error, std::generic_category(), "allocate restore staging file");
   }
-  // Without the reservation, native reader threads allocate pages as they write. The
-  // staging budget still bounds the checkpoint, so a staging volume sized to that budget
-  // cannot run out of space.
+  // Without the reservation, native reader threads allocate pages as they write, and a
+  // write past the volume's capacity raises SIGBUS instead of ENOSPC. MODEL_STREAMER.md
+  // lists the headroom the staging volume needs.
   else if (ftruncate(descriptor.get(), static_cast<off_t>(file_bytes)) != 0) {
     throw SystemError("size restore staging file");
   }

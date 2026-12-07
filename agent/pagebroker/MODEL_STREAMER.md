@@ -131,8 +131,9 @@ before the reader writes it, so a full staging volume fails the restore with
 batches; on tmpfs it zeroes every page, so a large checkpoint waits for it
 before its files download. With `false`, PageBroker only sizes each file, and
 the reader threads allocate pages as they write. A write past the volume's
-capacity then raises `SIGBUS` in PageBroker instead of failing the restore, so
-set `false` only when the staging volume can hold all of these at once:
+capacity then raises `SIGBUS`, which stops PageBroker and every transfer on the
+node instead of failing the restore, so set `false` only when the staging volume
+can hold all of these at once:
 
 - `stagingBytes`, the budget every staged restore draws from.
 - One page per non-empty file in every checkpoint staged at the same time.

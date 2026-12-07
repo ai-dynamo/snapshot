@@ -695,6 +695,29 @@ and it has no way to know the size of a snapshot before CRIU writes it. The head
 of the agent. Leaving `sizeLimit` missing, null, or empty falls back to the
 chart's `56Gi` default, not the node's allocatable memory.
 
+### Restore Without Preallocation
+
+By default, an S3 restore reserves each staging file before it downloads, so a
+full staging volume fails that restore with `ENOSPC`. With
+`pageBroker.transferEngine.modelStreamer.restorePreallocate: false`, PageBroker
+skips the reservation and the download allocates pages as it writes them.
+
+> [!WARNING]
+> With `restorePreallocate: false`, a full staging volume crashes PageBroker
+> with `SIGBUS`. Every checkpoint and restore in flight on the node fails with
+> it, including other tenants'. The agent only reports that the PageBroker
+> connection closed (`read PageBroker response: EOF`).
+
+Before you set it to `false`, check that:
+
+- The staging volume has room for every restore and checkpoint that can run on
+  the node at the same time. Admission does not count all of it: each file
+  takes whole pages, and a capture reserves one byte until Commit.
+  [Restore batching](../../agent/pagebroker/MODEL_STREAMER.md#restore-batching)
+  lists what to add up.
+- The node has that much RAM available. The staging volume is memory, and its
+  `sizeLimit` caps the volume without reserving the RAM.
+
 ### Upgrade from a Chart Without PageBroker
 
 When upgrading from a chart that shipped without PageBroker, do not use
