@@ -175,10 +175,9 @@ through [Restore a Pod](restore.md).
 
 ### Recover a Failed SnapshotJob
 
-After `Failed=True`, Snapshot preserves the source Job for investigation.
-Its Pods can still run and hold GPUs. The source Job has the same name as the
-`SnapshotJob`. If it exists, inspect its status and Pod logs with these
-commands.
+A failed `SnapshotJob` can leave its source Job and Pods running. The source
+Job has the same name as the `SnapshotJob`. If it exists, inspect its status
+and Pod logs with these commands.
 
 ```bash
 kubectl --namespace "$WORKLOAD_NAMESPACE" get job "$SNAPSHOT_NAME" --output yaml
@@ -200,17 +199,88 @@ Verify both ownership checks before deleting the Job:
   `metadata.uid`.
 
 If either check fails, leave the Job untouched. Matching names alone do not
-prove ownership. After both checks pass, delete the source Job and wait for
-its Pods to terminate. Keep the `SnapshotJob` for investigation. A terminally
-failed `SnapshotJob` does not recreate its source Job. Use the following
-command.
+prove ownership. If the Job is absent, skip Job deletion. Keep the failed
+`SnapshotJob` for investigation and artifact cleanup. It does not recreate
+its source Job after terminal failure.
+
+Check `spec.nonTargetArtifacts.onFailure` before deleting an owned source Job:
+
+- `Retain`, the default, preserves the attempt's non-target artifacts.
+  Deleting the source Job does not delete these files.
+- `Cleanup` lets the operator reclaim the attempt's non-target artifacts after
+  all source containers stop. Keep the source Job and Pod records until
+  reclamation completes. Deleting them first removes the operator's evidence
+  of writer termination and leaves the attempt directory on the PVC.
+
+These policies cover managed non-target output on the shared PVC. They do
+not delete snapshot images or model-cache files.
+
+For `Cleanup`, let all source containers terminate while retaining their Job
+and Pod records. Then record the failed attempt's UID and check for
+reclamation with these commands. Keep this UID until cleanup is complete.
+
+```bash
+FAILED_SNAPSHOT_JOB_UID=$(kubectl --namespace "$WORKLOAD_NAMESPACE" \
+  get snapshotjob "$SNAPSHOT_NAME" --output jsonpath='{.metadata.uid}')
+kubectl --namespace "$WORKLOAD_NAMESPACE" get events \
+  --field-selector "involvedObject.uid=$FAILED_SNAPSHOT_JOB_UID,reason=NonTargetArtifactsReclaimed"
+```
+
+In the paths below, `<failed-uid>` is the recorded `FAILED_SNAPSHOT_JOB_UID`.
+Confirm a `NonTargetArtifactsReclaimed` event for that UID, or verify that
+`non-target-artifacts/<failed-uid>` is absent from the same PVC. No cleanup is
+needed if the attempt wrote no files. An empty event list alone does not
+confirm reclamation. See
+[Advanced: Non-Target Artifacts](../reference/api.md#advanced-non-target-artifacts)
+for the storage contract.
+
+For `Retain`, or after confirmed `Cleanup` reclamation, delete the owned
+source Job with this command. Wait for its Pods to terminate before retrying.
 
 ```bash
 kubectl --namespace "$WORKLOAD_NAMESPACE" delete job "$SNAPSHOT_NAME" \
   --ignore-not-found --cascade=foreground --wait=true
 ```
 
-Retry with a new `SnapshotJob` name after the source Pods terminate.
+If you delete the source Job before `Cleanup` reclaims its files, perform
+manual cleanup after the original source Pod processes have stopped:
+
+1. Record the failed `SnapshotJob` UID before deleting the `SnapshotJob`.
+2. Mount the same artifact PVC in a maintenance Pod or on an administrative
+   host. Locate `non-target-artifacts/<failed-uid>` relative to the PVC root.
+3. Verify the directory uses the recorded UID and belongs to the failed
+   attempt. Remove only that attempt directory after confirming all writers
+   have stopped. Keep other attempts and successful artifacts.
+
+A `NonTargetArtifactsRetained` warning means automatic cleanup lacks the
+required evidence. Use the same verified manual procedure. Successful output
+and files kept under `Retain` remain caller-managed.
+
+### Retry a Failed SnapshotJob
+
+After source Pods terminate, update all three attempt references:
+
+1. Copy the `SnapshotJob` manifest and give its `metadata.name` a new, unique
+   value. Set `SNAPSHOTJOB_MANIFEST` to the edited copy.
+2. Set and export `SNAPSHOT_NAME` to that exact `metadata.name` value.
+3. In `$RESTORE_MANIFEST`, set
+   `spec.template.metadata.annotations["nvidia.com/restore-from"]` to the new
+   `SNAPSHOT_NAME`. Replace any previous literal value too.
+
+Apply the edited manifest, then wait and read the result with the updated
+`SNAPSHOT_NAME`. Use these commands.
+
+```bash
+kubectl --namespace "$WORKLOAD_NAMESPACE" apply --filename "$SNAPSHOTJOB_MANIFEST"
+kubectl --namespace "$WORKLOAD_NAMESPACE" wait \
+  --for=condition=Completed snapshotjob/"$SNAPSHOT_NAME" --timeout="$WAIT"
+kubectl --namespace "$WORKLOAD_NAMESPACE" get snapshotjob "$SNAPSHOT_NAME" \
+  --output jsonpath='{.status.podSnapshotName}'
+```
+
+Continue with [Restore a Pod](restore.md) using those updated variables and
+the edited restore profile. Keep the failed attempt's identity separate from
+the new attempt's name and artifacts.
 
 ## Next Steps
 

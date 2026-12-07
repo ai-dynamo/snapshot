@@ -188,7 +188,8 @@ kubectl --namespace "$WORKLOAD_NAMESPACE" port-forward \
 From another terminal, send an inference request using your framework's API.
 
 A failed checkpoint shows Degraded health and leaves the restore Deployment
-absent. Before retrying, inspect and delete the source Job as described in
+absent. Before retrying, inspect the source Job and follow its artifact policy
+before deletion, as described in
 [Recover a Failed SnapshotJob](../using-snapshot/checkpoint.md#recover-a-failed-snapshotjob).
 Keep the `SnapshotJob` while you investigate.
 
@@ -207,8 +208,13 @@ argocd app get "$APP" --hard-refresh
 kubectl --namespace "$WORKLOAD_NAMESPACE" delete snapshotjob "$SNAPSHOT_NAME"
 ```
 
-Create a `SnapshotJob` with a new name and update the restore reference to use
-that name. Commit the changes and sync the whole Application.
+Prepare the new attempt as described in
+[Retry a Failed SnapshotJob](../using-snapshot/checkpoint.md#retry-a-failed-snapshotjob).
+Update the `SnapshotJob` manifest, export its new name as `SNAPSHOT_NAME`, and
+update the restore profile's `nvidia.com/restore-from` annotation. Regenerate
+the Argo workload files from these edited manifests, then commit and push
+them. Sync the whole Application. Repeat the checks above with the updated
+`SNAPSHOT_NAME`; run restore commands against the edited profile.
 
 Each restore Pod restores once. To restore again, replace the Pod.
 
