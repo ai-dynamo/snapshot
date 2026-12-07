@@ -805,11 +805,12 @@ staging volume. `stagingBytes` does not count their data until they publish,
 and then a checkpoint fails with `INSUFFICIENT_STORAGE` if its size does not
 fit in the budget left by the other transfers in progress. Set
 `pageBroker.s3.limits.stagingBytes` to cover the restores and checkpoints that
-can run at the same time, at most 1 TiB in total. Then set `sizeLimit` above it
-by up to one huge page for each file of those transfers. The chart can lower
-`sizeLimit`, as
-[How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so compare the
-rendered value with `stagingBytes`.
+can run at the same time, at most 1 TiB in total. Then set `sizeLimit` to at
+least `stagingBytes` plus one huge page for each file of those transfers, which
+covers the worst case. The chart can lower `sizeLimit` from the memory limits
+without regard to `stagingBytes`, as
+[How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so check that the
+rendered value is at least `stagingBytes` plus that allowance.
 
 ### Upgrade from a Chart Without PageBroker
 
