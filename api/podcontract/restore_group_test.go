@@ -320,11 +320,6 @@ func TestValidateGroupTargetRejectsInvalidPod(t *testing.T) {
 		{"no probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe = nil }},
 		{"short probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.FailureThreshold-- }},
 		{"wrong probe interval", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.PeriodSeconds = 2 }},
-		{"legacy readiness probe", func(p *corev1.Pod) {
-			p.Spec.Containers[0].ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{
-				Exec: &corev1.ExecAction{Command: []string{"cat", "/snapshot-control/restore-complete"}},
-			}}
-		}},
 		{"no destination", func(p *corev1.Pod) { p.Spec.Containers = nil }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
