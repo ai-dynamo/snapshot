@@ -26,8 +26,6 @@ type podGroupMemberObservation struct {
 	// content is the member's content. An existing binding selects it by
 	// name and UID. Before binding, it must point back to the PodSnapshot.
 	content *snapshotv1alpha1.PodSnapshotContent
-	// sourcePod is the Pod and node that admission checked.
-	sourcePod *snapshotv1alpha1.PodGroupMemberSourcePod
 	// podSnapshotDeleted is true when the observation found the member's
 	// pinned PodSnapshot gone, or replaced by another object, while the member
 	// was unfinished. It fails the member for good, so Reconcile records it
@@ -41,7 +39,6 @@ type podGroupSnapshotObservation struct {
 	// members holds one entry per spec member, in rank order.
 	members      []podGroupMemberObservation
 	groupContent *snapshotv1alpha1.PodGroupSnapshotContent
-	admission    podGroupAdmission
 	// deleting is true once the group has a deletion timestamp.
 	deleting bool
 	// restores holds the attempts that reference a deleting snapshot by name and UID.
@@ -116,6 +113,7 @@ func derivePodGroupSnapshotStatus(
 	observed podGroupSnapshotObservation,
 	contentStatus *snapshotv1alpha1.PodGroupSnapshotContentStatus,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus,
+	admission podGroupAdmission,
 	now time.Time,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
 	next := previous.DeepCopy()
@@ -140,7 +138,7 @@ func derivePodGroupSnapshotStatus(
 		next.Members[rank] = status
 	}
 
-	attempt := newPodGroupAttempt(&podGroupSnapshotKind, spec.DeadlineSeconds, observed.admission,
+	attempt := newPodGroupAttempt(&podGroupSnapshotKind, spec.DeadlineSeconds, admission,
 		observed.deleting, !now.Before(observed.deadline), podGroupSnapshotMemberViews(next.Members))
 	next.TotalMembers = int32(attempt.outcomes.members)
 	next.CheckpointedMembers = ptr.To(int32(attempt.outcomes.members - attempt.outcomes.notDone))
@@ -169,39 +167,15 @@ func derivePodGroupSnapshotStatus(
 // bindPodGroupSnapshotContent records the capture's content and every source
 // Pod checked by admission in one status.
 func bindPodGroupSnapshotContent(
-	status snapshotv1alpha1.PodGroupSnapshotStatus, observed podGroupSnapshotObservation,
+	status snapshotv1alpha1.PodGroupSnapshotStatus, record *snapshotv1alpha1.PodGroupSnapshotContent,
+	sources []*snapshotv1alpha1.PodGroupMemberSourcePod,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
 	bound := status.DeepCopy()
-	record := observed.groupContent
 	bound.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 	for rank := range bound.Members {
-		bound.Members[rank].SourcePod = observed.member(rank).sourcePod.DeepCopy()
+		bound.Members[rank].SourcePod = sources[rank].DeepCopy()
 	}
 	return *bound
-}
-
-// podGroupSnapshotChangeIsIrreversible reports whether recording derived over
-// the persisted status of a PodGroupSnapshot would make an irreversible
-// decision (see isIrreversiblePodGroupChange), including whether the snapshot
-// and its restores have finished so the finalizer can be removed.
-func podGroupSnapshotChangeIsIrreversible(
-	observed podGroupSnapshotObservation, persisted, derived *snapshotv1alpha1.PodGroupSnapshotStatus,
-) bool {
-	return isIrreversiblePodGroupChange(
-		podGroupSnapshotMemberViews(persisted.Members), podGroupSnapshotMemberViews(derived.Members),
-		persisted.Conditions, derived.Conditions,
-		observed.deleting && podGroupSnapshotReleasable(observed, derived),
-	)
-}
-
-// podGroupContentChangeIsIrreversible reports whether a new binding or
-// Ready transition needs confirmation from the API server.
-func podGroupContentChangeIsIrreversible(
-	record *snapshotv1alpha1.PodGroupSnapshotContent, desired *snapshotv1alpha1.PodGroupSnapshotContentStatus,
-) bool {
-	return desired != nil && (len(desired.Members) > len(record.Status.Members) ||
-		(!meta.IsStatusConditionTrue(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) &&
-			meta.IsStatusConditionTrue(desired.Conditions, snapshotv1alpha1.PodGroupConditionReady)))
 }
 
 // podGroupSnapshotMemberViews returns the shared rules' view of each member.

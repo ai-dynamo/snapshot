@@ -86,11 +86,11 @@ func pgObserved(members ...podGroupMemberObservation) podGroupSnapshotObservatio
 func pgDerive(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnapshotObservation,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
-	return pgDeriveAt(spec, observed, previous, pgNow)
+	return pgDeriveAt(spec, observed, previous, pgNow, podGroupAdmission{})
 }
 
 func pgDeriveAt(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnapshotObservation,
-	previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time,
+	previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time, admission podGroupAdmission,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
 	group := &snapshotv1alpha1.PodGroupSnapshot{Spec: *spec}
 	record := pgGroupContent(group)
@@ -107,7 +107,7 @@ func pgDeriveAt(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSn
 	bound := previous
 	bound.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 	contentStatus := derivePodGroupSnapshotContentStatus(observed, bound, now)
-	return derivePodGroupSnapshotStatus(spec, observed, contentStatus, previous, now)
+	return derivePodGroupSnapshotStatus(spec, observed, contentStatus, previous, admission, now)
 }
 
 // pgPinned is a member status entry as an earlier reconcile wrote it.
@@ -133,20 +133,15 @@ func pgDeleted(m snapshotv1alpha1.PodGroupSnapshotMemberStatus) snapshotv1alpha1
 func TestBindPodGroupSnapshotContent(t *testing.T) {
 	group := pgGroup("a", "b")
 	record := pgGroupContent(group)
-	observed := pgObserved(
-		podGroupMemberObservation{sourcePod: &snapshotv1alpha1.PodGroupMemberSourcePod{
-			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-a", UID: "uid-a"},
-			NodeName:       "node-a",
-		}},
-		podGroupMemberObservation{sourcePod: &snapshotv1alpha1.PodGroupMemberSourcePod{
-			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-b", UID: "uid-b"},
-			NodeName:       "node-b",
-		}},
-	)
+	sources := []*snapshotv1alpha1.PodGroupMemberSourcePod{
+		{ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-a", UID: "uid-a"}, NodeName: "node-a"},
+		{ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-b", UID: "uid-b"}, NodeName: "node-b"},
+	}
+	observed := pgObserved()
 	observed.groupContent = record
-	pending := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, pgNow)
+	pending := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, podGroupAdmission{}, pgNow)
 
-	bound := bindPodGroupSnapshotContent(pending, observed)
+	bound := bindPodGroupSnapshotContent(pending, record, sources)
 
 	assert.Nil(t, pending.BoundGroupContentRef)
 	for _, member := range pending.Members {
@@ -156,12 +151,12 @@ func TestBindPodGroupSnapshotContent(t *testing.T) {
 	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, bound.BoundGroupContentRef)
 	require.Len(t, bound.Members, 2)
 	for rank, member := range bound.Members {
-		assert.Equal(t, observed.members[rank].sourcePod, member.SourcePod, member.ID)
+		assert.Equal(t, sources[rank], member.SourcePod, member.ID)
 		assert.Equal(t, snapshotv1alpha1.CheckpointPhasePending, member.Phase)
 	}
-	observed.members[0].sourcePod.UID = "changed"
+	sources[0].UID = "changed"
 	assert.Equal(t, types.UID("uid-a"), bound.Members[0].SourcePod.UID)
-	again := derivePodGroupSnapshotStatus(&group.Spec, pgObserved(), nil, bound, pgNow)
+	again := derivePodGroupSnapshotStatus(&group.Spec, pgObserved(), nil, bound, podGroupAdmission{}, pgNow)
 	assert.Equal(t, bound.Members, again.Members)
 }
 
@@ -357,7 +352,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			observed := pgObserved(tc.member)
-			observed.admission, observed.deleting = tc.admission, tc.deleting
+			observed.deleting = tc.deleting
 			if tc.pastDeadline {
 				observed.deadline = pgNow
 			}
@@ -368,7 +363,7 @@ func TestDerivePodGroupSnapshotMemberTable(t *testing.T) {
 			want := tc.want
 			want.ID = "a"
 
-			got := pgDerive(pgSpec("a"), observed, previous)
+			got := pgDeriveAt(pgSpec("a"), observed, previous, pgNow, tc.admission)
 
 			require.Len(t, got.Members, 1)
 			assert.Equal(t, want, got.Members[0])
@@ -396,24 +391,23 @@ func TestDerivePodGroupSnapshotAdmitted(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		observed   podGroupSnapshotObservation
+		admission  podGroupAdmission
 		wantStatus metav1.ConditionStatus
 		wantReason string
 		wantMsg    string
 	}{
 		{
 			name:       "waiting on an agent",
-			observed:   func() podGroupSnapshotObservation { o := pgObserved(); o.admission = waiting; return o }(),
+			observed:   pgObserved(),
+			admission:  waiting,
 			wantStatus: metav1.ConditionFalse,
 			wantReason: snapshotv1alpha1.PodGroupReasonAgentNotReady,
 			wantMsg:    waiting.message,
 		},
 		{
-			name: "admission passed, before the PodSnapshots exist",
-			observed: func() podGroupSnapshotObservation {
-				o := pgObserved()
-				o.admission.state = podGroupAdmissionPassed
-				return o
-			}(),
+			name:       "admission passed, before the PodSnapshots exist",
+			observed:   pgObserved(),
+			admission:  podGroupAdmission{state: podGroupAdmissionPassed},
 			wantStatus: metav1.ConditionFalse,
 			wantReason: snapshotv1alpha1.PodGroupReasonAdmitting,
 		},
@@ -433,19 +427,16 @@ func TestDerivePodGroupSnapshotAdmitted(t *testing.T) {
 			wantReason: snapshotv1alpha1.PodGroupReasonCommitted,
 		},
 		{
-			name: "a refusal",
-			observed: func() podGroupSnapshotObservation {
-				o := pgObserved()
-				o.admission = podGroupAdmission{podGroupAdmissionRefused, snapshotv1alpha1.PodGroupReasonRefused, "duplicate source"}
-				return o
-			}(),
+			name:       "a refusal",
+			observed:   pgObserved(),
+			admission:  podGroupRefusal("duplicate source"),
 			wantStatus: metav1.ConditionFalse,
 			wantReason: snapshotv1alpha1.PodGroupReasonRefused,
 			wantMsg:    "duplicate source",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := pgDerive(pgSpec("a", "b"), tc.observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
+			got := pgDeriveAt(pgSpec("a", "b"), tc.observed, snapshotv1alpha1.PodGroupSnapshotStatus{}, pgNow, tc.admission)
 
 			admitted := meta.FindStatusCondition(got.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 			require.NotNil(t, admitted)
@@ -673,13 +664,13 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 				members = make([]podGroupMemberObservation, 3)
 			}
 			observed := pgObserved(members...)
-			observed.admission, observed.deleting = tc.admission, tc.deleting
+			observed.deleting = tc.deleting
 			if tc.pastDeadline {
 				observed.deadline = pgNow
 			}
 			ids := []string{"a", "b", "c"}[:len(members)]
 
-			got := pgDerive(pgSpec(ids...), observed, tc.previous)
+			got := pgDeriveAt(pgSpec(ids...), observed, tc.previous, pgNow, tc.admission)
 
 			failed := meta.FindStatusCondition(got.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			require.NotNil(t, failed)
@@ -865,7 +856,7 @@ func TestDerivePodGroupSnapshotIsStable(t *testing.T) {
 	spec := pgSpec("a", "b")
 	observed := pgObserved(pgCheckpointed("a"), podGroupMemberObservation{podSnapshot: pgSnap("b"), content: pgContent("b", pgStarted)})
 	first := pgDerive(spec, observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
-	second := pgDeriveAt(spec, observed, first, pgNow.Add(time.Minute))
+	second := pgDeriveAt(spec, observed, first, pgNow.Add(time.Minute), podGroupAdmission{})
 	assert.Equal(t, first, second, "deriving again from the same objects changes nothing, timestamps included")
 }
 
@@ -888,8 +879,7 @@ func TestDerivePodGroupSnapshotCapsMessages(t *testing.T) {
 
 	t.Run("a group-wide cause", func(t *testing.T) {
 		observed := pgObserved(podGroupMemberObservation{}, podGroupMemberObservation{})
-		observed.admission = podGroupRefusal(long)
-		got := pgDerive(pgSpec("a", "b"), observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
+		got := pgDeriveAt(pgSpec("a", "b"), observed, snapshotv1alpha1.PodGroupSnapshotStatus{}, pgNow, podGroupRefusal(long))
 
 		require.NotNil(t, meta.FindStatusCondition(got.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 		for _, cond := range got.Conditions {
