@@ -179,23 +179,51 @@ func (r *PodGroupRestoreReconciler) reconcileInactiveRestore(ctx context.Context
 	return r.applyRestoreProgress(ctx, restore, *next, nil)
 }
 
-// cleanupRestore deletes a finished or abandoned attempt once all its recorded
-// Pods are gone. The same rule releases the finalizer during deletion.
-// Both writes are conditional on the observed version.
+// cleanupRestore retains an attempt for diagnosis while any recorded Pod exists.
+// During deletion, only live claims hold the finalizer.
 func (r *PodGroupRestoreReconciler) cleanupRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) error {
 	status := &restore.Status
-	if len(status.Pods) != 0 || (!podGroupRestoreFinished(status) && !restoreAbandoned(status)) {
+	if !podGroupRestoreFinished(status) && !restoreAbandoned(status) {
 		return nil
 	}
 	if !restore.DeletionTimestamp.IsZero() {
-		if controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
-			return removePodGroupFinalizer(ctx, r.Client, restore)
+		if !controllerutil.ContainsFinalizer(restore, snapshotv1alpha1.PodGroupInUseFinalizer) {
+			return nil
 		}
+		held, err := r.confirmRestoreClaims(ctx, restore)
+		if err != nil || held {
+			return err
+		}
+		return removePodGroupFinalizer(ctx, r.Client, restore)
+	}
+	if len(status.Pods) != 0 {
 		return nil
 	}
 	return client.IgnoreNotFound(r.Delete(ctx, restore, client.Preconditions{
 		UID: &restore.UID, ResourceVersion: &restore.ResourceVersion,
 	}))
+}
+
+// confirmRestoreClaims checks the API server before treating an apparent lack of claims as final.
+func (r *PodGroupRestoreReconciler) confirmRestoreClaims(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) (bool, error) {
+	for _, entry := range restore.Status.Pods {
+		key := client.ObjectKey{Namespace: restore.Namespace, Name: entry.Name}
+		pod, err := readRestorePod(ctx, r.Client, key)
+		if err != nil {
+			return false, err
+		}
+		if pod != nil && pod.UID == entry.UID && pod.Annotations[podcontract.RestoreGroupUIDAnnotation] == string(restore.UID) {
+			return true, nil
+		}
+		live, err := confirmRecordedPod(ctx, r.NonCacheReadClient, key, entry.UID)
+		if err != nil {
+			return false, fmt.Errorf("confirm claim of Pod %s: %w", key, err)
+		}
+		if live != nil && live.Annotations[podcontract.RestoreGroupUIDAnnotation] == string(restore.UID) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // restoreAbandoned reports whether an empty attempt never formed or started its clock.

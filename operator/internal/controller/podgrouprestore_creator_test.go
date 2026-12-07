@@ -295,9 +295,14 @@ func TestPodGroupRestoreCreatorCollision(t *testing.T) {
 			existing := r.newRestore(snapshot, declaration)
 			tc.change(existing)
 			require.NoError(t, r.Create(t.Context(), existing))
+			existing.Status.Conditions = []metav1.Condition{
+				groupTestCondition(snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonFormationTimeout),
+			}
+			require.NoError(t, r.Status().Update(t.Context(), existing))
 
-			_, err = r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
+			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
 			require.NoError(t, err)
+			assert.Empty(t, result)
 			assert.Equal(t, []snapshotv1alpha1.PodGroupRestore{*existing}, restoreAttempts(t, r))
 			assert.Equal(t, []string{fmt.Sprintf("Warning PodGroupRestoreConflict PodGroupRestore %q already exists for a different snapshot or group key",
 				existing.Name)}, drainEvents(recorder))
@@ -340,9 +345,12 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 	replacement.Name, replacement.UID = "restore-a-next", "next-pod"
 	require.NoError(t, r.Create(ctx, replacement))
 	req = ctrl.Request{NamespacedName: client.ObjectKeyFromObject(replacement)}
-	_, err = r.Reconcile(ctx, req)
+	result, err := r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, attempts, restoreAttempts(t, r), "finished attempt holds its name")
+	waitingEvent := fmt.Sprintf("Normal GroupPending Waiting for PodGroupRestore %q to be removed before a new attempt can start", finished.Name)
+	assert.Equal(t, []string{waitingEvent}, drainEvents(recorder))
+	assert.Equal(t, 10*time.Minute, result.RequeueAfter)
 
 	cleanup := &PodGroupRestoreReconciler{Client: r.Client, NonCacheReadClient: r.Client, Recorder: r.Recorder}
 	got := reconcileRegistration(t, cleanup, finished)
@@ -350,9 +358,11 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 	require.NoError(t, r.Delete(ctx, pod))
 	got = reconcileRegistration(t, cleanup, finished)
 	require.False(t, got.DeletionTimestamp.IsZero())
-	_, err = r.Reconcile(ctx, req)
+	result, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, []snapshotv1alpha1.PodGroupRestore{*got}, restoreAttempts(t, r), "deletion has not completed")
+	assert.Equal(t, []string{waitingEvent}, drainEvents(recorder))
+	assert.Equal(t, 10*time.Minute, result.RequeueAfter)
 
 	_, err = cleanup.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(finished)})
 	require.NoError(t, err)

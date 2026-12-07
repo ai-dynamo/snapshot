@@ -28,6 +28,9 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
+// Re-emit waiting Events before they expire while the Pod is still waiting.
+const restoreWaitingEventInterval = 10 * time.Minute
+
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgrouprestores,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=podgroupsnapshots,verbs=get;list;watch
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
@@ -53,10 +56,9 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 	existing := &snapshotv1alpha1.PodGroupRestore{}
 	if snapshot != nil && snapshot.DeletionTimestamp.IsZero() {
 		key := client.ObjectKey{Namespace: snapshot.Namespace, Name: podGroupRestoreName(snapshot.Name, snapshot.UID, declaration.GroupKey)}
-		if err := r.Get(ctx, key, existing); !apierrors.IsNotFound(err) {
-			if err == nil {
-				r.warnOnRestoreConflict(pod, existing, snapshot.UID, declaration.MatchLabels)
-			}
+		if err := r.Get(ctx, key, existing); err == nil {
+			return r.reconcileExistingRestore(pod, existing, snapshot, declaration.MatchLabels), nil
+		} else if !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
 		}
 	}
@@ -69,8 +71,7 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 		}
 		r.Recorder.Eventf(pod, corev1.EventTypeNormal, podcontract.RestoreReasonSnapshotPending,
 			"Waiting for PodGroupSnapshot %s%s", key, suffix)
-		// Re-emit before the Event expires while the Pod is still waiting.
-		return ctrl.Result{RequeueAfter: 10 * time.Minute}, nil
+		return ctrl.Result{RequeueAfter: restoreWaitingEventInterval}, nil
 	}
 	restore := r.newRestore(snapshot, declaration)
 	// A racing create is delivered by the attempt watch.
@@ -103,16 +104,22 @@ func readRestoreInputs(
 	return pod, snapshot, declaration, nil
 }
 
-// warnOnRestoreConflict checks the full identity behind the attempt's name.
-// The creator has no status to record a transition on the Pod.
-func (r *PodGroupRestoreCreator) warnOnRestoreConflict(
-	pod *corev1.Pod, existing *snapshotv1alpha1.PodGroupRestore, snapshotUID types.UID, matchLabels map[string]string,
-) {
-	if existing.Spec.SnapshotRef.Name != strings.TrimSpace(pod.Annotations[podcontract.RestoreFromGroupAnnotation]) ||
-		existing.Spec.SnapshotRef.UID != snapshotUID || !maps.Equal(existing.Spec.Selector.MatchLabels, matchLabels) {
+// reconcileExistingRestore reports why the existing attempt occupies the name.
+func (r *PodGroupRestoreCreator) reconcileExistingRestore(
+	pod *corev1.Pod, existing *snapshotv1alpha1.PodGroupRestore, snapshot *snapshotv1alpha1.PodGroupSnapshot, matchLabels map[string]string,
+) ctrl.Result {
+	if existing.Spec.SnapshotRef.Name != snapshot.Name || existing.Spec.SnapshotRef.UID != snapshot.UID ||
+		!maps.Equal(existing.Spec.Selector.MatchLabels, matchLabels) {
 		r.Recorder.Eventf(pod, corev1.EventTypeWarning, "PodGroupRestoreConflict",
 			"PodGroupRestore %q already exists for a different snapshot or group key", existing.Name)
+		return ctrl.Result{}
 	}
+	if restoreAcceptsPods(existing) {
+		return ctrl.Result{}
+	}
+	r.Recorder.Eventf(pod, corev1.EventTypeNormal, podcontract.RestoreReasonGroupPending,
+		"Waiting for PodGroupRestore %q to be removed before a new attempt can start", existing.Name)
+	return ctrl.Result{RequeueAfter: restoreWaitingEventInterval}
 }
 
 // newRestore sets the immutable spec and the labels used to find the attempt.
@@ -163,7 +170,7 @@ func groupRestorePodPredicate() predicate.Predicate {
 }
 
 // SetupWithManager wakes waiting Pods when their snapshot appears or an attempt
-// releases its name.
+// is created, stops accepting Pods, or releases its name.
 func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
 	snapshotEvents := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
 		return r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(obj))
@@ -173,11 +180,16 @@ func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
 		Named("podgrouprestore-creator").
 		For(&corev1.Pod{}, builder.WithPredicates(groupRestorePodPredicate())).
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.Funcs{CreateFunc: snapshotEvents.Create}).
-		Watches(&snapshotv1alpha1.PodGroupRestore{}, handler.Funcs{CreateFunc: restoreEvents.Create, DeleteFunc: restoreEvents.Delete}).
+		Watches(&snapshotv1alpha1.PodGroupRestore{}, restoreEvents, builder.WithPredicates(predicate.Funcs{
+			UpdateFunc: func(e event.UpdateEvent) bool {
+				return restoreAcceptsPods(e.ObjectOld.(*snapshotv1alpha1.PodGroupRestore)) &&
+					!restoreAcceptsPods(e.ObjectNew.(*snapshotv1alpha1.PodGroupRestore))
+			},
+		})).
 		Complete(r)
 }
 
-// restoreToPods wakes Pods on creation or deletion, including a foreign
+// restoreToPods wakes Pods waiting on this attempt's name, including a foreign
 // attempt that occupies a name derived from another snapshot.
 func (r *PodGroupRestoreCreator) restoreToPods(ctx context.Context, obj client.Object) []reconcile.Request {
 	restore := obj.(*snapshotv1alpha1.PodGroupRestore)

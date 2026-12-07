@@ -24,6 +24,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	controllerconfig "sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/yaml"
@@ -36,7 +37,7 @@ import (
 const groupFlowNode = "node-a"
 
 // startPodGroupManager runs the production controller setup against a real API server.
-func startPodGroupManager(t *testing.T, prepare func(client.Client)) client.Client {
+func startPodGroupManager(t *testing.T, formationTimeout time.Duration, prepare func(client.Client)) client.Client {
 	t.Helper()
 	env := &envtest.Environment{}
 	for _, manifest := range crds.All() {
@@ -53,17 +54,21 @@ func startPodGroupManager(t *testing.T, prepare func(client.Client)) client.Clie
 	require.NoError(t, v1alpha1.AddToScheme(scheme))
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme: scheme, Cache: operatorCacheOptions(), Metrics: metricsserver.Options{BindAddress: "0"},
+		// Each test starts a separate manager in this process.
+		Controller: controllerconfig.Controller{SkipNameValidation: ptr.To(true)},
 	})
 	require.NoError(t, err)
 	agentLabels := labels.Set{"app": "snapshot-agent"}
 	require.NoError(t, setupPodGroupControllers(mgr, &podGroupConfig{
 		enabled: true, agentNamespace: metav1.NamespaceDefault,
-		formationTimeout: time.Minute, restoreDeadline: time.Minute,
+		formationTimeout: formationTimeout, restoreDeadline: time.Minute,
 	}, labels.SelectorFromSet(agentLabels)))
 
 	cl, err := client.New(cfg, client.Options{Scheme: scheme})
 	require.NoError(t, err)
-	prepare(cl)
+	if prepare != nil {
+		prepare(cl)
+	}
 
 	done := make(chan error, 1)
 	go func() { done <- mgr.Start(t.Context()) }()
@@ -103,12 +108,17 @@ func waitForGroupObject(t *testing.T, cl client.Client, key client.ObjectKey, ob
 	}, 15*time.Second, 25*time.Millisecond, "%T %s", obj, key)
 }
 
-// waitForGroupObjectDeletion checks deletion after the test has observed the object.
+// waitForGroupObjectDeletion waits for the original object to disappear.
 func waitForGroupObjectDeletion(t *testing.T, cl client.Client, obj client.Object) {
 	t.Helper()
 	key := client.ObjectKeyFromObject(obj)
+	uid := obj.GetUID()
+	live := obj.DeepCopyObject().(client.Object)
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assert.True(c, apierrors.IsNotFound(cl.Get(t.Context(), key, obj)), "%T %s should be gone", obj, key)
+		err := cl.Get(t.Context(), key, live)
+		if !apierrors.IsNotFound(err) && assert.NoError(c, err) {
+			assert.True(c, uid != "" && live.GetUID() != uid, "%T %s with UID %s should be gone", obj, key, uid)
+		}
 	}, 15*time.Second, 25*time.Millisecond)
 }
 
@@ -220,7 +230,7 @@ func TestPodGroupControllerFlows(t *testing.T) {
 			DeadlineSeconds:         60,
 		},
 	}
-	cl := startPodGroupManager(t, func(cl client.Client) {
+	cl := startPodGroupManager(t, time.Minute, func(cl client.Client) {
 		// Delete manually before the controller can see the empty attempt.
 		require.NoError(t, cl.Create(t.Context(), abandoned))
 		require.NoError(t, cl.Delete(t.Context(), abandoned))
@@ -401,19 +411,30 @@ func testPodGroupRestoreFlow(t *testing.T, cl client.Client, name string, delete
 		}
 	})
 
-	t.Log("Remove both Pods and wait for the controller to delete the attempt")
-	for _, pod := range pods {
-		require.NoError(t, cl.Delete(t.Context(), pod, client.GracePeriodSeconds(0)))
-	}
+	t.Log("Retire the failed Pod and verify the released Pod still holds the attempt")
+	require.NoError(t, cl.Delete(t.Context(), pods[1], client.GracePeriodSeconds(0)))
+	waitForGroupObject(t, cl, key, attempt, func(c *assert.CollectT) {
+		if assert.Len(c, attempt.Status.Pods, 1) {
+			assert.Equal(c, pods[0].UID, attempt.Status.Pods[0].UID)
+		}
+		assert.Contains(c, attempt.Finalizers, v1alpha1.PodGroupInUseFinalizer)
+	})
+	require.NoError(t, cl.Delete(t.Context(), pods[0], client.GracePeriodSeconds(0)))
 	waitForGroupObjectDeletion(t, cl, attempt)
 }
 
 // testDeleteFormingRestore checks that a cancelled attempt stays visible while
-// its recorded Pod exists.
+// its claimed Pod exists and that deletion wakes the waiting Pod's creator.
 func testDeleteFormingRestore(t *testing.T, cl client.Client) {
 	group, _ := checkpointGroup(t, cl, "restore-forming")
 	pod := restoreFlowPod(t, cl, group.Name, "a")
 	attempt := waitForRestoreAttempt(t, cl, pod)
+	waiting := newRestoreFlowPod(t, group.Name, "b")
+	waiting.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=main,main=extra"
+	require.NoError(t, cl.Create(t.Context(), waiting))
+	waitForGroupObject(t, cl, client.ObjectKeyFromObject(attempt), attempt, func(c *assert.CollectT) {
+		assert.Len(c, attempt.Status.Pods, 2)
+	})
 
 	t.Log("Delete the attempt and wait for cancellation with the claim still present")
 	require.NoError(t, cl.Delete(t.Context(), attempt))
@@ -426,10 +447,94 @@ func testDeleteFormingRestore(t *testing.T, cl client.Client) {
 			assert.False(c, attempt.DeletionTimestamp.IsZero())
 		}
 	})
+	waitForRestorePendingEvent(t, cl, waiting, attempt.Name)
 
 	t.Log("Delete the claimed Pod and wait for finalization")
 	require.NoError(t, cl.Delete(t.Context(), pod, client.GracePeriodSeconds(0)))
 	waitForGroupObjectDeletion(t, cl, attempt)
+}
+
+// TestRestoreDeletionWithUnclaimedDuplicate checks that an unclaimed stray
+// cannot hold an explicitly deleted attempt's name.
+func TestRestoreDeletionWithUnclaimedDuplicate(t *testing.T) {
+	cl := startPodGroupManager(t, 2*time.Second, nil)
+	group, _ := checkpointGroup(t, cl, "restore-duplicate")
+	pod := newRestoreFlowPod(t, group.Name, "a")
+	pod.Spec.NodeName = ""
+	require.NoError(t, cl.Create(t.Context(), pod))
+	attempt := waitForRestoreAttempt(t, cl, pod)
+	key, previousUID := client.ObjectKeyFromObject(attempt), attempt.UID
+
+	stray := newRestoreFlowPod(t, group.Name, "a")
+	stray.Name += "-stray"
+	stray.Spec.NodeName = ""
+	stray.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=main,main=extra"
+	require.NoError(t, cl.Create(t.Context(), stray))
+	assertDuplicate := func(c *assert.CollectT) {
+		formed := meta.FindStatusCondition(attempt.Status.Conditions, v1alpha1.PodGroupConditionFormed)
+		if assert.NotNil(c, formed) {
+			assert.Equal(c, metav1.ConditionFalse, formed.Status)
+			assert.Equal(c, v1alpha1.PodGroupReasonDuplicateMember, formed.Reason)
+			assert.Contains(c, formed.Message, stray.Name)
+		}
+	}
+	waitForGroupObject(t, cl, key, attempt, func(c *assert.CollectT) {
+		assertDuplicate(c)
+		assert.Nil(c, attempt.Status.FormationStartTime)
+	})
+
+	t.Log("Schedule the claimed Pod to start the formation clock")
+	require.NoError(t, cl.SubResource("binding").Create(t.Context(), pod, &corev1.Binding{
+		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: pod.UID},
+		Target:     corev1.ObjectReference{Kind: "Node", Name: groupFlowNode},
+	}))
+	waitForGroupObject(t, cl, key, attempt, func(c *assert.CollectT) {
+		failed := meta.FindStatusCondition(attempt.Status.Conditions, v1alpha1.PodGroupConditionFailed)
+		if assert.NotNil(c, failed) {
+			assert.Equal(c, metav1.ConditionTrue, failed.Status)
+			assert.Equal(c, v1alpha1.PodGroupReasonFormationTimeout, failed.Reason)
+		}
+		assertDuplicate(c)
+	})
+	waitForRestorePendingEvent(t, cl, stray, attempt.Name)
+
+	t.Log("Retire the claimed Pod and delete the attempt while the stray remains")
+	require.NoError(t, cl.Delete(t.Context(), pod, client.GracePeriodSeconds(0)))
+	waitForGroupObject(t, cl, key, attempt, func(c *assert.CollectT) {
+		if assert.Len(c, attempt.Status.Pods, 1) {
+			assert.Equal(c, stray.UID, attempt.Status.Pods[0].UID)
+			assert.False(c, attempt.Status.Pods[0].Claimed)
+		}
+		assert.True(c, attempt.DeletionTimestamp.IsZero())
+	})
+	require.NoError(t, cl.Delete(t.Context(), attempt, client.Preconditions{UID: &previousUID}))
+	waitForGroupObjectDeletion(t, cl, attempt)
+
+	t.Log("Check that the successor sees the stray as a duplicate")
+	replacement := newRestoreFlowPod(t, group.Name, "a")
+	replacement.Spec.NodeName = ""
+	require.NoError(t, cl.Create(t.Context(), replacement))
+	waitForGroupObject(t, cl, key, attempt, func(c *assert.CollectT) {
+		assert.NotEqual(c, previousUID, attempt.UID)
+		assertDuplicate(c)
+	})
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(stray), stray))
+	assert.NotContains(t, stray.Annotations, podcontract.RestoreGroupUIDAnnotation)
+}
+
+// waitForRestorePendingEvent observes the creator's diagnostic on the API server.
+func waitForRestorePendingEvent(t *testing.T, cl client.Client, pod *corev1.Pod, attempt string) {
+	t.Helper()
+	require.EventuallyWithT(t, func(c *assert.CollectT) {
+		var events corev1.EventList
+		err := cl.List(t.Context(), &events, client.InNamespace(pod.Namespace), client.MatchingFields{
+			"involvedObject.uid": string(pod.UID), "reason": podcontract.RestoreReasonGroupPending,
+		})
+		if assert.NoError(c, err) && assert.NotEmpty(c, events.Items) {
+			assert.Equal(c, corev1.EventTypeNormal, events.Items[0].Type)
+			assert.Contains(c, events.Items[0].Message, attempt)
+		}
+	}, 15*time.Second, 25*time.Millisecond)
 }
 
 // testReplaceAbandonedRestore proves that watch events register a late Pod in

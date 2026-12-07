@@ -260,9 +260,12 @@ The attempt's name is the snapshot name followed by a hash of the snapshot
 UID and group key. The hash is at least 80 bits. The attempt has no owner
 reference. The operator deletes a finished attempt, or one
 abandoned before its formation clock starts, once none of its recorded Pods
-exists. The same rule applies when an attempt is deleted explicitly. The
-in-use finalizer keeps the attempt marked for deletion while any Pod it
-recorded exists.
+exists. If you delete an attempt explicitly, its in-use finalizer stays until
+the attempt finishes or is abandoned and no Pod carries its claim. Released
+Pods keep their claims until they are deleted.
+
+An unclaimed Pod waiting for the previous attempt to be removed gets a
+`GroupPending` Event that names that attempt.
 
 The operator sets these fields in `spec`.
 

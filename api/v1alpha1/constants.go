@@ -44,7 +44,7 @@ const (
 	// own attempt runs, and a PodGroupSnapshot, with the snapshots of its
 	// members, also while any unfinished PodGroupRestore references its UID.
 	// The controller removes it from a PodGroupSnapshot after deleting the
-	// group content. A PodGroupRestore keeps it while any Pod it recorded
-	// exists. The group content has no finalizer.
+	// group content. A PodGroupRestore being deleted keeps it while any Pod
+	// carries its claim. The group content has no finalizer.
 	PodGroupInUseFinalizer = "nvidia.com/snapshot-podgroup-in-use"
 )

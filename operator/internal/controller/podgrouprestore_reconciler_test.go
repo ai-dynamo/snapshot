@@ -577,6 +577,7 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 			got := reconcileRegistration(t, r, attempt)
 			assert.Equal(t, attempt.Status.Pods, got.Status.Pods, "the live unclaimed Pod survives a cache miss")
 			assert.Equal(t, attempt.DeletionTimestamp.IsZero(), got.DeletionTimestamp.IsZero())
+			assert.Equal(t, !tc.deleting, slices.Contains(got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer))
 			conditions := got.Status.Conditions
 			require.NoError(t, r.NonCacheReadClient.(client.Client).Delete(t.Context(), pod))
 			got = reconcileRegistration(t, r, attempt)
@@ -591,6 +592,53 @@ func TestRestoreRegistrationPrunesFinishedOrDeleting(t *testing.T) {
 			}
 			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(replacement), replacement))
 			assert.NotContains(t, replacement.Annotations, podcontract.RestoreGroupUIDAnnotation)
+		})
+	}
+}
+
+// TestRestoreCleanupConfirmsLiveClaims checks the live Pod when the cached Pod
+// and recorded status show no claim.
+func TestRestoreCleanupConfirmsLiveClaims(t *testing.T) {
+	readErr := errors.New("live Pod lookup failed")
+	for _, tc := range []struct {
+		name    string
+		replace bool
+		readErr error
+		held    bool
+	}{
+		{name: "claim not yet in cache", held: true},
+		{name: "same name with a different UID", replace: true},
+		{name: "live lookup failed", readErr: readErr, held: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fixture := newRestoreFixture(t, []string{"a"})
+			attempt := fixture.attempt
+			now := metav1.Now()
+			attempt.DeletionTimestamp = &now
+			attempt.Finalizers = append(attempt.Finalizers, "example.com/hold")
+			attempt.Status.Conditions = []metav1.Condition{
+				groupTestCondition(snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonFormationTimeout),
+			}
+			pod := restoreTargetPod(t, "a")
+			attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+			live := pod.DeepCopy()
+			live.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(attempt.UID)
+			if tc.replace {
+				live.UID = "replacement"
+			}
+			cache, api := restoreClients([]client.Object{attempt, pod}, []client.Object{live})
+			if tc.readErr != nil {
+				api = failLivePodRead(api, client.ObjectKeyFromObject(pod), tc.readErr)
+			}
+			r, _ := restoreReconcilerWithClients(cache, api)
+			key := client.ObjectKeyFromObject(attempt)
+
+			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+			require.ErrorIs(t, err, tc.readErr)
+			got := &snapshotv1alpha1.PodGroupRestore{}
+			require.NoError(t, r.Get(t.Context(), key, got))
+			assert.Equal(t, tc.held, slices.Contains(got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer))
+			assert.Contains(t, got.Finalizers, "example.com/hold")
 		})
 	}
 }

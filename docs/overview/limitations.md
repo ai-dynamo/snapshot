@@ -14,8 +14,9 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   maximum lengths, the object can exceed that limit.
 - A group restore Pod keeps its claim for its lifetime. To retry a failed
   group restore, the workload owner replaces every Pod in the group. An
-  attempt marked for deletion stays in use while any recorded Pod exists,
-  including released Pods and Pods that the attempt never claimed.
+  attempt marked for deletion stays in use while any Pod carries its claim,
+  including released Pods. Automatic cleanup keeps a finished attempt until
+  all its recorded Pods are gone.
 - vGPU is not supported.
 - Runs only on NVIDIA GPUs supported by the required CUDA driver.
 - The checkpointed workload must not have tools that intercept `libcuda.so`
