@@ -791,16 +791,24 @@ node-level signal only. It does not show that staging uses huge pages.
 > kernel documents `force` as an option for testing. Set it only on nodes where
 > you have tested those workloads with it.
 
-Each staged file uses at least one 2 MiB page, and its last page can be partly
-empty. PageBroker admits transfers by the sum of their file sizes, not by the
-pages they use, and all transfers in flight share one `stagingBytes` budget.
-When `stagingBytes` is omitted, it equals `sizeLimit`. Raising `sizeLimit`
-alone then raises the budget by the same amount and leaves no room for the
-empty page space. Set `pageBroker.s3.limits.stagingBytes` to the budget you
-need. Then set `sizeLimit` above it by up to 2 MiB for each file of all the
-transfers that can be staged at the same time. The chart can lower
-`sizeLimit`, as [How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so
-compare the rendered value with `stagingBytes`.
+Each staged file uses at least one huge page, and its last page can be partly
+empty. The huge page size is the node's PMD size, shown in
+`/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`. It is 2 MiB on x86-64
+and on arm64 with 4 KiB base pages, and 512 MiB on arm64 with 64 KiB base
+pages. PageBroker admits a restore by the sum of its file sizes, not by the
+pages they use. All transfers in flight share one `stagingBytes` budget. When
+`stagingBytes` is omitted, it is the rendered `sizeLimit`, capped at 1 TiB, as
+[S3 Transfer Limits](../reference/helm-values.md#s3-transfer-limits)
+describes. Raising `sizeLimit` alone then raises the budget by the same amount
+and leaves no room for the empty page space. Set
+`pageBroker.s3.limits.stagingBytes` to the budget you need, at most 1 TiB.
+Then set `sizeLimit` above it by up to one huge page for each file of all the
+transfers that can be staged at the same time. Checkpoints also write to the
+staging volume, and `stagingBytes` does not count their data until they are
+published, so leave room in `sizeLimit` for checkpoints that can run during a
+restore. The chart can lower `sizeLimit`, as
+[How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so compare the
+rendered value with `stagingBytes`.
 
 ### Upgrade from a Chart Without PageBroker
 
