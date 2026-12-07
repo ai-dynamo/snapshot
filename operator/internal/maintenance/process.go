@@ -69,11 +69,16 @@ func (q *Queue) processDeleteContent(ctx context.Context, key WorkItemKey) error
 	unlock := q.locker.Lock(storeKey(content))
 	defer unlock()
 
-	// An unsafe artifact root blocks every step below, and an administrator has to look at it.
+	// An unsafe artifact root, or a store that cannot create a marker, blocks every step below, and
+	// an administrator has to look at it.
 	blocked := func(err error) error {
-		if errors.Is(err, backends.ErrUnsafeArtifact) {
+		switch {
+		case errors.Is(err, backends.ErrUnsafeArtifact):
 			q.recorder.Eventf(content, corev1.EventTypeWarning, ArtifactCleanupBlockedReason,
 				"Artifact cleanup is blocked by an unsafe artifact root; remove it manually after verification: %v", err)
+		case errors.Is(err, backends.ErrNoAtomicMarker), errors.Is(err, backends.ErrMarkerNotSupported):
+			q.recorder.Eventf(content, corev1.EventTypeWarning, ArtifactCleanupBlockedReason,
+				"Artifact cleanup is blocked because the store cannot create the marker of the directory: %v", err)
 		}
 		return err
 	}
@@ -289,13 +294,15 @@ func (q *Queue) sweepStore(ctx context.Context, logger logr.Logger, target sweep
 	var sweepErrors []error
 	processed := 0
 	for uid := range candidates {
+		if !backends.IsContentUID(uid) {
+			continue
+		}
 		if _, protected := scanResult.ExistingUIDs[apitypes.UID(uid)]; protected {
 			continue
 		}
 		if processed == q.config.BatchSize {
 			break
 		}
-		processed++
 		unlock := q.locker.Lock(coordination.Key{StoreID: target.storeID, ArtifactUID: uid})
 		reclaimed, err := q.reclaimOrphan(ctx, logger, target, uid)
 		unlock()
@@ -306,6 +313,9 @@ func (q *Queue) sweepStore(ctx context.Context, logger logr.Logger, target sweep
 			continue
 		}
 		if reclaimed {
+			// Only a deleted directory uses the batch. A directory that the sweep keeps is read again
+			// at every scan and must not crowd out the orphans behind it.
+			processed++
 			logger.Info("Reclaimed orphan PodSnapshotContent artifact root", "store", target.name, "content_uid", uid)
 		}
 	}

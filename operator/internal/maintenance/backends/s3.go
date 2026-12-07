@@ -389,8 +389,13 @@ func (b *S3Backend) WriteMarker(ctx context.Context, contentUID, name string, da
 	})
 	if err != nil {
 		var apiErr smithy.APIError
-		if errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
-			return false, nil
+		if errors.As(err, &apiErr) {
+			switch apiErr.ErrorCode() {
+			case "PreconditionFailed":
+				return false, nil
+			case "NotImplemented", "XNotImplemented":
+				return false, fmt.Errorf("%w: put marker %q: %w", ErrMarkerNotSupported, key, err)
+			}
 		}
 		return false, fmt.Errorf("put marker %q: %w", key, err)
 	}

@@ -6,6 +6,7 @@ package maintenance
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -242,15 +243,15 @@ func TestContentWithNoStoreNameResolvesByIDAndPrefersAStoreThatIsNotADuplicate(t
 
 func TestSweepDeletesOnlyOrphansOfThisClusterThatNothingKeeps(t *testing.T) {
 	base := t.TempDir()
-	orphan := writeDirectory(t, base, "orphan", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
-	foreign := writeDirectory(t, base, "foreign", map[string][]byte{backends.MarkerOrigin: origin(t, otherCluster)})
-	unmarked := writeDirectory(t, base, "unmarked", nil)
-	retained := writeDirectory(t, base, "retained", map[string][]byte{
+	orphan := writeDirectory(t, base, testUID(1), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	foreign := writeDirectory(t, base, testUID(2), map[string][]byte{backends.MarkerOrigin: origin(t, otherCluster)})
+	unmarked := writeDirectory(t, base, testUID(3), nil)
+	retained := writeDirectory(t, base, testUID(4), map[string][]byte{
 		backends.MarkerOrigin: origin(t, thisCluster), backends.MarkerRetained: []byte("{}"),
 	})
-	live := writeDirectory(t, base, "live", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	live := writeDirectory(t, base, testUID(5), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
 	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"))
-	listContent(q, "live")
+	listContent(q, types.UID(testUID(5)))
 
 	require.NoError(t, q.processSweep(context.Background(), log.Log))
 
@@ -262,8 +263,8 @@ func TestSweepDeletesOnlyOrphansOfThisClusterThatNothingKeeps(t *testing.T) {
 
 func TestSweepNeverCrossesStores(t *testing.T) {
 	dirs := pvcStores{"team-a": t.TempDir(), "team-b": t.TempDir()}
-	inA := writeDirectory(t, dirs["team-a"], "orphan-a", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
-	inB := writeDirectory(t, dirs["team-b"], "orphan-b", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	inA := writeDirectory(t, dirs["team-a"], testUID(6), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	inB := writeDirectory(t, dirs["team-b"], testUID(7), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
 	// team-b is not ready, so its directory is outside the sweep.
 	notReady := readyStore("team-b", "id-b")
 	notReady.Status.Conditions[0].Status = metav1.ConditionFalse
@@ -278,7 +279,7 @@ func TestSweepNeverCrossesStores(t *testing.T) {
 
 func TestSweepVisitsATerminatingStore(t *testing.T) {
 	dirs := pvcStores{"team-a": t.TempDir()}
-	orphan := writeDirectory(t, dirs["team-a"], "orphan", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	orphan := writeDirectory(t, dirs["team-a"], testUID(8), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
 	terminating := readyStore("team-a", "id-a")
 	terminating.Status.Conditions[0].Status = metav1.ConditionFalse
 	now := metav1.Now()
@@ -436,4 +437,93 @@ func TestDeleteContentWritesTheOriginOfAContentThatNeverGotOne(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, reclaimed, "the next sweep removes the directory")
 	assert.NoDirExists(t, root)
+}
+
+func TestSweepKeepsADirectoryThatIsNotNamedByAContentUID(t *testing.T) {
+	base := t.TempDir()
+	named := writeDirectory(t, base, "e2e-orphan", map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	orphan := writeDirectory(t, base, testUID(1), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"))
+	listContent(q)
+
+	require.NoError(t, q.processSweep(context.Background(), log.Log))
+
+	assert.DirExists(t, named, "a name that is not a content UID is never deleted, whatever its .origin says")
+	assert.NoDirExists(t, orphan)
+}
+
+func TestSweepKeepsADirectoryThatIsNotAContentUIDWhenNoClusterIDIsSet(t *testing.T) {
+	base := t.TempDir()
+	named := writeDirectory(t, base, "shared-data", nil)
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"))
+	q.config.ClusterID = ""
+	listContent(q)
+
+	require.NoError(t, q.processSweep(context.Background(), log.Log))
+
+	assert.DirExists(t, named, "without a cluster ID the UID check is the only guard")
+}
+
+func TestSweepBatchCountsOnlyTheDirectoriesItDeletes(t *testing.T) {
+	base := t.TempDir()
+	// More directories that a sweep keeps than the batch holds, in no useful order.
+	for i := 10; i < 16; i++ {
+		writeDirectory(t, base, testUID(i), nil)
+	}
+	orphan := writeDirectory(t, base, testUID(1), map[string][]byte{backends.MarkerOrigin: origin(t, thisCluster)})
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"))
+	q.config.BatchSize = 2
+	listContent(q)
+
+	require.NoError(t, q.processSweep(context.Background(), log.Log))
+
+	assert.NoDirExists(t, orphan, "kept directories do not use the batch, so the orphan is reached in one scan")
+}
+
+type markerFailingBackend struct {
+	Backend
+	err error
+}
+
+func (b markerFailingBackend) WriteMarker(context.Context, string, string, []byte) (bool, error) {
+	return false, b.err
+}
+
+type markerFailingStores struct {
+	base string
+	err  error
+}
+
+func (m markerFailingStores) BackendFor(context.Context, *snapshotv1alpha1.SnapshotStore) (Backend, error) {
+	return markerFailingBackend{Backend: backends.NewPVCBackend(m.base), err: m.err}, nil
+}
+
+func TestDeleteContentEmitsAnEventWhenTheStoreCannotCreateAMarker(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"a filesystem with no atomic marker write", backends.ErrNoAtomicMarker},
+		{"an S3 service without conditional writes", fmt.Errorf("put marker: %w", backends.ErrMarkerNotSupported)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			writeDirectory(t, base, testUID(1), nil)
+			content := storeContent("content", testUID(1), "team-a", "id-a", snapshotv1alpha1.ReclaimPolicyDelete)
+			q, recorder := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"), content)
+			q.UseStores(markerFailingStores{base: base, err: tc.err})
+
+			err := q.processDeleteContent(context.Background(), newDeleteContentKey("content", types.UID(testUID(1))))
+
+			require.ErrorIs(t, err, tc.err)
+			assert.NotEmpty(t, finalizers(t, q, "content"), "the content keeps its finalizer")
+			select {
+			case event := <-recorder.Events:
+				assert.Contains(t, event, ArtifactCleanupBlockedReason)
+				assert.Contains(t, event, "cannot create the marker")
+			case <-time.After(2 * time.Second):
+				t.Fatal("no event says that the store cannot create the marker")
+			}
+		})
+	}
 }

@@ -18,6 +18,10 @@ import (
 	"github.com/go-logr/logr"
 )
 
+// ErrMarkerNotSupported signals that the store cannot create a marker without replacing one: an
+// S3-compatible service that does not support a conditional write.
+var ErrMarkerNotSupported = errors.New("the store cannot create a marker without replacing one")
+
 // ErrUnsafeArtifact signals a backend refused to touch what it found.
 var ErrUnsafeArtifact = errors.New("artifact root is not an ordinary directory")
 

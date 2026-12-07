@@ -51,7 +51,7 @@ operator:
   artifactCleanup:
     # Frequency of pending finalizer recovery and authoritative orphan artifact scans.
     scanInterval: 10m
-    # Maximum orphan roots removed serially in one scan.
+    # Maximum orphan roots removed serially per store in one scan. A directory that the scan keeps does not count.
     batchSize: 10
     # Total metadata-list attempts before a scan fails closed.
     listAttempts: 3

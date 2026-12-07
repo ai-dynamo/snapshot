@@ -286,7 +286,7 @@ func emptyMetadataPage(list *metav1.PartialObjectMetadataList, resourceVersion, 
 }
 
 func TestProcessSweepDeletesOnFirstAuthoritativeAbsence(t *testing.T) {
-	base, root := prepareTestArtifactRoot(t, "orphan-uid")
+	base, root := prepareTestArtifactRoot(t, testUID(1))
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, options *client.ListOptions) error {
 		require.Equal(t, int64(500), options.Limit)
 		require.Empty(t, options.Continue)
@@ -301,14 +301,14 @@ func TestProcessSweepDeletesOnFirstAuthoritativeAbsence(t *testing.T) {
 }
 
 func TestProcessSweepProtectsUIDOnFinalPage(t *testing.T) {
-	base, root := prepareTestArtifactRoot(t, "protected-uid")
+	base, root := prepareTestArtifactRoot(t, testUID(2))
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, options *client.ListOptions) error {
 		switch options.Continue {
 		case "":
 			emptyMetadataPage(list, "20", "next")
 		case "next":
 			emptyMetadataPage(list, "20", "")
-			list.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: types.UID("protected-uid")}}}
+			list.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: types.UID(testUID(2))}}}
 		default:
 			return assert.AnError
 		}
@@ -322,7 +322,7 @@ func TestProcessSweepProtectsUIDOnFinalPage(t *testing.T) {
 }
 
 func TestProcessSweepFailsClosedAfterListAttemptsExhausted(t *testing.T) {
-	base, root := prepareTestArtifactRoot(t, "orphan-uid")
+	base, root := prepareTestArtifactRoot(t, testUID(1))
 	reader := &metadataReader{list: func(*metav1.PartialObjectMetadataList, *client.ListOptions) error {
 		return assert.AnError
 	}}
@@ -358,8 +358,7 @@ func TestProcessSweepProcessesBoundedBatch(t *testing.T) {
 }
 
 func fmtUID(i int) string {
-	const hex = "0123456789"
-	return "uid-" + string(hex[i/10]) + string(hex[i%10])
+	return testUID(100 + i)
 }
 
 func TestProcessSweepEnqueuesOnlyPendingFinalizers(t *testing.T) {

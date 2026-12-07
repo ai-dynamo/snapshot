@@ -397,7 +397,7 @@ func TestProcessNextItemRetriesItemThatOverranItsTimeout(t *testing.T) {
 
 func TestSweepRetainsCompletedAndCanaryArtifactRoots(t *testing.T) {
 	base := t.TempDir()
-	for _, uid := range []string{"completed", "canary", "orphan"} {
+	for _, uid := range []string{testUID(11), testUID(12), testUID(13)} {
 		root, err := artifact.ResolveContentRoot(base, uid)
 		require.NoError(t, err)
 		require.NoError(t, os.MkdirAll(root, 0o750))
@@ -406,21 +406,21 @@ func TestSweepRetainsCompletedAndCanaryArtifactRoots(t *testing.T) {
 	q.apiReader = &metadataReader{list: func(list *metav1.PartialObjectMetadataList, _ *client.ListOptions) error {
 		emptyMetadataPage(list, "1", "")
 		list.Items = []metav1.PartialObjectMetadata{
-			{ObjectMeta: metav1.ObjectMeta{UID: types.UID("completed")}},
+			{ObjectMeta: metav1.ObjectMeta{UID: types.UID(testUID(11))}},
 			// A live content UID is an active writer's lease on its artifact
 			// root. Sweeping it would race the writer.
-			{ObjectMeta: metav1.ObjectMeta{UID: types.UID("canary")}},
+			{ObjectMeta: metav1.ObjectMeta{UID: types.UID(testUID(12))}},
 		}
 		return nil
 	}}
 
 	require.NoError(t, q.processSweep(context.Background(), logr.Discard()))
-	for _, uid := range []string{"completed", "canary"} {
+	for _, uid := range []string{testUID(11), testUID(12)} {
 		root, err := artifact.ResolveContentRoot(base, uid)
 		require.NoError(t, err)
 		require.DirExists(t, root)
 	}
-	orphanRoot, err := artifact.ResolveContentRoot(base, "orphan")
+	orphanRoot, err := artifact.ResolveContentRoot(base, testUID(13))
 	require.NoError(t, err)
 	require.NoDirExists(t, orphanRoot)
 }

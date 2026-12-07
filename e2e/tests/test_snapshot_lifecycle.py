@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import time
+import uuid
 from typing import Any
 
 import pytest
@@ -1351,7 +1352,8 @@ def test_orphan_sweep_reclaims_uid_root(
 ) -> None:
     try:
         _, source_node = create_ready_source(config, run, gpu=False)
-        orphan_uid = f"e2e-orphan-{run.suffix}"
+        # The sweep deletes only a directory that is named by a content UID.
+        orphan_uid = str(uuid.uuid4())
         snap.create_artifact_staging_file(
             config, source_node, orphan_uid, origin_cluster_id=snap.cluster_id()
         )
