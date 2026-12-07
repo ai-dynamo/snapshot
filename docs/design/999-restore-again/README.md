@@ -35,7 +35,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Summary
 
-Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts with no result. The agent will then restore a destination container each time it starts again.
+Each destination container's `restore-complete`, `restore-failed` and `cold-start` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts with none of them. The agent will then restore a destination container each time it starts again.
 
 Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
 
