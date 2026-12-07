@@ -507,15 +507,14 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 	started, failedOnly, admitted := startedCheckpointMember, failedCheckpointMember, admittedCheckpointMember
 
 	for _, tc := range []struct {
-		name                                          string
-		members                                       []podGroupMemberObservation
-		admission                                     podGroupAdmission
-		deleting                                      bool
-		pastDeadline                                  bool
-		checkExpiredMembers, checkFailureBeforeExpiry bool
-		previous                                      snapshotv1alpha1.PodGroupSnapshotStatus
-		wantReason                                    string
-		wantMessage                                   string
+		name         string
+		members      []podGroupMemberObservation
+		admission    podGroupAdmission
+		deleting     bool
+		pastDeadline bool
+		previous     snapshotv1alpha1.PodGroupSnapshotStatus
+		wantReason   string
+		wantMessage  string
 	}{
 		{
 			name:        "admission refused",
@@ -548,14 +547,6 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 			members:     []podGroupMemberObservation{failedOnly("a", "CoordinatorLost"), failedOnly("b", "Refused")},
 			wantReason:  snapshotv1alpha1.PodGroupReasonCoordinatorLost,
 			wantMessage: `member "a" (rank 0) failed with CoordinatorLost: CoordinatorLost message`,
-		},
-		{
-			name:                "deadline passed before Ready",
-			checkExpiredMembers: true,
-			members:             []podGroupMemberObservation{checkpointedMember("a"), started("b"), admitted("c")},
-			pastDeadline:        true,
-			wantReason:          snapshotv1alpha1.PodGroupReasonDeadlineExceeded,
-			wantMessage:         "the deadline of 600 seconds passed with 2 of 3 members not checkpointed",
 		},
 		{
 			name:         "deadline passed while admission waited",
@@ -634,14 +625,6 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 			wantMessage: `member "b" (rank 1) failed with First: First message`,
 		},
 		{
-			name:                     "a member failure seen with the deadline wins, since it came first",
-			checkFailureBeforeExpiry: true,
-			members:                  []podGroupMemberObservation{started("a", "CriuDumpFailed"), started("b")},
-			pastDeadline:             true,
-			wantReason:               snapshotv1alpha1.PodGroupReasonMemberFailed,
-			wantMessage:              `member "a" (rank 0) failed with CriuDumpFailed: CriuDumpFailed message`,
-		},
-		{
 			name:         "an own failure seen with the deadline, while another member never reported",
 			members:      []podGroupMemberObservation{admitted("a"), failedOnly("b", "SourcePodGone")},
 			pastDeadline: true,
@@ -712,29 +695,48 @@ func TestDerivePodGroupSnapshotFailureReasons(t *testing.T) {
 				assert.Equal(t, previous.LastTransitionTime, failed.LastTransitionTime)
 			}
 			assert.Nil(t, meta.FindStatusCondition(got.Conditions, snapshotv1alpha1.PodGroupConditionReady))
-			if tc.checkExpiredMembers {
-				assert.Equal(t, checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed), got.Members[0])
-				for _, m := range got.Members[1:] {
-					assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, m.Phase, m.ID)
-					assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, m.Reason, m.ID)
-				}
-				assert.NotNil(t, got.Members[1].StartedAt, "startedAt survives the deadline")
-				observed.members[1].podSnapshot = memberSnapshotReport("b", checkpointFailedReport("CriuDumpFailed"))
-				assert.Equal(t, got, deriveCheckpointForTest(checkpointSpec(ids...), observed, got), "a late failure changes neither the members nor the group")
-			}
-			if tc.checkFailureBeforeExpiry {
-				observed.deadline = checkpointTestTime().Add(time.Hour)
-				before := deriveCheckpointForTest(checkpointSpec(ids...), observed, tc.previous)
-				require.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointing, before.Members[1].Phase,
-					"a peer's failure does not fail a running member")
-				observed.deadline = checkpointTestTime()
-				after := deriveCheckpointForTest(checkpointSpec(ids...), observed, before)
-				assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, after.Members[1].Phase)
-				assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, after.Members[1].Reason)
-				assert.Equal(t, failed, meta.FindStatusCondition(after.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
-			}
 		})
 	}
+}
+
+func TestDerivePodGroupSnapshotDeadlineEndsOnlyUnfinishedMembers(t *testing.T) {
+	spec := checkpointSpec("a", "b", "c")
+	observed := checkpointObservation(checkpointedMember("a"), startedCheckpointMember("b"), admittedCheckpointMember("c"))
+	observed.deadline = checkpointTestTime()
+	got := deriveCheckpointForTest(spec, observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
+	failed := requirePodGroupCondition(t, got.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+	assert.Equal(t, metav1.ConditionTrue, failed.Status)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, failed.Reason)
+	assert.Equal(t, "the deadline of 600 seconds passed with 2 of 3 members not checkpointed", failed.Message)
+	assert.Nil(t, meta.FindStatusCondition(got.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+	assert.Equal(t, checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed), got.Members[0])
+	for _, m := range got.Members[1:] {
+		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, m.Phase, m.ID)
+		assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, m.Reason, m.ID)
+	}
+	assert.NotNil(t, got.Members[1].StartedAt, "startedAt survives the deadline")
+	observed.members[1].podSnapshot = memberSnapshotReport("b", checkpointFailedReport("CriuDumpFailed"))
+	assert.Equal(t, got, deriveCheckpointForTest(spec, observed, got), "a late failure changes neither the members nor the group")
+}
+
+func TestDerivePodGroupSnapshotDeadlineKeepsFirstCause(t *testing.T) {
+	spec := checkpointSpec("a", "b")
+	observed := checkpointObservation(startedCheckpointMember("a", "CriuDumpFailed"), startedCheckpointMember("b"))
+	before := deriveCheckpointForTest(spec, observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
+	require.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointing, before.Members[1].Phase,
+		"a peer's failure does not fail a running member")
+	observed.deadline = checkpointTestTime()
+	want := requirePodGroupCondition(t, before.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+	assert.Equal(t, metav1.ConditionTrue, want.Status)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, want.Reason)
+	assert.Equal(t, `member "a" (rank 0) failed with CriuDumpFailed: CriuDumpFailed message`, want.Message)
+	firstReadAtDeadline := deriveCheckpointForTest(spec, observed, snapshotv1alpha1.PodGroupSnapshotStatus{})
+	assert.Equal(t, want, requirePodGroupCondition(t, firstReadAtDeadline.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+	assert.Nil(t, meta.FindStatusCondition(firstReadAtDeadline.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+	after := deriveCheckpointForTest(spec, observed, before)
+	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, after.Members[1].Phase)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, after.Members[1].Reason)
+	assert.Equal(t, want, requirePodGroupCondition(t, after.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 }
 
 func TestDerivePodGroupSnapshotNoFailure(t *testing.T) {
@@ -903,7 +905,7 @@ func TestDerivePodGroupSnapshotCapsMessages(t *testing.T) {
 		observed := checkpointObservation(podGroupMemberObservation{}, podGroupMemberObservation{})
 		got := deriveCheckpointAtForTest(checkpointSpec("a", "b"), observed, snapshotv1alpha1.PodGroupSnapshotStatus{}, checkpointTestTime(), podGroupRefusal(long))
 
-		require.NotNil(t, meta.FindStatusCondition(got.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+		requirePodGroupCondition(t, got.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 		for _, cond := range got.Conditions {
 			assert.Equal(t, long[:maxConditionMessageLength-1], cond.Message, cond.Type)
 		}
@@ -1043,10 +1045,9 @@ func TestCheckpointReadyWithdrawalCapsMessage(t *testing.T) {
 	contentStatus, ready := derivePodGroupSnapshotContentStatus(observed, fixture.group.Status, checkpointTestTime())
 	require.NotNil(t, contentStatus)
 	status := derivePodGroupSnapshotStatus(&fixture.group.Spec, observed, contentStatus, ready, fixture.group.Status, podGroupAdmission{}, checkpointTestTime())
-	contentReady := meta.FindStatusCondition(contentStatus.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	groupReady := meta.FindStatusCondition(status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	contentReady := requirePodGroupCondition(t, contentStatus.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	groupReady := requirePodGroupCondition(t, status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	for _, ready := range []*metav1.Condition{contentReady, groupReady} {
-		require.NotNil(t, ready)
 		assert.Equal(t, metav1.ConditionFalse, ready.Status)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, ready.Reason)
 		assert.Len(t, ready.Message, maxConditionMessageLength)

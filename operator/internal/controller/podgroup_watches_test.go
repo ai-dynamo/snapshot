@@ -28,7 +28,7 @@ func TestSnapshotDependencyWatches(t *testing.T) {
 	}}
 	other := checkpointRequest("b")
 	other.UID = "other-uid"
-	r, _ := checkpointReconciler(t, group, other)
+	r, _ := checkpointReconciler(sharedCheckpointClients(group, other))
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(group)}}
 
 	t.Log("Map each snapshot dependency to the waiting request")

@@ -50,8 +50,8 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 	fixture := newRestoreFixture(t, []string{"b", "a"}, withRunningRestorePods)
 	restore := fixture.attempt
 	objects := fixture.objects()
-	r, _ := restoreReconciler(objects...)
-	formed := reconcileRegistration(t, r, restore)
+	forming, _ := restoreReconciler(objects...)
+	formed := reconcileRegistration(t, forming, restore)
 
 	// Use an independent live reader with different addresses and IDs.
 	liveFixture := newRestoreFixture(t, []string{"b", "a"}, withFormedRestore)
@@ -84,7 +84,7 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 	api := restoreStore(liveObjects...)
 	var statusWrites [][]byte
 	var subresources []string
-	cache := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(forming.Client.(client.WithWatch), interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subresource string, obj client.Object,
 			patch client.Patch, opts ...client.SubResourcePatchOption,
 		) error {
@@ -97,7 +97,7 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 			return c.SubResource(subresource).Patch(ctx, obj, patch, opts...)
 		},
 	})
-	r, _ = restoreReconcilerWithClients(cache, api)
+	r, _ := restoreReconcilerWithClients(cache, api)
 	pinned := reconcileRegistration(t, r, formed)
 	require.Equal(t, []string{"status"}, subresources)
 	require.Len(t, statusWrites, 1)
@@ -227,16 +227,9 @@ func TestRestoreOutcomeAfterPinsUsesMemberReports(t *testing.T) {
 	restore := fixture.attempt
 	objects := fixture.objects()
 	pods := fixture.pods
-	r, _ := restoreReconciler(objects...)
-	pinned := reconcileRegistration(t, r, restore)
-	require.True(t, restoreHasPins(&pinned.Status))
-	snapshot := fixture.snapshot
-	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(snapshot), snapshot))
-	snapshot.Status.Conditions = nil
-	require.NoError(t, r.Status().Update(t.Context(), snapshot))
-
+	store := restoreStore(objects...)
 	var sourceReads []client.ObjectKey
-	cache := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(store, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			switch obj.(type) {
 			case *snapshotv1alpha1.PodGroupSnapshot, *snapshotv1alpha1.PodGroupSnapshotContent:
@@ -245,7 +238,15 @@ func TestRestoreOutcomeAfterPinsUsesMemberReports(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	r, _ = restoreReconcilerWithClients(cache, cache)
+	r, _ := restoreReconcilerWithClients(cache, cache)
+	pinned := reconcileRegistration(t, r, restore)
+	require.True(t, restoreHasPins(&pinned.Status))
+	snapshot := fixture.snapshot
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(snapshot), snapshot))
+	snapshot.Status.Conditions = nil
+	require.NoError(t, r.Status().Update(t.Context(), snapshot))
+
+	sourceReads = nil
 	got := reconcileRegistration(t, r, restore)
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 	assert.Equal(t, pinned.Status.Members, got.Status.Members)
@@ -421,7 +422,33 @@ func TestRestoreOutcomeSurvivesRegistrationReadErrors(t *testing.T) {
 			t.Log("Pin two members and report that the first member has released")
 			fixture := newRestoreFixture(t, []string{"a", "b"}, withFormedRestore)
 			restore := fixture.attempt
-			r, _ := restoreReconciler(fixture.objects()...)
+			store := restoreStore(fixture.objects()...)
+			retired := snapshotv1alpha1.PodGroupRestorePod{Name: "restore-b-retired", UID: "uid-b-retired", MemberID: "b"}
+			readErr := errors.New("registration read unavailable")
+			inject := false
+			api := interceptor.NewClient(store, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Pod); ok && inject && tc.retiredPodRead && key.Name == retired.Name {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			})
+			cache := interceptor.NewClient(store, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && inject && tc.snapshotRead {
+						return readErr
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*corev1.PodList); ok && inject && tc.candidateList {
+						return readErr
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+			r, _ := restoreReconcilerWithClients(cache, api)
 			pinned := reconcileRegistration(t, r, restore)
 			require.True(t, restoreHasPins(&pinned.Status))
 			writeRestoreReport(t, r.Client, fixture.pods[0], restoreStartedReport(), restoreReleasedReport())
@@ -430,7 +457,6 @@ func TestRestoreOutcomeSurvivesRegistrationReadErrors(t *testing.T) {
 				past := metav1.NewTime(time.Now().Add(-2 * time.Hour))
 				pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
 			}
-			retired := snapshotv1alpha1.PodGroupRestorePod{Name: "restore-b-retired", UID: "uid-b-retired", MemberID: "b"}
 			if tc.retiredPodRead {
 				pinned.Status.Pods = append(pinned.Status.Pods, retired)
 			}
@@ -440,26 +466,7 @@ func TestRestoreOutcomeSurvivesRegistrationReadErrors(t *testing.T) {
 			if tc.latePod {
 				require.NoError(t, r.Create(t.Context(), late))
 			}
-			readErr := errors.New("registration read unavailable")
-			api := r.NonCacheReadClient.(client.WithWatch)
-			if tc.retiredPodRead {
-				api = failLivePodRead(api, client.ObjectKey{Namespace: restore.Namespace, Name: retired.Name}, readErr)
-			}
-			cache := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && tc.snapshotRead {
-						return readErr
-					}
-					return c.Get(ctx, key, obj, opts...)
-				},
-				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-					if _, ok := list.(*corev1.PodList); ok && tc.candidateList {
-						return readErr
-					}
-					return c.List(ctx, list, opts...)
-				},
-			})
-			r, _ = restoreReconcilerWithClients(cache, api)
+			inject = true
 
 			t.Log("Preserve registrations and record the fixed members' outcomes despite the error")
 			key := client.ObjectKeyFromObject(restore)
@@ -492,16 +499,25 @@ func TestRestoreOutcomeRequiresAllFixedMemberReads(t *testing.T) {
 	attempt := fixture.attempt
 	objects := fixture.objects()
 	pods := fixture.pods
-	r, _ := restoreReconciler(objects...)
+	store := restoreStore(objects...)
+	readErr := errors.New("read fixed member from API server")
+	inject := false
+	api := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Pod); ok && inject && key == client.ObjectKeyFromObject(pods[1]) {
+				return readErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r, _ := restoreReconcilerWithClients(store, api)
 	pinned := reconcileRegistration(t, r, attempt)
 	require.True(t, restoreHasPins(&pinned.Status))
 	past := metav1.NewTime(time.Now().Add(-2 * time.Hour).Truncate(time.Second))
 	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &past, &past
 	require.NoError(t, r.Status().Update(t.Context(), pinned))
 	writeRestoreReport(t, r.Client, pods[0], restoreStartedReport(), restoreReleasedReport())
-	readErr := errors.New("read fixed member from API server")
-	api := failLivePodRead(r.NonCacheReadClient.(client.WithWatch), client.ObjectKeyFromObject(pods[1]), readErr)
-	r, _ = restoreReconcilerWithClients(r.Client, api)
+	inject = true
 
 	key := client.ObjectKeyFromObject(attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})

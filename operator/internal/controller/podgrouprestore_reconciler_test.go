@@ -158,27 +158,29 @@ func TestRestoreClaimFenceRejectsStaleAttempt(t *testing.T) {
 			attempt := fixture.attempt
 			objects := fixture.objects()
 			pod := restoreTargetPod(t, "a")
-			r, _ := restoreReconciler(append(objects, attempt, pod)...)
-
-			t.Log("Record the Pod before setting up the stale attempt read")
-			saved := reconcileRegistration(t, r, attempt)
-			require.Len(t, saved.Status.Pods, 1)
-			require.False(t, saved.Status.Pods[0].Claimed)
-
+			store := restoreStore(append(objects, attempt, pod)...)
+			stale := false
 			var attemptReads int
-			api := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			api := interceptor.NewClient(store, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if err := c.Get(ctx, key, obj, opts...); err != nil {
 						return err
 					}
-					if _, ok := obj.(*snapshotv1alpha1.PodGroupRestore); ok {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupRestore); ok && stale {
 						attemptReads++
 						obj.SetResourceVersion("newer")
 					}
 					return nil
 				},
 			})
-			r, _ = restoreReconcilerWithClients(r.Client, api)
+			r, _ := restoreReconcilerWithClients(store, api)
+
+			t.Log("Record the Pod before setting up the stale attempt read")
+			saved := reconcileRegistration(t, r, attempt)
+			require.Len(t, saved.Status.Pods, 1)
+			require.False(t, saved.Status.Pods[0].Claimed)
+
+			stale = true
 
 			t.Log("Reconcile the saved status and check the live fence")
 			var logs strings.Builder
@@ -600,10 +602,10 @@ func TestRestoreCleanupKeepsFinalizerWhenRecordedPodReadFails(t *testing.T) {
 	now := metav1.Now()
 	attempt.DeletionTimestamp = &now
 	attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: "restore-a", UID: "uid-a", MemberID: "a"}}
-	r, _ := restoreReconciler(append(objects, attempt)...)
+	store := restoreStore(append(objects, attempt)...)
 	readErr := errors.New("live Pod lookup failed")
-	api := failLivePodRead(r.NonCacheReadClient.(client.WithWatch), client.ObjectKey{Namespace: attempt.Namespace, Name: "restore-a"}, readErr)
-	r, _ = restoreReconcilerWithClients(r.Client, api)
+	api := failLivePodRead(store, client.ObjectKey{Namespace: attempt.Namespace, Name: "restore-a"}, readErr)
+	r, _ := restoreReconcilerWithClients(store, api)
 
 	key := client.ObjectKeyFromObject(attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
@@ -694,36 +696,43 @@ func TestRestoreRegistrationCap(t *testing.T) {
 	}
 }
 
-// TestRestoreRegistrationPodWatch checks all three ways a Pod event maps to an attempt.
+// TestRestoreRegistrationPodWatch checks that a patch can wake both the
+// attempt that already knows the Pod and the one from its current labels.
 func TestRestoreRegistrationPodWatch(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		sourceExists bool
+	f := newRestoreFixture(t, []string{"a"})
+	pod := restoreTargetPod(t, "a")
+	f.attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
+	f.includeAttempt = true
+	r, _ := restoreReconciler(f.objects()...)
+	first := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.attempt)}
+	assert.Equal(t, []reconcile.Request{first}, r.podToGroupRestores(t.Context(), pod))
+	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(f.attempt.UID)
+	assert.Equal(t, []reconcile.Request{first}, r.podToGroupRestores(t.Context(), pod))
+	pod.Labels["replica"] = "two"
+	second := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: pod.Namespace,
+		Name: podGroupRestoreName("group", f.attempt.Spec.SnapshotRef.UID, "app=decode,replica=two")}}
+	assert.ElementsMatch(t, []reconcile.Request{first, second}, r.podToGroupRestores(t.Context(), pod))
+}
+
+func TestRestorePodWatchUsesRecordedUID(t *testing.T) {
+	for _, snapshot := range []struct {
+		name   string
+		change func(*restoreFixture)
 	}{
-		{"source exists", true},
-		{"source gone", false},
+		{"source exists", func(*restoreFixture) {}},
+		{"source gone", func(f *restoreFixture) { f.snapshot = nil }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(snapshot.name, func(t *testing.T) {
 			f := newRestoreFixture(t, []string{"a"})
+			snapshot.change(&f)
 			pod := restoreTargetPod(t, "a")
 			f.attempt.Status.Pods = []snapshotv1alpha1.PodGroupRestorePod{{Name: pod.Name, UID: pod.UID, MemberID: "a"}}
 			f.includeAttempt = true
-			if !tc.sourceExists {
-				f.snapshot = nil
-			}
 			r, _ := restoreReconciler(f.objects()...)
-			first := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(f.attempt)}
-			assert.Equal(t, []reconcile.Request{first}, r.podToGroupRestores(t.Context(), pod))
-			if tc.sourceExists {
-				pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(f.attempt.UID)
-				assert.Equal(t, []reconcile.Request{first}, r.podToGroupRestores(t.Context(), pod))
-				pod.Labels["replica"] = "two"
-				second := reconcile.Request{NamespacedName: client.ObjectKey{Namespace: pod.Namespace,
-					Name: podGroupRestoreName("group", f.attempt.Spec.SnapshotRef.UID, "app=decode,replica=two")}}
-				assert.ElementsMatch(t, []reconcile.Request{first, second}, r.podToGroupRestores(t.Context(), pod))
-			}
+			want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(f.attempt)}}
+			assert.Equal(t, want, r.podToGroupRestores(t.Context(), pod))
 			pod.Annotations = nil
-			assert.Equal(t, []reconcile.Request{first}, r.podToGroupRestores(t.Context(), pod), "the declaration was removed")
+			assert.Equal(t, want, r.podToGroupRestores(t.Context(), pod), "the declaration was removed")
 			pod.UID = "replacement"
 			assert.Empty(t, r.podToGroupRestores(t.Context(), pod), "a same-name replacement has a different UID")
 		})

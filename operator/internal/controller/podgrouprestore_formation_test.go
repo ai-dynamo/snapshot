@@ -137,23 +137,23 @@ func TestRestoreFormationBlockerOrder(t *testing.T) {
 		f.pods[1].Annotations[podcontract.RestoreGroupUIDAnnotation] = "another-attempt"
 	}
 	unscheduled := func(f *restoreFixture) { f.pods[2].Spec.NodeName = "" }
+	unscheduledPeer := func(f *restoreFixture) { f.pods[1].Spec.NodeName = "" }
 	agent := func(f *restoreFixture) { delete(f.agents[1].Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation) }
 	destination := func(f *restoreFixture) { f.pods[2].Status.PodIP = "" }
 	for _, tc := range []struct {
 		name, reason, message string
 		first, second         func(*restoreFixture)
-		wantJoined            *int32
+		wantJoined            int32
 	}{
-		{"source before artifacts", snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot", notReady, unavailable, nil},
-		{"artifacts before undeclared member", snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "member \"a\"", unavailable, unknown, nil},
-		{"undeclared member before duplicate", snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "unknown", unknown, duplicate, ptr.To(int32(1))},
-		{"duplicate before invalid", snapshotv1alpha1.PodGroupReasonDuplicateMember, "both name member", duplicate, invalid, ptr.To(int32(2))},
-		{"invalid before missing", snapshotv1alpha1.PodGroupReasonPodContractInvalid, "startup gate", invalid, missing, nil},
-		{"missing before unscheduled", snapshotv1alpha1.PodGroupReasonMembersMissing, "b", missing, unscheduled, nil},
-		{"unscheduled before agent", snapshotv1alpha1.PodGroupReasonPodNotScheduled, "restore-c", unscheduled, agent, nil},
-		{"agent before destination", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, "node-b", agent, destination, nil},
-		{"undeclared member before unscheduled peer", snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "unknown", unknown,
-			func(f *restoreFixture) { f.pods[1].Spec.NodeName = "" }, ptr.To(int32(2))},
+		{"source before artifacts", snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot", notReady, unavailable, 3},
+		{"artifacts before undeclared member", snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "member \"a\"", unavailable, unknown, 2},
+		{"undeclared member before duplicate", snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "unknown", unknown, duplicate, 1},
+		{"duplicate before invalid", snapshotv1alpha1.PodGroupReasonDuplicateMember, "both name member", duplicate, invalid, 2},
+		{"invalid before missing", snapshotv1alpha1.PodGroupReasonPodContractInvalid, "startup gate", invalid, missing, 1},
+		{"missing before unscheduled", snapshotv1alpha1.PodGroupReasonMembersMissing, "b", missing, unscheduled, 2},
+		{"unscheduled before agent", snapshotv1alpha1.PodGroupReasonPodNotScheduled, "restore-c", unscheduled, agent, 3},
+		{"agent before destination", snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, "node-b", agent, destination, 3},
+		{"undeclared member before unscheduled peer", snapshotv1alpha1.PodGroupReasonMemberNotCaptured, "unknown", unknown, unscheduledPeer, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Introduce two independent blockers and check which one controls formation")
@@ -166,9 +166,7 @@ func TestRestoreFormationBlockerOrder(t *testing.T) {
 			assert.Nil(t, got.Status.FormedTime)
 			assert.Equal(t, int32(3), got.Status.TotalMembers)
 			assert.Nil(t, got.Status.ReleasedMembers)
-			if tc.wantJoined != nil {
-				assert.Equal(t, tc.wantJoined, got.Status.JoinedMembers, "only distinct declared IDs count")
-			}
+			assert.Equal(t, ptr.To(tc.wantJoined), got.Status.JoinedMembers, "only distinct declared IDs count")
 		})
 	}
 }
@@ -633,53 +631,62 @@ func TestRestoreFormationConfirmationCrossesDeadline(t *testing.T) {
 }
 
 // TestRestoreFormationConfirmsLiveState checks the API server confirmation
-// when the cache could form or cancel using stale information.
+// when the cache could form using stale information.
 func TestRestoreFormationConfirmsLiveState(t *testing.T) {
 	for _, tc := range []struct {
-		name, blocker, message string
-		changeCache, changeAPI func(*restoreFixture)
+		name, condition, reason, message string
+		status                           metav1.ConditionStatus
+		change                           func(*restoreFixture)
 	}{
-		{name: "destination stopped", blocker: snapshotv1alpha1.PodGroupReasonDestinationNotRunning, message: "not running",
-			changeAPI: func(f *restoreFixture) { f.pods[0].Status.ContainerStatuses[0].State = corev1.ContainerState{} }},
-		{name: "agent loses protocol", blocker: snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable, message: "does not support pod groups",
-			changeAPI: func(f *restoreFixture) { delete(f.agents[0].Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation) }},
-		{name: "snapshot gone", changeAPI: func(f *restoreFixture) { f.snapshot = nil }},
-		{name: "snapshot replaced", changeAPI: func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
-		{name: "snapshot deleting", changeAPI: func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
-		{name: "snapshot cache miss", changeCache: func(f *restoreFixture) { f.snapshot = nil }},
+		{"destination stopped", snapshotv1alpha1.PodGroupConditionFormed, snapshotv1alpha1.PodGroupReasonDestinationNotRunning,
+			"not running", metav1.ConditionFalse,
+			func(f *restoreFixture) { f.pods[0].Status.ContainerStatuses[0].State = corev1.ContainerState{} }},
+		{"agent loses protocol", snapshotv1alpha1.PodGroupConditionFormed, snapshotv1alpha1.PodGroupReasonNodeNotGroupCapable,
+			"does not support pod groups", metav1.ConditionFalse,
+			func(f *restoreFixture) { delete(f.agents[0].Annotations, snapshotv1alpha1.PodGroupProtocolsAnnotation) }},
+		{"snapshot gone", snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonCancelled,
+			`PodGroupSnapshot "group"`, metav1.ConditionTrue, func(f *restoreFixture) { f.snapshot = nil }},
+		{"snapshot replaced", snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonCancelled,
+			`PodGroupSnapshot "group"`, metav1.ConditionTrue, func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
+		{"snapshot deleting", snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonCancelled,
+			`PodGroupSnapshot "group"`, metav1.ConditionTrue, func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Log("Reconcile an attempt against different cache and API server observations")
 			cached := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
 			live := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
-			if tc.changeCache != nil {
-				tc.changeCache(&cached)
-			}
-			if tc.changeAPI != nil {
-				tc.changeAPI(&live)
-			}
+			tc.change(&live)
 			r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
 
 			got := reconcileRegistration(t, r, cached.attempt)
-			switch {
-			case tc.blocker != "":
-				requireFormationReason(t, got, tc.blocker, tc.message)
-				assert.Nil(t, got.Status.FormedTime)
-			case tc.changeCache != nil:
-				assert.Nil(t, got.Status.FormedTime)
-				requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for")
-				assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
 
-				t.Log("Deliver the snapshot watch before forming")
-				watchSnapshot := live.snapshot.DeepCopy()
-				watchSnapshot.ResourceVersion = ""
-				require.NoError(t, r.Create(t.Context(), watchSnapshot))
-				require.NotNil(t, reconcileRegistration(t, r, cached.attempt).Status.FormedTime)
-			default:
-				requireFormationFailure(t, got, snapshotv1alpha1.PodGroupReasonCancelled, "PodGroupSnapshot \"group\"")
-			}
+			condition := requirePodGroupCondition(t, got.Status.Conditions, tc.condition)
+			assert.Equal(t, tc.status, condition.Status)
+			assert.Equal(t, tc.reason, condition.Reason)
+			assert.Contains(t, condition.Message, tc.message)
+			assert.Nil(t, got.Status.FormedTime)
+			assert.Empty(t, got.Status.Members)
+			assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted))
 		})
 	}
+}
+
+func TestRestoreFormationWaitsForSnapshotWatch(t *testing.T) {
+	cached := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	live := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)
+	cached.snapshot = nil
+	r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
+
+	t.Log("A live snapshot prevents cancellation while its watch lags")
+	got := reconcileRegistration(t, r, cached.attempt)
+	assert.Nil(t, got.Status.FormedTime)
+	requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for")
+	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+
+	t.Log("Deliver the snapshot watch before forming")
+	watchSnapshot := live.snapshot.DeepCopy()
+	watchSnapshot.ResourceVersion = ""
+	require.NoError(t, r.Create(t.Context(), watchSnapshot))
+	require.NotNil(t, reconcileRegistration(t, r, cached.attempt).Status.FormedTime)
 }
 
 // TestRestoreFormationConfirmsCandidateSet checks for a duplicate Pod that

@@ -5,12 +5,10 @@ package controller
 
 import (
 	"context"
-	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -108,14 +106,14 @@ func newCheckpointMemberFixture(group *snapshotv1alpha1.PodGroupSnapshot, rank i
 	return checkpointMemberFixture{snapshot: snap, content: content}
 }
 
-// checkpointReconcilerWithAPIServer returns a reconciler whose cache holds cached
-// while the API server holds live. Group status writes and new records are
-// visible to both readers.
-func checkpointReconcilerWithAPIServer(t *testing.T, cached, live []client.Object) (*PodGroupSnapshotReconciler, *record.FakeRecorder) {
-	t.Helper()
-	return checkpointReconcilerWithClients(checkpointClients(cached, live))
+// sharedCheckpointClients uses the same store for cache and API reads.
+func sharedCheckpointClients(objects ...client.Object) (client.WithWatch, client.WithWatch) {
+	store := checkpointStore(objects...)
+	return store, store
 }
 
+// checkpointClients starts the cache and API server from independent objects.
+// Group status writes and newly created records reach both stores.
 func checkpointClients(cached, live []client.Object) (client.WithWatch, client.WithWatch) {
 	api := checkpointStore(live...)
 	cache := interceptor.NewClient(checkpointStore(cached...), interceptor.Funcs{
