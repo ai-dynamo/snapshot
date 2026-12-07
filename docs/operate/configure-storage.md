@@ -74,7 +74,9 @@ A PVC `SnapshotStore` can name the snapshot volume or a claim listed in
 listed claim at `/checkpoints/.claims/<claimName>`.
 
 With `operator.bindNewContents` on, a store on a listed claim becomes `Ready`;
-with it off, the operator checks only the default store. New snapshots still
+with it off, the operator checks only the default store. Turn it on after the
+agent rollout finishes; see
+[Enable Artifact Addressing](#enable-artifact-addressing). New snapshots still
 bind only through the store at the location of the `storage.*` values; see
 [Default Store](#default-store).
 
