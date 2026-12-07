@@ -120,8 +120,8 @@ func deriveCheckpointAtForTest(spec *snapshotv1alpha1.PodGroupSnapshotSpec, obse
 	observed.groupContent = record
 	bound := previous
 	bound.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
-	contentStatus := derivePodGroupSnapshotContentStatus(observed, bound, now)
-	return derivePodGroupSnapshotStatus(spec, observed, contentStatus, previous, admission, now)
+	contentStatus, ready := derivePodGroupSnapshotContentStatus(observed, bound, now)
+	return derivePodGroupSnapshotStatus(spec, observed, contentStatus, ready, previous, admission, now)
 }
 
 // checkpointMemberStatus is a member status entry as an earlier reconcile wrote it.
@@ -153,7 +153,7 @@ func TestBindPodGroupSnapshotContent(t *testing.T) {
 	}
 	observed := checkpointObservation(podGroupMemberObservation{}, podGroupMemberObservation{})
 	observed.groupContent = record
-	pending := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, podGroupAdmission{}, checkpointTestTime())
+	pending := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, nil, group.Status, podGroupAdmission{}, checkpointTestTime())
 
 	bound := bindPodGroupSnapshotContent(pending, record, sources)
 
@@ -170,7 +170,7 @@ func TestBindPodGroupSnapshotContent(t *testing.T) {
 	}
 	sources[0].UID = "changed"
 	assert.Equal(t, types.UID("uid-a"), bound.Members[0].SourcePod.UID)
-	again := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, bound, podGroupAdmission{}, checkpointTestTime())
+	again := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, nil, bound, podGroupAdmission{}, checkpointTestTime())
 	assert.Equal(t, bound.Members, again.Members)
 }
 
@@ -1040,9 +1040,9 @@ func TestCheckpointReadyWithdrawalCapsMessage(t *testing.T) {
 	}
 
 	t.Log("Withdraw Ready with a diagnostic that fits both status schemas")
-	contentStatus := derivePodGroupSnapshotContentStatus(observed, fixture.group.Status, checkpointTestTime())
+	contentStatus, ready := derivePodGroupSnapshotContentStatus(observed, fixture.group.Status, checkpointTestTime())
 	require.NotNil(t, contentStatus)
-	status := derivePodGroupSnapshotStatus(&fixture.group.Spec, observed, contentStatus, fixture.group.Status, podGroupAdmission{}, checkpointTestTime())
+	status := derivePodGroupSnapshotStatus(&fixture.group.Spec, observed, contentStatus, ready, fixture.group.Status, podGroupAdmission{}, checkpointTestTime())
 	contentReady := meta.FindStatusCondition(contentStatus.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	groupReady := meta.FindStatusCondition(status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	for _, ready := range []*metav1.Condition{contentReady, groupReady} {

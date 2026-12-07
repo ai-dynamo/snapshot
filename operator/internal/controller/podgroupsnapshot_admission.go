@@ -35,9 +35,6 @@ func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 	if group.Status.BoundGroupContentRef != nil {
 		for rank, member := range observed.members {
 			if member.occupied != nil && member.podSnapshot == nil && !member.podSnapshotDeleted {
-				if observed.groupContent == nil && metav1.IsControlledBy(member.occupied, group) {
-					continue
-				}
 				return podGroupAdmission{podGroupAdmissionWaiting, snapshotv1alpha1.ReasonPodSnapshotNameConflict,
 					fmt.Sprintf("member %q: PodSnapshot %q holds its name", group.Spec.Members[rank].ID, member.occupied.Name)}, nil, nil
 			}
