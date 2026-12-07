@@ -192,9 +192,9 @@ alone. The table reports primary-workload point estimates.
 | 8B | Dynamo-vLLM | +0.10% | −3.79% |
 | 27B FP8 | vLLM | −1.67% | −0.17% |
 | 27B FP8 | SGLang | +1.20% | −0.36% |
-| 27B FP8 | Dynamo-vLLM | −1.92% | −2.24% |
+| 27B FP8 | Dynamo-vLLM | −1.91% | −2.24% |
 
-Primary blocking estimates ranged from **−1.92% to +1.20%**. No individual
+Primary blocking estimates ranged from **−1.91% to +1.20%**. No individual
 interval established increased serving CPU cost from blocking.
 
 Dynamo's restore comparisons showed reduced CPU cost for 0.6B, **−3.07% [−5.39%,

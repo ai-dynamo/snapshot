@@ -35,11 +35,16 @@ changes.
 | vllm | blocked / allowed | +0.40% | -1.02% to +1.84% | interval excludes a >3% regression |
 | vllm | restored-blocked / blocked | -0.13% | -2.16% to +1.93% | interval excludes a >3% regression |
 
-The CSV includes per-run throughput, latency, time to first token (TTFT),
-inter-token latency (ITL), and client CPU measurements. The JSON includes all
-workloads/concurrencies and individual paired ratios. Intervals are per
-comparison; five repeats provide limited precision. Rows with fewer than 1000
-requests have sparse p99 estimates. Latency, TTFT, and ITL are in milliseconds.
+The packaged CSV files contain comparison-level rows. The [per-run
+metrics](metrics-comparison.json) contain throughput, latency, time to first
+token (TTFT), inter-token latency (ITL), and CPU measurements. For each
+`provenance` pair, divide the numerator run's metric by the denominator run's
+metric to derive its ratio. Use `numerator_cell` and `denominator_cell` to find
+the corresponding `cell` in `runs`.
+
+Intervals are per comparison; five repeats provide limited precision. Runs with
+fewer than 1000 requests have sparse p99 estimates. Latency, TTFT, and ITL are
+in milliseconds.
 
 Dynamo scope: GPU worker policy varied; frontend configuration, node, image,
 resources, and allowed policy matched. Its chart-default frontend has a one-CPU
@@ -94,8 +99,10 @@ Hardware-policy amendment: the original results use fixed per-path GPU UUIDs.
 Later results use the user-approved verified H100 pool with identical model,
 memory, driver, node, resources, and MIG-disabled checks. Cross-condition GPU
 assignments may differ. Pooled intervals include hardware variation and combine
-these assignment policies; the JSON separately reports policy strata, same-GPU
-pair counts, and each GPU pair. Interpret pooled differences as effects that
+these assignment policies. The JSON records per-pair policy labels and a
+same-GPU count for each comparison. Per-run records include GPU IDs; join the
+`provenance` pairs with `runs` to inspect each GPU pair. Separate estimates by
+policy stratum are not included. Interpret pooled differences as effects that
 include cross-device variation. The first 144 accepted cells were preserved
 without modification. The original archive holds the inventory and amendment
 receipt under `gpu-policy-relaxation/`.
