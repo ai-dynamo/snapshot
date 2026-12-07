@@ -113,24 +113,15 @@ func confirmPodGroupWork[T client.Object](
 	return false, nil
 }
 
-// podGroupRequeue schedules the deadline for unfinished work. Dependency
-// watches requeue waits before the deadline.
-func podGroupRequeue(deadline, now time.Time, members []podGroupMemberView) time.Duration {
-	for _, member := range members {
-		if !member.done && !member.failed {
-			return max(0, deadline.Sub(now))
-		}
+// podGroupDeadlineRequeue uses the remaining wall time to schedule unfinished
+// work. If the deadline passed during the reads, requeue immediately.
+func podGroupDeadlineRequeue(deadline, observedAt time.Time, members []podGroupMemberView) time.Duration {
+	if deadline.After(observedAt) && slices.ContainsFunc(members, func(member podGroupMemberView) bool {
+		return !member.done && !member.failed
+	}) {
+		return requeueAtPodGroupDeadline(deadline)
 	}
 	return 0
-}
-
-// podGroupDeadlineRequeue uses the remaining wall time to schedule the
-// deadline. If it passed during the reads, requeue immediately to observe it.
-func podGroupDeadlineRequeue(deadline, observedAt time.Time, members []podGroupMemberView) time.Duration {
-	if podGroupRequeue(deadline, observedAt, members) == 0 {
-		return 0
-	}
-	return requeueAtPodGroupDeadline(deadline)
 }
 
 // requeueAtPodGroupDeadline keeps the delay positive because a nonpositive
@@ -160,11 +151,6 @@ func podGroupAgentEvents(namespace string, selector labels.Selector) predicate.P
 	}
 }
 
-// podGroupsWaitingForAgents finds groups blocked by their node agents.
-func podGroupsWaitingForAgents(ctx context.Context, reader client.Reader, list client.ObjectList) []reconcile.Request {
-	return listRequests(ctx, reader, list, client.MatchingFields{podGroupAgentWaitField: "true"})
-}
-
 // listRequests maps an indexed cache list to reconcile keys.
 func listRequests(ctx context.Context, reader client.Reader, list client.ObjectList, opts ...client.ListOption) []reconcile.Request {
 	if err := reader.List(ctx, list, opts...); err != nil {
@@ -182,6 +168,7 @@ func listRequests(ctx context.Context, reader client.Reader, list client.ObjectL
 	return requests
 }
 
+// appendDistinctRequests adds only reconcile keys that have not been queued here.
 func appendDistinctRequests(requests []reconcile.Request, extra ...reconcile.Request) []reconcile.Request {
 	for _, req := range extra {
 		if !slices.Contains(requests, req) {

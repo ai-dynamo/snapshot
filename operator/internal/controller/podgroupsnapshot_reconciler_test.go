@@ -1139,7 +1139,6 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 }
 
 func TestPodGroupSnapshotRequeue(t *testing.T) {
-	now := checkpointTestTime()
 	for _, tc := range []struct {
 		name     string
 		untilEnd time.Duration
@@ -1158,7 +1157,10 @@ func TestPodGroupSnapshotRequeue(t *testing.T) {
 			for _, phase := range tc.phases {
 				members = append(members, snapshotv1alpha1.PodGroupSnapshotMemberStatus{Phase: phase})
 			}
-			assert.Equal(t, tc.want, podGroupRequeue(now.Add(tc.untilEnd), now, podGroupSnapshotMemberViews(members)))
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				assert.Equal(t, tc.want, podGroupDeadlineRequeue(now.Add(tc.untilEnd), now, podGroupSnapshotMemberViews(members)))
+			})
 		})
 	}
 }

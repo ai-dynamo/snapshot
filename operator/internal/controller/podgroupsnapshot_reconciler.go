@@ -138,7 +138,7 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	} else if readErr == nil && !deleting {
 		// The binding must reach the watch before any child is created.
 		if err := r.createMemberPodSnapshots(ctx, group, observed); err != nil {
-			return ctrl.Result{}, errors.Join(readErr, err)
+			return ctrl.Result{}, err
 		}
 	}
 
@@ -673,7 +673,12 @@ func (r *PodGroupSnapshotReconciler) reconcileGroupContent(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, existing *snapshotv1alpha1.PodGroupSnapshotContent,
 ) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
 	if existing != nil {
-		return confirmCheckpointRecordForAdoption(ctx, r.NonCacheReadClient, group)
+		// The cached record could have been deleted or replaced before binding.
+		record, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
+		if err != nil || record == nil || !record.DeletionTimestamp.IsZero() {
+			return nil, err
+		}
+		return record, nil
 	}
 	live := &snapshotv1alpha1.PodGroupSnapshot{}
 	confirmed, err := confirmPodGroupWork(ctx, r.NonCacheReadClient, group, live, snapshotAcceptsWork)
@@ -701,16 +706,6 @@ func (r *PodGroupSnapshotReconciler) reconcileGroupContent(
 	return record, nil
 }
 
-// confirmCheckpointRecordForAdoption checks the current record before the
-// request writes its binding. A record observed only in the cache may be gone.
-func confirmCheckpointRecordForAdoption(ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot) (*snapshotv1alpha1.PodGroupSnapshotContent, error) {
-	record, err := resolveGroupContentName(ctx, reader, group)
-	if err != nil || record == nil || !record.DeletionTimestamp.IsZero() || !groupContentMatches(group, record) {
-		return nil, err
-	}
-	return record, nil
-}
-
 // deleteGroupContent deletes only the bound UID or a matching record found
 // before binding. A replacement of the bound record is left alone.
 func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot) error {
@@ -727,7 +722,8 @@ func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, gro
 	}
 	err := r.Delete(ctx, record, client.Preconditions{UID: &record.UID})
 	if ref != nil && apierrors.IsConflict(err) {
-		if gone, readErr := confirmCheckpointRecordGone(ctx, r.NonCacheReadClient, group); readErr != nil || gone {
+		// A replacement no longer needs cleanup. Retry a conflict on the bound UID.
+		if current, readErr := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group); readErr != nil || current == nil {
 			return readErr
 		}
 	}
@@ -735,13 +731,6 @@ func (r *PodGroupSnapshotReconciler) deleteGroupContent(ctx context.Context, gro
 		return fmt.Errorf("delete PodGroupSnapshotContent %q: %w", record.Name, err)
 	}
 	return nil
-}
-
-// confirmCheckpointRecordGone distinguishes a replacement from a retryable
-// conflict while deleting the bound record.
-func confirmCheckpointRecordGone(ctx context.Context, reader client.Reader, group *snapshotv1alpha1.PodGroupSnapshot) (bool, error) {
-	record, err := confirmCheckpointRecord(ctx, reader, group)
-	return record == nil, err
 }
 
 // recordContentStatus patches changes under an optimistic lock to preserve
@@ -792,7 +781,7 @@ func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.sourcePodToPodGroupSnapshots),
 			builder.WithPredicates(sourcePodCapturePredicate())).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-			return podGroupsWaitingForAgents(ctx, r.Client, &snapshotv1alpha1.PodGroupSnapshotList{})
+			return listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupSnapshotList{}, client.MatchingFields{podGroupAgentWaitField: "true"})
 		}), builder.WithPredicates(podGroupAgentEvents(r.AgentNamespace, r.AgentSelector))).
 		Watches(
 			&snapshotv1alpha1.PodSnapshotContent{},

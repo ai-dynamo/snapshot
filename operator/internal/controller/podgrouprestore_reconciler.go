@@ -61,6 +61,8 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	return r.reconcileFormingRestore(ctx, restore)
 }
 
+// reconcileFormingRestore records candidates and confirms the facts needed to
+// freeze membership or end formation.
 func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) (ctrl.Result, error) {
 	snapshot, snapshotErr := resolveRestoreSnapshot(ctx, r.Client, restore)
 	candidates, listErr := listRestoreCandidates(ctx, r.Client, restore,
@@ -85,7 +87,9 @@ func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context,
 		(readErr == nil && (len(members) != 0 || restoreRegistrationNeedsConfirmation(restore.Status.Pods, observed))) {
 		current, err := confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
 		readErr = errors.Join(readErr, err)
-		active = current.activeSnapshot()
+		if current.active {
+			active = current.snapshot
+		}
 		switch {
 		case err != nil:
 			// The read could not settle cancellation or expiry.
@@ -115,6 +119,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context,
 	if readErr != nil {
 		records = restoreIdentitiesAfterReadError(restore.Status.Pods, observed)
 		members, blocker = nil, nil
+		// Keep the last counts until the source and the membership are fully observed.
 		observed.source = restoreSource{}
 	}
 	desired := deriveRestoreFormationStatus(restore, records, observed, members, blocker, failure, now)
@@ -134,15 +139,8 @@ type restoreSnapshotConfirmation struct {
 	active   bool
 }
 
-func (c restoreSnapshotConfirmation) activeSnapshot() *snapshotv1alpha1.PodGroupSnapshot {
-	if !c.active {
-		return nil
-	}
-	return c.snapshot
-}
-
 // confirmRestoreSnapshotIdentity checks the snapshot before forming, ending
-// formation, recording mappings, or claiming Pods for this incarnation.
+// formation, recording mappings, claiming Pods or writing the first pins.
 func confirmRestoreSnapshotIdentity(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (restoreSnapshotConfirmation, error) {
 	key := client.ObjectKey{Namespace: restore.Namespace, Name: restore.Spec.SnapshotRef.Name}
 	current, err := readRestoreSnapshot(ctx, reader, restore)
@@ -159,7 +157,7 @@ func confirmRestoreSnapshotIdentity(ctx context.Context, reader client.Reader, r
 	default:
 		return restoreSnapshotConfirmation{snapshot: current, active: true}, nil
 	}
-	log.FromContext(ctx).V(1).Info("Skip pod group work", "restore", client.ObjectKeyFromObject(restore), "reason", reason)
+	log.FromContext(ctx).V(1).Info("PodGroupSnapshot is inactive", "restore", client.ObjectKeyFromObject(restore), "reason", reason)
 	return restoreSnapshotConfirmation{snapshot: current}, nil
 }
 
@@ -309,7 +307,7 @@ func (r *PodGroupRestoreReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&snapshotv1alpha1.PodGroupRestore{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.podToGroupRestores)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
-			return podGroupsWaitingForAgents(ctx, r.Client, &snapshotv1alpha1.PodGroupRestoreList{})
+			return listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupRestoreList{}, client.MatchingFields{podGroupAgentWaitField: "true"})
 		}), builder.WithPredicates(podGroupAgentEvents(r.AgentNamespace, r.AgentSelector))).
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.EnqueueRequestsFromMapFunc(r.snapshotToGroupRestores)).
 		Watches(&snapshotv1alpha1.PodGroupSnapshotContent{}, handler.EnqueueRequestsFromMapFunc(r.contentToGroupRestores)).

@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -47,23 +48,6 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	} else {
 		registered, registrationErr = r.resolveRecordedRestorePods(ctx, restore)
 	}
-	records := restore.Status.Pods
-	var claims []restorePodObservation
-	var confirmedSnapshot *restoreSnapshotConfirmation
-	if registrationErr == nil {
-		records = registered.podRecords()
-		claims = registered.pods
-		if restoreRegistrationNeedsConfirmation(restore.Status.Pods, registered) {
-			current, err := confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
-			registrationErr = err
-			if err == nil {
-				confirmedSnapshot = &current
-			}
-			if !current.active {
-				records, claims = restore.Status.Pods, nil
-			}
-		}
-	}
 	// Sample the clock before observing reports. A read that crosses the
 	// deadline may miss a release that happened during that read.
 	now := time.Now()
@@ -71,17 +55,55 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	var refusal podGroupAdmission
-	if !now.Before(observed.deadline) {
+	pastDeadline := !now.Before(observed.deadline)
+	if pastDeadline {
 		observed.members, err = confirmRestoreDeadline(ctx, r.NonCacheReadClient, restore, observed.members)
 	} else {
 		observed.members, err = confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members)
-		if err == nil && !restoreHasPins(&restore.Status) && restoreAcceptsPods(restore) {
-			observed, refusal, err = r.confirmRestorePinning(ctx, restore, observed, confirmedSnapshot)
-		}
 	}
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+
+	confirmRegistration := registrationErr == nil && restoreRegistrationNeedsConfirmation(restore.Status.Pods, registered)
+	pinning := !pastDeadline && !restoreHasPins(&restore.Status) && restoreAcceptsPods(restore)
+	var candidatePins []restoreRuntimePin
+	var refusal podGroupAdmission
+	if pinning {
+		candidatePins, refusal = resolveRestorePins(restore, observed.members)
+	}
+	confirmSource := confirmRegistration || len(candidatePins) != 0
+	var sourceErr error
+	if pinning && !confirmSource {
+		var cached *snapshotv1alpha1.PodGroupSnapshot
+		cached, sourceErr = readRestoreSnapshot(ctx, r.Client, restore)
+		confirmSource = sourceErr == nil && restoreSourceRefusal(restore, cached).state == podGroupAdmissionRefused
+	}
+	var source restoreSnapshotConfirmation
+	if confirmSource {
+		source, sourceErr = confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
+	}
+	if sourceErr != nil {
+		refusal = podGroupAdmission{}
+	} else if pinning {
+		if confirmSource {
+			if sourceRefusal := restoreSourceRefusal(restore, source.snapshot); sourceRefusal.state == podGroupAdmissionRefused {
+				refusal = sourceRefusal
+			}
+		}
+		if refusal.state != podGroupAdmissionRefused && len(candidatePins) != 0 {
+			observed, refusal, err = confirmRestorePins(ctx, r.NonCacheReadClient, restore)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+
+	readErr := errors.Join(registrationErr, sourceErr)
+	records := restore.Status.Pods
+	var claims []restorePodObservation
+	if readErr == nil && (!confirmRegistration || source.active) {
+		records, claims = registered.podRecords(), registered.pods
 	}
 
 	// Before pins exist, no member can have reported a release. Recheck the
@@ -92,8 +114,8 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 		}
 	}
 	desired := derivePodGroupRestoreStatus(restore, records, observed, refusal, now)
-	if registrationErr != nil {
-		return ctrl.Result{}, r.recordRestoreReadError(ctx, restore, desired, registrationErr)
+	if readErr != nil {
+		return ctrl.Result{}, r.recordRestoreReadError(ctx, restore, desired, readErr)
 	}
 	if err := r.applyRestoreProgress(ctx, restore, desired, claims); err != nil {
 		return ctrl.Result{}, err
@@ -174,54 +196,6 @@ func confirmRestoreDeadline(ctx context.Context, reader client.Reader, restore *
 		confirmed[i] = facts
 	}
 	return confirmed, nil
-}
-
-// confirmRestorePinning confirms a snapshot refusal, a lost member, or the
-// first runtime pins. Ordinary waits rely on their watches.
-func (r *PodGroupRestoreReconciler) confirmRestorePinning(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, observed podGroupRestoreObservation,
-	confirmed *restoreSnapshotConfirmation,
-) (podGroupRestoreObservation, podGroupAdmission, error) {
-	var refusal podGroupAdmission
-	var err error
-	if confirmed == nil {
-		cached, err := readRestoreSnapshot(ctx, r.Client, restore)
-		if err != nil {
-			return observed, podGroupAdmission{}, err
-		}
-		if restoreSourceRefusal(restore, cached).state == podGroupAdmissionRefused {
-			current, refusal, err := confirmRestorePinSource(ctx, r.NonCacheReadClient, restore)
-			if err != nil || refusal.state == podGroupAdmissionRefused {
-				return observed, refusal, err
-			}
-			confirmed = &restoreSnapshotConfirmation{snapshot: current}
-		}
-	} else if refusal := restoreSourceRefusal(restore, confirmed.snapshot); refusal.state == podGroupAdmissionRefused {
-		return observed, refusal, nil
-	}
-	candidatePins, refusal := resolveRestorePins(restore, observed.members)
-	if refusal.state == podGroupAdmissionRefused || len(candidatePins) == 0 {
-		return observed, refusal, nil
-	}
-	if confirmed == nil {
-		_, refusal, err = confirmRestorePinSource(ctx, r.NonCacheReadClient, restore)
-		if err != nil || refusal.state == podGroupAdmissionRefused {
-			return observed, refusal, err
-		}
-	}
-	current, refusal, err := confirmRestorePins(ctx, r.NonCacheReadClient, restore)
-	if err == nil {
-		observed.members, observed.pins = current.members, current.pins
-	}
-	return observed, refusal, err
-}
-
-// confirmRestorePinSource reads the snapshot before a source refusal or the first pins.
-func confirmRestorePinSource(ctx context.Context, reader client.Reader, restore *snapshotv1alpha1.PodGroupRestore) (*snapshotv1alpha1.PodGroupSnapshot, podGroupAdmission, error) {
-	snapshot, err := readRestoreSnapshot(ctx, reader, restore)
-	if err != nil {
-		return nil, podGroupAdmission{}, err
-	}
-	return snapshot, restoreSourceRefusal(restore, snapshot), nil
 }
 
 // confirmRestorePins reads the runtime identities that admission is about to pin.

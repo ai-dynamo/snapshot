@@ -35,7 +35,7 @@ func TestSnapshotDependencyWatches(t *testing.T) {
 	assert.Equal(t, want, r.groupContentToPodGroupSnapshot(t.Context(), checkpointRecord(group)))
 	assert.Equal(t, want, r.sourcePodToPodGroupSnapshots(t.Context(), checkpointSourcePod("a", "")))
 	assert.Equal(t, want, memberToPodGroupSnapshot(t.Context(), checkpointChild(group, 0)))
-	assert.Equal(t, want, podGroupsWaitingForAgents(t.Context(), r.Client, &snapshotv1alpha1.PodGroupSnapshotList{}))
+	assert.Equal(t, want, listRequests(t.Context(), r.Client, &snapshotv1alpha1.PodGroupSnapshotList{}, client.MatchingFields{podGroupAgentWaitField: "true"}))
 
 	t.Log("Ignore agent churn that does not change admission")
 	events := podGroupAgentEvents(r.AgentNamespace, r.AgentSelector)
@@ -66,7 +66,7 @@ func TestRestoreDependencyWatches(t *testing.T) {
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(attempt)}}
 
 	t.Log("Select only the attempt waiting for this snapshot and the agents")
-	assert.Equal(t, want, podGroupsWaitingForAgents(t.Context(), r.Client, &snapshotv1alpha1.PodGroupRestoreList{}))
+	assert.Equal(t, want, listRequests(t.Context(), r.Client, &snapshotv1alpha1.PodGroupRestoreList{}, client.MatchingFields{podGroupAgentWaitField: "true"}))
 	assert.Equal(t, want, r.contentToGroupRestores(t.Context(), record))
 
 	t.Log("Wait for the member content, then resolve its mapping on arrival")

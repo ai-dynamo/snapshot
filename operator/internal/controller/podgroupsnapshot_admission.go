@@ -39,6 +39,7 @@ func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 					fmt.Sprintf("member %q: PodSnapshot %q holds its name", group.Spec.Members[rank].ID, member.occupied.Name)}, nil, nil
 			}
 		}
+		// A bound group is waiting for its members' progress reports.
 		return podGroupAdmission{}, nil, nil
 	}
 

@@ -764,3 +764,34 @@ func TestRestoreSourceRefusalDoesNotFailMemberFromCacheMiss(t *testing.T) {
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, got.Status.Members[0].Reason)
 	assert.False(t, restoreHasPins(&got.Status))
 }
+
+func TestRestoreSharesFailedSnapshotReadBeforePins(t *testing.T) {
+	f := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	late := restoreTargetPod(t, "a")
+	late.Name, late.UID = "restore-a-late", "late-uid"
+	store := restoreStore(append(f.objects(), late)...)
+	readErr := errors.New("snapshot confirmation unavailable")
+	reads := 0
+	api := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+				reads++
+				return readErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r, _ := restoreReconcilerWithClients(store, api)
+
+	key := client.ObjectKeyFromObject(f.attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+
+	require.ErrorIs(t, err, readErr)
+	assert.Equal(t, 1, reads, "late registration and first pins share one snapshot lookup")
+	var got snapshotv1alpha1.PodGroupRestore
+	require.NoError(t, r.Get(t.Context(), key, &got))
+	assert.Equal(t, f.attempt.Status.Pods, got.Status.Pods)
+	assert.False(t, restoreHasPins(&got.Status))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
+	assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
+}
