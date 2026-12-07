@@ -1543,11 +1543,25 @@ func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testi
 		},
 	})
 
+	var reads int
+	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
+				reads++
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+
+	t.Log("Confirm the group and publish the binding")
 	reconcileGroup(t, r)
+	require.Equal(t, 1, reads)
 	require.Equal(t, 1, patches)
 	require.Empty(t, listMemberPodSnapshots(t, r), "the binding pass creates no children")
 
+	t.Log("Confirm the group again before creating its children")
 	reconcileGroup(t, r)
+	require.Equal(t, 2, reads, "one confirmation before each batch of creates")
 	require.Equal(t, 1, patches)
 	require.Len(t, listMemberPodSnapshots(t, r), 2)
 }
@@ -1750,41 +1764,57 @@ func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateMember(t *testi
 	assert.Equal(t, cached.ResourceVersion, got.ResourceVersion, "the status patch was a no-op")
 }
 
-// TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent simulates a
-// persisted record followed by a conflict on the binding status write.
+// TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent checks both ways
+// an existing record can outlive its first binding attempt.
 func TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent(t *testing.T) {
-	group := pgGroup("a")
-	r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
-	conflict := true
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
-			patch client.Patch, opts ...client.SubResourcePatchOption,
-		) error {
-			if request, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && request.Status.BoundGroupContentRef != nil && conflict {
-				conflict = false
-				return apierrors.NewConflict(snapshotv1alpha1.GroupVersion.WithResource("podgroupsnapshots").GroupResource(),
-					request.Name, errors.New("binding conflict"))
-			}
-			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
-		},
+	checkAdoption := func(t *testing.T, r *PodGroupSnapshotReconciler, record *snapshotv1alpha1.PodGroupSnapshotContent) {
+		t.Helper()
+		t.Log("Adopt the existing record and create its child on the following pass")
+		reconcileGroup(t, r)
+		assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, getGroup(t, r).Status.BoundGroupContentRef)
+		assert.Equal(t, record.UID, getGroupContent(t, r).UID)
+		assert.Empty(t, listMemberPodSnapshots(t, r))
+		reconcileGroup(t, r)
+		snaps := listMemberPodSnapshots(t, r)
+		require.Len(t, snaps, 1)
+		assert.Equal(t, groupContentMembership(record, "a"), snaps[0].Spec.PodGroup)
+	}
+
+	t.Run("record left before restart", func(t *testing.T) {
+		group := pgGroup("a")
+		record := pgGroupContent(group)
+		record.UID = "record-from-before-restart"
+		r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group, record)...)
+
+		checkAdoption(t, r, record)
 	})
 
-	t.Log("Create the record and lose the binding update")
-	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)})
-	require.True(t, apierrors.IsConflict(err), "%v", err)
-	record := getGroupContent(t, r)
-	require.Nil(t, getGroup(t, r).Status.BoundGroupContentRef)
-	require.Empty(t, listMemberPodSnapshots(t, r))
+	t.Run("binding conflict", func(t *testing.T) {
+		group := pgGroup("a")
+		r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
+		conflict := true
+		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
+				patch client.Patch, opts ...client.SubResourcePatchOption,
+			) error {
+				if request, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && request.Status.BoundGroupContentRef != nil && conflict {
+					conflict = false
+					return apierrors.NewConflict(snapshotv1alpha1.GroupVersion.WithResource("podgroupsnapshots").GroupResource(),
+						request.Name, errors.New("binding conflict"))
+				}
+				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+			},
+		})
 
-	t.Log("Adopt the existing record and create its child on the following pass")
-	reconcileGroup(t, r)
-	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, getGroup(t, r).Status.BoundGroupContentRef)
-	assert.Equal(t, record.UID, getGroupContent(t, r).UID)
-	assert.Empty(t, listMemberPodSnapshots(t, r))
-	reconcileGroup(t, r)
-	snaps := listMemberPodSnapshots(t, r)
-	require.Len(t, snaps, 1)
-	assert.Equal(t, groupContentMembership(record, "a"), snaps[0].Spec.PodGroup)
+		t.Log("Create the record and lose the binding update")
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)})
+		require.True(t, apierrors.IsConflict(err), "%v", err)
+		record := getGroupContent(t, r)
+		require.Nil(t, getGroup(t, r).Status.BoundGroupContentRef)
+		require.Empty(t, listMemberPodSnapshots(t, r))
+
+		checkAdoption(t, r, record)
+	})
 }
 
 func TestPodGroupSnapshotReconciler_LeavesForeignRecord(t *testing.T) {
@@ -2506,7 +2536,6 @@ func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testin
 		wantMembers  int
 		wantReads    int
 	}{
-		{name: "active group", liveGroup: pgGroup("a", "b"), wantMembers: 2, wantReads: 2},
 		{name: "deleting group", liveGroup: deleting, wantReads: 1},
 		{name: "replaced group", liveGroup: replaced, wantReads: 1},
 		{name: "missing group", wantReads: 1},
@@ -2544,10 +2573,6 @@ func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testin
 
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)}
 			_, err := r.Reconcile(t.Context(), req)
-			if tc.wantReads == 2 {
-				require.NoError(t, err)
-				_, err = r.Reconcile(t.Context(), req)
-			}
 
 			if tc.readErr != nil {
 				require.ErrorIs(t, err, tc.readErr)

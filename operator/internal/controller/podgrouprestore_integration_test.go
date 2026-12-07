@@ -187,6 +187,9 @@ func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
 	finalizing := group.DeepCopy()
 	finalizing.Name = "finalizing"
 	finalizing.Finalizers = nil
+	removingFinalizer := group.DeepCopy()
+	removingFinalizer.Name = "removing-finalizer"
+	removingFinalizer.Finalizers = []string{snapshotv1alpha1.PodGroupInUseFinalizer}
 	snapshots := &PodGroupSnapshotReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
 	restores := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
 	for _, test := range []struct {
@@ -212,6 +215,9 @@ func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
 		{name: "finalizer", obj: finalizing, edit: func(t *testing.T, obj client.Object) error {
 			_, err := addPodGroupFinalizer(t.Context(), cl, obj)
 			return err
+		}},
+		{name: "remove finalizer", obj: removingFinalizer, edit: func(t *testing.T, obj client.Object) error {
+			return removePodGroupFinalizer(t.Context(), cl, obj)
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {

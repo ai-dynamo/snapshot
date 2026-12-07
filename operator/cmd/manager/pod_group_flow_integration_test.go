@@ -7,7 +7,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"testing"
 	"time"
@@ -225,6 +224,9 @@ func TestPodGroupControllerFlows(t *testing.T) {
 		// Delete manually before the controller can see the empty attempt.
 		require.NoError(t, cl.Create(t.Context(), abandoned))
 		require.NoError(t, cl.Delete(t.Context(), abandoned))
+		require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(abandoned), abandoned))
+		require.False(t, abandoned.DeletionTimestamp.IsZero())
+		require.Contains(t, abandoned.Finalizers, v1alpha1.PodGroupInUseFinalizer)
 	})
 	t.Run("capture", func(t *testing.T) { testPodGroupSnapshotFlow(t, cl) })
 	t.Run("restore", func(t *testing.T) {
@@ -284,13 +286,19 @@ func testPodGroupSnapshotFlow(t *testing.T, cl client.Client) {
 // restoreFlowPod creates and shapes a destination for one member of the replica.
 func restoreFlowPod(t *testing.T, cl client.Client, snapshot, id string) *corev1.Pod {
 	t.Helper()
+	pod := newRestoreFlowPod(t, snapshot, id)
+	require.NoError(t, cl.Create(t.Context(), pod))
+	return pod
+}
+
+func newRestoreFlowPod(t *testing.T, snapshot, id string) *corev1.Pod {
+	t.Helper()
 	pod := groupFlowPod(snapshot + "-restore-" + id)
 	pod.Labels = map[string]string{"replica": snapshot, "member": id}
 	pod, err := podcontract.BuildGroupTarget(pod, podcontract.GroupTargetRequest{
 		SnapshotName: snapshot, GroupLabelKeys: []string{"replica"}, MemberLabelKey: "member", DestinationContainer: "main",
 	}, podcontract.Options{})
 	require.NoError(t, err)
-	require.NoError(t, cl.Create(t.Context(), pod))
 	return pod
 }
 
@@ -428,25 +436,19 @@ func testDeleteFormingRestore(t *testing.T, cl client.Client) {
 // a new attempt after the manager deletes the empty one under the same name.
 func testReplaceAbandonedRestore(t *testing.T, cl client.Client) {
 	group, _ := checkpointGroup(t, cl, "restore-abandoned")
-	keyHash := sha256.Sum256([]byte(string(group.UID) + "\nreplica=" + group.Name))
-	attempt := &v1alpha1.PodGroupRestore{
-		ObjectMeta: metav1.ObjectMeta{
-			Namespace:  group.Namespace,
-			Name:       fmt.Sprintf("%s-%x", group.Name, keyHash[:10]),
-			Finalizers: []string{v1alpha1.PodGroupInUseFinalizer},
-		},
-		Spec: v1alpha1.PodGroupRestoreSpec{
-			SnapshotRef:             v1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
-			Selector:                metav1.LabelSelector{MatchLabels: map[string]string{"replica": group.Name}},
-			FormationTimeoutSeconds: 60,
-			DeadlineSeconds:         60,
-		},
-	}
 
-	t.Log("Create an empty attempt and observe its automatic deletion")
-	require.NoError(t, cl.Create(t.Context(), attempt))
+	t.Log("Create an unscheduled Pod and observe its attempt before formation starts")
+	first := newRestoreFlowPod(t, group.Name, "a")
+	first.Spec.NodeName = ""
+	require.NoError(t, cl.Create(t.Context(), first))
+	attempt := waitForRestoreAttempt(t, cl, first)
 	require.NotEmpty(t, attempt.UID)
+	require.Nil(t, attempt.Status.FormationStartTime)
 	previousUID := attempt.UID
+
+	t.Log("Remove the unscheduled Pod and wait for automatic attempt deletion")
+	require.NoError(t, cl.Delete(t.Context(), first, client.GracePeriodSeconds(0)))
+	waitForGroupObjectDeletion(t, cl, first)
 	waitForGroupObjectDeletion(t, cl, attempt)
 
 	t.Log("Create a late Pod and verify it was recorded by the successor")

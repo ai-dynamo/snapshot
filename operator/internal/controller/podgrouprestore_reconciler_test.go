@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -25,6 +27,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -146,6 +149,7 @@ func TestRestoreRecordsBeforeClaim(t *testing.T) {
 			return c.Patch(ctx, obj, patch, opts...)
 		},
 	})
+	t.Log("Record the Pod and defer its claim")
 	got := reconcileRegistration(t, r, attempt)
 	require.Len(t, got.Status.Pods, 1)
 	assert.False(t, got.Status.Pods[0].Claimed)
@@ -154,16 +158,63 @@ func TestRestoreRecordsBeforeClaim(t *testing.T) {
 	assert.NotContains(t, claimed.Annotations, podcontract.RestoreGroupUIDAnnotation)
 	assert.Zero(t, patches, "the recording pass defers the claim")
 
+	t.Log("Claim the Pod on the next pass")
 	reconcileRegistration(t, r, attempt)
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), claimed))
 	assert.Equal(t, string(attempt.UID), claimed.Annotations[podcontract.RestoreGroupUIDAnnotation])
 	assert.Equal(t, pod.Spec, claimed.Spec)
 
+	t.Log("Restart and recover the existing claim")
 	restarted := &PodGroupRestoreReconciler{Client: r.Client, NonCacheReadClient: r.NonCacheReadClient, Recorder: r.Recorder}
 	got = reconcileRegistration(t, restarted, attempt)
 	require.Len(t, got.Status.Pods, 1)
 	assert.True(t, got.Status.Pods[0].Claimed)
 	assert.Equal(t, 1, patches, "recover from the annotation without another claim")
+}
+
+// TestRestoreClaimFenceRejectsStaleAttempt checks that a pass without a
+// status write skips the claim if the attempt changed at the API server.
+func TestRestoreClaimFenceRejectsStaleAttempt(t *testing.T) {
+	for _, verbosity := range []int{0, 1} {
+		t.Run(fmt.Sprintf("verbosity %d", verbosity), func(t *testing.T) {
+			attempt, objects := restoreRegistrationFixtures(t, "a")
+			pod := restoreRegistrationPod(t, "a")
+			r, _ := registrationReconciler(append(objects, attempt, pod)...)
+
+			t.Log("Record the Pod before setting up the stale attempt read")
+			saved := reconcileRegistration(t, r, attempt)
+			require.Len(t, saved.Status.Pods, 1)
+			require.False(t, saved.Status.Pods[0].Claimed)
+
+			var attemptReads int
+			r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupRestore); ok {
+						attemptReads++
+						obj.SetResourceVersion("newer")
+					}
+					return nil
+				},
+			})
+
+			t.Log("Reconcile the saved status and check the live fence")
+			var logs strings.Builder
+			logger := funcr.New(func(_, line string) { logs.WriteString(line) }, funcr.Options{Verbosity: verbosity})
+			key := client.ObjectKeyFromObject(attempt)
+			_, err := r.Reconcile(log.IntoContext(t.Context(), logger), ctrl.Request{NamespacedName: key})
+			require.NoError(t, err)
+			assert.Equal(t, 1, attemptReads)
+			var got snapshotv1alpha1.PodGroupRestore
+			require.NoError(t, r.Get(t.Context(), key, &got))
+			assert.Equal(t, saved.ResourceVersion, got.ResourceVersion, "the fence pass makes no status write")
+			require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(pod), pod))
+			assert.NotContains(t, pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+			assert.Equal(t, verbosity == 1, strings.Contains(logs.String(), "group resourceVersion changed"))
+		})
+	}
 }
 
 // TestRestoreRegistrationRecoversClaim checks a restart after the Pod patch

@@ -618,6 +618,7 @@ func TestRestoreDeletionFinalizer(t *testing.T) {
 			requireRestoreOutcome(t, failed, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonMemberFailed)
 			assert.False(t, podGroupRestoreFinished(&failed.Status))
 		}
+		t.Log("Mark the attempt for deletion while its Pods remain")
 		require.NoError(t, r.Delete(t.Context(), restore))
 		got := reconcileRegistration(t, r, restore)
 		if pin {
@@ -630,6 +631,7 @@ func TestRestoreDeletionFinalizer(t *testing.T) {
 			requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonCancelled)
 			assert.False(t, restoreHasPins(&got.Status))
 		}
+		t.Log("Verify the finalizer stays until the recorded Pods are deleted")
 		assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
 		for _, pod := range pods {
 			require.NoError(t, r.Delete(t.Context(), pod))
@@ -685,6 +687,10 @@ func TestRestoreMemberTable(t *testing.T) {
 		{name: "partial success", previous: admitted, conditions: restored(podcontract.RestoreReasonPartiallySucceeded),
 			want: failed, reason: podcontract.RestoreReasonPartiallySucceeded},
 		{name: "unrecognized reason", previous: admitted, conditions: restored("FutureReason"), want: admitted, message: "FutureReason: agent report"},
+		{name: "unknown condition status", previous: admitted, conditions: []corev1.PodCondition{{
+			Type: podcontract.RestoredCondition, Status: corev1.ConditionUnknown,
+			Reason: podcontract.RestoreReasonFailed, Message: "inconclusive report",
+		}}, want: admitted, message: "unrecognized restore report (Unknown) RestoreFailed: inconclusive report"},
 		{name: "target gone", previous: admitted, gone: true, want: failed, reason: snapshotv1alpha1.PodGroupReasonTargetPodDeleted},
 		{name: "already released", previous: released, gone: true, want: released},
 	} {
@@ -703,6 +709,30 @@ func TestRestoreMemberTable(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRestoreMemberClearsUnknownReport verifies that a known pending report
+// clears the diagnostic left by an earlier unrecognized condition.
+func TestRestoreMemberClearsUnknownReport(t *testing.T) {
+	member := snapshotv1alpha1.PodGroupRestoreMemberStatus{
+		Phase: snapshotv1alpha1.RestorePhaseAdmitted, NodeName: "node", TargetPodIP: "192.0.2.1",
+		Containers: []snapshotv1alpha1.PodGroupRestoreContainerStatus{{Name: "main", ContainerID: "containerd://main"}},
+	}
+	condition := corev1.PodCondition{
+		Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse,
+		Reason: "FutureReason", Message: "agent report",
+	}
+	observed := podGroupRestoreMemberObservation{report: podGroupRestoreReport{restored: &condition}}
+
+	t.Log("Record the diagnostic from an unrecognized report")
+	derivePodGroupRestoreMemberStatus(&member, observed)
+	require.Contains(t, member.Message, "FutureReason: agent report")
+
+	t.Log("Observe a known pending reason and clear the diagnostic")
+	condition.Reason = podcontract.RestoreReasonGroupPending
+	derivePodGroupRestoreMemberStatus(&member, observed)
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, member.Phase)
+	assert.Empty(t, member.Message)
 }
 
 // TestRestoreMemberReportFitsCRD verifies a disallowed agent reason falls
