@@ -280,6 +280,30 @@ func TestRestoreRegistrationMemberLabels(t *testing.T) {
 	}
 }
 
+func TestRestoreRegistrationUsesLiveMemberID(t *testing.T) {
+	f := newRestoreFixture(t, []string{"a", "b"})
+	cached := restoreTargetPod(t, "a")
+	for _, replaced := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replaced=%t", replaced), func(t *testing.T) {
+			live := cached.DeepCopy()
+			live.Labels["member"] = "b"
+			if replaced {
+				live.UID = "replacement"
+			}
+			r, _ := restoreReconcilerWithAPIServer(append(f.objects(), f.attempt, cached), append(f.objects(), f.attempt, live))
+
+			got := reconcileRegistration(t, r, f.attempt)
+			if replaced {
+				assert.Empty(t, got.Status.Pods)
+			} else {
+				require.Len(t, got.Status.Pods, 1)
+				assert.Equal(t, live.UID, got.Status.Pods[0].UID)
+				assert.Equal(t, "b", got.Status.Pods[0].MemberID)
+			}
+		})
+	}
+}
+
 // TestRestoreRegistrationSkipsIneligiblePods checks the namespace, UID, and claim fences.
 func TestRestoreRegistrationSkipsIneligiblePods(t *testing.T) {
 	fixture := newRestoreFixture(t, []string{"a", "b", "c", "d"})
@@ -372,7 +396,7 @@ func TestRestoreRegistrationValidatesMapping(t *testing.T) {
 
 // TestRestoreRegistrationValidatesCachedPods covers a claim and a contract
 // refusal without bypassing the Pod cache.
-func TestRestoreRegistrationValidatesCachedPods(t *testing.T) {
+func TestRestoreRegistrationConfirmsNewPodOnce(t *testing.T) {
 	for _, valid := range []bool{true, false} {
 		t.Run(fmt.Sprintf("valid=%t", valid), func(t *testing.T) {
 			fixture := newRestoreFixture(t, []string{"a"})
@@ -396,7 +420,7 @@ func TestRestoreRegistrationValidatesCachedPods(t *testing.T) {
 			})
 			r, _ := restoreReconcilerWithClients(store, observedAPI)
 
-			t.Log("Record and validate the cached Pod, then let the claim pass run")
+			t.Log("Confirm the new Pod, then use the cache for claim and progress")
 			reconcileRegistration(t, r, attempt)
 			reconcileRegistration(t, r, attempt)
 			got := reconcileRegistration(t, r, attempt)
@@ -406,7 +430,7 @@ func TestRestoreRegistrationValidatesCachedPods(t *testing.T) {
 			if !valid {
 				requireFormationReason(t, got, snapshotv1alpha1.PodGroupReasonPodContractInvalid, "startup gate")
 			}
-			assert.Zero(t, reads)
+			assert.Equal(t, 1, reads)
 		})
 	}
 }

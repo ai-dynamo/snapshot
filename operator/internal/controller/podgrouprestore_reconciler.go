@@ -215,7 +215,7 @@ func (r *PodGroupRestoreReconciler) confirmRestoreClaims(ctx context.Context, re
 		if pod != nil && pod.UID == entry.UID && pod.Annotations[podcontract.RestoreGroupUIDAnnotation] == string(restore.UID) {
 			return true, nil
 		}
-		live, err := confirmRecordedPod(ctx, r.NonCacheReadClient, key, entry.UID)
+		live, err := confirmRestorePodUID(ctx, r.NonCacheReadClient, key, entry.UID)
 		if err != nil {
 			return false, fmt.Errorf("confirm claim of Pod %s: %w", key, err)
 		}

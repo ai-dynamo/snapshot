@@ -650,6 +650,10 @@ func TestRestoreFormationConfirmsLiveState(t *testing.T) {
 			`PodGroupSnapshot "group"`, metav1.ConditionTrue, func(f *restoreFixture) { f.snapshot.UID = "replacement" }},
 		{"snapshot deleting", snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonCancelled,
 			`PodGroupSnapshot "group"`, metav1.ConditionTrue, func(f *restoreFixture) { f.snapshot.DeletionTimestamp = ptr.To(metav1.Now()) }},
+		{"record gone", snapshotv1alpha1.PodGroupConditionFormed, snapshotv1alpha1.PodGroupReasonSnapshotNotReady,
+			"bound content", metav1.ConditionFalse, func(f *restoreFixture) { f.content = nil }},
+		{"record replaced", snapshotv1alpha1.PodGroupConditionFormed, snapshotv1alpha1.PodGroupReasonSnapshotNotReady,
+			"bound content", metav1.ConditionFalse, func(f *restoreFixture) { f.content.UID = "replacement" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cached := newRestoreFixture(t, []string{"a"}, withRunningRestorePods)

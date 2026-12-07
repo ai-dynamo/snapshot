@@ -193,14 +193,15 @@ func TestRestoreSnapshotCheckedBeforePins(t *testing.T) {
 				cached.snapshot.Status.Conditions = nil
 			}
 			restore := cached.attempt
-			cachedObjects := cached.objects()
+			cachedObjects, liveObjects := cached.objects(), live.objects()
 			if tc.latePod {
 				late := restoreTargetPod(t, "a")
 				late.Name, late.UID = lateRecord.Name, lateRecord.UID
 				cachedObjects = append(cachedObjects, late)
+				liveObjects = append(liveObjects, late.DeepCopy())
 			}
 			reads := 0
-			cache, api := restoreClients(cachedObjects, live.objects())
+			cache, api := restoreClients(cachedObjects, liveObjects)
 			observedAPI := interceptor.NewClient(api, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {

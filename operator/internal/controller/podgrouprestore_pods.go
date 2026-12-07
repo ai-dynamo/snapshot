@@ -178,8 +178,8 @@ func (r *PodGroupRestoreReconciler) resolveRestorePods(ctx context.Context, rest
 	return r.resolveRestoreRegistrations(ctx, restore, snapshot, candidates)
 }
 
-// resolveRestoreRegistrations uses the cache for registration. A recorded Pod
-// is pruned only when its name and UID check confirms it is gone.
+// resolveRestoreRegistrations confirms each Pod's identity before recording it
+// for the first time or removing its saved entry.
 func (r *PodGroupRestoreReconciler) resolveRestoreRegistrations(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
 	snapshot *snapshotv1alpha1.PodGroupSnapshot, candidates []corev1.Pod,
 ) (restorePodsObservation, error) {
@@ -214,14 +214,23 @@ func (r *PodGroupRestoreReconciler) resolveRestoreRegistrations(ctx context.Cont
 		if byName[pod.Name] == nil {
 			continue
 		}
-		if len(out.pods) >= maxRestorePods {
-			if _, ok := restorePodDeclaration(pod, restore, source); ok {
-				out.limitReached = true
-				break
-			}
+		if _, ok := restorePodDeclaration(pod, restore, source); !ok {
 			continue
 		}
-		observed, err := resolveRestorePod(ctx, r.Client, restore, source, pod, snapshotv1alpha1.PodGroupRestorePod{})
+		if len(out.pods) >= maxRestorePods {
+			out.limitReached = true
+			break
+		}
+		key := client.ObjectKeyFromObject(pod)
+		live, err := confirmRestorePodUID(ctx, r.NonCacheReadClient, key, pod.UID)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("confirm new restore Pod %s: %w", key, err))
+			continue
+		}
+		if live == nil {
+			continue
+		}
+		observed, err := resolveRestorePod(ctx, r.Client, restore, source, live, snapshotv1alpha1.PodGroupRestorePod{})
 		errs = append(errs, err)
 		if observed.entry.UID != "" {
 			out.pods = append(out.pods, observed)
@@ -291,11 +300,11 @@ func (r *PodGroupRestoreReconciler) resolveRecordedPod(
 			return cached, nil
 		}
 	}
-	return confirmRecordedPod(ctx, r.NonCacheReadClient, key, entry.UID)
+	return confirmRestorePodUID(ctx, r.NonCacheReadClient, key, entry.UID)
 }
 
-// confirmRecordedPod verifies a cache miss or replacement before pruning.
-func confirmRecordedPod(ctx context.Context, reader client.Reader, key client.ObjectKey, uid types.UID) (*corev1.Pod, error) {
+// confirmRestorePodUID reads the named Pod and returns it only for the expected UID.
+func confirmRestorePodUID(ctx context.Context, reader client.Reader, key client.ObjectKey, uid types.UID) (*corev1.Pod, error) {
 	pod, err := readRestorePod(ctx, reader, key)
 	if err != nil || pod == nil || pod.UID != uid {
 		return nil, err

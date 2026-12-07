@@ -61,10 +61,11 @@ func (r *PodGroupRestoreReconciler) resolveRestoreFormation(
 func (r *PodGroupRestoreReconciler) confirmRestoreFormation(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore,
 	snapshot *snapshotv1alpha1.PodGroupSnapshot, registered restorePodsObservation,
 ) (members, discovered []restorePodObservation, blocker *podGroupCause, err error) {
-	ref := snapshot.Status.BoundGroupContentRef
-	content := registered.source.content
-	if ref == nil || content == nil || ref.Name != content.Name || ref.UID != content.UID ||
-		!meta.IsStatusConditionTrue(snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
+	source, err := resolveRestoreSource(ctx, r.NonCacheReadClient, snapshot)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if source.content == nil || !meta.IsStatusConditionTrue(snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
 		return nil, nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot and its bound content"}, nil
 	}
 	listed, err := listRestoreCandidates(ctx, r.NonCacheReadClient, restore)
@@ -75,8 +76,6 @@ func (r *PodGroupRestoreReconciler) confirmRestoreFormation(ctx context.Context,
 	for _, pod := range registered.pods {
 		byUID[pod.entry.UID] = pod.entry
 	}
-	source := registered.source
-	source.snapshot = snapshot
 	live := restorePodsObservation{source: source}
 	for i := range listed {
 		pod := &listed[i]

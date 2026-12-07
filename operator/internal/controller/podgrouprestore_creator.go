@@ -74,8 +74,12 @@ func (r *PodGroupRestoreCreator) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{RequeueAfter: restoreWaitingEventInterval}, nil
 	}
 	restore := r.newRestore(snapshot, declaration)
-	// A racing create is delivered by the attempt watch.
-	return ctrl.Result{}, client.IgnoreAlreadyExists(r.Create(ctx, restore))
+	err = r.Create(ctx, restore)
+	if apierrors.IsAlreadyExists(err) {
+		// A relist can miss an attempt that was created and deleted between watches.
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return ctrl.Result{}, err
 }
 
 // readRestoreInputs returns a Pod only if it is unclaimed, not terminating,

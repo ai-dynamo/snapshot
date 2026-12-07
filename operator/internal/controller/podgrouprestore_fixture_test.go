@@ -116,7 +116,9 @@ func (f restoreFixture) objects() []client.Object {
 	if f.snapshot != nil {
 		objects = append(objects, f.snapshot)
 	}
-	objects = append(objects, f.content)
+	if f.content != nil {
+		objects = append(objects, f.content)
+	}
 	for _, content := range f.memberContents {
 		objects = append(objects, content)
 	}

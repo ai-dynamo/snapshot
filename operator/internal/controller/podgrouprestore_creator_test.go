@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -178,6 +179,31 @@ func TestPodGroupRestoreCreatorConcurrent(t *testing.T) {
 	require.Len(t, attempts, 1)
 	assert.Equal(t, firstPodAttemptName, attempts[0].Name)
 	assert.Empty(t, drainEvents(recorder))
+}
+
+func TestPodGroupRestoreCreatorRecoversMissedAttemptWatch(t *testing.T) {
+	pod := declaredRestorePod("a")
+	base, _ := makeRestoreCreator(checkpointRequest("a"), pod)
+	racing := true
+	cache := interceptor.NewClient(base.Client.(client.WithWatch), interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if racing {
+				return apierrors.NewAlreadyExists(snapshotv1alpha1.GroupVersion.WithResource("podgrouprestores").GroupResource(), obj.GetName())
+			}
+			return c.Create(ctx, obj, opts...)
+		},
+	})
+	r, _ := restoreCreatorWithClient(cache)
+	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
+	result, err := r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Positive(t, result.RequeueAfter)
+
+	racing = false
+	result, err = r.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	assert.Zero(t, result.RequeueAfter)
+	require.Len(t, restoreAttempts(t, r), 1)
 }
 
 // TestPodGroupRestoreCreatorSkips checks that invalid or terminating Pods
