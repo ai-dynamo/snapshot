@@ -106,7 +106,8 @@ no labels either. Fix that error before you re-checkpoint.
 A placeholder with a user namespace of its own, as with `hostUsers: false`, is
 also refused (check `user-namespace`). Snapshot supports the node's user
 namespace only. Remove `hostUsers: false` from the restore Pod and create it
-again.
+again. A snapshot of a source Pod that set `hostUsers: false` cannot be
+restored. Take a new snapshot of a Pod without it.
 
 **Likely causes:**
 

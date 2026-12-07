@@ -120,7 +120,12 @@ file:
   by a NUL byte.
 - belongs to the user and group that the container's process starts as. Only
   that user can read it (mode `0600`), because the environment can hold Secret
-  values. A restored process that runs as a different user cannot read it.
+  values. A restored process that runs as a different user cannot read it, for
+  example when the image starts as root and its entrypoint changes to another
+  user. To read the file, start the container as the user that the workload
+  runs as: set `runAsUser` and `runAsGroup` to that user in the source Pod and
+  in the restore Pod. An image that must start as root to change user cannot
+  read the file.
 - stays in the control volume until the Pod is deleted. Use a control volume
   with `medium: Memory`, as the [Restore Pod Contract](restore-pod-contract.md)
   describes.
