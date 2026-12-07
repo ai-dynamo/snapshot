@@ -84,7 +84,9 @@ are built from the mirrored commit and pushed to GHCR as
 `v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
 rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
 `e2e-frameworks.yaml` run only once the CPU suite succeeds, and install the
-same images. The suites install them under a tag that
+same images. The snapshot store tests in `e2e-cpu-stores.yaml` install the
+same images on a k3d cluster, and the GPU and framework suites also wait for
+them. The suites install them under a tag that
 the `Verify candidate images` job adds for each run attempt,
 `v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
 new images under the per-commit tag, and a node that resolved that tag in an
@@ -203,8 +205,16 @@ storage class and access mode as the first claim. It also sets
 `pageBroker.artifactAddressing=true`. The k3d helper creates the volume of the
 second claim. The installer waits for the second claim to be `Bound` and fails
 when its storage class has `volumeBindingMode: WaitForFirstConsumer`. Without
-the variable, the tests skip. The CPU and GPU workflows set
-it, and the CPU workflow lists the tests as required.
+the variable, the tests skip. The `e2e-cpu-stores.yaml` workflow and the GPU
+workflow set it.
+
+On a pull request, the `CPU / Snapshot stores` job runs these tests. It is the
+`e2e-cpu-stores.yaml` workflow. The job creates the same k3d cluster as the CPU
+checkpoint/restore job, but it builds no image and starts no registry. The node
+pulls the candidate images of the commit from GHCR, and the installer checks
+their digests. The job runs the tests that are not `serial` with three workers,
+then the `serial` tests alone. It lists every test of the file as required. The
+CPU checkpoint/restore job does not set the variable, so the tests skip there.
 
 The tests create their own stores, named after the test run, each in its own
 directory of a claim. They remove them at the end. The tests that change chart
@@ -217,14 +227,16 @@ ran with `--chart-ref`, the upgrades use that chart.
 
 The test of an agent rollout that stops at an unmountable claim skips in vCluster
 mode. The vCluster syncs tenant volumes to the host only when a model cache is
-set, so the claim of the test cannot fail to mount there. It runs in the CPU job.
+set, so the claim of the test cannot fail to mount there. It runs in the
+`CPU / Snapshot stores` job.
 
 The E2E install sets `operator.artifactCleanup.scanInterval=5s`. A content
 deletion removes the recorded artifacts and leaves the rest of the directory to
 the next sweep, so the tests that wait for a directory to go allow for a sweep.
 
 On a cluster with more than one agent node, the second store's restore runs on
-another node than its checkpoint. The CPU job has one node, so both run on it.
+another node than its checkpoint. The k3d cluster has one node, so both run on
+it.
 
 ### Framework tests over S3 (GPU)
 

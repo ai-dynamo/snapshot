@@ -1,0 +1,186 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Snapshot store e2e without a GPU.
+#
+# The cluster is the k3d cluster of e2e-cpu.yaml, with a second claim. This
+# workflow builds no image: the node pulls the images of the given tag from
+# GHCR, where they are public. e2e-pr.yaml calls it with the candidate images
+# of the mirrored commit, next to the CPU checkpoint/restore job.
+
+name: E2E CPU snapshot stores (k3d)
+
+on:
+  workflow_call:
+    inputs:
+      snapshot_tag:
+        description: Operator/agent/pagebroker image tag to install.
+        required: true
+        type: string
+      image_digests:
+        description: >-
+          JSON object of the digest each image must have, keyed operator,
+          agent, and pagebroker. When set, the install pulls every image and
+          fails unless the running containers match.
+        required: false
+        type: string
+  workflow_dispatch:
+    inputs:
+      snapshot_tag:
+        description: >-
+          Operator/agent/pagebroker image tag to install. All three images
+          must be in GHCR under this tag.
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUNBUFFERED: "1"
+  UV_LINK_MODE: copy
+  # Keep in step with e2e-cpu.yaml.
+  K3D_VERSION: v5.8.3
+  KUBECTL_VERSION: v1.34.12
+  # Store tests run at once. The serial tests run alone, after these.
+  CPU_E2E_WORKERS: "3"
+  # k3s 1.34 runs the restore proxy.
+  SNAPSHOT_E2E_RESTORE_PROXY: "true"
+  SNAPSHOT_E2E_MODE: direct
+  SNAPSHOT_E2E_CPU_ONLY: "true"
+  SNAPSHOT_E2E_TEST_NAMESPACE: snapshot-e2e
+  SNAPSHOT_E2E_SNAPSHOT_RELEASE: snapshot
+  SNAPSHOT_E2E_PVC_NAME: snapshot-pvc
+  SNAPSHOT_E2E_PVC_SIZE: 2Gi
+  # A second claim, listed in the chart; the k3d helper creates its volume.
+  SNAPSHOT_E2E_MULTI_STORE: "true"
+  SNAPSHOT_E2E_STORAGE_CLASS: snapshot-e2e-hostpath
+  SNAPSHOT_E2E_K3D_CLUSTER: snapshot-cpu-stores-e2e
+  SNAPSHOT_E2E_HELM_TIMEOUT: 6m
+  SNAPSHOT_E2E_READY_TIMEOUT_SECONDS: "480"
+
+jobs:
+  stores:
+    name: Snapshot stores
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KUBECONFIG: ${{ github.workspace }}/.kubeconfig-cpu-stores-e2e
+      SNAPSHOT_E2E_KUBECONFIG: ${{ github.workspace }}/.kubeconfig-cpu-stores-e2e
+      # The workload image is the agent image of this tag.
+      SNAPSHOT_E2E_SNAPSHOT_TAG: ${{ inputs.snapshot_tag }}
+      SNAPSHOT_E2E_IMAGE_DIGESTS: ${{ inputs.image_digests || '' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install k3d
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/k3d \
+            "https://github.com/k3d-io/k3d/releases/download/${K3D_VERSION}/k3d-linux-amd64"
+          sudo install -m 0755 /tmp/k3d /usr/local/bin/k3d
+          k3d version
+
+      - name: Install kubectl
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/kubectl \
+            "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl"
+          sudo install -m 0755 /tmp/kubectl /usr/local/bin/kubectl
+          kubectl version --client
+
+      - name: Install Helm
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+
+      - name: Install Python tooling
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          version: "0.10.11"
+          checksum: "5a360b0de092ddf4131f5313d0411b48c4e95e8107e40c3f8f2e9fcb636b3583"
+          enable-cache: "false"
+          download-from-astral-mirror: "false"
+
+      # No registry: the node pulls from GHCR.
+      - name: Create k3d cluster
+        timeout-minutes: 10
+        run: hack/k3d-cpu-e2e.sh cluster-up
+
+      - name: Install Snapshot
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          # Assigned alone, so that `set -e` sees the helper fail.
+          cluster_values="$(hack/k3d-cpu-e2e.sh helm-set)"
+          export SNAPSHOT_E2E_HELM_SET="${cluster_values}"
+          uv run --locked --project e2e python -m snapshot_e2e.infra.setup \
+            --phase snapshot-install \
+            --skip-host-preflight
+
+      - name: Wait for Snapshot components
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          uv run --locked --project e2e python -m snapshot_e2e.infra.setup \
+            --phase snapshot-ready
+
+      - name: Check the environment is usable
+        timeout-minutes: 5
+        run: uv run --locked --project e2e pytest e2e/tests -m environment -vv
+
+      - name: Run snapshot store tests
+        timeout-minutes: 25
+        run: |
+          set -euo pipefail
+          # Every test of the file. pytest exits 0 when a test is deselected or
+          # skips, so each pass names the tests it must run.
+          parallel_required_tests="test_two_pvc_stores_each_hold_and_restore_their_snapshots,test_a_store_ends_only_after_its_content_is_gone,test_a_store_holds_back_a_request_from_a_namespace_it_does_not_list,test_retain_keeps_the_directory_after_the_content_is_deleted,test_an_s3_store_whose_ca_bundle_differs_from_the_startup_bundle_is_refused"
+          serial_required_tests="test_the_default_store_moves_and_old_content_stays,test_a_directory_of_another_cluster_survives_content_deletion_and_the_sweep,test_a_request_for_another_store_waits_while_binding_is_off,test_an_agent_rollout_stops_at_the_first_pod_when_a_listed_claim_cannot_mount"
+          rc=0
+          SNAPSHOT_E2E_REQUIRED_TESTS="${parallel_required_tests}" \
+            uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores.py \
+            -m "cpu and not serial" -n "${CPU_E2E_WORKERS}" -vv --durations=0 \
+            --junitxml="${RUNNER_TEMP}/cpu-stores-e2e-junit.xml" || rc=$?
+          # The serial tests change chart values or wait for the sweep. They
+          # run even when the first pass fails.
+          SNAPSHOT_E2E_REQUIRED_TESTS="${serial_required_tests}" \
+            uv run --locked --project e2e pytest e2e/tests/test_snapshot_stores.py \
+            -m "cpu and serial" -vv -s --durations=0 \
+            --junitxml="${RUNNER_TEMP}/cpu-stores-e2e-serial-junit.xml" || rc=$?
+          exit "${rc}"
+
+      - name: Collect diagnostics
+        if: ${{ failure() }}
+        run: |
+          set +e
+          out="${RUNNER_TEMP}/diagnostics"
+          mkdir -p "${out}"
+          cp "${RUNNER_TEMP}"/cpu-stores-e2e*-junit.xml "${out}/" 2>/dev/null
+          kubectl get pods -A -o wide >"${out}/pods.txt"
+          kubectl describe pods -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" >"${out}/pods-describe.txt"
+          kubectl get events -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" \
+            --sort-by=.lastTimestamp >"${out}/events.txt"
+          kubectl get pvc,pv -o yaml >"${out}/storage.yaml"
+          kubectl get snapshotstores,podsnapshots,podsnapshotcontents -A -o yaml >"${out}/snapshots.yaml"
+          kubectl logs -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" \
+            -l app.kubernetes.io/component=snapshot-agent \
+            --all-containers --tail=-1 --prefix >"${out}/agent.log"
+          kubectl logs -n "${SNAPSHOT_E2E_TEST_NAMESPACE}" \
+            -l app.kubernetes.io/component=operator \
+            --all-containers --tail=-1 --prefix >"${out}/operator.log"
+          echo "DIAGNOSTICS_DIR=${out}" >>"${GITHUB_ENV}"
+
+      - name: Upload diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: e2e-cpu-stores-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ env.DIAGNOSTICS_DIR }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Delete k3d cluster
+        if: ${{ always() }}
+        run: hack/k3d-cpu-e2e.sh cluster-down

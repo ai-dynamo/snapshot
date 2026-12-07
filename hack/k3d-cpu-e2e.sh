@@ -200,7 +200,7 @@ create_cluster() {
     )
     log "wiring cluster to registry ${REGISTRY_HOST}"
   else
-    log "no registry ${REGISTRY_HOST}; the cluster will only see preloaded images"
+    log "no registry ${REGISTRY_HOST}; the node pulls each image from the registry in its name"
   fi
 
   log "creating cluster ${CLUSTER_NAME} (${K3S_IMAGE})"

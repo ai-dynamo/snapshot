@@ -100,6 +100,20 @@ def test_the_restore_bundle_check_does_not_delay_the_candidate(jobs):
         assert "agent_bundle" in jobs[suite]["needs"]
 
 
+def test_cpu_store_job_installs_the_verified_candidate(jobs):
+    job = jobs["cpu_stores"]
+    assert job["needs"] == "candidate"
+    assert job["with"] == {
+        "snapshot_tag": "${{ needs.candidate.outputs.tag }}",
+        "image_digests": "${{ needs.candidate.outputs.digests }}",
+    }
+    env = yaml.safe_load((ROOT / job["uses"]).read_text())["jobs"]["stores"]["env"]
+    assert env["SNAPSHOT_E2E_SNAPSHOT_TAG"] == "${{ inputs.snapshot_tag }}"
+    assert env["SNAPSHOT_E2E_IMAGE_DIGESTS"] == "${{ inputs.image_digests || '' }}"
+    for suite in GPU_SUITES:
+        assert "cpu_stores" in jobs[suite]["needs"]
+
+
 def test_candidate_checks_every_built_image(jobs):
     images = jobs["images"]["strategy"]["matrix"]["image"]
     script = step(jobs["candidate"], "Tag this attempt's images and check their digests")["run"]

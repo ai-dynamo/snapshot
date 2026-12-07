@@ -147,19 +147,15 @@ def step_script(workflow: Path, job: str, step: str) -> str:
     return next(item["run"] for item in jobs[job]["steps"] if item.get("name") == step)
 
 
-def test_the_cpu_workflow_requires_tests_that_exist() -> None:
-    script = step_script(WORKFLOWS / "e2e-cpu.yaml", "cpu-e2e", "Run CPU checkpoint/restore tests")
+def test_the_cpu_store_job_requires_every_store_test() -> None:
+    script = step_script(WORKFLOWS / "e2e-cpu-stores.yaml", "stores", "Run snapshot store tests")
     required = {
         name
         for value in re.findall(r'_required_tests="([^"]+)"', script)
         for name in value.split(",")
     }
 
-    assert {
-        "test_two_pvc_stores_each_hold_and_restore_their_snapshots",
-        "test_the_default_store_moves_and_old_content_stays",
-    } <= required
-    assert required <= defined_tests()
+    assert required == function_names(ROOT / "e2e" / "tests" / "test_snapshot_stores.py")
 
 
 def test_the_s3_job_requires_tests_that_exist() -> None:
