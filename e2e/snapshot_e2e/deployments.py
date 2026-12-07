@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import copy
+import json
+import os
 from typing import Callable
 
 from kubernetes import client
@@ -145,3 +147,81 @@ def debug_dump(namespace: str, name: str) -> None:
             ),
         )
     snap._dump_section("Deployment events", lambda: print(k8s.list_events(namespace)))
+
+
+def completed_snapshot(config, run, template, owned, *, timeout=600, containers=None):
+    """Create a completed job and return its snapshot, node and reuse verifier."""
+    snap.create_snapshotjob(
+        config.namespace,
+        run.snapshotjob_name,
+        template,
+        target_containers=containers,
+        active_deadline_seconds=timeout,
+    )
+    owned["snapshotjob"] = True
+    job = snap.wait_for_condition(
+        config.namespace,
+        run.snapshotjob_name,
+        plural=snap.SNAPSHOTJOBS,
+        condition_type="Completed",
+        timeout=timeout,
+    )
+    snapshot, content = snap.wait_for_snapshot_ready(
+        config.namespace,
+        job["status"]["podSnapshotName"],
+        timeout=60,
+    )
+    source = content["spec"]["source"]
+    snap.wait_for_pod_deleted(config.namespace, source["podRef"]["name"])
+    print(
+        "Snapshot reuse identities: "
+        + json.dumps(
+            {
+                kind: {key: obj["metadata"][key] for key in ("name", "uid")}
+                for kind, obj in (
+                    ("SnapshotJob", job),
+                    ("PodSnapshot", snapshot),
+                    ("PodSnapshotContent", content),
+                )
+            },
+            sort_keys=True,
+        ),
+        flush=True,
+    )
+
+    def verify():
+        api = client.CustomObjectsApi()
+        for original, namespace, plural in (
+            (job, config.namespace, snap.SNAPSHOTJOBS),
+            (snapshot, config.namespace, snap.PODSNAPSHOTS),
+            (content, None, snap.PODSNAPSHOTCONTENTS),
+        ):
+            current = snap.get_custom_object(
+                api, namespace, original["metadata"]["name"], plural
+            )
+            assert current["metadata"]["uid"] == original["metadata"]["uid"]
+            assert not current["metadata"].get("deletionTimestamp")
+            assert current["spec"] == original["spec"]
+            for field in (
+                "podSnapshotName",
+                "boundSnapshotContentName",
+                "completedAt",
+                "storage",
+            ):
+                assert current.get("status", {}).get(field) == original.get(
+                    "status", {}
+                ).get(field)
+            condition = "Completed" if plural == snap.SNAPSHOTJOBS else "Ready"
+            assert snap.condition(current, condition)["status"] == "True"
+        # Each restore proves artifact usability; also check its retained inventory.
+        if os.environ.get("SNAPSHOT_E2E_STORAGE") != "s3":
+            listing = snap.checkpoint_artifact_listing(
+                config,
+                source["nodeName"],
+                content["metadata"]["uid"],
+            )
+            assert "./inventory.img" in listing
+            assert "./manifest.yaml" in listing
+
+    verify()
+    return snapshot["metadata"]["name"], source["nodeName"], verify

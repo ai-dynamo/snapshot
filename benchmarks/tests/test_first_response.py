@@ -5,6 +5,7 @@
 
 import contextlib
 import copy
+import datetime
 from dataclasses import replace
 import io
 import json
@@ -13,8 +14,9 @@ from unittest.mock import patch
 
 import pytest
 
-from snapshot_benchmarks import first_response as first, report, schema
-from snapshot_benchmarks import cli, run
+from snapshot_benchmarks import cli, report, run, schema
+from snapshot_benchmarks import first_response as first
+from snapshot_benchmarks import first_response_analysis as analysis
 from snapshot_benchmarks.engines import ModelSpec
 from test_benchmarks import cluster, config
 
@@ -76,7 +78,7 @@ def result(samples):
 
 
 def test_durations_separate_boundaries_and_request_clock():
-    assert first.durations(sample()) == dict(
+    assert analysis.durations(sample()) == dict(
         scheduling_seconds=2,
         scheduled_to_container_seconds=2,
         container_to_pod_ready_seconds=5,
@@ -91,16 +93,16 @@ def test_failed_samples_never_supply_a_first_response(outcome):
     item = sample(outcome=outcome)
     # Even a stale success attempt must not override a failed sample outcome.
     item["attempts"][0]["outcome"] = "passed"
-    assert first.durations(item)["pod_to_first_response_seconds"] is None
-    assert first.summarize([item])["median_seconds"] is None
+    assert analysis.durations(item)["pod_to_first_response_seconds"] is None
+    assert analysis.summarize([item])["median_seconds"] is None
 
 
 def test_missing_and_reversed_observations_are_missing():
-    assert first.durations({})["pod_to_first_response_seconds"] is None
+    assert analysis.durations({})["pod_to_first_response_seconds"] is None
     item = sample(seconds=-1)
     item["scheduled_at"] = "2026-12-07T11:59:00+00:00"
     item["application_ready_ns"] = 1  # Source event retained in a restored rootfs.
-    measured = first.durations(item)
+    measured = analysis.durations(item)
     assert measured["scheduling_seconds"] is None
     assert measured["container_to_application_ready_seconds"] is None
     assert measured["pod_to_first_response_seconds"] is None
@@ -128,7 +130,7 @@ def test_medians_and_counts_preserve_failed_samples_in_report():
 def test_rejects_unknown_and_mismatched_runtime(field, value):
     record = result([sample(), sample("restore", 2)])
     record["first_responses"][1][field] = value
-    assert any(field in error for error in first.comparison_errors(record))
+    assert any(field in error for error in analysis.comparison_errors(record))
     assert "| 5.000 |" not in report.render([record])
 
 
@@ -164,7 +166,7 @@ def test_timeout_before_container_starts_is_serialized(tmp_path):
     packet = json.loads((tmp_path / "first-response.json").read_text())
     assert packet["outcome"] == "timed_out"
     assert packet["attempts"] == []
-    assert first.summarize(samples) == dict(
+    assert analysis.summarize(samples) == dict(
         samples=1, passed=0, measured=0, median_seconds=None
     )
 
@@ -199,7 +201,7 @@ def test_client_timeout_preserves_attempts():
     "outcome,error_type", [("timed_out", TimeoutError), ("failed", AssertionError)]
 )
 def test_remote_failure_preserves_outcome_and_attempts(tmp_path, outcome, error_type):
-    stamp = first.datetime.datetime.fromisoformat("2026-12-07T12:00:00+00:00")
+    stamp = datetime.datetime.fromisoformat("2026-12-07T12:00:00+00:00")
     container = SimpleNamespace(
         name="main", image="test", resources=SimpleNamespace(limits={})
     )
@@ -237,7 +239,7 @@ def test_remote_failure_preserves_outcome_and_attempts(tmp_path, outcome, error_
     saved = json.loads((tmp_path / "first-response.json").read_text())
     assert saved["outcome"] == outcome
     assert saved["attempts"] == packet["attempts"]
-    assert first.summarize(samples)["measured"] == 0
+    assert analysis.summarize(samples)["measured"] == 0
 
 
 def test_runner_observes_cold_response_before_checkpoint_readiness(tmp_path):
@@ -337,6 +339,77 @@ def test_cli_repeats_sequentially_and_retains_failed_runs(tmp_path):
 def test_comparison_rejects_missing_cache_observations():
     record = result([sample(), sample("restore", 2)])
     record["first_responses"][1]["cache_control"] = None
-    assert "node page-cache eviction is missing" in first.comparison_errors(record)
+    assert "node page-cache eviction is missing" in analysis.comparison_errors(record)
     record["first_responses"][1]["image_cache_hit"] = False
-    assert any("image_cache_hit" in error for error in first.comparison_errors(record))
+    assert any("image_cache_hit" in error for error in analysis.comparison_errors(record))
+
+
+def test_metadata_failure_invalidates_successful_http_sample(tmp_path):
+    samples = []
+    error = RuntimeError("Pod metadata unavailable")
+    packet = sample()
+    packet["durations"] = analysis.durations(packet)
+    with (
+        patch.object(first.lifecycle, "wait_for_container_running"),
+        patch.object(first.measurement, "remote_json", return_value=packet),
+        patch.object(first.k8s, "read_pod", side_effect=error),
+        pytest.raises(RuntimeError) as caught,
+    ):
+        first.observe(
+            SimpleNamespace(workload_namespace="ns"), "pod", "cold", samples,
+            tmp_path, timeout=1,
+        )
+    assert caught.value is error
+    saved = json.loads((tmp_path / "first-response.json").read_text())
+    assert saved["outcome"] == "failed"
+    assert saved["attempts"][0]["outcome"] == "passed"
+    assert "durations" not in saved
+    assert analysis.summarize(samples)["measured"] == 0
+
+
+@pytest.mark.parametrize("error", [TimeoutError("pending"), RuntimeError("collection")])
+def test_evidence_write_failure_preserves_collection_error(tmp_path, error):
+    samples = []
+    with (
+        patch.object(first.lifecycle, "wait_for_container_running", side_effect=error),
+        patch.object(first.measurement, "save", side_effect=OSError("disk full")),
+        pytest.raises(type(error)) as caught,
+    ):
+        first.observe(
+            SimpleNamespace(workload_namespace="ns"), "pod", "cold", samples,
+            tmp_path, timeout=1,
+        )
+    assert caught.value is error
+    assert "disk full" in samples[0]["evidence_error"]
+    assert any("disk full" in note for note in error.__notes__)
+    expected = "timed_out" if isinstance(error, TimeoutError) else "failed"
+    assert samples[0]["outcome"] == expected
+
+
+def test_evidence_write_failure_invalidates_otherwise_successful_sample(tmp_path):
+    samples = []
+    with (
+        patch.object(first.lifecycle, "wait_for_container_running"),
+        patch.object(first.measurement, "remote_json", return_value=sample()),
+        patch.object(first, "_pod_metadata", return_value={}),
+        patch.object(first.measurement, "save", side_effect=OSError("disk full")),
+        pytest.raises(OSError, match="disk full"),
+    ):
+        first.observe(
+            SimpleNamespace(workload_namespace="ns"), "pod", "cold", samples,
+            tmp_path, timeout=1,
+        )
+    assert samples[0]["outcome"] == "failed"
+    assert samples[0]["attempts"][0]["outcome"] == "passed"
+    assert analysis.summarize(samples)["measured"] == 0
+
+
+def test_repeated_runs_reject_runtime_difference_between_matched_pairs():
+    first_run = result([sample(), sample("restore", 2)])
+    second_run = copy.deepcopy(first_run)
+    for item in second_run["first_responses"]:
+        item["image_id"] = "runtime://sha256:other"
+    assert analysis.comparison_errors(second_run) == []
+    summary = analysis.summarize_group([first_run, second_run])
+    assert summary["ratio"] is None
+    assert "mismatched image_id across runs" in summary["errors"]
