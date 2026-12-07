@@ -266,7 +266,14 @@ def path_exists(config: k8s.E2EConfig, node: str, path: str) -> bool:
 
 
 def read_file(config: k8s.E2EConfig, node: str, path: str) -> str:
-    return agent_exec(config, node, f"cat {shlex.quote(path)}")
+    # The exec client turns output that is a whole JSON document into a Python dict, so the file
+    # is read behind the payload marker, which keeps the text as it is.
+    return k8s.exec_payload(
+        config.namespace,
+        lifecycle.checkpoint_agent_pod(config, node),
+        f"cat {shlex.quote(path)}",
+        container=lifecycle.AGENT_CONTAINER,
+    )
 
 
 def write_command(path: str, text: str) -> list[str]:

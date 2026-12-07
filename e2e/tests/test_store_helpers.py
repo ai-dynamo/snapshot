@@ -343,3 +343,15 @@ def test_chart_records_of_two_clusters_stay_apart(tmp_path, monkeypatch) -> None
 
     assert setup.installed_chart("ns", "snapshot", "/kube/one") == ("oci://r/one", "1.0.0")
     assert setup.installed_chart("ns", "snapshot", "/kube/two") == ("oci://r/two", "2.0.0")
+
+
+def test_read_file_returns_a_json_file_as_written(monkeypatch) -> None:
+    text = '{"version": 1, "clusterID": "c1"}'
+    monkeypatch.setattr(stores.lifecycle, "checkpoint_agent_pod", lambda config, node: "agent")
+    monkeypatch.setattr(
+        stores.k8s,
+        "exec_command",
+        lambda namespace, pod, command, *, container=None: f"{stores.k8s.PAYLOAD_MARKER}\n{text}",
+    )
+
+    assert stores.read_file(CONFIG, "node", "/x/.origin") == text
