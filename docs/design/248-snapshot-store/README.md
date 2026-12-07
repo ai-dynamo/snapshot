@@ -578,6 +578,7 @@ message S3Storage {
   string addressing = 6;
   bool allow_http = 7;
   bytes ca_bundle = 8;    // PEM, from the store's ConfigMap. Empty: system roots.
+  string settings_digest = 9;  // SHA-256 of the credentials and the CA bundle, computed by the agent.
 }
 
 message ArtifactTarget {
@@ -596,10 +597,16 @@ message DirectRestoreRequest {
 
 PageBroker trusts `store_id` and `StorageBackend` as it trusts its startup
 configuration today. The binding check belongs to the agent. PageBroker caches
-S3 clients by `store_id`, `addressing`, `allow_http`, and a SHA-256 digest of
-the credentials and CA bundle bytes in the request. PageBroker computes the
-digest when it builds the client, so rotated credentials or a changed setting
-get a new client. PageBroker drops an entry that is idle for 15 minutes. The
+S3 clients by `store_id`, `addressing`, `allow_http`, the location, and
+`settings_digest`. The agent computes `settings_digest` as a SHA-256 digest of
+the credentials and CA bundle bytes, and sends it in the request, so rotated
+credentials or a changed setting get a new client. PageBroker does not hash the
+bytes, and it needs no cryptographic library for this. PageBroker cannot check
+the digest, and it trusts the agent for it in the same way as for the rest of
+the request. A digest that does not match the bytes is an agent defect. A
+request with no digest gets a client for that request only, which an agent
+from an earlier release sends. PageBroker drops an entry that is idle for 15
+minutes. The
 cache holds at most 64 entries. PageBroker never drops a client with calls in
 flight. A missing store or Secret fails the operation with `StoreUnavailable`,
 and nothing is retried against another store. The agent classifies
