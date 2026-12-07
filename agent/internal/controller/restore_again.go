@@ -16,12 +16,12 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// startedAgain lists the destinations of the Pod's ended restore that run a
-// container other than the one the restore ran in. The Pod cache can lag the
-// agent's own writes, so the record comes from memory, and from the Pod's
+// restartedDestinations lists the destinations of the Pod's ended restore that
+// run a container other than the one the restore ran in. The Pod cache can lag
+// the agent's own writes, so the record comes from memory, and from the Pod's
 // RestoreContainerIDsAnnotation only after an agent restart. A Pod without
 // the annotation was restored by an older agent and is left alone.
-func (w *NodeController) startedAgain(pod *corev1.Pod) []string {
+func (w *NodeController) restartedDestinations(pod *corev1.Pod) []string {
 	record, ok := w.restoreRecord(pod)
 	if !ok {
 		if record, ok = podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations); !ok {
@@ -29,18 +29,18 @@ func (w *NodeController) startedAgain(pod *corev1.Pod) []string {
 		}
 		w.keepRestoreRecord(pod, record)
 	}
-	var started []string
+	var restarted []string
 	for destination, restoredIn := range record {
 		if running := restoreContainerIDFromStatus(pod, destination); running != "" && running != restoredIn {
-			started = append(started, destination)
+			restarted = append(restarted, destination)
 		}
 	}
-	sort.Strings(started)
-	return started
+	sort.Strings(restarted)
+	return restarted
 }
 
 // setRestoreInProgress sets the Pod's ended restore back in progress, so the
-// next run restores the destinations that started again. Until the cached Pod
+// next run restores the restarted destinations. Until the cached Pod
 // shows the restore in progress, it still shows the ended restore and its
 // record, so the Pod is read from the API server and checked again there.
 func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev1.Pod) error {
@@ -59,18 +59,18 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 		w.handledRestores.Delete(string(pod.UID))
 		return nil
 	}
-	started := w.startedAgain(pod)
-	if len(started) == 0 {
+	restarted := w.restartedDestinations(pod)
+	if len(restarted) == 0 {
 		return nil
 	}
 	record, _ := w.restoreRecord(pod)
-	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(started, ", "))
+	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(restarted, ", "))
 	if err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message); err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return err
 	}
 	w.handledRestores.Delete(string(pod.UID))
-	for _, container := range started {
+	for _, container := range restarted {
 		w.log.Info("Restoring again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", container,
 			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
 	}

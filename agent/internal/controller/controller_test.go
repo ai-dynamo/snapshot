@@ -397,9 +397,9 @@ func assertNoContainerRecorded(t *testing.T, w *NodeController, pod *corev1.Pod)
 	assert.Empty(t, record)
 }
 
-// startContainerAgain makes the API server show pod's main container
-// running as containerID, as kubelet does when the container starts again.
-func startContainerAgain(t *testing.T, w *NodeController, pod *corev1.Pod, containerID string) *corev1.Pod {
+// restartContainer makes the API server show pod's main container running
+// as containerID, as kubelet does when it restarts the container.
+func restartContainer(t *testing.T, w *NodeController, pod *corev1.Pod, containerID string) *corev1.Pod {
 	t.Helper()
 	live := livePod(t, w, pod)
 	live.Status.ContainerStatuses = []corev1.ContainerStatus{runningContainerStatus("main", containerID)}
@@ -1427,7 +1427,7 @@ func TestEndedRestoreAfterAnAgentRestart(t *testing.T) {
 		recorded     *string
 		wantRepeated bool
 	}{
-		{name: "recorded container started again", recorded: ptr.To("main=first"), wantRepeated: true},
+		{name: "recorded container restarted", recorded: ptr.To("main=first"), wantRepeated: true},
 		{name: "early end", recorded: ptr.To("")},
 		{name: "restored by an older agent"},
 	}
@@ -1450,7 +1450,7 @@ func TestEndedRestoreAfterAnAgentRestart(t *testing.T) {
 	}
 }
 
-func TestRestoreAgainWhenTheContainerStartsAgain(t *testing.T) {
+func TestRestoreAgainWhenTheContainerRestarts(t *testing.T) {
 	w, pod := succeedingRestore(t)
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
 	restoreCalls := 0
@@ -1461,7 +1461,7 @@ func TestRestoreAgainWhenTheContainerStartsAgain(t *testing.T) {
 	processQueuedRestorePod(t, w, pod)
 	require.Equal(t, 1, restoreCalls)
 
-	live := startContainerAgain(t, w, pod, "second")
+	live := restartContainer(t, w, pod, "second")
 	processQueuedRestorePod(t, w, live)
 	assert.Equal(t, 1, restoreCalls, "setting the restore back in progress must not restore")
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
