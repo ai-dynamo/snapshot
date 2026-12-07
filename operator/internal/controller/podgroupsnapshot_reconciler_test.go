@@ -2800,3 +2800,51 @@ func TestCheckpointCancellationDiscardsStaleCachedChild(t *testing.T) {
 	failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonCancelled, failed.Reason)
 }
+
+func TestCheckpointReadyPublicationConfirmsEveryArtifact(t *testing.T) {
+	f := newCheckpointFixture(checkpointRequest("a", "b"), withCheckpointBinding)
+	a := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{checkpointReadyReport()})
+	b := newCheckpointMemberFixture(f.group, 1, nil, []metav1.Condition{checkpointReadyReport()})
+	for rank, child := range []checkpointMemberFixture{a, b} {
+		member := &f.group.Status.Members[rank]
+		member.Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
+		member.PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: child.snapshot.Name, UID: child.snapshot.UID}
+	}
+	aBinding := snapshotv1alpha1.ObjectIdentity{Name: a.content.Name, UID: a.content.UID}
+	bBinding := snapshotv1alpha1.ObjectIdentity{Name: b.content.Name, UID: b.content.UID}
+	f.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{ID: "b", Content: bBinding}}
+	cachedA := a.content.DeepCopy()
+	cachedA.Status.Conditions = nil
+	cache, live := checkpointClients(
+		append(f.objects(), a.snapshot, cachedA, b.snapshot, b.content),
+		append(f.objects(), a.snapshot, a.content, b.snapshot, b.content),
+	)
+	var reads []string
+	api := interceptor.NewClient(live, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok {
+				reads = append(reads, key.Name)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r, _ := checkpointReconciler(cache, api)
+
+	t.Log("Bind the artifact that became Ready before the cache observed it")
+	reconcileGroup(t, r)
+	record := getGroupContent(t, r)
+	assert.Equal(t, []string{a.content.Name}, reads)
+	assert.Equal(t, map[string]snapshotv1alpha1.ObjectIdentity{"a": aBinding, "b": bBinding}, podGroupContentBindings(record.Status.Members))
+	assert.False(t, meta.IsStatusConditionTrue(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+	assert.False(t, meta.IsStatusConditionTrue(getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+
+	t.Log("Deliver the artifact watch and confirm both contents before publishing")
+	require.NoError(t, cache.Get(t.Context(), client.ObjectKeyFromObject(cachedA), cachedA))
+	cachedA.Status = a.content.Status
+	require.NoError(t, cache.Status().Update(t.Context(), cachedA))
+	reads = nil
+	reconcileGroup(t, r)
+	assert.ElementsMatch(t, []string{a.content.Name, b.content.Name}, reads)
+	assert.True(t, meta.IsStatusConditionTrue(getGroupContent(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+	assert.True(t, meta.IsStatusConditionTrue(getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+}

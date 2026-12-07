@@ -83,9 +83,12 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if confirmSource {
 		source, sourceErr = confirmRestoreSnapshotIdentity(ctx, r.NonCacheReadClient, restore)
 	}
-	if sourceErr != nil {
-		refusal = podGroupAdmission{}
-	} else if pinning {
+	if pinning {
+		if sourceErr != nil {
+			// Keep any pre-pin member loss pending until the same pass can
+			// decide the attempt's refusal.
+			return ctrl.Result{}, errors.Join(registrationErr, sourceErr)
+		}
 		if confirmSource {
 			if sourceRefusal := restoreSourceRefusal(restore, source.snapshot); sourceRefusal.state == podGroupAdmissionRefused {
 				refusal = sourceRefusal

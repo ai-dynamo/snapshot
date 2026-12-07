@@ -811,3 +811,45 @@ func TestRestoreSharesFailedSnapshotReadBeforePins(t *testing.T) {
 	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(late), late))
 	assert.NotContains(t, late.Annotations, podcontract.RestoreGroupUIDAnnotation)
 }
+
+func TestRestorePrePinLossKeepsItsRefusalAcrossReadError(t *testing.T) {
+	f := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	replacement := restoreTargetPod(t, "a")
+	replacement.Name, replacement.UID = "restore-a-replacement", "replacement-uid"
+	f.pods, f.agents = nil, nil
+	objects := append(f.objects(), replacement)
+	clean, _ := restoreReconciler(objects...)
+	want := reconcileRegistration(t, clean, f.attempt)
+	requireRestoreOutcome(t, want, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonTargetPodDeleted)
+	wantFailure := requirePodGroupCondition(t, want.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+
+	store := restoreStore(objects...)
+	readErr := errors.New("snapshot confirmation unavailable")
+	failRead := true
+	api := interceptor.NewClient(store, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && failRead {
+				return readErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r, _ := restoreReconcilerWithClients(store, api)
+
+	t.Log("The failed snapshot read leaves the pre-pin loss undecided")
+	key := client.ObjectKeyFromObject(f.attempt)
+	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
+	require.ErrorIs(t, err, readErr)
+	var partial snapshotv1alpha1.PodGroupRestore
+	require.NoError(t, r.Get(t.Context(), key, &partial))
+	require.Len(t, partial.Status.Members, 1)
+	assert.Equal(t, snapshotv1alpha1.RestorePhasePending, partial.Status.Members[0].Phase)
+	assert.Nil(t, meta.FindStatusCondition(partial.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+
+	t.Log("The retry records the same reason and message as a clean pass")
+	failRead = false
+	got := reconcileRegistration(t, r, f.attempt)
+	failure := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+	assert.Equal(t, wantFailure.Reason, failure.Reason)
+	assert.Equal(t, wantFailure.Message, failure.Message)
+}
