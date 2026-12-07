@@ -256,7 +256,7 @@ The `lifecycle.postRestore` action will be the recommended way for a restored pr
 
 ### Security
 
-The results will have the same security properties as today's results on the control volume, which the container also controls.
+N/A
 
 ### Performance and Scalability
 
