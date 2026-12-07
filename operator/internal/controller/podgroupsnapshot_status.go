@@ -31,6 +31,7 @@ type podGroupMemberObservation struct {
 	// was unfinished. It fails the member for good, so Reconcile records it
 	// only from an observation through the API server.
 	podSnapshotDeleted bool
+	unconfirmed        bool
 }
 
 // podGroupSnapshotObservation is everything derivePodGroupSnapshotStatus reads
@@ -39,6 +40,7 @@ type podGroupSnapshotObservation struct {
 	// members holds one entry per spec member, in rank order.
 	members      []podGroupMemberObservation
 	groupContent *snapshotv1alpha1.PodGroupSnapshotContent
+	incomplete   bool
 	// deleting is true once the group has a deletion timestamp.
 	deleting bool
 	// restores holds the attempts that reference a deleting snapshot by name and UID.
@@ -134,7 +136,10 @@ func derivePodGroupSnapshotStatus(
 		if status.Phase == "" {
 			status.Phase = snapshotv1alpha1.CheckpointPhasePending
 		}
-		deriveMemberStatus(&status, observed.member(rank), bindings[member.ID])
+		facts := observed.member(rank)
+		if !facts.unconfirmed {
+			deriveMemberStatus(&status, facts, bindings[member.ID])
+		}
 		next.Members[rank] = status
 	}
 
@@ -143,13 +148,22 @@ func derivePodGroupSnapshotStatus(
 	next.TotalMembers = int32(attempt.outcomes.members)
 	next.CheckpointedMembers = ptr.To(int32(attempt.outcomes.members - attempt.outcomes.notDone))
 	for i := range next.Members {
+		if observed.member(i).unconfirmed {
+			continue
+		}
 		if m := &next.Members[i]; !isCheckpointPhaseFinal(m.Phase) {
-			if cause := attempt.memberCause(m.PodSnapshot != nil); cause != nil {
+			if cause := attempt.memberCause(m.PodSnapshot != nil); cause != nil &&
+				(!observed.incomplete || cause.reason != snapshotv1alpha1.PodGroupReasonCancelled) {
 				m.Phase, m.Reason, m.Message = snapshotv1alpha1.CheckpointPhaseFailed, cause.reason, cause.message
 			}
 		}
 	}
 
+	// Individual progress is safe to record even if a confirmation failed.
+	// The group's outcome and readiness still need a complete observation.
+	if observed.incomplete {
+		return *next
+	}
 	attempt.updateConditions(&next.Conditions, now)
 
 	if attempt.outcomes.allDone {
@@ -274,6 +288,9 @@ func derivePodGroupSnapshotContentStatus(
 	var unavailable []string
 	for rank, member := range record.Spec.Members {
 		observation := observed.member(rank)
+		if observation.unconfirmed {
+			continue
+		}
 		binding := bindings[member.ID]
 		snap, content := observation.podSnapshot, observation.content
 		if binding.UID == "" && content != nil && matchesPodSnapshotPin(pins[member.ID], snap) &&
@@ -295,6 +312,9 @@ func derivePodGroupSnapshotContentStatus(
 			continue
 		}
 		unavailable = append(unavailable, fmt.Sprintf("member %q (rank %d) cannot be restored: %s", member.ID, rank, problem))
+	}
+	if observed.incomplete {
+		return next
 	}
 	if len(unavailable) > 0 {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionFalse,

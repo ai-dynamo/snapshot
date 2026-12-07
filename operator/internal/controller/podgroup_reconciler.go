@@ -124,6 +124,15 @@ func podGroupRequeue(deadline, now time.Time, members []podGroupMemberView) time
 	return 0
 }
 
+// podGroupDeadlineRequeue uses the remaining wall time to schedule the
+// deadline. If it passed during the reads, requeue immediately to observe it.
+func podGroupDeadlineRequeue(deadline, observedAt time.Time, members []podGroupMemberView) time.Duration {
+	if podGroupRequeue(deadline, observedAt, members) == 0 {
+		return 0
+	}
+	return max(time.Nanosecond, time.Until(deadline))
+}
+
 // podGroupAgentEvents wakes waiting groups when an agent can change admission.
 func podGroupAgentEvents(namespace string, selector labels.Selector) predicate.Predicate {
 	matches := func(obj client.Object) bool {

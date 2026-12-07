@@ -184,6 +184,9 @@ func confirmRestoreDeadline(ctx context.Context, reader client.Reader, restore *
 func (r *PodGroupRestoreReconciler) resolveRestorePinning(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore, observed *podGroupRestoreObservation,
 	confirmed *restoreSnapshotConfirmation,
 ) (podGroupAdmission, error) {
+	if err := confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members); err != nil {
+		return podGroupAdmission{}, err
+	}
 	var refusal podGroupAdmission
 	var err error
 	if confirmed == nil {
@@ -200,9 +203,6 @@ func (r *PodGroupRestoreReconciler) resolveRestorePinning(ctx context.Context, r
 		}
 	} else if refusal := restoreSourceRefusal(restore, confirmed.snapshot); refusal.state == podGroupAdmissionRefused {
 		return refusal, nil
-	}
-	if err := confirmRestoreMemberLosses(ctx, r.NonCacheReadClient, restore, observed.members); err != nil {
-		return podGroupAdmission{}, err
 	}
 	candidatePins, refusal := observeRestorePins(restore, observed.members)
 	if refusal.state == podGroupAdmissionRefused || len(candidatePins) == 0 {

@@ -283,7 +283,7 @@ func (r *PodGroupRestoreReconciler) claimPods(
 			continue
 		}
 		patch := client.MergeFromWithOptions(pod.pod, client.MergeFromWithOptimisticLock{})
-		if err := r.Patch(ctx, claim, patch); err != nil && !apierrors.IsConflict(err) {
+		if err := r.Patch(ctx, claim, patch); err != nil && !apierrors.IsConflict(err) && !apierrors.IsNotFound(err) {
 			errs = append(errs, fmt.Errorf("claim Pod %q: %w", pod.pod.Name, err))
 		}
 	}

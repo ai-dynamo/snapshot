@@ -468,7 +468,7 @@ func TestRestoreRegistrationPrunesPodDeletedDuringClaim(t *testing.T) {
 	reconcileRegistration(t, r, attempt)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
 
-	require.True(t, apierrors.IsNotFound(err), "%v", err)
+	require.NoError(t, err)
 	assert.Equal(t, client.ObjectKeyFromObject(pod), patchKey)
 	assert.Empty(t, drainEvents(recorder))
 	recorded := &snapshotv1alpha1.PodGroupRestore{}

@@ -756,3 +756,19 @@ func TestRestoreMemberReportFitsCRD(t *testing.T) {
 	assert.Contains(t, member.Message, "agent reason \"invalid reason\"")
 	assert.Len(t, member.Message, maxMemberMessageLength)
 }
+
+func TestRestoreSourceRefusalDoesNotFailMemberFromCacheMiss(t *testing.T) {
+	f := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	live := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	f.snapshot.Status.Conditions = nil
+	live.snapshot.Status.Conditions = nil
+	f.pods, f.agents = nil, nil
+	r, _ := restoreReconcilerWithAPIServer(f.objects(), live.objects())
+
+	got := reconcileRegistration(t, r, f.attempt)
+
+	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonArtifactUnavailable)
+	require.Len(t, got.Status.Members, 1)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, got.Status.Members[0].Reason)
+	assert.False(t, restoreHasPins(&got.Status))
+}
