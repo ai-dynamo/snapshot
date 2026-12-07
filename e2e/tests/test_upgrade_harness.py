@@ -157,6 +157,7 @@ def test_restore_proxy_starts_with_0_2(tag: str, proxy: bool) -> None:
     assert scenarios.has_restore_proxy(tag) is proxy
 
 
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
 @pytest.mark.parametrize(
     ("tag", "restore_done"),
     [

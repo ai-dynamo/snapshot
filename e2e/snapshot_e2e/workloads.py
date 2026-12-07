@@ -26,6 +26,7 @@ RESTORE_SENTINEL_DIR = "/tmp/snapshot-restore"
 RESTORE_DONE = f"{RESTORE_SENTINEL_DIR}/restore-complete"
 # Where agents before 0.4 write restore-complete. The upgrade tests restore
 # with such an agent before the upgrade.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
 LEGACY_RESTORE_DONE = f"{CONTROL_DIR}/restore-complete"
 # The agent's NRI plugin makes the restore proxy PID 1 in restore containers,
 # in place of the container's command.
@@ -180,6 +181,7 @@ def restore_pod(
     source_node: str | None = None,
     snapshot_name: str | None = None,
     memory_limit: str | None = None,
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
     restore_done: str = RESTORE_DONE,
 ) -> dict[str, Any]:
     # snapshot_name defaults to the lifecycle flow's test-created PodSnapshot
