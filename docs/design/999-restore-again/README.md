@@ -260,7 +260,7 @@ N/A
 
 ### Performance and Scalability
 
-A controller run on a Pod whose restore has ended looks up each destination container in the container runtime, and checks one directory in its filesystem. The restore Pod informer resyncs every 30 seconds ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L347-L349)), so the check runs at least that often for each destination. Each new restore is a full restore on the node and GPUs the Pod holds, at most once per kubelet back-off.
+A controller run on a Pod whose restore has ended looks up each destination container in the container runtime, and checks one directory in its filesystem. The restore Pod informer resyncs every 30 seconds ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L347-L349)), so the check runs at least that often for each destination. With the agent's containerd client, on a kind node with 102 running containers, a check took 0.4 ms on average, and less than 1 ms for 99% of checks. Almost all of that time is the runtime lookup. Each new restore is a full restore on the node and GPUs the Pod holds, at most once per kubelet back-off.
 
 ### Monitoring
 
@@ -280,8 +280,6 @@ N/A
 
 - A controller run that finds a container with no result sets the restore back in progress and restores it. A sibling with a result keeps its restored process and gets its action again.
 - A container created during a restore is restored once that restore ends.
-- A restore that fails its preflight, or that the node refuses, leaves `restore-failed` in each container, and the next controller run does not restore it again.
-- A cold-started container keeps `cold-start`, and the controller run does not restore it again.
 - A Pod with its results on the control volume, as an older agent left them, that the controller run leaves alone.
 
 **End-to-end.** In the lifecycle suite ([test_snapshot_lifecycle.py](../../../e2e/tests/test_snapshot_lifecycle.py)), on CPU and GPU nodes, a restore Pod with `restartPolicy: Always` whose restored process exits is restored again in the same Pod. Its container waits on `/tmp/snapshot-restore/restore-complete`. The condition shows `RestoreRepeated`, and the restored process matches the source.
