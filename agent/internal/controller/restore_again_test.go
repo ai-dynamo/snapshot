@@ -21,7 +21,7 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-func TestStartedAgain(t *testing.T) {
+func TestRestartedDestinations(t *testing.T) {
 	tests := []struct {
 		name        string
 		inMemory    map[string]string
@@ -49,7 +49,7 @@ func TestStartedAgain(t *testing.T) {
 			wantRecord: map[string]string{"engine-0": "first"},
 		},
 		{
-			name:       "lists only the destinations that started again, sorted",
+			name:       "lists only the restarted destinations, sorted",
 			inMemory:   map[string]string{"engine-0": "first", "engine-1": "first", "engine-2": "first"},
 			running:    map[string]string{"engine-0": "second", "engine-1": "first", "engine-2": "second"},
 			want:       []string{"engine-0", "engine-2"},
@@ -96,7 +96,7 @@ func TestStartedAgain(t *testing.T) {
 				w.keepRestoreRecord(pod, test.inMemory)
 			}
 
-			assert.Equal(t, test.want, w.startedAgain(pod))
+			assert.Equal(t, test.want, w.restartedDestinations(pod))
 			record, kept := w.restoreRecord(pod)
 			assert.Equal(t, test.wantRecord != nil, kept)
 			assert.Equal(t, test.wantRecord, record)
@@ -114,7 +114,7 @@ func TestSetRestoreInProgress(t *testing.T) {
 		wantRecordSet bool
 	}{
 		{
-			name:         "a container started again",
+			name:         "a destination restarted",
 			wantRepeated: true,
 		},
 		{
@@ -159,7 +159,7 @@ func TestSetRestoreInProgress(t *testing.T) {
 	}
 }
 
-func TestSetRestoreInProgressNamesTheContainersThatStartedAgain(t *testing.T) {
+func TestSetRestoreInProgressNamesTheRestartedDestinations(t *testing.T) {
 	cached := endedRestorePod("main=first", "second")
 	w := makeTestController(t, cached)
 
