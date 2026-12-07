@@ -1438,6 +1438,7 @@ def assert_restored_state(
     gpu: bool,
     container: str | None = None,
     proxy: bool = True,
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
     restore_done: str | None = None,
 ) -> str:
     """Check the restored workload's state, inside the restored container.
