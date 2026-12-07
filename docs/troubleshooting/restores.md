@@ -48,7 +48,7 @@ section. The message names the cause:
 | `SnapshotStore "<name>" does not exist`, `no SnapshotStore has store ID <id>` | The store of the snapshot was deleted, or the snapshot comes from another cluster | Create a store at the location of the snapshot. When the content names a store in `spec.storage.snapshotStoreName`, the new store must have that name |
 | `SnapshotStore "<name>" has store ID <a>, and the content is bound to <b>` | The store the content names is at another location | That store cannot serve the snapshot, and no second store can have its name. Take the snapshot again |
 | `claim "<claim>" is not mounted by the agent on this node` | The store is on a claim that is not in `storage.pvc.claimNames` | Add the claim to `storage.pvc.claimNames` and wait for the agent rollout |
-| `claim "<claim>" is not mounted at <path> on this node` | The claim is listed, and the agent pod on this node has no mount at that path | Check the volumes and mounts of the agent pod on the node, and restart the pod when the claim's volume is missing |
+| `claim "<claim>" is not mounted at <path> on this node` | The store is on the snapshot volume or on a listed claim, and the agent pod on this node has no mount at that path | Check the volumes and mounts of the agent pod on the node, and restart the pod when the volume of the claim is missing |
 | `SnapshotStore "<name>" has no store ID` | The operator has not checked the store | Wait until the store has a `status.storeID` |
 
 ```bash
