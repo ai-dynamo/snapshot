@@ -130,7 +130,8 @@ class StoreScope:
             self.config.namespace,
             client.V1Secret(
                 metadata=client.V1ObjectMeta(name=name),
-                data={key: source.data[key]},
+                # The derived store reads the key that the CRD defaults.
+            data={"credentials": source.data[key]},
             ),
         )
         self.secrets.append(name)
@@ -344,8 +345,8 @@ def test_the_default_store_moves_and_old_content_stays(
         old_binding = stores.content_binding(first.content)
         assert old_binding["snapshotStoreName"] == config.default_store_name
 
-        stores.helm_set_values(config, [f"storage.defaultStoreName={store.name}"])
         moved = True
+        stores.helm_set_values(config, [f"storage.defaultStoreName={store.name}"])
         stores.wait_for_operator_rollout(config)
         second = checkpoint(config, scope.run("moved"))
         assert_bound_to(second, store, ready)
@@ -496,8 +497,8 @@ def test_a_request_for_another_store_waits_while_binding_is_off(
     try:
         store = scope.pvc("off", claim=config.extra_pvc_name)
         source, _ = create_ready_source(config, run, gpu=False)
-        stores.helm_set_values(config, ["operator.bindNewContents=false"])
         off = True
+        stores.helm_set_values(config, ["operator.bindNewContents=false"])
         stores.wait_for_operator_rollout(config)
 
         snap.create_podsnapshot(
@@ -607,10 +608,10 @@ def test_an_agent_rollout_stops_at_the_first_pod_when_a_listed_claim_cannot_moun
     changed = False
     try:
         unmountable_claim(config, bad)
+        changed = True
         stores.helm_set_values(
             config, [f"storage.pvc.claimNames={{{config.extra_pvc_name},{bad}}}"]
         )
-        changed = True
         snap.wait_for(
             "an agent pod that lists the claim",
             lambda: True if agent_pods_with_claim(config, bad) else None,

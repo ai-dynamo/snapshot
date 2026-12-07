@@ -48,7 +48,7 @@ DEFAULT_VCLUSTER_K8S_VERSION = "v1.32.13"
 DEFAULT_VCLUSTER_LOCAL_PORT = 8443
 DEFAULT_HELM_TIMEOUT = "6m"
 DEFAULT_CHART = "./charts/snapshot"
-CHART_RECORD_NAME = "snapshot-e2e-chart-{release}-{namespace}.json"
+CHART_RECORD_NAME = "snapshot-e2e-chart-{release}-{namespace}-{cluster}.json"
 DEFAULT_READY_TIMEOUT_SECONDS = 900
 PROGRESS_INTERVAL_SECONDS = 30
 
@@ -1394,27 +1394,37 @@ def install_snapshot_chart(
     if kubeconfig:
         env["KUBECONFIG"] = kubeconfig
     run(command, env=env)
-    record_installed_chart(namespace, release, chart, chart_version)
+    record_installed_chart(namespace, release, chart, chart_version, kubeconfig)
 
 
-def chart_record_path(namespace: str, release: str) -> Path:
+def chart_record_path(namespace: str, release: str, kubeconfig: str | None = None) -> Path:
+    """One record per cluster, release and namespace; the kubeconfig names the cluster."""
+    cluster = hashlib.sha256((kubeconfig or "").encode()).hexdigest()[:12]
     return Path(tempfile.gettempdir()) / CHART_RECORD_NAME.format(
-        release=release, namespace=namespace
+        release=release, namespace=namespace, cluster=cluster
     )
 
 
 def record_installed_chart(
-    namespace: str, release: str, chart: str, chart_version: str | None
+    namespace: str,
+    release: str,
+    chart: str,
+    chart_version: str | None,
+    kubeconfig: str | None = None,
 ) -> None:
     """Keeps the chart of the release, so later value changes upgrade from it."""
-    chart_record_path(namespace, release).write_text(
+    chart_record_path(namespace, release, kubeconfig).write_text(
         json.dumps({"chart": chart, "version": chart_version}), encoding="utf-8"
     )
 
 
-def installed_chart(namespace: str, release: str) -> tuple[str, str | None] | None:
+def installed_chart(
+    namespace: str, release: str, kubeconfig: str | None = None
+) -> tuple[str, str | None] | None:
     try:
-        record = json.loads(chart_record_path(namespace, release).read_text(encoding="utf-8"))
+        record = json.loads(
+            chart_record_path(namespace, release, kubeconfig).read_text(encoding="utf-8")
+        )
     except (OSError, ValueError):
         return None
     return record["chart"], record.get("version")

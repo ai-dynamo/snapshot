@@ -12,7 +12,6 @@ from kubernetes import client
 
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle as snap
-from snapshot_e2e import stores
 
 
 @pytest.mark.snapshot_success

@@ -334,3 +334,12 @@ def test_the_s3_job_takes_ports_apart_from_the_framework_job_and_the_node_ports(
     assert s3_ports.stop <= framework_ports.start or framework_ports.stop <= s3_ports.start
     for ports in (s3_ports, framework_ports):
         assert ports.stop <= node_ports.start or node_ports.stop <= ports.start
+
+
+def test_chart_records_of_two_clusters_stay_apart(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(setup.tempfile, "gettempdir", lambda: str(tmp_path))
+    setup.record_installed_chart("ns", "snapshot", "oci://r/one", "1.0.0", "/kube/one")
+    setup.record_installed_chart("ns", "snapshot", "oci://r/two", "2.0.0", "/kube/two")
+
+    assert setup.installed_chart("ns", "snapshot", "/kube/one") == ("oci://r/one", "1.0.0")
+    assert setup.installed_chart("ns", "snapshot", "/kube/two") == ("oci://r/two", "2.0.0")

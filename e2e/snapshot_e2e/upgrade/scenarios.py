@@ -433,17 +433,29 @@ STORE_REFUSAL_REASON = "BrokerRejected"
 STORE_REFUSAL_MESSAGES = ("PageBroker STORE_MISMATCH", "transfer engine does not support artifacts")
 
 
-def wait_for_agents(ctx: UpgradeContext) -> None:
-    lifecycle.wait_for(
-        "the agent DaemonSet ready",
-        lambda: True
-        if all(
-            k8s.daemonset_ready(daemonset)
-            for daemonset in k8s.list_snapshot_daemonsets(ctx.config.namespace, ctx.config.release, "snapshot-agent")
-        )
-        else None,
-        ctx.settings.ready_timeout_seconds,
-    )
+def wait_for_agents(ctx: UpgradeContext, replaced: set[str] | None = None) -> None:
+    """Waits until the agent DaemonSets are ready.
+
+    `replaced` holds the UIDs of agent pods that were deleted. The wait needs them gone and every
+    agent pod running with ready containers, because the counts of the DaemonSet can still
+    describe the deleted pods.
+    """
+    replaced = replaced or set()
+
+    def ready() -> bool | None:
+        pods = k8s.list_snapshot_pods(ctx.config.namespace, ctx.config.release, "snapshot-agent")
+        if any(pod.metadata.uid in replaced for pod in pods):
+            return None
+        if replaced and not pods:
+            return None
+        for pod in pods:
+            statuses = pod.status.container_statuses or []
+            if pod.status.phase != "Running" or not statuses or not all(s.ready for s in statuses):
+                return None
+        daemonsets = k8s.list_snapshot_daemonsets(ctx.config.namespace, ctx.config.release, "snapshot-agent")
+        return True if all(k8s.daemonset_ready(daemonset) for daemonset in daemonsets) else None
+
+    lifecycle.wait_for("the agent DaemonSet ready", ready, ctx.settings.ready_timeout_seconds)
 
 
 def set_store_values(ctx: UpgradeContext) -> None:
@@ -514,6 +526,10 @@ class DefaultStoreAfterUpgrade(UpgradeScenario):
 @dataclass(frozen=True)
 class PreUpgradeSnapshotGetsOrigin(UpgradeScenario):
     """A snapshot from before the upgrade gets `.origin`, restores, and is kept by `.retained`."""
+
+    def applies_to(self, ctx: UpgradeContext) -> bool:
+        # Only the operator writes `.origin` for a snapshot that exists already.
+        return not configs.get(ctx.settings.config).hold_operator
 
     def pre_upgrade(self, ctx: UpgradeContext, state: ScenarioState) -> None:
         source = create_ready_source(ctx, state, gpu=False)
@@ -673,9 +689,10 @@ class OldAgentFailsClosedOnAStore(UpgradeScenario):
         lifecycle.wait_for_custom_object_deleted(namespace, run.snapshot_name, lifecycle.PODSNAPSHOTS)
         k8s.delete_pod(namespace, run.source_pod)
         lifecycle.wait_for_pod_deleted(namespace, run.source_pod)
-        for pod in k8s.list_snapshot_pods(namespace, ctx.config.release, "snapshot-agent"):
+        old_agents = k8s.list_snapshot_pods(namespace, ctx.config.release, "snapshot-agent")
+        for pod in old_agents:
             k8s.delete_pod(namespace, pod.metadata.name)
-        wait_for_agents(ctx)
+        wait_for_agents(ctx, replaced={pod.metadata.uid for pod in old_agents})
         retry = TestRun.new("upg-old-agent-retry")
         state.extra["retry"] = retry
         checkpoint_to_store(ctx, retry, name)

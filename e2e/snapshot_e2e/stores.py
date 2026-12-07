@@ -323,7 +323,7 @@ def helm_set_values_command(
 ) -> list[str]:
     """The upgrade command: the given chart, else the chart that setup installed."""
     if chart is None:
-        recorded = setup.installed_chart(config.namespace, config.release)
+        recorded = setup.installed_chart(config.namespace, config.release, config.kubeconfig)
         if recorded:
             chart, chart_version = recorded
         else:

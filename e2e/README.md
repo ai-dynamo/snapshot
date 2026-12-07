@@ -193,8 +193,10 @@ or change the normal restored-state assertions.
 
 `tests/test_snapshot_stores.py` checks `SnapshotStore` objects on two claims.
 It needs an install that lists a second claim and binds new contents to stores.
-Set `SNAPSHOT_E2E_MULTI_STORE=true` (or pass `--multi-store`) for the
-`snapshot-install` phase. The installer then creates a second claim,
+Set `SNAPSHOT_E2E_MULTI_STORE=true` for the `snapshot-install` phase and for
+the pytest run. The flag `--multi-store` of the installer creates the claim but
+does not set the variable, so pytest skips the tests unless you export it. The
+installer then creates a second claim,
 `snapshot-pvc-extra` (`SNAPSHOT_E2E_EXTRA_PVC_NAME`), with the same size,
 storage class and access mode as the first claim. It also sets
 `storage.pvc.claimNames`, `operator.bindNewContents=true` and
