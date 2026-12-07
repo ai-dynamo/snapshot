@@ -280,7 +280,6 @@ N/A
 
 - A controller run that finds a container with no result sets the restore back in progress and restores it. A sibling with a result keeps its restored process and gets its action again.
 - A container created during a restore is restored once that restore ends.
-- A Pod with its results on the control volume, as an older agent left them, that the controller run leaves alone.
 
 **End-to-end.** In the lifecycle suite ([test_snapshot_lifecycle.py](../../../e2e/tests/test_snapshot_lifecycle.py)), on CPU and GPU nodes, a restore Pod with `restartPolicy: Always` whose restored process exits is restored again in the same Pod. Its container waits on `/tmp/snapshot-restore/restore-complete`. The condition shows `RestoreRepeated`, and the restored process matches the source.
 
