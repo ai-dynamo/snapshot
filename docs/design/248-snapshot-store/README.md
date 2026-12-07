@@ -796,9 +796,9 @@ conditions hold: the directory name is a UUID, the `PodSnapshotContent` UID that
 PageBroker names it by; no content in the cluster has that UID; the directory
 carries no `.retained`; and its `.origin` names this cluster. The sweep checks
 the content first, and reads `.retained` right before the deletion, after
-`delete-content` has written it. Today, only the content check exists: every
-directory there with a safe name and no matching content is an orphan. Leftovers
-from before the upgrade therefore have no `.origin`. They are never swept, and
+`delete-content` has written it. An operator that cannot read the cluster ID
+deletes nothing, because no `.origin` can then be shown to name its cluster.
+Leftovers from before the upgrade have no `.origin`. They are never swept, and
 they need a one-time manual cleanup. Directories that this release writes always
 have the marker, including a directory that a late publication recreates after
 cleanup, because PageBroker writes the marker before the data. One window
@@ -1113,7 +1113,8 @@ touched.
 - **Chart:** a change of only `storage.defaultStoreName` changes the pod
   template of the operator and leaves the pod template of the agent DaemonSet
   unchanged. A listed claim that is missing or not bound fails the upgrade. A
-  claim that cannot mount stops the agent rollout at the first pod. A list
+  claim that cannot mount stops the agent rollout at the first pod. That check
+  needs a cluster with several agent nodes, so it is made by hand. A list
   that contains `storage.pvc.name` fails the render.
 - **Agent:** Secret fetch per transaction. Credentials are in the request and
   never on a volume or in a log. Empty credentials for a store without a
