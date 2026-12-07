@@ -34,10 +34,10 @@ type restoreFixtureOption func(*testing.T, *restoreFixture, []string)
 
 func newRestoreFixture(t *testing.T, ids []string, options ...restoreFixtureOption) restoreFixture {
 	t.Helper()
-	snapshot := pgGroup(ids...)
-	record := pgGroupContent(snapshot)
+	snapshot := checkpointRequest(ids...)
+	record := checkpointRecord(snapshot)
 	snapshot.Status.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
-	snapshot.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
+	snapshot.Status.Conditions = []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
 	var memberContents []*snapshotv1alpha1.PodSnapshotContent
 	for _, id := range ids {
 		content := &snapshotv1alpha1.PodSnapshotContent{
@@ -72,7 +72,7 @@ func withRunningRestorePods(t *testing.T, f *restoreFixture, ids []string) {
 	t.Helper()
 	f.includeAttempt = true
 	for i, id := range ids {
-		pod := restoreRegistrationPod(t, id)
+		pod := restoreTargetPod(t, id)
 		pod.Spec.NodeName = "node-" + id
 		pod.Status.PodIP = fmt.Sprintf("10.0.0.%d", i+1)
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{
@@ -84,7 +84,7 @@ func withRunningRestorePods(t *testing.T, f *restoreFixture, ids []string) {
 			Name: pod.Name, UID: pod.UID, MemberID: id, Claimed: true,
 			ContainerMappings: []snapshotv1alpha1.PodGroupRestoreContainerMapping{{Source: "main", Destination: "main"}},
 		})
-		agent := pgAgent(pod.Spec.NodeName, true, ptr.To("v1"))
+		agent := testNodeAgent(pod.Spec.NodeName, true, ptr.To("v1"))
 		f.pods = append(f.pods, pod)
 		f.agents = append(f.agents, agent)
 	}
@@ -99,7 +99,7 @@ func withFormedRestore(t *testing.T, f *restoreFixture, ids []string) {
 	f.attempt.Status.FormationStartTime = now.DeepCopy()
 	content := f.content
 	f.attempt.Status.GroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
-	f.attempt.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFormed,
+	f.attempt.Status.Conditions = []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionFormed,
 		snapshotv1alpha1.PodGroupReasonGroupFormed)}
 	for _, entry := range f.attempt.Status.Pods {
 		f.attempt.Status.Members = append(f.attempt.Status.Members, snapshotv1alpha1.PodGroupRestoreMemberStatus{
@@ -131,15 +131,16 @@ func (f restoreFixture) objects() []client.Object {
 
 // restoreReconcilerWithAPIServer lets a test seed different cache and API server observations.
 func restoreReconcilerWithAPIServer(cached, live []client.Object) (*PodGroupRestoreReconciler, *record.FakeRecorder) {
-	r, recorder := registrationReconciler(cached...)
-	api, _ := registrationReconciler(live...)
-	r.NonCacheReadClient = api.Client
-	return r, recorder
+	return restoreReconcilerWithClients(restoreClients(cached, live))
+}
+
+func restoreClients(cached, live []client.Object) (client.WithWatch, client.WithWatch) {
+	return restoreStore(cached...), restoreStore(live...)
 }
 
 func restoreStartedReport() corev1.PodCondition {
 	return corev1.PodCondition{
-		Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, LastTransitionTime: pgStartedAt(),
+		Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, LastTransitionTime: testMemberStartTime(),
 	}
 }
 

@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -73,8 +72,7 @@ func TestPodGroupSnapshotRefusalFitsInStatus(t *testing.T) {
 	assert.Equal(t, int32(len(group.Spec.Members)), stored.Status.TotalMembers)
 	require.NotNil(t, stored.Status.CheckpointedMembers)
 	assert.Zero(t, *stored.Status.CheckpointedMembers)
-	failed := meta.FindStatusCondition(stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, refusal, failed.Message, "the group's Failed condition keeps the refusal")
 	require.Len(t, stored.Status.Members, len(group.Spec.Members))
 	for _, m := range stored.Status.Members {
@@ -123,7 +121,6 @@ func longestPodGroupMembers(n int) []snapshotv1alpha1.PodGroupSnapshotMember {
 // TestPodGroupFinalizersPreserveEmptySpecFields checks that a metadata patch
 // preserves valid spec fields omitted when a typed client encodes the group.
 func TestPodGroupFinalizersPreserveEmptySpecFields(t *testing.T) {
-	t.Log("group Finalizers Preserve Empty Spec Fields")
 	cl := startPodGroupEnvtest(t)
 	const snapshotSpec = `{"deadlineSeconds":600,"members":[{"id":"a","source":{"podRef":{"name":"pod-a","containers":["main"]%s}}%s}]%s}`
 

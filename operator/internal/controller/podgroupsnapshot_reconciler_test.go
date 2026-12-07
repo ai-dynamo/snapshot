@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -39,15 +40,16 @@ const (
 	pgAgentNamespace = "snapshot-system"
 )
 
-func pgAgentLabels() labels.Set {
+func testNodeAgentLabels() labels.Set {
 	return labels.Set{"app.kubernetes.io/component": "snapshot-agent", "app.kubernetes.io/instance": "snapshot"}
 }
 
-// makePodGroupReconciler builds a reconciler on a fake client that, like the
-// API server, gives every created object a UID.
-func makePodGroupReconciler(t *testing.T, objs ...client.Object) (*PodGroupSnapshotReconciler, *record.FakeRecorder) {
-	t.Helper()
-	c := fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(objs...).
+func checkpointStore(objects ...client.Object) client.WithWatch {
+	objects = slices.Clone(objects)
+	for i, obj := range objects {
+		objects[i] = obj.DeepCopyObject().(client.Object)
+	}
+	return fake.NewClientBuilder().WithScheme(snapshotReconcilerScheme()).WithObjects(objects...).
 		WithStatusSubresource(&snapshotv1alpha1.PodGroupSnapshot{}, &snapshotv1alpha1.PodGroupSnapshotContent{},
 			&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}, &snapshotv1alpha1.PodGroupRestore{}).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupBoundContentField, podGroupBoundContentIndex).
@@ -63,19 +65,29 @@ func makePodGroupReconciler(t *testing.T, objs ...client.Object) (*PodGroupSnaps
 				return c.Create(ctx, obj, opts...)
 			},
 		}).Build()
-	recorder := record.NewFakeRecorder(100)
-	return &PodGroupSnapshotReconciler{
-		Client:             c,
-		NonCacheReadClient: c,
-		Recorder:           recorder,
-		AgentNamespace:     pgAgentNamespace,
-		AgentSelector:      labels.SelectorFromSet(pgAgentLabels()),
-	}, recorder
 }
 
-// pgGroup is a PodGroupSnapshot named "group" whose members a, b, ... name the
+func checkpointReconciler(t *testing.T, objects ...client.Object) (*PodGroupSnapshotReconciler, *record.FakeRecorder) {
+	t.Helper()
+	store := checkpointStore(objects...)
+	return checkpointReconcilerWithClients(store, store)
+}
+
+func checkpointReconcilerWithClients(cache client.Client, api client.Reader) (*PodGroupSnapshotReconciler, *record.FakeRecorder) {
+	recorder := record.NewFakeRecorder(100)
+	return checkpointReconcilerFor(cache, api, recorder), recorder
+}
+
+func checkpointReconcilerFor(cache client.Client, api client.Reader, recorder record.EventRecorder) *PodGroupSnapshotReconciler {
+	return &PodGroupSnapshotReconciler{
+		Client: cache, NonCacheReadClient: api, Recorder: recorder,
+		AgentNamespace: pgAgentNamespace, AgentSelector: labels.SelectorFromSet(testNodeAgentLabels()),
+	}
+}
+
+// checkpointRequest is a PodGroupSnapshot named "group" whose members a, b, ... name the
 // source Pods pod-a, pod-b, ...; it already holds its finalizer.
-func pgGroup(ids ...string) *snapshotv1alpha1.PodGroupSnapshot {
+func checkpointRequest(ids ...string) *snapshotv1alpha1.PodGroupSnapshot {
 	return &snapshotv1alpha1.PodGroupSnapshot{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "group",
@@ -84,11 +96,11 @@ func pgGroup(ids ...string) *snapshotv1alpha1.PodGroupSnapshot {
 			CreationTimestamp: metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second)),
 			Finalizers:        []string{snapshotv1alpha1.PodGroupInUseFinalizer},
 		},
-		Spec: *pgSpec(ids...),
+		Spec: *checkpointSpec(ids...),
 	}
 }
 
-func pgGroupContent(group *snapshotv1alpha1.PodGroupSnapshot) *snapshotv1alpha1.PodGroupSnapshotContent {
+func checkpointRecord(group *snapshotv1alpha1.PodGroupSnapshot) *snapshotv1alpha1.PodGroupSnapshotContent {
 	name := groupContentName(group)
 	record := &snapshotv1alpha1.PodGroupSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(name + "-uid")},
@@ -99,32 +111,32 @@ func pgGroupContent(group *snapshotv1alpha1.PodGroupSnapshot) *snapshotv1alpha1.
 	return record
 }
 
-func pgMemberSnapshot(group *snapshotv1alpha1.PodGroupSnapshot, rank int) *snapshotv1alpha1.PodSnapshot {
-	return renderMemberPodSnapshot(group, rank, pgGroupContent(group), group.Spec.Members[rank].Source.PodRef.UID)
+func checkpointChild(group *snapshotv1alpha1.PodGroupSnapshot, rank int) *snapshotv1alpha1.PodSnapshot {
+	return renderMemberPodSnapshot(group, rank, checkpointRecord(group), group.Spec.Members[rank].Source.PodRef.UID)
 }
 
 func getGroupContent(t *testing.T, r *PodGroupSnapshotReconciler) *snapshotv1alpha1.PodGroupSnapshotContent {
 	t.Helper()
 	record := &snapshotv1alpha1.PodGroupSnapshotContent{}
-	require.NoError(t, r.Get(t.Context(), client.ObjectKey{Name: groupContentName(pgGroup())}, record))
+	require.NoError(t, r.Get(t.Context(), client.ObjectKey{Name: groupContentName(checkpointRequest())}, record))
 	return record
 }
 
-func pgSourcePod(id, node string) *corev1.Pod {
+func checkpointSourcePod(id, node string) *corev1.Pod {
 	return &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: "pod-" + id, Namespace: pgNamespace, UID: types.UID("pod-uid-" + id)},
 		Spec:       corev1.PodSpec{NodeName: node},
 	}
 }
 
-// pgAgent is a node agent Pod on node. protocols nil omits the annotation.
-func pgAgent(node string, ready bool, protocols *string) *corev1.Pod {
+// testNodeAgent is a node agent Pod on node. protocols nil omits the annotation.
+func testNodeAgent(node string, ready bool, protocols *string) *corev1.Pod {
 	status := corev1.ConditionFalse
 	if ready {
 		status = corev1.ConditionTrue
 	}
 	agent := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Namespace: pgAgentNamespace, Labels: pgAgentLabels()},
+		ObjectMeta: metav1.ObjectMeta{Name: "agent-" + node, Namespace: pgAgentNamespace, Labels: testNodeAgentLabels()},
 		Spec:       corev1.PodSpec{NodeName: node},
 		Status:     corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: status}}},
 	}
@@ -132,15 +144,6 @@ func pgAgent(node string, ready bool, protocols *string) *corev1.Pod {
 		agent.Annotations = map[string]string{snapshotv1alpha1.PodGroupProtocolsAnnotation: *protocols}
 	}
 	return agent
-}
-
-// pgReadyCluster returns source Pods for ids on node-1, with a group-capable agent there.
-func pgReadyCluster(ids ...string) []client.Object {
-	objs := []client.Object{pgAgent("node-1", true, ptr.To("v1"))}
-	for _, id := range ids {
-		objs = append(objs, pgSourcePod(id, "node-1"))
-	}
-	return objs
 }
 
 func reconcileGroup(t *testing.T, r *PodGroupSnapshotReconciler) ctrl.Result {
@@ -183,10 +186,10 @@ func drainEvents(recorder *record.FakeRecorder) []string {
 	}
 }
 
-// pgReport plays the agent and the PodSnapshot controller for member id: it
+// reportCheckpointMember plays the agent and the PodSnapshot controller for member id: it
 // binds the member's PodSnapshot to a content with contentConditions, and
 // gives the PodSnapshot snapConditions.
-func pgReport(t *testing.T, r *PodGroupSnapshotReconciler, id string, contentConditions, snapConditions []metav1.Condition) {
+func reportCheckpointMember(t *testing.T, r *PodGroupSnapshotReconciler, id string, contentConditions, snapConditions []metav1.Condition) {
 	t.Helper()
 	ctx := context.Background()
 	snap := &snapshotv1alpha1.PodSnapshot{}
@@ -218,10 +221,9 @@ func pgReport(t *testing.T, r *PodGroupSnapshotReconciler, id string, contentCon
 }
 
 func TestPodGroupSnapshotReconciler_AddsFinalizerFirst(t *testing.T) {
-	t.Log("Adds Finalizer First")
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Finalizers = nil
-	r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
+	r, _ := checkpointReconciler(t, newCheckpointFixture(group, withReadyCheckpointSources).objects()...)
 
 	reconcileGroup(t, r)
 
@@ -232,12 +234,11 @@ func TestPodGroupSnapshotReconciler_AddsFinalizerFirst(t *testing.T) {
 // TestCreateMemberPodSnapshotsUsesRecordedRank checks that creation uses each
 // member's recorded rank and source together.
 func TestCreateMemberPodSnapshotsUsesRecordedRank(t *testing.T) {
-	t.Log("Create children after reading member status in a different order from the spec")
-	fixture := newCheckpointFixture(pgGroup("a", "b"), withCheckpointBinding)
+	fixture := newCheckpointFixture(checkpointRequest("a", "b"), withCheckpointBinding)
 	group := fixture.group
 	members := group.Status.Members
 	members[0], members[1] = members[1], members[0]
-	r, _ := makePodGroupReconciler(t, fixture.objects()...)
+	r, _ := checkpointReconciler(t, fixture.objects()...)
 	observed := podGroupSnapshotObservation{
 		groupContent: fixture.content,
 		deadline:     time.Now().Add(time.Minute),
@@ -255,12 +256,12 @@ func TestCreateMemberPodSnapshotsUsesRecordedRank(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_CreatesMembersWithDistinctNames(t *testing.T) {
-	t.Log("Creates Members With Distinct Names")
-	first := pgGroup("c")
+	first := checkpointRequest("c")
 	first.Name, first.UID = "a-b", "first-group"
-	second := pgGroup("b-c")
+	second := checkpointRequest("b-c")
 	second.Name, second.UID = "a", "second-group"
-	r, _ := makePodGroupReconciler(t, append(pgReadyCluster("c", "b-c"), first, second)...)
+	f := newCheckpointFixture(first, withReadyCheckpointSources)
+	r, _ := checkpointReconciler(t, append(f.objects(), second, checkpointSourcePod("b-c", "node-1"))...)
 
 	for _, tc := range []struct {
 		group *snapshotv1alpha1.PodGroupSnapshot
@@ -280,9 +281,8 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithDistinctNames(t *testing.T
 }
 
 func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testing.T) {
-	t.Log("Creates Members With Their Own Settings")
 	synctest.Test(t, func(t *testing.T) {
-		group := pgGroup("head", "worker")
+		group := checkpointRequest("head", "worker")
 		group.Spec.PodSnapshotMetadata = &snapshotv1alpha1.PodSnapshotTemplateMetadata{
 			Labels:      map[string]string{"app": "model"},
 			Annotations: map[string]string{"note": "serves HTTP"},
@@ -290,8 +290,9 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 		group.Spec.Members[0].PodSnapshotTemplate = &snapshotv1alpha1.PodGroupMemberTemplate{
 			Containers: containerSettings("main"),
 		}
-		objs := append(pgReadyCluster("head"), group, pgSourcePod("worker", "node-2"), pgAgent("node-2", true, ptr.To("v1,v2")))
-		r, recorder := makePodGroupReconciler(t, objs...)
+		f := newCheckpointFixture(group, withReadyCheckpointSources)
+		f.sources[1].Spec.NodeName = "node-2"
+		r, recorder := checkpointReconciler(t, append(f.objects(), testNodeAgent("node-2", true, ptr.To("v1,v2")))...)
 
 		reconcileGroup(t, r)
 		res := reconcileGroup(t, r)
@@ -327,8 +328,7 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 
 		got := getGroup(t, r)
 		assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, got.Status.BoundGroupContentRef)
-		admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-		require.NotNil(t, admitted)
+		admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonAdmitting, admitted.Reason)
 		assert.Equal(t, time.Until(got.CreationTimestamp.Add(600*time.Second)), res.RequeueAfter,
 			"requeues at the deadline")
@@ -350,58 +350,22 @@ func TestPodGroupSnapshotReconciler_CreatesMembersWithTheirOwnSettings(t *testin
 	})
 }
 
-func TestPodGroupSnapshotReconciler_RefusesAnEndedSourcePod(t *testing.T) {
-	t.Log("Refuses An Ended Source Pod")
-	for _, tc := range []struct {
-		name   string
-		mutate func(pod *corev1.Pod)
-		want   string
-	}{
-		{"succeeded", func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodSucceeded }, `source Pod "pod-b" is Succeeded`},
-		{"failed", func(pod *corev1.Pod) { pod.Status.Phase = corev1.PodFailed }, `source Pod "pod-b" is Failed`},
-		{"being deleted", func(pod *corev1.Pod) {
-			pod.DeletionTimestamp = ptr.To(metav1.Now())
-			pod.Finalizers = []string{"test/hold"}
-		}, `source Pod "pod-b" is being deleted`},
-		{"being deleted before it is scheduled", func(pod *corev1.Pod) {
-			pod.Spec.NodeName = ""
-			pod.DeletionTimestamp = ptr.To(metav1.Now())
-			pod.Finalizers = []string{"test/hold"}
-		}, `source Pod "pod-b" is being deleted`},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			pod := pgSourcePod("b", "node-1")
-			tc.mutate(pod)
-			// The agent is ready: only the source Pod keeps the group from passing.
-			r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), pgGroup("a", "b"), pod)...)
-
-			res := reconcileGroup(t, r)
-
-			assert.Zero(t, res.RequeueAfter)
-			assert.Empty(t, listMemberPodSnapshots(t, r), "nothing is created")
-			got := getGroup(t, r)
-			assert.Nil(t, got.Status.BoundGroupContentRef)
-			err := r.Get(t.Context(), client.ObjectKey{Name: groupContentName(got)}, &snapshotv1alpha1.PodGroupSnapshotContent{})
-			assert.True(t, apierrors.IsNotFound(err), "group content lookup: %v", err)
-			failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-			require.NotNil(t, failed)
-			assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, failed.Reason)
-			assert.Equal(t, `member "b": `+tc.want, failed.Message)
-		})
-	}
-}
-
 func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) {
-	t.Log("Refuses Before Creating Anything")
 	otherSnap := func() *snapshotv1alpha1.PodSnapshot {
 		return &snapshotv1alpha1.PodSnapshot{ObjectMeta: metav1.ObjectMeta{Name: "group.b", Namespace: pgNamespace, UID: "other"}}
 	}
 	for _, tc := range []struct {
-		name       string
-		mutate     func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object
-		wantReason string
-		wantInMsg  string
+		name                  string
+		mutate                func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object
+		wantReason            string
+		wantInMsg             string
+		phase                 corev1.PodPhase
+		deleting, unscheduled bool
 	}{
+		{name: "succeeded", phase: corev1.PodSucceeded, wantReason: snapshotv1alpha1.PodGroupReasonRefused, wantInMsg: `member "b": source Pod "pod-b" is Succeeded`},
+		{name: "failed", phase: corev1.PodFailed, wantReason: snapshotv1alpha1.PodGroupReasonRefused, wantInMsg: `member "b": source Pod "pod-b" is Failed`},
+		{name: "being deleted", deleting: true, wantReason: snapshotv1alpha1.PodGroupReasonRefused, wantInMsg: `member "b": source Pod "pod-b" is being deleted`},
+		{name: "being deleted before it is scheduled", deleting: true, unscheduled: true, wantReason: snapshotv1alpha1.PodGroupReasonRefused, wantInMsg: `member "b": source Pod "pod-b" is being deleted`},
 		{
 			name: "duplicate source Pods",
 			mutate: func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
@@ -442,7 +406,7 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 			mutate: func(group *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
 				other := group.DeepCopy()
 				other.Name, other.UID = "other", "other-uid"
-				snap := pgMemberSnapshot(other, 1)
+				snap := checkpointChild(other, 1)
 				snap.Name = "group.b"
 				return []client.Object{snap}
 			},
@@ -495,11 +459,27 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			group := pgGroup("a", "b")
-			extra := tc.mutate(group)
-			// No agent runs anywhere: a refusal never waits for one.
-			objs := append([]client.Object{group, pgSourcePod("a", "node-1"), pgSourcePod("b", "node-1")}, extra...)
-			r, recorder := makePodGroupReconciler(t, objs...)
+			group := checkpointRequest("a", "b")
+			pod := checkpointSourcePod("b", "node-1")
+			objs := []client.Object{group, checkpointSourcePod("a", "node-1"), pod}
+			var extra []client.Object
+			if tc.mutate != nil {
+				// These refusals must win even with no agent available.
+				extra = tc.mutate(group)
+				objs = append(objs, extra...)
+			} else {
+				// Only the source Pod keeps the group from passing.
+				pod.Status.Phase = tc.phase
+				if tc.deleting {
+					pod.DeletionTimestamp = ptr.To(metav1.Now())
+					pod.Finalizers = []string{"test/hold"}
+				}
+				if tc.unscheduled {
+					pod.Spec.NodeName = ""
+				}
+				objs = append(objs, testNodeAgent("node-1", true, ptr.To("v1")))
+			}
+			r, recorder := checkpointReconciler(t, objs...)
 
 			res := reconcileGroup(t, r)
 
@@ -510,12 +490,14 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 			assert.Nil(t, got.Status.BoundGroupContentRef)
 			err := r.Get(t.Context(), client.ObjectKey{Name: groupContentName(got)}, &snapshotv1alpha1.PodGroupSnapshotContent{})
 			assert.True(t, apierrors.IsNotFound(err), "group content lookup: %v", err)
-			failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-			require.NotNil(t, failed)
+			failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			assert.Equal(t, tc.wantReason, failed.Reason)
-			assert.Contains(t, failed.Message, tc.wantInMsg)
-			admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-			require.NotNil(t, admitted)
+			if tc.mutate == nil {
+				assert.Equal(t, tc.wantInMsg, failed.Message)
+			} else {
+				assert.Contains(t, failed.Message, tc.wantInMsg)
+			}
+			admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 			assert.Equal(t, metav1.ConditionFalse, admitted.Status)
 			assert.Equal(t, tc.wantReason, admitted.Reason)
 			for _, m := range got.Status.Members {
@@ -534,11 +516,10 @@ func TestPodGroupSnapshotReconciler_RefusesBeforeCreatingAnything(t *testing.T) 
 }
 
 func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
-	t.Log("Agent Gate")
-	otherRelease := pgAgent("node-1", true, ptr.To("v1"))
+	otherRelease := testNodeAgent("node-1", true, ptr.To("v1"))
 	otherRelease.Name = "agent-of-another-release"
 	otherRelease.Labels = labels.Set{"app.kubernetes.io/component": "snapshot-agent", "app.kubernetes.io/instance": "other"}
-	terminating := pgAgent("node-1", true, ptr.To("v1"))
+	terminating := testNodeAgent("node-1", true, ptr.To("v1"))
 	terminating.DeletionTimestamp = ptr.To(metav1.Now())
 	terminating.Finalizers = []string{"test.example.com/hold"}
 
@@ -549,12 +530,12 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 	}{
 		{
 			name:      "no agent on the node",
-			agents:    []client.Object{pgAgent("node-2", true, ptr.To("v1")), otherRelease},
+			agents:    []client.Object{testNodeAgent("node-2", true, ptr.To("v1")), otherRelease},
 			wantInMsg: `node "node-1": no node agent Pod runs on it`,
 		},
 		{
 			name:      "an agent that is not Ready",
-			agents:    []client.Object{pgAgent("node-1", false, ptr.To("v1"))},
+			agents:    []client.Object{testNodeAgent("node-1", false, ptr.To("v1"))},
 			wantInMsg: `node "node-1": agent Pod "agent-node-1" is not Ready`,
 		},
 		{
@@ -564,26 +545,25 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 		},
 		{
 			name:      "an agent without the annotation",
-			agents:    []client.Object{pgAgent("node-1", true, nil)},
+			agents:    []client.Object{testNodeAgent("node-1", true, nil)},
 			wantInMsg: `node "node-1": agent Pod "agent-node-1" does not support pod groups`,
 		},
 		{
 			name:      "an agent that supports only v2",
-			agents:    []client.Object{pgAgent("node-1", true, ptr.To("v2"))},
+			agents:    []client.Object{testNodeAgent("node-1", true, ptr.To("v2"))},
 			wantInMsg: `node "node-1": agent Pod "agent-node-1" supports group protocols "v2", not v1`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			objs := append([]client.Object{pgGroup("a", "b"), pgSourcePod("a", "node-1"), pgSourcePod("b", "node-1")}, tc.agents...)
-			r, recorder := makePodGroupReconciler(t, objs...)
+			objs := append([]client.Object{checkpointRequest("a", "b"), checkpointSourcePod("a", "node-1"), checkpointSourcePod("b", "node-1")}, tc.agents...)
+			r, recorder := checkpointReconciler(t, objs...)
 
 			res := reconcileGroup(t, r)
 
 			assert.Greater(t, res.RequeueAfter, 10*time.Second)
 			assert.Empty(t, listMemberPodSnapshots(t, r))
 			got := getGroup(t, r)
-			admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-			require.NotNil(t, admitted)
+			admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 			assert.Equal(t, metav1.ConditionFalse, admitted.Status)
 			assert.Equal(t, snapshotv1alpha1.PodGroupReasonAgentNotReady, admitted.Reason)
 			assert.Equal(t, "waiting for the node agent on 1 node(s): "+tc.wantInMsg, admitted.Message)
@@ -596,26 +576,28 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 	}
 
 	t.Run("an agent that supports v1 and v2 passes", func(t *testing.T) {
-		r, _ := makePodGroupReconciler(t, pgGroup("a", "b"), pgSourcePod("a", "node-1"), pgSourcePod("b", "node-2"),
-			pgAgent("node-1", true, ptr.To("v1,v2")), pgAgent("node-2", true, ptr.To("v2, v1")))
+		r, _ := checkpointReconciler(t, checkpointRequest("a", "b"), checkpointSourcePod("a", "node-1"), checkpointSourcePod("b", "node-2"),
+			testNodeAgent("node-1", true, ptr.To("v1,v2")), testNodeAgent("node-2", true, ptr.To("v2, v1")))
 		reconcileGroup(t, r)
 		reconcileGroup(t, r)
 		assert.Len(t, listMemberPodSnapshots(t, r), 2)
 	})
 
 	t.Run("the first unready agent is stable across list order", func(t *testing.T) {
-		first := pgAgent("node-1", false, ptr.To("v1"))
+		first := testNodeAgent("node-1", false, ptr.To("v1"))
 		last := first.DeepCopy()
 		first.Name, last.Name = "agent-a", "agent-z"
-		r, _ := makePodGroupReconciler(t, pgGroup("a"), pgSourcePod("a", "node-1"), first, last)
 		firstListed := last.Name
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		store := checkpointStore(checkpointRequest("a"), checkpointSourcePod("a", "node-1"), first, last)
+		observedCache := interceptor.NewClient(store, interceptor.Funcs{
 			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 				if err := c.List(ctx, list, opts...); err != nil {
 					return err
 				}
 				if pods, ok := list.(*corev1.PodList); ok {
-					require.Len(t, pods.Items, 2)
+					if len(pods.Items) != 2 {
+						return fmt.Errorf("expected two agent Pods, got %d", len(pods.Items))
+					}
 					if pods.Items[0].Name != firstListed {
 						pods.Items[0], pods.Items[1] = pods.Items[1], pods.Items[0]
 					}
@@ -623,13 +605,12 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 				return nil
 			},
 		})
-		r.NonCacheReadClient = r.Client
+		r, _ := checkpointReconcilerWithClients(observedCache, observedCache)
 
 		reconcileGroup(t, r)
 
 		got := getGroup(t, r)
-		admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-		require.NotNil(t, admitted)
+		admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonAgentNotReady, admitted.Reason)
 		assert.Equal(t, `waiting for the node agent on 1 node(s): node "node-1": agent Pod "agent-a" is not Ready`, admitted.Message)
 
@@ -642,26 +623,24 @@ func TestPodGroupSnapshotReconciler_AgentGate(t *testing.T) {
 	})
 
 	t.Run("every blocking node is named", func(t *testing.T) {
-		r, _ := makePodGroupReconciler(t, pgGroup("a", "b", "c"),
-			pgSourcePod("a", "node-2"), pgSourcePod("b", "node-1"), pgSourcePod("c", "node-3"),
-			pgAgent("node-1", false, ptr.To("v1")), pgAgent("node-3", true, ptr.To("v1")))
+		r, _ := checkpointReconciler(t, checkpointRequest("a", "b", "c"),
+			checkpointSourcePod("a", "node-2"), checkpointSourcePod("b", "node-1"), checkpointSourcePod("c", "node-3"),
+			testNodeAgent("node-1", false, ptr.To("v1")), testNodeAgent("node-3", true, ptr.To("v1")))
 		reconcileGroup(t, r)
-		admitted := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionAdmitted)
-		require.NotNil(t, admitted)
+		admitted := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, `waiting for the node agent on 2 node(s): node "node-1": agent Pod "agent-node-1" is not Ready; `+
 			`node "node-2": no node agent Pod runs on it`, admitted.Message)
 	})
 }
 
 func TestPodGroupSnapshotReconciler_WaitsForAPreviousIncarnation(t *testing.T) {
-	t.Log("Waits For A Previous Incarnation")
 	synctest.Test(t, func(t *testing.T) {
-		group := pgGroup("a", "b")
+		group := checkpointRequest("a", "b")
 		previous := group.DeepCopy()
 		previous.UID = "previous-group-uid"
-		leftover := pgMemberSnapshot(previous, 1)
+		leftover := checkpointChild(previous, 1)
 		leftover.UID = "leftover-uid"
-		r, recorder := makePodGroupReconciler(t, append(pgReadyCluster("a", "b"), group, leftover)...)
+		r, recorder := checkpointReconciler(t, append(newCheckpointFixture(group, withReadyCheckpointSources).objects(), leftover)...)
 
 		res := reconcileGroup(t, r)
 
@@ -669,8 +648,7 @@ func TestPodGroupSnapshotReconciler_WaitsForAPreviousIncarnation(t *testing.T) {
 			"no polling: the leftover's deletion reconciles the group through Owns, which maps by owner name")
 		assert.Len(t, listMemberPodSnapshots(t, r), 1, "nothing is created while the earlier group's PodSnapshot remains")
 		got := getGroup(t, r)
-		admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-		require.NotNil(t, admitted)
+		admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup, admitted.Reason)
 		assert.Equal(t, `member "b": PodSnapshot "group.b" of an earlier PodGroupSnapshot "group" (uid "previous-group-uid") is being deleted`,
 			admitted.Message)
@@ -690,24 +668,23 @@ func TestPodGroupSnapshotReconciler_WaitsForAPreviousIncarnation(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_WaitsForUnscheduledSourcePod(t *testing.T) {
-	t.Log("Waits For Unscheduled Source Pod")
-	r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), pgGroup("a", "b"), pgSourcePod("b", ""))...)
+	f := newCheckpointFixture(checkpointRequest("a", "b"), withReadyCheckpointSources)
+	f.sources[1].Spec.NodeName = ""
+	r, _ := checkpointReconciler(t, f.objects()...)
 
 	res := reconcileGroup(t, r)
 
 	assert.Greater(t, res.RequeueAfter, 10*time.Second)
 	assert.Empty(t, listMemberPodSnapshots(t, r))
-	admitted := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionAdmitted)
-	require.NotNil(t, admitted)
+	admitted := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled, admitted.Reason)
 	assert.Equal(t, `member "b": source Pod "pod-b" is not scheduled to a node yet`, admitted.Message)
 }
 
 func TestPodGroupSnapshotReconciler_DeadlineWhileWaiting(t *testing.T) {
-	t.Log("Deadline While Waiting")
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Spec.DeadlineSeconds = 120
-	r, recorder := makePodGroupReconciler(t, group, pgSourcePod("a", "node-1"))
+	r, recorder := checkpointReconciler(t, group, checkpointSourcePod("a", "node-1"))
 	res := reconcileGroup(t, r)
 	require.Greater(t, res.RequeueAfter, 10*time.Second)
 
@@ -719,8 +696,7 @@ func TestPodGroupSnapshotReconciler_DeadlineWhileWaiting(t *testing.T) {
 
 	assert.Zero(t, res.RequeueAfter)
 	got = getGroup(t, r)
-	failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, failed.Reason)
 	assert.Equal(t, `the deadline of 120 seconds passed before admission completed; last admission check: `+
 		`waiting for the node agent on 1 node(s): node "node-1": no node agent Pod runs on it`, failed.Message)
@@ -730,18 +706,17 @@ func TestPodGroupSnapshotReconciler_DeadlineWhileWaiting(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_RestartMidwayCreatesTheRest(t *testing.T) {
-	t.Log("Restart Midway Creates The Rest")
-	group := pgGroup("a", "b", "c")
-	existing := pgMemberSnapshot(group, 0)
+	group := checkpointRequest("a", "b", "c")
+	existing := checkpointChild(group, 0)
 	existing.UID = "group-a-uid"
 	group.Spec.Members[2].Source.PodRef.UID = ""
-	replaced := pgSourcePod("c", "other-node")
+	replaced := checkpointSourcePod("c", "other-node")
 	replaced.UID = "replacement-c"
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
-	r, recorder := makePodGroupReconciler(t, append(fixture.objects(), existing, replaced)...)
 	var sourceReads []client.ObjectKey
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	store := checkpointStore(append(fixture.objects(), existing, replaced)...)
+	observedCache := interceptor.NewClient(store, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*corev1.Pod); ok {
 				sourceReads = append(sourceReads, key)
@@ -749,7 +724,7 @@ func TestPodGroupSnapshotReconciler_RestartMidwayCreatesTheRest(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	r.NonCacheReadClient = r.Client
+	r, recorder := checkpointReconcilerWithClients(observedCache, observedCache)
 
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
@@ -765,8 +740,7 @@ func TestPodGroupSnapshotReconciler_RestartMidwayCreatesTheRest(t *testing.T) {
 	assert.Nil(t, got.Status.Members[1].PodSnapshot)
 	assert.Equal(t, group.Status.Members[2].SourcePod, got.Status.Members[2].SourcePod)
 	assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
-	admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-	require.NotNil(t, admitted)
+	admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonAdmitting, admitted.Reason)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, got.Status.Members[0].Phase)
 	assert.Empty(t, drainEvents(recorder))
@@ -775,17 +749,16 @@ func TestPodGroupSnapshotReconciler_RestartMidwayCreatesTheRest(t *testing.T) {
 // The cache misses the pinned PodSnapshot. The live observation still sees
 // it, so the operator keeps its phase and creates only the missing member.
 func TestPodGroupSnapshotReconciler_NeverRefusesAGroupWhoseMemberWorkExists(t *testing.T) {
-	t.Log("Never Refuses A Group Whose Member Work Exists")
-	group := pgGroup("a", "b")
-	memberA := pgMemberSnapshot(group, 0)
+	group := checkpointRequest("a", "b")
+	memberA := checkpointChild(group, 0)
 	memberA.UID = "group-a-uid"
 	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{{
 		ID: "a", PodSnapshot: &snapshotv1alpha1.ObjectIdentity{Name: memberA.Name, UID: memberA.UID},
 		Phase: snapshotv1alpha1.CheckpointPhaseAdmitted,
 	}}
 	r, recorder := checkpointReconcilerWithAPIServer(t,
-		append(newCheckpointFixture(group, withCheckpointBinding).objects(), pgSourcePod("b", "node-1")),
-		append(newCheckpointFixture(group, withCheckpointBinding).objects(), memberA.DeepCopy(), pgSourcePod("b", "node-1")),
+		append(newCheckpointFixture(group, withCheckpointBinding).objects(), checkpointSourcePod("b", "node-1")),
+		append(newCheckpointFixture(group, withCheckpointBinding).objects(), memberA.DeepCopy(), checkpointSourcePod("b", "node-1")),
 	)
 
 	reconcileGroup(t, r)
@@ -814,16 +787,16 @@ func TestPodGroupSnapshotReconciler_NeverRefusesAGroupWhoseMemberWorkExists(t *t
 }
 
 func TestPodGroupSnapshotReconciler_AdmissionFindsOwnedMember(t *testing.T) {
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Status.TotalMembers = 1
 	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhasePending),
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhasePending),
 	}
-	member := pgMemberSnapshot(group, 0)
+	member := checkpointChild(group, 0)
 	member.UID = "group-a-uid"
-	source := pgSourcePod("a", "node-1")
+	source := checkpointSourcePod("a", "node-1")
 	source.Status.Phase = corev1.PodFailed
-	r, recorder := makePodGroupReconciler(t, group, member, source)
+	r, recorder := checkpointReconciler(t, group, member, source)
 
 	t.Log("Keep the unbound request pending while its own member exists")
 	reconcileGroup(t, r)
@@ -837,23 +810,21 @@ func TestPodGroupSnapshotReconciler_AdmissionFindsOwnedMember(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_CreateMemberRequiresSourcePod(t *testing.T) {
-	t.Log("Create Member Requires Source Pod")
-	group := pgGroup("a")
-	r, _ := makePodGroupReconciler(t)
+	group := checkpointRequest("a")
+	r, _ := checkpointReconciler(t)
 
-	err := r.createMemberPodSnapshot(t.Context(), group, 0, pgGroupContent(group), nil)
+	err := r.createMemberPodSnapshot(t.Context(), group, 0, checkpointRecord(group), nil)
 
 	require.EqualError(t, err, `member "a" has no recorded source Pod`)
 	assert.Empty(t, listMemberPodSnapshots(t, r))
 }
 
 func TestPodGroupSnapshotReconciler_WaitsForWatchAfterANameRace(t *testing.T) {
-	t.Log("Waits For Watch After A Name Race")
-	fixture := newCheckpointFixture(pgGroup("a"), withCheckpointBinding)
+	fixture := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
 	group := fixture.group
-	r, _ := makePodGroupReconciler(t, fixture.objects()...)
 	resource := snapshotv1alpha1.GroupVersion.WithResource("podsnapshots").GroupResource()
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	store := checkpointStore(fixture.objects()...)
+	observedCache := interceptor.NewClient(store, interceptor.Funcs{
 		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
 			return apierrors.NewAlreadyExists(resource, obj.GetName())
 		},
@@ -864,16 +835,15 @@ func TestPodGroupSnapshotReconciler_WaitsForWatchAfterANameRace(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
+	r, _ := checkpointReconcilerWithClients(observedCache, observedCache)
 
-	r.NonCacheReadClient = r.Client
-
-	err := r.createMemberPodSnapshot(t.Context(), group, 0, pgGroupContent(group), group.Status.Members[0].SourcePod)
+	err := r.createMemberPodSnapshot(t.Context(), group, 0, checkpointRecord(group), group.Status.Members[0].SourcePod)
 
 	require.NoError(t, err, "the attempt relies on the name watch after AlreadyExists")
 }
 
 func TestPodGroupSnapshotReconciler_DeletedPodSnapshotFailsItsMember(t *testing.T) {
-	r, recorder := makePodGroupReconciler(t, newCheckpointFixture(pgGroup("a", "b"), withReadyCheckpointSources).objects()...)
+	r, recorder := checkpointReconciler(t, newCheckpointFixture(checkpointRequest("a", "b"), withReadyCheckpointSources).objects()...)
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
@@ -884,7 +854,7 @@ func TestPodGroupSnapshotReconciler_DeletedPodSnapshotFailsItsMember(t *testing.
 
 	t.Log("A cache miss alone changes nothing")
 	live := r.Client
-	r.Client = interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(live.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok && key.Name == "group.b" {
 				return apierrors.NewNotFound(snapshotv1alpha1.GroupVersion.WithResource("podsnapshots").GroupResource(), key.Name)
@@ -892,7 +862,7 @@ func TestPodGroupSnapshotReconciler_DeletedPodSnapshotFailsItsMember(t *testing.
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
-	defer func() { r.Client = live }()
+	r = checkpointReconcilerFor(cache, live, recorder)
 
 	reconcileGroup(t, r)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, getGroup(t, r).Status.Members[1].Phase)
@@ -917,15 +887,13 @@ func TestPodGroupSnapshotReconciler_DeletedPodSnapshotFailsItsMember(t *testing.
 // Ready and checks, at every step, that a freshly started reconciler derives
 // the same status and emits nothing.
 func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
-	t.Log("Lifecycle")
-	r, recorder := makePodGroupReconciler(t, newCheckpointFixture(pgGroup("a", "b"), withReadyCheckpointSources).objects()...)
-	ready := pgCondition(snapshotv1alpha1.PodSnapshotConditionReady, "Ready")
+	r, recorder := checkpointReconciler(t, newCheckpointFixture(checkpointRequest("a", "b"), withReadyCheckpointSources).objects()...)
+	ready := groupTestCondition(snapshotv1alpha1.PodSnapshotConditionReady, "Ready")
 
 	restartChecks := func(step string) {
 		t.Helper()
 		before := getGroup(t, r)
-		fresh, freshRecorder := makePodGroupReconciler(t)
-		fresh.Client, fresh.NonCacheReadClient = r.Client, r.NonCacheReadClient
+		fresh, freshRecorder := checkpointReconcilerWithClients(r.Client, r.NonCacheReadClient)
 		reconcileGroup(t, fresh)
 		assert.Equal(t, before.ResourceVersion, getGroup(t, r).ResourceVersion, step)
 		assert.Empty(t, drainEvents(freshRecorder), step)
@@ -939,33 +907,31 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	assert.Equal(t, int32(2), admitting.TotalMembers)
 	restartChecks("admitting")
 
-	pgReport(t, r, "a", []metav1.Condition{pgStarted()}, nil)
+	reportCheckpointMember(t, r, "a", []metav1.Condition{checkpointStartedReport()}, nil)
 	reconcileGroup(t, r)
 	got := getGroup(t, r)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointing, got.Status.Members[0].Phase)
-	assert.Equal(t, pgStartedAt().Unix(), got.Status.Members[0].StartedAt.Unix())
+	assert.Equal(t, testMemberStartTime().Unix(), got.Status.Members[0].StartedAt.Unix())
 	assert.Equal(t, []string{"Normal Committed the agents passed their admitted barrier, and the checkpoint has started"},
 		drainEvents(recorder))
 	restartChecks("committed")
 
-	pgReport(t, r, "a", []metav1.Condition{pgStarted(), ready}, nil)
+	reportCheckpointMember(t, r, "a", []metav1.Condition{checkpointStartedReport(), ready}, nil)
 	reconcileGroup(t, r)
 	partial := getGroup(t, r).Status
 	assert.Equal(t, ptr.To(int32(1)), partial.CheckpointedMembers)
 	assert.Equal(t, int32(2), partial.TotalMembers)
 
-	pgReport(t, r, "b", []metav1.Condition{pgStarted(), ready}, nil)
+	reportCheckpointMember(t, r, "b", []metav1.Condition{checkpointStartedReport(), ready}, nil)
 	res := reconcileGroup(t, r)
 	assert.Zero(t, res.RequeueAfter, "no deadline requeue once every member is final")
 	got = getGroup(t, r)
-	readyCond := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, readyCond)
+	readyCond := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, metav1.ConditionTrue, readyCond.Status)
 	assert.Equal(t, ptr.To(int32(2)), got.Status.CheckpointedMembers)
 	assert.Equal(t, int32(2), got.Status.TotalMembers)
 	record := getGroupContent(t, r)
-	contentReady := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, contentReady)
+	contentReady := requirePodGroupCondition(t, record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, metav1.ConditionTrue, contentReady.Status)
 	bindings := podGroupContentBindings(record.Status.Members)
 	require.Len(t, bindings, 2)
@@ -997,7 +963,7 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 	assert.Len(t, listMemberPodSnapshots(t, r), 2, "never recaptured")
 	restartChecks("withdrawn")
 
-	replacement := pgContent("b", pgReady())
+	replacement := memberContentReport("b", checkpointReadyReport())
 	replacement.UID = "replacement-content-uid"
 	require.NoError(t, r.Create(t.Context(), replacement))
 	reconcileGroup(t, r)
@@ -1006,13 +972,12 @@ func TestPodGroupSnapshotReconciler_Lifecycle(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_DoesNotRecreateLostRecord(t *testing.T) {
-	t.Log("Does Not Recreate Lost Record")
-	group := pgGroup("a")
-	r, recorder := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
+	group := checkpointRequest("a")
+	r, recorder := checkpointReconciler(t, newCheckpointFixture(group, withReadyCheckpointSources).objects()...)
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
-	pgReport(t, r, "a", []metav1.Condition{pgReady()}, nil)
+	reportCheckpointMember(t, r, "a", []metav1.Condition{checkpointReadyReport()}, nil)
 	reconcileGroup(t, r)
 	assert.True(t, meta.IsStatusConditionTrue(getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
 	drainEvents(recorder)
@@ -1024,8 +989,7 @@ func TestPodGroupSnapshotReconciler_DoesNotRecreateLostRecord(t *testing.T) {
 	got := getGroup(t, r)
 	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}, got.Status.BoundGroupContentRef)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, got.Status.Members[0].Phase)
-	ready := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, ready)
+	ready := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, ready.Reason)
 	assert.Equal(t, "the PodGroupSnapshotContent is gone", ready.Message)
@@ -1035,8 +999,8 @@ func TestPodGroupSnapshotReconciler_DoesNotRecreateLostRecord(t *testing.T) {
 
 func TestPodGroupSnapshotReconciler_LeavesReplacementRecord(t *testing.T) {
 	t.Run("a cached record cannot authorize member work", func(t *testing.T) {
-		group := pgGroup("a")
-		seed, _ := makePodGroupReconciler(t, newCheckpointFixture(group, withCheckpointBinding).objects()...)
+		group := checkpointRequest("a")
+		seed, _ := checkpointReconciler(t, newCheckpointFixture(group, withCheckpointBinding).objects()...)
 
 		t.Log("Persist the waiting status so the next pass can attempt creation")
 		reconcileGroup(t, seed)
@@ -1057,28 +1021,28 @@ func TestPodGroupSnapshotReconciler_LeavesReplacementRecord(t *testing.T) {
 	})
 
 	t.Run("a replacement cannot supply readiness and survives deletion", func(t *testing.T) {
-		group := pgGroup("a")
+		group := checkpointRequest("a")
 		group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-			pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed),
+			checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed),
 		}
-		group.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
+		group.Status.Conditions = []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
 		fixture := newCheckpointFixture(group, withCheckpointBinding)
 		group = fixture.group
 		objs := fixture.objects()
 		replacement := fixture.content
 		replacement.UID = "replacement-record-uid"
-		content := pgContent("a", pgReady())
+		content := memberContentReport("a", checkpointReadyReport())
 		replacement.Status = snapshotv1alpha1.PodGroupSnapshotContentStatus{
-			Conditions: []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")},
+			Conditions: []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")},
 			Members: []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
 				ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
 			}},
 		}
-		r, _ := makePodGroupReconciler(t, append(objs, content)...)
 		var deletedKey client.ObjectKey
 		var preconditions *metav1.Preconditions
 		deleteAttempts := 0
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		store := checkpointStore(append(objs, content)...)
+		observedCache := interceptor.NewClient(store, interceptor.Funcs{
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				if record, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
 					deleteAttempts++
@@ -1090,12 +1054,12 @@ func TestPodGroupSnapshotReconciler_LeavesReplacementRecord(t *testing.T) {
 				return c.Delete(ctx, obj, opts...)
 			},
 		})
+		r, _ := checkpointReconcilerWithClients(observedCache, store)
 
 		reconcileGroup(t, r)
 
 		stored := getGroup(t, r)
-		ready := groupCondition(t, stored, snapshotv1alpha1.PodGroupConditionReady)
-		require.NotNil(t, ready)
+		ready := requirePodGroupCondition(t, stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 		assert.Equal(t, metav1.ConditionFalse, ready.Status)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, ready.Reason)
 		assert.Equal(t, "the PodGroupSnapshotContent is gone", ready.Message)
@@ -1116,16 +1080,15 @@ func TestPodGroupSnapshotReconciler_LeavesReplacementRecord(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
-	t.Log("Member Failure")
-	failed := pgCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "SourcePodGone")
+	failed := groupTestCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "SourcePodGone")
 	setup := func(t *testing.T) (*PodGroupSnapshotReconciler, *record.FakeRecorder) {
-		r, recorder := makePodGroupReconciler(t, newCheckpointFixture(pgGroup("a", "b"), withReadyCheckpointSources).objects()...)
+		r, recorder := checkpointReconciler(t, newCheckpointFixture(checkpointRequest("a", "b"), withReadyCheckpointSources).objects()...)
 		reconcileGroup(t, r)
 		reconcileGroup(t, r)
 
 		// Member b fails before any member is seen to start. Member a may
 		// still start, so the group is not Refused yet.
-		pgReport(t, r, "b", []metav1.Condition{failed}, []metav1.Condition{failed})
+		reportCheckpointMember(t, r, "b", []metav1.Condition{failed}, []metav1.Condition{failed})
 		reconcileGroup(t, r)
 		got := getGroup(t, r)
 		require.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[1].Phase)
@@ -1138,11 +1101,10 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 
 	t.Run("then a's Started arrives: MemberFailed", func(t *testing.T) {
 		r, recorder := setup(t)
-		pgReport(t, r, "a", []metav1.Condition{pgStarted()}, nil)
+		reportCheckpointMember(t, r, "a", []metav1.Condition{checkpointStartedReport()}, nil)
 		reconcileGroup(t, r)
 
-		cond := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed)
-		require.NotNil(t, cond)
+		cond := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, cond.Reason)
 		assert.Equal(t, `member "b" (rank 1) failed with SourcePodGone: SourcePodGone message`, cond.Message)
 		assert.Equal(t, []string{
@@ -1153,12 +1115,11 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 
 	t.Run("then a reports the session's Refused: Refused, naming b", func(t *testing.T) {
 		r, recorder := setup(t)
-		refused := pgCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "Refused")
-		pgReport(t, r, "a", []metav1.Condition{refused}, []metav1.Condition{refused})
+		refused := groupTestCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "Refused")
+		reportCheckpointMember(t, r, "a", []metav1.Condition{refused}, []metav1.Condition{refused})
 		reconcileGroup(t, r)
 
-		cond := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed)
-		require.NotNil(t, cond)
+		cond := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, cond.Reason)
 		assert.Equal(t, `member "b" (rank 1) failed with SourcePodGone: SourcePodGone message`, cond.Message)
 		assert.Equal(t, []string{"Warning Refused " + cond.Message}, drainEvents(recorder))
@@ -1166,21 +1127,19 @@ func TestPodGroupSnapshotReconciler_MemberFailure(t *testing.T) {
 
 	t.Run("a checkpointed member counts despite its peer failing", func(t *testing.T) {
 		r, _ := setup(t)
-		pgReport(t, r, "a", []metav1.Condition{pgStarted(), pgReady()}, nil)
+		reportCheckpointMember(t, r, "a", []metav1.Condition{checkpointStartedReport(), checkpointReadyReport()}, nil)
 		reconcileGroup(t, r)
 
 		got := getGroup(t, r)
 		assert.Equal(t, ptr.To(int32(1)), got.Status.CheckpointedMembers)
 		assert.Equal(t, int32(2), got.Status.TotalMembers)
-		failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-		require.NotNil(t, failed)
+		failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, failed.Reason)
 	})
 }
 
 func TestPodGroupSnapshotRequeue(t *testing.T) {
-	t.Log("group Snapshot Requeue")
-	now := pgNow()
+	now := checkpointTestTime()
 	for _, tc := range []struct {
 		name     string
 		untilEnd time.Duration
@@ -1205,218 +1164,209 @@ func TestPodGroupSnapshotRequeue(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_Deletion(t *testing.T) {
-	ready := pgCondition(snapshotv1alpha1.PodSnapshotConditionReady, "Ready")
-	setup := func(t *testing.T) *PodGroupSnapshotReconciler {
-		r, _ := makePodGroupReconciler(t, newCheckpointFixture(pgGroup("a", "b"), withReadyCheckpointSources).objects()...)
-		reconcileGroup(t, r)
-		reconcileGroup(t, r)
-		return r
+	started := []metav1.Condition{checkpointStartedReport()}
+	ready := []metav1.Condition{checkpointStartedReport(), checkpointReadyReport()}
+	cancelled := []metav1.Condition{checkpointFailedReport("Cancelled")}
+	dumpFailed := []metav1.Condition{checkpointStartedReport(), checkpointFailedReport("CriuDumpFailed")}
+	lost := []metav1.Condition{checkpointStartedReport(), checkpointFailedReport("CoordinatorLost")}
+	type report struct {
+		id                string
+		content, snapshot []metav1.Condition
 	}
-	deleteGroup := func(t *testing.T, r *PodGroupSnapshotReconciler) {
-		require.NoError(t, r.Delete(context.Background(), getGroup(t, r)))
+	type step struct {
+		name                    string
+		reports                 []report
+		deleteMember            string
+		expire, released, ready bool
+		reason, message         string
+		phase                   snapshotv1alpha1.CheckpointPhase
+		children                *int
+		wantRequeue             bool
+		events                  []string
 	}
-	gone := func(t *testing.T, r *PodGroupSnapshotReconciler) bool {
-		err := r.Get(context.Background(), types.NamespacedName{Namespace: pgNamespace, Name: "group"}, &snapshotv1alpha1.PodGroupSnapshot{})
-		return apierrors.IsNotFound(err)
-	}
-
-	t.Run("a member with no work is cancelled at once", func(t *testing.T) {
-		// No agent runs, so admission waits and no PodSnapshot exists.
-		r, recorder := makePodGroupReconciler(t, pgGroup("a", "b"), pgSourcePod("a", "node-1"), pgSourcePod("b", "node-1"))
-		reconcileGroup(t, r)
-		require.Empty(t, listMemberPodSnapshots(t, r))
-		var recorded *metav1.Condition
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-			SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-				group := obj.(*snapshotv1alpha1.PodGroupSnapshot)
-				recorded = meta.FindStatusCondition(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
-				return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
-			},
-		})
-		deleteGroup(t, r)
-		drainEvents(recorder)
-
-		reconcileGroup(t, r)
-
-		require.NotNil(t, recorded, "Cancelled is recorded before the finalizer goes")
-		assert.Equal(t, snapshotv1alpha1.PodGroupReasonCancelled, recorded.Reason)
-		assert.True(t, gone(t, r))
-		assert.Equal(t, []string{"Warning Cancelled " + podGroupCancelledMessage}, drainEvents(recorder))
-	})
-
-	t.Run("held until the members with work report", func(t *testing.T) {
-		r := setup(t)
-		deleteGroup(t, r)
-
-		reconcileGroup(t, r)
-
-		assert.False(t, gone(t, r))
-		got := getGroup(t, r)
-		for _, m := range got.Status.Members {
-			assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, m.Phase, m.ID)
-		}
-		assert.Len(t, listMemberPodSnapshots(t, r), 2, "no PodSnapshot is removed")
-
-		t.Log("One report is not enough")
-		cancelled := pgCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "Cancelled")
-		pgReport(t, r, "a", nil, []metav1.Condition{cancelled})
-		reconcileGroup(t, r)
-		assert.False(t, gone(t, r))
-	})
-
-	t.Run("released once every member reports", func(t *testing.T) {
-		r := setup(t)
-		deleteGroup(t, r)
-		reconcileGroup(t, r)
-		require.False(t, gone(t, r))
-
-		cancelled := pgCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "Cancelled")
-		pgReport(t, r, "a", nil, []metav1.Condition{cancelled})
-		pgReport(t, r, "b", nil, []metav1.Condition{cancelled})
-		reconcileGroup(t, r)
-		assert.True(t, gone(t, r))
-	})
-
-	for _, succeeds := range []bool{true, false} {
-		t.Run(fmt.Sprintf("members start after deletion and succeed-%t", succeeds), func(t *testing.T) {
-			r := setup(t)
-			group := getGroup(t, r)
-			group.Finalizers = append(group.Finalizers, "test.example.com/observe")
-			require.NoError(t, r.Update(t.Context(), group))
-			deleteGroup(t, r)
-			reconcileGroup(t, r)
-			assert.Nil(t, groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed))
-
-			for _, id := range []string{"a", "b"} {
-				pgReport(t, r, id, []metav1.Condition{pgStarted()}, nil)
+	for _, tc := range []struct {
+		name                         string
+		sourceReady, hold, committed bool
+		beforeDelete                 []report
+		steps                        []step
+	}{
+		{name: "no member work", hold: true, steps: []step{{
+			name: "cancel and release", released: true, reason: snapshotv1alpha1.PodGroupReasonCancelled,
+			events: []string{"Warning Cancelled " + podGroupCancelledMessage},
+		}}},
+		{name: "members with work must all report", sourceReady: true, steps: []step{
+			{name: "wait for reports", phase: snapshotv1alpha1.CheckpointPhaseAdmitted, children: ptr.To(2)},
+			{name: "one report is not enough", reports: []report{{id: "a", snapshot: cancelled}}},
+			{name: "every member reported", reports: []report{{id: "b", snapshot: cancelled}}, released: true},
+		}},
+		{name: "members start after deletion and succeed", sourceReady: true, hold: true, steps: []step{
+			{name: "wait for reports"},
+			{name: "both members start", reports: []report{{id: "a", content: started}, {id: "b", content: started}}},
+			{name: "both are ready", reports: []report{{id: "a", content: ready}, {id: "b", content: ready}}, released: true, ready: true},
+		}},
+		{name: "members start after deletion and one fails", sourceReady: true, hold: true, steps: []step{
+			{name: "wait for reports"},
+			{name: "both members start", reports: []report{{id: "a", content: started}, {id: "b", content: started}}},
+			{name: "one reports failure", reports: []report{{"a", dumpFailed, dumpFailed}, {id: "b", content: ready}},
+				released: true, reason: snapshotv1alpha1.PodGroupReasonMemberFailed},
+		}},
+		{name: "the deadline ends the wait", sourceReady: true, steps: []step{
+			{name: "wait for reports"},
+			{name: "deadline passes", expire: true, released: true},
+		}},
+		{name: "held while a started member runs", sourceReady: true, beforeDelete: []report{{id: "a", content: started}}, steps: []step{
+			{name: "wait with the deadline still running", wantRequeue: true, children: ptr.To(2)},
+			{name: "both are ready", reports: []report{{id: "a", content: ready}, {id: "b", content: ready}}, released: true},
+		}},
+		{name: "foreground deletion of a committed group", sourceReady: true, committed: true,
+			beforeDelete: []report{{id: "a", content: started}, {id: "b", content: started}}, steps: []step{
+				{name: "one child is garbage-collected", deleteMember: "a", phase: snapshotv1alpha1.CheckpointPhaseCheckpointing,
+					reason:  snapshotv1alpha1.PodGroupReasonMemberFailed,
+					message: `member "a" (rank 0) failed with PodSnapshotDeleted: PodSnapshot "group.a" was deleted before the member was checkpointed`},
+				{name: "all children are garbage-collected", deleteMember: "b", released: true},
+			}},
+		{name: "a member continues dumping after the group fails", sourceReady: true,
+			beforeDelete: []report{{"a", dumpFailed, dumpFailed}, {id: "b", content: started}}, steps: []step{
+				{name: "wait for the running member", reason: snapshotv1alpha1.PodGroupReasonMemberFailed},
+				{name: "the last member reports", reports: []report{{"b", lost, lost}}, released: true},
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			group := checkpointRequest("a", "b")
+			if tc.hold {
+				group.Finalizers = append(group.Finalizers, "test.example.com/observe")
 			}
-			reconcileGroup(t, r)
-			assert.Nil(t, groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed))
-
-			first := []metav1.Condition{pgStarted(), ready}
-			var snapConditions []metav1.Condition
-			if !succeeds {
-				first = []metav1.Condition{pgStarted(), pgFailed("CriuDumpFailed")}
-				snapConditions = first
+			f := newCheckpointFixture(group, withReadyCheckpointSources)
+			if !tc.sourceReady {
+				f.agent = nil
 			}
-			pgReport(t, r, "a", first, snapConditions)
-			pgReport(t, r, "b", []metav1.Condition{pgStarted(), ready}, nil)
+			r, recorder := checkpointReconciler(t, f.objects()...)
 			reconcileGroup(t, r)
-
-			got := getGroup(t, r)
-			assert.NotContains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
-			if succeeds {
-				assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
-				assert.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+			if tc.sourceReady {
+				reconcileGroup(t, r)
 			} else {
-				failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-				require.NotNil(t, failed)
-				assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, failed.Reason)
+				require.Empty(t, listMemberPodSnapshots(t, r))
+			}
+			for _, report := range tc.beforeDelete {
+				reportCheckpointMember(t, r, report.id, report.content, report.snapshot)
+			}
+			if tc.committed {
+				reconcileGroup(t, r)
+			}
+			require.NoError(t, r.Delete(t.Context(), getGroup(t, r)))
+			drainEvents(recorder)
+
+			for _, step := range tc.steps {
+				if len(tc.steps) > 1 {
+					t.Log(step.name)
+				}
+				for _, report := range step.reports {
+					reportCheckpointMember(t, r, report.id, report.content, report.snapshot)
+				}
+				if step.deleteMember != "" {
+					require.NoError(t, r.Delete(t.Context(), &snapshotv1alpha1.PodSnapshot{
+						ObjectMeta: metav1.ObjectMeta{Name: "group." + step.deleteMember, Namespace: pgNamespace},
+					}))
+				}
+				if step.expire {
+					got := getGroup(t, r)
+					got.CreationTimestamp = metav1.NewTime(got.CreationTimestamp.Add(-time.Hour))
+					require.NoError(t, r.Update(t.Context(), got))
+				}
+				result := reconcileGroup(t, r)
+				if step.released && !tc.hold {
+					err := r.Get(t.Context(), client.ObjectKeyFromObject(group), &snapshotv1alpha1.PodGroupSnapshot{})
+					assert.True(t, apierrors.IsNotFound(err), "released: %v", err)
+					continue
+				}
+				got := getGroup(t, r)
+				assert.Equal(t, !step.released, slices.Contains(got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer))
+				if step.reason == "" {
+					assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+				} else {
+					failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+					assert.Equal(t, step.reason, failed.Reason)
+					if step.message != "" {
+						assert.Equal(t, step.message, failed.Message)
+						assert.Equal(t, []string{"Warning MemberFailed " + failed.Message}, drainEvents(recorder))
+					}
+				}
+				if step.ready {
+					assert.True(t, meta.IsStatusConditionTrue(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
+				}
+				if step.phase == snapshotv1alpha1.CheckpointPhaseAdmitted {
+					for _, m := range got.Status.Members {
+						assert.Equal(t, step.phase, m.Phase, m.ID)
+					}
+				} else if step.phase != "" {
+					assert.Equal(t, step.phase, got.Status.Members[1].Phase)
+				}
+				if step.children != nil {
+					assert.Len(t, listMemberPodSnapshots(t, r), *step.children)
+				}
+				if step.wantRequeue {
+					assert.Positive(t, result.RequeueAfter)
+				}
+				if step.events != nil {
+					assert.Equal(t, step.events, drainEvents(recorder))
+				}
+			}
+			if tc.hold {
+				got := getGroup(t, r)
+				got.Finalizers = nil
+				require.NoError(t, r.Update(t.Context(), got))
+				err := r.Get(t.Context(), client.ObjectKeyFromObject(group), &snapshotv1alpha1.PodGroupSnapshot{})
+				assert.True(t, apierrors.IsNotFound(err), "released: %v", err)
 			}
 		})
 	}
 
-	t.Run("the deadline ends the wait", func(t *testing.T) {
-		r := setup(t)
-		deleteGroup(t, r)
-		reconcileGroup(t, r)
-		require.False(t, gone(t, r))
-
-		got := getGroup(t, r)
-		got.CreationTimestamp = metav1.NewTime(got.CreationTimestamp.Add(-time.Hour))
-		require.NoError(t, r.Update(context.Background(), got))
-		reconcileGroup(t, r)
-
-		assert.True(t, gone(t, r))
-	})
-
-	t.Run("held while a started member runs", func(t *testing.T) {
-		r := setup(t)
-		pgReport(t, r, "a", []metav1.Condition{pgStarted()}, nil)
-		deleteGroup(t, r)
+	t.Run("a member with work keeps the group before its start is cached", func(t *testing.T) {
+		group := checkpointRequest("a", "b")
+		group.DeletionTimestamp = ptr.To(metav1.Now())
+		group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
+			checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
+			checkpointMemberStatus("b", 1, snapshotv1alpha1.CheckpointPhaseAdmitted),
+		}
+		fixture := newCheckpointFixture(group, withCheckpointBinding)
+		group = fixture.group
+		objs := fixture.objects()
+		record := fixture.content
+		for _, id := range []string{"a", "b"} {
+			content := memberContentReport(id)
+			record.Status.Members = append(record.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
+				ID: id, Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
+			})
+		}
+		r, recorder := checkpointReconcilerWithAPIServer(t,
+			slices.Concat(objs, newCheckpointMemberFixture(group, 0, nil, nil).objects(), newCheckpointMemberFixture(group, 1, nil, nil).objects()),
+			slices.Concat(objs,
+				newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{checkpointStartedReport()}).objects(), newCheckpointMemberFixture(group, 1, nil, nil).objects()),
+		)
 
 		res := reconcileGroup(t, r)
 
-		assert.False(t, gone(t, r))
 		got := getGroup(t, r)
-		assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed), "deletion does not fail a started attempt")
+		assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer, "the finalizer is kept")
+		assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed), "no Cancelled")
+		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, got.Status.Members[0].Phase)
+		assert.Nil(t, got.Status.Members[0].StartedAt)
 		assert.Positive(t, res.RequeueAfter, "the deadline still applies")
-		assert.Len(t, listMemberPodSnapshots(t, r), 2, "nothing is created or removed")
-
-		t.Log("Released once Ready")
-		pgReport(t, r, "a", []metav1.Condition{pgStarted(), ready}, nil)
-		pgReport(t, r, "b", []metav1.Condition{pgStarted(), ready}, nil)
-		reconcileGroup(t, r)
-		assert.True(t, gone(t, r))
-	})
-
-	t.Run("foreground deletion of a committed group fails it at once", func(t *testing.T) {
-		r := setup(t)
-		recorder := r.Recorder.(*record.FakeRecorder)
-		pgReport(t, r, "a", []metav1.Condition{pgStarted()}, nil)
-		pgReport(t, r, "b", []metav1.Condition{pgStarted()}, nil)
-		reconcileGroup(t, r)
-		deleteGroup(t, r)
-		drainEvents(recorder)
-
-		// Garbage collection deletes the member PodSnapshots while the
-		// finalizer holds the group, a first.
-		ctx := context.Background()
-		deleteMember := func(id string) {
-			require.NoError(t, r.Delete(ctx, &snapshotv1alpha1.PodSnapshot{
-				ObjectMeta: metav1.ObjectMeta{Name: "group." + id, Namespace: pgNamespace},
-			}))
-		}
-		deleteMember("a")
-		reconcileGroup(t, r)
-
-		require.False(t, gone(t, r), "member b is still Checkpointing")
-		got := getGroup(t, r)
-		cond := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-		require.NotNil(t, cond)
-		assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, cond.Reason)
-		assert.Equal(t, `member "a" (rank 0) failed with PodSnapshotDeleted: `+
-			`PodSnapshot "group.a" was deleted before the member was checkpointed`, cond.Message)
-		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointing, got.Status.Members[1].Phase)
-		assert.Equal(t, []string{"Warning MemberFailed " + cond.Message}, drainEvents(recorder))
-
-		deleteMember("b")
-		reconcileGroup(t, r)
-		assert.True(t, gone(t, r), "the finalizer goes once no member is Checkpointing")
-	})
-
-	t.Run("held while a member dumps after the group failed, released once it ends", func(t *testing.T) {
-		r := setup(t)
-		failed := pgCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "CriuDumpFailed")
-		pgReport(t, r, "a", []metav1.Condition{pgStarted(), failed}, []metav1.Condition{failed})
-		pgReport(t, r, "b", []metav1.Condition{pgStarted()}, nil)
-		deleteGroup(t, r)
-
-		reconcileGroup(t, r)
-		require.False(t, gone(t, r))
-		cond := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionFailed)
-		require.NotNil(t, cond)
-		assert.Equal(t, snapshotv1alpha1.PodGroupReasonMemberFailed, cond.Reason)
-
-		lost := pgCondition(snapshotv1alpha1.PodSnapshotConditionFailed, "CoordinatorLost")
-		pgReport(t, r, "b", []metav1.Condition{pgStarted(), lost}, []metav1.Condition{lost})
-		reconcileGroup(t, r)
-		assert.True(t, gone(t, r))
+		assert.Empty(t, drainEvents(recorder), "waiting on work makes no final decision that needs live confirmation")
 	})
 }
 
 func TestPodGroupSnapshotReconciler_PinsSourcesFromLiveAdmission(t *testing.T) {
-	t.Log("Pins Sources From Live Admission")
-	group := pgGroup("a", "b")
+	group := checkpointRequest("a", "b")
 	for i := range group.Spec.Members {
 		group.Spec.Members[i].Source.PodRef.UID = ""
 	}
-	replacement := pgSourcePod("a", "node-1")
+	replacement := checkpointSourcePod("a", "node-1")
 	replacement.UID = "replacement-source"
-	live := []client.Object{replacement, pgSourcePod("b", "node-1"), pgAgent("node-1", true, ptr.To("v1"))}
+	live := []client.Object{replacement, checkpointSourcePod("b", "node-1"), testNodeAgent("node-1", true, ptr.To("v1"))}
 	r, _ := checkpointReconcilerWithAPIServer(t,
-		pgObjects([]client.Object{group}, pgReadyCluster("a", "b")),
-		pgObjects([]client.Object{group}, live),
+		newCheckpointFixture(group, withReadyCheckpointSources).objects(),
+		slices.Concat([]client.Object{group}, live),
 	)
 
 	reconcileGroup(t, r)
@@ -1431,25 +1381,26 @@ func TestPodGroupSnapshotReconciler_PinsSourcesFromLiveAdmission(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_KeepsCheckedUIDAcrossRecordCreation(t *testing.T) {
-	t.Log("Keeps Checked UID Across Record Creation")
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Spec.Members[0].Source.PodRef.UID = ""
-	r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	store := checkpointStore(newCheckpointFixture(group, withReadyCheckpointSources).objects()...)
+	observedCache := interceptor.NewClient(store, interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if err := c.Create(ctx, obj, opts...); err != nil {
 				return err
 			}
 			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
-				pod := pgSourcePod("a", "node-1")
-				require.NoError(t, c.Delete(ctx, pod))
+				pod := checkpointSourcePod("a", "node-1")
+				if err := c.Delete(ctx, pod); err != nil {
+					return err
+				}
 				pod.UID = "replacement-source"
-				require.NoError(t, c.Create(ctx, pod))
+				return c.Create(ctx, pod)
 			}
 			return nil
 		},
 	})
-	r.NonCacheReadClient = r.Client
+	r, _ := checkpointReconcilerWithClients(observedCache, observedCache)
 
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
@@ -1466,21 +1417,20 @@ func TestPodGroupSnapshotReconciler_KeepsCheckedUIDAcrossRecordCreation(t *testi
 	}
 	stored := listMemberPodSnapshots(t, r)
 	require.Len(t, stored, 1)
-	failed := meta.FindStatusCondition(stored[0].Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, stored[0].Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	assert.Equal(t, "StalePodReference", failed.Reason)
 	assert.Nil(t, stored[0].Status.BoundPodSnapshotContentName)
 }
 
 func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testing.T) {
-	group := pgGroup("a", "b")
-	sourceA := pgSourcePod("a", "node-a")
-	sourceB := pgSourcePod("b", "node-b")
-	r, _ := makePodGroupReconciler(t, group, sourceA, sourceB,
-		pgAgent("node-a", true, ptr.To("v1")), pgAgent("node-b", true, ptr.To("v1")))
+	group := checkpointRequest("a", "b")
+	sourceA := checkpointSourcePod("a", "node-a")
+	sourceB := checkpointSourcePod("b", "node-b")
+	store := checkpointStore(group, sourceA, sourceB,
+		testNodeAgent("node-a", true, ptr.To("v1")), testNodeAgent("node-b", true, ptr.To("v1")))
 	var groupWrites []*snapshotv1alpha1.PodGroupSnapshot
 	var recordWhenBinding snapshotv1alpha1.PodGroupSnapshotContent
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(store, interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
 			patch client.Patch, opts ...client.SubResourcePatchOption,
 		) error {
@@ -1495,7 +1445,7 @@ func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testi
 	})
 
 	var reads int
-	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+	api := interceptor.NewClient(store, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
 				reads++
@@ -1503,6 +1453,7 @@ func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testi
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
+	r, _ := checkpointReconcilerWithClients(cache, api)
 
 	t.Log("Confirm the group and publish the binding")
 	reconcileGroup(t, r)
@@ -1511,8 +1462,7 @@ func TestPodGroupSnapshotReconciler_RecordsContentBeforeCreatingMembers(t *testi
 	status := groupWrites[0].Status
 	assert.Equal(t, &snapshotv1alpha1.ObjectIdentity{Name: recordWhenBinding.Name, UID: recordWhenBinding.UID}, status.BoundGroupContentRef)
 	require.Len(t, status.Members, 2)
-	admitted := meta.FindStatusCondition(status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
-	require.NotNil(t, admitted)
+	admitted := requirePodGroupCondition(t, status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonAdmitting, admitted.Reason)
 	assert.Equal(t, "creating member PodSnapshots and waiting for the agents to complete admission", admitted.Message)
 	for rank, source := range []*corev1.Pod{sourceA, sourceB} {
@@ -1549,13 +1499,13 @@ func TestPodGroupSnapshotReconciler_ConfirmsBeforeStartingWork(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const hold = "example.com/hold"
-			group := pgGroup("a")
+			group := checkpointRequest("a")
 			group.Finalizers = append(group.Finalizers, hold)
 			recordKey := client.ObjectKey{Name: groupContentName(group)}
-			r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
 			var injected, released bool
 			var recordAtReleaseErr error
-			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			store := checkpointStore(newCheckpointFixture(group, withReadyCheckpointSources).objects()...)
+			observedCache := interceptor.NewClient(store, interceptor.Funcs{
 				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
 					patch client.Patch, opts ...client.SubResourcePatchOption,
 				) error {
@@ -1584,7 +1534,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsBeforeStartingWork(t *testing.T) {
 					return c.Patch(ctx, obj, patch, opts...)
 				},
 			})
-			r.NonCacheReadClient = r.Client
+			r, _ := checkpointReconcilerWithClients(observedCache, observedCache)
 
 			t.Log("Publish the binding and inject deletion")
 			reconcileGroup(t, r)
@@ -1597,8 +1547,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsBeforeStartingWork(t *testing.T) {
 			assert.Empty(t, listMemberPodSnapshots(t, r), "deletion after binding prevents member work")
 			if tc.deleteRequest {
 				got := getGroup(t, r)
-				failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-				require.NotNil(t, failed)
+				failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 				assert.Equal(t, metav1.ConditionTrue, failed.Status)
 				assert.Equal(t, snapshotv1alpha1.PodGroupReasonCancelled, failed.Reason)
 				assert.Equal(t, []string{hold}, got.Finalizers)
@@ -1610,7 +1559,6 @@ func TestPodGroupSnapshotReconciler_ConfirmsBeforeStartingWork(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T) {
-	t.Log("Stops Creating Members At Deadline")
 	for _, tt := range []struct {
 		name                     string
 		expireDuringConfirmation bool
@@ -1621,13 +1569,14 @@ func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T)
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				group := pgGroup("a", "b")
+				group := checkpointRequest("a", "b")
 				group.CreationTimestamp = metav1.NewTime(time.Now())
 				group.Spec.DeadlineSeconds = 1
 				deadline := group.CreationTimestamp.Add(time.Second)
-				r, _ := makePodGroupReconciler(t, newCheckpointFixture(group, withCheckpointBinding).objects()...)
 				var startOfDelay time.Time
-				r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				var creates []string
+				store := checkpointStore(newCheckpointFixture(group, withCheckpointBinding).objects()...)
+				observedAPI := interceptor.NewClient(store, interceptor.Funcs{
 					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 						if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok && tt.expireDuringConfirmation {
 							startOfDelay = time.Now()
@@ -1636,8 +1585,7 @@ func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T)
 						return c.Get(ctx, key, obj, opts...)
 					},
 				})
-				var creates []string
-				r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+				observedCache := interceptor.NewClient(store, interceptor.Funcs{
 					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 						if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
 							creates = append(creates, obj.GetName())
@@ -1649,6 +1597,7 @@ func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T)
 						return c.Create(ctx, obj, opts...)
 					},
 				})
+				r, _ := checkpointReconcilerWithClients(observedCache, observedAPI)
 
 				reconcileGroup(t, r)
 				result := reconcileGroup(t, r)
@@ -1668,11 +1617,11 @@ func TestPodGroupSnapshotReconciler_StopsCreatingMembersAtDeadline(t *testing.T)
 // preserves the immediate deadline check when the binding pass defers work.
 func TestPodGroupSnapshotReconciler_RequeuesIfBindingWriteCrossesDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		group := pgGroup("a")
+		group := checkpointRequest("a")
 		group.CreationTimestamp = metav1.NewTime(time.Now())
 		group.Spec.DeadlineSeconds = 1
-		r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		store := checkpointStore(newCheckpointFixture(group, withReadyCheckpointSources).objects()...)
+		observedCache := interceptor.NewClient(store, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
 				patch client.Patch, opts ...client.SubResourcePatchOption,
 			) error {
@@ -1682,6 +1631,7 @@ func TestPodGroupSnapshotReconciler_RequeuesIfBindingWriteCrossesDeadline(t *tes
 				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 			},
 		})
+		r, _ := checkpointReconcilerWithClients(observedCache, store)
 
 		t.Log("Let the binding write run past the capture deadline")
 		result := reconcileGroup(t, r)
@@ -1692,8 +1642,7 @@ func TestPodGroupSnapshotReconciler_RequeuesIfBindingWriteCrossesDeadline(t *tes
 }
 
 func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateRecord(t *testing.T) {
-	t.Log("Lagging Request Does Not Recreate Record")
-	cached := pgGroup("a")
+	cached := checkpointRequest("a")
 	cached.ResourceVersion = "1"
 	live := cached.DeepCopy()
 	live.ResourceVersion = cached.ResourceVersion // Isolate the recorded-binding guard.
@@ -1710,24 +1659,23 @@ func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateRecord(t *testi
 }
 
 func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateMember(t *testing.T) {
-	t.Log("Lagging Request Does Not Recreate Member")
-	cached := pgGroup("a")
+	cached := checkpointRequest("a")
 	cached.ResourceVersion = "1"
 	cached.Status.TotalMembers = 1
 	cached.Status.CheckpointedMembers = ptr.To(int32(0))
 	cached.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhasePending),
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhasePending),
 	}
 	live := cached.DeepCopy()
 	live.ResourceVersion = "2"
-	live.Status.Members[0] = pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted)
+	live.Status.Members[0] = checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted)
 	cachedFixture := newCheckpointFixture(cached, withCheckpointBinding)
 	liveFixture := newCheckpointFixture(live, withCheckpointBinding)
 	cached = cachedFixture.group
 	r, _ := checkpointReconcilerWithAPIServer(t, cachedFixture.objects(), liveFixture.objects())
 	reconcileGroup(t, r) // Record the cached content condition before the fence pass.
 	groupReads := 0
-	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+	api := interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
 				groupReads++
@@ -1735,6 +1683,7 @@ func TestPodGroupSnapshotReconciler_LaggingRequestDoesNotRecreateMember(t *testi
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
+	r, _ = checkpointReconcilerWithClients(r.Client, api)
 
 	var logs []string
 	logger := funcr.New(func(_, line string) { logs = append(logs, line) }, funcr.Options{Verbosity: 1})
@@ -1766,19 +1715,19 @@ func TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent(t *testing.T) {
 	}
 
 	t.Run("record left before restart", func(t *testing.T) {
-		group := pgGroup("a")
-		record := pgGroupContent(group)
+		group := checkpointRequest("a")
+		record := checkpointRecord(group)
 		record.UID = "record-from-before-restart"
-		r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group, record)...)
+		r, _ := checkpointReconciler(t, append(newCheckpointFixture(group, withReadyCheckpointSources).objects(), record)...)
 
 		checkAdoption(t, r, record)
 	})
 
 	t.Run("binding conflict", func(t *testing.T) {
-		group := pgGroup("a")
-		r, _ := makePodGroupReconciler(t, append(pgReadyCluster("a"), group)...)
+		group := checkpointRequest("a")
 		conflict := true
-		r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		store := checkpointStore(newCheckpointFixture(group, withReadyCheckpointSources).objects()...)
+		observedCache := interceptor.NewClient(store, interceptor.Funcs{
 			SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
 				patch client.Patch, opts ...client.SubResourcePatchOption,
 			) error {
@@ -1790,6 +1739,7 @@ func TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent(t *testing.T) {
 				return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 			},
 		})
+		r, _ := checkpointReconcilerWithClients(observedCache, store)
 
 		t.Log("Create the record and lose the binding update")
 		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)})
@@ -1803,25 +1753,25 @@ func TestPodGroupSnapshotReconciler_AdoptsUnrecordedContent(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_LeavesForeignRecord(t *testing.T) {
-	group := pgGroup("a", "b")
-	record := pgGroupContent(group)
+	group := checkpointRequest("a", "b")
+	record := checkpointRecord(group)
 	record.Spec.Members[0], record.Spec.Members[1] = record.Spec.Members[1], record.Spec.Members[0]
-	r, recorder := makePodGroupReconciler(t, append(pgReadyCluster("a", "b"), group, record)...)
 	var creates int
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	store := checkpointStore(append(newCheckpointFixture(group, withReadyCheckpointSources).objects(), record)...)
+	observedCache := interceptor.NewClient(store, interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			creates++
 			return c.Create(ctx, obj, opts...)
 		},
 	})
+	r, recorder := checkpointReconcilerWithClients(observedCache, store)
 
 	t.Log("Refuse the request while its record name holds a foreign object")
 	reconcileGroup(t, r)
 	reconcileGroup(t, r)
 	got := getGroup(t, r)
 	assert.Nil(t, got.Status.BoundGroupContentRef)
-	failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, failed.Reason)
 	assert.Equal(t, metav1.ConditionTrue, failed.Status)
 	assert.Empty(t, listMemberPodSnapshots(t, r))
@@ -1837,28 +1787,28 @@ func TestPodGroupSnapshotReconciler_LeavesForeignRecord(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_WaitsForMemberName(t *testing.T) {
-	group := pgGroup("a")
-	foreign := pgMemberSnapshot(group, 0)
+	group := checkpointRequest("a")
+	foreign := checkpointChild(group, 0)
 	foreign.UID = "foreign-snapshot"
 	foreign.OwnerReferences, foreign.Spec.PodGroup = nil, nil
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
-	r, recorder := makePodGroupReconciler(t, append(fixture.objects(), foreign)...)
 	var creates int
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	store := checkpointStore(append(fixture.objects(), foreign)...)
+	observedCache := interceptor.NewClient(store, interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			creates++
 			return c.Create(ctx, obj, opts...)
 		},
 	})
+	r, recorder := checkpointReconcilerWithClients(observedCache, store)
 
 	t.Log("Record the name conflict once and wait through its watch")
 	reconcileGroup(t, r)
 	res := reconcileGroup(t, r)
 	got := getGroup(t, r)
 	assert.Nil(t, got.Status.Members[0].PodSnapshot)
-	admitted := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionAdmitted)
-	require.NotNil(t, admitted)
+	admitted := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	assert.Equal(t, metav1.ConditionFalse, admitted.Status)
 	assert.Equal(t, snapshotv1alpha1.ReasonPodSnapshotNameConflict, admitted.Reason)
 	assert.Greater(t, res.RequeueAfter, 10*time.Second)
@@ -1879,10 +1829,9 @@ func TestPodGroupSnapshotReconciler_WaitsForMemberName(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_BindingsRequireRecordedChild(t *testing.T) {
-	t.Log("Bindings Require Recorded Child")
-	group := pgGroup("a")
-	objs := append(newCheckpointFixture(group, withCheckpointBinding).objects(), newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{pgReady()}).objects()...)
-	r, _ := makePodGroupReconciler(t, objs...)
+	group := checkpointRequest("a")
+	objs := append(newCheckpointFixture(group, withCheckpointBinding).objects(), newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{checkpointReadyReport()}).objects()...)
+	r, _ := checkpointReconciler(t, objs...)
 
 	reconcileGroup(t, r)
 
@@ -1890,14 +1839,13 @@ func TestPodGroupSnapshotReconciler_BindingsRequireRecordedChild(t *testing.T) {
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, getGroup(t, r).Status.Members[0].Phase)
 	record := getGroupContent(t, r)
 	assert.Empty(t, record.Status.Members)
-	ready := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, ready)
+	ready := requirePodGroupCondition(t, record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
 	assert.Contains(t, ready.Message, `member "a" (rank 0) cannot be restored: its PodSnapshotContent is not bound`)
 
 	var phaseAtWrite snapshotv1alpha1.CheckpointPhase
 	var bindingsAtWrite map[string]snapshotv1alpha1.ObjectIdentity
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object,
 			patch client.Patch, opts ...client.SubResourcePatchOption,
 		) error {
@@ -1912,6 +1860,7 @@ func TestPodGroupSnapshotReconciler_BindingsRequireRecordedChild(t *testing.T) {
 			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 		},
 	})
+	r = checkpointReconcilerFor(cache, r.NonCacheReadClient, r.Recorder)
 	reconcileGroup(t, r)
 
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, phaseAtWrite)
@@ -1922,7 +1871,6 @@ func TestPodGroupSnapshotReconciler_BindingsRequireRecordedChild(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_BindingsCheckBackReferences(t *testing.T) {
-	t.Log("Bindings Check Back References")
 	for _, tc := range []struct {
 		name   string
 		change func(*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent)
@@ -1948,22 +1896,21 @@ func TestPodGroupSnapshotReconciler_BindingsCheckBackReferences(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			group := pgGroup("a")
+			group := checkpointRequest("a")
 			group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-				pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
+				checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 			}
-			member := newCheckpointMemberFixture(group, 0, []metav1.Condition{pgReady()}, []metav1.Condition{pgReady()})
+			member := newCheckpointMemberFixture(group, 0, []metav1.Condition{checkpointReadyReport()}, []metav1.Condition{checkpointReadyReport()})
 			tc.change(member.snapshot, member.content)
 			objs := member.objects()
-			r, _ := makePodGroupReconciler(t, append(newCheckpointFixture(group, withCheckpointBinding).objects(), objs...)...)
+			r, _ := checkpointReconciler(t, append(newCheckpointFixture(group, withCheckpointBinding).objects(), objs...)...)
 
 			reconcileGroup(t, r)
 
 			record := getGroupContent(t, r)
 			assert.Empty(t, record.Status.Members)
 			assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, getGroup(t, r).Status.Members[0].Phase)
-			ready := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-			require.NotNil(t, ready)
+			ready := requirePodGroupCondition(t, record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 			assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, ready.Reason)
 			assert.Contains(t, ready.Message, "its PodSnapshotContent is not bound")
 		})
@@ -1971,18 +1918,17 @@ func TestPodGroupSnapshotReconciler_BindingsCheckBackReferences(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_RemovesRecordBeforeFinalizer(t *testing.T) {
-	t.Log("Removes Record Before Finalizer")
 	for _, bound := range []bool{true, false} {
 		t.Run(fmt.Sprintf("recorded=%t", bound), func(t *testing.T) {
-			group := pgGroup("a")
-			record := pgGroupContent(group)
+			group := checkpointRequest("a")
+			record := checkpointRecord(group)
 			if bound {
 				group.Status.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 			}
-			r, _ := makePodGroupReconciler(t, group, record)
 			var preconditions *metav1.Preconditions
 			var finalizers []string
-			r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			store := checkpointStore(group, record)
+			observedCache := interceptor.NewClient(store, interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
 						var stored snapshotv1alpha1.PodGroupSnapshot
@@ -1995,6 +1941,7 @@ func TestPodGroupSnapshotReconciler_RemovesRecordBeforeFinalizer(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			})
+			r, _ := checkpointReconcilerWithClients(observedCache, store)
 			require.NoError(t, r.Delete(t.Context(), group))
 
 			reconcileGroup(t, r)
@@ -2012,13 +1959,12 @@ func TestPodGroupSnapshotReconciler_RemovesRecordBeforeFinalizer(t *testing.T) {
 // TestPodGroupRestoreHoldEvents wakes the snapshot only when a restore can
 // release its hold, including if it is deleted before reaching an outcome.
 func TestPodGroupRestoreHoldEvents(t *testing.T) {
-	t.Log("group Restore Hold Events")
 	running := &snapshotv1alpha1.PodGroupRestore{}
 	running.Status.Members = []snapshotv1alpha1.PodGroupRestoreMemberStatus{
 		{ID: "a", Phase: snapshotv1alpha1.RestorePhaseRestoring},
 	}
 	failed := running.DeepCopy()
-	failed.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")}
+	failed.Status.Conditions = []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")}
 	finished := failed.DeepCopy()
 	finished.Status.Members[0].Phase = snapshotv1alpha1.RestorePhaseReleased
 
@@ -2034,12 +1980,11 @@ func TestPodGroupRestoreHoldEvents(t *testing.T) {
 // its record when the cache misses a restore, then releases both on the last
 // member's report. Only the exact snapshot reference keeps the hold.
 func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
-	t.Log("Confirms Restore Hold")
 	ctx := t.Context()
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.DeletionTimestamp = ptr.To(metav1.Now())
-	group.Status.Conditions = []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
-	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed)}
+	group.Status.Conditions = []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")}
+	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointed)}
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
 	objects := fixture.objects()
@@ -2047,7 +1992,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
 	record.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
 		ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: "content-a", UID: "content-uid-a"},
 	}}
-	objects = append(objects, newCheckpointMemberFixture(group, 0, []metav1.Condition{pgReady()}, []metav1.Condition{pgReady()}).objects()...)
+	objects = append(objects, newCheckpointMemberFixture(group, 0, []metav1.Condition{checkpointReadyReport()}, []metav1.Condition{checkpointReadyReport()}).objects()...)
 
 	restore := &snapshotv1alpha1.PodGroupRestore{
 		ObjectMeta: metav1.ObjectMeta{Namespace: group.Namespace, Name: "restore"},
@@ -2055,7 +2000,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
 			SnapshotRef: snapshotv1alpha1.ObjectIdentity{Name: group.Name, UID: group.UID},
 		},
 		Status: snapshotv1alpha1.PodGroupRestoreStatus{
-			Conditions: []metav1.Condition{pgCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")},
+			Conditions: []metav1.Condition{groupTestCondition(snapshotv1alpha1.PodGroupConditionFailed, "MemberFailed")},
 			Members: []snapshotv1alpha1.PodGroupRestoreMemberStatus{
 				{ID: "a", Phase: snapshotv1alpha1.RestorePhaseFailed},
 				{ID: "b", Phase: snapshotv1alpha1.RestorePhaseRestoring},
@@ -2067,11 +2012,10 @@ func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
 	wrongName.Name, wrongName.Spec.SnapshotRef.Name = "other-restore", "other-snapshot"
 	wrongNamespace.Namespace = "other-namespace"
 	unrelated := []client.Object{wrongUID, wrongName, wrongNamespace}
-	r, _ := makePodGroupReconciler(t, pgObjects(objects, unrelated)...)
-	live, _ := makePodGroupReconciler(t, pgObjects(unrelated, []client.Object{restore})...)
-	store := r.Client.(client.WithWatch)
+	live, _ := checkpointReconciler(t, slices.Concat(unrelated, []client.Object{restore})...)
+	store := checkpointStore(slices.Concat(objects, unrelated)...)
 	var cacheLists, liveLists []client.ListOptions
-	r.Client = interceptor.NewClient(store, interceptor.Funcs{
+	cache := interceptor.NewClient(store, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if _, ok := list.(*snapshotv1alpha1.PodGroupRestoreList); ok {
 				cacheLists = append(cacheLists, *(&client.ListOptions{}).ApplyOptions(opts))
@@ -2079,7 +2023,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
 			return c.List(ctx, list, opts...)
 		},
 	})
-	r.NonCacheReadClient = interceptor.NewClient(store, interceptor.Funcs{
+	api := interceptor.NewClient(store, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if _, ok := list.(*snapshotv1alpha1.PodGroupRestoreList); ok {
 				liveLists = append(liveLists, *(&client.ListOptions{}).ApplyOptions(opts))
@@ -2088,6 +2032,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
 			return c.List(ctx, list, opts...)
 		},
 	})
+	r, _ := checkpointReconcilerWithClients(cache, api)
 
 	res := reconcileGroup(t, r)
 	assert.Contains(t, getGroup(t, r).Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
@@ -2117,14 +2062,13 @@ func TestPodGroupSnapshotReconciler_ConfirmsRestoreHold(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_KeepsFinalizerOnRecordDeleteConflict(t *testing.T) {
-	t.Log("Keeps Finalizer On Record Delete Conflict")
-	fixture := newCheckpointFixture(pgGroup("a"), withCheckpointBinding)
+	fixture := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
 	group := fixture.group
-	r, _ := makePodGroupReconciler(t, fixture.objects()...)
+	r, _ := checkpointReconciler(t, fixture.objects()...)
 	require.NoError(t, r.Delete(t.Context(), group))
 	resource := snapshotv1alpha1.GroupVersion.WithResource("podgroupsnapshotcontents").GroupResource()
 	conflict := apierrors.NewConflict(resource, group.Status.BoundGroupContentRef.Name, errors.New("delete conflict"))
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
 				return conflict
@@ -2132,6 +2076,7 @@ func TestPodGroupSnapshotReconciler_KeepsFinalizerOnRecordDeleteConflict(t *test
 			return c.Delete(ctx, obj, opts...)
 		},
 	})
+	r = checkpointReconcilerFor(cache, r.NonCacheReadClient, r.Recorder)
 
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)})
 
@@ -2141,9 +2086,8 @@ func TestPodGroupSnapshotReconciler_KeepsFinalizerOnRecordDeleteConflict(t *test
 }
 
 func TestPodGroupSnapshotReconciler_MapsContentToGroup(t *testing.T) {
-	t.Log("Maps Content To Group")
-	group := pgGroup("a")
-	r, _ := makePodGroupReconciler(t, newCheckpointFixture(group, withCheckpointBinding).objects()...)
+	group := checkpointRequest("a")
+	r, _ := checkpointReconciler(t, newCheckpointFixture(group, withCheckpointBinding).objects()...)
 	record := getGroupContent(t, r)
 	content := &snapshotv1alpha1.PodSnapshotContent{Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 		PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: pgNamespace, Name: "deleted-member"},
@@ -2156,27 +2100,12 @@ func TestPodGroupSnapshotReconciler_MapsContentToGroup(t *testing.T) {
 	assert.Empty(t, r.groupContentToPodGroupSnapshot(t.Context(), content))
 }
 
-// pgObjects joins groups of objects, copying each, so that two fake clients
-// never share one.
-func pgObjects(sets ...[]client.Object) []client.Object {
-	var out []client.Object
-	for _, set := range sets {
-		for _, obj := range set {
-			out = append(out, obj.DeepCopyObject().(client.Object))
-		}
-	}
-	return out
-}
-
-// pgGroupPastDeadline is a committed group created an hour ago, so past its
-// deadline, whose persisted status holds members, as an earlier reconcile
-// recorded them.
-func pgGroupPastDeadline(members ...snapshotv1alpha1.PodGroupSnapshotMemberStatus) *snapshotv1alpha1.PodGroupSnapshot {
+func expiredCheckpointRequest(members ...snapshotv1alpha1.PodGroupSnapshotMemberStatus) *snapshotv1alpha1.PodGroupSnapshot {
 	ids := make([]string, len(members))
 	for i, m := range members {
 		ids[i] = m.ID
 	}
-	group := pgGroup(ids...)
+	group := checkpointRequest(ids...)
 	group.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Hour).Truncate(time.Second))
 	group.Status.Members = members
 	group.Status.Conditions = []metav1.Condition{{
@@ -2194,16 +2123,15 @@ func pgGroupPastDeadline(members ...snapshotv1alpha1.PodGroupSnapshotMemberStatu
 // cached pass's DeadlineExceeded for a does not stick; b, unfinished on both,
 // still fails.
 func TestPodGroupSnapshotReconciler_ConfirmsTheDeadline(t *testing.T) {
-	t.Log("Confirms The Deadline")
-	group := pgGroupPastDeadline(
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
-		pgPinned("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing),
+	group := expiredCheckpointRequest(
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
+		checkpointMemberStatus("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 	)
-	started := []metav1.Condition{pgStarted()}
+	started := []metav1.Condition{checkpointStartedReport()}
 	r, recorder := checkpointReconcilerWithAPIServer(t,
-		pgObjects(newCheckpointFixture(group, withCheckpointBinding).objects(), newCheckpointMemberFixture(group, 0, nil, started).objects(), newCheckpointMemberFixture(group, 1, nil, started).objects()),
-		pgObjects(newCheckpointFixture(group, withCheckpointBinding).objects(),
-			newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{pgStarted(), pgReady()}).objects(),
+		slices.Concat(newCheckpointFixture(group, withCheckpointBinding).objects(), newCheckpointMemberFixture(group, 0, nil, started).objects(), newCheckpointMemberFixture(group, 1, nil, started).objects()),
+		slices.Concat(newCheckpointFixture(group, withCheckpointBinding).objects(),
+			newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{checkpointStartedReport(), checkpointReadyReport()}).objects(),
 			newCheckpointMemberFixture(group, 1, nil, started).objects()),
 	)
 
@@ -2215,23 +2143,21 @@ func TestPodGroupSnapshotReconciler_ConfirmsTheDeadline(t *testing.T) {
 		podGroupContentBindings(getGroupContent(t, r).Status.Members)["a"])
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseFailed, got.Status.Members[1].Phase)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, got.Status.Members[1].Reason)
-	failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, failed.Reason)
 	assert.Equal(t, []string{"Warning DeadlineExceeded " + failed.Message}, drainEvents(recorder))
 }
 
 func TestPodGroupSnapshotReconciler_ReadyContentCompletesGroupAtDeadline(t *testing.T) {
-	t.Log("Ready Content Completes Group At Deadline")
-	group := pgGroupPastDeadline(pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing))
+	group := expiredCheckpointRequest(checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing))
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
 	objs := fixture.objects()
 	fixture.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
 		ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: "content-a", UID: "content-uid-a"},
 	}}
-	objs = append(objs, newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{pgStarted(), pgReady()}).objects()...)
-	r, _ := makePodGroupReconciler(t, objs...)
+	objs = append(objs, newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{checkpointStartedReport(), checkpointReadyReport()}).objects()...)
+	r, _ := checkpointReconciler(t, objs...)
 
 	reconcileGroup(t, r)
 
@@ -2240,11 +2166,9 @@ func TestPodGroupSnapshotReconciler_ReadyContentCompletesGroupAtDeadline(t *test
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, got.Status.Members[0].Phase)
 	assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed))
 	record := getGroupContent(t, r)
-	ready := meta.FindStatusCondition(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, ready)
+	ready := requirePodGroupCondition(t, record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, metav1.ConditionTrue, ready.Status)
-	gotReady := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, gotReady)
+	gotReady := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, ready.Status, gotReady.Status)
 	assert.Equal(t, ready.Reason, gotReady.Reason)
 	assert.Equal(t, ready.Message, gotReady.Message)
@@ -2255,108 +2179,50 @@ func TestPodGroupSnapshotReconciler_ReadyContentCompletesGroupAtDeadline(t *test
 // checkpointing, while the API server has it Checkpointed. The group's Failed
 // condition does not change, yet b's final phase is still confirmed.
 func TestPodGroupSnapshotReconciler_ConfirmsAMemberOfAFailedGroup(t *testing.T) {
-	t.Log("Confirms A Member Of A Failed Group")
-	memberA := pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseFailed)
-	memberA.StartedAt = ptr.To(pgStartedAt())
+	memberA := checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseFailed)
+	memberA.StartedAt = ptr.To(testMemberStartTime())
 	memberA.Reason, memberA.Message = "CriuDumpFailed", "CriuDumpFailed message"
-	group := pgGroupPastDeadline(memberA, pgPinned("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing))
+	group := expiredCheckpointRequest(memberA, checkpointMemberStatus("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing))
 	firstCause := metav1.Condition{
 		Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue,
 		Reason: snapshotv1alpha1.PodGroupReasonMemberFailed, Message: "the first cause",
 		LastTransitionTime: metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second)),
 	}
 	group.Status.Conditions = append(group.Status.Conditions, firstCause)
-	failedA := newCheckpointMemberFixture(group, 0, []metav1.Condition{pgFailed("CriuDumpFailed")},
-		[]metav1.Condition{pgStarted(), pgFailed("CriuDumpFailed")})
+	failedA := newCheckpointMemberFixture(group, 0, []metav1.Condition{checkpointFailedReport("CriuDumpFailed")},
+		[]metav1.Condition{checkpointStartedReport(), checkpointFailedReport("CriuDumpFailed")})
 	r, recorder := checkpointReconcilerWithAPIServer(t,
-		pgObjects(newCheckpointFixture(group, withCheckpointBinding).objects(), failedA.objects(), newCheckpointMemberFixture(group, 1, nil, []metav1.Condition{pgStarted()}).objects()),
-		pgObjects(newCheckpointFixture(group, withCheckpointBinding).objects(), failedA.objects(),
-			newCheckpointMemberFixture(group, 1, nil, []metav1.Condition{pgStarted(), pgReady()}).objects()),
+		slices.Concat(newCheckpointFixture(group, withCheckpointBinding).objects(), failedA.objects(), newCheckpointMemberFixture(group, 1, nil, []metav1.Condition{checkpointStartedReport()}).objects()),
+		slices.Concat(newCheckpointFixture(group, withCheckpointBinding).objects(), failedA.objects(),
+			newCheckpointMemberFixture(group, 1, nil, []metav1.Condition{checkpointStartedReport(), checkpointReadyReport()}).objects()),
 	)
 
 	reconcileGroup(t, r)
 
 	got := getGroup(t, r)
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, got.Status.Members[1].Phase, "not failed from the stale view")
-	failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, firstCause.Reason, failed.Reason)
 	assert.Equal(t, firstCause.Message, failed.Message)
 	assert.Empty(t, drainEvents(recorder))
 }
 
-func TestPodGroupSnapshotReconciler_ConfirmsADeletion(t *testing.T) {
-	t.Log("Confirms A Deletion")
-	deleting := func() *snapshotv1alpha1.PodGroupSnapshot {
-		group := pgGroup("a", "b")
-		group.DeletionTimestamp = ptr.To(metav1.Now())
-		group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-			pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
-			pgPinned("b", 1, snapshotv1alpha1.CheckpointPhaseAdmitted),
-		}
-		return group
-	}
-
-	t.Run("a member with work keeps the group before its start is cached", func(t *testing.T) {
-		group := deleting()
-		fixture := newCheckpointFixture(group, withCheckpointBinding)
-		group = fixture.group
-		objs := fixture.objects()
-		record := fixture.content
-		for _, id := range []string{"a", "b"} {
-			content := pgContent(id)
-			record.Status.Members = append(record.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
-				ID: id, Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
-			})
-		}
-		r, recorder := checkpointReconcilerWithAPIServer(t,
-			pgObjects(objs, newCheckpointMemberFixture(group, 0, nil, nil).objects(), newCheckpointMemberFixture(group, 1, nil, nil).objects()),
-			pgObjects(objs,
-				newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{pgStarted()}).objects(), newCheckpointMemberFixture(group, 1, nil, nil).objects()),
-		)
-
-		res := reconcileGroup(t, r)
-
-		got := getGroup(t, r)
-		assert.Contains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer, "the finalizer is kept")
-		assert.Nil(t, groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed), "no Cancelled")
-		assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, got.Status.Members[0].Phase)
-		assert.Nil(t, got.Status.Members[0].StartedAt)
-		assert.Positive(t, res.RequeueAfter, "the deadline still applies")
-		assert.Empty(t, drainEvents(recorder), "waiting on work makes no final decision that needs live confirmation")
-	})
-
-	t.Run("a group whose members have no work is cancelled and released", func(t *testing.T) {
-		group := deleting()
-		group.Status.Members = nil
-		r, recorder := checkpointReconcilerWithAPIServer(t, []client.Object{group}, pgObjects([]client.Object{group}))
-
-		reconcileGroup(t, r)
-
-		err := r.Get(context.Background(), types.NamespacedName{Namespace: pgNamespace, Name: "group"}, &snapshotv1alpha1.PodGroupSnapshot{})
-		assert.True(t, apierrors.IsNotFound(err), "released: %v", err)
-		assert.Equal(t, []string{"Warning Cancelled " + podGroupCancelledMessage}, drainEvents(recorder))
-	})
-}
-
 func TestPodGroupSnapshotReconciler_ConfirmsNewBindings(t *testing.T) {
-	t.Log("Confirms New Bindings")
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 	}
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
 	record := fixture.objects()
 	member := newCheckpointMemberFixture(group, 0, nil, nil)
-	r, _ := checkpointReconcilerWithAPIServer(t, pgObjects(record, member.objects()), pgObjects(record, []client.Object{member.snapshot}))
+	r, _ := checkpointReconcilerWithAPIServer(t, slices.Concat(record, member.objects()), slices.Concat(record, []client.Object{member.snapshot}))
 
 	reconcileGroup(t, r)
 
 	got := getGroupContent(t, r)
 	assert.Empty(t, got.Status.Members, "the API server no longer has the cached member content")
-	ready := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, ready)
+	ready := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Contains(t, ready.Message, "its PodSnapshotContent is not bound")
 	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseAdmitted, getGroup(t, r).Status.Members[0].Phase)
 }
@@ -2372,11 +2238,11 @@ func TestCheckpointConfirmsReadinessAcrossSeparateWatches(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Place the request, record, and member artifact at different watch positions")
-			f := newCheckpointFixture(pgGroup("a"), withCheckpointBinding)
-			child := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{pgReady()})
+			f := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
+			child := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{checkpointReadyReport()})
 			f.group.Status.Members[0].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: child.snapshot.Name, UID: child.snapshot.UID}
 			f.group.Status.Members[0].Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
-			ready := pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")
+			ready := groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed")
 			f.content.Status.Conditions = []metav1.Condition{ready}
 			f.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
 				ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: child.content.Name, UID: child.content.UID},
@@ -2396,12 +2262,11 @@ func TestCheckpointConfirmsReadinessAcrossSeparateWatches(t *testing.T) {
 				cached = append(f.objects(), child.objects()...)
 				live = append(f.objects(), child.snapshot)
 			}
-			r, _ := checkpointReconcilerWithAPIServer(t, pgObjects(cached), pgObjects(live))
+			r, _ := checkpointReconcilerWithAPIServer(t, slices.Concat(cached), slices.Concat(live))
 
 			t.Log("Publish Ready only when the current record and artifact support it")
 			reconcileGroup(t, r)
-			condition := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionReady)
-			require.NotNil(t, condition)
+			condition := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 			assert.Equal(t, tc.want, condition.Status)
 			if tc.published {
 				assert.Empty(t, drainEvents(r.Recorder.(*record.FakeRecorder)))
@@ -2414,10 +2279,9 @@ func TestCheckpointConfirmsReadinessAcrossSeparateWatches(t *testing.T) {
 }
 
 func TestPodGroupSnapshotReconciler_ConfirmsRecordReadiness(t *testing.T) {
-	t.Log("Confirms Record readiness")
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseAdmitted),
 	}
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
@@ -2425,14 +2289,13 @@ func TestPodGroupSnapshotReconciler_ConfirmsRecordReadiness(t *testing.T) {
 	fixture.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
 		ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: "content-a", UID: "content-uid-a"},
 	}}
-	member := newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{pgReady()})
-	r, _ := checkpointReconcilerWithAPIServer(t, pgObjects(record, member.objects()), pgObjects(record, []client.Object{member.snapshot}))
+	member := newCheckpointMemberFixture(group, 0, nil, []metav1.Condition{checkpointReadyReport()})
+	r, _ := checkpointReconcilerWithAPIServer(t, slices.Concat(record, member.objects()), slices.Concat(record, []client.Object{member.snapshot}))
 
 	reconcileGroup(t, r)
 
 	got := getGroupContent(t, r)
-	ready := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-	require.NotNil(t, ready)
+	ready := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	assert.Equal(t, metav1.ConditionFalse, ready.Status)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, ready.Reason)
 	assert.Contains(t, ready.Message, "its PodSnapshotContent is gone")
@@ -2442,20 +2305,19 @@ func TestPodGroupSnapshotReconciler_ConfirmsRecordReadiness(t *testing.T) {
 // TestPodGroupSnapshotReconciler_RecordsNothingWhenTheConfirmationFails: a
 // live read fails while confirming the deadline, so nothing is recorded.
 func TestPodGroupSnapshotReconciler_RecordsNothingWhenTheConfirmationFails(t *testing.T) {
-	t.Log("Records Nothing When The Confirmation Fails")
-	group := pgGroupPastDeadline(
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
-		pgPinned("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing),
+	group := expiredCheckpointRequest(
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
+		checkpointMemberStatus("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 	)
 	// The previous pass already recorded counts for these unfinished members.
 	group.Status.TotalMembers = 2
 	group.Status.CheckpointedMembers = ptr.To(int32(0))
-	started := []metav1.Condition{pgStarted()}
+	started := []metav1.Condition{checkpointStartedReport()}
 	objs := func() []client.Object {
-		return pgObjects(newCheckpointFixture(group, withCheckpointBinding).objects(), newCheckpointMemberFixture(group, 0, nil, started).objects(), newCheckpointMemberFixture(group, 1, nil, started).objects())
+		return slices.Concat(newCheckpointFixture(group, withCheckpointBinding).objects(), newCheckpointMemberFixture(group, 0, nil, started).objects(), newCheckpointMemberFixture(group, 1, nil, started).objects())
 	}
-	r, recorder := checkpointReconcilerWithAPIServer(t, objs(), objs())
-	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+	cache, api := checkpointClients(objs(), objs())
+	observedAPI := interceptor.NewClient(api, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
 				return apierrors.NewInternalError(errors.New("unavailable"))
@@ -2463,6 +2325,7 @@ func TestPodGroupSnapshotReconciler_RecordsNothingWhenTheConfirmationFails(t *te
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
+	r, recorder := checkpointReconcilerWithClients(cache, observedAPI)
 	before := getGroup(t, r)
 
 	_, err := r.Reconcile(context.Background(),
@@ -2477,7 +2340,6 @@ func TestPodGroupSnapshotReconciler_RecordsNothingWhenTheConfirmationFails(t *te
 }
 
 func TestPodGroupSnapshotReconciler_DoesNotAdoptForeignMember(t *testing.T) {
-	t.Log("Does Not Adopt Foreign Member")
 	for _, tc := range []struct {
 		name   string
 		change func(*snapshotv1alpha1.PodGroupSnapshot, *snapshotv1alpha1.PodSnapshot)
@@ -2500,11 +2362,11 @@ func TestPodGroupSnapshotReconciler_DoesNotAdoptForeignMember(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			group := pgGroup("a")
-			existing := pgMemberSnapshot(group, 0)
+			group := checkpointRequest("a")
+			existing := checkpointChild(group, 0)
 			tc.change(group, existing)
 			existing.UID = "existing-snapshot"
-			r, recorder := makePodGroupReconciler(t, append(newCheckpointFixture(group, withCheckpointBinding).objects(), existing)...)
+			r, recorder := checkpointReconciler(t, append(newCheckpointFixture(group, withCheckpointBinding).objects(), existing)...)
 			reconcileGroup(t, r)
 			reconcileGroup(t, r)
 			stored := getGroup(t, r)
@@ -2522,10 +2384,9 @@ func TestPodGroupSnapshotReconciler_DoesNotAdoptForeignMember(t *testing.T) {
 // TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers keeps a
 // stale active group from creating member work after deletion or replacement.
 func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testing.T) {
-	t.Log("Confirms Group Before Creating Members")
-	deleting := pgGroup("a", "b")
+	deleting := checkpointRequest("a", "b")
 	deleting.DeletionTimestamp = ptr.To(metav1.Now())
-	replaced := pgGroup("a", "b")
+	replaced := checkpointRequest("a", "b")
 	replaced.UID = "replacement-group-uid"
 	readErr := errors.New("group read unavailable")
 
@@ -2540,29 +2401,28 @@ func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testin
 		{name: "deleting group", liveGroup: deleting, wantReads: 1},
 		{name: "replaced group", liveGroup: replaced, wantReads: 1},
 		{name: "missing group", wantReads: 1},
-		{name: "group read fails", liveGroup: pgGroup("a", "b"), readErr: readErr, wantReads: 1},
-		{name: "all members exist", liveGroup: pgGroup("a", "b"), membersExist: true, wantMembers: 2},
+		{name: "group read fails", liveGroup: checkpointRequest("a", "b"), readErr: readErr, wantReads: 1},
+		{name: "all members exist", liveGroup: checkpointRequest("a", "b"), membersExist: true, wantMembers: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			group := pgGroup("a", "b")
-			cached := append(pgReadyCluster("a", "b"), group)
-			live := pgReadyCluster("a", "b")
-			if tc.liveGroup != nil {
-				live = append(live, tc.liveGroup)
-			}
+			group := checkpointRequest("a", "b")
+			cachedFixture := newCheckpointFixture(group, withReadyCheckpointSources)
+			liveFixture := newCheckpointFixture(group, withReadyCheckpointSources)
+			liveFixture.group = tc.liveGroup
 			if tc.membersExist {
-				cachedFixture := newCheckpointFixture(group, withCheckpointBinding)
-				liveFixture := newCheckpointFixture(tc.liveGroup, withCheckpointBinding)
-				cached = append(pgReadyCluster("a", "b"), cachedFixture.objects()...)
-				live = append(pgReadyCluster("a", "b"), liveFixture.objects()...)
+				withCheckpointBinding(&cachedFixture)
+				withCheckpointBinding(&liveFixture)
+			}
+			cached, live := cachedFixture.objects(), liveFixture.objects()
+			if tc.membersExist {
 				for rank := range group.Spec.Members {
 					cached = append(cached, newCheckpointMemberFixture(group, rank, nil, nil).objects()...)
 					live = append(live, newCheckpointMemberFixture(group, rank, nil, nil).objects()...)
 				}
 			}
-			r, _ := checkpointReconcilerWithAPIServer(t, cached, live)
 			reads := 0
-			r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+			cache, api := checkpointClients(cached, live)
+			observedAPI := interceptor.NewClient(api, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, ok := obj.(*snapshotv1alpha1.PodGroupSnapshot); ok {
 						reads++
@@ -2573,6 +2433,7 @@ func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testin
 					return c.Get(ctx, key, obj, opts...)
 				},
 			})
+			r, _ := checkpointReconcilerWithClients(cache, observedAPI)
 
 			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)}
 			_, err := r.Reconcile(t.Context(), req)
@@ -2591,24 +2452,23 @@ func TestPodGroupSnapshotReconciler_ConfirmsGroupBeforeCreatingMembers(t *testin
 // TestPodGroupSnapshotReconciler_KeepsPinnedOrphan observes an existing
 // child after orphan deletion removes its owner reference.
 func TestPodGroupSnapshotReconciler_KeepsPinnedOrphan(t *testing.T) {
-	t.Log("Bind a member and orphan its PodSnapshot while the group is deleting")
-	group := pgGroup("a", "b")
+	group := checkpointRequest("a", "b")
 	fixture := newCheckpointFixture(group, withCheckpointBinding)
 	group = fixture.group
 	bound := fixture.objects()
-	child := pgMemberSnapshot(group, 0)
+	child := checkpointChild(group, 0)
 	child.UID = "child-a"
 	child.OwnerReferences = nil
 	group.Generation = 1
 	group.DeletionTimestamp = ptr.To(metav1.Now())
 	group.Status.Members[0].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: child.Name, UID: child.UID}
 	group.Status.Members[0].Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
-	child.Status.Conditions = []metav1.Condition{pgFailed("AgentFailure")}
-	other := pgMemberSnapshot(group, 1)
+	child.Status.Conditions = []metav1.Condition{checkpointFailedReport("AgentFailure")}
+	other := checkpointChild(group, 1)
 	other.UID = "child-b"
 	group.Status.Members[1].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: other.Name, UID: other.UID}
 	group.Status.Members[1].Phase = snapshotv1alpha1.CheckpointPhaseAdmitted
-	r, _ := makePodGroupReconciler(t, append(bound, child, other)...)
+	r, _ := checkpointReconciler(t, append(bound, child, other)...)
 
 	t.Log("Record the orphan's failure and hold the group while the other member finishes")
 	reconcileGroup(t, r)
@@ -2624,14 +2484,12 @@ func TestPodGroupSnapshotReconciler_KeepsPinnedOrphan(t *testing.T) {
 }
 
 func TestCheckpointRequiresEveryAgentOnTheNode(t *testing.T) {
-	t.Log("Give a node a capable agent and a second agent without group support")
-	fixture := newCheckpointFixture(pgGroup("a"), withReadyCheckpointSources)
-	lagging := pgAgent(fixture.agent.Spec.NodeName, true, nil)
+	fixture := newCheckpointFixture(checkpointRequest("a"), withReadyCheckpointSources)
+	lagging := testNodeAgent(fixture.agent.Spec.NodeName, true, nil)
 	lagging.Name = "second-agent"
-	r, _ := makePodGroupReconciler(t, append(fixture.objects(), lagging)...)
+	r, _ := checkpointReconciler(t, append(fixture.objects(), lagging)...)
 	reconcileGroup(t, r)
-	condition := groupCondition(t, getGroup(t, r), snapshotv1alpha1.PodGroupConditionAdmitted)
-	require.NotNil(t, condition)
+	condition := requirePodGroupCondition(t, getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 	assert.Equal(t, snapshotv1alpha1.PodGroupReasonAgentNotReady, condition.Reason)
 	assert.Contains(t, condition.Message, lagging.Name)
 	assert.Empty(t, listMemberPodSnapshots(t, r))
@@ -2655,7 +2513,7 @@ func TestCheckpointCancellationConfirmsUnpinnedChild(t *testing.T) {
 		{"foreign occupant", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newCheckpointFixture(pgGroup("a"), withCheckpointBinding)
+			f := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
 			f.group.DeletionTimestamp = ptr.To(metav1.Now())
 			f.group.Finalizers = append(f.group.Finalizers, "example.com/hold")
 			member := newCheckpointMemberFixture(f.group, 0, nil, nil)
@@ -2680,8 +2538,7 @@ func TestCheckpointCancellationConfirmsUnpinnedChild(t *testing.T) {
 			} else {
 				assert.Nil(t, got.Status.Members[0].PodSnapshot)
 				assert.NotContains(t, got.Finalizers, snapshotv1alpha1.PodGroupInUseFinalizer)
-				failed := groupCondition(t, got, snapshotv1alpha1.PodGroupConditionFailed)
-				require.NotNil(t, failed)
+				failed := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 				assert.Equal(t, snapshotv1alpha1.PodGroupReasonCancelled, failed.Reason)
 			}
 		})
@@ -2689,16 +2546,16 @@ func TestCheckpointCancellationConfirmsUnpinnedChild(t *testing.T) {
 }
 
 func TestCheckpointDeadlineRecordsPeersBeforeReturningReadError(t *testing.T) {
-	group := pgGroupPastDeadline(
-		pgPinned("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
-		pgPinned("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing),
+	group := expiredCheckpointRequest(
+		checkpointMemberStatus("a", 0, snapshotv1alpha1.CheckpointPhaseCheckpointing),
+		checkpointMemberStatus("b", 1, snapshotv1alpha1.CheckpointPhaseCheckpointing),
 	)
 	f := newCheckpointFixture(group, withCheckpointBinding)
-	b := newCheckpointMemberFixture(f.group, 1, nil, []metav1.Condition{pgStarted(), pgReady()})
-	a := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{pgStarted()})
-	r, _ := makePodGroupReconciler(t, append(append(f.objects(), a.objects()...), b.objects()...)...)
+	b := newCheckpointMemberFixture(f.group, 1, nil, []metav1.Condition{checkpointStartedReport(), checkpointReadyReport()})
+	a := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{checkpointStartedReport()})
 	readErr := errors.New("first member read failed")
-	r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+	store := checkpointStore(append(append(f.objects(), a.objects()...), b.objects()...)...)
+	observedAPI := interceptor.NewClient(store, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if key == client.ObjectKeyFromObject(a.snapshot) {
 				return readErr
@@ -2706,6 +2563,7 @@ func TestCheckpointDeadlineRecordsPeersBeforeReturningReadError(t *testing.T) {
 			return c.Get(ctx, key, obj, opts...)
 		},
 	})
+	r, _ := checkpointReconcilerWithClients(store, observedAPI)
 
 	before := getGroup(t, r)
 	_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(f.group)})
@@ -2722,9 +2580,9 @@ func TestCheckpointDeadlineRecordsPeersBeforeReturningReadError(t *testing.T) {
 }
 
 func TestCheckpointLostRecordDoesNotReportOwnChildAsForeign(t *testing.T) {
-	f := newCheckpointFixture(pgGroup("a"), withCheckpointBinding)
+	f := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
 	child := newCheckpointMemberFixture(f.group, 0, nil, nil)
-	r, recorder := makePodGroupReconciler(t, f.group, child.snapshot)
+	r, recorder := checkpointReconciler(t, f.group, child.snapshot)
 
 	reconcileGroup(t, r)
 
@@ -2745,15 +2603,15 @@ func TestCheckpointAdoptionUsesTheLiveRecord(t *testing.T) {
 		{"foreign replacement", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newCheckpointFixture(pgGroup("a"), withReadyCheckpointSources)
-			cachedRecord := pgGroupContent(f.group)
+			f := newCheckpointFixture(checkpointRequest("a"), withReadyCheckpointSources)
+			cachedRecord := checkpointRecord(f.group)
 			current := cachedRecord.DeepCopy()
 			current.UID = "current-record"
 			if !tc.matchingMembers {
 				current.Spec.Members[0].ID = "other-member"
 			}
-			cached := append(pgObjects(f.objects()), cachedRecord)
-			live := pgObjects(f.objects())
+			cached := append(slices.Concat(f.objects()), cachedRecord)
+			live := slices.Concat(f.objects())
 			if tc.liveRecord {
 				live = append(live, current)
 			}
@@ -2774,9 +2632,9 @@ func TestCheckpointAdoptionUsesTheLiveRecord(t *testing.T) {
 
 func TestCheckpointDeadlineRequeueAccountsForTimeSpentReading(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		f := newCheckpointFixture(pgGroup("a"), withReadyCheckpointSources)
-		r, _ := makePodGroupReconciler(t, f.objects()...)
-		r.NonCacheReadClient = interceptor.NewClient(r.NonCacheReadClient.(client.WithWatch), interceptor.Funcs{
+		f := newCheckpointFixture(checkpointRequest("a"), withReadyCheckpointSources)
+		store := checkpointStore(f.objects()...)
+		observedAPI := interceptor.NewClient(store, interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*corev1.Pod); ok {
 					time.Sleep(2 * time.Second)
@@ -2784,6 +2642,7 @@ func TestCheckpointDeadlineRequeueAccountsForTimeSpentReading(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			},
 		})
+		r, _ := checkpointReconcilerWithClients(store, observedAPI)
 
 		result := reconcileGroup(t, r)
 		deadline := f.group.CreationTimestamp.Add(time.Duration(f.group.Spec.DeadlineSeconds) * time.Second)

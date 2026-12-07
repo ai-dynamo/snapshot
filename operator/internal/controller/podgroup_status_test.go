@@ -24,7 +24,6 @@ func failedView(id string, rank int32, started bool, reason string) podGroupMemb
 }
 
 func TestPodGroupAttemptPassesRestoreReasons(t *testing.T) {
-	t.Log("group Attempt Passes Restore Reasons")
 	running := podGroupMemberView{id: "b", rank: 1, started: true, hasWork: true}
 	for _, tc := range []struct {
 		name    string
@@ -59,17 +58,15 @@ func TestPodGroupAttemptPassesRestoreReasons(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var conditions []metav1.Condition
 			newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, tc.members).
-				updateConditions(&conditions, pgNow())
+				updateConditions(&conditions, checkpointTestTime())
 
-			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
-			require.NotNil(t, failed)
+			failed := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			assert.Equal(t, tc.want, failed.Reason)
 		})
 	}
 }
 
 func TestPodGroupAttemptCancelsOnlyMembersWithoutWork(t *testing.T) {
-	t.Log("group Attempt Cancels Only Members Without Work")
 	cancelled := &podGroupCause{snapshotv1alpha1.PodGroupReasonCancelled, podGroupSnapshotKind.cancelledMemberMessage}
 	for _, tc := range []struct {
 		name                         string
@@ -97,7 +94,6 @@ func TestPodGroupAttemptCancelsOnlyMembersWithoutWork(t *testing.T) {
 }
 
 func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
-	t.Log("group Attempt Failure With Members Without Work")
 	cancelled := podGroupMemberView{
 		id: "a", failed: true, reason: snapshotv1alpha1.PodGroupReasonCancelled,
 		message: podGroupSnapshotKind.cancelledMemberMessage,
@@ -143,10 +139,9 @@ func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var conditions []metav1.Condition
 			newPodGroupAttempt(&podGroupSnapshotKind, 600, tc.admission, tc.deleting, tc.pastDeadline, tc.members).
-				updateConditions(&conditions, pgNow())
+				updateConditions(&conditions, checkpointTestTime())
 
-			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
-			require.NotNil(t, failed)
+			failed := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			assert.Equal(t, metav1.ConditionTrue, failed.Status)
 			assert.Equal(t, tc.want.reason, failed.Reason)
 			assert.Equal(t, tc.want.message, failed.Message)
@@ -155,16 +150,14 @@ func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
 }
 
 func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
-	t.Log("group Attempt Admitted Takes The Failure")
 	members := []podGroupMemberView{failedView("a", 0, false, "Own"), failedView("b", 1, false, "Own")}
 
 	t.Run("the failure it just decided", func(t *testing.T) {
 		var conditions []metav1.Condition
 		newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, members).
-			updateConditions(&conditions, pgNow())
+			updateConditions(&conditions, checkpointTestTime())
 
-		admitted := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
-		require.NotNil(t, admitted)
+		admitted := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, metav1.ConditionFalse, admitted.Status)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, admitted.Reason)
 		assert.Equal(t, `member "a" (rank 0) failed with Own: Own message`, admitted.Message)
@@ -174,11 +167,19 @@ func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 		conditions := []metav1.Condition{{Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue,
 			Reason: snapshotv1alpha1.PodGroupReasonDeadlineExceeded, Message: "the first cause"}}
 		newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, members).
-			updateConditions(&conditions, pgNow())
+			updateConditions(&conditions, checkpointTestTime())
 
 		require.Len(t, conditions, 2)
 		assert.Equal(t, "the first cause", conditions[0].Message)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, conditions[1].Reason)
 		assert.Equal(t, "the first cause", conditions[1].Message)
 	})
+}
+
+// requirePodGroupCondition returns the recorded condition or fails at the assertion site.
+func requirePodGroupCondition(t *testing.T, conditions []metav1.Condition, kind string) *metav1.Condition {
+	t.Helper()
+	condition := meta.FindStatusCondition(conditions, kind)
+	require.NotNil(t, condition, "condition %s", kind)
+	return condition
 }

@@ -44,6 +44,10 @@ func makeRestoreCreator(objs ...client.Object) (*PodGroupRestoreCreator, *record
 				return c.Create(ctx, obj, opts...)
 			},
 		}).Build()
+	return restoreCreatorWithClient(c)
+}
+
+func restoreCreatorWithClient(c client.Client) (*PodGroupRestoreCreator, *record.FakeRecorder) {
 	recorder := record.NewFakeRecorder(10)
 	return &PodGroupRestoreCreator{
 		Client: c, Recorder: recorder,
@@ -75,10 +79,9 @@ func restoreAttempts(t *testing.T, r *PodGroupRestoreCreator) []snapshotv1alpha1
 
 // TestPodGroupRestoreCreatorFirstPod checks the attempt from either arrival order.
 func TestPodGroupRestoreCreatorFirstPod(t *testing.T) {
-	t.Log("First Pod")
 	for _, first := range []string{"a", "b"} {
 		t.Run(first, func(t *testing.T) {
-			snapshot, a, b := pgGroup("a", "b"), declaredRestorePod("a"), declaredRestorePod("b")
+			snapshot, a, b := checkpointRequest("a", "b"), declaredRestorePod("a"), declaredRestorePod("b")
 			b.Annotations[podcontract.RestoreGroupLabelsAnnotation] = "app, replica"
 			firstPod, laterPod := a, b
 			if first == "b" {
@@ -118,9 +121,8 @@ func TestPodGroupRestoreCreatorFirstPod(t *testing.T) {
 // TestPodGroupRestoreCreatorExistingAttemptUsesCache checks convergence
 // when the cache already contains the attempt.
 func TestPodGroupRestoreCreatorExistingAttemptUsesCache(t *testing.T) {
-	t.Log("Existing Attempt Uses Cache")
 	pod := declaredRestorePod("a")
-	r, recorder := makeRestoreCreator(pgGroup("a"), pod)
+	r, recorder := makeRestoreCreator(checkpointRequest("a"), pod)
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)}
 	_, err := r.Reconcile(t.Context(), req)
 	require.NoError(t, err)
@@ -136,21 +138,21 @@ func TestPodGroupRestoreCreatorExistingAttemptUsesCache(t *testing.T) {
 
 // TestPodGroupRestoreCreatorConcurrent checks that concurrent creates share one name.
 func TestPodGroupRestoreCreatorConcurrent(t *testing.T) {
-	t.Log("Concurrent")
 	a, b := declaredRestorePod("a"), declaredRestorePod("b")
-	r, recorder := makeRestoreCreator(pgGroup("a", "b"), a, b)
+	store, _ := makeRestoreCreator(checkpointRequest("a", "b"), a, b)
 
 	var workers sync.WaitGroup
 	errs := make(chan error, 2)
 	creating := make(chan struct{}, 2)
 	ready := make(chan struct{})
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	cache := interceptor.NewClient(store.Client.(client.WithWatch), interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			creating <- struct{}{}
 			<-ready
 			return c.Create(ctx, obj, opts...)
 		},
 	})
+	r, recorder := restoreCreatorWithClient(cache)
 	for _, pod := range []*corev1.Pod{a, b} {
 		workers.Go(func() {
 			_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
@@ -181,7 +183,6 @@ func TestPodGroupRestoreCreatorConcurrent(t *testing.T) {
 // TestPodGroupRestoreCreatorSkips checks that invalid or terminating Pods
 // are ignored.
 func TestPodGroupRestoreCreatorSkips(t *testing.T) {
-	t.Log("Skips")
 	for _, tc := range []struct {
 		name   string
 		change func(*corev1.Pod, *snapshotv1alpha1.PodGroupSnapshot) []client.Object
@@ -198,7 +199,7 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod, snapshot := declaredRestorePod("a"), pgGroup("a")
+			pod, snapshot := declaredRestorePod("a"), checkpointRequest("a")
 			r, recorder := makeRestoreCreator(tc.change(pod, snapshot)...)
 
 			result, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pod)})
@@ -213,8 +214,7 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 // TestPodGroupRestoreCreatorReportsUnavailableSnapshot checks the pending
 // diagnostic when the cached snapshot is absent or deleting.
 func TestPodGroupRestoreCreatorReportsUnavailableSnapshot(t *testing.T) {
-	t.Log("Reports Unavailable Snapshot")
-	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
+	pod, snapshot := declaredRestorePod("a"), checkpointRequest("a")
 	deleting := snapshot.DeepCopy()
 	now := metav1.Now()
 	deleting.DeletionTimestamp = &now
@@ -250,14 +250,14 @@ func TestPodGroupRestoreCreatorReportsUnavailableSnapshot(t *testing.T) {
 // TestPodGroupRestoreCreatorSkipsClaimedPod keeps a Pod claimed for an older
 // snapshot incarnation from creating an attempt, even when cleanup wakes it.
 func TestPodGroupRestoreCreatorSkipsClaimedPod(t *testing.T) {
-	pod, snapshot := declaredRestorePod("a"), pgGroup("a")
+	pod, snapshot := declaredRestorePod("a"), checkpointRequest("a")
 	snapshot.UID = "replacement-uid"
 	const previousUID = "previous-attempt"
 	pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = previousUID
 	r, recorder := makeRestoreCreator(snapshot, pod)
 	declaration, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
 	require.NoError(t, err)
-	oldSnapshot := pgGroup("a")
+	oldSnapshot := checkpointRequest("a")
 	previous := r.newRestore(oldSnapshot, declaration)
 	previous.UID, previous.Finalizers = previousUID, nil
 
@@ -280,7 +280,6 @@ func TestPodGroupRestoreCreatorSkipsClaimedPod(t *testing.T) {
 
 // TestPodGroupRestoreCreatorCollision checks both parts of the attempt's identity.
 func TestPodGroupRestoreCreatorCollision(t *testing.T) {
-	t.Log("Collision")
 	for _, tc := range []struct {
 		name   string
 		change func(*snapshotv1alpha1.PodGroupRestore)
@@ -289,7 +288,7 @@ func TestPodGroupRestoreCreatorCollision(t *testing.T) {
 		{"group key", func(r *snapshotv1alpha1.PodGroupRestore) { r.Spec.Selector.MatchLabels["replica"] = "other" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pod, snapshot := declaredRestorePod("a"), pgGroup("a")
+			pod, snapshot := declaredRestorePod("a"), checkpointRequest("a")
 			r, recorder := makeRestoreCreator(pod, snapshot)
 			declaration, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
 			require.NoError(t, err)
@@ -309,7 +308,6 @@ func TestPodGroupRestoreCreatorCollision(t *testing.T) {
 // TestPodGroupRestoreCreatorWakeups checks that snapshot creation and attempt
 // deletion wake waiting Pods in the snapshot's namespace.
 func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
-	t.Log("Wakeups")
 	pod, other, elsewhere := declaredRestorePod("a"), declaredRestorePod("b"), declaredRestorePod("c")
 	pod.Annotations[podcontract.RestoreFromGroupAnnotation] = " group "
 	pod.UID = "previous-pod"
@@ -323,7 +321,7 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 	assert.Empty(t, restoreAttempts(t, r))
 	assert.Len(t, drainEvents(recorder), 1)
 
-	snapshot := pgGroup("a")
+	snapshot := checkpointRequest("a")
 	require.NoError(t, r.Create(ctx, snapshot))
 	assert.Equal(t, []reconcile.Request{req}, r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(snapshot)))
 	_, err = r.Reconcile(ctx, req)
@@ -371,7 +369,6 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 
 // TestGroupRestorePodPredicate checks that status churn does not wake creation.
 func TestGroupRestorePodPredicate(t *testing.T) {
-	t.Log("Group Restore Pod Predicate")
 	pod := declaredRestorePod("a")
 	predicate := groupRestorePodPredicate()
 	assert.True(t, predicate.Create(event.CreateEvent{Object: pod}))

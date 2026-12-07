@@ -135,7 +135,7 @@ func TestTrimRestorePodPreservesValidation(t *testing.T) {
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			t.Log("Set up a restore pod and validate the full object")
-			pod := restoreRegistrationPod(t, "a")
+			pod := restoreTargetPod(t, "a")
 			mapping := podcontract.ContainerMapping{Source: "main", Destination: "main"}
 			if row.breakContract != nil {
 				row.breakContract(pod)

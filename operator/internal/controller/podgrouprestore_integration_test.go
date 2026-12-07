@@ -27,7 +27,6 @@ import (
 // TestRestoreClaimConflictsWithKubeletStatus checks the conditional Pod patch
 // on the API server, including retrying from a fresh Pod.
 func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
-	t.Log("Restore Claim Conflicts With Kubelet Status")
 	cl := startPodGroupEnvtest(t)
 	ctx := t.Context()
 	fixture := newRestoreFixture(t, []string{"a"})
@@ -35,7 +34,7 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 	restore.Namespace = "default"
 	restore.UID = ""
 	require.NoError(t, cl.Create(ctx, restore))
-	pod := restoreRegistrationPod(t, "a")
+	pod := restoreTargetPod(t, "a")
 	pod.Namespace = restore.Namespace
 	pod.UID = ""
 	require.NoError(t, cl.Create(ctx, pod))
@@ -74,7 +73,6 @@ func TestRestoreClaimConflictsWithKubeletStatus(t *testing.T) {
 
 // TestRestoreRegistrationCapMatchesCRD ties the registration budget to the installed schema.
 func TestRestoreRegistrationCapMatchesCRD(t *testing.T) {
-	t.Log("Read the installed PodGroupRestore CRD and its registered Pod limit")
 	cl := startPodGroupEnvtest(t)
 	crd := &unstructured.Unstructured{}
 	crd.SetAPIVersion("apiextensions.k8s.io/v1")
@@ -96,13 +94,12 @@ func TestRestoreRegistrationCapMatchesCRD(t *testing.T) {
 // TestRestoreFormationStatusWritesTogether checks that the formation status
 // patch meets the API server's write-once rules.
 func TestRestoreFormationStatusWritesTogether(t *testing.T) {
-	t.Log("Restore Formation Status Writes Together")
 	cl := startPodGroupEnvtest(t)
 	ctx := t.Context()
 	fixture := newRestoreFixture(t, []string{"b", "a"}, withRunningRestorePods)
 	restore := fixture.attempt
 	objects := fixture.objects()
-	cached, _ := registrationReconciler(objects...)
+	cached, _ := restoreReconciler(objects...)
 	snapshot, err := resolveRestoreSnapshot(ctx, cached.Client, restore)
 	require.NoError(t, err)
 	candidates, err := listRestoreCandidates(ctx, cached.Client, restore,
@@ -180,7 +177,6 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 // TestRestoreCleanupConflictsWithNewRecord checks that the API server refuses
 // cleanup based on a version that predates a Pod registration.
 func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
-	t.Log("Restore Cleanup Conflicts With New Record")
 	cl := startPodGroupEnvtest(t)
 	ctx := t.Context()
 	fixture := newRestoreFixture(t, []string{"a"})
@@ -190,7 +186,7 @@ func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, restore))
 	stale := restore.DeepCopy()
 
-	pod := restoreRegistrationPod(t, "a")
+	pod := restoreTargetPod(t, "a")
 	pod.Namespace = restore.Namespace
 	pod.UID = ""
 	require.NoError(t, cl.Create(ctx, pod))
@@ -214,7 +210,7 @@ func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
 // against an intervening update on the API server.
 func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
 	cl := startPodGroupEnvtest(t)
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	fixture := newRestoreFixture(t, []string{"a"})
 	restore := fixture.attempt
 	finalizing := group.DeepCopy()
@@ -234,10 +230,10 @@ func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
 			return snapshots.recordStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupSnapshot),
 				snapshotv1alpha1.PodGroupSnapshotStatus{TotalMembers: 1})
 		}},
-		{name: "content status", obj: pgGroupContent(group), edit: func(t *testing.T, obj client.Object) error {
+		{name: "content status", obj: checkpointRecord(group), edit: func(t *testing.T, obj client.Object) error {
 			return snapshots.recordContentStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupSnapshotContent),
 				snapshotv1alpha1.PodGroupSnapshotContentStatus{Conditions: []metav1.Condition{
-					pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed"),
+					groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed"),
 				}})
 		}},
 		{name: "restore status", obj: restore, edit: func(t *testing.T, obj client.Object) error {

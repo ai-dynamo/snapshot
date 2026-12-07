@@ -20,27 +20,27 @@ import (
 
 // TestSnapshotDependencyWatches checks source, record, member-name and agent events.
 func TestSnapshotDependencyWatches(t *testing.T) {
-	group := pgGroup("a")
+	group := checkpointRequest("a")
 	group.Name = "group.with.dots"
 	group.Status.Conditions = []metav1.Condition{{
 		Type: snapshotv1alpha1.PodGroupConditionAdmitted, Status: metav1.ConditionFalse,
 		Reason: snapshotv1alpha1.PodGroupReasonAgentNotReady,
 	}}
-	other := pgGroup("b")
+	other := checkpointRequest("b")
 	other.UID = "other-uid"
-	r, _ := makePodGroupReconciler(t, group, other)
+	r, _ := checkpointReconciler(t, group, other)
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(group)}}
 
 	t.Log("Map each snapshot dependency to the waiting request")
-	assert.Equal(t, want, r.groupContentToPodGroupSnapshot(t.Context(), pgGroupContent(group)))
-	assert.Equal(t, want, r.sourcePodToPodGroupSnapshots(t.Context(), pgSourcePod("a", "")))
-	assert.Equal(t, want, memberToPodGroupSnapshot(t.Context(), pgMemberSnapshot(group, 0)))
+	assert.Equal(t, want, r.groupContentToPodGroupSnapshot(t.Context(), checkpointRecord(group)))
+	assert.Equal(t, want, r.sourcePodToPodGroupSnapshots(t.Context(), checkpointSourcePod("a", "")))
+	assert.Equal(t, want, memberToPodGroupSnapshot(t.Context(), checkpointChild(group, 0)))
 	assert.Equal(t, want, podGroupsWaitingForAgents(t.Context(), r.Client, &snapshotv1alpha1.PodGroupSnapshotList{}))
 
 	t.Log("Ignore agent churn that does not change admission")
 	events := podGroupAgentEvents(r.AgentNamespace, r.AgentSelector)
-	agent := pgAgent("node-a", false, ptr.To("v1"))
-	ready := pgAgent("node-a", true, ptr.To("v1"))
+	agent := testNodeAgent("node-a", false, ptr.To("v1"))
+	ready := testNodeAgent("node-a", true, ptr.To("v1"))
 	assert.False(t, events.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: agent.DeepCopy()}))
 	assert.True(t, events.Update(event.UpdateEvent{ObjectOld: agent, ObjectNew: ready}))
 	assert.False(t, events.Create(event.CreateEvent{Object: &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: agent.Namespace}}}))
@@ -61,8 +61,8 @@ func TestRestoreDependencyWatches(t *testing.T) {
 	other := attempt.DeepCopy()
 	other.Name, other.UID, other.Spec.SnapshotRef.UID = "other-restore", "other-uid", "another-snapshot"
 	other.Status.Conditions = nil
-	pod := restoreRegistrationPod(t, "a")
-	r, _ := registrationReconciler(append(fixture.objects(), attempt, other, pod)...)
+	pod := restoreTargetPod(t, "a")
+	r, _ := restoreReconciler(append(fixture.objects(), attempt, other, pod)...)
 	want := []reconcile.Request{{NamespacedName: client.ObjectKeyFromObject(attempt)}}
 
 	t.Log("Select only the attempt waiting for this snapshot and the agents")

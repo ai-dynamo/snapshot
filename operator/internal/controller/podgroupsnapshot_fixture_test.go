@@ -38,11 +38,11 @@ func newCheckpointFixture(group *snapshotv1alpha1.PodGroupSnapshot, options ...c
 
 func withCheckpointBinding(f *checkpointFixture) {
 	group := f.group
-	record := pgGroupContent(group)
+	record := checkpointRecord(group)
 	group.Status.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 	for rank, member := range group.Spec.Members {
 		if rank == len(group.Status.Members) {
-			group.Status.Members = append(group.Status.Members, pgPinned(member.ID, int32(rank), snapshotv1alpha1.CheckpointPhasePending))
+			group.Status.Members = append(group.Status.Members, checkpointMemberStatus(member.ID, int32(rank), snapshotv1alpha1.CheckpointPhasePending))
 		}
 		group.Status.Members[rank].SourcePod = &snapshotv1alpha1.PodGroupMemberSourcePod{
 			ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: member.Source.PodRef.Name, UID: types.UID("pod-uid-" + member.ID)},
@@ -53,14 +53,17 @@ func withCheckpointBinding(f *checkpointFixture) {
 }
 
 func withReadyCheckpointSources(f *checkpointFixture) {
-	f.agent = pgAgent("node-1", true, ptr.To("v1"))
+	f.agent = testNodeAgent("node-1", true, ptr.To("v1"))
 	for _, member := range f.group.Spec.Members {
-		f.sources = append(f.sources, pgSourcePod(member.ID, "node-1"))
+		f.sources = append(f.sources, checkpointSourcePod(member.ID, "node-1"))
 	}
 }
 
 func (f checkpointFixture) objects() []client.Object {
-	objects := []client.Object{f.group}
+	var objects []client.Object
+	if f.group != nil {
+		objects = append(objects, f.group)
+	}
 	if f.content != nil {
 		objects = append(objects, f.content)
 	}
@@ -83,11 +86,11 @@ func (f checkpointMemberFixture) objects() []client.Object {
 }
 
 // newCheckpointMemberFixture returns the PodSnapshot of the member at rank, as the
-// controller builds it and pinned as pgPinned pins it, and the content bound to
+// controller builds it and pinned as checkpointMemberStatus pins it, and the content bound to
 // it, with the given conditions. Each call returns new objects.
 func newCheckpointMemberFixture(group *snapshotv1alpha1.PodGroupSnapshot, rank int, snapConditions, contentConditions []metav1.Condition) checkpointMemberFixture {
 	id := group.Spec.Members[rank].ID
-	snap := pgMemberSnapshot(group, rank)
+	snap := checkpointChild(group, rank)
 	snap.UID = types.UID("snap-uid-" + id)
 	snap.Status = snapshotv1alpha1.PodSnapshotStatus{
 		BoundPodSnapshotContentName: ptr.To("content-" + id),
@@ -110,10 +113,12 @@ func newCheckpointMemberFixture(group *snapshotv1alpha1.PodGroupSnapshot, rank i
 // visible to both readers.
 func checkpointReconcilerWithAPIServer(t *testing.T, cached, live []client.Object) (*PodGroupSnapshotReconciler, *record.FakeRecorder) {
 	t.Helper()
-	r, recorder := makePodGroupReconciler(t, cached...)
-	api, _ := makePodGroupReconciler(t, live...)
-	r.NonCacheReadClient = api.Client
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+	return checkpointReconcilerWithClients(checkpointClients(cached, live))
+}
+
+func checkpointClients(cached, live []client.Object) (client.WithWatch, client.WithWatch) {
+	api := checkpointStore(live...)
+	cache := interceptor.NewClient(checkpointStore(cached...), interceptor.Funcs{
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			if record, ok := obj.(*snapshotv1alpha1.PodGroupSnapshotContent); ok {
 				if err := api.Create(ctx, record.DeepCopy(), opts...); err != nil {
@@ -136,5 +141,5 @@ func checkpointReconcilerWithAPIServer(t *testing.T, cached, live []client.Objec
 			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
 		},
 	})
-	return r, recorder
+	return cache, api
 }
