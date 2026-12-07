@@ -128,8 +128,6 @@ def test_state_verification_failure_stops_lifecycle(monkeypatch):
 
 @pytest.mark.parametrize("changed", ["job", "snapshot", "content"])
 def test_reuse_rejects_recreated_resources(monkeypatch, changed):
-    import test_deployment_reuse as reuse
-
     job = dict(
         metadata=dict(name="job", uid="job"),
         spec={},
@@ -156,33 +154,33 @@ def test_reuse_rejects_recreated_resources(monkeypatch, changed):
     objects = {
         obj["metadata"]["name"]: copy.deepcopy(obj) for obj in (job, snapshot, content)
     }
-    monkeypatch.setattr(reuse.snap, "create_snapshotjob", lambda *args, **kwargs: job)
+    monkeypatch.setattr(deploy.snap, "create_snapshotjob", lambda *args, **kwargs: job)
 
     def completed(*args, **kwargs):
         assert kwargs["condition_type"] == "Completed"
         return job
 
-    monkeypatch.setattr(reuse.snap, "wait_for_condition", completed)
+    monkeypatch.setattr(deploy.snap, "wait_for_condition", completed)
     monkeypatch.setattr(
-        reuse.snap,
+        deploy.snap,
         "wait_for_snapshot_ready",
         lambda *args, **kwargs: (snapshot, content),
     )
-    monkeypatch.setattr(reuse.snap, "wait_for_pod_deleted", lambda *args: None)
+    monkeypatch.setattr(deploy.snap, "wait_for_pod_deleted", lambda *args: None)
     monkeypatch.setattr(
-        reuse.snap,
+        deploy.snap,
         "checkpoint_artifact_listing",
         lambda *args: "./inventory.img\n./manifest.yaml",
     )
     monkeypatch.setattr(
-        reuse.snap,
+        deploy.snap,
         "get_custom_object",
         lambda api, namespace, name, plural: objects[name],
     )
-    monkeypatch.setattr(reuse.client, "CustomObjectsApi", lambda: None)
+    monkeypatch.setattr(deploy.client, "CustomObjectsApi", lambda: None)
     monkeypatch.setenv("SNAPSHOT_E2E_STORAGE", "pvc")
     owned = {}
-    name, node, verify = reuse.completed_snapshot(
+    name, node, verify = deploy.completed_snapshot(
         NS(namespace="ns"), NS(snapshotjob_name="job"), {}, owned
     )
     assert (name, node, owned["snapshotjob"]) == ("snapshot", "node", True)

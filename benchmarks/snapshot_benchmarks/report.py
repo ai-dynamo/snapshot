@@ -14,8 +14,9 @@ from __future__ import annotations
 import json
 from statistics import mean, stdev
 
-from snapshot_benchmarks import first_response
 from typing import Any
+
+from snapshot_benchmarks import first_response_analysis
 
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 
@@ -391,46 +392,57 @@ def _render_legacy(results: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _first_response_group_key(result):
+    """Group repeated runs by model, runtime and comparison controls."""
+    controls = dict(result.get("first_response_controls") or {})
+    inventory = controls.get("model_inventory") or {}
+    controls["model_inventory"] = {
+        key: inventory.get(key)
+        for key in ("files", "resolved_model_path", "requested_revision")
+    }
+    model = result.get("model") or {}
+    environment = result.get("environment") or {}
+    # Measured checkpoint byte counts can vary without changing controls.
+    return json.dumps(
+        [
+            result.get("engine"),
+            {
+                key: model.get(key)
+                for key in ("label", "hf_id_or_path", "tp", "ep", "engine_args")
+            },
+            controls,
+            {
+                key: environment.get(key)
+                for key in ("storage_class", "storage_provisioner", "k8s_version")
+            },
+        ],
+        sort_keys=True,
+    )
+
+
+def _first_response_row(group):
+    summary = first_response_analysis.summarize_group(group)
+    cold, restore = summary["cold"], summary["restore"]
+    return [
+        group[0]["model"]["label"],
+        len(group),
+        f"{cold['measured']}/{cold['passed']}/{cold['samples']}",
+        _fmt(cold["median_seconds"]),
+        f"{restore['measured']}/{restore['passed']}/{restore['samples']}",
+        _fmt(restore["median_seconds"]),
+        _fmt(summary["ratio"]),
+        "; ".join(summary["errors"]) if summary["errors"] else "matched controls",
+    ]
+
+
 def _render_first_responses(results):
     groups = {}
     for result in results:
-        if not result.get("first_responses") and not result.get("first_response_controls"):
-            continue
-        controls = dict(result.get("first_response_controls") or {})
-        inventory = controls.get("model_inventory") or {}
-        controls["model_inventory"] = {k: inventory.get(k) for k in (
-            "files", "resolved_model_path", "requested_revision",
-        )}
-        key = json.dumps([result.get("engine"), {k: (result.get("model") or {}).get(k) for k in (
-            "label", "hf_id_or_path", "tp", "ep", "engine_args",
-        )}, controls, {k: (result.get("environment") or {}).get(k) for k in (
-            "storage_class", "storage_provisioner", "k8s_version",
-        )}], sort_keys=True)
-        # Keep cache policy and model revision in the grouping key. Measured
-        # checkpoint byte counts can vary without changing these controls.
-        groups.setdefault(key, []).append(result)
+        if result.get("first_responses") or result.get("first_response_controls"):
+            groups.setdefault(_first_response_group_key(result), []).append(result)
     if not groups:
         return ""
-    rows = []
-    for group in groups.values():
-        samples = [sample for result in group for sample in result.get("first_responses", [])]
-        errors = sorted({error for result in group for error in first_response.comparison_errors(result)})
-        # A group also rejects image/GPU differences between repeated runs.
-        for field in ("image_id", "gpu", "driver", "image_cache_hit", "gpu_count", "node"):
-            if len({sample.get(field) for sample in samples}) > 1:
-                errors.append(f"mismatched {field} across runs")
-        summaries = [first_response.summarize([s for s in samples if s["role"] == role])
-                     for role in ("cold", "restore")]
-        cold, restore = summaries
-        ratio = cold["median_seconds"] / restore["median_seconds"] if (
-            not errors and cold["median_seconds"] is not None and restore["median_seconds"]
-        ) else None
-        rows.append([
-            group[0]["model"]["label"], len(group),
-            f"{cold['measured']}/{cold['passed']}/{cold['samples']}", _fmt(cold["median_seconds"]),
-            f"{restore['measured']}/{restore['passed']}/{restore['samples']}", _fmt(restore["median_seconds"]),
-            _fmt(ratio), "; ".join(errors) if errors else "matched controls",
-        ])
+    rows = [_first_response_row(group) for group in groups.values()]
     return (
         "\n## First Successful Inference Response\n\n"
         "Durations run from Pod creation to the first successful HTTP response observed "
