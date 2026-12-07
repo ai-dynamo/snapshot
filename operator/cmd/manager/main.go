@@ -126,12 +126,6 @@ func main() {
 	}
 
 	snapshotNamespace := os.Getenv("POD_NAMESPACE")
-	cacheOptions := operatorCacheOptions()
-	if snapshotNamespace != "" {
-		namespaced := map[string]cache.Config{snapshotNamespace: {}}
-		cacheOptions.ByObject[&corev1.Secret{}] = cache.ByObject{Namespaces: namespaced}
-		cacheOptions.ByObject[&corev1.ConfigMap{}] = cache.ByObject{Namespaces: namespaced}
-	}
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                        scheme,
@@ -139,7 +133,7 @@ func main() {
 		LeaderElection:                true,
 		LeaderElectionID:              "snapshot-operator.nvidia.com",
 		LeaderElectionReleaseOnCancel: true,
-		Cache:                         cacheOptions,
+		Cache:                         managerCacheOptions(snapshotNamespace),
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
@@ -191,30 +185,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	if snapshotNamespace == "" {
-		ctrl.Log.Info("SnapshotStore controller is disabled: POD_NAMESPACE is not set")
-	} else {
-		clusterID, err := kubeSystemUID(context.Background(), mgr.GetAPIReader())
-		if err != nil {
-			ctrl.Log.Error(err, "unable to identify the cluster")
-			os.Exit(1)
-		}
-		snapshotStoreReconciler := &controller.SnapshotStoreReconciler{
-			Client:           mgr.GetClient(),
-			APIReader:        mgr.GetAPIReader(),
-			Recorder:         mgr.GetEventRecorderFor("snapshotstore-controller"),
-			Prober:           storageprobe.Default{},
-			Namespace:        snapshotNamespace,
-			ClusterID:        clusterID,
-			DefaultStoreName: *defaultSnapshotStore,
-			BindingEnabled:   *bindNewContents,
-			MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath),
-		}
-		if err := snapshotStoreReconciler.SetupWithManager(mgr); err != nil {
-			ctrl.Log.Error(err, "unable to set up SnapshotStore controller")
-			os.Exit(1)
-		}
-	}
+	mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
+		Prober:           storageprobe.Default{},
+		Namespace:        snapshotNamespace,
+		DefaultStoreName: *defaultSnapshotStore,
+		BindingEnabled:   *bindNewContents,
+		MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath),
+	})
 
 	maintenanceQueue, err := maintenance.NewQueue(
 		context.Background(),
