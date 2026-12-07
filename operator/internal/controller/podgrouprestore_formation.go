@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/netip"
 	"slices"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -41,20 +42,12 @@ func (r *PodGroupRestoreReconciler) observeFormation(
 	if err != nil || pods.incompleteErr != nil || restore.Status.FormedTime != nil {
 		return out, err
 	}
-	out.blocker = registrationBlocker(pods)
-	if pods.limitReached {
-		limit := fmt.Sprintf("the attempt can record at most %d Pods", maxRestorePods)
-		if out.blocker == nil {
-			out.blocker = &podGroupCause{snapshotv1alpha1.PodGroupReasonMembersMissing, limit}
-		} else {
-			out.blocker = &podGroupCause{out.blocker.reason, limit + ". " + out.blocker.message}
-		}
-	}
-	if out.blocker != nil || formationExpired(restore, time.Now()) {
+	members, blocker := resolveFormationMembers(pods)
+	out.blocker = blocker
+	if blocker != nil || formationExpired(restore, time.Now()) {
 		return out, nil
 	}
 
-	members := formationMembers(pods)
 	nodes := make(map[string]struct{}, len(members))
 	for _, member := range members {
 		node := member.pod.Spec.NodeName
@@ -80,7 +73,7 @@ func (r *PodGroupRestoreReconciler) observeFormation(
 		return out, nil
 	}
 	for _, member := range members {
-		if blocker := restoreDestinationBlocker(member); blocker != nil {
+		if _, blocker := restoreDestination(member); blocker != nil {
 			out.blocker = blocker
 			return out, nil
 		}
@@ -89,34 +82,94 @@ func (r *PodGroupRestoreReconciler) observeFormation(
 	return out, nil
 }
 
-// formationMembers orders the unique, claimed Pods by the capture's rank.
-func formationMembers(observed restorePodsObservation) []restorePodObservation {
-	byID := make(map[string]restorePodObservation, len(observed.source.content.Spec.Members))
-	for _, pod := range observed.pods {
-		if pod.candidate && pod.entry.Claimed {
-			byID[pod.entry.MemberID] = pod
-		}
+// resolveFormationMembers returns claimed, validated Pods in the content's
+// member order, or the first prerequisite that keeps the group from forming.
+func resolveFormationMembers(observed restorePodsObservation) ([]restorePodObservation, *podGroupCause) {
+	members, blocker := claimedFormationMembers(observed)
+	if !observed.limitReached {
+		return members, blocker
 	}
-	members := make([]restorePodObservation, 0, len(byID))
-	for _, member := range observed.source.content.Spec.Members {
-		members = append(members, byID[member.ID])
+	limit := fmt.Sprintf("the attempt can record at most %d Pods", maxRestorePods)
+	if blocker == nil {
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonMembersMissing, limit}
 	}
-	return members
+	return nil, &podGroupCause{blocker.reason, limit + ". " + blocker.message}
 }
 
-// restoreDestinationBlocker checks the primary Pod IP and the destination's
-// runtime state. Its readiness probe can still be waiting for the restore.
-func restoreDestinationBlocker(member restorePodObservation) *podGroupCause {
+// claimedFormationMembers checks the source, membership and Pod contract.
+func claimedFormationMembers(observed restorePodsObservation) ([]restorePodObservation, *podGroupCause) {
+	source := observed.source
+	if source.snapshot == nil || source.content == nil ||
+		!meta.IsStatusConditionTrue(source.snapshot.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) {
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonSnapshotNotReady, "waiting for the PodGroupSnapshot and its bound content"}
+	}
+	var unavailable, unknown, duplicate, invalid *podGroupCause
+	firstPodByID := make(map[string]string)
+	joined := make(map[string]restorePodObservation)
+	for _, pod := range observed.pods {
+		if !pod.candidate {
+			continue
+		}
+		member := pod.entry.MemberID
+		if !source.hasMember(member) && unknown == nil {
+			unknown = &podGroupCause{snapshotv1alpha1.PodGroupReasonMemberNotCaptured,
+				fmt.Sprintf("Pod %q names member %q, which was not checkpointed", pod.entry.Name, member)}
+		}
+		if first, exists := firstPodByID[member]; exists && duplicate == nil {
+			duplicate = &podGroupCause{snapshotv1alpha1.PodGroupReasonDuplicateMember,
+				fmt.Sprintf("Pods %q and %q both name member %q", first, pod.entry.Name, member)}
+		}
+		firstPodByID[member] = pod.entry.Name
+		if pod.blocker != nil {
+			switch {
+			case pod.blocker.reason == snapshotv1alpha1.PodGroupReasonSnapshotNotReady:
+				if unavailable == nil {
+					unavailable = pod.blocker
+				}
+			case invalid == nil:
+				invalid = pod.blocker
+			}
+		}
+		if pod.pod != nil && pod.entry.Claimed && len(pod.entry.ContainerMappings) == 1 {
+			joined[member] = pod
+		}
+	}
+	for _, blocker := range []*podGroupCause{unavailable, unknown, duplicate, invalid} {
+		if blocker != nil {
+			return nil, blocker
+		}
+	}
+
+	var missing []string
+	members := make([]restorePodObservation, 0, len(source.content.Spec.Members))
+	for _, member := range source.content.Spec.Members {
+		pod, ok := joined[member.ID]
+		if !ok {
+			missing = append(missing, member.ID)
+			continue
+		}
+		members = append(members, pod)
+	}
+	if len(missing) > 0 {
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for members to join: " + strings.Join(missing, ", ")}
+	}
+	return members, nil
+}
+
+// restoreDestination checks the primary Pod IP and returns the running
+// destination. Its startup probe can still be waiting for the restore.
+func restoreDestination(member restorePodObservation) (*corev1.ContainerStatus, *podGroupCause) {
 	if addr, err := netip.ParseAddr(member.pod.Status.PodIP); err != nil || !addr.Is4() {
-		return &podGroupCause{snapshotv1alpha1.PodGroupReasonDestinationNotRunning,
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonDestinationNotRunning,
 			fmt.Sprintf("Pod %q for member %q needs an IPv4 primary Pod IP", member.entry.Name, member.entry.MemberID)}
 	}
 	destination := member.entry.ContainerMappings[0].Destination
-	if container := podContainerStatus(member.pod, destination); container == nil || container.State.Running == nil {
-		return &podGroupCause{snapshotv1alpha1.PodGroupReasonDestinationNotRunning,
+	container := podContainerStatus(member.pod, destination)
+	if container == nil || container.State.Running == nil {
+		return nil, &podGroupCause{snapshotv1alpha1.PodGroupReasonDestinationNotRunning,
 			fmt.Sprintf("destination container %q in Pod %q for member %q is not running", destination, member.entry.Name, member.entry.MemberID)}
 	}
-	return nil
+	return container, nil
 }
 
 // podContainerStatus returns the observed status of the named container.

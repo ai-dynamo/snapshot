@@ -23,6 +23,7 @@ import (
 // admission decision for an attempt whose members are not pinned yet.
 type podGroupRestoreObservation struct {
 	members   []podGroupRestoreMemberObservation
+	pins      []restoreRuntimePin
 	admission podGroupAdmission
 	deadline  time.Time
 }
@@ -138,7 +139,7 @@ func observeRestoreMembers(
 			pod.Status.Phase == corev1.PodFailed || pod.Status.Phase == corev1.PodSucceeded)
 	}
 	if canPin {
-		out.admission = restorePinAdmission(restore, out.members)
+		out.admission, out.pins = restorePinAdmission(restore, out.members)
 	}
 	return out, nil
 }
@@ -164,41 +165,55 @@ func restoreSourceRefusal(
 	return podGroupAdmission{}, nil
 }
 
+// restoreRuntimePin holds the runtime values checked before the first pin.
+type restoreRuntimePin struct {
+	nodeName, podIP string
+	container       snapshotv1alpha1.PodGroupRestoreContainerStatus
+}
+
 // restorePinAdmission checks every bound Pod before approving any pin.
 // A confirmed loss before pinning prevents the fixed group from starting.
-func restorePinAdmission(restore *snapshotv1alpha1.PodGroupRestore, observed []podGroupRestoreMemberObservation) podGroupAdmission {
-	allReady := true
+func restorePinAdmission(
+	restore *snapshotv1alpha1.PodGroupRestore, observed []podGroupRestoreMemberObservation,
+) (podGroupAdmission, []restoreRuntimePin) {
+	pins := make([]restoreRuntimePin, 0, len(observed))
 	for i, member := range restore.Status.Members {
 		pod := observed[i]
 		if pod.podDeleted {
 			return podGroupAdmission{podGroupAdmissionRefused, snapshotv1alpha1.PodGroupReasonTargetPodDeleted,
-				fmt.Sprintf("Pod %q for member %q was lost before it could be pinned", member.Pod.Name, member.ID)}
+				fmt.Sprintf("Pod %q for member %q was lost before it could be pinned", member.Pod.Name, member.ID)}, nil
 		}
-		allReady = allReady && restorePodCanPin(restore, member, pod.pod)
+		if pin, ok := observeRuntimePin(restore, member, pod.pod); ok {
+			pins = append(pins, pin)
+		}
 	}
-	if allReady && len(observed) != 0 {
-		return podGroupAdmission{state: podGroupAdmissionPassed}
+	if len(pins) == len(observed) && len(pins) != 0 {
+		return podGroupAdmission{state: podGroupAdmissionPassed}, pins
 	}
-	return podGroupAdmission{}
+	return podGroupAdmission{}, nil
 }
 
-// restorePodCanPin checks the live claim and the runtime values needed by a
-// pin. A container can restart between formation and this observation.
-func restorePodCanPin(
+// observeRuntimePin checks the claim and the values needed by a pin. A
+// container can restart between formation and this observation.
+func observeRuntimePin(
 	restore *snapshotv1alpha1.PodGroupRestore, member snapshotv1alpha1.PodGroupRestoreMemberStatus, pod *corev1.Pod,
-) bool {
+) (restoreRuntimePin, bool) {
 	if pod == nil || pod.Spec.NodeName == "" || len(member.ContainerMappings) != 1 {
-		return false
+		return restoreRuntimePin{}, false
 	}
 	uid, claimed, err := podcontract.RestoreGroupClaimOf(pod.Annotations)
 	if err != nil || !claimed || uid != restore.UID {
-		return false
+		return restoreRuntimePin{}, false
 	}
 	entry := snapshotv1alpha1.PodGroupRestorePod{
 		Name: pod.Name, MemberID: member.ID, ContainerMappings: member.ContainerMappings,
 	}
-	if restoreDestinationBlocker(restorePodObservation{pod: pod, entry: entry}) != nil {
-		return false
+	container, blocker := restoreDestination(restorePodObservation{pod: pod, entry: entry})
+	if blocker != nil || container.ContainerID == "" {
+		return restoreRuntimePin{}, false
 	}
-	return podContainerStatus(pod, member.ContainerMappings[0].Destination).ContainerID != ""
+	return restoreRuntimePin{
+		nodeName: pod.Spec.NodeName, podIP: pod.Status.PodIP,
+		container: snapshotv1alpha1.PodGroupRestoreContainerStatus{Name: container.Name, ContainerID: container.ContainerID},
+	}, true
 }

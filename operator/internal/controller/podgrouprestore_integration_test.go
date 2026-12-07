@@ -114,13 +114,14 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.NotNil(t, restore.Status.ReleasedMembers)
 	assert.Zero(t, *restore.Status.ReleasedMembers)
 
-	pins := podGroupRestoreObservation{
-		admission: podGroupAdmission{state: podGroupAdmissionPassed},
-		deadline:  restore.Status.FormedTime.Add(time.Hour),
-	}
+	pins := podGroupRestoreObservation{deadline: restore.Status.FormedTime.Add(time.Hour)}
 	for _, member := range observed.members {
-		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: member.pod})
+		pod := member.pod.DeepCopy()
+		pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = string(restore.UID)
+		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: pod})
 	}
+	pins.admission, pins.pins = restorePinAdmission(restore, pins.members)
+	require.Equal(t, podGroupAdmissionPassed, pins.admission.state)
 	require.NoError(t, r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, time.Now())))
 	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(restore), restore))
 	require.Len(t, restore.Status.Members, 2)

@@ -87,6 +87,11 @@ func TestRestoreFormationBlockers(t *testing.T) {
 			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, p, _ *corev1.Pod) {
 				p.Annotations[podcontract.RestoreGroupUIDAnnotation] = "another-attempt"
 			}},
+		{"unclaimed before destination check", snapshotv1alpha1.PodGroupReasonMembersMissing, "waiting for members to join: b",
+			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, p, _ *corev1.Pod) {
+				delete(p.Annotations, podcontract.RestoreGroupUIDAnnotation)
+				p.Status.ContainerStatuses = nil
+			}},
 		{"unscheduled", snapshotv1alpha1.PodGroupReasonPodNotScheduled, "Pod \"restore-b\" for member \"b\"",
 			func(_ *snapshotv1alpha1.PodGroupRestore, _ *snapshotv1alpha1.PodGroupSnapshot, p, agent *corev1.Pod) {
 				p.Spec.NodeName = ""
