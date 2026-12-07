@@ -120,16 +120,25 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		desired = bindPodGroupSnapshotContent(desired, observed)
 		contentStatus = derivePodGroupSnapshotContentStatus(observed, desired, now)
 	}
-	if contentStatus != nil {
-		if err := r.recordContentStatus(ctx, observed.groupContent, *contentStatus); err != nil {
+	var nameConflict bool
+	if !apiequality.Semantic.DeepEqual(group.Status, desired) ||
+		(contentStatus != nil && !apiequality.Semantic.DeepEqual(observed.groupContent.Status, *contentStatus)) {
+		if contentStatus != nil {
+			if err := r.recordContentStatus(ctx, observed.groupContent, *contentStatus); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if err := r.recordStatus(ctx, group, desired); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if !deleting {
+		// The binding must reach the watch before any child is created.
+		nameConflict, err = r.createMemberPodSnapshots(ctx, group, observed)
+		if err != nil {
 			return ctrl.Result{}, err
 		}
 	}
-	if err := r.recordStatus(ctx, group, desired); err != nil {
-		return ctrl.Result{}, err
-	}
 
-	var nameConflict bool
 	if deleting {
 		if podGroupSnapshotReleasable(observed, &group.Status) {
 			if err := r.deleteGroupContent(ctx, group); err != nil {
@@ -137,11 +146,6 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 			}
 			// Garbage collection then deletes the members' PodSnapshots.
 			return ctrl.Result{}, removePodGroupFinalizer(ctx, r.Client, group)
-		}
-	} else {
-		nameConflict, err = r.createMemberPodSnapshots(ctx, group, observed)
-		if err != nil {
-			return ctrl.Result{}, err
 		}
 	}
 	requeueAfter := podGroupSnapshotRequeue(observed, &group.Status, nameConflict, now)
@@ -305,7 +309,7 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	group *snapshotv1alpha1.PodGroupSnapshot,
 	observed podGroupSnapshotObservation,
 ) (bool, error) {
-	if meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) || !time.Now().Before(observed.deadline) {
+	if !snapshotAcceptsWork(group) || !time.Now().Before(observed.deadline) {
 		return false, nil
 	}
 	if group.Status.BoundGroupContentRef == nil || observed.groupContent == nil {
@@ -327,8 +331,9 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	if len(pending) == 0 {
 		return false, nil
 	}
-	live, err := r.readLiveGroup(ctx, group)
-	if err != nil || live == nil {
+	live := &snapshotv1alpha1.PodGroupSnapshot{}
+	confirmed, err := confirmPodGroupWork(ctx, r.NonCacheReadClient, group, live, snapshotAcceptsWork)
+	if err != nil || !confirmed {
 		return false, err
 	}
 	record, err := readGroupContent(ctx, r.NonCacheReadClient, live)
@@ -353,30 +358,10 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 	return nameConflict, errors.Join(errs...)
 }
 
-// readLiveGroup confirms that the request is still the same version and is
-// active before creating a capture record or a member PodSnapshot.
-func (r *PodGroupSnapshotReconciler) readLiveGroup(
-	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
-) (*snapshotv1alpha1.PodGroupSnapshot, error) {
-	live := &snapshotv1alpha1.PodGroupSnapshot{}
-	err := r.NonCacheReadClient.Get(ctx, client.ObjectKeyFromObject(group), live)
-	var reason string
-	switch {
-	case apierrors.IsNotFound(err):
-		reason = "group not found"
-	case err != nil:
-		return nil, fmt.Errorf("confirm PodGroupSnapshot %q before creating member work: %w", group.Name, err)
-	case live.UID != group.UID:
-		reason = "group UID changed"
-	case !live.DeletionTimestamp.IsZero():
-		reason = "group is being deleted"
-	case live.ResourceVersion != group.ResourceVersion:
-		reason = "group resourceVersion changed"
-	default:
-		return live, nil
-	}
-	log.FromContext(ctx).V(1).Info("Skip group checkpoint work", "reason", reason)
-	return nil, nil
+// snapshotAcceptsWork reports whether the group can create its record or children.
+func snapshotAcceptsWork(group *snapshotv1alpha1.PodGroupSnapshot) bool {
+	return group.DeletionTimestamp.IsZero() &&
+		!meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 }
 
 // createMemberPodSnapshot creates one member's PodSnapshot with its recorded
@@ -532,8 +517,9 @@ func readGroupContent(
 func (r *PodGroupSnapshotReconciler) ensureGroupContent(
 	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
 ) (*snapshotv1alpha1.PodGroupSnapshotContent, bool, error) {
-	live, err := r.readLiveGroup(ctx, group)
-	if err != nil || live == nil {
+	live := &snapshotv1alpha1.PodGroupSnapshot{}
+	confirmed, err := confirmPodGroupWork(ctx, r.NonCacheReadClient, group, live, snapshotAcceptsWork)
+	if err != nil || !confirmed {
 		return nil, false, err
 	}
 	if live.Status.BoundGroupContentRef != nil {

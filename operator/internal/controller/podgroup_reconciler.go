@@ -13,11 +13,13 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -86,6 +88,32 @@ func patchPodGroupStatus(
 		recorder.Event(group, e.eventType, e.reason, e.message)
 	}
 	return nil
+}
+
+// confirmPodGroupWork fences new work on the reconciled version. Status
+// writers wait for their watch event before reaching this step.
+func confirmPodGroupWork[T client.Object](
+	ctx context.Context, reader client.Reader, group, live T, acceptsWork func(T) bool,
+) (bool, error) {
+	key := client.ObjectKeyFromObject(group)
+	err := reader.Get(ctx, key, live)
+	var reason string
+	switch {
+	case apierrors.IsNotFound(err):
+		reason = "group not found"
+	case err != nil:
+		return false, fmt.Errorf("confirm %T %s before creating group work: %w", group, key, err)
+	case live.GetUID() != group.GetUID():
+		reason = "group UID changed"
+	case !acceptsWork(live):
+		reason = "group no longer accepts work"
+	case live.GetResourceVersion() != group.GetResourceVersion():
+		reason = "group resourceVersion changed"
+	default:
+		return true, nil
+	}
+	log.FromContext(ctx).V(1).Info("Skip pod group work", "group", key, "reason", reason)
+	return false, nil
 }
 
 // podGroupRequeue is when to look at a group again without an event, given its
