@@ -15,7 +15,7 @@ To use them in a checkpoint and restore, follow
 | `PodSnapshot`        | Namespaced | `podsnap`         | The caller (or a controller / `SnapshotJob`) |
 | `PodSnapshotContent` | Cluster    | `podsnapcontent`  | The operator only                            |
 | `SnapshotJob`        | Namespaced | `snapjob`         | The caller                                   |
-| `SnapshotStore`      | Cluster    | —                 | The administrator, or the operator for the default store |
+| `SnapshotStore`      | Cluster    | `snapstore`       | The administrator, or the operator for the default store |
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |

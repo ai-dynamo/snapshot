@@ -233,6 +233,10 @@ depends on the platform:
 Use one of the two. If the platform also injects an identity into these pods,
 PageBroker and the operator use it and ignore the credential endpoint.
 
+The chart sets up the credential endpoint only when `storage.type` is `s3`.
+When the default store is a PVC, an S3 store that names no Secret gets its
+identity from the platform, so use the first way, or name a Secret in the store.
+
 The endpoint must implement the container-credentials protocol of the S3
 clients: a `GET` request that carries the token as the `Authorization` header,
 answered with JSON credentials and their expiry.
@@ -953,11 +957,13 @@ before the upgrade, so the sweep removes that data after its content is deleted,
 unless `.retained` exists. A directory that no content used at the upgrade never
 gets `.origin` and needs a manual cleanup.
 
-A deletion removes only the artifacts that the content records. The next sweep
-removes the rest of the directory, `.origin` included. A content that records
-no artifact, such as content from a release before `SnapshotStore`, therefore
-keeps its data until the next sweep. The scan interval is
-`operator.artifactCleanup.scanInterval`, 10 minutes by default.
+A deletion removes only the artifacts that the content records. A sweep removes
+the rest of the directory, `.origin` included. A content that records no
+artifact, such as content from a release before `SnapshotStore`, therefore keeps
+its data until a sweep removes it. Sweeps run every
+`operator.artifactCleanup.scanInterval`, 10 minutes by default. A sweep removes
+at most `operator.artifactCleanup.batchSize` directories per store, 10 by
+default, so the removal can take several sweeps.
 
 ### Share a Store Between Clusters
 
@@ -972,15 +978,36 @@ Each store keeps its snapshots in its own `artifacts` directory. The operator
 refuses a store whose location is inside the `artifacts` directory of an older
 store.
 
+### Install with `rbac.create: false`
+
+With `rbac.create: false`, the chart creates no role for stores. Without these
+rules, the stores fail after the upgrade. Create them yourself:
+
+- **Operator, cluster-wide:** `snapshotstores` with `create`, `get`, `list`,
+  `watch`, `update` and `patch`; `snapshotstores/status` with `get`, `update`
+  and `patch`; `snapshotstores/finalizers` with `update`; `get` and `patch` on
+  the CRD `snapshotstores.nvidia.com`; and `get` on the namespace
+  `kube-system`, whose UID is the cluster ID.
+- **Operator, in the Snapshot namespace:** `get`, `list` and `watch` on Secrets
+  and ConfigMaps, and `get` and `update` on the Role
+  `<release>-agent-snapshot-stores`.
+- **Agent, cluster-wide:** `get`, `list` and `watch` on `snapshotstores`, and
+  `get` on the namespace `kube-system`.
+- **Agent, in the Snapshot namespace:** a Role named
+  `<release>-agent-snapshot-stores`, bound to the service account of the agent.
+  Create it with no rules. The operator adds `get` on the Secrets and
+  ConfigMaps that stores name, and removes a rule when no store names an object.
+
 ### One Installation per Cluster
 
 A cluster supports one Snapshot installation. The store, its status and its
 finalizer are cluster-wide, so two installations would change the same objects.
 
-A non-target artifact writer needs the snapshot volume at `/checkpoints`. When
-the default store is S3, nothing is mounted there. Non-target artifacts are
-therefore not supported in that installation, even when the job names a PVC
-store.
+A non-target artifact writer mounts the snapshot volume itself, and the
+operator cleans its artifacts below the default store. This needs a PVC default
+store. When the default store is S3, no snapshot volume is mounted for the
+operator. Non-target artifacts are therefore not supported in that installation,
+even when the job names a PVC store.
 
 ### Limit a Store to Namespaces
 

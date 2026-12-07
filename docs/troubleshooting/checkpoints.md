@@ -156,8 +156,10 @@ the store. Three Events on the content say why:
 | `OtherClusterSnapshotsSkipped` (Warning) | The `.origin` file of the directory names another cluster, so this cluster does not delete it | Check whether the other cluster still exists. If it does not, remove the directory by hand |
 | `StoreInactive` (Warning) | No `SnapshotStore` serves the content, so the cleanup waits and the finalizer stays | Run `kubectl get snapshotstore`, and fix or recreate the store of the content. Use the name that the content records and the same location. Cleanup goes on when that store is `Ready`. Content that records no store name goes on when any `Ready` store has its location |
 
-A content that records no artifact does not wait for its store. A sweep removes
-its directory. Sweeps run every `operator.artifactCleanup.scanInterval`, which is
+A content that records no artifact does not wait for a store that no
+`SnapshotStore` serves. A store that exists but cannot be used, for example
+because its claim is not mounted, still blocks the deletion. A sweep removes
+the directory of such a content. Sweeps run every `operator.artifactCleanup.scanInterval`, which is
 10 minutes by default, and each sweep removes a limited number of directories.
 The removal needs an accessible store and a `.origin` file that names this
 cluster, so it can take several sweeps. See

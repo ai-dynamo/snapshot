@@ -86,8 +86,8 @@ commit-level history for each release is on its
   without a store binding is not affected. See
   [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
 
-- `SnapshotStore` is a new cluster-scoped kind that describes a place for
-  snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
+- `SnapshotStore` (short name `snapstore`) is a new cluster-scoped kind that
+  describes a place for snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
   names a store in `snapshotStoreName`; without a name it uses the store named by
   `storage.defaultStoreName`, which the operator creates from the `storage.*`
   values. Without `operator.bindNewContents`, a request that names no store
@@ -113,7 +113,9 @@ commit-level history for each release is on its
   content that was bound before the upgrade. A directory that no content uses
   at the upgrade never gets one, and the sweep does not remove it. Deleting a content removes only the
   artifacts that it records, and the next sweep removes the rest. A content that
-  records none keeps its data until the next sweep, 10 minutes by default. A
+  records none keeps its data until a sweep removes it. Sweeps run every 10
+  minutes by default, and a sweep removes at most `batchSize` directories per
+  store, so it can take several sweeps. A
   deletion that finds another cluster's `.origin` leaves the directory and emits
   `OtherClusterSnapshotsSkipped`. **Before a rollback**, copy retained data out
   of the store that `storage.*` names: the previous release deletes it. See
@@ -125,7 +127,9 @@ commit-level history for each release is on its
   an S3 store from the Snapshot namespace and sends them to PageBroker with each
   request, so several S3 stores can differ in endpoint, region and credentials.
   The chart adds a Role for this, and the operator lists in it only the Secrets
-  and ConfigMaps that stores name.
+  and ConfigMaps that stores name. An install with `rbac.create: false` must add
+  the rules that [Install with `rbac.create: false`](docs/operate/configure-storage.md#install-with-rbaccreate-false)
+  lists.
 
 - **Breaking:** the operator no longer takes `--artifact-cleanup-s3-credentials-path`
   and `--artifact-cleanup-s3-ca-bundle-path`, and the chart no longer mounts the
