@@ -41,7 +41,7 @@ the local copy, as
 [SNEP-1001](../1001-local-copy-restore/README.md) describes. Each node
 reports its copies and their state. Snapshot limits the disk space that the
 copies use, limits how many nodes read the snapshot store at the same time,
-and removes a copy when its snapshot is deleted or no policy selects it.
+and removes a copy when its content is deleted or no policy selects it.
 
 ## Motivation
 
@@ -66,7 +66,7 @@ This proposal has six goals:
 - **Status:** show, for each node, which copies it holds and why a copy
   failed.
 - **Size limit:** keep the copies on a node within a configured size.
-- **Removal:** remove a copy when its snapshot is deleted or when no policy
+- **Removal:** remove a copy when its content is deleted or when no policy
   selects it for the node, without breaking a restore that reads it.
 
 ### Non-Goals
@@ -78,8 +78,6 @@ This proposal excludes these features:
 - Saving a copy during a checkpoint or a restore.
 - Preferring nodes that hold a copy when scheduling restore Pods.
 - Checksums of file contents.
-- Snapshots that share one content
-  ([SNEP-740](../740-shared-snapshot/README.md)).
 - Requests from users who are not administrators.
 - Snapshot stores that are local to a node
   ([#1007](https://github.com/ai-dynamo/snapshot/issues/1007)).
@@ -90,7 +88,8 @@ The proposal uses six terms:
 
 - **Node cache:** the directory on a node's local disk that holds copies, as
   SNEP-1001 defines it.
-- **Copy:** one snapshot, stored in the node cache.
+- **Copy:** the files of one `PodSnapshotContent`, stored in the node cache.
+  Snapshots that share a content share its copy.
 - **Fill:** the work that places one copy on one node.
 - **Policy:** an object in which an administrator names snapshots and nodes.
 - **Node cache object:** one object for each selected node. Its spec lists
@@ -221,7 +220,9 @@ The coordinator follows these rules:
   finds its `PodSnapshotContent` through `status.boundSnapshotContentName`.
   The copy holds the files of that content. The coordinator lists the copy
   only when the `PodSnapshotContent` has a `Ready` condition with status
-  `"True"` and no deletion timestamp.
+  `"True"` and no deletion timestamp. When several selected snapshots are
+  bound to one content, the coordinator lists the copy once, under the first
+  of them by namespace and name.
 - **When it decides:** When it starts, and when a policy, a Node, a
   `PodSnapshot`, or a `PodSnapshotContent` changes. A snapshot or a node that
   is added later is therefore selected without a policy change.
@@ -236,6 +237,13 @@ Snapshot manages only the copies that a policy selects. It does not list,
 count, or remove a copy that no policy selects. A copy that an
 administrator placed as in SNEP-1001 becomes managed when a policy selects
 it ([Fill](#fill)).
+
+A snapshot from another cluster needs no special handling.
+[SNEP-740](../740-shared-snapshot/README.md) gives it a `PodSnapshotContent`
+in this cluster, and a `PodSnapshot` that is bound to it. A policy selects
+that `PodSnapshot` like any other. To fill the copy before users create
+their own snapshots, an administrator creates one `PodSnapshot` for it and
+names it in the policy.
 
 ### Fill Queue
 
@@ -357,7 +365,7 @@ The coordinator removes a copy from `spec.snapshots` in two cases:
 
 - The `PodSnapshotContent` of the copy no longer exists, or no longer meets
   the rule in [Selecting Copies](#selecting-copies).
-- No policy selects the snapshot for the node.
+- No policy selects a snapshot of that content for the node.
 
 The cache controller then removes the copy.
 
@@ -498,7 +506,7 @@ status:
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `spec.snapshots` | list, at most 500 entries | The copies that the node should hold. |
-| `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot`. |
+| `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
 | `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
@@ -508,7 +516,7 @@ status:
 | `status.used` | quantity | The size in use, as defined in [Fill](#fill). |
 | `status.maxSize` | quantity | The configured size limit. |
 | `status.snapshots` | list, at most 500 entries | One entry for each copy that the node tried to fill, with `contentUID` as the key. |
-| `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot`. |
+| `status.snapshots[].namespace`, `.name` | string | The `PodSnapshot` that the copy is listed under. |
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
 | `status.snapshots[].state` | enum | `Pending`, `Ready`, or `Failed`. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
@@ -613,19 +621,23 @@ the snapshot store: the copy is being removed.
 - [SNEP-1001](../1001-local-copy-restore/README.md): the node cache, the
   layout of a copy, and the restore from a copy.
 - [SNEP-237](../237-s3-storage/README.md): the S3 download that a fill uses.
+- [SNEP-740](../740-shared-snapshot/README.md): only for snapshots that share
+  a content, which includes a snapshot taken in another cluster.
 
 ### Test Plan
 
 **Unit.** Operator tests cover the selection of copies and the sources
-under the store limit. Agent tests cover the fill and the removal in the node
-cache controller, with a fake PageBroker. Chart tests cover the new values,
-the mount, and the permissions.
+under the store limit. They include two snapshots on one content, which give
+one copy that stays until the last of them is no longer selected. Agent tests
+cover the fill and the removal in the node cache controller, with a fake
+PageBroker. Chart tests cover the new values, the mount, and the permissions.
 
 **End to end.** The existing suite gains six scenarios, for a PVC store and
 for an S3 store:
 
 - A policy fills the copy on the selected nodes only, and a restore reads it.
-- Deleting the policy, or the snapshot, removes the copy.
+- Deleting the policy, or the last selected snapshot of the content, removes
+  the copy.
 - With more selected nodes than the store limit, no more than the limit
   fill at the same time.
 - A copy that does not fit within the size limit is `Failed` with the reason
