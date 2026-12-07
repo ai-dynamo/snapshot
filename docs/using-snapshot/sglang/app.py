@@ -94,7 +94,7 @@ def continue_generation(engine: Any) -> None:
     )
 
 
-def serve_api(engine: Any, restored_text: str) -> None:
+def serve_api(engine: Any, restored_text: str, *, cold: bool = False) -> None:
     class GenerateHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             if self.path != "/generate":
@@ -130,6 +130,14 @@ def serve_api(engine: Any, restored_text: str) -> None:
             self.wfile.write(body)
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
+    mark("application_ready")
+    if cold:
+        try:
+            server.handle_request()
+        finally:
+            server.server_close()
+        return
+
     CONTROL_DIR.joinpath("sglang-restore-ready").write_text(
         restored_text + "\n",
         encoding="utf-8",
@@ -149,9 +157,13 @@ def main() -> None:
     engine = create_engine(args.engine_args, snapshot_mode)
     mark("engine_init_end")
     try:
-        text = generate_text(engine, "The capital city of France is")
+        text = generate_text(engine, "The capital city of Germany is" if globals().get("benchmark_first_response", False) else "The capital city of France is")
         print(f"SGLang pre-checkpoint output={text!r}", flush=True)
         mark("first_inference_complete")
+        # Close the cold listener before the semantic checks and checkpoint.
+        if globals().get("benchmark_first_response", False):
+            serve_api(engine, text, cold=True)
+
         if benchmark_token:
             for prompt, expected in [
                 ("The capital city of France is", "paris"),

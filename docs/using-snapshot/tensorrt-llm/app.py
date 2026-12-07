@@ -50,7 +50,7 @@ def generate_text(llm: LLM, prompts: list[str]) -> list[str]:
         return texts
 
 
-def serve_api(llm: LLM, restored_text: str) -> None:
+def serve_api(llm: LLM, restored_text: str, *, cold: bool = False) -> None:
     class GenerateHandler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             if self.path != "/generate":
@@ -86,6 +86,14 @@ def serve_api(llm: LLM, restored_text: str) -> None:
             self.wfile.write(body)
 
     server = HTTPServer(("0.0.0.0", 8000), GenerateHandler)
+    mark("application_ready")
+    if cold:
+        try:
+            server.handle_request()
+        finally:
+            server.server_close()
+        return
+
     CONTROL_DIR.joinpath("trtllm-restore-ready").write_text(
         restored_text + "\n",
         encoding="utf-8",
@@ -128,13 +136,17 @@ def main() -> None:
 
     for text in generate_text(
         llm,
-        [
+        ["The capital city of Germany is"] if globals().get("benchmark_first_response", False) else [
             "Summarize why checkpoint and restore testing matters.",
             "Continue this sequence with four numbers: 1, 2, 3, 4,",
         ],
     ):
         print(f"TensorRT-LLM pre-checkpoint output={text!r}", flush=True)
     mark("first_inference_complete")
+    # Close the cold listener before the semantic checks and checkpoint.
+    if globals().get("benchmark_first_response", False):
+        serve_api(llm, text, cold=True)
+
     if benchmark_token:
         for prompt, expected in [
             ("The capital city of France is", "paris"),

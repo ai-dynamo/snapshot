@@ -63,16 +63,28 @@ async def generate_text(
         return text
 
 
-async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
+async def serve_api(engine: AsyncLLM, restored_text: str, *, cold: bool = False) -> None:
     app = FastAPI()
+    api_ready = False
+
+    def record_ready() -> None:
+        nonlocal api_ready
+        if not api_ready:
+            mark("application_ready")
+            api_ready = True
 
     @app.post("/generate")
     async def generate(request: GenerateRequest) -> dict[str, str]:
+        # A request can arrive before the startup polling loop observes the
+        # listener. Record readiness before this first response in either case.
+        record_ready()
         text = await generate_text(
             engine,
             request.prompt,
             f"request-{uuid4().hex}",
         )
+        if cold:
+            server.should_exit = True
         return {
             "text": text,
             **({"checkpoint_token": benchmark_token} if benchmark_token else {}),
@@ -91,6 +103,11 @@ async def serve_api(engine: AsyncLLM, restored_text: str) -> None:
             await server_task
             raise RuntimeError("API stopped before startup")
         await asyncio.sleep(0.1)
+
+    record_ready()
+    if cold:
+        await server_task
+        return
 
     CONTROL_DIR.joinpath("vllm-restore-ready").write_text(
         restored_text + "\n",
@@ -121,11 +138,15 @@ async def main() -> None:
 
     text = await generate_text(
         engine,
-        "Reply with one word: ready",
+        "The capital city of Germany is" if globals().get("benchmark_first_response", False) else "Reply with one word: ready",
         "snapshot-preflight",
     )
     print(f"vLLM pre-checkpoint output={text!r}", flush=True)
     mark("first_inference_complete")
+    # Close the cold listener before the semantic checks and checkpoint.
+    if globals().get("benchmark_first_response", False):
+        await serve_api(engine, text, cold=True)
+
     if benchmark_token:
         for prompt, expected in [
             ("The capital city of France is", "paris"),

@@ -29,7 +29,7 @@ from kubernetes.client import ApiException
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle
 
-from snapshot_benchmarks import logs, metadata, measurement, results
+from snapshot_benchmarks import logs, metadata, measurement, results, first_response
 from snapshot_benchmarks.workload import app_configmap, instrument_pod
 from snapshot_e2e.infra.preflight import load_config
 from snapshot_benchmarks.engines import Engine, ModelSpec
@@ -70,6 +70,7 @@ class BenchmarkConfig:
     drop_page_cache: bool = True
     detailed_timing: bool = False
     restore_count: int = 3
+    first_response: bool = False
 
     def __post_init__(self):
         if type(self.restore_count) is not int or self.restore_count < 1:
@@ -220,6 +221,7 @@ def run_benchmark(
         mode=mode,
         environment=metadata.BenchmarkEnvironment(),
         engine=BenchmarkEngine(name=engine.name, image=image),
+        outcome="running",
         model=ModelInfo(
             label=model.label,
             hf_id_or_path=model.hf_id_or_path,
@@ -229,7 +231,8 @@ def run_benchmark(
         ),
     )
 
-    # Save failures below the run directory; only complete results reach the report.
+    # Save detailed failure evidence below the run directory. First-response
+    # runs also expose partial samples to the report.
     # Cleanup errors remain distinct so a sweep stops instead of reusing busy GPUs.
     result.git_sha = _git_sha()
 
@@ -243,6 +246,22 @@ def run_benchmark(
     capture_node: str | None = None
     app_created = False
 
+    if cfg.first_response:
+        result.first_response_controls = dict(
+            model=model.hf_id_or_path, engine_args=engine.constructor_args(model),
+            node=cfg.node, code_revision=result.git_sha,
+            gpu_count=model.tp, prompt=first_response.PROMPT,
+            model_cache=dict(pvc=cfg.model_pvc, offline=True, page_cache_evicted=cfg.drop_page_cache),
+            compile_cache="isolated per source; restored snapshot retains compiled state",
+            client="HTTP through exec in main container; non-streaming",
+            warmup="one Germany prompt before sampling on both paths",
+            prefix_cache_disabled=(
+                engine.name == "trtllm"
+                or (engine.name == "vllm" and model.engine_args.get("enable_prefix_caching") is False)
+                or (engine.name == "sglang" and model.engine_args.get("disable_radix_cache") is True)
+            ),
+        )
+
     try:
         progress(f"[{run_id}] deploying source pod {source_name}")
         source_manifest = engine.build_source_pod(
@@ -254,6 +273,18 @@ def run_benchmark(
             tolerations=tolerations,
         )
         source_manifest = instrument_pod(source_manifest, cfg, engine, model, run_id)
+        if cfg.first_response:
+            framework_env_keys = {
+                "VLLM_MAX_MODEL_LEN", "VLLM_GPU_MEMORY_UTILIZATION",
+                "SGLANG_CONTEXT_LENGTH", "SGLANG_PAGE_SIZE",
+                "TRTLLM_MAX_NUM_TOKENS", "TRTLLM_MAX_BATCH_SIZE",
+                "TRTLLM_FREE_GPU_MEMORY_FRACTION",
+            }
+            main = next(c for c in source_manifest["spec"]["containers"] if c["name"] == engine.container_name)
+            result.first_response_controls["framework_environment"] = {
+                entry["name"]: entry.get("value") for entry in main.get("env", [])
+                if entry["name"] in framework_env_keys
+            }
         for container in source_manifest["spec"].get("initContainers", []):
             if container["name"] == "snapshot-cuda-install":
                 container["image"] = agent_image
@@ -267,6 +298,9 @@ def run_benchmark(
         app_created = True
         k8s.create_pod(source_manifest)
         source_created = True
+
+        if cfg.first_response:
+            first_response.observe(cfg, source_name, "cold", result.first_responses, folder, timeout=timeout)
 
         progress(f"[{run_id}] waiting for source pod Ready (cold start)")
         source_pod = _wait_for_pod_condition(
@@ -282,6 +316,8 @@ def run_benchmark(
         cold_measurement, source_token = measurement.source_measurement(
             cfg, source_pod, folder
         )
+        if cfg.first_response:
+            result.first_response_controls["model_inventory"] = cold_measurement.get("page_cache")
         result.model.reported_weights_bytes = cold_measurement["weights_bytes"]
         result.cold_start = ColdStartTiming(
             pod_created_at=source_pod.metadata.creation_timestamp,
@@ -370,6 +406,10 @@ def run_benchmark(
                     restore_pod_created_at=restore_created_pod.metadata.creation_timestamp,
                 )
                 result.restore_attempts.append(timing)
+                if cfg.first_response:
+                    first_response.observe(
+                        cfg, restore_name, "restore", result.first_responses, restore_folder, timeout=timeout,
+                    )
                 lifecycle.wait_for_pod_event(
                     cfg.workload_namespace,
                     restore_name,
@@ -429,9 +469,15 @@ def run_benchmark(
                     lifecycle.wait_for_pod_deleted(cfg.workload_namespace, restore_name)
                     restore_created = False
 
+        result.outcome = "passed"
         measurement.save(folder / "result.json", result.to_json_dict())
         return result
     except BaseException as exc:
+        result.outcome = "timed_out" if isinstance(exc, TimeoutError) else "failed"
+        if cfg.first_response:
+            # Include partial attempts in the normal report input, separately
+            # from the detailed failure evidence below the run directory.
+            results.write_result(result, evidence_dir)
         measurement.save(
             folder / "failure.json",
             dict(error=repr(exc), partial_result=result.to_json_dict()),
