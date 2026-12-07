@@ -97,10 +97,10 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	members, memberErr := r.confirmCheckpointMembers(ctx, group, observed, now)
 	observed.members = members
 	readErr := errors.Join(admissionErr, memberErr)
-	observed, contentErr := r.confirmCheckpointContent(ctx, group, observed, readErr, now)
+	contentErr := r.confirmCheckpointContent(ctx, group, &observed)
 	readErr = errors.Join(readErr, contentErr)
 	observed.incomplete = readErr != nil
-	contentStatus, ready := checkpointContentStatusForWrite(observed, group.Status, now)
+	contentStatus, ready := derivePodGroupSnapshotContentStatus(observed, group.Status, now)
 	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, contentStatus, ready, group.Status, admission, now)
 
 	if readErr == nil && admission.state == podGroupAdmissionPassed {
@@ -113,7 +113,7 @@ func (r *PodGroupSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Req
 		}
 		observed.groupContent = record
 		desired = bindPodGroupSnapshotContent(desired, record, sources)
-		contentStatus, _ = checkpointContentStatusForWrite(observed, desired, now)
+		contentStatus, _ = derivePodGroupSnapshotContentStatus(observed, desired, now)
 	}
 	setPodGroupObservedGeneration(desired.Conditions, group.Generation)
 	if contentStatus != nil {
@@ -177,7 +177,7 @@ func (r *PodGroupSnapshotReconciler) resolveCheckpoint(
 	if recordAtName != nil && groupContentIsOurs(group, recordAtName) {
 		observed.groupContent = recordAtName
 	}
-	bindings, previous := checkpointMemberReferences(group, observed.groupContent)
+	bindings, previous := checkpointMemberReferences(&group.Status, observed.groupContent)
 	for rank, member := range group.Spec.Members {
 		facts, err := resolveCheckpointMember(ctx, r.Client, group, rank, bindings[member.ID], previous[member.ID])
 		if err != nil {
@@ -193,16 +193,16 @@ func (r *PodGroupSnapshotReconciler) resolveCheckpoint(
 }
 
 // checkpointMemberReferences indexes the persisted member and content pins.
-func checkpointMemberReferences(group *snapshotv1alpha1.PodGroupSnapshot, record *snapshotv1alpha1.PodGroupSnapshotContent) (
+func checkpointMemberReferences(status *snapshotv1alpha1.PodGroupSnapshotStatus, record *snapshotv1alpha1.PodGroupSnapshotContent) (
 	map[string]snapshotv1alpha1.ObjectIdentity, map[string]*snapshotv1alpha1.PodGroupSnapshotMemberStatus,
 ) {
 	var bindings map[string]snapshotv1alpha1.ObjectIdentity
 	if record != nil {
 		bindings = podGroupContentBindings(record.Status.Members)
 	}
-	previous := make(map[string]*snapshotv1alpha1.PodGroupSnapshotMemberStatus, len(group.Status.Members))
-	for i := range group.Status.Members {
-		member := &group.Status.Members[i]
+	previous := make(map[string]*snapshotv1alpha1.PodGroupSnapshotMemberStatus, len(status.Members))
+	for i := range status.Members {
+		member := &status.Members[i]
 		previous[member.ID] = member
 	}
 	return bindings, previous
@@ -237,7 +237,7 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointMembers(ctx context.Contex
 	observed podGroupSnapshotObservation, now time.Time,
 ) ([]podGroupMemberObservation, error) {
 	members := slices.Clone(observed.members)
-	bindings, previous := checkpointMemberReferences(group, observed.groupContent)
+	bindings, previous := checkpointMemberReferences(&group.Status, observed.groupContent)
 	expired := !now.Before(observed.deadline)
 	uncommittedDeletion := observed.deleting && group.Status.BoundGroupContentRef != nil &&
 		!meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
@@ -276,15 +276,14 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointMembers(ctx context.Contex
 	return members, errors.Join(errs...)
 }
 
-// confirmCheckpointContent backs write-once member bindings and changes to
-// published readiness with the specific current contents that decide them.
+// confirmCheckpointContent reads the live facts needed for bindings and Ready
+// transitions. Status is derived once from the resulting observations.
 func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot,
-	observed podGroupSnapshotObservation, priorReadErr error, now time.Time,
-) (podGroupSnapshotObservation, error) {
+	observed *podGroupSnapshotObservation,
+) error {
 	if group.Status.BoundGroupContentRef == nil {
-		return observed, nil
+		return nil
 	}
-	observed.members = slices.Clone(observed.members)
 	var errs []error
 	groupReady := meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
 	// The request and record use separate watches. A Ready request may
@@ -293,11 +292,11 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 		record, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
 		observed.groupContent = record
 		if err != nil {
-			return observed, err
+			return err
 		}
 		if record == nil {
 			observed.recordGone = true
-			return observed, nil
+			return nil
 		}
 		bindings := podGroupContentBindings(record.Status.Members)
 		for rank, member := range group.Spec.Members {
@@ -314,52 +313,54 @@ func (r *PodGroupSnapshotReconciler) confirmCheckpointContent(ctx context.Contex
 			facts.content, facts.contentConfirmed = content, false
 		}
 	}
-	next, ready := derivePodGroupSnapshotContentStatus(observed, group.Status, now)
-	if next == nil {
-		return observed, errors.Join(errs...)
+	record := observed.groupContent
+	if record == nil || len(record.Spec.Members) != len(observed.members) {
+		return errors.Join(errs...)
 	}
-	recordReady := checkpointRecordReady(observed.groupContent)
+	recordReady := checkpointRecordReady(record)
 	groupFailed := meta.IsStatusConditionTrue(group.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
-	publishing := priorReadErr == nil && len(errs) == 0 && ready != nil && ready.Status == metav1.ConditionTrue &&
-		(!recordReady || (!groupReady && !groupFailed))
-	fixed := podGroupContentBindings(observed.groupContent.Status.Members)
-	proposed := podGroupContentBindings(next.Members)
-	for rank, member := range group.Spec.Members {
+	fixed, previous := checkpointMemberReferences(&group.Status, record)
+
+	// Use the cache to select the reads. It can suggest that a transition
+	// is possible, but only the subsequent confirmation can authorize it.
+	confirmAll := !recordReady || (!groupReady && !groupFailed)
+	confirmMember := make([]bool, len(observed.members))
+	for rank, member := range record.Spec.Members {
+		facts := observed.members[rank]
 		binding := fixed[member.ID]
+		effective := facts.contentBinding(record, member.ID, previous[member.ID], binding)
+		problem := checkpointArtifactProblem(effective, facts.content)
+		confirmAll = confirmAll && !facts.unconfirmed && problem == ""
+		confirmMember[rank] = effective != binding || ((recordReady || groupReady) && binding.UID != "" && problem != "")
+	}
+	for rank, member := range record.Spec.Members {
 		facts := &observed.members[rank]
-		if facts.unconfirmed || facts.contentConfirmed {
+		if facts.unconfirmed || facts.contentConfirmed || (!confirmAll && !confirmMember[rank]) {
 			continue
 		}
-		newBinding := binding.UID == "" && proposed[member.ID].UID != ""
-		withdrawing := (recordReady || groupReady) && binding.UID != "" &&
-			(facts.content == nil || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(facts.content))
-		if !newBinding && !publishing && !withdrawing {
-			continue
-		}
-		content, err := resolveCheckpointMemberContent(ctx, r.NonCacheReadClient, facts.podSnapshot, binding, member.ID)
+		content, err := resolveCheckpointMemberContent(ctx, r.NonCacheReadClient, facts.podSnapshot, fixed[member.ID], member.ID)
 		if err != nil {
 			facts.unconfirmed = true
-			publishing = false
 			errs = append(errs, err)
 			continue
 		}
 		facts.content, facts.contentConfirmed = content, true
 	}
-	return observed, errors.Join(errs...)
-}
 
-// checkpointContentStatusForWrite publishes readiness only after every
-// member's content was read live. Bindings can still reach the watch first.
-func checkpointContentStatusForWrite(observed podGroupSnapshotObservation, previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time,
-) (*snapshotv1alpha1.PodGroupSnapshotContentStatus, *metav1.Condition) {
-	status, ready := derivePodGroupSnapshotContentStatus(observed, previous, now)
-	if ready != nil && ready.Status == metav1.ConditionTrue && slices.ContainsFunc(observed.members, func(member podGroupMemberObservation) bool {
-		return !member.contentConfirmed
+	// An already-Ready record may need no status patch, so it needs its own
+	// live identity check before the request can publish Ready.
+	if recordReady && !groupReady && !groupFailed && !slices.ContainsFunc(observed.members, func(member podGroupMemberObservation) bool {
+		return !member.contentConfirmed || member.unconfirmed || member.content == nil || !snapshotv1alpha1.IsPodSnapshotContentSucceeded(member.content)
 	}) {
-		status.Conditions = slices.Clone(observed.groupContent.Status.Conditions)
-		return status, nil
+		current, err := confirmCheckpointRecord(ctx, r.NonCacheReadClient, group)
+		if err != nil {
+			errs = append(errs, err)
+		} else {
+			observed.groupContent = current
+			observed.recordGone = current == nil
+		}
 	}
-	return status, ready
+	return errors.Join(errs...)
 }
 
 // checkpointRecordReady reports whether the bound record published Ready.

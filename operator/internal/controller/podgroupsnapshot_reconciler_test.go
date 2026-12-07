@@ -2266,6 +2266,33 @@ func TestCheckpointConfirmsReadinessAcrossSeparateWatches(t *testing.T) {
 	}
 }
 
+// TestCheckpointDoesNotPublishReadyForDeletedRecord covers a record status
+// write that would be a no-op even though the bound record is gone.
+func TestCheckpointDoesNotPublishReadyForDeletedRecord(t *testing.T) {
+	f := newCheckpointFixture(checkpointRequest("a"), withCheckpointBinding)
+	child := newCheckpointMemberFixture(f.group, 0, nil, []metav1.Condition{checkpointReadyReport()})
+	f.group.Status.Members[0].PodSnapshot = &snapshotv1alpha1.ObjectIdentity{Name: child.snapshot.Name, UID: child.snapshot.UID}
+	f.group.Status.Members[0].Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
+	ready := groupTestCondition(snapshotv1alpha1.PodGroupConditionReady, podGroupReasonCheckpointed)
+	ready.Message = "all 1 members are checkpointed"
+	f.content.Status.Conditions = []metav1.Condition{ready}
+	f.content.Status.Members = []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+		ID: "a", Content: snapshotv1alpha1.ObjectIdentity{Name: child.content.Name, UID: child.content.UID},
+	}}
+	cached := append(f.objects(), child.objects()...)
+	live := append([]client.Object{f.group}, child.objects()...)
+	r, _ := checkpointReconciler(checkpointClients(cached, live))
+
+	reconcileGroup(t, r)
+
+	got := getGroup(t, r)
+	condition := requirePodGroupCondition(t, got.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	assert.Equal(t, metav1.ConditionFalse, condition.Status)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonArtifactUnavailable, condition.Reason)
+	assert.Contains(t, condition.Message, "the PodGroupSnapshotContent is gone")
+	assert.Equal(t, snapshotv1alpha1.CheckpointPhaseCheckpointed, got.Status.Members[0].Phase)
+}
+
 func TestPodGroupSnapshotReconciler_ConfirmsRecordReadiness(t *testing.T) {
 	group := checkpointRequest("a")
 	group.Status.Members = []snapshotv1alpha1.PodGroupSnapshotMemberStatus{

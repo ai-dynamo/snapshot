@@ -100,15 +100,14 @@ func deriveCheckpointForTest(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observ
 func deriveCheckpointAtForTest(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnapshotObservation,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time, admission podGroupAdmission,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
-	// The reconciler allocates one observation per member before reading.
-	if len(observed.members) < len(spec.Members) {
-		members := make([]podGroupMemberObservation, len(spec.Members))
-		copy(members, observed.members)
-		observed.members = members
-	}
+	// These status tests supply live artifact facts, including absence.
+	members := make([]podGroupMemberObservation, len(spec.Members))
+	copy(members, observed.members)
+	observed.members = members
 	group := &snapshotv1alpha1.PodGroupSnapshot{Spec: *spec}
 	record := checkpointRecord(group)
 	for rank, member := range spec.Members {
+		observed.members[rank].contentConfirmed = true
 		if observed.members[rank].content != nil || rank < len(previous.Members) &&
 			previous.Members[rank].Phase == snapshotv1alpha1.CheckpointPhaseCheckpointed {
 			content := memberContentReport(member.ID)
@@ -1035,6 +1034,7 @@ func TestCheckpointReadyWithdrawalCapsMessage(t *testing.T) {
 	observed := checkpointObservation(make([]podGroupMemberObservation, len(ids))...)
 	observed.groupContent = fixture.content
 	for rank, id := range ids {
+		observed.members[rank].contentConfirmed = true
 		fixture.group.Status.Members[rank].Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
 		fixture.content.Status.Members = append(fixture.content.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
 			ID: id, Content: snapshotv1alpha1.ObjectIdentity{Name: "content-" + id, UID: types.UID(id)},

@@ -789,6 +789,22 @@ func TestRestoreSourceRefusalDoesNotFailMemberFromCacheMiss(t *testing.T) {
 	assert.False(t, restoreHasPins(&got.Status))
 }
 
+// TestRestorePrePinLossConfirmsSource checks that target loss alone triggers
+// the live snapshot read before the attempt's immutable refusal is recorded.
+func TestRestorePrePinLossConfirmsSource(t *testing.T) {
+	cached := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	live := newRestoreFixture(t, []string{"a"}, withFormedRestore)
+	cached.pods, cached.agents = nil, nil
+	live.pods, live.agents = nil, nil
+	live.snapshot.Status.Conditions = nil
+	r, _ := restoreReconcilerWithAPIServer(cached.objects(), live.objects())
+
+	got := reconcileRegistration(t, r, cached.attempt)
+
+	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonArtifactUnavailable)
+	assert.False(t, restoreHasPins(&got.Status))
+}
+
 func TestRestoreSharesFailedSnapshotReadBeforePins(t *testing.T) {
 	f := newRestoreFixture(t, []string{"a"}, withFormedRestore)
 	late := restoreTargetPod(t, "a")

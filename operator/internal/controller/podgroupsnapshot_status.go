@@ -164,16 +164,9 @@ func derivePodGroupSnapshotStatus(
 		attempt.updateConditions(&next.Conditions, now)
 	}
 
-	if attempt.outcomes.allDone {
-		if contentStatus == nil && (observed.recordGone || (!observed.incomplete &&
-			!meta.IsStatusConditionTrue(previous.Conditions, snapshotv1alpha1.PodGroupConditionReady))) {
-			ready = &metav1.Condition{Status: metav1.ConditionFalse,
-				Reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, Message: "the PodGroupSnapshotContent is gone"}
-		}
-		if ready != nil {
-			setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, ready.Status,
-				podGroupCause{ready.Reason, ready.Message}, now)
-		}
+	if attempt.outcomes.allDone && ready != nil {
+		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, ready.Status,
+			podGroupCause{ready.Reason, ready.Message}, now)
 	}
 	return *next
 }
@@ -269,56 +262,53 @@ func podGroupContentBindings(
 	return bindings
 }
 
-// derivePodGroupSnapshotContentStatus binds content through the member's
-// recorded PodSnapshot and derives readiness from the bound contents. A nil
-// condition leaves the request's readiness as recorded.
+// derivePodGroupSnapshotContentStatus records confirmed bindings and decides
+// readiness for both resources. Ready needs a complete, live artifact view.
+// A confirmed loss can withdraw Ready even if another read failed.
 func derivePodGroupSnapshotContentStatus(
 	observed podGroupSnapshotObservation, previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time,
 ) (*snapshotv1alpha1.PodGroupSnapshotContentStatus, *metav1.Condition) {
 	record := observed.groupContent
 	ref := previous.BoundGroupContentRef
-	if record == nil || ref == nil || record.Name != ref.Name || record.UID != ref.UID || len(record.Spec.Members) != len(observed.members) {
+	if ref == nil {
 		return nil, nil
 	}
-	pins := make(map[string]*snapshotv1alpha1.ObjectIdentity, len(previous.Members))
-	for _, member := range previous.Members {
-		pins[member.ID] = member.PodSnapshot
+	groupReady := meta.IsStatusConditionTrue(previous.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	if record == nil || record.Name != ref.Name || record.UID != ref.UID || len(record.Spec.Members) != len(observed.members) {
+		if observed.recordGone || (!observed.incomplete && !groupReady) {
+			return nil, &metav1.Condition{Status: metav1.ConditionFalse,
+				Reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, Message: "the PodGroupSnapshotContent is gone"}
+		}
+		return nil, nil
 	}
+	bindings, members := checkpointMemberReferences(&previous, record)
 	next := record.Status.DeepCopy()
-	bindings := podGroupContentBindings(next.Members)
+	published := checkpointRecordReady(record) || groupReady
+	confirmedReady := !observed.incomplete
 	var unavailable []string
 	for rank, member := range record.Spec.Members {
 		observation := observed.members[rank]
 		if observation.unconfirmed {
+			confirmedReady = false
 			continue
 		}
 		binding := bindings[member.ID]
 		bound := binding.UID != ""
-		snap, content := observation.podSnapshot, observation.content
-		if !bound && content != nil && matchesPodSnapshotPin(pins[member.ID], snap) &&
-			ptr.Equal(snap.Spec.PodGroup, groupContentMembership(record, member.ID)) {
-			binding = snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
+		effective := observation.contentBinding(record, member.ID, members[member.ID], binding)
+		if effective != binding && observation.contentConfirmed {
+			binding = effective
 			next.Members = append(next.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
 				ID: member.ID, Content: binding,
 			})
 		}
-		if observed.incomplete && (!bound || !observation.contentConfirmed) {
-			continue
-		}
-		var problem string
-		switch {
-		case binding.UID == "":
-			problem = "its PodSnapshotContent is not bound"
-		case content == nil || content.UID != binding.UID || content.Name != binding.Name:
-			problem = "its PodSnapshotContent is gone"
-		case !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
-			problem = fmt.Sprintf("PodSnapshotContent %q is not Ready", content.Name)
-		default:
+		problem := checkpointArtifactProblem(binding, observation.content)
+		confirmedReady = confirmedReady && observation.contentConfirmed && problem == ""
+		if problem == "" || (published || observed.incomplete) && (!bound || !observation.contentConfirmed) {
 			continue
 		}
 		unavailable = append(unavailable, fmt.Sprintf("member %q (rank %d) cannot be restored: %s", member.ID, rank, problem))
 	}
-	if len(unavailable) == 0 && observed.incomplete {
+	if len(unavailable) == 0 && !confirmedReady {
 		return next, nil
 	}
 	if len(unavailable) > 0 {
@@ -330,6 +320,32 @@ func derivePodGroupSnapshotContentStatus(
 				fmt.Sprintf("all %d members are checkpointed", len(record.Spec.Members))}, now)
 	}
 	return next, meta.FindStatusCondition(next.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+}
+
+// contentBinding returns the recorded binding or a candidate linked to the
+// recorded child. A candidate still needs a live confirmation before writing.
+func (o podGroupMemberObservation) contentBinding(record *snapshotv1alpha1.PodGroupSnapshotContent, id string,
+	previous *snapshotv1alpha1.PodGroupSnapshotMemberStatus, binding snapshotv1alpha1.ObjectIdentity,
+) snapshotv1alpha1.ObjectIdentity {
+	if binding.UID == "" && o.content != nil && previous != nil &&
+		matchesPodSnapshotPin(previous.PodSnapshot, o.podSnapshot) &&
+		ptr.Equal(o.podSnapshot.Spec.PodGroup, groupContentMembership(record, id)) {
+		return snapshotv1alpha1.ObjectIdentity{Name: o.content.Name, UID: o.content.UID}
+	}
+	return binding
+}
+
+func checkpointArtifactProblem(binding snapshotv1alpha1.ObjectIdentity, content *snapshotv1alpha1.PodSnapshotContent) string {
+	switch {
+	case binding.UID == "":
+		return "its PodSnapshotContent is not bound"
+	case content == nil || content.UID != binding.UID || content.Name != binding.Name:
+		return "its PodSnapshotContent is gone"
+	case !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
+		return fmt.Sprintf("PodSnapshotContent %q is not Ready", content.Name)
+	default:
+		return ""
+	}
 }
 
 // isCheckpointPhaseFinal reports whether a member's phase can no longer change.

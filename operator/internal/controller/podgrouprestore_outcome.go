@@ -72,7 +72,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if pinning {
 		candidatePins, refusal = resolveRestorePins(restore, observed.members)
 	}
-	confirmSource := confirmRegistration || len(candidatePins) != 0
+	confirmSource := confirmRegistration || len(candidatePins) != 0 || refusal.state == podGroupAdmissionRefused
 	var sourceErr error
 	if pinning && !confirmSource {
 		var cached *snapshotv1alpha1.PodGroupSnapshot
