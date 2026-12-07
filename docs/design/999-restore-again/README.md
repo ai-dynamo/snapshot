@@ -35,7 +35,7 @@ SPDX-License-Identifier: Apache-2.0
 
 ## Summary
 
-A restore Pod's destination container will be restored again from the same `PodSnapshot` each time it starts again after the Pod's restore ended, on every node. Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts with no result. Once the Pod's restore has ended, the agent will restore again each destination container that has no result.
+Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem, so a new container starts with no result. The agent will then restore a destination container each time it starts again.
 
 Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
 
@@ -56,7 +56,7 @@ While discussing [SNEP-247](https://github.com/ai-dynamo/snapshot/pull/836), whi
 
 ## Proposal
 
-Each container will keep its results in its own `/tmp`, so a new one begins with none. Once the Pod's restore has ended, a destination container with no result has started again, and the agent will restore it again. The flow starts when kubelet reports a destination container as running, and the parts in green are new.
+Each container will keep its results in its own `/tmp`, so a new one begins with none. Once the Pod's restore has ended, a destination container with no result has started again, and the agent will restore it again from the same `PodSnapshot`. The flow starts when kubelet reports a destination container as running, and the parts in green are new.
 
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 400}}}%%
