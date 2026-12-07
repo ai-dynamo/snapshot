@@ -127,9 +127,7 @@ func main() {
 		LeaderElection:                true,
 		LeaderElectionID:              "snapshot-operator.nvidia.com",
 		LeaderElectionReleaseOnCancel: true,
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {Transform: controller.TrimPodForCache},
-		}},
+		Cache:                         operatorCacheOptions(),
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
@@ -220,6 +218,13 @@ func main() {
 		ctrl.Log.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+}
+
+// operatorCacheOptions keeps only the Pod fields the controllers read.
+func operatorCacheOptions() cache.Options {
+	return cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Transform: controller.TrimPodForCache},
+	}}
 }
 
 // setupPodGroupControllers registers shared indexes before the pod group controllers.

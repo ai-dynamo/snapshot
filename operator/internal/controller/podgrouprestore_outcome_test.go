@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -138,39 +139,41 @@ func TestRestorePinsAllMembersInOneWrite(t *testing.T) {
 }
 
 func TestRestoreFirstPinsRefusedWhenLiveReadCrossesDeadline(t *testing.T) {
-	restore, objects, pods := formedRestoreFixtures(t, "a", "b")
-	deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
-	formed := metav1.NewTime(deadline.Add(-time.Duration(restore.Spec.DeadlineSeconds) * time.Second))
-	restore.Status.FormationStartTime, restore.Status.FormedTime = &formed, &formed
-	r, _ := registrationReconciler(objects...)
-	podReads := 0
-	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if _, ok := obj.(*corev1.Pod); ok {
-				podReads++
-				if podReads == 1 {
-					require.True(t, time.Now().Before(deadline), "live confirmation starts before expiry")
+	synctest.Test(t, func(t *testing.T) {
+		restore, objects, pods := formedRestoreFixtures(t, "a", "b")
+		deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
+		formed := metav1.NewTime(deadline.Add(-time.Duration(restore.Spec.DeadlineSeconds) * time.Second))
+		restore.Status.FormationStartTime, restore.Status.FormedTime = &formed, &formed
+		r, _ := registrationReconciler(objects...)
+		podReads := 0
+		r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.Pod); ok {
+					podReads++
+					if podReads == 1 {
+						require.True(t, time.Now().Before(deadline), "live confirmation starts before expiry")
+					}
+					if key.Name == pods[1].Name {
+						time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
+					}
 				}
-				if key.Name == pods[1].Name {
-					time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
-				}
-			}
-			return c.Get(ctx, key, obj, opts...)
-		},
+				return c.Get(ctx, key, obj, opts...)
+			},
+		})
+
+		got := reconcileRegistration(t, r, restore)
+
+		require.Equal(t, len(pods), podReads)
+		require.False(t, time.Now().Before(deadline), "live confirmation crosses the deadline")
+		for _, member := range got.Status.Members {
+			assert.Empty(t, member.NodeName)
+			assert.Empty(t, member.Containers)
+			assert.Empty(t, member.TargetPodIP)
+			assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, member.Phase)
+			assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, member.Reason)
+		}
+		requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
 	})
-
-	got := reconcileRegistration(t, r, restore)
-
-	require.Equal(t, len(pods), podReads)
-	require.False(t, time.Now().Before(deadline), "live confirmation crosses the deadline")
-	for _, member := range got.Status.Members {
-		assert.Empty(t, member.NodeName)
-		assert.Empty(t, member.Containers)
-		assert.Empty(t, member.TargetPodIP)
-		assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, member.Phase)
-		assert.Equal(t, snapshotv1alpha1.PodGroupReasonDeadlineExceeded, member.Reason)
-	}
-	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupReasonDeadlineExceeded)
 }
 
 // TestRestoreSnapshotCheckedBeforePins covers missing, replaced, unready and
@@ -311,46 +314,48 @@ func TestRestoreOutcomeConfirmsLiveReport(t *testing.T) {
 }
 
 func TestRestoreOutcomeLiveReadCrossesDeadline(t *testing.T) {
-	attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
-	r, _ := registrationReconciler(objects...)
-	pinned := reconcileRegistration(t, r, attempt)
-	require.True(t, restoreHasPins(&pinned.Status))
-	// B's release makes the reconcile confirm both reports live.
-	writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, restoreReleasedReport)
-	deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
-	formed := metav1.NewTime(deadline.Add(-time.Duration(pinned.Spec.DeadlineSeconds) * time.Second))
-	pinned.Status.FormationStartTime, pinned.Status.FormedTime = &formed, &formed
-	require.NoError(t, r.Status().Update(t.Context(), pinned))
-	r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if err := c.Get(ctx, key, obj, opts...); err != nil {
-				return err
-			}
-			if _, ok := obj.(*corev1.Pod); ok {
-				switch key.Name {
-				case pods[0].Name:
-					// A releases after its report was read, but before the deadline.
-					writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
-					require.True(t, time.Now().Before(deadline), "A's release lands before the deadline")
-				case pods[1].Name:
-					time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
+	synctest.Test(t, func(t *testing.T) {
+		attempt, objects, pods := formedRestoreFixtures(t, "a", "b")
+		r, _ := registrationReconciler(objects...)
+		pinned := reconcileRegistration(t, r, attempt)
+		require.True(t, restoreHasPins(&pinned.Status))
+		// B's release makes the reconcile confirm both reports live.
+		writeRestoreReport(t, r.Client, pods[1], restoreStartedReport, restoreReleasedReport)
+		deadline := time.Now().Truncate(time.Second).Add(3 * time.Second)
+		formed := metav1.NewTime(deadline.Add(-time.Duration(pinned.Spec.DeadlineSeconds) * time.Second))
+		pinned.Status.FormationStartTime, pinned.Status.FormedTime = &formed, &formed
+		require.NoError(t, r.Status().Update(t.Context(), pinned))
+		r.NonCacheReadClient = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if err := c.Get(ctx, key, obj, opts...); err != nil {
+					return err
 				}
-			}
-			return nil
-		},
+				if _, ok := obj.(*corev1.Pod); ok {
+					switch key.Name {
+					case pods[0].Name:
+						// A releases after its report was read, but before the deadline.
+						writeRestoreReport(t, r.Client, pods[0], restoreStartedReport, restoreReleasedReport)
+						require.True(t, time.Now().Before(deadline), "A's release lands before the deadline")
+					case pods[1].Name:
+						time.Sleep(time.Until(deadline.Add(20 * time.Millisecond)))
+					}
+				}
+				return nil
+			},
+		})
+
+		got := reconcileRegistration(t, r, attempt)
+
+		require.False(t, time.Now().Before(deadline), "the live confirmation crossed the deadline")
+		assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+		assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, got.Status.Members[0].Phase)
+		assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[1].Phase)
+
+		r.NonCacheReadClient = r.Client
+		got = reconcileRegistration(t, r, attempt)
+		assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
+		requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionReady, string(snapshotv1alpha1.RestorePhaseReleased))
 	})
-
-	got := reconcileRegistration(t, r, attempt)
-
-	require.False(t, time.Now().Before(deadline), "the live confirmation crossed the deadline")
-	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
-	assert.Equal(t, snapshotv1alpha1.RestorePhaseAdmitted, got.Status.Members[0].Phase)
-	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[1].Phase)
-
-	r.NonCacheReadClient = r.Client
-	got = reconcileRegistration(t, r, attempt)
-	assert.Equal(t, snapshotv1alpha1.RestorePhaseReleased, got.Status.Members[0].Phase)
-	requireRestoreOutcome(t, got, snapshotv1alpha1.PodGroupConditionReady, string(snapshotv1alpha1.RestorePhaseReleased))
 }
 
 func TestRestoreOutcomeSurvivesLateRegistrationError(t *testing.T) {

@@ -165,3 +165,58 @@ func TestRestoreCleanupConflictsWithNewRecord(t *testing.T) {
 	assert.True(t, got.DeletionTimestamp.IsZero())
 	assert.Equal(t, next.Pods, got.Status.Pods)
 }
+
+// TestPodGroupWritesRejectStaleVersions checks every status writer and the finalizer
+// against an intervening update on the API server.
+func TestPodGroupWritesRejectStaleVersions(t *testing.T) {
+	cl := startPodGroupEnvtest(t)
+	group := pgGroup("a")
+	restore, _ := restoreRegistrationFixtures(t, "a")
+	finalizing := group.DeepCopy()
+	finalizing.Name = "finalizing"
+	finalizing.Finalizers = nil
+	snapshots := &PodGroupSnapshotReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	restores := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
+	for _, test := range []struct {
+		name string
+		obj  client.Object
+		edit func(*testing.T, client.Object) error
+	}{
+		{name: "snapshot status", obj: group, edit: func(t *testing.T, obj client.Object) error {
+			return snapshots.recordStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupSnapshot),
+				snapshotv1alpha1.PodGroupSnapshotStatus{TotalMembers: 1})
+		}},
+		{name: "content status", obj: pgGroupContent(group), edit: func(t *testing.T, obj client.Object) error {
+			return snapshots.recordContentStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupSnapshotContent),
+				snapshotv1alpha1.PodGroupSnapshotContentStatus{Conditions: []metav1.Condition{
+					pgCondition(snapshotv1alpha1.PodGroupConditionReady, "Checkpointed"),
+				}})
+		}},
+		{name: "restore status", obj: restore, edit: func(t *testing.T, obj client.Object) error {
+			return restores.recordStatus(t.Context(), obj.(*snapshotv1alpha1.PodGroupRestore),
+				snapshotv1alpha1.PodGroupRestoreStatus{TotalMembers: 1})
+		}},
+		{name: "finalizer", obj: finalizing, edit: func(t *testing.T, obj client.Object) error {
+			_, err := addPodGroupFinalizer(t.Context(), cl, obj)
+			return err
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Log("Save a stale version, then persist a newer update")
+			if test.obj.GetNamespace() != "" {
+				test.obj.SetNamespace(metav1.NamespaceDefault)
+			}
+			test.obj.SetUID("")
+			require.NoError(t, cl.Create(t.Context(), test.obj))
+			stale := test.obj.DeepCopyObject().(client.Object)
+			test.obj.SetAnnotations(map[string]string{"example.com/version": "newer"})
+			require.NoError(t, cl.Update(t.Context(), test.obj))
+
+			t.Log("Reject the stale write and preserve the stored object")
+			require.True(t, apierrors.IsConflict(test.edit(t, stale)))
+			got := test.obj.DeepCopyObject().(client.Object)
+			require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(test.obj), got))
+			assert.Equal(t, test.obj, got)
+		})
+	}
+}
