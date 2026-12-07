@@ -643,6 +643,12 @@ func TestRestoreMemberTable(t *testing.T) {
 		released  = snapshotv1alpha1.RestorePhaseReleased
 		failed    = snapshotv1alpha1.RestorePhaseFailed
 	)
+	restored := func(reason string) []corev1.PodCondition {
+		return []corev1.PodCondition{{
+			Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse,
+			Reason: reason, Message: "agent report",
+		}}
+	}
 	groupFailure := corev1.PodCondition{Type: podcontract.GroupRestoreFailedCondition,
 		Status: corev1.ConditionTrue, Reason: snapshotv1alpha1.PodGroupReasonCoordinatorLost, Message: "coordinator"}
 	for _, tc := range []struct {
@@ -651,6 +657,7 @@ func TestRestoreMemberTable(t *testing.T) {
 		conditions     []corev1.PodCondition
 		gone           bool
 		reason         string
+		message        string
 	}{
 		{name: "waiting for pins", previous: pending, want: pending},
 		{name: "no report", previous: admitted, want: admitted},
@@ -667,6 +674,12 @@ func TestRestoreMemberTable(t *testing.T) {
 		{name: "waiting report", previous: admitted, conditions: []corev1.PodCondition{{
 			Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonGroupPending,
 		}, groupFailure}, want: admitted},
+		{name: "in progress", previous: admitted, conditions: append(restored(podcontract.RestoreReasonInProgress), restoreStartedReport), want: restoring},
+		{name: "snapshot pending", previous: admitted, conditions: restored(podcontract.RestoreReasonSnapshotPending), want: admitted},
+		{name: "content pending", previous: admitted, conditions: restored(podcontract.RestoreReasonContentPending), want: admitted},
+		{name: "partial success", previous: admitted, conditions: restored(podcontract.RestoreReasonPartiallySucceeded),
+			want: failed, reason: podcontract.RestoreReasonPartiallySucceeded},
+		{name: "unrecognized reason", previous: admitted, conditions: restored("FutureReason"), want: admitted, message: "FutureReason: agent report"},
 		{name: "target gone", previous: admitted, gone: true, want: failed, reason: snapshotv1alpha1.PodGroupReasonTargetPodDeleted},
 		{name: "already released", previous: released, gone: true, want: released},
 	} {
@@ -680,6 +693,9 @@ func TestRestoreMemberTable(t *testing.T) {
 			derivePodGroupRestoreMemberStatus(&member, podGroupRestoreMemberObservation{report: report, podDeleted: tc.gone})
 			assert.Equal(t, tc.want, member.Phase)
 			assert.Equal(t, tc.reason, member.Reason)
+			if tc.message != "" {
+				assert.Contains(t, member.Message, tc.message)
+			}
 		})
 	}
 }

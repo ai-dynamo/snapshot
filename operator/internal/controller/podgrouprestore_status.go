@@ -210,11 +210,15 @@ func derivePodGroupRestoreMemberStatus(m *snapshotv1alpha1.PodGroupRestoreMember
 	}
 	m.Reason, m.Message = "", ""
 	restored := report.restored
+	outcome := podcontract.RestoreOutcomePending
+	if restored != nil {
+		outcome = podcontract.ClassifyRestoreOutcome([]corev1.PodCondition{*restored})
+	}
+
 	switch {
-	case restored != nil && restored.Status == corev1.ConditionFalse &&
-		(restored.Reason == podcontract.RestoreReasonFailed || restored.Reason == podcontract.RestoreReasonIncompatible):
+	case outcome == podcontract.RestoreOutcomeFailed || outcome == podcontract.RestoreOutcomePartiallySucceeded:
 		cause := restored
-		if group := report.groupFailed; group != nil && group.Status == corev1.ConditionTrue {
+		if group := report.groupFailed; outcome == podcontract.RestoreOutcomeFailed && group != nil && group.Status == corev1.ConditionTrue {
 			cause = group
 		}
 		m.Phase, m.Reason, m.Message = snapshotv1alpha1.RestorePhaseFailed, cause.Reason, cause.Message
@@ -228,7 +232,7 @@ func derivePodGroupRestoreMemberStatus(m *snapshotv1alpha1.PodGroupRestoreMember
 	case observed.podDeleted:
 		m.Phase, m.Reason = snapshotv1alpha1.RestorePhaseFailed, snapshotv1alpha1.PodGroupReasonTargetPodDeleted
 		m.Message = fmt.Sprintf("Pod %q was lost before the member was released", m.Pod.Name)
-	case restored != nil && restored.Status == corev1.ConditionTrue:
+	case outcome == podcontract.RestoreOutcomeSucceeded:
 		m.Phase = snapshotv1alpha1.RestorePhaseReleased
 	case m.StartedAt != nil:
 		m.Phase = snapshotv1alpha1.RestorePhaseRestoring
@@ -236,6 +240,12 @@ func derivePodGroupRestoreMemberStatus(m *snapshotv1alpha1.PodGroupRestoreMember
 		m.Phase = snapshotv1alpha1.RestorePhaseAdmitted
 	default:
 		m.Phase = snapshotv1alpha1.RestorePhasePending
+	}
+
+	// A newer agent can publish a reason this operator does not yet understand.
+	if outcome == podcontract.RestoreOutcomeUnknown && !observed.podDeleted {
+		m.Message = capMessage(fmt.Sprintf("unrecognized restore report (%s) %s: %s", restored.Status, restored.Reason, restored.Message),
+			maxMemberMessageLength)
 	}
 }
 
