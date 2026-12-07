@@ -66,9 +66,8 @@ type PodGroupSnapshotReconciler struct {
 	AgentSelector  labels.Selector
 }
 
-// Reconcile observes the record and its members through the cache. Before an
-// irreversible transition, it confirms the observation through the API server
-// and derives status again from the persisted status.
+// Reconcile reads dependencies from the cache and confirms the facts needed
+// for each irreversible transition. It records verified progress before work.
 // It creates the capture record and binds the UID returned by Create in one
 // pass. Member PodSnapshots wait until a later pass with unchanged status,
 // after a live check of the request and record. Deletion removes the record
@@ -431,28 +430,29 @@ func readCheckpointMemberSnapshot(ctx context.Context, reader client.Reader, gro
 func resolveCheckpointMemberContent(ctx context.Context, reader client.Reader, snap *snapshotv1alpha1.PodSnapshot,
 	binding snapshotv1alpha1.ObjectIdentity, memberID string,
 ) (*snapshotv1alpha1.PodSnapshotContent, error) {
-	var content snapshotv1alpha1.PodSnapshotContent
-	if binding.UID != "" {
-		if err := reader.Get(ctx, client.ObjectKey{Name: binding.Name}, &content); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("get bound PodSnapshotContent %q of member %q: %w", binding.Name, memberID, err)
+	name := binding.Name
+	if binding.UID == "" {
+		if snap == nil {
+			return nil, nil
 		}
+		name = ptr.Deref(snap.Status.BoundPodSnapshotContentName, "")
+	}
+	if name == "" {
+		return nil, nil
+	}
+	var content snapshotv1alpha1.PodSnapshotContent
+	if err := reader.Get(ctx, client.ObjectKey{Name: name}, &content); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("get PodSnapshotContent %q of member %q: %w", name, memberID, err)
+	}
+	if binding.UID != "" {
 		if content.UID == binding.UID {
 			return &content, nil
 		}
-	} else if snap != nil && ptr.Deref(snap.Status.BoundPodSnapshotContentName, "") != "" {
-		name := *snap.Status.BoundPodSnapshotContentName
-		if err := reader.Get(ctx, client.ObjectKey{Name: name}, &content); err != nil {
-			if apierrors.IsNotFound(err) {
-				return nil, nil
-			}
-			return nil, fmt.Errorf("get PodSnapshotContent %q of member %q: %w", name, memberID, err)
-		}
-		if verifyContentBacklink(snap, &content) == nil && ptr.Equal(content.Spec.PodGroup, snap.Spec.PodGroup) {
-			return &content, nil
-		}
+	} else if verifyContentBacklink(snap, &content) == nil && ptr.Equal(content.Spec.PodGroup, snap.Spec.PodGroup) {
+		return &content, nil
 	}
 	return nil, nil
 }
@@ -481,7 +481,7 @@ func (r *PodGroupSnapshotReconciler) createMemberPodSnapshots(
 		if rank < 0 || rank >= len(group.Spec.Members) || group.Spec.Members[rank].ID != member.ID {
 			return fmt.Errorf("member %q has rank %d, which does not match spec.members", member.ID, rank)
 		}
-		if observed.member(rank).occupied == nil {
+		if observed.members[rank].occupied == nil {
 			pending[member.ID] = struct{}{}
 		}
 	}
@@ -519,15 +519,17 @@ func confirmCheckpointRecordForMembers(ctx context.Context, reader client.Reader
 	if err != nil {
 		return nil, err
 	}
-	if record == nil {
-		log.FromContext(ctx).V(1).Info("Skip pod group work", "group", client.ObjectKeyFromObject(group), "reason", "bound record not found")
-		return nil, nil
+	var reason string
+	switch {
+	case record == nil:
+		reason = "bound record not found"
+	case !groupContentIsOurs(group, record):
+		reason = "bound record UID changed"
+	default:
+		return record, nil
 	}
-	if !groupContentIsOurs(group, record) {
-		log.FromContext(ctx).V(1).Info("Skip pod group work", "group", client.ObjectKeyFromObject(group), "reason", "bound record UID changed")
-		return nil, nil
-	}
-	return record, nil
+	log.FromContext(ctx).V(1).Info("Skip pod group work", "group", client.ObjectKeyFromObject(group), "reason", reason)
+	return nil, nil
 }
 
 // snapshotAcceptsWork reports whether the group can create its record or children.
@@ -793,9 +795,6 @@ func podGroupBoundContentIndex(obj client.Object) []string {
 // SetupWithManager watches the group, its PodSnapshots and contents, and the
 // restore attempts that may hold its finalizer.
 func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	if r.NonCacheReadClient == nil {
-		return errors.New("pod group snapshot reconciler requires a non-cache read client")
-	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&snapshotv1alpha1.PodGroupSnapshot{}).
 		Watches(&snapshotv1alpha1.PodSnapshot{}, handler.EnqueueRequestsFromMapFunc(memberToPodGroupSnapshot)).
@@ -879,7 +878,7 @@ func (r *PodGroupSnapshotReconciler) groupContentToPodGroupSnapshot(ctx context.
 			return requests
 		}
 		return appendDistinctRequests(requests, listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupSnapshotList{},
-			client.MatchingFields{podGroupSnapshotUIDField: uid})...)
+			client.MatchingFields{podGroupUIDField: uid})...)
 	default:
 		return nil
 	}

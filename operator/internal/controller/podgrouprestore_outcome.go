@@ -98,13 +98,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormedRestore(
 	if err := r.applyRestoreProgress(ctx, restore, desired, claims); err != nil {
 		return ctrl.Result{}, err
 	}
-	wait := podGroupRequeue(observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))
-	if wait > 0 {
-		// Timers use time elapsed since observation, while outcomes use the
-		// read-start time to avoid missing a concurrent release.
-		wait = max(time.Nanosecond, time.Until(observed.deadline))
-	}
-	return ctrl.Result{RequeueAfter: wait}, nil
+	return ctrl.Result{RequeueAfter: podGroupDeadlineRequeue(observed.deadline, now, podGroupRestoreMemberViews(restore.Status.Members))}, nil
 }
 
 // resolveRestoreMembers reads the current reports of the fixed members.
@@ -204,7 +198,7 @@ func (r *PodGroupRestoreReconciler) confirmRestorePinning(ctx context.Context, r
 	} else if refusal := restoreSourceRefusal(restore, confirmed.snapshot); refusal.state == podGroupAdmissionRefused {
 		return observed, refusal, nil
 	}
-	candidatePins, refusal := observeRestorePins(restore, observed.members)
+	candidatePins, refusal := resolveRestorePins(restore, observed.members)
 	if refusal.state == podGroupAdmissionRefused || len(candidatePins) == 0 {
 		return observed, refusal, nil
 	}
@@ -237,7 +231,7 @@ func confirmRestorePins(ctx context.Context, reader client.Reader, restore *snap
 		return observed, podGroupAdmission{}, err
 	}
 	var refusal podGroupAdmission
-	observed.pins, refusal = observeRestorePins(restore, observed.members)
+	observed.pins, refusal = resolveRestorePins(restore, observed.members)
 	return observed, refusal, nil
 }
 
@@ -261,9 +255,9 @@ type restoreRuntimePin struct {
 	container       snapshotv1alpha1.PodGroupRestoreContainerStatus
 }
 
-// observeRestorePins returns pins only once every member can be pinned.
+// resolveRestorePins returns pins only once every member can be pinned.
 // A confirmed Pod loss refuses admission.
-func observeRestorePins(
+func resolveRestorePins(
 	restore *snapshotv1alpha1.PodGroupRestore, observed []podGroupRestoreMemberObservation,
 ) ([]restoreRuntimePin, podGroupAdmission) {
 	pins := make([]restoreRuntimePin, 0, len(observed))
@@ -280,6 +274,7 @@ func observeRestorePins(
 	if len(pins) == len(observed) && len(pins) != 0 {
 		return pins, podGroupAdmission{}
 	}
+	// No pins and no refusal means a destination is still waiting.
 	return nil, podGroupAdmission{}
 }
 

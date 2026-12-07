@@ -51,7 +51,7 @@ func makePodGroupReconciler(t *testing.T, objs ...client.Object) (*PodGroupSnaps
 		WithStatusSubresource(&snapshotv1alpha1.PodGroupSnapshot{}, &snapshotv1alpha1.PodGroupSnapshotContent{},
 			&snapshotv1alpha1.PodSnapshot{}, &snapshotv1alpha1.PodSnapshotContent{}, &snapshotv1alpha1.PodGroupRestore{}).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupBoundContentField, podGroupBoundContentIndex).
-		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupSnapshotUIDField, podGroupUIDIndex).
+		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupUIDField, podGroupUIDIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupSnapshotSourceField, podGroupSnapshotSourceIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupSnapshot{}, podGroupAgentWaitField, podGroupSnapshotAgentWaitIndex).
 		WithIndex(&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex).

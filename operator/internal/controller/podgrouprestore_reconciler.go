@@ -63,7 +63,8 @@ func (r *PodGroupRestoreReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 
 func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) (ctrl.Result, error) {
 	snapshot, snapshotErr := resolveRestoreSnapshot(ctx, r.Client, restore)
-	candidates, listErr := r.restoreCandidates(ctx, restore)
+	candidates, listErr := listRestoreCandidates(ctx, r.Client, restore,
+		client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
 	var observed restorePodsObservation
 	var readErr error
 	if listErr == nil {
@@ -74,7 +75,7 @@ func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context,
 	var members []restorePodObservation
 	var blocker, failure *podGroupCause
 	if readErr == nil && !formationExpired(restore, time.Now()) {
-		members, blocker, readErr = r.evaluateFormation(ctx, r.Client, observed)
+		members, blocker, readErr = r.resolveRestoreFormation(ctx, r.Client, observed)
 	}
 
 	// A single live read checks apparent loss and authorizes the transitions
@@ -114,19 +115,16 @@ func (r *PodGroupRestoreReconciler) reconcileFormingRestore(ctx context.Context,
 	if readErr != nil {
 		records = restoreIdentitiesAfterReadError(restore.Status.Pods, observed)
 		members, blocker = nil, nil
+		observed.source = restoreSource{}
 	}
-	desired := deriveRestoreFormationStatus(restore, records, observed.pods, members, blocker,
-		failure, observed.source.content, now)
-	if desired.FormedTime == nil && readErr == nil && (failure == nil || failure.reason != snapshotv1alpha1.PodGroupReasonCancelled) {
-		countFormingRestoreMembers(&desired, observed)
-	}
+	desired := deriveRestoreFormationStatus(restore, records, observed, members, blocker, failure, now)
 	if readErr != nil {
 		return ctrl.Result{}, r.recordRestoreReadError(ctx, restore, desired, readErr)
 	}
 	if err := r.applyRestoreProgress(ctx, restore, desired, observed.pods); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore, time.Now())}, nil
+	return ctrl.Result{RequeueAfter: restoreFormationRequeue(restore)}, nil
 }
 
 // restoreSnapshotConfirmation retains the current object even if it cannot
@@ -354,7 +352,7 @@ func (r *PodGroupRestoreReconciler) podToGroupRestores(ctx context.Context, obj 
 		client.MatchingFields{podGroupRestoreRecordedPodUIDField: string(obj.GetUID())})
 	if uid, claimed, err := podcontract.RestoreGroupClaimOf(obj.GetAnnotations()); claimed && err == nil {
 		requests = appendDistinctRequests(requests, listRequests(ctx, r.Client, &snapshotv1alpha1.PodGroupRestoreList{}, namespace,
-			client.MatchingFields{podGroupRestoreUIDField: string(uid)})...)
+			client.MatchingFields{podGroupUIDField: string(uid)})...)
 	}
 	if obj.GetAnnotations()[podcontract.RestoreFromGroupAnnotation] == "" {
 		return requests

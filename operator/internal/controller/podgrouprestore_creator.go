@@ -165,7 +165,9 @@ func groupRestorePodPredicate() predicate.Predicate {
 // SetupWithManager wakes waiting Pods when their snapshot appears or an attempt
 // releases its name.
 func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
-	snapshotEvents := handler.EnqueueRequestsFromMapFunc(r.snapshotCreated)
+	snapshotEvents := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
+		return r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(obj))
+	})
 	restoreEvents := handler.EnqueueRequestsFromMapFunc(r.restoreToPods)
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("podgrouprestore-creator").
@@ -173,11 +175,6 @@ func (r *PodGroupRestoreCreator) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&snapshotv1alpha1.PodGroupSnapshot{}, handler.Funcs{CreateFunc: snapshotEvents.Create}).
 		Watches(&snapshotv1alpha1.PodGroupRestore{}, handler.Funcs{CreateFunc: restoreEvents.Create, DeleteFunc: restoreEvents.Delete}).
 		Complete(r)
-}
-
-// snapshotCreated wakes Pods that may now find their snapshot.
-func (r *PodGroupRestoreCreator) snapshotCreated(ctx context.Context, obj client.Object) []reconcile.Request {
-	return r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(obj))
 }
 
 // restoreToPods wakes Pods on creation or deletion, including a foreign

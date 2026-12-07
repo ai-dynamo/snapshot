@@ -163,7 +163,8 @@ func listRestoreCandidates(ctx context.Context, reader client.Reader, restore *s
 
 // resolveRestorePods observes late registrations independently of the fixed members.
 func (r *PodGroupRestoreReconciler) resolveRestorePods(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) (restorePodsObservation, error) {
-	candidates, err := r.restoreCandidates(ctx, restore)
+	candidates, err := listRestoreCandidates(ctx, r.Client, restore,
+		client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
 	if err != nil {
 		return restorePodsObservation{}, err
 	}
@@ -175,10 +176,6 @@ func (r *PodGroupRestoreReconciler) resolveRestorePods(ctx context.Context, rest
 		return restorePodsObservation{}, err
 	}
 	return r.resolveRestoreRegistrations(ctx, restore, snapshot, candidates)
-}
-
-func (r *PodGroupRestoreReconciler) restoreCandidates(ctx context.Context, restore *snapshotv1alpha1.PodGroupRestore) ([]corev1.Pod, error) {
-	return listRestoreCandidates(ctx, r.Client, restore, client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
 }
 
 // resolveRestoreRegistrations uses the cache for registration. A recorded Pod

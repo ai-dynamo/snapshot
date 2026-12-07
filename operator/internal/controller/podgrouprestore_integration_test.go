@@ -105,11 +105,12 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	cached, _ := registrationReconciler(objects...)
 	snapshot, err := resolveRestoreSnapshot(ctx, cached.Client, restore)
 	require.NoError(t, err)
-	candidates, err := cached.restoreCandidates(ctx, restore)
+	candidates, err := listRestoreCandidates(ctx, cached.Client, restore,
+		client.MatchingFields{podGroupRestoreSourceField: restore.Spec.SnapshotRef.Name})
 	require.NoError(t, err)
 	observed, err := cached.resolveRestoreRegistrations(ctx, restore, snapshot, candidates)
 	require.NoError(t, err)
-	members, blocker, err := cached.evaluateFormation(ctx, cached.Client, observed)
+	members, blocker, err := cached.resolveRestoreFormation(ctx, cached.Client, observed)
 	require.NoError(t, err)
 	require.Nil(t, blocker)
 	require.Len(t, members, 2)
@@ -120,8 +121,7 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.NoError(t, cl.Create(ctx, restore))
 	r := &PodGroupRestoreReconciler{Client: cl, Recorder: record.NewFakeRecorder(10)}
 	// Report progress before any Pod has joined.
-	waiting := deriveRestoreFormationStatus(restore, nil, nil, nil, nil, nil, nil, time.Now())
-	countFormingRestoreMembers(&waiting, restorePodsObservation{source: observed.source})
+	waiting := deriveRestoreFormationStatus(restore, nil, restorePodsObservation{source: observed.source}, nil, nil, nil, time.Now())
 	wrote, err := r.recordStatus(ctx, restore, waiting)
 	require.NoError(t, err)
 	require.True(t, wrote)
@@ -130,7 +130,7 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 	require.NotNil(t, restore.Status.JoinedMembers)
 	assert.Zero(t, *restore.Status.JoinedMembers)
 
-	formed := deriveRestoreFormationStatus(restore, observed.podRecords(), observed.pods, members, nil, nil, observed.source.content, time.Now())
+	formed := deriveRestoreFormationStatus(restore, observed.podRecords(), observed, members, nil, nil, time.Now())
 	wrote, err = r.recordStatus(ctx, restore, formed)
 	require.NoError(t, err)
 	require.True(t, wrote)
@@ -156,7 +156,7 @@ func TestRestoreFormationStatusWritesTogether(t *testing.T) {
 		pins.members = append(pins.members, podGroupRestoreMemberObservation{pod: pod})
 	}
 	var refusal podGroupAdmission
-	pins.pins, refusal = observeRestorePins(restore, pins.members)
+	pins.pins, refusal = resolveRestorePins(restore, pins.members)
 	require.Len(t, pins.pins, len(restore.Status.Members))
 	require.Equal(t, podGroupAdmission{}, refusal)
 	wrote, err = r.recordStatus(ctx, restore, derivePodGroupRestoreStatus(restore, restore.Status.Pods, pins, refusal, time.Now()))

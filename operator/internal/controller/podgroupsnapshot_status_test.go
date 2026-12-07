@@ -100,10 +100,16 @@ func pgDerive(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnap
 func pgDeriveAt(spec *snapshotv1alpha1.PodGroupSnapshotSpec, observed podGroupSnapshotObservation,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time, admission podGroupAdmission,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
+	// The reconciler allocates one observation per member before reading.
+	if len(observed.members) < len(spec.Members) {
+		members := make([]podGroupMemberObservation, len(spec.Members))
+		copy(members, observed.members)
+		observed.members = members
+	}
 	group := &snapshotv1alpha1.PodGroupSnapshot{Spec: *spec}
 	record := pgGroupContent(group)
 	for rank, member := range spec.Members {
-		if observed.member(rank).content != nil || rank < len(previous.Members) &&
+		if observed.members[rank].content != nil || rank < len(previous.Members) &&
 			previous.Members[rank].Phase == snapshotv1alpha1.CheckpointPhaseCheckpointed {
 			content := pgContent(member.ID)
 			record.Status.Members = append(record.Status.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
@@ -146,7 +152,7 @@ func TestBindPodGroupSnapshotContent(t *testing.T) {
 		{ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-a", UID: "uid-a"}, NodeName: "node-a"},
 		{ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "pod-b", UID: "uid-b"}, NodeName: "node-b"},
 	}
-	observed := pgObserved()
+	observed := pgObserved(podGroupMemberObservation{}, podGroupMemberObservation{})
 	observed.groupContent = record
 	pending := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, podGroupAdmission{}, pgNow())
 
@@ -165,7 +171,7 @@ func TestBindPodGroupSnapshotContent(t *testing.T) {
 	}
 	sources[0].UID = "changed"
 	assert.Equal(t, types.UID("uid-a"), bound.Members[0].SourcePod.UID)
-	again := derivePodGroupSnapshotStatus(&group.Spec, pgObserved(), nil, bound, podGroupAdmission{}, pgNow())
+	again := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, bound, podGroupAdmission{}, pgNow())
 	assert.Equal(t, bound.Members, again.Members)
 }
 

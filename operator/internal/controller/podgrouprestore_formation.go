@@ -22,9 +22,9 @@ import (
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-// evaluateFormation checks the selected candidates, their nodes and the
+// resolveRestoreFormation checks the selected candidates, their nodes and the
 // destinations in the declared blocker order.
-func (r *PodGroupRestoreReconciler) evaluateFormation(
+func (r *PodGroupRestoreReconciler) resolveRestoreFormation(
 	ctx context.Context, agents client.Reader, pods restorePodsObservation,
 ) ([]restorePodObservation, *podGroupCause, error) {
 	members, blocker := resolveFormationMembers(pods)
@@ -104,7 +104,7 @@ func (r *PodGroupRestoreReconciler) confirmRestoreFormation(ctx context.Context,
 		}
 	}
 	// Placement depends on the agents on the confirmed member nodes.
-	members, blocker, err = r.evaluateFormation(ctx, r.NonCacheReadClient, live)
+	members, blocker, err = r.resolveRestoreFormation(ctx, r.NonCacheReadClient, live)
 	return members, discovered, blocker, err
 }
 
@@ -208,24 +208,25 @@ func podContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
 // formation clock or outcome. Formation writes all the fixed fields together.
 func deriveRestoreFormationStatus(
 	restore *snapshotv1alpha1.PodGroupRestore, recorded []snapshotv1alpha1.PodGroupRestorePod,
-	pods, members []restorePodObservation, blocker, failure *podGroupCause, content *snapshotv1alpha1.PodGroupSnapshotContent, now time.Time,
+	observed restorePodsObservation, members []restorePodObservation, blocker, failure *podGroupCause, now time.Time,
 ) snapshotv1alpha1.PodGroupRestoreStatus {
 	next := restore.Status.DeepCopy()
 	next.Pods = recorded
 	if next.FormedTime != nil {
 		return *next
 	}
-	if next.FormationStartTime == nil && recordedRestorePodIsScheduled(recorded, pods) {
+	if next.FormationStartTime == nil && recordedRestorePodIsScheduled(recorded, observed.pods) {
 		start := metav1.NewTime(now.Truncate(time.Second))
 		next.FormationStartTime = &start
 	}
 	if blocker != nil {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionFalse, *blocker, now)
 	}
+	content := observed.source.content
 	switch {
 	case failure != nil:
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue, *failure, now)
-	case len(members) != 0:
+	case len(members) != 0 && content != nil:
 		formed := metav1.NewTime(now.Truncate(time.Second))
 		next.FormedTime = &formed
 		next.GroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
@@ -242,6 +243,9 @@ func deriveRestoreFormationStatus(
 		next.ReleasedMembers = ptr.To(int32(0))
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionFormed, metav1.ConditionTrue,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonGroupFormed, fmt.Sprintf("all %d members have joined", len(next.Members))}, now)
+	}
+	if next.FormedTime == nil && (failure == nil || failure.reason != snapshotv1alpha1.PodGroupReasonCancelled) {
+		countFormingRestoreMembers(next, observed)
 	}
 	return *next
 }
@@ -274,9 +278,9 @@ func formationExpired(restore *snapshotv1alpha1.PodGroupRestore, now time.Time) 
 }
 
 // restoreFormationRequeue wakes an unfinished forming attempt at its timeout.
-func restoreFormationRequeue(restore *snapshotv1alpha1.PodGroupRestore, now time.Time) time.Duration {
+func restoreFormationRequeue(restore *snapshotv1alpha1.PodGroupRestore) time.Duration {
 	if !restoreAcceptsPods(restore) || restore.Status.FormedTime != nil || restore.Status.FormationStartTime == nil {
 		return 0
 	}
-	return max(time.Nanosecond, formationDeadline(restore.Status.FormationStartTime, restore.Spec.FormationTimeoutSeconds).Sub(now))
+	return requeueAtPodGroupDeadline(formationDeadline(restore.Status.FormationStartTime, restore.Spec.FormationTimeoutSeconds))
 }

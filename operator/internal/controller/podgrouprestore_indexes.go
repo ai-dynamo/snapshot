@@ -19,10 +19,9 @@ import (
 
 const (
 	podGroupRestoreSourceField         = "metadata.annotations." + podcontract.RestoreFromGroupAnnotation
-	podGroupRestoreUIDField            = "metadata.uid"
+	podGroupUIDField                   = "metadata.uid"
 	podGroupRestoreSnapshotUIDField    = "spec.snapshotRef.uid"
 	podGroupRestoreRecordedPodUIDField = "status.pods.uid"
-	podGroupSnapshotUIDField           = "metadata.uid"
 	podGroupSnapshotSourceField        = "spec.members.source.podRef.name"
 	podGroupAgentWaitField             = "status.agentWait"
 )
@@ -36,11 +35,11 @@ func IndexPodGroups(ctx context.Context, indexer client.FieldIndexer) error {
 		values client.IndexerFunc
 	}{
 		{&corev1.Pod{}, podGroupRestoreSourceField, podGroupRestoreSourceIndex},
-		{&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreUIDField, podGroupUIDIndex},
+		{&snapshotv1alpha1.PodGroupRestore{}, podGroupUIDField, podGroupUIDIndex},
 		{&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreSnapshotUIDField, podGroupRestoreSnapshotUIDIndex},
 		{&snapshotv1alpha1.PodGroupRestore{}, podGroupRestoreRecordedPodUIDField, podGroupRestoreRecordedPodUIDIndex},
 		{&snapshotv1alpha1.PodGroupSnapshot{}, podGroupBoundContentField, podGroupBoundContentIndex},
-		{&snapshotv1alpha1.PodGroupSnapshot{}, podGroupSnapshotUIDField, podGroupUIDIndex},
+		{&snapshotv1alpha1.PodGroupSnapshot{}, podGroupUIDField, podGroupUIDIndex},
 		{&snapshotv1alpha1.PodGroupSnapshot{}, podGroupSnapshotSourceField, podGroupSnapshotSourceIndex},
 		{&snapshotv1alpha1.PodGroupSnapshot{}, podGroupAgentWaitField, podGroupSnapshotAgentWaitIndex},
 		{&snapshotv1alpha1.PodGroupRestore{}, podGroupAgentWaitField, podGroupRestoreAgentWaitIndex},

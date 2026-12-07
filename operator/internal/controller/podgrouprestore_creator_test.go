@@ -325,7 +325,7 @@ func TestPodGroupRestoreCreatorWakeups(t *testing.T) {
 
 	snapshot := pgGroup("a")
 	require.NoError(t, r.Create(ctx, snapshot))
-	assert.Equal(t, []reconcile.Request{req}, r.snapshotCreated(ctx, snapshot))
+	assert.Equal(t, []reconcile.Request{req}, r.podsRestoringSnapshot(ctx, client.ObjectKeyFromObject(snapshot)))
 	_, err = r.Reconcile(ctx, req)
 	require.NoError(t, err)
 

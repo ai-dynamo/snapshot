@@ -49,13 +49,7 @@ type podGroupSnapshotObservation struct {
 	deadline time.Time
 }
 
-// member returns the observation of the member at rank, or an empty one.
-func (o podGroupSnapshotObservation) member(rank int) podGroupMemberObservation {
-	if rank < len(o.members) {
-		return o.members[rank]
-	}
-	return podGroupMemberObservation{}
-}
+const podGroupReasonCheckpointed = "Checkpointed"
 
 // The messages of a member failed by a cause of the whole group, and the
 // group's message when it is deleted before any member started.
@@ -136,7 +130,7 @@ func derivePodGroupSnapshotStatus(
 		if status.Phase == "" {
 			status.Phase = snapshotv1alpha1.CheckpointPhasePending
 		}
-		facts := observed.member(rank)
+		facts := observed.members[rank]
 		if !facts.unconfirmed {
 			deriveMemberStatus(&status, facts, bindings[member.ID])
 		}
@@ -148,7 +142,7 @@ func derivePodGroupSnapshotStatus(
 	next.TotalMembers = int32(attempt.outcomes.members)
 	next.CheckpointedMembers = ptr.To(int32(attempt.outcomes.members - attempt.outcomes.notDone))
 	for i := range next.Members {
-		if observed.member(i).unconfirmed {
+		if observed.members[i].unconfirmed {
 			continue
 		}
 		if m := &next.Members[i]; !isCheckpointPhaseFinal(m.Phase) {
@@ -170,7 +164,11 @@ func derivePodGroupSnapshotStatus(
 		ready := metav1.Condition{Status: metav1.ConditionFalse,
 			Reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, Message: "the PodGroupSnapshotContent is gone"}
 		if contentStatus != nil {
-			ready = *meta.FindStatusCondition(contentStatus.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+			condition := meta.FindStatusCondition(contentStatus.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+			if condition == nil {
+				return *next
+			}
+			ready = *condition
 		}
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, ready.Status,
 			podGroupCause{ready.Reason, ready.Message}, now)
@@ -276,7 +274,7 @@ func derivePodGroupSnapshotContentStatus(
 ) *snapshotv1alpha1.PodGroupSnapshotContentStatus {
 	record := observed.groupContent
 	ref := previous.BoundGroupContentRef
-	if record == nil || ref == nil || record.Name != ref.Name || record.UID != ref.UID {
+	if record == nil || ref == nil || record.Name != ref.Name || record.UID != ref.UID || len(record.Spec.Members) != len(observed.members) {
 		return nil
 	}
 	pins := make(map[string]*snapshotv1alpha1.ObjectIdentity, len(previous.Members))
@@ -287,7 +285,7 @@ func derivePodGroupSnapshotContentStatus(
 	bindings := podGroupContentBindings(next.Members)
 	var unavailable []string
 	for rank, member := range record.Spec.Members {
-		observation := observed.member(rank)
+		observation := observed.members[rank]
 		if observation.unconfirmed {
 			continue
 		}
@@ -321,7 +319,7 @@ func derivePodGroupSnapshotContentStatus(
 			podGroupCause{snapshotv1alpha1.PodGroupReasonArtifactUnavailable, strings.Join(unavailable, "; ")}, now)
 	} else {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionTrue,
-			podGroupCause{string(snapshotv1alpha1.CheckpointPhaseCheckpointed),
+			podGroupCause{podGroupReasonCheckpointed,
 				fmt.Sprintf("all %d members are checkpointed", len(record.Spec.Members))}, now)
 	}
 	return next

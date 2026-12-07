@@ -130,6 +130,12 @@ func podGroupDeadlineRequeue(deadline, observedAt time.Time, members []podGroupM
 	if podGroupRequeue(deadline, observedAt, members) == 0 {
 		return 0
 	}
+	return requeueAtPodGroupDeadline(deadline)
+}
+
+// requeueAtPodGroupDeadline keeps the delay positive because a nonpositive
+// RequeueAfter would leave a crossed deadline waiting for an unrelated event.
+func requeueAtPodGroupDeadline(deadline time.Time) time.Duration {
 	return max(time.Nanosecond, time.Until(deadline))
 }
 
