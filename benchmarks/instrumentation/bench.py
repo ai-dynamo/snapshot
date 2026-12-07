@@ -3,6 +3,7 @@
 
 """Run the guide application with optional timing and state-preservation hooks."""
 
+import os
 import json
 import runpy
 import time
@@ -12,6 +13,10 @@ start = time.monotonic()
 
 
 def mark(stage):
+    if stage == "application_ready":
+        control = Path("/snapshot-control/serving-events.jsonl")
+        with control.open("a") as stream:
+            stream.write(json.dumps(dict(stage=stage, wall_ns=time.time_ns())) + "\n")
     print(
         "COLD_BENCH "
         + json.dumps(
@@ -46,5 +51,6 @@ runpy.run_path(
         benchmark_mark=mark,
         benchmark_phase=phase,
         benchmark_token=RUN_TOKEN,
+        benchmark_first_response=os.environ.get("SNAPSHOT_BENCHMARK_FIRST_RESPONSE") == "true",
     ),
 )

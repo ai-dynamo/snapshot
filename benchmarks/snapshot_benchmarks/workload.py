@@ -71,6 +71,7 @@ def instrument_pod(pod, cfg, engine, model, run_id, *, restore=False):
         TORCH_EXTENSIONS_DIR="/compile-cache/torch-extensions",
         STARTUP_SPAN_DIRECTORY="/startup-spans",
         BENCHMARK_DETAILED_TIMING="1" if cfg.detailed_timing else "0",
+        SNAPSHOT_BENCHMARK_FIRST_RESPONSE="true" if cfg.first_response else "false",
         SNAPSHOT_TENSOR_PARALLEL_SIZE=str(model.tp),
     )
     values.update(engine.benchmark_env())
@@ -199,4 +200,24 @@ def instrument_pod(pod, cfg, engine, model, run_id, *, restore=False):
                     ],
                 )
             )
+    elif cfg.first_response and cfg.drop_page_cache:
+        # Use the same node page-cache policy before each restore as before
+        # the source. Otherwise later restore repetitions inherit hot files
+        # from earlier attempts while the cold sample starts after eviction.
+        spec["initContainers"].append(
+            dict(
+                name="drop-page-cache",
+                image=CACHE_HELPER_IMAGE,
+                imagePullPolicy="IfNotPresent",
+                command=[
+                    "python3", "-c",
+                    "import json,os; from pathlib import Path; "
+                    "os.sync(); Path('/proc/sys/vm/drop_caches').write_text('1\\n'); "
+                    "Path('/startup-spans/restore-cache-control.json').write_text("
+                    "json.dumps(dict(success=True,node_page_cache_dropped=True)))",
+                ],
+                securityContext=dict(privileged=True, runAsUser=0),
+                volumeMounts=[dict(name="startup-spans", mountPath="/startup-spans")],
+            )
+        )
     return pod

@@ -112,9 +112,9 @@ The source pod records the engine arguments.
 ### 5. Generate a Report
 
 Each run writes to `benchmarks/results/<date>-<git-sha>-<id>/`. JSON files at the top
-level contain complete results. Subdirectories contain manifests, admitted pods, logs,
-timing records, inference responses and failure details. The report reads complete
-results from the top level. Restore values show mean ± sample standard deviation
+level contain results. First-response runs also retain partial results there.
+Subdirectories contain manifests, admitted pods, logs, timing records, inference
+responses, and failure details. The report reads results from the top level. Restore values show mean ± sample standard deviation
 across the recorded attempts. Speedup uses the mean restore time:
 
 ```bash
@@ -131,6 +131,8 @@ uv run --project benchmarks python -m snapshot_benchmarks report \
 | `--node` | Node for both source and restore pods. |
 | `--engine-args` | JSON constructor arguments using the engine's Python API names. |
 | `--restore-count` | Number of restores per checkpoint; positive integer, default 3. |
+| `--first-response` | Add client-observed first-response samples for cold and restored workloads. |
+| `--repetitions` | Repeat the full `run` sequence sequentially; positive integer, default 1. |
 | `--keep` | Retain resources for debugging after the run. |
 | `--detailed-timing` | Enable engine-source patches and import tracing for the cold-start breakdown. Off by default. |
 | `--no-drop-page-cache` | Skip node page-cache eviction and weight residency verification. |
@@ -206,6 +208,39 @@ start with `sleep infinity` so a second engine does not start before checkpoint 
 Before the checkpoint, the application pauses requests and asks the engine to release KV
 memory. Weights remain on the GPU. SGLang requests KV-only release without a CPU
 weight backup. TRT-LLM uses its KV sleep/wakeup RPC.
+
+### First Successful Inference Response
+
+Add `--first-response --repetitions 3` to the `run` command for matched HTTP
+response measurements. Both paths use the same image, model, GPU allocation,
+engine arguments, prompt, and request handler. The cold source serves one
+request before it pauses for the checkpoint. Each restore serves the same
+request before the existing inference checks. Both paths generate one warm-up
+answer with the same prompt before HTTP sampling.
+
+Disable prefix reuse explicitly for comparable request cache conditions. Use
+`--engine-args '{"enable_prefix_caching":false}'` for vLLM, or
+`--engine-args '{"disable_radix_cache":true}'` for SGLang. The TensorRT-LLM
+guide disables block reuse. Snapshots retain compiled state from the source.
+This is an intentional difference from the fresh compilation cache on cold
+starts. First-response mode clears the node page cache before every restore
+when page-cache eviction is enabled. Reports reject ratios without this
+control, or when image-cache observations differ. Preload the engine image
+on the selected node for matching image-cache conditions.
+
+The JSON records scheduling, container startup, application readiness, and
+first response separately. HTTP durations use the client's monotonic clock
+inside the workload container. These durations exclude exec setup. Intervals
+that use Kubernetes timestamps have second precision and cross-clock
+uncertainty. First response means a complete, non-streaming response, not
+time to first token.
+
+Each sample retains its outcome and HTTP attempts, including failures and
+timeouts. Partial runs appear in the first-response report. Medians exclude
+failed or missing observations. Reports reject ratios when runtime identities
+or cache controls are missing or differ. Repeated runs with different controls
+appear in separate groups. Inspect the saved model inventory and manifests
+before comparing results from different clusters.
 
 ## Interpreting Results
 

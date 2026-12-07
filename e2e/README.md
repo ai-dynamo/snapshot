@@ -446,6 +446,28 @@ not the restore token. The worker also appends periodic observations to
 `/tmp/e2e-state/observations.log`; the observation count is only a liveness
 check that the restored process continues running after restore.
 
+### Deployment Snapshot Reuse
+
+`tests/test_deployment_reuse.py` verifies that one completed `SnapshotJob`
+supplies a Deployment through scale-to-zero, restart, and Pod replacement.
+The CPU case also scales to two replicas. It runs in the CPU cluster workflow
+and checks source state in each new Pod. The tests check resource UIDs and
+snapshot bindings after each transition.
+
+Run the opt-in GPU framework case sequentially with this command:
+
+```bash
+SNAPSHOT_E2E_DEPLOYMENT_REUSE=true SNAPSHOT_E2E_FRAMEWORK=vllm \
+  uv run --locked --project e2e pytest e2e/tests/test_deployment_reuse.py \
+  -m framework -n 0 -vv -s
+```
+
+The case uses the existing framework manifests and inference checks. It
+creates a separate application ConfigMap and model cache claim. Shared NFS
+model files remain unchanged. Set `SNAPSHOT_E2E_CONCURRENT_RESTORES=true` only
+when the selected node has capacity for two complete replicas. Without this
+setting, each restore uses the capacity of one replica.
+
 ## Framework Tests
 
 `tests/test_frameworks.py` checkpoints and restores each framework guide
