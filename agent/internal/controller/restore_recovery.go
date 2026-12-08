@@ -58,11 +58,11 @@ type budget struct {
 	time time.Duration
 }
 
-// nonRetryableCodes name the artifact or the request, so no attempt changes
-// them. A restore reads them by what they mean to a restore:
+// nonRetryablePageBrokerCodes name the artifact or the request, so no attempt
+// changes them. A restore reads them by what they mean to a restore:
 // TRANSACTION_NOT_FOUND ends a capture, but a restore only loses a handle on a
 // durable artifact.
-var nonRetryableCodes = map[pagebroker.Failure_Code]bool{
+var nonRetryablePageBrokerCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_ARTIFACT_NOT_FOUND:   true,
 	pagebroker.Failure_ARTIFACT_CORRUPT:     true,
 	pagebroker.Failure_UNSUPPORTED_ARTIFACT: true,
@@ -86,7 +86,7 @@ func failureCode(err error) pagebroker.Failure_Code {
 // attempts and time remain, and runs out of retries when they do not.
 func chooseRecovery(f *executor.RestoreFailure, ctxErr error, left budget) recovery {
 	switch {
-	case ctxErr != nil, f.NonRetryable, nonRetryableCodes[failureCode(f.Cause)], f.ContainerChanged:
+	case ctxErr != nil, f.NonRetryable, nonRetryablePageBrokerCodes[failureCode(f.Cause)], f.ContainerChanged:
 		return endRestore
 	case left.attempts <= 0 || left.time <= 0:
 		return retriesExhausted
@@ -157,7 +157,7 @@ func whyNotRetried(f *executor.RestoreFailure, ctxErr error) string {
 		return notRetriedTimedOut
 	case f.NonRetryable:
 		return notRetriedNonRetryable
-	case nonRetryableCodes[failureCode(f.Cause)]:
+	case nonRetryablePageBrokerCodes[failureCode(f.Cause)]:
 		return fmt.Sprintf(notRetriedPageBrokerCode, failureCode(f.Cause))
 	default:
 		return notRetriedContainerChanged
