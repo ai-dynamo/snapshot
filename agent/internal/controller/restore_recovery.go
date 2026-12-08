@@ -146,12 +146,12 @@ func (op *restoreOperation) attemptFailed(ctx, restoreCtx context.Context, recor
 		op.reportFailedAttempt(ctx, record, failure, recoveryNoRetriesLeft)
 		return op.failRestore(ctx, op.retriesExhausted(ctx, record, left.attempts > 0, err))
 	default:
-		op.reportFailedAttempt(ctx, record, failure, recoveryNotRetried+whyNotRetried(failure, restoreCtx.Err()))
+		op.reportFailedAttempt(ctx, record, failure, recoveryNotRetried+notRetriedReason(failure, restoreCtx.Err()))
 		return op.failRestore(ctx, err)
 	}
 }
 
-func whyNotRetried(f *executor.RestoreFailure, ctxErr error) string {
+func notRetriedReason(f *executor.RestoreFailure, ctxErr error) string {
 	switch {
 	case ctxErr != nil:
 		return notRetriedTimedOut
