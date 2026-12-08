@@ -100,7 +100,8 @@ Transaction::PrepareTransfer(std::shared_ptr<TransactionResources> resources, ui
 {
   deadline_ = Cancellation::Clock::now() + lifetime;
   if (artifact)
-    publication_ = CheckpointPublication{*artifact, {}, false, std::move(origin)};
+    publication_ = CheckpointPublication{
+        .artifact = *artifact, .pending_index = {}, .published = false, .origin = std::move(origin)};
   if (!resources)
     return;
   std::lock_guard lock(resources->mutex);

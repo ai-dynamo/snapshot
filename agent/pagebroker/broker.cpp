@@ -54,7 +54,6 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   return response;
 }
 
-
 // Builds the descriptor of a reply, without the S3 store and its credentials.
 PublishedArtifact
 ReplyDescriptor(const PublishedArtifact& artifact)
@@ -727,6 +726,8 @@ Response
 Broker::PrepareCheckpoint(const Request& request)
 {
   const auto& operation = request.prepare_staged_checkpoint();
+  if (operation.target().origin().size() > kMaxOriginBytes)
+    throw std::invalid_argument("origin record is too large");
   if (operation.has_target() && operation.target().storage().has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto artifact = engine.ResolveArtifactTarget(operation.target());

@@ -42,8 +42,8 @@ class S3StorageBackend {
   PreparedRestore PrepareRestore(const PublishedArtifact& storage, bool metadata_only,
       TransferMode mode, Cancellation cancellation) const;
 
-  // Writes `artifacts/<uid>/.origin` with the record, unless the object exists. An
-  // empty record writes nothing. The write is create-only and never replaces an object.
+  // Writes the origin record of the artifact unless the object exists. An empty
+  // record writes nothing.
   void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
 
   // Publishes payloads and the final index while retaining uncertain retry state.
@@ -72,6 +72,8 @@ class S3StorageBackend {
   S3Client& Client() const;
   // Places a key beneath the validated artifact's prefix.
   S3ObjectLocation Object(const PublishedArtifact& storage, const std::string& key) const;
+  // The configured prefix with its separator, or empty.
+  std::string KeyPrefix() const;
   // Uploads the planned files in one batch; overlapping writers are unsupported.
   void UploadFiles(const Path& source, const CheckpointInventory& inventory,
       const PublishedArtifact& storage, Cancellation cancellation) const;

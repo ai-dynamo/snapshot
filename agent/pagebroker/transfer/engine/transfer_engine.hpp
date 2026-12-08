@@ -36,8 +36,7 @@ struct CheckpointPublication {
   PublishedArtifact artifact;
   std::string pending_index;
   bool published = false;
-  // The `.origin` record that the publication writes below its artifact directory
-  // when the file is absent. Empty: nothing is written.
+  // Origin record to write when the artifact has none. Empty writes nothing.
   std::string origin;
 };
 

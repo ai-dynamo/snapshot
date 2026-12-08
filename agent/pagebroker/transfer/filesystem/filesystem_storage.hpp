@@ -75,20 +75,9 @@ RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destinati
 Path PrepareCheckpoint(const StorageBackend& destination, const Path& storage_root,
     const Path& staging_directory, const std::string& transaction_id, TransferMode mode);
 
-// Writes `artifacts/<uid>/.origin` next to the publication that destination names,
-// unless the file exists. It never changes an existing file, and an empty record
-// writes nothing. The record appears whole or not at all. The destination must
-// lie beneath storage_root and have the form `artifacts/<uid>/containers/<name>`.
+// Writes the origin record of the artifact that holds destination, whole or not
+// at all. An existing record is kept, and an empty origin writes nothing.
 void WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin);
-
-// Renames from to to in directory and fails with EEXIST when to exists.
-int RenameNoReplace(int directory, const char* from, const char* to);
-using RenameNoReplaceFn = int (*)(int directory, const char* from, const char* to);
-
-// Publishes the complete file temporary in directory as the origin record when the
-// name is absent, and removes temporary on every path. Never changes an existing
-// record. Without an atomic rename that keeps an existing file, it fails with ENOTSUP.
-void PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn rename_no_replace = RenameNoReplace);
 
 // Publishes by direct rename or staged copy, checking cancellation before promotion.
 void PublishCheckpoint(const Path& source, const StorageBackend& destination, const Path& storage_root,

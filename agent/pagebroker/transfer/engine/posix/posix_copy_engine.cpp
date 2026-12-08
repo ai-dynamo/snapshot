@@ -13,8 +13,6 @@ namespace snapshot::pagebroker {
 namespace fs = std::filesystem;
 
 namespace {
-constexpr char kNodeCacheArtifactsDirectory[] = "artifacts";
-
 Path
 CanonicalPath(Path path)
 {
@@ -27,7 +25,7 @@ PosixCopyEngine::PosixCopyEngine(Path storage_root, Path node_cache_root)
 {
   if (!node_cache_root.empty()) {
     node_cache_root_ = CanonicalPath(std::move(node_cache_root));
-    node_cache_artifacts_ = node_cache_root_ / kNodeCacheArtifactsDirectory;
+    node_cache_artifacts_ = node_cache_root_ / kArtifactsDirectory;
   }
 }
 

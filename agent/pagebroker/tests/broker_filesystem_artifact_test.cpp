@@ -413,4 +413,15 @@ TEST_F(BrokerFilesystemArtifactTest, WritesNoOriginFileForAnEmptyRecord)
   EXPECT_FALSE(fs::exists(Store() / "artifacts/content-uid/.origin"));
   EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "manifest.yaml"));
 }
+
+TEST_F(BrokerFilesystemArtifactTest, RefusesAnOriginRecordThatIsTooLarge)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target("main", std::string(64 * 1024 + 1, 'x'));
+  const auto response = broker.HandleRequest(request);
+  ASSERT_TRUE(response.has_failure()) << response.DebugString();
+  EXPECT_EQ(response.failure().code(), Failure::INVALID_REQUEST);
+  EXPECT_FALSE(fs::exists(Store() / "artifacts"));
+}
 }  // namespace snapshot::pagebroker

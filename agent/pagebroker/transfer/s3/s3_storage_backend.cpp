@@ -22,8 +22,6 @@ const std::string kPayloadPrefix = std::string(kPayloadDirectory) + "/";
 
 constexpr char kArtifactsPrefix[] = "artifacts/";
 constexpr char kContainersComponent[] = "/containers/";
-constexpr char kOriginName[] = ".origin";
-constexpr std::size_t kMaxOriginBytes = 64 * 1024;
 
 void
 ValidateArtifactHandle(std::string_view handle)
@@ -108,8 +106,13 @@ S3StorageBackend::ValidateArtifactDescriptor(const PublishedArtifact& storage) c
 S3ObjectLocation
 S3StorageBackend::Object(const PublishedArtifact& storage, const std::string& key) const
 {
-  const auto prefix = config_.prefix.empty() ? "" : config_.prefix + "/";
-  return {config_.bucket, prefix + storage.artifact_handle() + "/" + key};
+  return {config_.bucket, KeyPrefix() + storage.artifact_handle() + "/" + key};
+}
+
+std::string
+S3StorageBackend::KeyPrefix() const
+{
+  return config_.prefix.empty() ? "" : config_.prefix + "/";
 }
 
 void
@@ -219,13 +222,10 @@ S3StorageBackend::WriteOrigin(const PublishedArtifact& storage, const std::strin
 {
   if (origin.empty())
     return;
-  if (origin.size() > kMaxOriginBytes)
-    throw std::invalid_argument("origin record is too large");
   ValidateArtifactHandle(storage.artifact_handle());
   const auto& handle = storage.artifact_handle();
-  const auto prefix = config_.prefix.empty() ? "" : config_.prefix + "/";
   const S3ObjectLocation object{
-      config_.bucket, prefix + handle.substr(0, handle.find(kContainersComponent)) + "/" + kOriginName};
+      config_.bucket, KeyPrefix() + handle.substr(0, handle.find(kContainersComponent)) + "/" + kOriginName};
   auto& client = Client();
   if (client.Head(object, cancellation).has_value())
     return;

@@ -20,6 +20,13 @@ using Path = std::filesystem::path;
 // The file whose presence at the root of a publication marks it as complete.
 inline constexpr char kManifestName[] = "manifest.yaml";
 
+// A store keeps a publication at artifacts/<content UID>/containers/<container>
+// and the origin record of the artifact beside its containers directory.
+inline constexpr char kArtifactsDirectory[] = "artifacts";
+inline constexpr char kContainersDirectory[] = "containers";
+inline constexpr char kOriginName[] = ".origin";
+inline constexpr std::size_t kMaxOriginBytes = 64 * 1024;
+
 // Checks a single path component, rejecting separators, NUL bytes and dot components.
 inline bool
 IsSafePathComponent(const std::string& value)

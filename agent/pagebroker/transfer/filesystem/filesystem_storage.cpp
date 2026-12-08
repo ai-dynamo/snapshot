@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "filesystem_storage.hpp"
+#include "transfer/filesystem/origin_publication.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -14,6 +16,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -29,14 +32,23 @@ namespace {
 constexpr std::size_t kMaxArtifactUidBytes = 256;
 constexpr std::size_t kMaxContainerNameBytes = 63;
 
-// Layout of a publication below the directory of its store:
-// artifacts/<artifact UID>/containers/<container name>.
-constexpr char kArtifactsDirectory[] = "artifacts";
-constexpr char kContainersDirectory[] = "containers";
-constexpr char kOriginName[] = ".origin";
+// Writes all of bytes to descriptor. A failure throws std::system_error named by what.
+void
+WriteAll(int descriptor, std::string_view bytes, const char* what)
+{
+  std::size_t written = 0;
+  while (written < bytes.size()) {
+    const auto count = write(descriptor, bytes.data() + written, bytes.size() - written);
+    if (count < 0 && errno == EINTR)
+      continue;
+    if (count <= 0)
+      throw std::system_error(count < 0 ? errno : EIO, std::generic_category(), what);
+    written += static_cast<std::size_t>(count);
+  }
+}
 
-// Creates a file that does not exist and writes its bytes before it is closed.
-// Returns false when the name exists. A failed write removes the partial file.
+// Creates a file that does not exist and syncs its bytes. Returns false when
+// the name exists. A failed write removes the partial file.
 bool
 CreateFileExclusive(int directory, const char* name, const std::string& bytes)
 {
@@ -46,22 +58,14 @@ CreateFileExclusive(int directory, const char* name, const std::string& bytes)
       return false;
     throw std::system_error(errno, std::generic_category(), "create origin file");
   }
-  std::size_t written = 0;
-  while (written < bytes.size()) {
-    const auto count = write(file.get(), bytes.data() + written, bytes.size() - written);
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count <= 0) {
-      const int error = count < 0 ? errno : EIO;
-      unlinkat(directory, name, 0);
-      throw std::system_error(error, std::generic_category(), "write origin file");
-    }
-    written += static_cast<std::size_t>(count);
+  try {
+    WriteAll(file.get(), bytes, "write origin file");
+    if (fsync(file.get()) != 0)
+      throw std::system_error(errno, std::generic_category(), "write origin file");
   }
-  if (fsync(file.get()) != 0) {
-    const int error = errno;
+  catch (...) {
     unlinkat(directory, name, 0);
-    throw std::system_error(error, std::generic_category(), "write origin file");
+    throw;
   }
   return true;
 }
@@ -321,12 +325,6 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
   PublishOriginWithoutLink(fd, temporary.c_str());
 }
 
-int
-RenameNoReplace(int directory, const char* from, const char* to)
-{
-  return renameat2(directory, from, directory, to, RENAME_NOREPLACE);
-}
-
 void
 PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn rename_no_replace)
 {
@@ -334,7 +332,9 @@ PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn
     unlinkat(directory, temporary, 0);
     throw std::system_error(error, std::generic_category(), what);
   };
-  if (rename_no_replace(directory, temporary, kOriginName) == 0)
+  const int renamed = rename_no_replace ? rename_no_replace(directory, temporary, kOriginName)
+                                        : renameat2(directory, temporary, directory, kOriginName, RENAME_NOREPLACE);
+  if (renamed == 0)
     return;
   const int error = errno;
   if (error == EEXIST) {
