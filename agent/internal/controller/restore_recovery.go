@@ -75,9 +75,9 @@ var nonRetryablePageBrokerCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_INVALID_REQUEST:      true,
 }
 
-// snapshotUnusableCodes are the non-retryable codes that name the snapshot. The
-// others name this node's access or configuration, or the request.
-var snapshotUnusableCodes = map[pagebroker.Failure_Code]bool{
+// snapshotUnusablePageBrokerCodes are the non-retryable codes that name the
+// snapshot. The others name this node's access or configuration, or the request.
+var snapshotUnusablePageBrokerCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_ARTIFACT_NOT_FOUND:   true,
 	pagebroker.Failure_ARTIFACT_CORRUPT:     true,
 	pagebroker.Failure_UNSUPPORTED_ARTIFACT: true,
@@ -194,7 +194,7 @@ func failureSummary(f *executor.RestoreFailure) *types.FailureSummary {
 	return &types.FailureSummary{
 		Step:             string(f.Step),
 		Cause:            truncateUTF8(f.Cause.Error(), types.FailureCauseMaxBytes),
-		SnapshotUnusable: snapshotUnusableCodes[failureCode(f.Cause)],
+		SnapshotUnusable: snapshotUnusablePageBrokerCodes[failureCode(f.Cause)],
 	}
 }
 
