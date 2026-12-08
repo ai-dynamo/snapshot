@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -101,6 +102,56 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 	require.NoError(t, peer.Insert(within(t), "inspect.1.cmd", []byte{}))
 	assert.Equal(t, answer{"id": uint64(1), "ok": true, "value": []byte{}}, read(t, r.conn),
 		"the first get with id 1 is still the one answered, with its empty value")
+}
+
+func TestRelayKeepsAnIDWhileItsAnswerWaitsForTheWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &holdingStore{release: make(chan struct{})}
+		close(store.release)
+		meta := session.Meta{Members: []session.Member{{ID: "member-0"}}}
+		m := &Member{session: holdingSession{metaSession{meta: meta}, store}, id: "member-0"}
+		agent, peer := net.Pipe()
+		defer peer.Close()
+		done := make(chan error, 1)
+		go func() { done <- serveRelay(t.Context(), agent, m) }()
+		insert := func(id int, key string) {
+			write(t, peer, map[string]any{"op": "insert", "id": id, "key": key, "value": []byte(key)})
+		}
+
+		// The pipe has no buffer. The first answer holds the writer until read.
+		insert(1, "first")
+		synctest.Wait()
+		insert(2, "queued")
+		synctest.Wait()
+		require.EqualValues(t, 2, store.started.Load())
+		insert(2, "duplicate")
+		insert(3, "independent")
+		synctest.Wait()
+		require.EqualValues(t, 3, store.started.Load(), "only the independent insert can run")
+
+		require.Equal(t, answer{"id": uint64(1), "ok": true}, read(t, peer))
+		var replies []answer
+		reused := false
+		for range 3 {
+			a := read(t, peer)
+			if !reused && a["id"] == uint64(2) && a["ok"] == true {
+				insert(2, "immediate reuse")
+				reused = true
+			}
+			replies = append(replies, a)
+		}
+		require.True(t, reused)
+		replies = append(replies, read(t, peer))
+		assert.ElementsMatch(t, []answer{
+			{"id": uint64(2), "ok": true},
+			{"id": uint64(2), "ok": false, "code": "INVALID"},
+			{"id": uint64(3), "ok": true},
+			{"id": uint64(2), "ok": true},
+		}, replies)
+		require.EqualValues(t, 4, store.started.Load())
+		require.NoError(t, peer.Close())
+		require.NoError(t, <-done)
+	})
 }
 
 // The relays' leader reads every follower's reply at once, and the agent

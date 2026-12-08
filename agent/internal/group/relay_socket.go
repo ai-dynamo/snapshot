@@ -148,6 +148,7 @@ func serveRelay(ctx context.Context, conn net.Conn, m *Member) error {
 		member:   m,
 		store:    m.session.CuInterpose(),
 		pending:  make(map[uint64]bool),
+		writer:   make(chan struct{}, 1),
 		requests: semaphore.NewWeighted(int64(len(m.session.Meta().Members) - 1 + relayRequestsBesideGets)),
 		bytes:    semaphore.NewWeighted(maxRelayBytes),
 	}
@@ -188,8 +189,8 @@ type relayProxy struct {
 	member *Member
 	store  coordinator.Store
 
-	// writeMu serializes answers, so frames never interleave.
-	writeMu sync.Mutex
+	// writer serializes answers, so frames never interleave.
+	writer chan struct{}
 
 	// mu guards pending, the ids of the relay's requests not answered yet.
 	mu      sync.Mutex
@@ -250,15 +251,20 @@ func (p *relayProxy) start(ctx context.Context, req relayRequest, size int64) {
 	p.mu.Unlock()
 	p.running.Go(func() {
 		defer p.release(size)
-		if duplicate {
-			p.answer(req.Op, relayAnswer{ID: req.ID, Code: codeInvalid})
-			return
+		answer := relayAnswer{ID: req.ID, Code: codeInvalid}
+		if !duplicate {
+			answer = p.forward(ctx, req)
 		}
-		answer := p.forward(ctx, req)
-		// The id is free again by the time the relay reads the answer.
-		p.mu.Lock()
-		delete(p.pending, req.ID)
-		p.mu.Unlock()
+
+		p.writer <- struct{}{}
+		defer func() { <-p.writer }()
+		if !duplicate {
+			// Keep the id while its answer is queued. Once this writer starts
+			// the frame, the relay can reuse the id as soon as it reads it.
+			p.mu.Lock()
+			delete(p.pending, req.ID)
+			p.mu.Unlock()
+		}
 		p.answer(req.Op, answer)
 	})
 }
@@ -294,11 +300,9 @@ func (p *relayProxy) forward(ctx context.Context, req relayRequest) relayAnswer 
 	return answer
 }
 
-// answer writes one answer. The relay may be gone, which serveRelay learns
-// from reading, so a failed write is dropped.
+// answer writes one answer while the caller owns the writer. A failed write
+// is dropped because serveRelay learns from reading when the relay is gone.
 func (p *relayProxy) answer(op string, a relayAnswer) {
-	p.writeMu.Lock()
-	defer p.writeMu.Unlock()
 	// A get may have fetched its value before the session ended, then
 	// queued behind another writer. It must report the observed ending.
 	if op == opGet {
