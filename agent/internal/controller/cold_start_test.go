@@ -349,3 +349,98 @@ func TestColdStartStateNeedsEveryPart(t *testing.T) {
 		})
 	}
 }
+
+func TestTallyListsOnlyFailedAndRefusedDestinationsHeldToColdStart(t *testing.T) {
+	results := []restoreResult{
+		{destination: "a", state: restoreResultFailed, reason: "boom", coldStartPID: 11},
+		{destination: "b", state: restoreResultIncompatible, reason: "gpu-count", coldStartPID: 12},
+		{destination: "c", state: restoreResultFailed, reason: "boom"},
+		// A destination that restored, or has no result yet, is never held.
+		{destination: "d", state: restoreResultSucceeded, coldStartPID: 13},
+		{destination: "e", state: restoreResultPending, coldStartPID: 14},
+	}
+
+	tally := tallyRestoreResults(results)
+
+	assert.Equal(t, []string{"a", "b"}, tally.coldStarted)
+	assert.Equal(t, []string{"a", "c"}, tally.failed, "a held destination is still a failed one")
+	assert.Equal(t, []string{"b"}, tally.incompatible)
+}
+
+func TestVerdictEndsWithTheFallbackSentenceWhenADestinationColdStarts(t *testing.T) {
+	cases := []struct {
+		name        string
+		results     []restoreResult
+		wantReason  string
+		wantMessage string
+	}{
+		{
+			name:       "one destination, failed",
+			results:    []restoreResult{{destination: "main", state: restoreResultFailed, reason: "boom", coldStartPID: 1}},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for all 1 destination container(s) from PodSnapshot snap: main: boom. " +
+				"Falling back to the container command.",
+		},
+		{
+			name:       "one destination, refused",
+			results:    []restoreResult{{destination: "main", state: restoreResultIncompatible, reason: "gpu-count", coldStartPID: 1}},
+			wantReason: podcontract.RestoreReasonIncompatible,
+			wantMessage: "Refused restore; this node cannot run the checkpoint: gpu-count. " +
+				"Falling back to the container command.",
+		},
+		{
+			name: "one restored and one cold starts",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultSucceeded},
+				{destination: "b", state: restoreResultFailed, reason: "boom", coldStartPID: 2},
+			},
+			wantReason: podcontract.RestoreReasonPartiallySucceeded,
+			wantMessage: "Restored 1 of 2 destination containers from PodSnapshot snap; not restored: b: boom. " +
+				"Falling back to the container command for b.",
+		},
+		{
+			name: "one cold starts and one cannot",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "changed", coldStartPID: 0},
+				{destination: "b", state: restoreResultFailed, reason: "boom", coldStartPID: 2},
+			},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for all 2 destination container(s) from PodSnapshot snap: a: changed; b: boom. " +
+				"Falling back to the container command for b.",
+		},
+		{
+			name: "two cold start",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "x", coldStartPID: 1},
+				{destination: "b", state: restoreResultIncompatible, reason: "y", coldStartPID: 2},
+			},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for 1 destination container(s) and refused 1 incompatible destination(s) " +
+				"from PodSnapshot snap: a: x. Falling back to the container command for a, b.",
+		},
+		{
+			// The pass is not over, so the Pod has no terminal message to end.
+			name: "a destination is still pending",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "x", coldStartPID: 1},
+				{destination: "b", state: restoreResultPending},
+			},
+			wantReason:  podcontract.RestoreReasonInProgress,
+			wantMessage: "Restore from PodSnapshot snap remains in progress: 0 succeeded, 1 failed, 1 pending (b)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := tallyRestoreResults(tc.results).verdict("snap")
+			assert.Equal(t, tc.wantReason, verdict.reason)
+			assert.Equal(t, tc.wantMessage, verdict.message)
+		})
+	}
+}
+
+func TestWithFallbackSentenceDoesNotRepeatAFinalPeriod(t *testing.T) {
+	assert.Equal(t, "It failed. Falling back to the container command.",
+		withFallbackSentence("It failed.", []string{"main"}, 1))
+	assert.Equal(t, "It failed. Falling back to the container command for b.",
+		withFallbackSentence("It failed", []string{"b"}, 2))
+}

@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -116,4 +117,24 @@ func (op *restoreOperation) newColdStartState(ctx context.Context, policy podcon
 	}
 	state.proxyPID, state.proxyErr = op.coldStartTarget(ctx)
 	return state
+}
+
+// fallbackSentence is the end of the Restored condition's message when the
+// Pod has a destination that cold starts. It is the record that a cold start
+// was chosen: after an agent restart, the agent finds a Pod by it. As the
+// restore messages do, it names the destinations only when the Pod has more
+// than one.
+const fallbackSentence = "Falling back to the container command"
+
+// withFallbackSentence ends message with the fallback sentence for the
+// destinations that cold start, out of total destinations.
+func withFallbackSentence(message string, coldStarted []string, total int) string {
+	sentence := fallbackSentence
+	if total > 1 {
+		sentence += " for " + strings.Join(coldStarted, ", ")
+	}
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	return message + " " + sentence + "."
 }

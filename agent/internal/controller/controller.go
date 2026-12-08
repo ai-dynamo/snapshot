@@ -200,6 +200,10 @@ type restoreResult struct {
 	state       restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
+	// coldStartPID is the host PID of the restore proxy of a destination that
+	// failed or was refused, and is held to cold start. The agent writes the
+	// trigger to this process, the one it checked. It is 0 for any other result.
+	coldStartPID int
 }
 
 type restorePendingError struct {
@@ -1016,6 +1020,9 @@ type restoreTally struct {
 	incompatibilityReasons []string
 	// failureReasons holds "<destination>: <cause>" for each failed destination.
 	failureReasons []string
+	// coldStarted holds the failed or refused destinations that are held to
+	// cold start. They are also in failed or incompatible.
+	coldStarted []string
 }
 
 type restoreVerdict struct {
@@ -1048,6 +1055,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.succeeded = append(tally.succeeded, result.destination)
 		case restoreResultFailed:
 			tally.failed = append(tally.failed, result.destination)
+			tally.markColdStart(result)
 			reason := result.destination
 			if result.reason != "" {
 				reason = fmt.Sprintf("%s: %s", result.destination, result.reason)
@@ -1057,6 +1065,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.pending = append(tally.pending, result.destination)
 		case restoreResultIncompatible:
 			tally.incompatible = append(tally.incompatible, result.destination)
+			tally.markColdStart(result)
 			reason := result.reason
 			if len(results) > 1 {
 				reason = fmt.Sprintf("%s: %s", result.destination, reason)
@@ -1075,9 +1084,27 @@ func logWithStep(log logr.Logger, err error) logr.Logger {
 	return log
 }
 
+// markColdStart lists a failed or refused destination that is held to cold
+// start.
+func (t *restoreTally) markColdStart(result restoreResult) {
+	if result.coldStartPID != 0 {
+		t.coldStarted = append(t.coldStarted, result.destination)
+	}
+}
+
 // verdict concludes one pass, still in progress or terminal, from the counts
-// alone.
+// alone. A terminal verdict whose Pod has a destination held to cold start
+// ends its message with the fallback sentence. The reason stays the one the
+// counts give.
 func (t restoreTally) verdict(snapshotName string) restoreVerdict {
+	verdict := t.outcomeVerdict(snapshotName)
+	if len(t.pending) == 0 && len(t.coldStarted) != 0 {
+		verdict.message = withFallbackSentence(verdict.message, t.coldStarted, t.total)
+	}
+	return verdict
+}
+
+func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 	switch {
 	case len(t.pending) != 0:
 		return restoreVerdict{
