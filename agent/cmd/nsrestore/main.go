@@ -22,6 +22,13 @@ import (
 )
 
 func main() {
+	// Started through a bundle shim (criu, tar, ip), nsrestore is only a
+	// loader trampoline: it must not parse flags, log, or touch the
+	// environment, because its arguments and output belong to that binary.
+	if name := filepath.Base(os.Args[0]); nsmount.IsShim(name) {
+		runShim(name, os.Args[1:])
+	}
+
 	// Logs go to stderr so stdout is reserved for the structured result.
 	log := logging.ConfigureLogger("stderr").WithName("nsrestore")
 
@@ -191,33 +198,48 @@ func fatal(log logr.Logger, err error, msg string) {
 	os.Exit(1)
 }
 
-// useInjectedBundle points every binary and library lookup at the agent bundle
-// mounted into this namespace. The placeholder ships no restore tooling, so
-// criu, its shared libraries, and the binaries criu forks (ip, iptables-restore)
-// must all resolve from the bundle.
+// runShim replaces this process with the bundled binary called name, started
+// under the bundled loader (see the bundle layout comment in internal/nsmount).
+// It returns only by exiting, with status 127 like a shell that cannot run a
+// command, so criu reports the failure as the child's.
+func runShim(name string, args []string) {
+	executable, err := os.Executable()
+	if err == nil {
+		var loader string
+		var argv []string
+		loader, argv, err = nsmount.ShimCommand(executable, name, args)
+		if err == nil {
+			err = unix.Exec(loader, argv, os.Environ())
+		}
+	}
+	fmt.Fprintf(os.Stderr, "nsrestore: cannot run bundled %s under the bundled loader: %v\n", name, err)
+	os.Exit(127)
+}
+
+// useInjectedBundle points binary lookups at the agent bundle mounted into this
+// namespace. The placeholder ships no restore tooling, so criu and the binaries
+// criu forks (ip, tar) must resolve from the bundle.
 //
-// These are set on nsrestore's own environment rather than per-command: criu is
-// launched by go-criu, and criu in turn forks ip/iptables-restore, so neither
-// child is reachable through an exec.Cmd we control. Both inherit this environment.
-// nsrestore itself is a static binary, so LD_LIBRARY_PATH does not affect it.
+// PATH is set on nsrestore's own environment rather than per-command: criu is
+// launched by go-criu, and criu in turn forks ip and tar, so neither child is
+// reachable through an exec.Cmd we control. Both inherit this environment.
+// shim/ comes first so those children start under the bundled loader rather
+// than the placeholder's PT_INTERP.
 //
-// The inherited PATH and LD_LIBRARY_PATH are read from the process environment
-// directly — they arrive via the inherited env from the agent (execNSRestore sets
-// cmd.Env = os.Environ()), so no flags are needed to pass them through argv.
+// lib/ is deliberately not put on LD_LIBRARY_PATH. The bundled binaries reach it
+// through the loader's --library-path, and the placeholder's own binaries that
+// criu and tar start (sh, gzip) inherit this environment: lib/ holds libraries
+// built against the agent's glibc, such as libselinux, which those binaries
+// would load in place of their own and fail on an older glibc. The inherited
+// LD_LIBRARY_PATH is left alone, since it selects the CUDA driver library
+// cuda-checkpoint-helper loads.
+//
+// The inherited PATH arrives via the inherited env from the agent (execNSRestore
+// sets cmd.Env = os.Environ()), so no flag is needed to pass it through argv.
 func useInjectedBundle(bundleDir string) error {
-	libDir := filepath.Join(bundleDir, nsmount.BundleLibDir)
-	if inherited := os.Getenv("LD_LIBRARY_PATH"); inherited != "" {
-		libDir += ":" + inherited
-	}
-	if err := os.Setenv("LD_LIBRARY_PATH", libDir); err != nil {
-		return err
-	}
-	newPATH := bundleDir
+	newPATH := filepath.Join(bundleDir, nsmount.BundleShimDir) + ":" + bundleDir
 	if inherited := os.Getenv("PATH"); inherited != "" {
-		newPATH = bundleDir + ":" + inherited
+		newPATH += ":" + inherited
 	}
-	if err := os.Setenv("PATH", newPATH); err != nil {
-		return err
-	}
-	return nil
+	return os.Setenv("PATH", newPATH)
 }

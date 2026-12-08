@@ -348,24 +348,22 @@ func CaptureDeletedFiles(upperDir, checkpointDir string) (bool, error) {
 
 // restoreTarCmd builds the extraction command for a rootfs diff.
 //
-// The bundled tar runs under the bundled loader, named explicitly so the
-// kernel never consults its PT_INTERP and resolves libc from the placeholder.
-// See the bundle layout comment in internal/nsmount for why that is necessary
-// and why the loader's glibc is kept out of lib/.
+// The bundled tar runs under the bundled loader (nsmount.LoaderCommand), named
+// explicitly so the kernel never consults its PT_INTERP and resolves libc from
+// the placeholder. See the bundle layout comment in internal/nsmount for why
+// that is necessary and why the loader's glibc is kept out of lib/.
 //
 // bundleDir must be absolute. There is deliberately no PATH fallback: resolving
 // "tar" inside the placeholder would find the placeholder's own tar, which is
 // the failure this function exists to prevent.
 func restoreTarCmd(bundleDir string, args ...string) (*exec.Cmd, error) {
-	if !filepath.IsAbs(bundleDir) {
-		return nil, fmt.Errorf("bundle dir must be an absolute path, got %q", bundleDir)
+	loader, argv, err := nsmount.LoaderCommand(bundleDir, nsmount.BundleTar, args...)
+	if err != nil {
+		return nil, err
 	}
-	libcDir := filepath.Join(bundleDir, nsmount.BundleLibcDir)
-	argv := append([]string{
-		"--library-path", libcDir + ":" + filepath.Join(bundleDir, nsmount.BundleLibDir),
-		filepath.Join(bundleDir, nsmount.BundleTar),
-	}, args...)
-	return exec.Command(filepath.Join(libcDir, nsmount.BundleLoader), argv...), nil
+	cmd := exec.Command(loader)
+	cmd.Args = argv
+	return cmd, nil
 }
 
 // ApplyRootfsDiff extracts rootfs-diff.tar into the target root.

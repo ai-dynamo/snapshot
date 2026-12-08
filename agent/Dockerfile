@@ -402,7 +402,8 @@ COPY --from=coordinator-builder /snapshot-coordinator /usr/local/bin/snapshot-co
 # mount namespace at /tmp/snapshot-binaries during restore (internal/nsmount).
 # The placeholder ships none of this. nsrestore redirects all three lookup
 # mechanisms into the mount: criu's libdir -> criu-plugins/ (criu.overrideLibDir),
-# LD_LIBRARY_PATH -> lib/, and PATH -> the bundle root.
+# the loader's --library-path -> libc/ and lib/ (nsmount.LoaderCommand), and
+# PATH -> shim/, then the bundle root.
 RUN mkdir -p /snapshot-binaries/lib /snapshot-binaries/criu-plugins
 RUN mkdir -p /snapshot-binaries/snapshot-cuda \
     && install -m 0644 /usr/local/lib/snapshot/libcuinterpose.so /snapshot-binaries/snapshot-cuda/libcuinterpose.so \
@@ -414,26 +415,31 @@ COPY --from=criu-builder /criu-install/usr/local/sbin/criu /snapshot-binaries/cr
 COPY --from=criu-builder /criu-install/usr/local/lib/snapshot/criu-plugins/ /snapshot-binaries/criu-plugins/
 COPY --from=cuda-helper-builder /cuda-checkpoint-helper /snapshot-binaries/cuda-checkpoint-helper
 
-# Network binaries needed during restore:
+# Binaries criu and nsrestore start during restore:
 #   ip  — address/route restore (criu/net.c)
-#   tar — used by runtime.ApplyRootfsDiff
+#   tar — runtime.ApplyRootfsDiff, and criu's tmpfs image restore
 # Network lock is set to SKIP (--network-lock skip) in BuildRestoreOpts, so
 # criu never forks iptables-restore/ip6tables-restore on this path and neither
 # binary needs to be in the bundle. See BuildRestoreOpts for why SKIP is safe
 # for restore specifically.
-# ip resolves through PATH inside the namespace; tar is invoked by absolute
-# path under the bundled loader (see the libc/ stage below).
+# criu, ip and tar all run under the bundled loader (see the libc/ stage
+# below): runtime.restoreTarCmd names it for the rootfs diff, and shim/ holds
+# symlinks to the static nsrestore that do the same for the criu go-criu starts
+# and for the ip and tar criu starts from PATH (nsmount.BundleShims). The bundle
+# is mounted read-only, so the symlinks are made here.
 RUN set -eu; \
     cp -L "$(command -v ip)" "$(command -v tar)" /snapshot-binaries/; \
     chmod +x /snapshot-binaries/criu /snapshot-binaries/nsrestore /snapshot-binaries/snapshot-restore-proxy \
              /snapshot-binaries/cuda-checkpoint-helper \
-             /snapshot-binaries/ip /snapshot-binaries/tar
+             /snapshot-binaries/ip /snapshot-binaries/tar; \
+    mkdir -p /snapshot-binaries/shim; \
+    for name in criu tar ip; do ln -s ../nsrestore "/snapshot-binaries/shim/$name"; done
 
 # Shared-library closure of the bundled binaries and plugins.
 #
 # glibc (libc, libm, libpthread, libdl, librt, libresolv) and the loader are
-# deliberately excluded from lib/, which is on LD_LIBRARY_PATH for the directly
-# exec'd binaries; tar gets its own matched pair in libc/ below. The bundle
+# deliberately excluded from lib/; criu, ip and tar get them as a matched pair
+# in libc/ below. The bundle
 # layout comment in agent/internal/nsmount/injector.go has the reasoning.
 # Also excluded: libmvec, libutil, libanl, libnsl, libthread_db — same glibc
 # version-lock; libm matches only when followed by '.' or '-', not libmvec.
@@ -462,11 +468,13 @@ RUN set -eu; \
       fi; \
     done
 
-# Matched loader + glibc for the bundled tar, which runtime.restoreTarCmd
-# invokes as `<loader> --library-path ... tar`, where the loader is
-# ld-linux-x86-64.so.2 or ld-linux-aarch64.so.1 (nsmount.BundleLoader). This is what lets
-# tar run on placeholders older than AGENT_BASE_IMAGE. Keep it out of lib/ —
-# see the bundle layout comment in agent/internal/nsmount/injector.go.
+# Matched loader + glibc for criu, its plugins, ip and tar, which run as
+# `<loader> --library-path ... <binary>` (nsmount.LoaderCommand), where the
+# loader is ld-linux-x86-64.so.2 or ld-linux-aarch64.so.1 (nsmount.BundleLoader).
+# This is what lets them run on placeholders older than AGENT_BASE_IMAGE. Keep it
+# out of lib/ — see the bundle layout comment in agent/internal/nsmount/injector.go.
+# cuda-checkpoint-helper and the cuinterpose libraries do not run under it and
+# still need the placeholder's glibc to be 2.34 or newer.
 ARG TARGETARCH
 RUN set -eu; \
     case "${TARGETARCH}" in \
@@ -475,30 +483,42 @@ RUN set -eu; \
     esac; \
     mkdir -p /snapshot-binaries/libc; \
     cp -L "$(ldd /snapshot-binaries/tar | awk '/ld-linux/ && !/=>/ {print $1}')" "/snapshot-binaries/libc/${LOADER_NAME}"; \
-    ldd /snapshot-binaries/tar | awk '/=> \//{print $3}' \
+    for f in /snapshot-binaries/criu /snapshot-binaries/ip /snapshot-binaries/tar \
+             /snapshot-binaries/criu-plugins/*.so; do \
+      [ -f "$f" ] || continue; \
+      ldd "$f" | awk '/=> \//{print $3}'; \
+    done | sort -u \
     | grep -E '/(libc|libm|libmvec|libdl|libpthread|librt|libresolv)[.-]' \
     | xargs -r -I{} cp -Ln {} /snapshot-binaries/libc/
 
-# Post-condition: every library the loader-invoked tar resolves must come from
-# the bundle. Asserting "not found" is not enough — this stage's own glibc
-# satisfies the loader just as well, so an omitted libc/ would build green here
-# and only fail on a placeholder older than AGENT_BASE_IMAGE, which is the bug
-# this arrangement exists to prevent.
+# Post-condition: every library the loader-invoked binaries and plugins resolve
+# must come from the bundle. Asserting "not found" is not enough — this stage's
+# own glibc satisfies the loader just as well, so an omitted libc/ would build
+# green here and only fail on a placeholder older than AGENT_BASE_IMAGE, which is
+# the bug this arrangement exists to prevent. Then each binary must start
+# through its shim, as criu and go-criu start it.
 RUN set -eu; \
     case "${TARGETARCH}" in \
       amd64) LOADER=/snapshot-binaries/libc/ld-linux-x86-64.so.2 ;; \
       arm64) LOADER=/snapshot-binaries/libc/ld-linux-aarch64.so.1 ;; \
     esac; \
     LIBPATH=/snapshot-binaries/libc:/snapshot-binaries/lib; \
-    escaped=$("$LOADER" --library-path "$LIBPATH" --list /snapshot-binaries/tar \
-              | awk '/=>/{print $3}' | grep -v '^/snapshot-binaries/' || true); \
-    if [ -n "$escaped" ]; then \
-      echo "ERROR: bundled tar resolves outside the bundle:" >&2; \
-      echo "$escaped" >&2; \
-      "$LOADER" --library-path "$LIBPATH" --list /snapshot-binaries/tar >&2; \
-      exit 1; \
-    fi; \
-    "$LOADER" --library-path "$LIBPATH" /snapshot-binaries/tar --version >/dev/null
+    for f in /snapshot-binaries/criu /snapshot-binaries/ip /snapshot-binaries/tar \
+             /snapshot-binaries/criu-plugins/*.so; do \
+      [ -f "$f" ] || continue; \
+      escaped=$("$LOADER" --library-path "$LIBPATH" --list "$f" \
+                | awk '/=>/{print $3}' | grep -v '^/snapshot-binaries/' || true); \
+      if [ -n "$escaped" ]; then \
+        echo "ERROR: bundled $f resolves outside the bundle:" >&2; \
+        echo "$escaped" >&2; \
+        "$LOADER" --library-path "$LIBPATH" --list "$f" >&2; \
+        exit 1; \
+      fi; \
+    done; \
+    "$LOADER" --library-path "$LIBPATH" /snapshot-binaries/tar --version >/dev/null; \
+    /snapshot-binaries/shim/criu --version >/dev/null; \
+    /snapshot-binaries/shim/tar --version >/dev/null; \
+    /snapshot-binaries/shim/ip -V >/dev/null
 
 COPY --from=sources /sources /legal/source
 
