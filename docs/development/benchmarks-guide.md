@@ -156,6 +156,20 @@ the list. Entries can set `tp`, `ep`, `engine_args` and `env`. Use the same
 cluster, image and PVC flags with `sweep`, plus `--models FILE` for a custom
 list. `--tp` and `--ep` override the list's values.
 
+With `--first-response`, model `env` overrides support the settings below.
+Other overrides fail before workload creation. Reports record effective values
+after the harness applies its settings, so different runtime settings form
+separate groups.
+
+| Settings | Environment Variables |
+| --- | --- |
+| vLLM sizing | `VLLM_MAX_MODEL_LEN`, `VLLM_GPU_MEMORY_UTILIZATION` |
+| SGLang sizing | `SGLANG_CONTEXT_LENGTH`, `SGLANG_PAGE_SIZE` |
+| TensorRT-LLM sizing | `TRTLLM_MAX_NUM_TOKENS`, `TRTLLM_MAX_BATCH_SIZE`, `TRTLLM_FREE_GPU_MEMORY_FRACTION` |
+| CPU threads | `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `NUMEXPR_NUM_THREADS` |
+| Offline FlashInfer artifacts | `FLASHINFER_NO_DOWNLOAD`, `FLASHINFER_CUBIN_DIR` |
+| Instrumentation | `BENCHMARK_DETAILED_TIMING` (set by `--detailed-timing`) |
+
 ## Offline Runs
 
 Copy the model files to the model PVC before the run. The runner mounts it read-only and

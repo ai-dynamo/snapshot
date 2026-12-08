@@ -10,6 +10,18 @@ from snapshot_benchmarks.engines.common import ROOT, set_env
 # Official multi-platform Python image; the privileged helper needs only stdlib.
 CACHE_HELPER_IMAGE = "docker.io/library/python:3.12-slim@sha256:cb33f7f771ecec2ef1225cf39b159591a040391bd73e4c01f00fdfc4c47611d2"
 
+# These runtime settings are safe to copy into comparison controls. Reject
+# other model overrides in first-response mode rather than silently pooling
+# different runtimes or recording credentials in the comparison evidence.
+FIRST_RESPONSE_ENV_KEYS = frozenset({
+    "VLLM_MAX_MODEL_LEN", "VLLM_GPU_MEMORY_UTILIZATION",
+    "SGLANG_CONTEXT_LENGTH", "SGLANG_PAGE_SIZE",
+    "TRTLLM_MAX_NUM_TOKENS", "TRTLLM_MAX_BATCH_SIZE",
+    "TRTLLM_FREE_GPU_MEMORY_FRACTION", "BENCHMARK_DETAILED_TIMING",
+    "OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS", "FLASHINFER_NO_DOWNLOAD", "FLASHINFER_CUBIN_DIR",
+})
+
 
 def app_configmap(engine, namespace, name):
     data = {"app.py": (ROOT / "docs/using-snapshot" / engine.guide / "app.py").read_text()}
@@ -28,6 +40,13 @@ def app_configmap(engine, namespace, name):
 
 
 def instrument_pod(pod, cfg, engine, model, run_id, *, restore=False):
+    if cfg.first_response:
+        unsupported = set(model.env or {}) - FIRST_RESPONSE_ENV_KEYS
+        if unsupported:
+            raise ValueError(
+                "Unsupported model environment overrides in first-response mode: "
+                + ", ".join(sorted(unsupported))
+            )
     extra = engine.constructor_args(model)
     spec = pod["spec"]
     spec["restartPolicy"] = "Never"

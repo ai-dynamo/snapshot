@@ -86,6 +86,7 @@ def result(samples):
             prefix_cache_disabled=True,
             detailed_timing=False,
             framework_environment={"BENCHMARK_DETAILED_TIMING": "0"},
+            runtime_overrides={},
             code_revision="fake-commit",
         ),
     ).to_json_dict()
@@ -540,3 +541,105 @@ def test_reports_separate_instrumentation_modes_and_unknown_mode():
     assert "test | 2 |" not in report.render([basic, unknown])
     assert "missing or invalid detailed_timing" in report.render([unknown])
     assert analysis.summarize_group([unknown])["ratio"] is None
+
+
+def test_grouping_uses_stable_file_identity_and_preserves_raw_residency():
+    record = result([sample(), sample("restore", 2)])
+    files = [
+        dict(file="part-1.safetensors", bytes=10, total_pages=3,
+             resident_pages_after_node_drop=2, resident_pages_after=0),
+        dict(file="part-2.safetensors", bytes=20, total_pages=5,
+             resident_pages_after_node_drop=0, resident_pages_after=0),
+    ]
+    record["first_response_controls"]["model_inventory"]["files"] = files
+    second = copy.deepcopy(record)
+    repeated_files = second["first_response_controls"]["model_inventory"]["files"]
+    repeated_files[0]["resident_pages_after_node_drop"] = 0
+    repeated_files.reverse()
+    second["first_responses"][0] = sample(seconds=20)
+    original = copy.deepcopy([record, second])
+    text = report.render([record, second])
+    assert "test | 2 | 2/2/2 | 15.000" in text
+    assert [record, second] == original
+    assert files[0]["resident_pages_after_node_drop"] == 2
+
+
+@pytest.mark.parametrize("field,value", [("file", "different.safetensors"), ("bytes", 2)])
+def test_different_model_files_still_separate_groups(field, value):
+    record = result([sample(), sample("restore", 2)])
+    second = copy.deepcopy(record)
+    second["first_response_controls"]["model_inventory"]["files"][0][field] = value
+    assert "test | 2 |" not in report.render([record, second])
+
+
+def test_effective_runtime_overrides_control_grouping(tmp_path):
+    records = []
+
+    def observe(cfg, pod, role, samples, folder, *, timeout):
+        samples.append(sample(role))
+
+    for index, threads in enumerate(("1", "1", "8")):
+        with cluster() as mocks, patch.object(first, "observe", side_effect=observe):
+            measured, token = mocks["measurement.source_measurement"].return_value
+            measured["page_cache"] = result([])["first_response_controls"]["model_inventory"]
+            record = run.run_benchmark(
+                replace(config(), first_response=True), cli.ENGINES["vllm"],
+                ModelSpec(
+                    "Test", "/hf-cache/test", engine_args={"enable_prefix_caching": False},
+                    env={"OMP_NUM_THREADS": threads, "BENCHMARK_DETAILED_TIMING": "1"},
+                ),
+                image="test", evidence_dir=tmp_path, run_id=f"runtime-{index}",
+                progress=lambda _: None,
+            )
+        environment = record.first_response_controls["framework_environment"]
+        assert environment["OMP_NUM_THREADS"] == threads
+        # The harness overwrites this requested value: record what actually runs.
+        assert environment["BENCHMARK_DETAILED_TIMING"] == "0"
+        assert record.first_response_controls["runtime_overrides"] == {
+            "OMP_NUM_THREADS": threads, "BENCHMARK_DETAILED_TIMING": "0",
+        }
+        records.append(record.to_json_dict())
+    assert "Test | 2 |" in report.render(records[:2])
+    text = report.render(records)
+    assert "Test | 3 |" not in text
+    assert "Test | 2 |" in text
+    assert "Test | 1 |" in text
+    assert text.count("matched controls") == 2
+
+
+@pytest.mark.parametrize("engine", sorted(cli.ENGINES))
+def test_first_response_rejects_untracked_overrides_before_creating_workloads(tmp_path, engine):
+    secret = "obviously-fake-test-value"
+    with cluster() as mocks:
+        with pytest.raises(ValueError, match="Unsupported model environment overrides") as caught:
+            run.run_benchmark(
+                replace(config(), first_response=True), cli.ENGINES[engine],
+                ModelSpec("Test", "/hf-cache/test", env={"CUSTOM_API_TOKEN": secret}),
+                image="test", evidence_dir=tmp_path, run_id="untracked-env",
+                progress=lambda _: None,
+            )
+        mocks["k8s.create_pod"].assert_not_called()
+        mocks["api"].create_namespaced_config_map.assert_not_called()
+    assert secret not in str(caught.value)
+    assert all(secret not in path.read_text() for path in tmp_path.rglob("*.json"))
+
+
+def test_regular_benchmark_still_accepts_other_environment_overrides():
+    engine = cli.ENGINES["vllm"]
+    model = ModelSpec("Test", "/hf-cache/test", env={"CUSTOM_RUNTIME_SETTING": "test"})
+    manifest = engine.build_source_pod(
+        name="source", namespace="workloads", image="test", model=model,
+    )
+    manifest = run.instrument_pod(manifest, config(), engine, model, "runtime")
+    main = next(c for c in manifest["spec"]["containers"] if c["name"] == "main")
+    assert {entry["name"]: entry.get("value") for entry in main["env"]}[
+        "CUSTOM_RUNTIME_SETTING"
+    ] == "test"
+
+
+def test_records_without_override_coverage_cannot_supply_a_ratio():
+    record = result([sample(), sample("restore", 2)])
+    del record["first_response_controls"]["runtime_overrides"]
+    assert "missing runtime_overrides" in analysis.comparison_errors(record)
+    assert analysis.summarize_group([record])["ratio"] is None
+    assert "1/1/1 | 10.000" in report.render([record])

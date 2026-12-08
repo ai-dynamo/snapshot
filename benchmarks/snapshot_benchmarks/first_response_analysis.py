@@ -96,6 +96,7 @@ def comparison_errors(result):
         "prompt",
         "model_inventory",
         "framework_environment",
+        "runtime_overrides",
         "code_revision",
     ):
         if key not in controls or controls[key] is None:
