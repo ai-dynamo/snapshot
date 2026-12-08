@@ -62,11 +62,11 @@ type budget struct {
 	time time.Duration
 }
 
-// nonRetryableCodes name the artifact or the request, so no attempt changes
-// them. A restore reads them by what they mean to a restore:
+// nonRetryablePageBrokerCodes name the artifact or the request, so no attempt
+// changes them. A restore reads them by what they mean to a restore:
 // TRANSACTION_NOT_FOUND ends a capture, but a restore only loses a handle on a
 // durable artifact.
-var nonRetryableCodes = map[pagebroker.Failure_Code]bool{
+var nonRetryablePageBrokerCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_ARTIFACT_NOT_FOUND:   true,
 	pagebroker.Failure_ARTIFACT_CORRUPT:     true,
 	pagebroker.Failure_UNSUPPORTED_ARTIFACT: true,
@@ -75,9 +75,9 @@ var nonRetryableCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_INVALID_REQUEST:      true,
 }
 
-// snapshotUnusableCodes are the non-retryable codes that name the snapshot. The
-// others name this node's access or configuration, or the request.
-var snapshotUnusableCodes = map[pagebroker.Failure_Code]bool{
+// snapshotUnusablePageBrokerCodes are the non-retryable codes that name the
+// snapshot. The others name this node's access or configuration, or the request.
+var snapshotUnusablePageBrokerCodes = map[pagebroker.Failure_Code]bool{
 	pagebroker.Failure_ARTIFACT_NOT_FOUND:   true,
 	pagebroker.Failure_ARTIFACT_CORRUPT:     true,
 	pagebroker.Failure_UNSUPPORTED_ARTIFACT: true,
@@ -98,7 +98,7 @@ func failureCode(err error) pagebroker.Failure_Code {
 // attempts and time remain, and runs out of retries when they do not.
 func chooseRecovery(f *executor.RestoreFailure, ctxErr error, left budget) recovery {
 	switch {
-	case ctxErr != nil, f.NonRetryable, nonRetryableCodes[failureCode(f.Cause)], f.ContainerChanged:
+	case ctxErr != nil, f.NonRetryable, nonRetryablePageBrokerCodes[failureCode(f.Cause)], f.ContainerChanged:
 		return endRestore
 	case left.attempts <= 0 || left.time <= 0:
 		return retriesExhausted
@@ -171,7 +171,7 @@ func (op *restoreOperation) attemptFailed(ctx, restoreCtx context.Context, recor
 		op.reportFailedAttempt(ctx, record, failure, recoveryNoRetriesLeft)
 		err = op.failRestore(ctx, op.retriesExhausted(ctx, record, left.attempts > 0, err))
 	default:
-		op.reportFailedAttempt(ctx, record, failure, recoveryNotRetried+whyNotRetried(failure, restoreCtx.Err()))
+		op.reportFailedAttempt(ctx, record, failure, recoveryNotRetried+notRetriedReason(failure, restoreCtx.Err()))
 		err = op.failRestore(ctx, err)
 	}
 	op.recordLastFailure(record, failure)
@@ -194,17 +194,17 @@ func failureSummary(f *executor.RestoreFailure) *types.FailureSummary {
 	return &types.FailureSummary{
 		Step:             string(f.Step),
 		Cause:            truncateUTF8(f.Cause.Error(), types.FailureCauseMaxBytes),
-		SnapshotUnusable: snapshotUnusableCodes[failureCode(f.Cause)],
+		SnapshotUnusable: snapshotUnusablePageBrokerCodes[failureCode(f.Cause)],
 	}
 }
 
-func whyNotRetried(f *executor.RestoreFailure, ctxErr error) string {
+func notRetriedReason(f *executor.RestoreFailure, ctxErr error) string {
 	switch {
 	case ctxErr != nil:
 		return notRetriedTimedOut
 	case f.NonRetryable:
 		return notRetriedNonRetryable
-	case nonRetryableCodes[failureCode(f.Cause)]:
+	case nonRetryablePageBrokerCodes[failureCode(f.Cause)]:
 		return fmt.Sprintf(notRetriedPageBrokerCode, failureCode(f.Cause))
 	default:
 		return notRetriedContainerChanged
@@ -216,7 +216,7 @@ func whyNotRetried(f *executor.RestoreFailure, ctxErr error) string {
 func (op *restoreOperation) containerRunning(ctx context.Context) bool {
 	running, err := op.controller.runtime.ContainerRunning(ctx, op.containerID)
 	if err != nil {
-		op.log.V(1).Info("Cannot read the container's state; taking it as running", "error", err.Error())
+		op.log.Error(err, "Cannot read the container's state; taking it as running")
 		return true
 	}
 	return running
