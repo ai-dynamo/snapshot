@@ -23,7 +23,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
@@ -192,28 +191,37 @@ func TestRelayAnswersTheLeadersReadsInTheOrderTheirRepliesArrive(t *testing.T) {
 // A successful get carries its value even when the value is empty, as an
 // empty bin, and no other answer has the field.
 func TestRelayAnswerCarriesAValueOnlyForAGet(t *testing.T) {
-	// The fields every case starts with: a map of that many fields, then
-	// id as a uint 64 and ok as true.
-	idAndOK := func(fields byte) []byte {
-		return append([]byte{0x80 | fields}, "\xa2id\xcf\x00\x00\x00\x00\x00\x00\x00\x01\xa2ok\xc3"...)
-	}
 	for _, tc := range []struct {
-		name  string
-		op    string
-		value []byte
-		want  []byte
+		name       string
+		op         string
+		storeValue []byte
+		wantValue  []byte // nil means the field must be absent.
 	}{
-		{"a get of a nil value", opGet, nil, append(idAndOK(3), "\xa5value\xc4\x00"...)},
-		{"a get of an empty value", opGet, []byte{}, append(idAndOK(3), "\xa5value\xc4\x00"...)},
-		{"a get of a value", opGet, []byte("records"), append(idAndOK(3), "\xa5value\xc4\x07records"...)},
-		{"an insert", opInsert, []byte("records"), idAndOK(2)},
+		{"a get of a nil value", opGet, nil, []byte{}},
+		{"a get of an empty value", opGet, []byte{}, []byte{}},
+		{"a get of a value", opGet, []byte("records"), []byte("records")},
+		{"an insert", opInsert, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			p := &relayProxy{store: recordedStore{record: tc.value}}
-			got := forwarded(p, within(t), relayRequest{Op: tc.op, ID: 1, Key: "records", Value: tc.value})
-			body, err := msgpack.Marshal(&got)
+			p := &relayProxy{store: recordedStore{record: tc.storeValue}}
+			req := relayRequest{Op: tc.op, ID: 1, Key: "records"}
+			if tc.op == opInsert {
+				req.Value = []byte("inserted")
+			}
+			got := forwarded(p, within(t), req)
+			frame, err := encodeRelayFrame(&got)
 			require.NoError(t, err)
-			assert.Equal(t, tc.want, body)
+			reply, err := relaytest.ReadFrame(bytes.NewReader(frame))
+			require.NoError(t, err)
+			require.EqualValues(t, 1, reply["id"])
+			require.Equal(t, true, reply["ok"])
+			if tc.wantValue == nil {
+				require.Len(t, reply, 2)
+				require.NotContains(t, reply, "value")
+			} else {
+				require.Len(t, reply, 3)
+				require.Equal(t, tc.wantValue, reply["value"])
+			}
 		})
 	}
 }

@@ -6,7 +6,9 @@
 package relaytest
 
 import (
+	"bytes"
 	"encoding/binary"
+	"errors"
 	"io"
 
 	"github.com/vmihailenco/msgpack/v5"
@@ -35,5 +37,12 @@ func ReadFrame(r io.Reader) (map[string]any, error) {
 		return nil, err
 	}
 	var answer map[string]any
-	return answer, msgpack.Unmarshal(body, &answer)
+	payload := bytes.NewReader(body)
+	if err := msgpack.NewDecoder(payload).Decode(&answer); err != nil {
+		return nil, err
+	}
+	if payload.Len() != 0 {
+		return nil, errors.New("trailing bytes in relay answer")
+	}
+	return answer, nil
 }
