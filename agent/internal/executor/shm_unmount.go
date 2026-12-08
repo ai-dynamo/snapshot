@@ -66,8 +66,19 @@ func describeShmHolders(procRoot, shmPath string) string {
 		return "diagnostics unavailable (cannot read the process table)"
 	}
 
+	ownNS := ownMountNamespace(procRoot)
 	var holders []shmHolder
 	for _, process := range processes {
+		// Only a process in this mount namespace can hold this /dev/shm busy:
+		// a Pod with shareProcessNamespace lists every process in the PID
+		// namespace, including sidecars holding their own /dev/shm. A
+		// namespace that cannot be read is kept — the report is best effort,
+		// and skipping an unreadable process could hide a real holder.
+		if ownNS != "" {
+			if procNS, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(process.ObservedPID), "ns", "mnt")); err == nil && procNS != ownNS {
+				continue
+			}
+		}
 		references := shmProcessReferences(procRoot, process.ObservedPID, shmPath)
 		if len(references) == 0 {
 			continue
@@ -92,6 +103,17 @@ func describeShmHolders(procRoot, shmPath string) string {
 		parts = append(parts, fmt.Sprintf("%d more", remaining))
 	}
 	return strings.Join(parts, "; ")
+}
+
+// ownMountNamespace returns the mount namespace nsrestore runs in, read from
+// procRoot's self link. Empty when it cannot be read, which disables the
+// same-namespace filter.
+func ownMountNamespace(procRoot string) string {
+	target, err := os.Readlink(filepath.Join(procRoot, "self", "ns", "mnt"))
+	if err != nil {
+		return ""
+	}
+	return target
 }
 
 // shmProcessReferences returns the kinds of references one process has to
