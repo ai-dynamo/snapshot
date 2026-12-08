@@ -256,10 +256,15 @@ sees describes the capability, not the mechanism behind it.
   coverage; follow the existing patterns rather than inventing new harnesses.
 - The operator's Pod informer cache is trimmed. `TrimPodForCache` in
   `operator/internal/controller/pod_cache.go` keeps metadata (minus
-  `managedFields`), `spec.nodeName`, `status.phase`, the `Ready` condition and
-  the container and init-container statuses, and clears the rest of spec and
-  status. A controller that reads any other Pod field from the cache gets a
-  zero value, so extend the transform and its test in the same change.
+  `managedFields`), `spec.nodeName`, `status.phase`,
+  `status.podIP`, the container and init-container statuses, and four
+  conditions: `Ready`, `nvidia.com/RestoreStarted`, `nvidia.com/Restored` and
+  `nvidia.com/GroupRestoreFailed`. It keeps the whole spec for Pods with
+  `nvidia.com/restore-from-group` so the operator can validate their restore
+  contract. The operator claims such Pods with an optimistic merge patch
+  between copies of the same cached object. Cached Pods are never sent to
+  Update or Apply. Extend the transform and its test if a controller needs
+  another field.
 - Do not edit generated files (`zz_generated*.go`, both CRD directories).
 - Do not bump dependencies as a side effect of an unrelated change; Dependabot
   handles routine updates.

@@ -260,7 +260,17 @@ The attempt's name is the snapshot name followed by a hash of the snapshot
 UID and group key. The hash is at least 80 bits. The attempt has no owner
 reference. The operator deletes a finished attempt, or one
 abandoned before its formation clock starts, once none of its recorded Pods
-exists.
+exists. If you delete an attempt explicitly, its in-use finalizer stays until
+the attempt finishes or is abandoned and no Pod carries its claim. Released
+Pods keep their claims until they are deleted.
+
+An unclaimed Pod waiting for the previous attempt to be removed gets a
+`GroupPending` Event that names that attempt.
+
+If the name is already in use by an attempt with a different snapshot
+reference or selector, the operator reports a `PodGroupRestoreConflict`
+Warning Event on the Pod. The Pod waits for the conflicting attempt to be
+removed.
 
 The operator sets these fields in `spec`.
 
@@ -281,7 +291,7 @@ The operator reports these fields in `status`.
 | `joinedMembers`       | int32                         | Number of distinct declared members with a live claimed Pod while forming. Counts the fixed membership after formation. |
 | `releasedMembers`     | int32                         | Number of members in phase `Released`. |
 | `totalMembers`        | int32                         | Number of declared members. |
-| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. |
+| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. At the limit, the operator leaves additional matching Pods unrecorded and unclaimed. Before formation, a successful registration check reports the limit in `Formed` when additional matching Pods cannot be recorded. |
 | `members`             | []PodGroupRestoreMemberStatus | Membership keyed by `id`, written once at formation. Pins and progress update as the attempt runs. |
 | `conditions`          | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
@@ -326,6 +336,7 @@ or the reason for the wait or failure.
 | `SourcePodUnscheduled`  | A source Pod has no assigned node. |
 | `AgentNotReady`         | A source node lacks a Ready agent that supports groups. The message names the nodes and why. |
 | `PreviousGroupCleanup`  | Admission waits for an earlier group's member `PodSnapshot`s to be deleted. |
+| `PodSnapshotNameConflict` | Admission waits for the conflicting object at a member's PodSnapshot name to be removed. |
 | `Admitting`            | The attempt waits for the agents to pass the admission barrier. |
 | `Committed`            | The agents passed the admission barrier and a member reported its start. |
 | `FormationTimeout`      | The group failed to form within its formation timeout. |

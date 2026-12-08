@@ -21,7 +21,7 @@ test:
 # stays fast and dependency-free.
 test-integration: $(SETUP_ENVTEST)
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" \
-	  go test -tags=integration ./internal/crdinstaller/... ./internal/controller/...
+	  go test -tags=integration ./cmd/manager/... ./internal/crdinstaller/... ./internal/controller/...
 
 fmt:
 	gofmt -w .
