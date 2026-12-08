@@ -619,7 +619,7 @@ def test_one_cpu_snapshot_restores_into_two_containers(
             environment = k8s.exec_command(
                 config.namespace,
                 run.restore_pod,
-                f"tr '\\000' '\\n' < {snap.CONTROL_DIR}/restore-environment",
+                f"tr '\\000' '\\n' < {snap.CONTROL_DIR}/refresh-environment",
                 container=destination,
             ).splitlines()
             assert (

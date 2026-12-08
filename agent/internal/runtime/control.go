@@ -181,23 +181,23 @@ func writeFileInDir(dir *os.File, name string, perm os.FileMode, uid, gid int, w
 	return nil
 }
 
-// WriteRestoreEnvironment writes podcontract.RestoreEnvironmentFile into the
+// WriteRefreshEnvironment writes podcontract.RefreshEnvironmentFile into the
 // snapshot-control volume of the container that hostPID runs in. It holds
 // process's environment, and only process's user can read it: the environment
 // can hold Secret values. process is the container's process in its runtime
 // spec. The container must run in the node's user namespace, where the spec's
 // user is the node's: the restore's inspect gate refuses any other.
-func WriteRestoreEnvironment(hostPID int, process *specs.Process) error {
-	return writeRestoreEnvironment(HostProcPath, hostPID, process)
+func WriteRefreshEnvironment(hostPID int, process *specs.Process) error {
+	return writeRefreshEnvironment(HostProcPath, hostPID, process)
 }
 
-func writeRestoreEnvironment(procRoot string, hostPID int, process *specs.Process) error {
+func writeRefreshEnvironment(procRoot string, hostPID int, process *specs.Process) error {
 	if process == nil {
 		return errors.New("the container's runtime spec has no process")
 	}
 	dir, err := openContainerControlDir(procRoot, hostPID)
 	if err != nil {
-		return fmt.Errorf("%s: %w", podcontract.RestoreEnvironmentFile, err)
+		return fmt.Errorf("%s: %w", podcontract.RefreshEnvironmentFile, err)
 	}
 	defer dir.Close()
 	// The format of /proc/<pid>/environ.
@@ -205,7 +205,7 @@ func writeRestoreEnvironment(procRoot string, hostPID int, process *specs.Proces
 	for _, entry := range process.Env {
 		environ = append(append(environ, entry...), 0)
 	}
-	return writeFileInDir(dir, podcontract.RestoreEnvironmentFile, 0o600,
+	return writeFileInDir(dir, podcontract.RefreshEnvironmentFile, 0o600,
 		int(process.User.UID), int(process.User.GID), func(w io.Writer) error {
 			_, err := w.Write(environ)
 			return err

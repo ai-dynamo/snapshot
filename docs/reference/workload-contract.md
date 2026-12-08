@@ -35,7 +35,7 @@ through an environment variable and signals across it with sentinel files.
 | `SNAPSHOT_CONTROL_DIR` | agent → workload | Path to the shared directory (mounted at `/snapshot-control`). The workload reads it here rather than hard-coding the path. |
 | `ready-for-snapshot` | workload writes | The workload is quiesced and safe to checkpoint. Without a `checkpointReadinessProbe`, the source pod's readiness probe gates on this file. |
 | `restore-complete` | agent writes, workload waits | The workload's state is restored; it may resume. |
-| `restore-environment` | agent writes, workload reads | The destination container's environment. It exists before `restore-complete`; see [The Restore Pod's Environment](#the-restore-pods-environment). |
+| `refresh-environment` | agent writes, workload reads | The destination container's environment, for the workload to refresh values that must follow the restore Pod. It exists before `restore-complete`; see [Refreshing the Environment](#refreshing-the-environment). |
 | `SNAPSHOT_RESTORE_STANDBY` | deprecated | Restore containers no longer run their own command, so nothing has to stay inert. Snapshot never set it. |
 | `<framework>-restore-ready` | workload writes | A workload-chosen sentinel meaning "restored and serving." The restore pod's readiness probe gates on it. |
 
@@ -104,15 +104,17 @@ workload useful and operable.
 11. **SHOULD** write the `<framework>-restore-ready` sentinel only after the API
     socket is actually listening, so readiness reflects true serving capacity.
 
-### The Restore Pod's Environment
+### Refreshing the Environment
 
 A restored process keeps the environment variables of the source Pod, because
 they are part of the process memory that CRIU restores. A value that must follow
 the restore Pod, such as `POD_NAME` from the Downward API, still has the source
-Pod's value.
+Pod's value. Snapshot does not change the restored process's environment, and
+the workload may also hold copies of these values that it read at startup.
 
-Before it restores, the agent writes the environment from the destination
-container's runtime spec to `restore-environment` in the control directory. The
+To refresh them, the workload reads `refresh-environment` from the control
+directory after `restore-complete`. Before it restores, the agent writes the
+environment from the destination container's runtime spec to this file. The
 file:
 
 - exists before `restore-complete`, on nodes with and without the restore proxy.

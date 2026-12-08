@@ -34,8 +34,8 @@ commit-level history for each release is on its
 
 ### Added
 
-- Restore environment: before it restores into a container, the node agent
-  writes the container's environment to `restore-environment` in the control
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
   directory, readable only by the user the container's process starts as. A
   restored process keeps the source Pod's environment, and reads this file for
   values that must follow the restore Pod, such as its name. A restore into a
@@ -45,7 +45,7 @@ commit-level history for each release is on its
   it on a control volume that you write yourself: the agent emits a
   `ControlVolumeOnDisk` warning event without it.
   See
-  [The Restore Pod's Environment](docs/reference/workload-contract.md#the-restore-pods-environment).
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
 
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
