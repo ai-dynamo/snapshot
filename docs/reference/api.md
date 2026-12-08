@@ -228,6 +228,9 @@ The operator reports these fields in `status`.
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
 The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
+An unfinished member reaches `Checkpointed` when its bound
+`PodSnapshotContent` matches the recorded UID and is Ready. A failed
+`PodSnapshot` or a deleted pinned `PodSnapshot` takes precedence.
 `Checkpointed` and `Failed` are final.
 
 ### PodGroupSnapshotContent
@@ -243,6 +246,10 @@ record binds each member's content by name and UID.
 | `status.members[].content` | ObjectIdentity                        | Name and UID of the member's `PodSnapshotContent`. A binding cannot change or be removed. |
 | `status.conditions`        | []Condition                           | `Ready` when every declared member is bound and its content exists with the recorded UID and is Ready. |
 
+If the record is ready, the reason is `Checkpointed`. If it is unavailable,
+the reason is `ArtifactUnavailable`. The condition's message names the members
+that prevent readiness and why, up to the condition message limit.
+
 ### PodGroupRestore
 
 The operator creates one attempt when it sees the first Pod with a valid group
@@ -253,7 +260,17 @@ The attempt's name is the snapshot name followed by a hash of the snapshot
 UID and group key. The hash is at least 80 bits. The attempt has no owner
 reference. The operator deletes a finished attempt, or one
 abandoned before its formation clock starts, once none of its recorded Pods
-exists.
+exists. If you delete an attempt explicitly, its in-use finalizer stays until
+the attempt finishes or is abandoned and no Pod carries its claim. Released
+Pods keep their claims until they are deleted.
+
+An unclaimed Pod waiting for the previous attempt to be removed gets a
+`GroupPending` Event that names that attempt.
+
+If the name is already in use by an attempt with a different snapshot
+reference or selector, the operator reports a `PodGroupRestoreConflict`
+Warning Event on the Pod. The Pod waits for the conflicting attempt to be
+removed.
 
 The operator sets these fields in `spec`.
 
@@ -274,7 +291,7 @@ The operator reports these fields in `status`.
 | `joinedMembers`       | int32                         | Number of distinct declared members with a live claimed Pod while forming. Counts the fixed membership after formation. |
 | `releasedMembers`     | int32                         | Number of members in phase `Released`. |
 | `totalMembers`        | int32                         | Number of declared members. |
-| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. |
+| `pods`                | []PodGroupRestorePod           | At most 512 recorded Pods, keyed by `uid`. Entries hold the Pod name, UID, member ID, optional validated mapping, and observed claim. At the limit, the operator leaves additional matching Pods unrecorded and unclaimed. Before formation, a successful registration check reports the limit in `Formed` when additional matching Pods cannot be recorded. |
 | `members`             | []PodGroupRestoreMemberStatus | Membership keyed by `id`, written once at formation. Pins and progress update as the attempt runs. |
 | `conditions`          | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
@@ -299,7 +316,7 @@ Read the condition's `reason` and `message` for detail.
 |------------|-----------|
 | `Formed`   | The restore group has fixed its membership. The reason is `GroupFormed`. |
 | `Admitted` | The attempt has committed, with reason `Committed`. |
-| `Ready`    | Every group snapshot member is `Checkpointed`, or every group restore member is `Released`. For group content, every member is bound and Ready. |
+| `Ready`    | For a group snapshot, every member is `Checkpointed` and the bound group content is Ready. For a group restore, every member is `Released`. For group content, every member is bound and Ready. |
 | `Failed`   | The attempt failed. |
 
 Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
@@ -319,6 +336,7 @@ or the reason for the wait or failure.
 | `SourcePodUnscheduled`  | A source Pod has no assigned node. |
 | `AgentNotReady`         | A source node lacks a Ready agent that supports groups. The message names the nodes and why. |
 | `PreviousGroupCleanup`  | Admission waits for an earlier group's member `PodSnapshot`s to be deleted. |
+| `PodSnapshotNameConflict` | Admission waits for the conflicting object at a member's PodSnapshot name to be removed. |
 | `Admitting`            | The attempt waits for the agents to pass the admission barrier. |
 | `Committed`            | The agents passed the admission barrier and a member reported its start. |
 | `FormationTimeout`      | The group failed to form within its formation timeout. |
@@ -380,6 +398,7 @@ Sentinel files inside the volume:
 |-----------------------|------------|---------------------------------------------------------------------------------------------|
 | `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
 | `restore-complete`    | Node agent | The restore finished and the workload may resume.                                           |
+| `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment).              |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
 
 A checkpoint always terminates the source process, so there is no

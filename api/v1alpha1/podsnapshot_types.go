@@ -42,6 +42,10 @@ const (
 // UID because the source Pod was replaced.
 const ReasonStalePodReference = "StalePodReference"
 
+// ReasonSourcePodUnscheduled means checkpoint admission is waiting for a
+// source Pod to be scheduled to a node.
+const ReasonSourcePodUnscheduled = "SourcePodUnscheduled"
+
 // IsPodSnapshotSucceeded reports whether the PodSnapshot's Ready condition is True.
 func IsPodSnapshotSucceeded(s *PodSnapshot) bool {
 	return meta.IsStatusConditionTrue(s.Status.Conditions, PodSnapshotConditionReady)
