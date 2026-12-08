@@ -40,8 +40,9 @@ To check that the restore worked, see
 ### Image and Settings
 
 The capture manifests run vLLM's own Ubuntu 24.04 build of the 0.31.0 image
-(`v0.31.0-ubuntu2404`) unmodified, which already matches the glibc floor the
-current Snapshot restore bundle requires, and mount `app.py` at `/snapshot-app`
+(`v0.31.0-ubuntu2404`) unmodified, which already clears the [glibc
+floor](../../reference/workload-contract.md#runtime-compatibility) for GPU
+workloads, and mount `app.py` at `/snapshot-app`
 from the `vllm-app` ConfigMap created in [Create the app.py
 ConfigMap](#create-the-apppy-configmap). `HF_HUB_DISABLE_XET=1` prevents the
 model downloader from leaving an open cache log that CRIU cannot reopen after
