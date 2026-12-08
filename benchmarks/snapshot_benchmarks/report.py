@@ -452,7 +452,8 @@ def _render_first_responses(results):
         + _table(["Model", "Runs", "Cold measured/passed/attempted", "Cold median (s)",
                   "Restore measured/passed/attempted", "Restore median (s)", "Ratio", "Comparison"], rows)
         + "\n\nMedians exclude missing, failed, timed-out, and reversed observations. "
-        "Every attempt and outcome remains in the raw JSON, including partial runs. "
+        "Returned HTTP attempts remain in the raw JSON, including partial runs. "
+        "An exec failure before the final result marker can leave attempts unavailable. "
         "HTTP request durations use the client's monotonic clock and exclude exec setup. "
         "Intervals involving Kubernetes timestamps have second precision and cross-clock uncertainty. "
         "The compiled state retained by the snapshot is an intentional cache difference.\n"

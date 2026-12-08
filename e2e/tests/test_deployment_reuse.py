@@ -17,20 +17,14 @@ from snapshot_e2e import inference, k8s, lifecycle as snap, workloads
 
 @pytest.fixture
 def owned():
-    return {"deployment": False, "snapshotjob": False}
+    return dict.fromkeys(("deployment", "snapshotjob", "configmap", "pvc", "pv"), False)
 
 
 @pytest.fixture
 def run(request: pytest.FixtureRequest, config: k8s.E2EConfig, owned):
     value = snap.TestRun.new("deployment-reuse")
     yield value
-    # Stop the controller before deleting the snapshot it consumes.
-    try:
-        if owned["deployment"]:
-            deployments.delete_deployment(config.namespace, value.restore_pod)
-    finally:
-        if owned["snapshotjob"]:
-            snap.cleanup_snapshotjob(config, value)
+    deployments.cleanup_reuse(config, value, owned)
 
 
 @pytest.mark.cpu
@@ -105,7 +99,6 @@ def framework(request):
 @pytest.mark.serial
 def test_framework_snapshot_reused_by_deployment(config, run, framework, owned):
     core = client.CoreV1Api()
-    created_cm = created_pvc = created_pv = False
     cache_name = run.suffix + "-cache"
     app_name = run.suffix + "-app"
     cache = frameworks.SharedModelCache.from_env()
@@ -115,17 +108,17 @@ def test_framework_snapshot_reused_by_deployment(config, run, framework, owned):
         if cache:
             pv, pvc = fw.shared_model_cache_volume(config=config, cache=cache)
             core.create_persistent_volume(pv)
-            created_pv = True
+            owned["pv"] = True
         else:
             pvc = fw.model_cache_pvc(config=config, spec=framework)
             assert pvc is not None
             pvc["metadata"]["name"] = cache_name
         core.create_namespaced_persistent_volume_claim(config.namespace, pvc)
-        created_pvc = True
+        owned["pvc"] = True
         app = fw.app_configmap(config=config, spec=framework)
         app["metadata"]["name"] = app_name
         core.create_namespaced_config_map(config.namespace, app)
-        created_cm = True
+        owned["configmap"] = True
 
         def isolate(pod):
             for volume in pod["spec"]["volumes"]:
@@ -222,17 +215,6 @@ def test_framework_snapshot_reused_by_deployment(config, run, framework, owned):
         )
         raise
     finally:
-        # These resources use create-only unique names. Shared model files are
-        # never deleted; the optional NFS PV has a Retain reclaim policy.
-        if owned["deployment"]:
-            deployments.delete_deployment(config.namespace, run.restore_pod)
-            owned["deployment"] = False
-        if owned["snapshotjob"]:
-            snap.cleanup_snapshotjob(config, run)
-            owned["snapshotjob"] = False
-        if created_cm:
-            core.delete_namespaced_config_map(app_name, config.namespace)
-        if created_pvc:
-            core.delete_namespaced_persistent_volume_claim(cache_name, config.namespace)
-        if created_pv:
-            core.delete_persistent_volume(cache_name)
+        # Each action runs even if an earlier deletion fails. The fixture
+        # retries only the resources whose ownership flags remain set.
+        deployments.cleanup_reuse(config, run, owned)

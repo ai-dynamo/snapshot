@@ -100,6 +100,8 @@ def comparison_errors(result):
     ):
         if key not in controls or controls[key] is None:
             errors.append(f"missing {key}")
+    if type(controls.get("detailed_timing")) is not bool:
+        errors.append("missing or invalid detailed_timing instrumentation mode")
     for key in ("image_id", "gpu", "driver", "image_cache_hit", "gpu_count", "node"):
         identities = {s.get(key) for s in samples}
         if (
