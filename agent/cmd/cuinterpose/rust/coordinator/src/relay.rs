@@ -355,9 +355,19 @@ impl Relay<'_> {
                 Err(error) => (Reply::Error(format!("{error:#}")), Some(error)),
             };
             let key = self.reply_key(round, self.group.rank);
+            // Only this relay writes its reply, and only the leader deletes it, once it has
+            // read every reply of the round. So a reply that the agent could not confirm
+            // reached the leader.
             let inserted = self
                 .session()
-                .insert(&key, &rmp_serde::to_vec_named(&reply)?);
+                .insert(&key, &rmp_serde::to_vec_named(&reply)?)
+                .or_else(|error| {
+                    if session::outcome_unknown(&error) {
+                        Ok(())
+                    } else {
+                        Err(error)
+                    }
+                });
             if let Some(error) = error {
                 let context = match inserted {
                     Ok(()) => format!("round {round} ({command})"),
@@ -1044,6 +1054,19 @@ mod tests {
                 [replaced(1), replaced(2)]
             );
         }
+    }
+
+    #[test]
+    fn follower_whose_replies_the_agent_cannot_confirm_keeps_following() {
+        let agent = FakeAgent::default();
+        agent.unconfirm_inserts(".reply.1");
+        for mode in [Mode::Inspect, Mode::Prepare] {
+            for (result, pod) in group(&agent, mode, pods(), LONG) {
+                result.unwrap();
+                assert!(pod.finished);
+            }
+        }
+        assert!(agent.fails().is_empty());
     }
 
     #[test]

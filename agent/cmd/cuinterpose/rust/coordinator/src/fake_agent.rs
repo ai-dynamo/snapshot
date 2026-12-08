@@ -59,6 +59,9 @@ struct Session {
     answer_after: Option<(String, String)>,
     /// The key of every read that the fake has answered.
     answered: Vec<String>,
+    /// The ending of keys whose inserts the fake stores but answers OUTCOME_UNKNOWN once
+    /// the key is deleted.
+    unconfirmed: Option<String>,
 }
 
 /// Clones serve the same session.
@@ -107,6 +110,13 @@ impl FakeAgent {
     /// reads in any order, and this fixes one that differs from the order of the requests.
     pub fn answer_after(&self, held: &str, first: &str) {
         self.session.0.lock().unwrap().answer_after = Some((held.to_owned(), first.to_owned()));
+    }
+
+    /// Store each insert of a key that ends with `ending`, and answer it OUTCOME_UNKNOWN
+    /// once the key is deleted, as the agent does when the answer to its write was lost
+    /// and a reader deleted the key before the agent could read it back.
+    pub fn unconfirm_inserts(&self, ending: &str) {
+        self.session.0.lock().unwrap().unconfirmed = Some(ending.to_owned());
     }
 
     /// Insert `key`, for a test that plays the relay of another rank.
@@ -233,10 +243,25 @@ fn serve(session: &(Mutex<Session>, Condvar), rank: Rank, request: Request) -> R
                 session.values.insert(request.key.clone(), value);
                 session.inserted.push(request.key.clone());
                 changed.notify_all();
+                let unconfirmed = session
+                    .unconfirmed
+                    .as_ref()
+                    .is_some_and(|ending| request.key.ends_with(ending.as_str()));
+                if unconfirmed {
+                    let present = |session: &mut Session| {
+                        session.failed.is_none() && session.values.contains_key(&request.key)
+                    };
+                    session = changed.wait_while(session, present).unwrap();
+                    if let Some(reason) = &session.failed {
+                        return answer(Err("ABORTED"), Some(reason.clone()));
+                    }
+                    return answer(Err("OUTCOME_UNKNOWN"), None);
+                }
                 return answer(Ok(None), None);
             }
             "delete" => {
                 session.values.remove(&request.key);
+                changed.notify_all();
                 return answer(Ok(None), None);
             }
             "get" => {

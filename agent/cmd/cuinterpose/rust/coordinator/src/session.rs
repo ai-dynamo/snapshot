@@ -61,6 +61,19 @@ impl std::fmt::Display for Ended {
 
 impl std::error::Error for Ended {}
 
+/// The agent could not confirm an insert: its write may have been stored before the
+/// agent's connection broke, and the key was deleted before the agent could read it back.
+#[derive(Debug)]
+pub struct OutcomeUnknown;
+
+impl std::fmt::Display for OutcomeUnknown {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the insert may have been stored, and its key deleted since")
+    }
+}
+
+impl std::error::Error for OutcomeUnknown {}
+
 pub struct Session {
     socket: UnixStream,
     next_id: u64,
@@ -219,6 +232,7 @@ fn refusal(subject: &str, code: Option<&str>, reason: Option<String>) -> anyhow:
             };
             anyhow::Error::new(Ended(detail)).context(subject.to_owned())
         }
+        "OUTCOME_UNKNOWN" => anyhow::Error::new(OutcomeUnknown).context(subject.to_owned()),
         _ => anyhow::anyhow!("{subject}: the session refused the request: {code}"),
     }
 }
@@ -226,6 +240,11 @@ fn refusal(subject: &str, code: Option<&str>, reason: Option<String>) -> anyhow:
 /// Whether `error` comes from a session that already ended.
 pub fn ended(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<Ended>())
+}
+
+/// Whether `error` is an insert that the agent could not confirm.
+pub fn outcome_unknown(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<OutcomeUnknown>())
 }
 
 /// `wait` in whole milliseconds for the agent, rounded up. The agent takes 0 as one
@@ -256,8 +275,20 @@ mod tests {
         for code in ["ABORTED", "CLOSED", "CANCELLED"] {
             assert!(ended(&refusal("key", Some(code), None)), "{code}");
         }
-        for code in [Some("TOO_LARGE"), None] {
+        for code in [Some("TOO_LARGE"), Some("OUTCOME_UNKNOWN"), None] {
             assert!(!ended(&refusal("key", code, None)), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn an_unconfirmed_insert_is_told_from_refusals() {
+        assert!(outcome_unknown(&refusal(
+            "key",
+            Some("OUTCOME_UNKNOWN"),
+            None
+        )));
+        for code in [Some("EXISTS"), Some("ABORTED"), None] {
+            assert!(!outcome_unknown(&refusal("key", code, None)), "{code:?}");
         }
     }
 
