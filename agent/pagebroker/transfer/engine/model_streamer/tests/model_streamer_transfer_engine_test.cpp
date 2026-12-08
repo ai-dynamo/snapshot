@@ -722,11 +722,17 @@ TEST_F(ModelStreamerTransferEngineTest, CancelledRestoreDrainsBeforeEngineReplac
 
 TEST_F(ModelStreamerTransferEngineTest, PassesTheAddressingModeOfTheStore)
 {
+  fail_first_session = false;
+  fake_s3_root = root_.path() / "store";
+  fs::create_directory(fake_s3_root);
+  std::ofstream(fake_s3_root / "data") << "addressed";
   for (const bool use_virtual_addressing : {false, true}) {
     options_.connection.use_virtual_addressing = use_virtual_addressing;
     ModelStreamerTransferEngine engine(Config());
     const auto destination = root_.path() / (use_virtual_addressing ? "virtual" : "path");
-    EXPECT_THROW(engine.StageRestore(Prepared(), destination), std::runtime_error);
+    EXPECT_NO_THROW(engine.StageRestore(Prepared(), destination));
+    std::ifstream restored(destination / "data");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "addressed");
     EXPECT_EQ(configured.at("use_virtual_addressing"), use_virtual_addressing ? "1" : "0");
   }
 }

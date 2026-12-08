@@ -154,7 +154,7 @@ tests:
       - failedTemplate:
           errorPattern: "activeTransactions must be below pageBroker.maxConcurrentRequests"
 
-  - it: writes path addressing to the file and the environment PageBroker checks it against
+  - it: writes path addressing to the file and sets no addressing environment variable
     set:
       storage.s3.addressing: path
     asserts:
@@ -169,7 +169,7 @@ tests:
           any: true
         template: templates/daemonset.yaml
 
-  - it: writes virtual addressing with the matching environment value
+  - it: writes virtual addressing to the file and sets no addressing environment variable
     set:
       storage.s3.addressing: virtual
     asserts:
