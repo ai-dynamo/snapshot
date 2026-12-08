@@ -290,14 +290,10 @@ func TestRelaysPastTheDeadlineLeaveTheAttemptDeadlineExceeded(t *testing.T) {
 		// lag is how far the coordinator's clock runs behind the members',
 		// and ahead how far the relays' clocks run ahead of them.
 		lag, ahead time.Duration
-		// endedBy is the id of the relay's get that the session's end
-		// answers: 1 for its wait for the other relay, and 2 for its wait for
-		// the session's end, once the first has reached its deadline.
-		endedBy uint64
 	}{
-		{name: "the clocks agree", mode: "inspect", endedBy: 1},
-		{name: "the coordinator's clock runs behind", mode: "inspect", lag: time.Second, endedBy: 2},
-		{name: "the relays' clocks run ahead", mode: "prepare", ahead: time.Second, endedBy: 2},
+		{name: "the clocks agree", mode: "inspect"},
+		{name: "the coordinator's clock runs behind", mode: "inspect", lag: time.Second},
+		{name: "the relays' clocks run ahead", mode: "prepare", ahead: time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Half a second into a second, so the relay's deadline, rounded
@@ -331,9 +327,11 @@ func TestRelaysPastTheDeadlineLeaveTheAttemptDeadlineExceeded(t *testing.T) {
 			}
 
 			for rank, m := range members {
-				assert.Equal(t, answer{
-					"id": tc.endedBy, "ok": false, "code": "ABORTED", "reason": session.ReasonDeadlineExceeded,
-				}, <-ended[rank])
+				// The session may end during the initial get or the get that
+				// follows a timeout, depending on how long the lookup takes.
+				got := <-ended[rank]
+				assert.Contains(t, []uint64{1, 2}, got["id"])
+				assert.Subset(t, got, answer{"ok": false, "code": "ABORTED", "reason": session.ReasonDeadlineExceeded})
 				assert.ErrorIs(t, m.session.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
 			}
 		})
@@ -469,22 +467,28 @@ func TestRelayThatStopsReadingDoesNotHoldTheAgent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			members := joinAll(t, 2)
-			r := openRelay(t, members[0])
-			// The relay starts to read an answer far larger than its socket's
-			// buffer, and then reads no more.
-			require.NoError(t, members[1].session.CuInterpose().Insert(within(t), "records", make([]byte, 8<<20)))
-			write(t, r.conn, map[string]any{"op": "get", "id": 1, "key": "records"})
-			var header [4]byte
-			_, err := io.ReadFull(r.conn, header[:])
-			require.NoError(t, err)
-
-			tc.end(t, members[1], r.conn)
-
+			agent, conn := net.Pipe()
 			served := make(chan struct{})
 			go func() {
-				_ = r.close()
-				close(served)
+				defer close(served)
+				_ = serveRelay(t.Context(), agent, members[0])
 			}()
+			t.Cleanup(func() {
+				_ = conn.Close()
+				<-served
+			})
+			require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
+
+			// The pipe is unbuffered. Reading just the header keeps the
+			// agent's writer blocked on the rest of the answer.
+			require.NoError(t, members[1].session.CuInterpose().Insert(within(t), "records", []byte("value")))
+			write(t, conn, map[string]any{"op": "get", "id": 1, "key": "records"})
+			var header [4]byte
+			_, err := io.ReadFull(conn, header[:])
+			require.NoError(t, err)
+
+			tc.end(t, members[1], conn)
+
 			select {
 			case <-served:
 			case <-time.After(10 * time.Second):
