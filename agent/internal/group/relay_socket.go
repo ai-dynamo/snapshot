@@ -4,6 +4,7 @@
 package group
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -13,10 +14,12 @@ import (
 	"net"
 	"os"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -140,7 +143,7 @@ var relayAnswerTimeout = 5 * time.Second
 // once ctx ends. It then stops reading, answers every pending request, with
 // the session's end if the session ended, and closes conn. The relay has
 // relayAnswerTimeout to take those answers.
-func serveRelay(ctx context.Context, conn net.Conn, m *Member) error {
+func serveRelay(ctx context.Context, conn relayConn, m *Member) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	p := &relayProxy{
@@ -178,16 +181,22 @@ func serveRelay(ctx context.Context, conn net.Conn, m *Member) error {
 	p.running.Wait()
 	_ = conn.Close()
 	// The reader may have received a malformed frame just as shutdown began.
-	// Only a clean EOF or the read deadline we set above is a normal stop.
-	if readErr != io.EOF && !errors.Is(readErr, os.ErrDeadlineExceeded) {
+	// A clean EOF, our read deadline, or a writer closing the socket ends the read normally.
+	if readErr != io.EOF && !errors.Is(readErr, os.ErrDeadlineExceeded) && !errors.Is(readErr, net.ErrClosed) {
 		return readErr
 	}
 	return err
 }
 
+// relayConn is a Unix stream socket whose nonblocking writes use Go's poller.
+type relayConn interface {
+	net.Conn
+	syscall.Conn
+}
+
 // relayProxy is the agent's end of one relay's socket.
 type relayProxy struct {
-	conn   io.ReadWriteCloser
+	conn   relayConn
 	member *Member
 	store  coordinator.Store
 
@@ -256,14 +265,7 @@ func (p *relayProxy) start(ctx context.Context, req relayRequest, size int64) {
 		send := func(answer relayAnswer) {
 			p.writer <- struct{}{}
 			defer func() { <-p.writer }()
-			if !duplicate {
-				// Keep the id while its answer is queued. Once this writer starts
-				// the frame, the relay can reuse the id as soon as it reads it.
-				p.mu.Lock()
-				delete(p.pending, req.ID)
-				p.mu.Unlock()
-			}
-			p.answer(req.Op, answer)
+			p.answer(req.Op, answer, duplicate)
 		}
 		if duplicate {
 			send(relayAnswer{ID: req.ID, Code: codeInvalid})
@@ -304,9 +306,8 @@ func (p *relayProxy) forward(ctx context.Context, req relayRequest, send func(re
 	send(relayAnswer{ID: req.ID, OK: true})
 }
 
-// answer writes one answer while the caller owns the writer. A failed write
-// is dropped because serveRelay learns from reading when the relay is gone.
-func (p *relayProxy) answer(op string, a relayAnswer) {
+// answer writes one answer while the caller owns the writer.
+func (p *relayProxy) answer(op string, a relayAnswer, duplicate bool) {
 	// A store operation may have finished before the session ended, then
 	// queued behind another writer. It must report the observed ending.
 	switch op {
@@ -315,7 +316,48 @@ func (p *relayProxy) answer(op string, a relayAnswer) {
 			a = failure(a.ID, err)
 		}
 	}
-	_ = writeRelayFrame(p.conn, &a)
+	frame, err := encodeRelayFrame(&a)
+	if err == nil {
+		err = p.writeAnswer(frame, a.ID, duplicate)
+	}
+	if err != nil {
+		// A partial frame cannot be followed by another answer.
+		_ = p.conn.Close()
+	}
+}
+
+// writeAnswer releases the id in the same critical section as the send that
+// completes its frame. A reader can reuse the id immediately. Backpressure
+// leaves it pending and lets the reader start requests with other ids.
+func (p *relayProxy) writeAnswer(frame []byte, id uint64, duplicate bool) error {
+	raw, err := p.conn.SyscallConn()
+	if err != nil {
+		return err
+	}
+	var sendErr error
+	err = raw.Write(func(fd uintptr) bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		for len(frame) > 0 {
+			n, err := unix.SendmsgN(int(fd), frame, nil, nil, unix.MSG_DONTWAIT|unix.MSG_NOSIGNAL)
+			switch err {
+			case unix.EINTR:
+				continue
+			case unix.EAGAIN:
+				return false // The poller waits with mu unlocked.
+			case nil:
+				frame = frame[n:]
+			default:
+				sendErr = err
+				return true
+			}
+		}
+		if !duplicate {
+			delete(p.pending, id)
+		}
+		return true
+	})
+	return errors.Join(err, sendErr)
 }
 
 // failure translates a failed request into its answer: the session's end with
@@ -395,16 +437,16 @@ func readRelayBody(r io.Reader, size int64, req *relayRequest) error {
 	return nil
 }
 
-// writeRelayFrame writes v as one frame, in a single write.
-func writeRelayFrame(w io.Writer, v any) error {
-	body, err := msgpack.Marshal(v)
-	if err != nil {
-		return fmt.Errorf("encode a frame: %w", err)
+// encodeRelayFrame prefixes the MessagePack body with its length.
+func encodeRelayFrame(v any) ([]byte, error) {
+	frame := bytes.NewBuffer(make([]byte, 4))
+	if err := msgpack.NewEncoder(frame).Encode(v); err != nil {
+		return nil, fmt.Errorf("encode a frame: %w", err)
 	}
-	if len(body) > maxRelayBody {
-		return fmt.Errorf("a frame of %d bytes is over the limit of %d", len(body), maxRelayBody)
+	bodySize := frame.Len() - 4
+	if bodySize > maxRelayBody {
+		return nil, fmt.Errorf("a frame of %d bytes is over the limit of %d", bodySize, maxRelayBody)
 	}
-	frame := binary.LittleEndian.AppendUint32(make([]byte, 0, 4+len(body)), uint32(len(body)))
-	_, err = w.Write(append(frame, body...))
-	return err
+	binary.LittleEndian.PutUint32(frame.Bytes(), uint32(bodySize))
+	return frame.Bytes(), nil
 }

@@ -57,7 +57,7 @@ func (m *Member) OpenRelay(ctx context.Context) (*Relay, error) {
 		served: make(chan error, 1),
 	}
 	go func() {
-		err := serveRelay(serveCtx, conn, m)
+		err := serveRelay(serveCtx, conn.(*net.UnixConn), m)
 		if errors.Is(err, context.Canceled) {
 			// Closing the relay is normal. A cancellation by its caller still
 			// ends the operation with that caller's error.

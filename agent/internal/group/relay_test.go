@@ -13,17 +13,18 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vmihailenco/msgpack/v5"
+	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group/relaytest"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -105,54 +106,58 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 		"the first get with id 1 is still the one answered, with its empty value")
 }
 
-func TestRelayKeepsAnIDWhileItsAnswerWaitsForTheWriter(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		store := &holdingStore{release: make(chan struct{})}
-		close(store.release)
-		meta := session.Meta{Members: []session.Member{{ID: "member-0"}}}
-		m := &Member{session: holdingSession{metaSession{meta: meta}, store}, id: "member-0"}
-		agent, peer := net.Pipe()
-		defer peer.Close()
-		done := make(chan error, 1)
-		go func() { done <- serveRelay(t.Context(), agent, m) }()
-		insert := func(id int, key string) {
-			write(t, peer, map[string]any{"op": "insert", "id": id, "key": key, "value": []byte(key)})
-		}
-
-		// The pipe has no buffer. The first answer holds the writer until read.
-		insert(1, "first")
-		synctest.Wait()
-		insert(2, "queued")
-		synctest.Wait()
-		require.EqualValues(t, 2, store.started.Load())
-		insert(2, "duplicate")
-		insert(3, "independent")
-		synctest.Wait()
-		require.EqualValues(t, 3, store.started.Load(), "only the independent insert can run")
-
-		require.Equal(t, answer{"id": uint64(1), "ok": true}, read(t, peer))
-		var replies []answer
-		reused := false
-		for range 3 {
-			a := read(t, peer)
-			if !reused && a["id"] == uint64(2) && a["ok"] == true {
-				insert(2, "immediate reuse")
-				reused = true
-			}
-			replies = append(replies, a)
-		}
-		require.True(t, reused)
-		replies = append(replies, read(t, peer))
-		assert.ElementsMatch(t, []answer{
-			{"id": uint64(2), "ok": true},
-			{"id": uint64(2), "ok": false, "code": "INVALID"},
-			{"id": uint64(3), "ok": true},
-			{"id": uint64(2), "ok": true},
-		}, replies)
-		require.EqualValues(t, 4, store.started.Load())
-		require.NoError(t, peer.Close())
-		require.NoError(t, <-done)
+func TestRelayKeepsAnIDUntilItsWholeAnswerIsWritten(t *testing.T) {
+	members := joinAll(t, 2)
+	agent, peer := relaySocketPair(t)
+	done := make(chan error, 1)
+	go func() { done <- serveRelay(t.Context(), agent, members[0]) }()
+	t.Cleanup(func() {
+		_ = peer.Close()
+		<-done
 	})
+
+	ctx := within(t)
+	store := members[1].session.CuInterpose()
+	value := make([]byte, 256<<10) // Larger than the agent's send buffer.
+	require.NoError(t, store.Insert(ctx, "large", value))
+	write(t, peer, map[string]any{"op": "get", "id": 1, "key": "large", "wait_ms": 0})
+	var header [4]byte
+	_, err := io.ReadFull(peer, header[:])
+	require.NoError(t, err)
+
+	// The first frame has started and cannot finish until we read its body.
+	insert := func(id int, key string) {
+		write(t, peer, map[string]any{"op": "insert", "id": id, "key": key, "value": []byte(key)})
+	}
+	insert(1, "duplicate-writing")
+	insert(2, "queued")
+	insert(2, "duplicate-queued")
+	insert(3, "independent")
+	_, err = store.Get(ctx, "independent", time.Minute)
+	require.NoError(t, err, "unrelated requests still run while the writer is blocked")
+
+	first, err := relaytest.ReadFrame(io.MultiReader(bytes.NewReader(header[:]), peer))
+	require.NoError(t, err)
+	require.Equal(t, answer{"id": uint64(1), "ok": true, "value": value}, first)
+	insert(1, "immediate-reuse")
+	var replies []answer
+	for range 5 {
+		replies = append(replies, read(t, peer))
+	}
+	require.ElementsMatch(t, []answer{
+		{"id": uint64(1), "ok": false, "code": "INVALID"},
+		{"id": uint64(2), "ok": true},
+		{"id": uint64(2), "ok": false, "code": "INVALID"},
+		{"id": uint64(3), "ok": true},
+		{"id": uint64(1), "ok": true},
+	}, replies)
+	for _, key := range []string{"duplicate-writing", "duplicate-queued"} {
+		_, err := store.Get(ctx, key, 0)
+		require.ErrorIs(t, err, session.ErrNotFound, key)
+	}
+	reused, err := store.Get(ctx, "immediate-reuse", 0)
+	require.NoError(t, err)
+	require.Equal(t, []byte("immediate-reuse"), reused)
 }
 
 // The relays' leader reads every follower's reply at once, and the agent
@@ -230,11 +235,7 @@ func TestRelayAnswersAnInsertWhoseOutcomeIsUnknown(t *testing.T) {
 
 func TestRelayStoreRepliesQueuedBeforeSessionEndReportItsEnd(t *testing.T) {
 	m := joinAll(t, 1)[0]
-	agent, peer := net.Pipe()
-	t.Cleanup(func() {
-		_ = agent.Close()
-		_ = peer.Close()
-	})
+	agent, peer := relaySocketPair(t)
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
 	p := &relayProxy{member: m, conn: agent, store: m.session.CuInterpose()}
 	ctx := within(t)
@@ -252,7 +253,7 @@ func TestRelayStoreRepliesQueuedBeforeSessionEndReportItsEnd(t *testing.T) {
 	require.NoError(t, m.Fail(ctx))
 
 	for i, req := range requests {
-		go p.answer(req.Op, replies[i])
+		go p.answer(req.Op, replies[i], false)
 		require.Equal(t, answer{"id": req.ID, "ok": false, "code": "ABORTED", "reason": session.ReasonRefused}, read(t, peer))
 	}
 }
@@ -499,7 +500,7 @@ func TestRelayThatStopsReadingDoesNotHoldTheAgent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			members := joinAll(t, 2)
-			agent, conn := net.Pipe()
+			agent, conn := relaySocketPair(t)
 			served := make(chan struct{})
 			go func() {
 				defer close(served)
@@ -511,9 +512,9 @@ func TestRelayThatStopsReadingDoesNotHoldTheAgent(t *testing.T) {
 			})
 			require.NoError(t, conn.SetDeadline(time.Now().Add(10*time.Second)))
 
-			// The pipe is unbuffered. Reading just the header keeps the
-			// agent's writer blocked on the rest of the answer.
-			require.NoError(t, members[1].session.CuInterpose().Insert(within(t), "records", []byte("value")))
+			// The answer exceeds the socket buffer, so reading just the
+			// header leaves the writer blocked.
+			require.NoError(t, members[1].session.CuInterpose().Insert(within(t), "records", make([]byte, 256<<10)))
 			write(t, conn, map[string]any{"op": "get", "id": 1, "key": "records", "wait_ms": 0})
 			var header [4]byte
 			_, err := io.ReadFull(conn, header[:])
@@ -547,7 +548,7 @@ func TestRelayFrameWithAnUnknownFieldEndsTheService(t *testing.T) {
 }
 
 func TestRelayKeepsAProtocolErrorWhenCanceledDuringRead(t *testing.T) {
-	agent, peer := net.Pipe()
+	agent, peer := relaySocketPair(t)
 	defer peer.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -868,6 +869,26 @@ func relayPastDeadline(conn net.Conn, args []string, ahead time.Duration, key, m
 	return ask(map[string]any{"op": "fail", "id": 3})
 }
 
+// relaySocketPair gives the agent a small send buffer so tests can stop a
+// frame partway through without depending on the host socket-buffer settings.
+func relaySocketPair(t *testing.T) (agent, peer *net.UnixConn) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	socket := func(fd int) *net.UnixConn {
+		file := os.NewFile(uintptr(fd), "relay-test")
+		conn, err := net.FileConn(file)
+		_ = file.Close()
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn.(*net.UnixConn)
+	}
+	agent, peer = socket(fds[0]), socket(fds[1])
+	require.NoError(t, agent.SetWriteBuffer(4096))
+	require.NoError(t, peer.SetDeadline(time.Now().Add(10*time.Second)))
+	return agent, peer
+}
+
 // testRelay is the relay's end of a relay socket, as a connection.
 type testRelay struct {
 	conn  net.Conn
@@ -999,13 +1020,13 @@ func (s waitingFailSession) Fail(ctx context.Context, _ string) error {
 // readDuringShutdown delivers a header already read from the socket once
 // serveRelay sets the deadline to stop reading.
 type readDuringShutdown struct {
-	net.Conn
+	*net.UnixConn
 	received chan struct{}
 	stopping chan struct{}
 }
 
 func (c readDuringShutdown) Read(b []byte) (int, error) {
-	n, err := io.ReadFull(c.Conn, b)
+	n, err := io.ReadFull(c.UnixConn, b)
 	close(c.received)
 	<-c.stopping
 	return n, err
@@ -1013,7 +1034,7 @@ func (c readDuringShutdown) Read(b []byte) (int, error) {
 
 func (c readDuringShutdown) SetReadDeadline(deadline time.Time) error {
 	close(c.stopping)
-	return c.Conn.SetReadDeadline(deadline)
+	return c.UnixConn.SetReadDeadline(deadline)
 }
 
 // holdingStore holds every insert until release is closed, and counts the
