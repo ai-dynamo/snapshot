@@ -178,7 +178,7 @@ def test_native_parallel_and_serial_phases_preserve_failures(tmp_path, failed_ph
     assert serial[serial.index("-m") + 1] == "serial"
     assert "-n" not in serial
     for args in (parallel, serial):
-        assert {arg for arg in args if arg.endswith(".py")} == {
+        assert {arg.partition("::")[0] for arg in args if ".py" in arg} == {
             "e2e/tests/test_snapshot_lifecycle.py",
             "e2e/tests/test_snapshotjob.py",
             "e2e/tests/test_snapshot_stores.py",
