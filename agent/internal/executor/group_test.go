@@ -89,9 +89,9 @@ func TestGroupCheckpointRecordsEveryMember(t *testing.T) {
 		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 	}
 	req := CheckpointRequest{
-		ContentUID: "content-uid", ContainerName: "main", PodUID: "pod-0", PodIP: "10.0.0.1", Group: member,
+		ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodUID: "pod-0", PodIP: "10.0.0.1", Group: member,
 	}
-	_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+	_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
 	require.Equal(t, StepDumpCRIU, StepOf(err), "%v", err)
 	<-peerEnded
@@ -158,8 +158,8 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 			}
-			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: tc.podIP, Group: member}
-			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: tc.podIP, Group: member}
+			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			assert.Equal(t, tc.wantDumped, dumped)
@@ -271,13 +271,13 @@ func TestGroupCheckpointRecordsThatTheMemberStartedBeforeItsFirstIrreversibleSte
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 			}
 			req := CheckpointRequest{
-				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+				ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
 				RecordMemberStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
 				},
 			}
-			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			assert.Equal(t, tc.wantSteps, steps)
@@ -378,7 +378,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			}
 			started := make(chan struct{})
 			req := CheckpointRequest{
-				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+				ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
 				RecordMemberStarted: func(context.Context) error {
 					steps <- "record"
 					close(started)
@@ -389,7 +389,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+				_, err = checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 			}()
 
 			holdPeer(t, started, returned, letGo)
@@ -439,7 +439,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 	}
 	started := make(chan struct{})
 	req := CheckpointRequest{
-		ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+		ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
 		DumpRetriesRemaining: 3,
 		DumpWorthRepeating:   func(error) (bool, string) { return true, "" },
 		RecordMemberStarted: func(context.Context) error {
@@ -452,7 +452,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 	returned := make(chan struct{})
 	go func() {
 		defer close(returned)
-		_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+		_, err = checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 	}()
 
 	holdPeer(t, started, returned, letGo)
@@ -488,8 +488,8 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 		Storage:    types.StorageSpec{BasePath: t.TempDir()},
 		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 	}
-	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
-	_, err := checkpoint(ctx, nil, testr.New(t), req, cfg, inspectNothing(t))
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(ctx, checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
 	assert.Equal(t, StepCommitCheckpoint, StepOf(err), "%v", err)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -522,8 +522,8 @@ func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
 		Storage:    types.StorageSpec{BasePath: t.TempDir()},
 		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 	}
-	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
-	_, err := checkpoint(ctx, nil, testr.New(t), req, cfg, inspectNothing(t))
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(ctx, checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
 	assert.False(t, dumped, "whether the member started its dump")
 	assert.Equal(t, StepGroupBarrier, StepOf(err), "%v", err)
@@ -551,10 +551,10 @@ func TestGroupCheckpointFailsTheAttemptBeforeItReleasesTheDump(t *testing.T) {
 		Storage:    types.StorageSpec{BasePath: t.TempDir()},
 		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 	}
-	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
 	returned := make(chan error, 1)
 	go func() {
-		_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+		_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 		returned <- err
 	}()
 
@@ -699,10 +699,10 @@ func TestGroupCheckpointThatPanicsFailsTheAttempt(t *testing.T) {
 		Storage:    types.StorageSpec{BasePath: t.TempDir()},
 		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 	}
-	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
 
 	require.PanicsWithValue(t, "the dump panicked", func() {
-		_, _ = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+		_, _ = checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 	})
 	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
 }
@@ -978,7 +978,7 @@ func recordCheckpointStaging(t *testing.T, staging string, requests chan<- strin
 // anything else a capture's later steps would read.
 func inspectNothing(t *testing.T) func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 	return func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
-		return &types.CheckpointContainerSnapshot{PID: -1, RootFS: t.TempDir()}, 0, nil
+		return &types.CheckpointContainerSnapshot{PID: 1, RootFS: t.TempDir()}, 0, nil
 	}
 }
 
@@ -990,7 +990,7 @@ func stubCapture(t *testing.T, capture func(*types.CheckpointManifest) (*checkpo
 	t.Cleanup(func() { captureCheckpointFunc = original })
 	captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, data *types.CheckpointManifest,
 		_ *types.CheckpointContainerSnapshot, _, _ string, _ logr.Logger, _ *pagebroker.CustomStorageExecution,
-		_ int, _ func(error) (bool, string), _ func(int, error), _ *group.Member,
+		_ int, _ func(error) (bool, string), _ func(int, error), _ func() error,
 	) (*checkpointPhaseTimings, error) {
 		return capture(data)
 	}

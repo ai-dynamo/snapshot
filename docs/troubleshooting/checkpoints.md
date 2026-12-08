@@ -214,7 +214,7 @@ that had already started fail with it.
 - The `PodSnapshotContent` was deleted or already failed
 
 ```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the member started'
 ```
 
 ### staging CUDA job file

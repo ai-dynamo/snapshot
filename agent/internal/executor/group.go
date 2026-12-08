@@ -11,8 +11,10 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
@@ -23,15 +25,12 @@ const groupFailTimeout = 30 * time.Second
 // admitCapture runs a capture's admission: the member publishes its Pod IP, its
 // Pod's UID and its captured container, reads every other member's, and passes
 // the admitted barrier, after which the attempt commits.
-func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string) error {
+func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container string, check func() error) error {
 	ip, err := netip.ParseAddr(podIP)
 	if err != nil {
 		return fmt.Errorf("the Pod's IP: %w", err)
 	}
-	if err := g.Admit(ctx, group.Admission{PodIP: ip, PodUID: podUID, Containers: []string{container}}); err != nil {
-		return err
-	}
-	return g.Barrier(ctx, group.Admitted)
+	return admitMember(ctx, g, group.Admission{PodIP: ip, PodUID: podUID, Containers: []string{container}}, check)
 }
 
 // groupManifest records g's part in the capture, once it has been admitted.
@@ -53,7 +52,7 @@ func groupManifest(g *group.Member) *types.PodGroupManifest {
 // is its own part of a group capture, publishes its new Pod IP and the capture
 // it restores, reads every other member's, and passes the admitted barrier,
 // after which the attempt commits.
-func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, captured *types.PodGroupManifest) error {
+func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, captured *types.PodGroupManifest, check func() error) error {
 	if err := checkGroupArtifact(captured, g.ID(), g.Rank(), len(g.MemberIDs())); err != nil {
 		return err
 	}
@@ -61,10 +60,51 @@ func admitRestore(ctx context.Context, g *group.Member, targetPodIP string, capt
 	if err != nil {
 		return fmt.Errorf("the restore Pod's IP: %w", err)
 	}
-	if err := g.Admit(ctx, group.Admission{PodIP: ip, CaptureID: captured.CaptureUID}); err != nil {
+	return admitMember(ctx, g, group.Admission{PodIP: ip, CaptureID: captured.CaptureUID}, check)
+}
+
+// Each member rechecks its container after waiting for the other admissions.
+// Until it enters the barrier it can still refuse the attempt for everyone.
+func admitMember(ctx context.Context, g *group.Member, admission group.Admission, check func() error) error {
+	if err := g.Admit(ctx, admission); err != nil {
+		return err
+	}
+	if err := check(); err != nil {
 		return err
 	}
 	return g.Barrier(ctx, group.Admitted)
+}
+
+// ErrPinnedContainerChanged reports that the inspected process exited or the
+// runtime now associates the original container ID with a different process.
+var ErrPinnedContainerChanged = errors.New("the pinned container changed")
+
+func checkPinnedContainer(ctx context.Context, rt snapshotruntime.Runtime, id string, expectedPID int) error {
+	// An exited container can remain visible to CRI after its PID is gone.
+	state, err := rt.ContainerState(ctx, id)
+	if err != nil {
+		return fmt.Errorf("check the state of container %q: %w", id, err)
+	}
+	if state == runtimeapi.ContainerState_CONTAINER_EXITED {
+		return fmt.Errorf("%w: container %q is %s", ErrPinnedContainerChanged, id, state)
+	}
+	if state != runtimeapi.ContainerState_CONTAINER_RUNNING {
+		return fmt.Errorf("container %q is %s", id, state)
+	}
+	pid, _, err := rt.ResolveContainer(ctx, id)
+	if errors.Is(err, snapshotruntime.ErrContainerNotFound) {
+		return fmt.Errorf("%w: resolve container %q: %w", ErrPinnedContainerChanged, id, err)
+	}
+	if err != nil {
+		return fmt.Errorf("resolve the pinned container %q again: %w", id, err)
+	}
+	if pid <= 0 {
+		return fmt.Errorf("the runtime reported no PID for container %q", id)
+	}
+	if pid != expectedPID {
+		return fmt.Errorf("%w: container %q has PID %d, expected %d", ErrPinnedContainerChanged, id, pid, expectedPID)
+	}
+	return nil
 }
 
 // checkGroupArtifact refuses an artifact that is not member's part, at rank,

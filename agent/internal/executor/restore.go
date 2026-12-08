@@ -18,6 +18,9 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
@@ -307,6 +310,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		return RestoreResult{}, failStep(StepValidateManifest, err)
 	}
 
+	if req.Group != nil && req.ContainerID == "" {
+		req.ContainerID, err = rt.ResolveContainerIDByPod(ctx, req.PodName, req.PodNamespace, req.DestinationContainerName)
+		if err != nil {
+			return RestoreResult{}, failStep(StepInspectPlaceholder, err)
+		}
+	}
 	snap, gpuDeviceMapDuration, err := inspectRestore(ctx, rt, log, req, manifest)
 	if err != nil {
 		return RestoreResult{}, failStep(StepInspectPlaceholder, err)
@@ -326,12 +335,22 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// Every check above only read the artifact and the placeholder, so a
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
-		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest.PodGroup); err != nil {
+		checkPlaceholder := func() error { return checkPinnedContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID) }
+		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest.PodGroup, checkPlaceholder); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
 		groupDuration = time.Since(admitStart)
-		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
+		if err := checkPlaceholder(); err != nil {
 			return RestoreResult{}, failStep(StepRecordGroupStart, err)
+		}
+		if req.RecordMemberStarted != nil {
+			if err := req.RecordMemberStarted(ctx); err != nil {
+				return RestoreResult{}, failStep(StepRecordGroupStart, err)
+			}
+			// The placeholder can restart while the status write is in flight.
+			if err := checkPlaceholder(); err != nil {
+				return RestoreResult{}, failStep(StepMountBundle, err)
+			}
 		}
 	}
 
@@ -386,6 +405,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		point:  sourceMount,
 	})
 
+	// Staging and mounting can outlive the placeholder inspected at admission.
+	if req.Group != nil {
+		if err := waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID); err != nil {
+			return RestoreResult{}, failStep(StepRunNSRestore, err)
+		}
+	}
 	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
 	if err != nil {
 		if usePageBrokerGPU {
@@ -786,6 +811,29 @@ func existingMountPaths(targetRoot string, destinations []string, aliases map[st
 		}
 	}
 	return existing
+}
+
+// waitForPinnedRestoreContainer lets a transient CRI read recover within the
+// attempt's context after staging. A confirmed replacement cannot recover.
+func waitForPinnedRestoreContainer(ctx context.Context, rt snapshotruntime.Runtime, id string, expectedPID int) error {
+	var lastErr error
+	err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+		lastErr = checkPinnedContainer(ctx, rt, id, expectedPID)
+		switch {
+		case lastErr == nil:
+			return true, nil
+		case errors.Is(lastErr, ErrPinnedContainerChanged):
+			return false, lastErr
+		case status.Code(lastErr) == codes.PermissionDenied, status.Code(lastErr) == codes.InvalidArgument, status.Code(lastErr) == codes.Unimplemented:
+			return false, lastErr
+		default:
+			return false, nil
+		}
+	})
+	if ctx.Err() != nil && err != nil {
+		return errors.Join(err, lastErr)
+	}
+	return err
 }
 
 func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
