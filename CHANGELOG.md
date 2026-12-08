@@ -44,6 +44,16 @@ commit-level history for each release is on its
   node agent together. See
   [Lifecycle hooks](docs/reference/workload-contract.md#lifecycle-hooks).
 
+- S3 stores work without static keys. With `storage.s3.credentialsSecretRef`
+  empty, PageBroker and the operator use the workload identity of their service
+  accounts, and credentials refresh without a restart. Instance metadata is
+  excluded, so the node's role is never used.
+  `operator.serviceAccount.annotations` is new, and
+  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
+  endpoint in exchange for a service-account token. Nothing changes when a
+  Secret is set. See
+  [Use workload identity for S3](docs/operations/storage.md#use-workload-identity-for-s3).
+
 - S3 restore tuning accepts
   `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
   and shared admission bytes. The default remains 10 GB; restart PageBroker
@@ -76,6 +86,12 @@ commit-level history for each release is on its
   [Agent DaemonSet and access](docs/reference/api.md#agent-daemonset-and-access).
 
 ### Changed
+
+- PageBroker reads S3 restores with Model Streamer 0.18.1 instead of 0.17.0. On
+  a restore, the request to a credential endpoint now uses the CA bundle from
+  `storage.s3.caBundleConfigMapRef`, as the S3 requests do. No action is
+  necessary on upgrade. See
+  [Use workload identity for S3](docs/operations/storage.md#use-workload-identity-for-s3).
 
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now

@@ -49,14 +49,15 @@ Per-component license texts are in /legal/THIRD-PARTY.txt.
 
 Model Streamer uses the native SDK release published at:
 
-  https://github.com/dsx-ai-factory/model-streamer/releases/tag/0.17.0
+  https://github.com/dsx-ai-factory/model-streamer/releases/tag/0.18.1
 
-Its release and pinned upstream build definition are also linked in
-/legal/model-streamer/UPSTREAM.txt. Its release version, SDK checksum, source
-revision and source archive are installed alongside that file.
+Its release, pinned upstream build definition and dependency list are also
+linked in /legal/model-streamer/UPSTREAM.txt. Its release version, SDK checksum,
+source revision, source archive and third-party notices are installed alongside
+that file.
 
 Model Streamer selects and statically links its libaio and liburing dependencies
 when building libstreamer.so. Snapshot consumes that prebuilt SDK; it does not
 build or independently select those dependency versions. The source directory
 also contains their matching source archives and license texts for attribution.
-The upstream build definition records their versions and checksums.
+The upstream dependency list records their versions.
