@@ -24,10 +24,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	corev1listers "k8s.io/client-go/listers/core/v1"
-	"k8s.io/client-go/tools/cache"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -455,61 +454,46 @@ func TestPostRestoreStopsOnceTheContainerIsReplaced(t *testing.T) {
 	}
 }
 
-func TestContainerReplaced(t *testing.T) {
+func TestNotifyAttempt(t *testing.T) {
+	refused := errors.New("connection refused")
 	tests := []struct {
-		name   string
-		cached func(*corev1.Pod) *corev1.Pod
-		want   bool
+		name         string
+		notifyErr    error
+		running      string
+		wantReplaced bool
 	}{
-		{
-			name:   "runs the restored container",
-			cached: func(pod *corev1.Pod) *corev1.Pod { return pod },
-		},
-		{
-			name: "runs another container",
-			cached: func(pod *corev1.Pod) *corev1.Pod {
-				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
-				return pod
-			},
-			want: true,
-		},
-		{
-			name: "runs no container",
-			cached: func(pod *corev1.Pod) *corev1.Pod {
-				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
-				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
-				return pod
-			},
-		},
-		{
-			name: "another Pod has the name",
-			cached: func(pod *corev1.Pod) *corev1.Pod {
-				pod.UID = "other-uid"
-				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
-				return pod
-			},
-		},
-		{
-			name:   "gone from the cache",
-			cached: func(*corev1.Pod) *corev1.Pod { return nil },
-		},
+		{name: "the action succeeds", running: testContainerID},
+		{name: "the action succeeds after the container is replaced", running: "ctr-new"},
+		{name: "the action fails in the restored container", notifyErr: refused, running: testContainerID},
+		{name: "the action fails after the container is replaced", notifyErr: refused, running: "ctr-new", wantReplaced: true},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-			w := makeTestController(t, nil)
-			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-			if cached := test.cached(pod.DeepCopy()); cached != nil {
-				require.NoError(t, indexer.Add(cached))
-			}
-			w.restorePodLister = corev1listers.NewPodLister(indexer)
-			op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, "main", testContainerID, time.Now())
+			pod.Status.ContainerStatuses[0].ContainerID = "containerd://" + test.running
+			w := makeTestController(t, pod)
+			plan := &restorePlan{artifact: &restoreArtifact{}, postRestore: notifyResult{err: test.notifyErr}}
+			op := w.newRestoreOperation(pod, plan, "main", testContainerID, time.Now())
 
-			assert.Equal(t, test.want, op.containerReplaced())
+			err := op.notifyAttempt(context.Background())
+
+			if test.notifyErr == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, test.notifyErr)
+			assert.Equal(t, test.wantReplaced, errors.Is(err, errContainerReplaced))
 		})
 	}
 }
+
+// notifyResult is a postRestoreHandler whose Notify returns err.
+type notifyResult struct{ err error }
+
+func (notifyResult) Check(*corev1.Pod, string) error { return nil }
+
+func (h notifyResult) Notify(context.Context, lifecyclehooks.PostRestoreTarget) error { return h.err }
 
 func TestPostRestoreLeftForTheNextAgentWhenTheAgentStops(t *testing.T) {
 	for _, recovering := range []bool{false, true} {
