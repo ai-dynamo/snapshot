@@ -223,6 +223,9 @@ The coordinator follows these rules:
   `"True"` and no deletion timestamp. When several selected snapshots are
   bound to one content, the coordinator lists the copy once, under the first
   of them by namespace and name.
+- **Why a copy is listed:** The coordinator writes on each listed copy the
+  names of the policies that select it for the node. A change of these names
+  alone starts no fill and no removal.
 - **When it decides:** When it starts, and when a policy, a Node, a
   `PodSnapshot`, or a `PodSnapshotContent` changes. A snapshot or a node that
   is added later is therefore selected without a policy change.
@@ -478,10 +481,12 @@ spec:
       name: llm-base
       contentUID: 5f0c0f8e-3b0a-4c58-9d55-7f1d2a9e1c11
       contentName: snapcontent-5f0c0f8e
+      policies: [gpu-pool-a, team-a-warm]
     - namespace: team-a
       name: llm-large
       contentUID: 3c9e2b74-1d5a-4f0e-9b68-2a7c4e1f8d03
       contentName: snapcontent-3c9e2b74
+      policies: [gpu-pool-a]
       source:
         from: Store
 status:
@@ -509,6 +514,7 @@ status:
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
+| `spec.snapshots[].policies` | list of string, 1 entry or more | Names of the policies that select this copy for the node, in name order. |
 | `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
 | `spec.snapshots[].source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
@@ -628,7 +634,8 @@ the snapshot store: the copy is being removed.
 
 **Unit.** Operator tests cover the selection of copies and the sources
 under the store limit. They include two snapshots on one content, which give
-one copy that stays until the last of them is no longer selected. Agent tests
+one copy that stays until the last of them is no longer selected, and two
+policies that select one copy, which lists both names. Agent tests
 cover the fill and the removal in the node cache controller, with a fake
 PageBroker. Chart tests cover the new values, the mount, and the permissions.
 
