@@ -20,6 +20,8 @@
 #include <unordered_set>
 #include <utility>
 
+#include "utils/file_io.hpp"
+
 namespace snapshot::pagebroker::gpu::storage {
 namespace {
 
@@ -107,22 +109,6 @@ bool NormalizeManifest(const std::vector<GpuDataFile> &extents,
       return false;
     }
     normalized->push_back(std::move(extent));
-  }
-  return true;
-}
-
-bool WriteAll(int fd, const std::string &contents) {
-  size_t offset = 0;
-  while (offset < contents.size()) {
-    const ssize_t written =
-        write(fd, contents.data() + offset, contents.size() - offset);
-    if (written < 0 && errno == EINTR) {
-      continue;
-    }
-    if (written <= 0) {
-      return false;
-    }
-    offset += static_cast<size_t>(written);
   }
   return true;
 }
@@ -438,7 +424,7 @@ bool WriteManifest(const std::filesystem::path &directory,
              std::string(std::strerror(errno));
     return false;
   }
-  if (!WriteAll(fd.get(), serialized.str()) || fsync(fd.get()) != 0 ||
+  if (!utils::WriteAll(fd.get(), serialized.str()) || fsync(fd.get()) != 0 ||
       !fd.Close()) {
     const int write_error = errno == 0 ? EIO : errno;
     *error = "write GPU storage manifest: " +

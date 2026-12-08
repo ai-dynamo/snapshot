@@ -11,12 +11,10 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
-#include <cstdint>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <utility>
 #include <vector>
@@ -25,27 +23,13 @@
 
 #include "transfer/engine/transfer_engine.hpp"
 #include "gpu/storage_manifest.hpp"
+#include "utils/file_io.hpp"
 
 namespace snapshot::pagebroker::filesystem_storage {
 namespace fs = std::filesystem;
 namespace {
 constexpr std::size_t kMaxArtifactUidBytes = 256;
 constexpr std::size_t kMaxContainerNameBytes = 63;
-
-// Writes all of bytes to descriptor. A failure throws std::system_error named by what.
-void
-WriteAll(int descriptor, std::string_view bytes, const char* what)
-{
-  std::size_t written = 0;
-  while (written < bytes.size()) {
-    const auto count = write(descriptor, bytes.data() + written, bytes.size() - written);
-    if (count < 0 && errno == EINTR)
-      continue;
-    if (count <= 0)
-      throw std::system_error(count < 0 ? errno : EIO, std::generic_category(), what);
-    written += static_cast<std::size_t>(count);
-  }
-}
 
 // Creates a file that does not exist and syncs its bytes. Returns false when
 // the name exists. A failed write removes the partial file.
@@ -58,16 +42,29 @@ CreateFileExclusive(int directory, const char* name, const std::string& bytes)
       return false;
     throw std::system_error(errno, std::generic_category(), "create origin file");
   }
-  try {
-    WriteAll(file.get(), bytes, "write origin file");
-    if (fsync(file.get()) != 0)
-      throw std::system_error(errno, std::generic_category(), "write origin file");
-  }
-  catch (...) {
+  errno = 0;
+  if (!utils::WriteAll(file.get(), bytes) || fsync(file.get()) != 0) {
+    const int error = errno == 0 ? EIO : errno;
     unlinkat(directory, name, 0);
-    throw;
+    throw std::system_error(error, std::generic_category(), "write origin file");
   }
   return true;
+}
+
+// Publishes the complete file temporary as the origin record of directory unless a
+// record exists, and removes temporary. A link keeps an existing record. A filesystem
+// without hard links publishes by a rename that does not replace.
+void
+PublishOrigin(int directory, const char* temporary)
+{
+  const int error = linkat(directory, temporary, directory, kOriginName, 0) == 0 ? 0 : errno;
+  if (error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS) {
+    PublishOriginWithoutLink(directory, temporary);
+    return;
+  }
+  unlinkat(directory, temporary, 0);
+  if (error != 0 && error != EEXIST)
+    throw std::system_error(error, std::generic_category(), "publish origin file");
 }
 
 bool
@@ -306,45 +303,30 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
   if (errno != ENOENT)
     throw std::system_error(errno, std::generic_category(), "check origin file");
 
-  // Write a private name first and link it, so no reader sees a partial record.
+  // Write a private name first and publish it, so no reader sees a partial record.
   std::random_device entropy;
   const std::string temporary = std::string(kOriginName) + "." + std::to_string(entropy()) + std::to_string(entropy());
   if (!CreateFileExclusive(fd, temporary.c_str(), origin))
     throw std::system_error(EEXIST, std::generic_category(), "create origin file");
-  const int linked = linkat(fd, temporary.c_str(), fd, kOriginName, 0);
-  const int link_error = linked == 0 ? 0 : errno;
-  if (linked == 0 || link_error == EEXIST) {
-    unlinkat(fd, temporary.c_str(), 0);
-    return;
-  }
-  // A filesystem without hard links publishes the complete temporary file by rename.
-  if (link_error != EPERM && link_error != ENOTSUP && link_error != EOPNOTSUPP && link_error != ENOSYS) {
-    unlinkat(fd, temporary.c_str(), 0);
-    throw std::system_error(link_error, std::generic_category(), "publish origin file");
-  }
-  PublishOriginWithoutLink(fd, temporary.c_str());
+  PublishOrigin(fd, temporary.c_str());
 }
 
 void
 PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn rename_no_replace)
 {
-  const auto fail = [&](int error, const char* what) {
-    unlinkat(directory, temporary, 0);
-    throw std::system_error(error, std::generic_category(), what);
-  };
   const int renamed = rename_no_replace ? rename_no_replace(directory, temporary, kOriginName)
                                         : renameat2(directory, temporary, directory, kOriginName, RENAME_NOREPLACE);
   if (renamed == 0)
     return;
   const int error = errno;
-  if (error == EEXIST) {
-    unlinkat(directory, temporary, 0);
+  unlinkat(directory, temporary, 0);
+  if (error == EEXIST)
     return;
-  }
   // A plain rename could replace a record that another writer published meanwhile.
   if (error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP)
-    fail(ENOTSUP, "publish origin file: the filesystem supports no atomic publication that keeps an existing file");
-  fail(error, "publish origin file");
+    throw std::system_error(ENOTSUP, std::generic_category(),
+        "publish origin file: the filesystem supports no atomic publication that keeps an existing file");
+  throw std::system_error(error, std::generic_category(), "publish origin file");
 }
 
 void
