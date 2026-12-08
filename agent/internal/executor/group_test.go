@@ -226,13 +226,13 @@ func TestGroupCheckpointThatCuInterposeRefusesNeverCommits(t *testing.T) {
 	}
 	recorded := false
 	req := CheckpointRequest{
-		ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
+		ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
 		RecordMemberStarted: func(context.Context) error {
 			recorded = true
 			return nil
 		},
 	}
-	_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+	_, err := checkpoint(groupTestContext(t), cudaSourceRuntime(), testr.New(t), req, cfg, inspectCUDA(t))
 
 	assert.Equal(t, StepAdmitGroup, StepOf(err), "%v", err)
 	assert.ErrorContains(t, err, "the group's topology is invalid")
@@ -243,6 +243,55 @@ func TestGroupCheckpointThatCuInterposeRefusesNeverCommits(t *testing.T) {
 	outcome := <-peerEnded
 	assert.False(t, outcome.committed, "the peer passed the admitted barrier")
 	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
+func TestGroupCheckpointRechecksSourceAcrossRelayWork(t *testing.T) {
+	for _, tc := range []struct {
+		changeAt  string
+		wantStep  Step
+		wantAbort string
+	}{
+		{"admission", StepAdmitGroup, session.ReasonRefused},
+		{"inspect", StepAdmitGroup, session.ReasonRefused},
+		{"prepare", StepInspectSource, session.ReasonMemberFailed},
+	} {
+		t.Run(tc.changeAt, func(t *testing.T) {
+			rt := cudaSourceRuntime()
+			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+				if tc.changeAt == "admission" {
+					return changeDuringGroupWait(s, "admission", func() { rt.pid++ })
+				}
+				return s
+			})
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), RunsRelay: true}, group.NetFreeze)
+			inspected, prepared := false, false
+			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
+				inspected = true
+				if tc.changeAt == "inspect" {
+					rt.pid++
+				}
+				return insertThroughRelay(target.Relay, "inspect.fabric-peers", fabricPeersOfTwo(false))
+			})
+			stubGPUCheckpoint(t, func(cuda.CuInterposeTarget) error {
+				prepared = true
+				if tc.changeAt == "prepare" {
+					rt.pid++
+				}
+				return nil
+			}, func() { t.Error("GPU checkpoint started after the source was replaced") })
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: serveCheckpointStaging(t, t.TempDir())},
+			}
+			req := CheckpointRequest{ContentUID: "content", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+			_, err := checkpoint(groupTestContext(t), rt, testr.New(t), req, cfg, inspectCUDA(t))
+			require.ErrorIs(t, err, ErrPinnedContainerChanged)
+			assert.Equal(t, tc.wantStep, StepOf(err))
+			assert.Equal(t, tc.changeAt != "admission", inspected)
+			assert.Equal(t, tc.changeAt == "prepare", prepared)
+			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: tc.wantAbort})
+		})
+	}
 }
 
 func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
@@ -301,8 +350,8 @@ func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 			}
-			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
-			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+			_, err := checkpoint(groupTestContext(t), cudaSourceRuntime(), testr.New(t), req, cfg, inspectCUDA(t))
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			if tc.wantErr != "" {
@@ -320,8 +369,8 @@ func TestGroupCheckpointRecordsTheMembersItSharesGPUMemoryWith(t *testing.T) {
 
 // A cuInterpose preparation that fails once BeginCheckpoint has run has removed
 // shared GPU mappings, in the Pod where it failed and in every Pod whose
-// preparation succeeded. No member dumps after that, and every member reports
-// a source that can only be ended, so the agent does not resume it.
+// preparation succeeded. No member dumps after that. The caller ends each
+// started member by its recorded container ID.
 func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -381,12 +430,12 @@ func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
 			}
-			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.2", Group: member}
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.2", Group: member}
 			var err error
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				_, err = checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectCUDA(t))
+				_, err = checkpoint(groupTestContext(t), cudaSourceRuntime(), testr.New(t), req, cfg, inspectCUDA(t))
 			}()
 			if !tc.ownFails {
 				// The peer fails only once the member's GPU checkpoint is done,
@@ -403,9 +452,8 @@ func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(
 			}
 			require.NotNil(t, prepared.Relay, "the coordinator prepares as the member's relay")
 			assert.Equal(t, []string{"--rank", "1", "--relay-ranks", "0,1"}, prepared.Relay.Args[:4])
-			suspended, needsRecovery := SuspendedSourceOf(err)
-			require.True(t, needsRecovery, "the failure reports what it left of the source")
-			assert.True(t, suspended.CuInterposePrepared, "whether the member's source can only be ended")
+			_, needsRecovery := SuspendedSourceOf(err)
+			require.False(t, needsRecovery, "group cleanup uses the recorded container ID")
 			outcome := <-peerEnded
 			assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
 			if tc.ownFails {
@@ -1450,11 +1498,17 @@ func inspectNothing(t *testing.T) func(context.Context, snapshotruntime.Runtime,
 	}
 }
 
+// The test process supplies a real PID for source and CUDA tree checks. All
+// operations that would checkpoint its GPU or dump it are stubbed.
+func cudaSourceRuntime() *changingCaptureRuntime {
+	return &changingCaptureRuntime{pid: os.Getpid(), state: runtimeapi.ContainerState_CONTAINER_RUNNING}
+}
+
 // inspectCUDA inspects a source with one CUDA process, and without anything
 // else a capture's later steps would read.
 func inspectCUDA(t *testing.T) func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 	return func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
-		return &types.CheckpointContainerSnapshot{PID: -1, RootFS: t.TempDir(), CUDAHostPIDs: []int{1001}, CUDANSPIDs: []int{1}}, 0, nil
+		return &types.CheckpointContainerSnapshot{PID: os.Getpid(), RootFS: t.TempDir(), CUDAHostPIDs: []int{os.Getpid()}, CUDANSPIDs: []int{1}}, 0, nil
 	}
 }
 
