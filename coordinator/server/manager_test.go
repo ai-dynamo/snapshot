@@ -537,6 +537,47 @@ func TestFailUncommitted(t *testing.T) {
 	})
 }
 
+// TestFailUncommittedAtDeadline checks the reason written when the deadline
+// arrives during the read, before the deadline callback can end the session.
+func TestFailUncommittedAtDeadline(t *testing.T) {
+	h := newHarness(t)
+	for _, tt := range []struct {
+		reason string
+		want   string
+	}{
+		{session.ReasonCancelled, session.ReasonDeadlineExceeded},
+		{session.ReasonRefused, session.ReasonRefused},
+	} {
+		t.Run(tt.reason, func(t *testing.T) {
+			h := h.sub(t)
+			spec := h.ensure(2)
+			a := h.srv.lookup(spec.UID)
+			require.True(t, a.deadline.Stop(), "hold the deadline callback")
+			js := h.srv.js
+			h.srv.js = &deadlineDuringStreamRead{JetStream: js, clock: h.clock, deadline: spec.Deadline}
+			defer func() { h.srv.js = js }()
+
+			require.True(t, h.clock.Now().Before(spec.Deadline))
+			require.NoError(t, h.srv.FailUncommitted(testclock.Within(t), spec.UID, tt.reason))
+			value, ok := h.ended(spec)
+			require.True(t, ok)
+			assert.Equal(t, tt.want, value)
+		})
+	}
+}
+
+type deadlineDuringStreamRead struct {
+	jetstream.JetStream
+	clock    *testclock.Clock
+	deadline time.Time
+}
+
+func (js *deadlineDuringStreamRead) Stream(ctx context.Context, name string) (jetstream.Stream, error) {
+	stream, err := js.JetStream.Stream(ctx, name)
+	js.clock.SetTime(js.deadline)
+	return stream, err
+}
+
 // TestFailUncommittedRechecksAnInterveningArrival verifies the final
 // arrival invalidates a conditional failure computed before that arrival.
 func TestFailUncommittedRechecksAnInterveningArrival(t *testing.T) {

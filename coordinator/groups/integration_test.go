@@ -102,7 +102,7 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-// host is one node's coordinator, with Setup keeping its sessions.
+// host is one node's test coordinator and its cache.
 type host struct {
 	node     string
 	coord    *coordinatortest.Coordinator
@@ -118,14 +118,22 @@ func startHost(t *testing.T, node string, coord *coordinatortest.Coordinator,
 	modify ...func(*manager.Options)) *host {
 	t.Helper()
 	mgr := newManager(t, modify...)
-	h := &host{node: node, coord: coord, clock: clocktesting.NewFakePassiveClock(time.Now()), cache: mgr.GetCache()}
-	var err error
-	h.attempts, err = NewAttempts(context.Background(), mgr)
-	require.NoError(t, err)
+	h := newHost(t, mgr, node, coord)
 	require.NoError(t, Setup(mgr, h.attempts, Config{Server: coord.Server, Node: node, Clock: h.clock}))
 	run(t, mgr)
 	require.Eventually(t, coord.Ready, timeout, 10*time.Millisecond)
 	return h
+}
+
+// newHost registers the cache indexes without starting any workers.
+func newHost(t *testing.T, mgr manager.Manager, node string, coord *coordinatortest.Coordinator) *host {
+	t.Helper()
+	attempts, err := NewAttempts(within(t), mgr)
+	require.NoError(t, err)
+	return &host{
+		node: node, coord: coord, clock: clocktesting.NewFakePassiveClock(time.Now()),
+		cache: mgr.GetCache(), attempts: attempts,
+	}
 }
 
 // newManager returns a manager of the test's own, configured by modify.
@@ -330,8 +338,7 @@ func (h *host) awaitHeld(t *testing.T, uid types.UID, want bool) {
 	}, timeout, 10*time.Millisecond, "the coordinator of %s holding the session of %s: want %t", h.node, uid, want)
 }
 
-// awaitSeen waits until h's cache shows what seen reports true of the attempt
-// uid, so its reconciler has had the event that showed it.
+// awaitSeen waits until h's cache shows the expected state of the attempt.
 func (h *host) awaitSeen(t *testing.T, uid types.UID, seen func(*attempt) bool) {
 	t.Helper()
 	require.Eventually(t, func() bool {
@@ -340,14 +347,18 @@ func (h *host) awaitSeen(t *testing.T, uid types.UID, seen func(*attempt) bool) 
 	}, timeout, 10*time.Millisecond)
 }
 
-// requireNotHeld fails the test if h's coordinator holds the session of uid
-// within a moment.
+// reconcile runs one pass against the host's cache before a negative assertion.
+func (h *host) reconcile(t *testing.T, req request) {
+	t.Helper()
+	r := &reconciler{attempts: h.attempts, server: h.coord.Server, node: h.node, clock: h.clock}
+	_, err := r.Reconcile(within(t), req)
+	require.NoError(t, err)
+}
+
+// requireNotHeld checks that h's coordinator holds no session for uid.
 func (h *host) requireNotHeld(t *testing.T, uid types.UID) {
 	t.Helper()
-	require.Never(t, func() bool {
-		holds := h.coord.State(uid) != server.SessionAbsent
-		return holds
-	}, 300*time.Millisecond, 10*time.Millisecond, "the coordinator of %s must not hold the session of %s",
+	require.Equal(t, server.SessionAbsent, h.coord.State(uid), "the coordinator of %s must not hold the session of %s",
 		h.node, uid)
 }
 
@@ -417,6 +428,7 @@ func TestSessionNode(t *testing.T) {
 		g := createCapture(t, []member{{"a", names[1]}, {"b", names[0]}}, true, false)
 		hosts[1].awaitHeld(t, g.UID, true)
 		hosts[0].awaitSeen(t, g.UID, func(a *attempt) bool { return a.memberWork })
+		hosts[0].reconcile(t, requestFor(snapshotKind, g))
 		hosts[0].requireNotHeld(t, g.UID)
 		assert.Equal(t, 1, hosts[1].connect(t, g.UID, "b").Rank())
 	})
@@ -425,6 +437,7 @@ func TestSessionNode(t *testing.T) {
 		r := createRestore(t, readySnapshot(t, []string{"a", "b"}), []member{{"b", names[1]}, {"a", names[0]}})
 		hosts[0].awaitHeld(t, r.UID, true)
 		hosts[1].awaitSeen(t, r.UID, func(a *attempt) bool { return a.memberWork })
+		hosts[1].reconcile(t, requestFor(restoreKind, r))
 		hosts[1].requireNotHeld(t, r.UID)
 		assert.Equal(t, 1, hosts[0].connect(t, r.UID, "b").Rank())
 	})
@@ -432,16 +445,20 @@ func TestSessionNode(t *testing.T) {
 	t.Run("no session before member work exists", func(t *testing.T) {
 		g := createCapture(t, []member{{"a", names[0]}}, false, false)
 		hosts[0].awaitSeen(t, g.UID, func(a *attempt) bool { return a.sessionNode == names[0] })
+		hosts[0].reconcile(t, requestFor(snapshotKind, g))
 		hosts[0].requireNotHeld(t, g.UID)
 	})
 
 	t.Run("member work before the rank-0 member's node is recorded", func(t *testing.T) {
 		g := createCapture(t, []member{{"a", ""}, {"b", names[1]}}, true, false)
 		hosts[0].awaitSeen(t, g.UID, func(a *attempt) bool { return a.memberWork })
+		hosts[0].reconcile(t, requestFor(snapshotKind, g))
 		hosts[0].requireNotHeld(t, g.UID)
 		g.Status.Members[0].SourcePod = newSourcePod("a", names[0])
 		require.NoError(t, k8s.Status().Update(within(t), g))
 		hosts[0].awaitHeld(t, g.UID, true)
+		hosts[1].awaitSeen(t, g.UID, func(a *attempt) bool { return a.sessionNode == names[0] })
+		hosts[1].reconcile(t, requestFor(snapshotKind, g))
 		hosts[1].requireNotHeld(t, g.UID)
 	})
 }
@@ -707,10 +724,8 @@ func TestDeletion(t *testing.T) {
 		require.NoError(t, <-arrived)
 		require.NoError(t, k8s.Delete(ctx, g))
 		h.awaitSeen(t, g.UID, deleting)
-		r := &reconciler{attempts: h.attempts, server: h.coord.Server, node: h.node, clock: h.clock}
-		_, err := r.Reconcile(ctx, requestFor(snapshotKind, g))
-		require.NoError(t, err)
-		h.requireNotEnded(t, g.UID)
+		h.reconcile(t, requestFor(snapshotKind, g))
+		h.requireOpen(t, g.UID)
 
 		release(t, g)
 		h.awaitHeld(t, g.UID, false)
@@ -836,12 +851,8 @@ func TestMemberFailed(t *testing.T) {
 		g.Status.Members[1].Reason = v1alpha1.ReasonPodSnapshotDeleted
 		require.NoError(t, k8s.Status().Update(within(t), g))
 		h.awaitSeen(t, g.UID, func(a *attempt) bool { return a.failureReason != "" })
-		// A reconcile that reads the failure, as the host's own does, leaves
-		// the committed session open.
-		r := &reconciler{attempts: h.attempts, server: h.coord.Server, node: h.node, clock: h.clock}
-		_, err := r.Reconcile(within(t), requestFor(snapshotKind, g))
-		require.NoError(t, err)
-		h.requireNotEnded(t, g.UID)
+		h.reconcile(t, requestFor(snapshotKind, g))
+		h.requireOpen(t, g.UID)
 	})
 }
 
@@ -870,7 +881,8 @@ func TestFinal(t *testing.T) {
 		members := []coordinator.Session{h.connect(t, g.UID, "a"), h.connect(t, g.UID, "b")}
 		checkpointed(t, g)
 		h.awaitSeen(t, g.UID, func(a *attempt) bool { return a.final })
-		h.requireNotEnded(t, g.UID)
+		h.reconcile(t, requestFor(snapshotKind, g))
+		h.requireOpen(t, g.UID)
 		for _, s := range members {
 			require.NoError(t, s.Leave(ctx))
 		}
@@ -883,7 +895,8 @@ func TestFinal(t *testing.T) {
 		h.connect(t, g.UID, "a")
 		checkpointed(t, g)
 		h.awaitSeen(t, g.UID, func(a *attempt) bool { return a.final })
-		h.requireNotEnded(t, g.UID)
+		h.reconcile(t, requestFor(snapshotKind, g))
+		h.requireOpen(t, g.UID)
 		h.clock.SetTime(g.CreationTimestamp.Add(time.Duration(g.Spec.DeadlineSeconds) * time.Second))
 		h.awaitHeld(t, g.UID, false)
 	})
@@ -898,7 +911,8 @@ func TestFinal(t *testing.T) {
 		}
 		require.NoError(t, k8s.Status().Update(ctx, r))
 		h.awaitSeen(t, r.UID, func(a *attempt) bool { return a.final })
-		h.requireNotEnded(t, r.UID)
+		h.reconcile(t, requestFor(restoreKind, r))
+		h.requireOpen(t, r.UID)
 		for _, s := range members {
 			require.NoError(t, s.Leave(ctx))
 		}
@@ -928,7 +942,8 @@ func TestRestoreOutlivesSnapshotAndContent(t *testing.T) {
 		return apierrors.IsNotFound(h.cache.Get(ctx, key, &v1alpha1.PodGroupSnapshotContent{}))
 	}, timeout, 10*time.Millisecond)
 	h.awaitSeen(t, r.UID, func(a *attempt) bool { return a.final })
-	h.requireNotEnded(t, r.UID)
+	h.reconcile(t, requestFor(restoreKind, r))
+	h.requireOpen(t, r.UID)
 	for _, member := range []string{"a", "b"} {
 		node, found, err := h.attempts.MemberNode(ctx, r.UID, member)
 		require.NoError(t, err)
@@ -946,15 +961,10 @@ func TestRestoreOutlivesSnapshotAndContent(t *testing.T) {
 	h.awaitHeld(t, r.UID, false)
 }
 
-// requireNotEnded fails the test unless h's coordinator still holds the open
-// session of uid a moment later.
-func (h *host) requireNotEnded(t *testing.T, uid types.UID) {
+// requireOpen checks that h's coordinator still holds a live session for uid.
+func (h *host) requireOpen(t *testing.T, uid types.UID) {
 	t.Helper()
-	require.Never(t, func() bool {
-		state := h.coord.State(uid)
-		ended, holds := state == server.SessionEnded, state != server.SessionAbsent
-		return ended || !holds
-	}, 300*time.Millisecond, 10*time.Millisecond, "the session of %s must stay open", uid)
+	require.Equal(t, server.SessionLive, h.coord.State(uid), "the session of %s must stay open", uid)
 }
 
 // TestStartupSessionPlan exercises the startup contract using the same host
@@ -977,7 +987,7 @@ func TestStartupSessionPlan(t *testing.T) {
 }
 
 // startupReopensWork checks that startup opens unfinished work on its
-// rank-zero node before admission, even when a member already has work.
+// rank-zero node before admission. No controller worker can open a session.
 func startupReopensWork(t *testing.T) {
 	names := nodes(t, 2)
 	here := names[0]
@@ -995,8 +1005,16 @@ func startupReopensWork(t *testing.T) {
 
 	logs := &logLines{}
 	coord := coordinatortest.StartUnready(t, func(cfg *server.Config) { cfg.Log = logs.logger() })
-	h := startHost(t, here, coord)
-	require.Eventually(t, coord.Ready, timeout, 10*time.Millisecond)
+	mgr := newManager(t)
+	h := newHost(t, mgr, here, coord)
+	s := &startup{
+		cache:      mgr.GetCache(),
+		reconciler: &reconciler{attempts: h.attempts, server: h.coord.Server, node: h.node, clock: h.clock},
+		log:        logr.Discard(),
+	}
+	run(t, mgr)
+	require.NoError(t, s.Start(within(t)))
+	require.True(t, coord.Ready())
 	for _, uid := range served {
 		require.Equal(t, server.SessionLive, coord.State(uid))
 		member := h.connect(t, uid, "a")

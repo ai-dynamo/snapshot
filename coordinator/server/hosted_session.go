@@ -384,7 +384,6 @@ func (a *hostedSession) stopLocked() {
 func (a *hostedSession) failUncommitted(ctx context.Context, reason string) error {
 	s := a.host
 	bucket := a.control.Bucket()
-	value := []byte(reason)
 	for {
 		s.mu.Lock()
 		finished := a.hasOutcomeLocked() || a.committed
@@ -401,6 +400,10 @@ func (a *hostedSession) failUncommitted(ctx context.Context, reason string) erro
 		sequence := stream.CachedInfo().State.LastSeq
 		if committed, err := a.hasCommitted(ctx); err != nil || committed {
 			return err
+		}
+		value := []byte(reason)
+		if reason == session.ReasonCancelled && !s.cfg.Clock.Now().Before(a.spec.Deadline) {
+			value = []byte(session.ReasonDeadlineExceeded)
 		}
 		err = a.publishEnd(ctx, value, jetstream.WithExpectLastSequence(sequence))
 		if err == nil {

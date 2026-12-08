@@ -417,7 +417,8 @@ func (s *Server) isShutdown() bool {
 // before the arrivals. An intervening write makes it read again before
 // recording the end. A commit recorded first keeps the session open. Once
 // FailUncommitted has seen the commit, it leaves the session open, even if an
-// arrival is deleted. It returns nil once the session has ended, however it
+// arrival is deleted. A cancellation at or after the deadline is recorded as
+// DeadlineExceeded. It returns nil once the session has ended, however it
 // ended, and when it leaves a committed session open. It reports
 // session.ErrNotFound for an attempt with no session.
 func (s *Server) FailUncommitted(ctx context.Context, uid types.UID, reason string) error {
