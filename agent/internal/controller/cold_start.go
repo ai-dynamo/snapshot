@@ -8,8 +8,17 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+)
+
+const (
+	// coldStartRequestedReason is the event for a cold start request.
+	coldStartRequestedReason = "ColdStartRequested"
+	// coldStartNotPossibleReason is the event for a cold start that cannot happen.
+	coldStartNotPossibleReason = "ColdStartNotPossible"
 )
 
 // coldStartable reports whether the container of a failed restore can run its
@@ -165,6 +174,38 @@ func withFallbackFailedSentence(message string, failures []coldStartFailure, tot
 		}
 	}
 	return endSentence(message) + " " + sentence + " " + strings.Join(causes, "; ") + "."
+}
+
+// requestColdStart writes the cold-start file of one destination, once. There is
+// no node-path fallback, because no proxy reads the file there. When the write
+// fails, the caller ends the destination the old way.
+func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, destination string, proxyPID int, failure string) error {
+	if err := w.writeControlSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
+		err = fmt.Errorf("write the cold-start request: %w", err)
+		w.log.Error(err, "Failed to request the cold start",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "proxy_pid", proxyPID)
+		w.reportColdStartNotPossible(ctx, pod, destination, err.Error())
+		return err
+	}
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartRequestedReason,
+		fmt.Sprintf("Restore of container %s failed: %s. Starting the container's own command in place.", destination, failure))
+	return nil
+}
+
+// reportColdStartBlocked says why a cold start is not possible. Only a Pod that
+// asked gets the event.
+func (w *NodeController) reportColdStartBlocked(ctx context.Context, pod *corev1.Pod, destination string, state coldStartState) {
+	if !state.optedIn || state.canColdStart() {
+		return
+	}
+	w.reportColdStartNotPossible(ctx, pod, destination, state.blockedReason())
+}
+
+func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *corev1.Pod, destination, reason string) {
+	w.log.Info("Cold start is not possible",
+		"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "destination", destination, "reason", reason)
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartNotPossibleReason,
+		fmt.Sprintf("Cold start of container %s is not possible: %s", destination, reason))
 }
 
 // coldStartTask is the cold start of one destination.
