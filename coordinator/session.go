@@ -23,10 +23,9 @@ import (
 )
 
 // Session is one member's part in one attempt. Its operations are safe for
-// concurrent use, and every one of them is safe to repeat: a client whose
-// connection breaks sends again whatever it had not seen answered, which the
-// session does itself until the operation succeeds, fails for good, the
-// session ends, or the caller's context is done.
+// concurrent use. After a broken connection, the client retries operations
+// whose replies it missed until they succeed, fail for good, the session
+// ends, or the caller's context is done. Store.Insert also bounds its retries.
 //
 // Once the session has ended, every operation reports how, through Err.
 type Session interface {
@@ -262,7 +261,11 @@ func (s *client) Fail(ctx context.Context, reason string) error {
 	if err := session.ValidateReason(reason); err != nil {
 		return err
 	}
-	_, _, err := s.create(ctx, s.control, session.KeyEnded, []byte(reason), controlRead(len(s.meta.Members)))
+	_, _, err := s.create(ctx, s.control, session.KeyEnded, controlRead(len(s.meta.Members)),
+		func(ctx context.Context, revision uint64) error {
+			_, err := s.control.kv.Update(ctx, session.KeyEnded, []byte(reason), revision)
+			return err
+		})
 	if err != nil && s.Err() == nil {
 		return err
 	}

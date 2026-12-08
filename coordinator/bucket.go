@@ -11,13 +11,13 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 )
 
-// bucket is one of the attempt's buckets, bound twice: kv writes and watches
-// its keys, and stream reads a key's latest record, which tells a value from a
-// delete marker and carries the revision that a write over the marker, or the
-// deletion of the value, expects.
+// bucket is an attempt's KV bucket and its backing stream. The stream reads
+// the latest record, including the revision of a delete marker. The JetStream
+// client publishes revision-conditional inserts with a message ID.
 type bucket struct {
 	kv     jetstream.KeyValue
 	stream jetstream.Stream
+	js     jetstream.JetStream
 }
 
 // The header that marks a record as a key's deletion, and its values, which
@@ -60,12 +60,13 @@ func latest(b bucket, key string, r *record) func(context.Context) error {
 // key taken fails without reading it, where nats.go's Create would read it
 // outside the budget, and create then reads key's latest record once. A
 // delete marker, which leaves key absent, it writes over.
-func (s *client) create(ctx context.Context, b bucket, key string, value []byte,
-	cost readCost) (bool, []byte, error) {
+func (s *client) create(ctx context.Context, b bucket, key string, cost readCost,
+	write func(context.Context, uint64) error,
+) (bool, []byte, error) {
 	var revision uint64
 	for {
 		err := s.do(ctx, func(ctx context.Context) error {
-			_, err := b.kv.Update(ctx, key, value, revision)
+			err := write(ctx, revision)
 			if errors.Is(err, jetstream.ErrKeyExists) {
 				return session.ErrExists
 			}

@@ -439,7 +439,7 @@ func (s *client) bind(ctx context.Context, js jetstream.JetStream, name string) 
 		if err != nil {
 			return err
 		}
-		b = bucket{kv: kv, stream: stream}
+		b = bucket{kv: kv, stream: stream, js: js}
 		return nil
 	})
 	return b, err

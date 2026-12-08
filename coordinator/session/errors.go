@@ -14,8 +14,12 @@ import (
 // with errors.Is; none is ever reported by comparing an error string.
 var (
 	// ErrExists reports that a key already holds a different value. Inserting
-	// the value a key already holds succeeds, so a repeated Insert is safe.
+	// the value a key already holds succeeds.
 	ErrExists = errors.New("key holds a different value")
+
+	// ErrInsertOutcomeUnknown reports that a write could not be confirmed
+	// within the time during which it could safely be sent again.
+	ErrInsertOutcomeUnknown = errors.New("insert outcome is unknown")
 
 	// ErrNotFound reports that a key does not exist and the caller did not ask
 	// to wait for it, or that an attempt has no session.

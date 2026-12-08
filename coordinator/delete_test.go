@@ -113,5 +113,5 @@ func testBucket(t *testing.T) bucket {
 	require.NoError(t, err)
 	stream, err := js.Stream(ctx, "KV_test")
 	require.NoError(t, err)
-	return bucket{kv: kv, stream: stream}
+	return bucket{kv: kv, stream: stream, js: js}
 }

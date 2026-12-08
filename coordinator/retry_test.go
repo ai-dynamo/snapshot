@@ -85,6 +85,60 @@ func TestDoDoesNotRetryAFullBucket(t *testing.T) {
 	assert.Equal(t, 1, tries)
 }
 
+// TestInsertStopsBeforeDeduplicationExpires keeps every positive ack from the
+// client while the real stream retains its first write's message ID.
+func TestInsertStopsBeforeDeduplicationExpires(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	b := testBucket(t)
+	cfg := b.stream.CachedInfo().Config
+	cfg.Duplicates = 2 * time.Second
+	var err error
+	b.stream, err = b.js.UpdateStream(ctx, cfg)
+	require.NoError(t, err)
+
+	reader := testStore(t, b)
+	writer := testStore(t, b)
+	held := &heldInsertAcks{JetStream: b.js, consume: func(writeCtx context.Context) {
+		deadline, ok := writeCtx.Deadline()
+		require.True(t, ok)
+		assert.LessOrEqual(t, time.Until(deadline), cfg.Duplicates/2, "the actual publish has time left in the window")
+		got, err := reader.Get(ctx, "reply", 0)
+		require.NoError(t, err)
+		require.Equal(t, "reply", string(got))
+		require.NoError(t, reader.Delete(ctx, "reply"))
+	}}
+	writer.b.js = held
+
+	require.ErrorIs(t, writer.Insert(ctx, "reply", []byte("reply")), session.ErrInsertOutcomeUnknown)
+	require.NoError(t, ctx.Err(), "the stream's window bounds the retries before the caller's deadline")
+	require.NotNil(t, held.last)
+	assert.True(t, held.last.Duplicate, "the retry reached JetStream while the first message ID was still known")
+	_, err = reader.Get(ctx, "reply", 0)
+	require.ErrorIs(t, err, session.ErrNotFound, "expiry leaves the consumed reply absent")
+}
+
+type heldInsertAcks struct {
+	jetstream.JetStream
+	consume func(context.Context)
+	last    *jetstream.PubAck
+}
+
+// Publish leaves server errors visible and simulates a timeout for every ack.
+func (s *heldInsertAcks) Publish(ctx context.Context, subject string, payload []byte,
+	opts ...jetstream.PublishOpt,
+) (*jetstream.PubAck, error) {
+	ack, err := s.JetStream.Publish(ctx, subject, payload, opts...)
+	if err != nil {
+		return nil, err
+	}
+	if s.last == nil {
+		s.consume(ctx)
+	}
+	s.last = ack
+	return nil, context.DeadlineExceeded
+}
+
 // TestWriteWaitsWhileReconnecting checks that a write is not sent while the
 // client reconnects, even before nats.go has counted an attempt to reconnect.
 // Such a send could wait on the connection through the next attempt's

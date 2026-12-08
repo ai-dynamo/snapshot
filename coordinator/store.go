@@ -6,6 +6,7 @@ package coordinator
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -25,7 +26,9 @@ type Store interface {
 	// the same value it succeeds, and if it holds a different value it reports
 	// session.ErrExists. A value over its bucket's largest reports
 	// session.ErrTooLarge. A write past the bucket's byte or key limit
-	// reports session.ErrTooMany.
+	// reports session.ErrTooMany. If the write is still unconfirmed when
+	// the replay budget expires, Insert returns session.ErrInsertOutcomeUnknown.
+	// Another call is a fresh insert, even with the same key and value.
 	Insert(ctx context.Context, key string, value []byte) error
 
 	// Get returns the value of key. If key is absent, with no wait it reports
@@ -133,8 +136,25 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 		return fmt.Errorf("a value of %d bytes is over the %d-byte limit: %w", len(value), st.maxValue,
 			session.ErrTooLarge)
 	}
-	created, held, err := st.s.create(ctx, st.b, k, value, st.cost)
+	if err := st.s.alive(); err != nil {
+		return err
+	}
+
+	// Keep retries well inside the bucket's window. It starts at the
+	// server's first accepted write, while this budget starts before sending.
+	window := st.b.stream.CachedInfo().Config.Duplicates
+	ctx, cancel := context.WithTimeoutCause(ctx, window/2, session.ErrInsertOutcomeUnknown)
+	defer cancel()
+	id := rand.Text()
+	subject := session.Subject(st.b.kv.Bucket(), k)
+	created, held, err := st.s.create(ctx, st.b, k, st.cost, func(ctx context.Context, revision uint64) error {
+		_, err := st.b.js.Publish(ctx, subject, value,
+			jetstream.WithMsgID(id), jetstream.WithExpectLastSequencePerSubject(revision))
+		return err
+	})
 	switch {
+	case errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(ctx), session.ErrInsertOutcomeUnknown):
+		return session.ErrInsertOutcomeUnknown
 	case err != nil:
 		return err
 	case created, bytes.Equal(held, value):
