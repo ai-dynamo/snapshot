@@ -29,6 +29,67 @@ func fakeContainerControlDir(t *testing.T) (procRoot string, pid int, controlDir
 	return procRoot, pid, controlDir
 }
 
+// The control directory's path resolves inside the container's root.
+func TestOpenContainerControlDirResolvesInContainerRoot(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	if err := os.Remove(controlDir); err != nil {
+		t.Fatal(err)
+	}
+	inRoot := filepath.Join(filepath.Dir(controlDir), "elsewhere")
+	if err := os.Mkdir(inRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// An absolute link resolves against the container's root.
+	if err := os.Symlink("/elsewhere", controlDir); err != nil {
+		t.Fatal(err)
+	}
+
+	dir, err := openContainerControlDir(procRoot, pid)
+	if err != nil {
+		t.Fatalf("openContainerControlDir: %v", err)
+	}
+	defer dir.Close()
+
+	got, err := dir.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(inRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, want) {
+		t.Errorf("opened %s, want %s", dir.Name(), inRoot)
+	}
+}
+
+func TestOpenContainerControlDirErrors(t *testing.T) {
+	procRoot, pid, _ := fakeContainerControlDir(t)
+	for name, hostPID := range map[string]int{
+		"PID 0":             0,
+		"negative PID":      -1,
+		"no such container": pid + 1,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if dir, err := openContainerControlDir(procRoot, hostPID); err == nil {
+				dir.Close()
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
+func TestOpenContainerControlDirWithoutControlDir(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	if err := os.Remove(controlDir); err != nil {
+		t.Fatal(err)
+	}
+	if dir, err := openContainerControlDir(procRoot, pid); err == nil {
+		dir.Close()
+		t.Fatal("expected an error for a missing control mount")
+	}
+}
+
 func TestWriteRefreshEnvironment(t *testing.T) {
 	uid, gid := os.Getuid(), os.Getgid()
 	tests := []struct {
