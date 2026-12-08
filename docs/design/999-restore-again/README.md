@@ -22,6 +22,7 @@ SPDX-License-Identifier: Apache-2.0
   - [Finding a container that started again](#finding-a-container-that-started-again)
   - [Restoring the container again](#restoring-the-container-again)
   - [Telling the restored process to resume](#telling-the-restored-process-to-resume)
+  - [Upgrades and interrupted restores](#upgrades-and-interrupted-restores)
   - [API](#api)
   - [Security](#security)
   - [Performance and Scalability](#performance-and-scalability)
@@ -37,7 +38,7 @@ SPDX-License-Identifier: Apache-2.0
 
 A restore Pod's destination container will be restored again from the same `PodSnapshot` each time it starts again after the Pod's restore ended, on every node. The agent will keep the container each destination's restore ran in, in memory, and copy it to the `nvidia.com/restore-container-ids` annotation for an agent that restarts. A destination whose running container is not the recorded one will be restored again.
 
-Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem. A new container then starts with no result. Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no retry limit.
+Each destination container's `restore-complete` and `restore-failed` will move from the Pod's `snapshot-control` volume to `/tmp/snapshot-restore` in the container's own filesystem. A new container then starts with no result. Waiting on `restore-complete` will be deprecated in the [Workload Contract](../../reference/workload-contract.md), which will recommend an HTTP `lifecycle.postRestore` action instead. Upstream services that wait on `restore-complete` will need an update, to that action or to the new path. There will be no limit on how many times a container is restored again.
 
 ## Motivation
 
@@ -170,7 +171,7 @@ Each destination container's `restore-complete` and `restore-failed` will live i
 - **Write through the container's root.** The agent opens `/snapshot-control` through `/host/proc/<pid>/root`, resolved inside the container's root ([control.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/runtime/control.go#L48-L71)). It will open the new directory the same way, and create it when it is missing.
 - **Wait on it in the restore proxy.** The proxy will read the fixed path, instead of the directory it takes from `SNAPSHOT_CONTROL_DIR` today ([proxy.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/restoreproxy/proxy.go#L49-L56)).
 - **Gate on it at startup.** `podcontract.Build` will point the startup gate at the new path ([restore_pod.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/api/podcontract/restore_pod.go#L440-L450)).
-- **Check it after an agent restart.** Each destination's `restore-complete` decides whether CRIU runs again ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1187-L1207)). The check will read the new directory.
+- **Check it after an agent restart.** Each destination's `restore-complete` decides whether the agent restores the container again, or only runs its `lifecycle.postRestore` action ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1284-L1304)). The check will read the new directory. For a Pod with no record, it will also read the control volume, so it does not restore over a process that an older agent restored. That second read will be removed in the release after this change.
 - **Write nothing for a container that is gone.** When a failed restore's container cannot be resolved, the agent writes `restore-failed` through the node's path of the control volume today ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1258-L1276)). That path does not reach the container's own filesystem. The agent will log the failure, and a container that still runs waits until its startup gate ends it.
 
 ### Starting each restore without an earlier result
@@ -258,6 +259,27 @@ for n := 1; ; n++ {
 The `lifecycle.postRestore` action will be the recommended way for a restored process to learn that its restore ended. Waiting on `restore-complete` keeps working at the new path, and is deprecated.
 
 - **Deprecate the wait in the contract.** The Workload Contract's step 9 will wait at the new path, marked deprecated ([API](#api)).
+
+### Upgrades and interrupted restores
+
+Each row is the state of one destination container when its agent stops and an agent with this change replaces it. `Restored` is the Pod's `nvidia.com/Restored` condition. An older agent writes its results on the control volume, and no record.
+
+| State when the agent stops | What the new agent does | When the container starts again |
+| --- | --- | --- |
+| **Restored.** `Restored` is `True`, and `restore-complete` is on the control volume. | It finds no record, and leaves the Pod alone. The restored process keeps running under the older proxy. | It is not restored again, as today. The new proxy waits on `/tmp/snapshot-restore` instead of exiting with code 112, so the container runs with nothing restored. |
+| **Failed.** `Restored` is `False`, `restore-failed` is on the control volume, and the agent killed the container. | It finds no record, and leaves the Pod alone. | It is not restored again, as today. The new proxy waits instead of exiting with code 112, until a startup gate ends the container. |
+| **Stopped before a result.** `Restored` is `RestoreInProgress`, with no result. | It continues the restore, as after any agent restart, and restores the container in full. The older proxy does not follow the restored process, the one restore that the upgrade can cost ([Limitations](#limitations-risks-and-mitigations)). It records the container. | It is restored again. |
+| **Result written, condition not.** `restore-complete` is on the control volume, and `Restored` is `RestoreInProgress`. | It continues the restore. It finds `restore-complete` on the control volume, so it only runs the `lifecycle.postRestore` action again. It records the container. | It is restored again. |
+| **Failure written, condition not.** `restore-failed` is on the control volume, the agent killed the container, and `Restored` is `RestoreInProgress`. | It continues the restore. The container that kubelet started again has no `restore-complete`, so the agent restores it in full, and records it. | It is restored again. |
+| **Condition written, result not.** `Restored` is `False` with no result, as after a failed preflight or a refusal. | It finds no record, and leaves the Pod alone. The container keeps waiting, as today. | It is not restored again. It waits until its startup gate ends it, as today. |
+| **Record written, condition not.** `nvidia.com/restore-container-ids` names the container, and `Restored` is `RestoreInProgress`. | It reads a record only after a restore ends, so it continues the restore, as after any agent restart. It writes the record again, then the condition. | It is restored again. |
+| **Condition written, record not.** `Restored` shows an ended restore, with no `nvidia.com/restore-container-ids`. | It leaves the Pod alone, as it does any Pod that an older agent restored. | It is not restored again. |
+
+- **The record comes from this change.** Only an agent with this change writes it, before the condition. A record without a condition follows a restart of such an agent, or an upgrade to a later release. A condition without a record comes from an older agent, as in the first two rows, or from a restore that ended before it reached a container, as on a failed preflight.
+- **`True` always has `restore-complete`.** The agent writes `restore-complete` before the condition, and a failed write fails the restore ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1382-L1396)).
+- **A Pod with the old startup gate fails the preflight.** In the rows that continue a restore, the new preflight refuses the gate, with a reason that says to rebuild the Pod. Where `restore-complete` is already written, the restored process keeps running, without its `lifecycle.postRestore` action.
+- **A node without NRI has no proxy.** A container that is not restored runs its own command, as today.
+- **Other containers take no part.** The agent does not read, write or record a container that is not a destination, so its starts change nothing in any row. In a Pod with several destinations, each follows its own row.
 
 ### API
 
