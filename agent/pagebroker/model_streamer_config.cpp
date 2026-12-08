@@ -345,8 +345,6 @@ ConfigureEnvironment(const Options& options, const S3Config* storage)
   auto environment = options.NativeEnvironment();
   if (storage) {
     const auto& connection = storage->transfer.connection;
-    environment[kS3VirtualAddressingEnv] = connection.use_virtual_addressing
-        ? kS3VirtualAddressingEnabled : kS3VirtualAddressingDisabled;
     environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
     environment[kAwsCaBundleEnv] = connection.ca_file;
     if (connection.UsesDefaultCredentialChain()) {
