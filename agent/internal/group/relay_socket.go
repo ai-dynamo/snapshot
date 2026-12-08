@@ -78,11 +78,34 @@ const (
 // use are absent, which decodes as their zero value, and a frame with any other
 // field ends the service.
 type relayRequest struct {
-	Op     string `msgpack:"op"`
-	ID     uint64 `msgpack:"id"`
-	Key    string `msgpack:"key,omitempty"`
-	Value  []byte `msgpack:"value,omitempty"`
-	WaitMS uint64 `msgpack:"wait_ms,omitempty"`
+	Op     string     `msgpack:"op"`
+	ID     uint64     `msgpack:"id"`
+	Key    string     `msgpack:"key,omitempty"`
+	Value  relayValue `msgpack:"value,omitempty"`
+	WaitMS uint64     `msgpack:"wait_ms,omitempty"`
+}
+
+// relayValue reads its bytes directly from the bounded request body.
+type relayValue []byte
+
+func (v *relayValue) DecodeMsgpack(dec *msgpack.Decoder) error {
+	n, err := dec.DecodeBytesLen()
+	if err != nil {
+		return err
+	}
+	if n == -1 {
+		*v = nil
+		return nil
+	}
+	body, ok := dec.Buffered().(*bytes.Buffer)
+	if !ok {
+		return errors.New("relay value requires a bounded frame")
+	}
+	if n < 0 || n > body.Len() {
+		return fmt.Errorf("relay value declares %d bytes with %d left in the frame", n, body.Len())
+	}
+	*v = body.Next(n)[:n:n]
+	return nil
 }
 
 // relayAnswer is one message to the relay, answering the request with its id.
@@ -363,13 +386,13 @@ func readRelayBody(r io.Reader, size int64, v any) error {
 	}
 	// Skipping a field recurses once for each level its value nests, without a
 	// limit, so a deep one would overflow the stack, which ends the agent.
-	rest := bytes.NewReader(body)
+	rest := bytes.NewBuffer(body)
 	dec := msgpack.NewDecoder(rest)
 	dec.DisallowUnknownFields(true)
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("decode a frame: %w", err)
 	}
-	// The decoder reads a bytes.Reader directly, without a buffer, so what it
+	// The decoder reads a bytes.Buffer directly, without a buffer, so what it
 	// left unread is what follows the message.
 	if rest.Len() > 0 {
 		return fmt.Errorf("a frame has %d bytes after its message", rest.Len())

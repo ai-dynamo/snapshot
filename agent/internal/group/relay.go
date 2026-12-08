@@ -4,6 +4,7 @@
 package group
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -107,7 +108,9 @@ func (m *Member) FabricPeers(ctx context.Context) (FabricPeers, error) {
 		return FabricPeers{}, fmt.Errorf("read %s: %w", fabricPeersKey, err)
 	}
 	var shared map[int]FabricPeers
-	if err := msgpack.Unmarshal(value, &shared); err != nil {
+	decoder := msgpack.NewDecoder(bytes.NewReader(value))
+	decoder.DisallowUnknownFields(true)
+	if err := decoder.Decode(&shared); err != nil {
 		return FabricPeers{}, fmt.Errorf("decode %s: %w", fabricPeersKey, err)
 	}
 	own, ok := shared[m.Rank()]

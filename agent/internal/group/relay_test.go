@@ -516,6 +516,20 @@ func TestRelayFrameWithAnUnknownFieldEndsTheService(t *testing.T) {
 	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
 }
 
+func TestRelayValueFitsItsFrame(t *testing.T) {
+	for _, value := range [][]byte{nil, {}, []byte("records"), bytes.Repeat([]byte("r"), 1<<16)} {
+		body := frame(t, map[string]any{"value": value})[4:]
+		var req relayRequest
+		require.NoError(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req))
+		require.Equal(t, value, []byte(req.Value))
+	}
+	body := frame(t, map[string]any{"value": []byte("hello")})[4:]
+	body = body[:len(body)-1]
+	var req relayRequest
+	require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req),
+		"declares 5 bytes with 4 left in the frame")
+}
+
 func TestRelayFrameWithBytesAfterItsRequestEndsTheService(t *testing.T) {
 	members := joinAll(t, 2)
 	r := openRelay(t, members[0])
@@ -647,6 +661,12 @@ func TestFabricPeersRefusesARecordItCannotUse(t *testing.T) {
 			name:    "an array of peers for each rank",
 			record:  "\x82\x00\x91\x01\x01\x91\x00",
 			wantErr: "decode inspect.fabric-peers",
+		},
+		{
+			// {0: {extra: [1]}}
+			name:    "unknown inspection field",
+			record:  "\x81\x00\x81\xa5extra\x91\x01",
+			wantErr: `unknown field "extra"`,
 		},
 		{name: "not a map", record: "\x91\x00", wantErr: "decode inspect.fabric-peers"},
 	} {
