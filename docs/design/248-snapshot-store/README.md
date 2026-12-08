@@ -700,7 +700,11 @@ can expire.
 
 The CA bundle of the engine is fixed at start and shared by every session. An S3
 store with another CA bundle could checkpoint but never restore. The operator
-refuses such a store. The operator reads the startup bundle through its storage
+refuses such a store. The startup bundle is one PEM file. It can hold the
+certificates of several CAs, so stores on different endpoints can share it. Each
+store names its CA bundle ConfigMap in `caBundleConfigMapRef`, and the bytes must
+equal the startup bundle. Stores can name one ConfigMap or several ConfigMaps
+with the same bytes. The operator reads the startup bundle through its storage
 configuration file, which holds the same values that PageBroker starts with. The
 operator compares it with the bytes of the CA bundle that the ConfigMap of the
 store holds, and sets `Ready=False` with `RestoreSettingsMismatch`. The
