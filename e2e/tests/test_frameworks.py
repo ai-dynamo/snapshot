@@ -149,7 +149,7 @@ def test_framework_checkpoint_restore_serves_inference(
         _record_storage_environment(result, config)
         framework_image = frameworks.framework_image(framework)
         result.update_environment(frameworkImage=framework_image)
-        model_cache = _prepare_workload(result, config, run, framework)
+        model_cache = _prepare_workload(result, config, framework)
         source_manifest = fw.source_pod(
             config=config,
             run=run,
@@ -326,7 +326,6 @@ def test_framework_checkpoint_restore_serves_inference(
 def _prepare_workload(
     result: benchmark_result.BenchmarkRecorder,
     config: k8s.E2EConfig,
-    run: snap.TestRun,
     framework: frameworks.FrameworkSpec,
 ) -> frameworks.SharedModelCache | None:
     """Puts the model where the framework's Pods read it, and creates the
@@ -338,15 +337,8 @@ def _prepare_workload(
     # Shared NFS cache when configured (offline, no download); otherwise the
     # guide's own cache plumbing, which downloads from Hugging Face.
     model_cache = frameworks.SharedModelCache.from_env()
-    seed_model = model_cache is not None and not framework.hf_model
-    if seed_model:
-        model_cache = None
     result.update_environment(
-        modelCacheMode="shared-nfs"
-        if model_cache is not None
-        else "runner-seeded"
-        if seed_model
-        else "framework-default"
+        modelCacheMode="shared-nfs" if model_cache is not None else "framework-default"
     )
     if model_cache is not None:
         pv, pvc = fw.shared_model_cache_volume(config=config, cache=model_cache)
@@ -356,8 +348,6 @@ def _prepare_workload(
         guide_pvc = fw.model_cache_pvc(config=config, spec=framework)
         if guide_pvc is not None:
             snap.ensure_pvc(guide_pvc)
-        if seed_model:
-            fw.seed_guide_model(config=config, run=run, spec=framework)
 
     if framework.has_app:
         k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))

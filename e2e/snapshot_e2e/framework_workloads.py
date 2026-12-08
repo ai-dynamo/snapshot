@@ -19,7 +19,6 @@ import copy
 import json
 import os
 import shlex
-import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -31,7 +30,6 @@ from snapshot_e2e import lifecycle
 from snapshot_e2e.frameworks import CONTAINER
 from snapshot_e2e.frameworks import MODEL_CACHE_MOUNT
 from snapshot_e2e.frameworks import MODEL_CACHE_VOLUME
-from snapshot_e2e.frameworks import REQUEST_TIMEOUT_SECONDS
 from snapshot_e2e.frameworks import FrameworkSpec
 from snapshot_e2e.frameworks import SharedModelCache
 from snapshot_e2e.frameworks import framework_image
@@ -227,60 +225,6 @@ def shared_model_cache_volume(
     pvc["metadata"]["namespace"] = config.namespace
     pvc["spec"]["volumeName"] = cache.pvc_name
     return pv, pvc
-
-
-def seed_guide_model(*, config: k8s.E2EConfig, run: TestRun, spec: FrameworkSpec) -> None:
-    """Downloads the guide's model file on the runner and writes it onto the
-    guide's model cache claim, where the guide's init container finds it and
-    skips its own download.
-    """
-    deployment = load_manifest(spec.deployment_manifest)
-    init = next(
-        c
-        for c in deployment["spec"]["template"]["spec"]["initContainers"]
-        if c["name"] == GUIDE_CACHE_INIT_CONTAINER
-    )
-    url, model_dir = init["args"][1:3]
-    with urllib.request.urlopen(url, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-        data = response.read()
-    name = f"{run.suffix}-model-seed"
-    k8s.create_pod({
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {"name": name, "namespace": config.namespace, "labels": dict(run.labels)},
-        "spec": {
-            **workload_scheduling(cpu_only=config.cpu_only),
-            "restartPolicy": "Never",
-            "containers": [{
-                "name": CONTAINER,
-                "image": workload_image(),
-                "imagePullPolicy": "IfNotPresent",
-                "command": list(INERT_COMMAND),
-                "volumeMounts": [{"name": MODEL_CACHE_VOLUME, "mountPath": MODEL_CACHE_MOUNT}],
-            }],
-            "volumes": [{
-                "name": MODEL_CACHE_VOLUME,
-                "persistentVolumeClaim": {
-                    "claimName": model_cache_pvc(config=config, spec=spec)["metadata"]["name"],
-                },
-            }],
-        },
-    })
-    try:
-        lifecycle.wait_for_container_running(config.namespace, name, timeout=600)
-        target = shlex.quote(f"{model_dir}/1/model.onnx")
-        output = k8s.exec_with_stdin(
-            config.namespace,
-            name,
-            f"set -euo pipefail; mkdir -p \"$(dirname {target})\"; "
-            f"head -c {len(data)} > {target}.part; mv {target}.part {target}; echo seeded",
-            data,
-            timeout=600,
-        )
-        if "seeded" not in output:
-            raise AssertionError(f"could not write {url} to the model cache: {output}")
-    finally:
-        k8s.delete_pod(config.namespace, name)
 
 
 def pod_from_deployment(

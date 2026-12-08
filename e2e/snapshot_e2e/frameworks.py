@@ -69,9 +69,6 @@ class FrameworkSpec:
     # Logged only when the container's own command starts the workload, which
     # the restore proxy replaces: in a restore Pod's log it means a cold start.
     cold_start_log: str = "pre-checkpoint output="
-    # The shared model cache holds Hugging Face repositories only. Without
-    # one, the runner writes the guide's model file onto the guide's cache.
-    hf_model: bool = True
 
     @property
     def case_name(self) -> str:
@@ -147,7 +144,6 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         capture_manifest="densenet-onnx",
         cold_start_log="Started HTTPService",
-        hf_model=False,
     ),
 }
 
@@ -187,7 +183,8 @@ def framework_spec(name: str) -> FrameworkSpec:
 
 @dataclass(frozen=True)
 class SharedModelCache:
-    """An NFS export holding a Hugging Face cache in HF_HOME layout.
+    """An NFS export holding a Hugging Face cache in HF_HOME layout, and the
+    Triton model repository in its triton directory.
 
     CI clusters commonly block or throttle model downloads from the pods, and
     even where they work, pulling weights on every run is wasted minutes. With

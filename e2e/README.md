@@ -493,8 +493,8 @@ Model weights come from one of two places:
   sets `HF_HOME=/models` and `HF_HUB_OFFLINE=1`, and drops the guide's download
   init container. In vCluster mode the setup enables `sync.toHost.persistentVolumes`
   so the NFS mount options reach the node. The model must already be in the cache.
-  Triton's model is not a Hugging Face repository, so the test downloads it on
-  the runner and writes it onto the guide's `model-cache` claim instead.
+  Triton reads its model repository from the `triton` directory of the cache
+  (`triton/densenet_onnx/config.pbtxt` and `triton/densenet_onnx/1/model.onnx`).
 - **Guide download** (default without the variables): the guides' own plumbing
   runs unchanged. Every recipe's init container downloads into the guides'
   [model cache](../docs/using-snapshot/README.md#model-cache), the `model-cache` PVC, which
