@@ -11,31 +11,24 @@ listed per feature. If a feature is not listed, the baseline is all it needs.
 
 ## Baseline Prerequisites
 
-- A Kubernetes cluster with NVIDIA GPU nodes on x86_64 or arm64, running Linux
-  kernel 5.13 or newer.
+- Kubernetes 1.30 or newer, with NVIDIA GPU nodes on x86_64 or arm64, running
+  Linux kernel 5.13 or newer.
 - containerd or CRI-O as the container runtime. The chart defaults to
   containerd. For CRI-O and OpenShift, see [Installation](installation.md).
 - [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer,
   with MIG disabled.
 - NVIDIA kernel-mode driver 580 or newer. A restore on a node with an older
   kernel-mode driver is refused with the `driver-minimum` check.
-- A `ReadWriteMany` storage class, or an existing `ReadWriteMany` claim, for the
-  snapshot volume. See
-  [Configure Storage](../operate/configure-storage.md).
+- A shared snapshot store that every node agent can reach: either a
+  `ReadWriteMany` storage class (or an existing `ReadWriteMany` claim) for the
+  snapshot volume, or an S3-compatible bucket, which needs no `ReadWriteMany`
+  storage class. See [Configure Storage](../operate/configure-storage.md).
 - A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and
   `hostNetwork` for the node agent. See
   [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent).
 - The [Helm](https://helm.sh/docs/intro/install) CLI.
 
 ## Prerequisites by Feature
-
-### S3 Snapshot Store
-
-Requires a Snapshot release newer than v0.2.0, with the chart, agent, and
-PageBroker images from the same release. The v0.2.0 images do not include the
-S3 backend. The chart ships the agent and PageBroker as a pair, so
-`image.agent.tag` selects both. With S3, you do not need a `ReadWriteMany`
-storage class. See [Other Backends](../operate/configure-storage.md#other-backends).
 
 ### GPU CustomStorage
 
