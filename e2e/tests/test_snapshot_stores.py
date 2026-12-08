@@ -95,7 +95,6 @@ class StoreScope:
         label: str,
         *,
         secret: str | None = None,
-        addressing: str | None = None,
         ca_bundle_config_map: str | None = None,
         bucket: str | None = None,
         wait: bool = True,
@@ -113,7 +112,7 @@ class StoreScope:
             secret=secret or reference.get("name"),
             # A Secret of the caller's own keeps the default key.
             secret_key=None if secret else reference.get("key"),
-            addressing=addressing or base.get("addressing", "path"),
+            addressing=base.get("addressing", "path"),
             ca_bundle_config_map=ca_bundle_config_map,
         )
         stores.create_store(body)

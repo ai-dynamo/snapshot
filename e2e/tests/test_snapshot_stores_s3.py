@@ -98,29 +98,3 @@ def test_two_s3_stores_and_a_pvc_store_each_checkpoint_and_restore(
     except Exception:
         snap.debug_dump(config, run)
         raise
-
-
-@pytest.mark.skip(
-    reason="Two stores with different addressing restore through separate sessions only once the "
-    "native engine takes the addressing per session. Until then PageBroker refuses the restore, "
-    "and a readback of the spec proves nothing. Turn this into a restore test then."
-)
-@pytest.mark.cpu
-@pytest.mark.snapshot_success
-def test_s3_stores_with_different_addressing_are_ready(
-    config: k8s.E2EConfig,
-    run: snap.TestRun,
-    scope: StoreScope,
-) -> None:
-    try:
-        path_style = scope.s3("path", addressing="path")
-        virtual = scope.s3("virtual", addressing="virtual")
-
-        specs = {
-            store.name: stores.get_store(store.name) for store in (path_style, virtual)
-        }
-        assert specs[path_style.name]["spec"]["s3"]["addressing"] == "path"
-        assert specs[virtual.name]["spec"]["s3"]["addressing"] == "virtual"
-    except Exception:
-        snap.debug_dump(config, run)
-        raise
