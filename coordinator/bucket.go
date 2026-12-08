@@ -30,8 +30,9 @@ const (
 
 // record is the latest record of a key.
 type record struct {
-	value    []byte
-	revision uint64
+	value     []byte
+	revision  uint64
+	messageID string
 	// deleted is set for a delete marker, which leaves the key absent.
 	deleted bool
 }
@@ -49,7 +50,10 @@ func latest(b bucket, key string, r *record) func(context.Context) error {
 			return err
 		}
 		op := msg.Header.Get(kvOperation)
-		*r = record{value: msg.Data, revision: msg.Sequence, deleted: op == kvDelete || op == kvPurge}
+		*r = record{
+			value: msg.Data, revision: msg.Sequence, messageID: msg.Header.Get(jetstream.MsgIDHeader),
+			deleted: op == kvDelete || op == kvPurge,
+		}
 		return nil
 	}
 }

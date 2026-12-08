@@ -85,58 +85,118 @@ func TestDoDoesNotRetryAFullBucket(t *testing.T) {
 	assert.Equal(t, 1, tries)
 }
 
-// TestInsertStopsBeforeDeduplicationExpires keeps every positive ack from the
-// client while the real stream retains its first write's message ID.
+// TestInsertStopsBeforeDeduplicationExpires holds all publish replies, including
+// revision conflicts, so the client cannot settle the write before its cutoff.
 func TestInsertStopsBeforeDeduplicationExpires(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	b := testBucket(t)
-	cfg := b.stream.CachedInfo().Config
-	cfg.Duplicates = 2 * time.Second
-	var err error
-	b.stream, err = b.js.UpdateStream(ctx, cfg)
-	require.NoError(t, err)
+	b := testInsertBucket(t, ctx)
 
-	reader := testStore(t, b)
-	writer := testStore(t, b)
-	held := &heldInsertAcks{JetStream: b.js, consume: func(writeCtx context.Context) {
-		deadline, ok := writeCtx.Deadline()
-		require.True(t, ok)
-		assert.LessOrEqual(t, time.Until(deadline), cfg.Duplicates/2, "the actual publish has time left in the window")
-		got, err := reader.Get(ctx, "reply", 0)
-		require.NoError(t, err)
-		require.Equal(t, "reply", string(got))
-		require.NoError(t, reader.Delete(ctx, "reply"))
+	reader, writer := testStore(t, b), testStore(t, b)
+	const key = "reply"
+	value := []byte("round complete")
+	sends := 0
+	writer.b.js = insertPublisher{JetStream: b.js, publish: func(writeCtx context.Context, subject string,
+		data []byte, opts ...jetstream.PublishOpt,
+	) (*jetstream.PubAck, error) {
+		sends++
+		ack, err := b.js.Publish(writeCtx, subject, data, opts...)
+		if sends == 1 {
+			require.NoError(t, err)
+			require.False(t, ack.Duplicate)
+			deadline, ok := writeCtx.Deadline()
+			require.True(t, ok)
+			assert.LessOrEqual(t, time.Until(deadline), insertTestWindow/2, "the publish has time left in the window")
+			require.NoError(t, reader.Delete(ctx, key))
+		} else {
+			assert.Error(t, err, "the original revision no longer matches")
+		}
+		return nil, context.DeadlineExceeded
 	}}
-	writer.b.js = held
 
-	require.ErrorIs(t, writer.Insert(ctx, "reply", []byte("reply")), session.ErrInsertOutcomeUnknown)
-	require.NoError(t, ctx.Err(), "the stream's window bounds the retries before the caller's deadline")
-	require.NotNil(t, held.last)
-	assert.True(t, held.last.Duplicate, "the retry reached JetStream while the first message ID was still known")
-	_, err = reader.Get(ctx, "reply", 0)
+	require.ErrorIs(t, writer.Insert(ctx, key, value), session.ErrInsertOutcomeUnknown)
+	require.NoError(t, ctx.Err(), "the stream's window bounds retries before the caller's deadline")
+	require.Greater(t, sends, 1, "the client retried while replies were held")
+	_, err := reader.Get(ctx, key, 0)
 	require.ErrorIs(t, err, session.ErrNotFound, "expiry leaves the consumed reply absent")
 }
 
-type heldInsertAcks struct {
-	jetstream.JetStream
-	consume func(context.Context)
-	last    *jetstream.PubAck
+// TestDelayedInsertRetryCannotRestoreAConsumedReply lets JetStream process
+// buffered publishes after the client and the deduplication window have expired.
+func TestDelayedInsertRetryCannotRestoreAConsumedReply(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	b := testInsertBucket(t, ctx)
+
+	reader, writer := testStore(t, b), testStore(t, b)
+	const key = "reply"
+	value := []byte("round complete")
+	var stored time.Time
+	var delayed []func() error
+	sends := 0
+	writer.b.js = insertPublisher{JetStream: b.js, publish: func(writeCtx context.Context, subject string,
+		data []byte, opts ...jetstream.PublishOpt,
+	) (*jetstream.PubAck, error) {
+		sends++
+		switch sends {
+		case 1:
+			_, err := b.js.Publish(writeCtx, subject, data, opts...)
+			require.NoError(t, err)
+			stored = time.Now()
+			require.NoError(t, reader.Delete(ctx, key))
+		case 3:
+			// Deliver this retry so the client sees the revision conflict.
+			_, err := b.js.Publish(writeCtx, subject, data, opts...)
+			require.ErrorIs(t, err, jetstream.ErrKeyExists)
+			return nil, err
+		default:
+			// The transport holds these already-sent requests past the
+			// caller's deadline. Deliver them with an independent context.
+			delayed = append(delayed, func() error {
+				_, err := b.js.Publish(ctx, subject, data, opts...)
+				return err
+			})
+		}
+		return nil, context.DeadlineExceeded
+	}}
+
+	require.ErrorIs(t, writer.Insert(ctx, key, value), session.ErrInsertOutcomeUnknown)
+	require.GreaterOrEqual(t, sends, 3, "the client must see the revision conflict")
+	require.NotEmpty(t, delayed, "a publish must be in flight before the client returns")
+	select {
+	case <-time.After(time.Until(stored.Add(insertTestWindow + 100*time.Millisecond))):
+	case <-ctx.Done():
+		t.Fatal("the test ended before JetStream's deduplication window expired")
+	}
+	for _, deliver := range delayed {
+		assert.ErrorIs(t, deliver(), jetstream.ErrKeyExists, "late retry must still carry the original revision")
+	}
+	_, err := reader.Get(ctx, key, 0)
+	require.ErrorIs(t, err, session.ErrNotFound, "the late retry must not restore the consumed reply")
 }
 
-// Publish leaves server errors visible and simulates a timeout for every ack.
-func (s *heldInsertAcks) Publish(ctx context.Context, subject string, payload []byte,
+type insertPublisher struct {
+	jetstream.JetStream
+	publish func(context.Context, string, []byte, ...jetstream.PublishOpt) (*jetstream.PubAck, error)
+}
+
+func (p insertPublisher) Publish(ctx context.Context, subject string, value []byte,
 	opts ...jetstream.PublishOpt,
 ) (*jetstream.PubAck, error) {
-	ack, err := s.JetStream.Publish(ctx, subject, payload, opts...)
-	if err != nil {
-		return nil, err
-	}
-	if s.last == nil {
-		s.consume(ctx)
-	}
-	s.last = ack
-	return nil, context.DeadlineExceeded
+	return p.publish(ctx, subject, value, opts...)
+}
+
+const insertTestWindow = 2 * time.Second
+
+func testInsertBucket(t *testing.T, ctx context.Context) bucket {
+	t.Helper()
+	b := testBucket(t)
+	cfg := b.stream.CachedInfo().Config
+	cfg.Duplicates = insertTestWindow
+	var err error
+	b.stream, err = b.js.UpdateStream(ctx, cfg)
+	require.NoError(t, err)
+	return b
 }
 
 // TestWriteWaitsWhileReconnecting checks that a write is not sent while the

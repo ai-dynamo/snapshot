@@ -156,53 +156,67 @@ func TestReconnect(t *testing.T) {
 		})
 }
 
-// TestInsertAfterLostAcknowledgement consumes a reply while its write's
-// acknowledgement is held, then reconnects the writer to the same session.
+// TestInsertAfterLostAcknowledgement reconnects a writer whose reply was lost.
+// The original record can confirm its write until the reader consumes it.
 func TestInsertAfterLostAcknowledgement(t *testing.T) {
-	h := newHarness(t)
-	ctx := testclock.Within(t)
-	ses := h.session(t, 2)
-	follower := ses.connect(t, 0).CuInterpose()
-	leader := ses.connect(t, 1).CuInterpose()
-	const key = "reply"
-	value := []byte("round complete")
+	for _, tt := range []struct {
+		name    string
+		consume bool
+		want    error
+	}{
+		{name: "the original record confirms the write"},
+		{name: "a consumed reply stays deleted", consume: true, want: session.ErrInsertOutcomeUnknown},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := testclock.Within(t)
+			ses := h.session(t, 2)
+			follower := ses.connect(t, 0).CuInterpose()
+			leader := ses.connect(t, 1).CuInterpose()
+			const key = "reply"
+			value := []byte("round complete")
 
-	// Wait for the writer's first control replay before holding replies.
-	_, err := follower.Get(ctx, key, 0)
-	require.ErrorIs(t, err, session.ErrNotFound)
-	proxy := ses.proxies[0]
-	proxy.hold()
-	defer proxy.release()
-	result := make(chan error, 1)
-	go func() { result <- follower.Insert(ctx, key, value) }()
+			// Wait for the writer's first control replay before holding replies.
+			_, err := follower.Get(ctx, key, 0)
+			require.ErrorIs(t, err, session.ErrNotFound)
+			proxy := ses.proxies[0]
+			proxy.hold()
+			defer proxy.release()
+			result := make(chan error, 1)
+			go func() { result <- follower.Insert(ctx, key, value) }()
 
-	got, err := leader.Get(ctx, key, time.Minute)
-	require.NoError(t, err)
-	require.Equal(t, value, got, "the write landed while its reply was held")
-	require.NoError(t, leader.Delete(ctx, key))
-	_, err = leader.Get(ctx, key, 0)
-	require.ErrorIs(t, err, session.ErrNotFound)
-	select {
-	case err := <-result:
-		t.Fatalf("Insert returned before reconnecting: %v", err)
-	default:
+			got, err := leader.Get(ctx, key, time.Minute)
+			require.NoError(t, err)
+			require.Equal(t, value, got, "the write landed while its reply was held")
+			if tt.consume {
+				require.NoError(t, leader.Delete(ctx, key))
+				_, err = leader.Get(ctx, key, 0)
+				require.ErrorIs(t, err, session.ErrNotFound)
+			}
+			select {
+			case err := <-result:
+				t.Fatalf("Insert returned before reconnecting: %v", err)
+			default:
+			}
+
+			proxy.cut()
+			proxy.release()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, tt.want)
+			case <-ctx.Done():
+				t.Fatal("Insert did not complete after reconnecting")
+			}
+			if tt.consume {
+				_, err = leader.Get(ctx, key, 0)
+				require.ErrorIs(t, err, session.ErrNotFound, "replay must not resurrect the consumed reply")
+				require.NoError(t, follower.Insert(ctx, key, value), "a fresh Insert can reuse the key and value")
+			}
+			got, err = leader.Get(ctx, key, 0)
+			require.NoError(t, err)
+			assert.Equal(t, value, got)
+		})
 	}
-
-	proxy.cut()
-	proxy.release()
-	select {
-	case err := <-result:
-		require.NoError(t, err)
-	case <-ctx.Done():
-		t.Fatal("Insert did not complete after reconnecting")
-	}
-	_, err = leader.Get(ctx, key, 0)
-	require.ErrorIs(t, err, session.ErrNotFound, "replay must not resurrect the consumed reply")
-
-	require.NoError(t, follower.Insert(ctx, key, value), "a fresh Insert can reuse the key and value")
-	got, err = leader.Get(ctx, key, 0)
-	require.NoError(t, err)
-	assert.Equal(t, value, got)
 }
 
 // TestBarrierReleasedBeforeSessionEnd checks that a barrier release wins over

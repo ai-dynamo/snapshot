@@ -26,9 +26,11 @@ type Store interface {
 	// the same value it succeeds, and if it holds a different value it reports
 	// session.ErrExists. A value over its bucket's largest reports
 	// session.ErrTooLarge. A write past the bucket's byte or key limit
-	// reports session.ErrTooMany. If the write is still unconfirmed when
-	// the replay budget expires, Insert returns session.ErrInsertOutcomeUnknown.
-	// Another call is a fresh insert, even with the same key and value.
+	// reports session.ErrTooMany. Once a publish may have landed, retries
+	// keep its expected revision. Insert returns session.ErrInsertOutcomeUnknown
+	// if the replay budget expires, or if that revision changes and the original
+	// write cannot be confirmed. Another call is a fresh insert, even with the
+	// same key and value.
 	Insert(ctx context.Context, key string, value []byte) error
 
 	// Get returns the value of key. If key is absent, with no wait it reports
@@ -147,11 +149,34 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 	defer cancel()
 	id := rand.Text()
 	subject := session.Subject(st.b.kv.Bucket(), k)
+	mayHaveWritten := false
 	created, held, err := st.s.create(ctx, st.b, k, st.cost, func(ctx context.Context, revision uint64) error {
 		_, err := st.b.js.Publish(ctx, subject, value,
 			jetstream.WithMsgID(id), jetstream.WithExpectLastSequencePerSubject(revision))
+		if errors.Is(err, jetstream.ErrKeyExists) {
+			if mayHaveWritten {
+				return session.ErrInsertOutcomeUnknown
+			}
+			return err
+		}
+		// A broker rejection rules out this try. A transport failure can
+		// hide a committed write, and reconnect can discard a success.
+		if code, _ := apiError(err); code == 0 {
+			mayHaveWritten = true
+		}
 		return err
 	})
+	if errors.Is(err, session.ErrInsertOutcomeUnknown) {
+		// Read back the original write if it is still present. Retrying
+		// with the new revision could overwrite its delete marker.
+		found, readErr := st.lookup(ctx, k)
+		if readErr == nil && found.messageID == id {
+			return nil
+		}
+		if readErr != nil && !errors.Is(readErr, session.ErrNotFound) {
+			return errors.Join(err, readErr)
+		}
+	}
 	switch {
 	case errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(ctx), session.ErrInsertOutcomeUnknown):
 		return session.ErrInsertOutcomeUnknown

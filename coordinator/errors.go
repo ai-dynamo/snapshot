@@ -74,8 +74,9 @@ func ours(err error) bool {
 	if _, ok := errors.AsType[*session.AbortError](err); ok {
 		return true
 	}
-	for _, target := range []error{session.ErrExists, session.ErrNotFound, session.ErrNotYet, session.ErrClosed,
-		session.ErrForbidden, session.ErrTooLarge, session.ErrTooMany, session.ErrInvalid, net.ErrClosed} {
+	for _, target := range []error{session.ErrExists, session.ErrInsertOutcomeUnknown, session.ErrNotFound,
+		session.ErrNotYet, session.ErrClosed, session.ErrForbidden, session.ErrTooLarge, session.ErrTooMany,
+		session.ErrInvalid, net.ErrClosed} {
 		if errors.Is(err, target) {
 			return true
 		}

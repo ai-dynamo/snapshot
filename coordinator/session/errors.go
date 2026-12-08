@@ -17,8 +17,8 @@ var (
 	// the value a key already holds succeeds.
 	ErrExists = errors.New("key holds a different value")
 
-	// ErrInsertOutcomeUnknown reports that a write could not be confirmed
-	// within the time during which it could safely be sent again.
+	// ErrInsertOutcomeUnknown reports that Insert could not confirm its
+	// outcome before it stopped publishing.
 	ErrInsertOutcomeUnknown = errors.New("insert outcome is unknown")
 
 	// ErrNotFound reports that a key does not exist and the caller did not ask
