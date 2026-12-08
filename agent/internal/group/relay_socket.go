@@ -38,8 +38,10 @@ import (
 // coordinator's DeadlineExceeded has ended the session. The agent answers each
 // request once, in any order, with {id, ok}, a value on a successful get, and
 // on a failure a code, such as NOT_YET, with the session's reason for ABORTED.
-// When the session ends, the agent answers every pending request with ABORTED
-// or CLOSED and closes its end.
+// An insert answered OUTCOME_UNKNOWN may have been stored: its write may have
+// landed before the agent's connection broke, and the key was deleted before
+// the agent could read it back. When the session ends, the agent answers every
+// pending request with ABORTED or CLOSED and closes its end.
 //
 // A get's wait starts once the coordinator has answered that the key is
 // absent, so while the agent cannot reach the coordinator, the answer can come
@@ -112,6 +114,7 @@ var codes = []struct {
 	{session.ErrNotYet, "NOT_YET"},
 	{session.ErrNotFound, "NOT_FOUND"},
 	{session.ErrExists, "EXISTS"},
+	{session.ErrInsertOutcomeUnknown, "OUTCOME_UNKNOWN"},
 	{session.ErrTooLarge, "TOO_LARGE"},
 	{session.ErrTooMany, "TOO_MANY"},
 	{session.ErrInvalid, codeInvalid},

@@ -156,6 +156,14 @@ func TestRelayAnswerCarriesAValueOnlyForAGet(t *testing.T) {
 	}
 }
 
+// An insert the session could not confirm is answered with its own code, so
+// the relay can tell it from a refusal.
+func TestRelayAnswersAnInsertWhoseOutcomeIsUnknown(t *testing.T) {
+	p := &relayProxy{store: unconfirmedStore{}}
+	got := p.forward(within(t), relayRequest{Op: opInsert, ID: 1, Key: "reply", Value: []byte("records")})
+	assert.Equal(t, relayAnswer{ID: 1, Code: "OUTCOME_UNKNOWN"}, got)
+}
+
 func TestRelayFailEndsTheAttemptAsTheMemberWould(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -651,6 +659,13 @@ func (s recordedStore) Get(context.Context, string, time.Duration) ([]byte, erro
 }
 
 func (recordedStore) Insert(context.Context, string, []byte) error { return nil }
+
+// unconfirmedStore reports every insert as one whose outcome is unknown.
+type unconfirmedStore struct{ coordinator.Store }
+
+func (unconfirmedStore) Insert(context.Context, string, []byte) error {
+	return fmt.Errorf("insert: %w", session.ErrInsertOutcomeUnknown)
+}
 
 // holdingSession is a member's session of rank 0, which never ends, whose
 // relay store is store.
