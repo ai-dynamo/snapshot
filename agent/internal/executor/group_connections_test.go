@@ -42,9 +42,14 @@ func newTestKept(t *testing.T, socketsRestored func(context.Context) error) *kep
 	if err != nil {
 		t.Fatal(err)
 	}
+	plan, err := keepPlanFile(criu.KeepPlan{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	k := &keptConnections{
 		log:             logr.Discard(),
 		attempt:         "attempt",
+		plan:            plan,
 		socketsRestored: socketsRestored,
 		agent:           agent,
 		nsrestore:       nsrestore,
@@ -225,6 +230,126 @@ func keptConnection(local, remote string) criu.TCPConnection {
 	return criu.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)}
 }
 
+// A member keeps a candidate of its image when another member's image has the
+// same connection from its other end, whatever IPs the two have, and leaves
+// the listen ports of the members that have its IP now to them.
+func TestKeepPlanKeepsTheCandidatesWhoseOtherEndAMemberHas(t *testing.T) {
+	admission := func(ip string) group.Admission { return group.Admission{PodIP: netip.MustParseAddr(ip)} }
+	for _, tc := range []struct {
+		name       string
+		members    []criu.MemberSockets
+		admissions []group.Admission
+		want       criu.KeepPlan
+	}{
+		{
+			name: "members with IPs of their own",
+			members: []criu.MemberSockets{
+				{
+					Candidates: []criu.TCPTuple{
+						tcpTuple("10.0.0.1:40000", "10.0.0.2:6001"),
+						// Nothing of the peer's image has this one's other end.
+						tcpTuple("10.0.0.1:40001", "10.0.0.2:10250"),
+						tcpTuple("10.0.0.1:6000", "10.0.0.2:50000"),
+					},
+					ListenPorts: []uint16{6000},
+				},
+				{
+					Candidates: []criu.TCPTuple{
+						tcpTuple("10.0.0.2:50000", "10.0.0.1:6000"),
+						tcpTuple("10.0.0.2:6001", "10.0.0.1:40000"),
+						// Nor has the member's image this one's.
+						tcpTuple("10.0.0.2:50001", "10.0.0.1:9100"),
+					},
+					ListenPorts: []uint16{6001},
+				},
+			},
+			admissions: []group.Admission{admission("10.1.0.1"), admission("10.1.0.2")},
+			want: criu.KeepPlan{Connections: []criu.TCPTuple{
+				tcpTuple("10.0.0.1:40000", "10.0.0.2:6001"), tcpTuple("10.0.0.1:6000", "10.0.0.2:50000"),
+			}},
+		},
+		{
+			name: "two members with one IP, as hostNetwork Pods on one node have",
+			members: []criu.MemberSockets{
+				{
+					Candidates: []criu.TCPTuple{
+						tcpTuple("10.0.0.1:40000", "10.0.0.1:6001"),
+						// To something else on the node, such as its kubelet.
+						tcpTuple("10.0.0.1:40001", "10.0.0.1:10250"),
+					},
+					ListenPorts: []uint16{6000},
+				},
+				{
+					Candidates:  []criu.TCPTuple{tcpTuple("10.0.0.1:6001", "10.0.0.1:40000")},
+					ListenPorts: []uint16{6001, 35000, 6001},
+				},
+				{ListenPorts: []uint16{7000}},
+			},
+			admissions: []group.Admission{admission("10.1.0.1"), admission("10.1.0.1"), admission("10.1.0.3")},
+			want: criu.KeepPlan{
+				Connections: []criu.TCPTuple{tcpTuple("10.0.0.1:40000", "10.0.0.1:6001")},
+				AvoidPorts:  []uint16{6001, 35000},
+			},
+		},
+		{
+			name: "a member whose peers have no candidate",
+			members: []criu.MemberSockets{
+				{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.1:40000", "10.0.0.2:6001")}}, {}, {},
+			},
+			admissions: []group.Admission{admission("10.1.0.1"), admission("10.1.0.2"), admission("10.1.0.3")},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := keepPlan(0, tc.members, tc.admissions)
+			if !slices.Equal(got.Connections, tc.want.Connections) || !slices.Equal(got.AvoidPorts, tc.want.AvoidPorts) {
+				t.Errorf("plan = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+	// The member that has the other end keeps the same connection.
+	members := []criu.MemberSockets{
+		{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.1:40000", "10.0.0.1:6001")}},
+		{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.1:6001", "10.0.0.1:40000")}},
+	}
+	admissions := []group.Admission{admission("10.1.0.1"), admission("10.1.0.1")}
+	if got, want := keepPlan(1, members, admissions).Connections, members[1].Candidates; !slices.Equal(got, want) {
+		t.Errorf("the other end's plan keeps %v, want %v", got, want)
+	}
+}
+
+// nsrestore reads the plan that the agent wrote, from the file's start.
+func TestKeepPlanFileHoldsThePlanForNSRestore(t *testing.T) {
+	plan := criu.KeepPlan{
+		Connections: []criu.TCPTuple{tcpTuple("10.0.0.1:40000", "10.0.0.2:6001")}, AvoidPorts: []uint16{6001, 35000},
+	}
+	file, err := keepPlanFile(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As a reader before nsrestore could leave it.
+	if _, err := file.Seek(0, 2); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ReadKeepPlan(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Connections, plan.Connections) || !slices.Equal(got.AvoidPorts, plan.AvoidPorts) {
+		t.Errorf("read %+v, want %+v", got, plan)
+	}
+
+	other, err := os.CreateTemp(t.TempDir(), "plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.WriteString(`{"connections":["10.0.0.1:40000>10.0.0.2:6001"],"peers":1}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadKeepPlan(other); err == nil {
+		t.Error("read a plan with a field this nsrestore does not know")
+	}
+}
+
 func TestKeptConnectionsHoldEveryConnectionOnThePlaceholdersCgroup(t *testing.T) {
 	const cgroupRoot = "/kubepods.slice/kubepods-pod0f2c.slice/cri-containerd-5256.scope"
 	manifest := &types.CheckpointManifest{}
@@ -315,6 +440,7 @@ func TestNSRestoreInheritsEachDescriptorAtItsOwnNumber(t *testing.T) {
 		file *os.File
 	}{
 		{"--peer-sync-fd", k.nsrestore},
+		{"--keep-plan-fd", k.plan},
 		{"--hold-fd", k.hold.Files()[0]},
 		{"--hold-fd", k.hold.Files()[1]},
 		{"--relay-session-fd", relay.File},

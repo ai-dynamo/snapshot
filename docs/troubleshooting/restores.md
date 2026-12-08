@@ -129,7 +129,7 @@ gave, such as `Refused` or `MemberFailed`.
 
 - The checkpoint was captured on its own, or by another member of the group
 - The members restore different captures
-- Two members have one IP now, or had one at checkpoint, and the checkpoint kept TCP connections (`both have the IP`). `hostNetwork` Pods on one node share the node's IP, and the restore tells the members apart by their IPs. Schedule the restore Pods so that no two `hostNetwork` members are on one node
+- Two members that had one IP at checkpoint have two now, or two that had IPs of their own have one now, and the checkpoint kept TCP connections (`must restore onto one node`, `can restore onto one node`). `hostNetwork` Pods on one node share the node's IP, and the restore moves each IP of the checkpoint to one IP. Schedule the restore Pods of the `hostNetwork` members that shared a node onto one node, and no other two `hostNetwork` members onto one node
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 
@@ -215,20 +215,25 @@ of its processes runs, until every member has restored its sockets
 (`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
 on for the connections that had it, and lets CRIU continue.
 
-A connection is kept when it runs from the member's Pod IP at checkpoint to
-another member's. For a `hostNetwork` member that IP is its node's. A
-connection from any other address comes back closed on both ends. One that a
-`hostNetwork` member opens to a member on the Pod network is often such a
-connection, because many networks give a node another address to reach Pods
-from. The agent tells a member by its IP alone, so it also keeps a connection
-to anything else at a member's IP: another container of the member's Pod or,
-for a `hostNetwork` member, a service of its node. Such a connection comes
-back connected to the member's new IP, where nothing has its other end, and
-ends with a reset once the hold is lifted.
+A connection is kept when another member's checkpoint has its other end. Once
+its checkpoint is on the node, each member tells the others which established
+connections between the members' Pod IPs at checkpoint its checkpoint has, and
+keeps those that another member has from the other end. For a `hostNetwork`
+member the Pod IP is its node's, which two `hostNetwork` members on one node
+share. Their connections are kept as any other member's, and the restore Pods
+of such members must be on one node again. A connection from any other
+address comes back closed on both ends. One that a `hostNetwork` member opens to a member on
+the Pod network is often such a connection, because many networks give a node
+another address to reach Pods from. A connection to anything else at a
+member's IP also comes back closed, since no member's checkpoint has its other
+end: another container of the member's Pod or, for a `hostNetwork` member, a
+service of its node.
 
 **Likely causes:**
 
 - Another member failed, or the attempt's deadline passed before every member restored its sockets
+- Another member failed before it told the group of its connections (`read the connections of rank`), and its agent's log carries the step
+- The member's checkpoint has more connections to the members' IPs than it can tell the group of (`over the limit`), which is over 30,000
 - The agent could not attach the hold's filter to the restore container's cgroup. The node needs cgroup v2 and Linux 5.9 or newer, and the agent needs `CAP_BPF` and `CAP_NET_ADMIN`
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 
@@ -335,7 +340,7 @@ them.
 **Likely causes:**
 
 - A file, socket or mount the process had open at checkpoint is not present in the placeholder
-- A listening port already taken (`Can't bind inet socket`, `Address already in use`). A `hostNetwork` Pod listens on its node's ports, so every port the workload listened on must be free on the restore Pod's node
+- A listening port already taken (`Can't bind inet socket`, `Address already in use`). A `hostNetwork` Pod listens on its node's ports, so every port the workload listened on must be free on the restore Pod's node, which they are not where another restore of the same checkpoint runs
 - A socket bound to an address that the restore Pod does not have (`Cannot assign requested address`). A restore moves the Pod's IP and no other address, so a socket that a `hostNetwork` Pod bound to another address of its node restores only on that node
 - A kernel or CRIU version that cannot recreate a resource the dump recorded
 - An AppArmor profile CRIU cannot apply

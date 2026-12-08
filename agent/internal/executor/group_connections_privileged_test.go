@@ -109,6 +109,8 @@ func TestKeptConnectionsOfMembersOnSwappedNodesAreAdmittedAndHeld(t *testing.T) 
 	if err := <-admitted; err != nil {
 		t.Fatal(err)
 	}
+	// The peer's image has the other end of the member's connection.
+	publishConnections(ctx, peer, criu.MemberSockets{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.2:6001", "10.0.0.1:40000")}})
 	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.1", nil),
 		types.OverlayManifest{}, types.HostManifest{})
@@ -141,6 +143,82 @@ func TestKeptConnectionsOfMembersOnSwappedNodesAreAdmittedAndHeld(t *testing.T) 
 	k.close()
 	if n := holdPrograms(t, cgroup); n != 0 {
 		t.Errorf("the cgroup has %d programs once the restore has ended, want none", n)
+	}
+}
+
+// Two members that had one IP at capture and have one IP now, as hostNetwork
+// Pods on one node have, are both admitted, agree on the connection between
+// them, and each hold their end of it on their own container's cgroup. Every
+// socket of such members is in one network namespace, and so are the two
+// cgroups of the test.
+func TestKeptConnectionsOfTwoMembersWithOneIPAreAdmittedAndHeld(t *testing.T) {
+	member, peer := joinMembers(t)
+	ctx := groupTestContext(t)
+	now := group.Admission{PodIP: netip.MustParseAddr("10.0.0.9"), CaptureID: "capture-1"}
+	admitted := make(chan error, 1)
+	go func() { admitted <- peer.Admit(ctx, now) }()
+	if err := member.Admit(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-admitted; err != nil {
+		t.Fatal(err)
+	}
+	// The member opened the connection, to a port the peer listens on.
+	ends := map[*group.Member][2]netip.AddrPort{
+		member: {netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.1:6001")},
+		peer:   {netip.MustParseAddrPort("10.0.0.1:6001"), netip.MustParseAddrPort("10.0.0.1:40000")},
+	}
+	type restore struct {
+		cgroup string
+		kept   *keptConnections
+		err    error
+	}
+	restores := make(map[*group.Member]*restore)
+	done := make(chan struct{})
+	for m, end := range ends {
+		cgroup, cgroupRoot := testCgroup(t)
+		r := &restore{cgroup: cgroup}
+		restores[m] = r
+		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+			types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.1", nil),
+			types.OverlayManifest{}, types.HostManifest{})
+		manifest.PodGroup = capturedAs(m.ID(), "member-0", "member-1")
+		manifest.PodGroup.Members[1].PodIP = manifest.PodGroup.Members[0].PodIP
+		manifest.CRIUDump.CRIU.TcpEstablished = true
+		staging := t.TempDir()
+		writeConnectionsImage(t, staging, end)
+		if err := checkKeptConnections(m, manifest, "10.0.0.9", cgroupRoot); err != nil {
+			t.Fatalf("the admission of %s = %v, want it to admit the member", m.ID(), err)
+		}
+		go func() {
+			defer func() { done <- struct{}{} }()
+			snap := &types.RestoreContainerSnapshot{CgroupRoot: cgroupRoot}
+			r.kept, r.err = keepConnections(ctx, logr.Discard(), m, manifest, "10.0.0.9", snap, staging)
+		}()
+	}
+	for range ends {
+		<-done
+	}
+	for m, r := range restores {
+		if r.err != nil {
+			t.Fatalf("%s: %v", m.ID(), r.err)
+		}
+		end := ends[m]
+		moved := func(captured netip.AddrPort) netip.AddrPort { return netip.AddrPortFrom(now.PodIP, captured.Port()) }
+		want := []criu.TCPConnection{{Local: moved(end[0]), Remote: moved(end[1])}}
+		if !slices.Equal(r.kept.connections, want) {
+			t.Errorf("%s holds %v, want %v", m.ID(), r.kept.connections, want)
+		}
+		if n := holdPrograms(t, r.cgroup); n != 2 {
+			t.Errorf("the cgroup of %s has %d programs while it keeps its connection, want the hold's 2", m.ID(), n)
+		}
+		// As the restore does once nsrestore has exited, which this test has
+		// not started.
+		_ = r.kept.wait(errors.New("nsrestore did not run"))
+		r.kept.close()
+		if n := holdPrograms(t, r.cgroup); n != 0 {
+			t.Errorf("the cgroup of %s has %d programs once its restore has ended, want none", m.ID(), n)
+		}
 	}
 }
 

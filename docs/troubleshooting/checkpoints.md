@@ -196,7 +196,6 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 **Likely causes:**
 
 - The Pod has no IP yet
-- Two members have one IP while the agent keeps TCP connections (`both have the IP`). `hostNetwork` Pods on one node share the node's IP, and a restore that keeps the members' connections tells the members apart by their IPs. Run at most one `hostNetwork` member of the group on a node
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names

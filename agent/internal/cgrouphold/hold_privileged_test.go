@@ -243,6 +243,45 @@ func TestHoldKeepsAConnectionWhoseDataItDrops(t *testing.T) {
 	}
 }
 
+// Two members of a pod group that use the host network of one node have the
+// two ends of their connection in one network namespace, each in its own
+// container's cgroup, and each member holds its own end. The connection
+// delivers nothing while either hold is in place, and lives on once both are
+// lifted.
+func TestHoldsOfBothEndsOfAConnectionInOneNamespaceStallItUntilBothAreLifted(t *testing.T) {
+	requirePrivileges(t)
+	clientCgroup, serverCgroup := testCgroup(t), testCgroup(t)
+	p := connectAcross(t, clientCgroup, serverCgroup)
+	clientHold, err := Install(clientCgroup, []Connection{p.connection})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientHold.Lift() //nolint:errcheck
+	serverHold, err := Install(serverCgroup, []Connection{{Local: p.connection.Remote, Remote: p.connection.Local}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverHold.Lift() //nolint:errcheck
+
+	send(t, p.client)
+	send(t, p.server)
+	if arrives(t, p.server, stallTime) || arrives(t, p.client, stallTime) {
+		t.Fatal("the connection delivered data while both of its ends were held")
+	}
+	if err := clientHold.Lift(); err != nil {
+		t.Fatal(err)
+	}
+	if arrives(t, p.server, stallTime) || arrives(t, p.client, stallTime) {
+		t.Error("the connection delivered data while one of its ends was still held")
+	}
+	if err := serverHold.Lift(); err != nil {
+		t.Fatal(err)
+	}
+	if !arrives(t, p.server, resumeTime) || !arrives(t, p.client, resumeTime) {
+		t.Error("the connection did not resume once both holds were lifted")
+	}
+}
+
 // Links stack, as they do with the programs other software attaches, so two
 // holds on one cgroup stay apart.
 func TestHoldsDoNotAffectEachOther(t *testing.T) {
@@ -573,6 +612,39 @@ func connect(t *testing.T, cgroup string) *pair {
 	t.Helper()
 	listener := listen(t)
 	client, err := dial(t, cgroup, "tcp4", listener.Addr().String(), resumeTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { client.Close() })
+	server, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { server.Close() })
+	return &pair{
+		client: client,
+		server: server,
+		connection: Connection{
+			Local:  netip.MustParseAddrPort(client.LocalAddr().String()),
+			Remote: netip.MustParseAddrPort(client.RemoteAddr().String()),
+		},
+	}
+}
+
+// connectAcross is connect with the server's socket in serverCgroup: the
+// listener is a socket of that cgroup, and an accepted socket belongs to the
+// cgroup of its listener.
+func connectAcross(t *testing.T, clientCgroup, serverCgroup string) *pair {
+	t.Helper()
+	own := ownCgroup(t)
+	enter(t, serverCgroup)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	enter(t, own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	client, err := dial(t, clientCgroup, "tcp4", listener.Addr().String(), resumeTime)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -37,7 +37,7 @@ func TestRewriteSocketMetadataRewritesInternalUnixSocketPair(t *testing.T) {
 		},
 	}
 
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, KeepPlan{})
 	if err != nil {
 		t.Fatalf("rewrite socket metadata: %v", err)
 	}
@@ -70,7 +70,7 @@ func TestRewriteSocketMetadataPreservesExternalUnixSocketPeer(t *testing.T) {
 		Entries: []*crit.CriuEntry{{Message: client}, {Message: external}},
 	}
 
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, KeepPlan{})
 	if err != nil {
 		t.Fatalf("rewrite socket metadata: %v", err)
 	}
@@ -91,7 +91,7 @@ func TestRewriteSocketMetadataRejectsMissingUnixSocketPeer(t *testing.T) {
 	entry.Usk.Peer = proto.Uint32(4242)
 	image := &crit.CriuImage{Entries: []*crit.CriuEntry{{Message: entry}}}
 
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, KeepPlan{})
 	if err == nil || !strings.Contains(err.Error(), "unresolved peer inode 4242") {
 		t.Fatalf("rewrite socket metadata error = %v", err)
 	}
@@ -106,7 +106,7 @@ func TestRewriteSocketMetadataRejectsMissingUnixSocketInode(t *testing.T) {
 
 	_, _, err := rewriteSocketMetadata(&crit.CriuImage{
 		Entries: []*crit.CriuEntry{{Message: entry}},
-	}, 987654321, nil)
+	}, 987654321, KeepPlan{})
 	if err == nil || !strings.Contains(err.Error(), "missing inode metadata") {
 		t.Fatalf("rewrite socket metadata error = %v", err)
 	}
@@ -135,7 +135,7 @@ func TestPrepareRestoreImageDirRewritesObservedSocketTopology(t *testing.T) {
 		987654321,
 		t.TempDir(),
 		mounter.mount,
-		nil,
+		KeepPlan{},
 	)
 	if err != nil {
 		t.Fatalf("prepare restore image directory: %v", err)
@@ -236,7 +236,7 @@ func TestPrepareRestoreImageDirWithoutRewritesUsesCheckpointDirectly(t *testing.
 		987654321,
 		t.TempDir(),
 		mounter.mount,
-		nil,
+		KeepPlan{},
 	)
 	if err != nil {
 		t.Fatalf("prepare restore image directory: %v", err)
@@ -293,7 +293,7 @@ func TestRewriteSocketMetadataRejectsUnexpectedEntryTypes(t *testing.T) {
 	image := &crit.CriuImage{
 		Entries: []*crit.CriuEntry{{Message: &sk_unix.UnixSkEntry{}}},
 	}
-	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, nil)
+	reservationFDs, rewritten, err := rewriteSocketMetadata(image, 987654321, KeepPlan{})
 	if err == nil || !strings.Contains(err.Error(), "unexpected files.img entry 0 type") {
 		t.Fatalf("rewrite socket metadata error = %v", err)
 	}
@@ -323,7 +323,7 @@ func TestPrepareRestoreImageDirConcurrentRewriteMetadataIsIndependent(t *testing
 				restoreID,
 				t.TempDir(),
 				mounter.mount,
-				nil,
+				KeepPlan{},
 			)
 			results <- result{path: path, cleanup: cleanup, err: err}
 		}()
@@ -551,41 +551,63 @@ func decodeFilesImageEntries(t *testing.T, data []byte) []*fdinfo.FileEntry {
 	return entries
 }
 
-func TestPrepareRestoreImageDirKeepsPeerConnections(t *testing.T) {
+// tupleOf returns the tuple that entry, an established TCP connection, had at
+// capture.
+func tupleOf(t *testing.T, entry *fdinfo.FileEntry) TCPTuple {
+	t.Helper()
+	tuple, ok := tcpTupleOf(entry.Isk)
+	if !ok {
+		t.Fatalf("not an established TCP connection: %v", entry.Isk)
+	}
+	return tuple.atCapture()
+}
+
+// groupSocketTopology returns peerSocketTopology's connections, and with them
+// one to the peer from an address of the Pod that is not the Pod's IP, which
+// no restore moves, and one to the Pod's own IP whose other end is not in the
+// image, as that of another container of the Pod, or of another member on the
+// Pod's node when both use the host network.
+func groupSocketTopology() (entries []*fdinfo.FileEntry) {
 	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
-	movedPod, movedPeer := netip.MustParseAddr("100.66.1.10"), netip.MustParseAddr("100.66.2.20")
+	toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
+	fromOtherAddress := newTCPSocketEntry(5, 105, 40002, 6001, linuxTCPStateEstablished,
+		ipv4Words(netip.MustParseAddr("100.64.0.1")), ipv4Words(peer))
+	toOwnIP := newTCPSocketEntry(6, 106, 40003, 6001, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(pod))
+	for _, entry := range []*fdinfo.FileEntry{fromOtherAddress, toOwnIP} {
+		entry.Isk.Family = proto.Uint32(unix.AF_INET)
+		entry.Isk.V6Only = nil
+	}
+	return []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther, fromOtherAddress, toOwnIP}
+}
+
+// A restore keeps exactly the connections of its plan, and restores every
+// other connection whose other end is not in the image closed. A Pod on its
+// own has no plan.
+func TestPrepareRestoreImageDirKeepsTheConnectionsOfItsPlan(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		ipMap IPMap
-		// kept says which of the connections the restore keeps.
-		kept []bool
+		name string
+		// keep says which of the connections the plan has.
+		keep []int
 	}{
-		{"group member", IPMap{pod: movedPod, peer: movedPeer}, []bool{true, true, true, false, false, false}},
-		{"Pod on its own", IPMap{pod: movedPod}, []bool{false, false, false, false, false, false}},
-		{"Pod whose IPs are not known", nil, []bool{false, false, false, false, false, false}},
+		{"a group member whose peer has every other end", []int{0, 1, 2}},
+		{"a group member whose peer has one other end", []int{1}},
+		{"a group member that shares its IP with the member that has the other end", []int{5}},
+		{"a Pod on its own", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkpointPath := t.TempDir()
-			toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
-			// A connection to the peer from an address of the Pod that is not
-			// the Pod's IP, which the restore does not move, and one to the
-			// Pod's own IP whose other end is not in the image, as that of
-			// another container of the Pod.
-			fromOtherAddress := newTCPSocketEntry(5, 105, 40002, 6001, linuxTCPStateEstablished,
-				ipv4Words(netip.MustParseAddr("100.64.0.1")), ipv4Words(peer))
-			toOwnIP := newTCPSocketEntry(6, 106, 40003, 6001, linuxTCPStateEstablished, ipv4Words(pod), ipv4Words(pod))
-			for _, entry := range []*fdinfo.FileEntry{fromOtherAddress, toOwnIP} {
-				entry.Isk.Family = proto.Uint32(unix.AF_INET)
-				entry.Isk.V6Only = nil
+			entries := groupSocketTopology()
+			for _, i := range []int{0, 3} {
+				entries[i].Isk.Opts.SoKeepalive = proto.Bool(true)
 			}
-			for _, entry := range []*fdinfo.FileEntry{toPeer, toOther} {
-				entry.Isk.Opts.SoKeepalive = proto.Bool(true)
-			}
-			entries := []*fdinfo.FileEntry{toPeer, fromPeer, mappedToPeer, toOther, fromOtherAddress, toOwnIP}
 			writeFilesImage(t, checkpointPath, entries)
+			var plan KeepPlan
+			for _, i := range tc.keep {
+				plan.Connections = append(plan.Connections, tupleOf(t, entries[i]))
+			}
 
 			mounter := &capturingFilesImageMounter{}
-			_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, tc.ipMap)
+			_, cleanup, err := prepareRestoreImageDirForRestoreIDWithMount(checkpointPath, 987654321, t.TempDir(), mounter.mount, plan)
 			if err != nil {
 				t.Fatalf("prepare restore image directory: %v", err)
 			}
@@ -601,7 +623,7 @@ func TestPrepareRestoreImageDirKeepsPeerConnections(t *testing.T) {
 			restored := decodeFilesImageEntries(t, capturedImages[0])
 			for i, entry := range entries {
 				got := restored[i].Isk
-				if !tc.kept[i] {
+				if !slices.Contains(tc.keep, i) {
 					if got.GetState() != linuxTCPStateClose || got.GetDstPort() != 0 {
 						t.Errorf("connection %d was not disconnected: %v", i, got)
 					}
@@ -623,6 +645,99 @@ func TestPrepareRestoreImageDirKeepsPeerConnections(t *testing.T) {
 	}
 }
 
+// A member's candidates are its established connections between two IPs of
+// the group whose other end is not in its image, whoever has that end, and its
+// listen ports those of its listening sockets.
+func TestReadMemberSocketsListsCandidatesAndListenPorts(t *testing.T) {
+	pod, peer := netip.MustParseAddr("100.65.1.10"), netip.MustParseAddr("100.65.2.20")
+	checkpointPath := t.TempDir()
+	entries := groupSocketTopology()
+	// A connection between two sockets of the image, which the restore
+	// rewrites and no other member has an end of, and two listeners on one
+	// port, as a dual-stack server has.
+	client := newTCPSocketEntry(7, 107, 40004, 6002, linuxTCPStateEstablished, mappedIPv4Words(pod), mappedIPv4Words(pod))
+	server := newTCPSocketEntry(8, 108, 6002, 40004, linuxTCPStateEstablished, mappedIPv4Words(pod), mappedIPv4Words(pod))
+	wildcard := []uint32{0, 0, 0, 0}
+	listeners := []*fdinfo.FileEntry{
+		newTCPSocketEntry(9, 109, 6002, 0, linuxTCPStateListen, wildcard, wildcard),
+		newTCPSocketEntry(10, 110, 6000, 0, linuxTCPStateListen, wildcard, wildcard),
+		newTCPSocketEntry(11, 111, 6002, 0, linuxTCPStateListen, wildcard, wildcard),
+	}
+	writeFilesImage(t, checkpointPath, append(append(entries, client, server), listeners...))
+
+	for _, tc := range []struct {
+		name  string
+		ipMap IPMap
+		// candidates says which of the topology's connections are candidates.
+		candidates []int
+	}{
+		{"the members have two IPs", IPMap{pod: pod, peer: peer}, []int{0, 1, 2, 5}},
+		{"the members have one IP", IPMap{pod: peer}, []int{5}},
+		{"the members' IPs are not known", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ReadMemberSockets(checkpointPath, tc.ipMap)
+			if err != nil {
+				t.Fatalf("ReadMemberSockets: %v", err)
+			}
+			var want []TCPTuple
+			for _, i := range tc.candidates {
+				want = append(want, tupleOf(t, entries[i]))
+			}
+			if !slices.Equal(got.Candidates, want) {
+				t.Errorf("candidates = %v, want %v", got.Candidates, want)
+			}
+			if want := []uint16{6000, 6002}; !slices.Equal(got.ListenPorts, want) {
+				t.Errorf("listen ports = %v, want %v", got.ListenPorts, want)
+			}
+		})
+	}
+}
+
+// A restore gives no rewritten connection a port that its plan avoids, as it
+// gives none a port of its own image.
+func TestPlanTCPPortRewritesForbidsThePortsItsPlanAvoids(t *testing.T) {
+	image := &crit.CriuImage{}
+	for _, entry := range observedSocketTopology() {
+		image.Entries = append(image.Entries, &crit.CriuEntry{Message: entry})
+	}
+	rewrites, _, _, forbidden := planTCPPortRewrites(image, KeepPlan{AvoidPorts: []uint16{33000, 34000}})
+	if len(rewrites) == 0 {
+		t.Fatal("the image has no connection to rewrite")
+	}
+	for _, port := range []uint32{33000, 34000, 52103, 46730} {
+		if _, ok := forbidden[port]; !ok {
+			t.Errorf("port %d is not forbidden", port)
+		}
+	}
+	if _, ok := forbidden[35000]; ok {
+		t.Error("port 35000, which neither the image nor the plan has, is forbidden")
+	}
+}
+
+func TestTCPTupleIsItsOwnText(t *testing.T) {
+	tuple := TCPTuple{Local: netip.MustParseAddrPort("100.65.1.10:40000"), Remote: netip.MustParseAddrPort("100.65.2.20:6001")}
+	text, err := tuple.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := string(text), "100.65.1.10:40000>100.65.2.20:6001"; got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+	var read TCPTuple
+	if err := read.UnmarshalText(text); err != nil || read != tuple {
+		t.Errorf("read back %v, %v, want %v", read, err, tuple)
+	}
+	if got, want := tuple.Reverse().String(), "100.65.2.20:6001>100.65.1.10:40000"; got != want {
+		t.Errorf("reverse = %q, want %q", got, want)
+	}
+	for _, text := range []string{"", "100.65.1.10:40000", "100.65.1.10>100.65.2.20:6001", "100.65.1.10:40000>peer:6001"} {
+		if err := new(TCPTuple).UnmarshalText([]byte(text)); err == nil {
+			t.Errorf("read %q as a connection", text)
+		}
+	}
+}
+
 func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
 	checkpointPath := t.TempDir()
 	toPeer, fromPeer, mappedToPeer, toOther := peerSocketTopology()
@@ -633,7 +748,10 @@ func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
 		netip.MustParseAddr("100.65.1.10"): netip.MustParseAddr("100.66.1.10"),
 		netip.MustParseAddr("100.65.2.20"): netip.MustParseAddr("100.66.2.20"),
 	}
-	got, err := PreservedConnections(checkpointPath, ipMap)
+	// The plan keeps the two that the peer opened or accepted first, and
+	// leaves the third out.
+	kept := []TCPTuple{tupleOf(t, toPeer), tupleOf(t, fromPeer)}
+	got, err := PreservedConnections(checkpointPath, ipMap, kept)
 	if err != nil {
 		t.Fatalf("PreservedConnections: %v", err)
 	}
@@ -643,7 +761,6 @@ func TestPreservedConnectionsMovesBothEnds(t *testing.T) {
 	want := []TCPConnection{
 		connection("100.66.1.10:40000", "100.66.2.20:6001", true),
 		connection("100.66.1.10:6000", "100.66.2.20:50000", false),
-		connection("100.66.1.10:40001", "100.66.2.20:6001", false),
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("PreservedConnections = %v, want %v", got, want)

@@ -95,7 +95,8 @@ func RestoreIPMap(m *types.CheckpointManifest, targetPodIP string, peers IPMap) 
 		}
 		ipMap[sourceAddr] = targetAddr
 	}
-	// No two Pods hold one IP, so neither can a restore's map.
+	// Each IP moves to an IP of its own, so two connections that differed in
+	// an address still do.
 	sources := make(map[netip.Addr]netip.Addr, len(ipMap))
 	for from, to := range ipMap {
 		if other, ok := sources[to]; ok {

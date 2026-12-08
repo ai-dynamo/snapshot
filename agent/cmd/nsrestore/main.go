@@ -46,7 +46,8 @@ func main() {
 	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
 	var peerIPs criu.IPMap
-	flag.Var(&peerIPs, "peer-ips", "Capture-time to current IPs of the other members of the Pod's group, as old=new,... The restore keeps the TCP connections to them")
+	flag.Var(&peerIPs, "peer-ips", "Capture-time to current IPs of the other members of the Pod's group, as old=new,...")
+	keepPlanFD := flag.Int("keep-plan-fd", -1, "Inherited file that holds what a group member's restore takes from the other members: the TCP connections it keeps, and the ports it leaves to them")
 	peerSyncFD := flag.Int("peer-sync-fd", -1, "Inherited socket on which a group member's restore reports its restored sockets and waits for the agent")
 	relaySessionFD := flag.Int("relay-session-fd", -1, "Inherited session socket of the cuInterpose relay of a pod group member")
 	relayArgs := flag.String("relay-args", "", "Space-separated arguments that place the cuInterpose relay in its pod group")
@@ -83,6 +84,16 @@ func main() {
 			fatal(log, err, "invalid peer sync socket")
 		}
 		opts.PeerSync = os.NewFile(uintptr(*peerSyncFD), "peer-sync")
+	}
+	if *keepPlanFD >= 0 {
+		if err := validateInheritedDescriptors([]inheritedDescriptor{{"keep plan", *keepPlanFD, unix.S_IFREG}}); err != nil {
+			fatal(log, err, "invalid keep plan")
+		}
+		plan, err := executor.ReadKeepPlan(os.NewFile(uintptr(*keepPlanFD), "keep-plan"))
+		if err != nil {
+			fatal(log, err, "invalid keep plan")
+		}
+		opts.Keep = plan
 	}
 	if err := keepHoldLinks(holdFDs); err != nil {
 		fatal(log, err, "invalid hold links")

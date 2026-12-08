@@ -4,14 +4,17 @@
 package executor
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/netip"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync/atomic"
 	"time"
@@ -25,6 +28,7 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/tcphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
+	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
 // connectionHold is a cgrouphold.Hold.
@@ -48,8 +52,15 @@ var installHoldFunc = func(cgroupPath string, connections []criu.TCPConnection) 
 	return installed, nil
 }
 
+// maxConnectionsValue is the size of the largest value that a member's restore
+// publishes of its TCP sockets, encoded: half of the memory that a member
+// reserves in the session, which its admission and its relay's records share.
+// A connection takes about 32 bytes, so this is over 30,000 of them.
+const maxConnectionsValue = session.DefaultMemberBytes / 2
+
 // keptConnections is the agent's side of a group member's restore, which keeps
-// the member's TCP connections to the other members.
+// the member's TCP connections to the other members: those whose other end
+// another member restores from its own image, as planKeptConnections tells.
 //
 // A kept connection comes back in each member's own restore, and the members
 // finish seconds apart. A packet that reaches a peer before the peer's socket
@@ -81,6 +92,10 @@ type keptConnections struct {
 	attempt string
 	// peers maps the other members' IPs at capture to their IPs now.
 	peers criu.IPMap
+	// plan holds, encoded, what nsrestore takes from the other members: the
+	// connections it keeps, which are those of connections, and the ports it
+	// leaves to the other members on its node.
+	plan *os.File
 	// socketsRestored returns once every member has restored its sockets.
 	socketsRestored func(context.Context) error
 	connections     []criu.TCPConnection
@@ -107,12 +122,13 @@ type keptConnections struct {
 	served chan error
 }
 
-// keepConnections holds the connections a restore from checkpointPath keeps for
-// g's other members, on the cgroup of the placeholder that snap describes, and
-// serves nsrestore's end of the peer sync socket until nsrestore reports its
-// restored sockets. Only a capture that kept its established connections has
-// any to keep. Every member passes the sockets-restored barrier, whether or not
-// it keeps a connection.
+// keepConnections agrees with g's other members on the connections that a
+// restore from checkpointPath keeps, holds them on the cgroup of the
+// placeholder that snap describes, and serves nsrestore's end of the peer sync
+// socket until nsrestore reports its restored sockets. Only a capture that
+// kept its established connections has any to keep. Every member takes part in
+// the agreement and passes the sockets-restored barrier, whether or not it
+// keeps a connection.
 func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, manifest *types.CheckpointManifest,
 	targetPodIP string, snap *types.RestoreContainerSnapshot, checkpointPath string,
 ) (*keptConnections, error) {
@@ -120,35 +136,159 @@ func keepConnections(ctx context.Context, log logr.Logger, g *group.Member, mani
 	if err != nil {
 		return nil, err
 	}
+	plan, err := planKeptConnections(ctx, g, manifest, checkpointPath, ipMap)
+	if err != nil {
+		return nil, err
+	}
 	var connections []criu.TCPConnection
-	if !manifest.CRIUDump.CRIU.TcpEstablished {
-		// CRIU restores every TCP socket of such a capture closed, so the
-		// member keeps no connection. The agent holds none, and without peers
-		// nsrestore disconnects them in the image, as for a Pod on its own.
-		peers = nil
-	} else if connections, err = criu.PreservedConnections(checkpointPath, ipMap); err != nil {
-		return nil, fmt.Errorf("list the preserved connections: %w", err)
+	if len(plan.Connections) > 0 {
+		if connections, err = criu.PreservedConnections(checkpointPath, ipMap, plan.Connections); err != nil {
+			return nil, fmt.Errorf("list the preserved connections: %w", err)
+		}
+	}
+	planFile, err := keepPlanFile(plan)
+	if err != nil {
+		return nil, err
 	}
 	agent, nsrestore, err := peerSyncSocket()
 	if err != nil {
+		_ = planFile.Close()
 		return nil, err
 	}
 	k := &keptConnections{
 		log:             log,
 		attempt:         g.Attempt(),
 		peers:           peers,
+		plan:            planFile,
 		socketsRestored: func(ctx context.Context) error { return g.Barrier(ctx, group.SocketsRestored) },
 		connections:     connections,
 		agent:           agent,
 		nsrestore:       nsrestore,
 		served:          make(chan error, 1),
 	}
+	log.Info("Agreed with the pod group's other members on the connections to keep", "attempt", k.attempt,
+		"kept", len(plan.Connections), "avoidedPorts", len(plan.AvoidPorts))
 	if err := k.install(manifest, snap.CgroupRoot); err != nil {
 		k.close()
 		return nil, err
 	}
 	k.start(ctx)
 	return k, nil
+}
+
+// planKeptConnections agrees with g's other members on what the restore from
+// checkpointPath keeps. The member tells the others what its image has of TCP
+// sockets, as criu.ReadMemberSockets lists it with ipMap, the restore's IP
+// map, and reads what theirs have. It keeps a candidate of its own when
+// another member has the same connection as a candidate, from the other end.
+// Every member reads the same lists, so the two members that have the ends of
+// a connection both keep it or both restore it closed, as they do with a
+// candidate whose other end no member's image has, which was something else
+// that had a member's IP.
+//
+// Two members that have one IP now restore into one network namespace, the
+// node's, where each binds the ports its image listens on. So the plan avoids,
+// for the connections that this restore gives a new port, the listen ports of
+// the members that share this member's IP.
+//
+// The image is on the node only once the restore has staged it, which is after
+// the admitted barrier, so a failure here fails the attempt for every member.
+func planKeptConnections(ctx context.Context, g *group.Member, manifest *types.CheckpointManifest,
+	checkpointPath string, ipMap criu.IPMap,
+) (criu.KeepPlan, error) {
+	own, err := criu.ReadMemberSockets(checkpointPath, ipMap)
+	if err != nil {
+		return criu.KeepPlan{}, fmt.Errorf("list the image's TCP sockets: %w", err)
+	}
+	if !manifest.CRIUDump.CRIU.TcpEstablished {
+		// CRIU restores every TCP socket of such a capture closed, so the
+		// member has no connection to keep, and nsrestore disconnects them in
+		// the image, as for a Pod on its own.
+		own.Candidates = nil
+	}
+	value, err := json.Marshal(own)
+	if err != nil {
+		return criu.KeepPlan{}, err
+	}
+	if len(value) > maxConnectionsValue {
+		return criu.KeepPlan{}, fmt.Errorf("the member's %d connections to the IPs of the pod group's members and its "+
+			"%d listen ports take %d bytes to publish, over the limit of %d bytes", len(own.Candidates),
+			len(own.ListenPorts), len(value), maxConnectionsValue)
+	}
+	values, err := g.ExchangeConnections(ctx, value)
+	if err != nil {
+		return criu.KeepPlan{}, err
+	}
+	members := make([]criu.MemberSockets, len(values))
+	for rank, value := range values {
+		decoder := json.NewDecoder(bytes.NewReader(value))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&members[rank]); err != nil {
+			return criu.KeepPlan{}, fmt.Errorf("decode the connections of rank %d: %w", rank, err)
+		}
+	}
+	return keepPlan(g.Rank(), members, g.Admissions()), nil
+}
+
+// keepPlan returns the plan of the member at rank, from members, what every
+// member's image has of TCP sockets, and admissions, both by rank: see
+// planKeptConnections.
+func keepPlan(rank int, members []criu.MemberSockets, admissions []group.Admission) criu.KeepPlan {
+	var plan criu.KeepPlan
+	others := make(map[criu.TCPTuple]struct{})
+	for peer, sockets := range members {
+		if peer == rank {
+			continue
+		}
+		for _, candidate := range sockets.Candidates {
+			others[candidate] = struct{}{}
+		}
+		if admissions[peer].PodIP == admissions[rank].PodIP {
+			plan.AvoidPorts = append(plan.AvoidPorts, sockets.ListenPorts...)
+		}
+	}
+	for _, candidate := range members[rank].Candidates {
+		if _, kept := others[candidate.Reverse()]; kept {
+			plan.Connections = append(plan.Connections, candidate)
+		}
+	}
+	slices.Sort(plan.AvoidPorts)
+	plan.AvoidPorts = slices.Compact(plan.AvoidPorts)
+	return plan
+}
+
+// keepPlanFile returns a file that holds plan, encoded, for nsrestore to
+// inherit and read from its start. It is in memory, and gone with its last
+// descriptor.
+func keepPlanFile(plan criu.KeepPlan) (*os.File, error) {
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.MemfdCreate("keep-plan", unix.MFD_CLOEXEC)
+	if err != nil {
+		return nil, fmt.Errorf("create the file of the kept connections: %w", err)
+	}
+	file := os.NewFile(uintptr(fd), "keep-plan")
+	if _, err := file.WriteAt(encoded, 0); err != nil {
+		_ = file.Close()
+		return nil, fmt.Errorf("write the file of the kept connections: %w", err)
+	}
+	return file, nil
+}
+
+// ReadKeepPlan reads the plan that the agent passed nsrestore in file, and
+// closes it.
+func ReadKeepPlan(file *os.File) (criu.KeepPlan, error) {
+	defer file.Close()
+	var plan criu.KeepPlan
+	// From the file's start, wherever a reader before this one left it.
+	decoder := json.NewDecoder(io.NewSectionReader(file, 0, math.MaxInt64))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&plan); err != nil {
+		return criu.KeepPlan{}, fmt.Errorf("read the kept connections: %w", err)
+	}
+	return plan, nil
 }
 
 // install installs the hold on k's connections, if it has any, on the cgroup
@@ -192,9 +332,10 @@ func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, 
 // checkKeptConnections refuses, before g's attempt commits, a restore that
 // could not keep its connections to g's other members: one whose IP map moves
 // two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one of members that share an IP, as
-// checkMemberIPs tells, or one where a hold of no connection cannot be
-// installed on the placeholder's cgroup, at cgroupRoot, and lifted.
+// kept its established connections, one whose members do not share their IPs
+// as they did at capture, as checkSharedIPs tells, or one where a hold of no
+// connection cannot be installed on the placeholder's cgroup, at cgroupRoot,
+// and lifted.
 //
 // None of this depends on the restore Pod's network namespace: the map is of
 // Pod IPs, which for a Pod on the host network is its node's, and the hold is
@@ -202,7 +343,7 @@ func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, 
 func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP, cgroupRoot string) error {
 	keepsConnections := manifest.CRIUDump.CRIU.TcpEstablished
 	if keepsConnections {
-		if err := checkMemberIPs(g, manifest.PodGroup.Members); err != nil {
+		if err := checkSharedIPs(g, manifest.PodGroup.Members); err != nil {
 			return err
 		}
 	}
@@ -219,40 +360,38 @@ func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, t
 	return cgrouphold.Check(cgroupPath)
 }
 
-// checkMemberIPs refuses a pod group that keeps its TCP connections when two
-// of g's members have one IP now, as their admissions tell, or had one in
-// captured, the member table that a restore reads from its artifact, which a
-// capture does not have. A restore maps each member's IP at capture to its IP
-// now and keeps the connections between those IPs, so it tells the members
-// apart by their IPs alone. The Pods of members that use hostNetwork on one
-// node all have the node's IP.
-func checkMemberIPs(g *group.Member, captured []types.PodGroupManifestMember) error {
-	ids, ips := make([]string, len(captured)), make([]netip.Addr, len(captured))
+// checkSharedIPs refuses the restore of a pod group that keeps its TCP
+// connections unless the members that had one IP in captured, the member
+// table that the restore reads from its artifact, are the members that have
+// one IP now, as their admissions tell. Members with one IP are hostNetwork
+// Pods on one node, which have the node's IP.
+//
+// The restore moves each IP of the capture to one IP, and both addresses of
+// every kept connection with it. Members that shared a node have connections
+// to the one IP they had, which cannot move to two, so they must come back on
+// one node. Members that did not share a node must not come back on one: two
+// connections that differed only in their members' IPs would then be one.
+//
+// Every member reads the same admissions and the same table, so every member
+// finds the same pair.
+func checkSharedIPs(g *group.Member, captured []types.PodGroupManifestMember) error {
+	ids, admissions := g.MemberIDs(), g.Admissions()
 	for rank, member := range captured {
-		ids[rank], ips[rank] = member.ID, member.PodIP
-	}
-	if err := distinctIPs(ids, ips, "in the checkpoint"); err != nil {
-		return err
-	}
-	admissions := g.Admissions()
-	ips = make([]netip.Addr, len(admissions))
-	for rank, admission := range admissions {
-		ips[rank] = admission.PodIP
-	}
-	return distinctIPs(g.MemberIDs(), ips, "now")
-}
-
-// distinctIPs refuses members, whose IDs and IPs are ids and ips, by rank,
-// when two of them have one IP. when says of which time the IPs are.
-func distinctIPs(ids []string, ips []netip.Addr, when string) error {
-	ranks := make(map[netip.Addr]int, len(ips))
-	for rank, ip := range ips {
-		if other, shared := ranks[ip]; shared {
-			return fmt.Errorf("members %s and %s both have the IP %s %s, and the restore of a pod group that keeps "+
-				"its TCP connections tells the members apart by their IPs: hostNetwork Pods on one node share the "+
-				"node's IP, so such a group can have only one hostNetwork member on a node", ids[other], ids[rank], ip, when)
+		for other := range rank {
+			was, is := captured[other].PodIP, admissions[other].PodIP
+			switch shared, shares := member.PodIP == was, admissions[rank].PodIP == is; {
+			case shared && !shares:
+				return fmt.Errorf("members %s and %s had one IP at capture, %s, as hostNetwork Pods on one node do, "+
+					"and have the IPs %s and %s now: members that shared a node at capture must restore onto one "+
+					"node, since the restore of a pod group that keeps its TCP connections moves an IP to one IP",
+					ids[other], ids[rank], was, is, admissions[rank].PodIP)
+			case shares && !shared:
+				return fmt.Errorf("members %s and %s both have the IP %s now, as hostNetwork Pods on one node do, "+
+					"and had the IPs %s and %s at capture: only members that shared a node at capture can restore "+
+					"onto one node, since the restore of a pod group that keeps its TCP connections moves each IP "+
+					"to an IP of its own", ids[other], ids[rank], is, was, member.PodIP)
+			}
 		}
-		ranks[ip] = rank
 	}
 	return nil
 }
@@ -300,12 +439,14 @@ func peerSyncSocket() (agent, nsrestore *os.File, err error) {
 	return os.NewFile(uintptr(fds[0]), "peer-sync-agent"), os.NewFile(uintptr(fds[1]), "peer-sync-nsrestore"), nil
 }
 
-// inherit passes nsrestore the peer IPs, its end of the peer sync socket, and
-// the hold's links.
+// inherit passes nsrestore the peer IPs, its end of the peer sync socket, the
+// plan of the connections it keeps, and the hold's links.
 func (k *keptConnections) inherit(cmd *exec.Cmd) {
 	cmd.Args = append(cmd.Args, "--peer-ips", k.peers.String(),
 		"--peer-sync-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
 	cmd.ExtraFiles = append(cmd.ExtraFiles, k.nsrestore)
+	cmd.Args = append(cmd.Args, "--keep-plan-fd", strconv.Itoa(firstExtraFileDescriptor+len(cmd.ExtraFiles)))
+	cmd.ExtraFiles = append(cmd.ExtraFiles, k.plan)
 	if k.hold == nil {
 		return
 	}
@@ -390,12 +531,13 @@ func (k *keptConnections) lift() error {
 }
 
 // close lifts the hold, unless serve has, and closes both ends of the peer
-// sync socket. The hold is still there when the restore failed before every
-// member restored its sockets, or when serve's lift failed.
+// sync socket and the plan. The hold is still there when the restore failed
+// before every member restored its sockets, or when serve's lift failed.
 func (k *keptConnections) close() {
 	if err := k.lift(); err != nil {
 		k.log.Error(err, "Failed to lift the hold", "attempt", k.attempt)
 	}
+	_ = k.plan.Close()
 	_ = k.nsrestore.Close()
 	_ = k.agent.Close()
 }
