@@ -74,10 +74,9 @@ A PVC `SnapshotStore` can name the snapshot volume or a claim listed in
 listed claim at `/checkpoints/.claims/<claimName>`.
 
 With `operator.bindNewContents` on, a store on a listed claim can become `Ready`
-after its checks pass, for example when the store directory is writable and no
-other store has the same location; with it off, the operator checks only the
-default store. Turn it on after the
-agent rollout finishes; see
+after its checks pass. For example, the store directory must be writable, and
+no other store can have the same location. With it off, the operator checks
+only the default store. Turn it on after the agent rollout finishes; see
 [Enable Artifact Addressing](#enable-artifact-addressing). New snapshots still
 bind only through the store at the location of the `storage.*` values; see
 [Default Store](#default-store).
@@ -95,13 +94,12 @@ The list is the whole set, so an upgrade repeats the claims it keeps. Keep the
 other values of the release too, for example `storage.pvc.create` and
 `storage.pvc.name`: add `--reset-then-reuse-values` to the command, or pass them
 again. Without that, Helm resets them to the chart defaults and the agents mount
-the default claim. See [Upgrade](upgrade.md). The chart
-fails the render when a listed claim does not exist or is not bound.
-`helm template` and a client-side dry run cannot read the cluster, so they skip
-that check. When `storage.type` is `pvc`, the chart also refuses
-`storage.pvc.name` in the list, because that claim is already mounted. With
-listed claims,
-`storage.pvc.basePath` must stay `/checkpoints`.
+the default claim. See [Upgrade](upgrade.md). The chart fails the render when a
+listed claim does not exist or is not bound. `helm template` and a client-side
+dry run cannot read the cluster, so they skip that check. When `storage.type`
+is `pvc`, the chart also refuses `storage.pvc.name` in the list, because that
+claim is already mounted. With listed claims, `storage.pvc.basePath` must stay
+`/checkpoints`.
 
 ### Retention
 
@@ -891,9 +889,9 @@ spec:
       key: credentials
 ```
 
-With `operator.bindNewContents` on, the operator checks each store. It writes, reads, lists and deletes a test
-object, then sets the `Ready` condition. A store that is not `Ready` takes no new
-snapshots. The reason says why:
+With `operator.bindNewContents` on, the operator checks each store. It writes,
+reads, lists and deletes a test object, then sets the `Ready` condition. A store
+that is not `Ready` takes no new snapshots. The reason says why:
 
 | Reason | Cause |
 | --- | --- |
@@ -910,18 +908,14 @@ state of each store: `snapshot_store_ready{store}` is 1 when the store is
 `Ready`, and `snapshot_store_bound_contents{store}` counts the content bound to
 it.
 
-An agent reads the Secret and the CA bundle of a store when it prepares an
-operation, and sends them to PageBroker in the request. The operator reads them
-too, for cleanup. The chart does not mount the Secret in any container. The
-operator keeps the agent's Role limited to the Secrets and ConfigMaps that stores
-name. Every agent can read the credentials of every store.
-
-`storage.s3.caBundleConfigMapRef` sets the CA bundle that PageBroker starts with.
-It applies when the default store is a PVC too. A store whose CA bundle differs
-from it is `RestoreSettingsMismatch`. Each S3 store sets its own addressing mode
-in `spec.s3.addressing`, and a store that omits it uses `virtual`. The operator
-copies `storage.s3.addressing` to the default store only. Two S3 stores can
-differ in endpoint, region, addressing mode and credentials.
+The operator limits the Role of the agent to the Secrets and ConfigMaps that
+stores name, and every agent can read each of them. The chart does not mount
+the Secret of a store in a container. Each S3 store sets its own addressing
+mode in `spec.s3.addressing`, and a store that omits it uses `virtual`. Two S3
+stores can differ in endpoint, region, addressing mode and credentials. The CA
+bundle of each S3 store must equal the bundle of
+`storage.s3.caBundleConfigMapRef`; see
+[Optional S3 Settings](#optional-s3-settings).
 
 ### Keep Snapshots with Retain
 
@@ -935,40 +929,27 @@ cannot change after that. A new value applies to content bound later.
   `artifacts/<content UID>/.retained` in the store and emits the event
   `SnapshotsRetained`
 
-A deletion checks both the policy of the content and the file `.retained`. It
-keeps the data when the content has `Retain`, and it writes `.retained` then.
-It also keeps any directory that has the file, whatever the policy. The sweep
-keeps a directory that has the file. To keep a snapshot that was bound before
-the upgrade, create the file yourself, and do not remove it before the content
-is deleted.
+The operator also keeps every directory that has a `.retained` file, whatever
+the policy. To keep a snapshot that was bound before the upgrade, create the
+file yourself, and do not remove it before the content is deleted.
 
-Every directory that a cluster writes has a file `.origin` with the ID of the
-cluster, which is the UID of its `kube-system` namespace. The operator writes it
-when it binds a content, and PageBroker writes it before the first object of a
-publication when the file is missing. A sweep removes only a directory that no
-content uses, that has no `.retained`, and whose `.origin` names its own
-cluster. A deletion skips a directory that names another cluster and emits the
-event `OtherClusterSnapshotsSkipped`. The sweep never removes a directory
-without `.origin`. The operator writes `.origin` for content that was bound
-before the upgrade, so the sweep removes that data after its content is deleted,
-unless `.retained` exists. A directory that no content used at the upgrade never
-gets `.origin` and needs a manual cleanup.
-
-A deletion removes only the artifacts that the content records. A sweep removes
-the rest of the directory, `.origin` included. A content that records no
-artifact, such as content from a release before `SnapshotStore`, therefore keeps
-its data until a sweep removes it. Sweeps run every
+With `Delete`, a deletion removes the artifacts that the content records, and a
+later sweep removes the rest of the directory. Sweeps run every
 `operator.artifactCleanup.scanInterval`, 10 minutes by default. A sweep removes
 at most `operator.artifactCleanup.batchSize` directories per store, 10 by
-default, so the removal can take several sweeps.
+default, so the removal can take several sweeps. A directory that no content
+used at the upgrade is never swept and needs a manual cleanup. When data stays
+after a deletion, see
+[The Data of a Deleted Snapshot Stays in the Store](../troubleshooting/checkpoints.md#the-data-of-a-deleted-snapshot-stays-in-the-store).
 
 ### Share a Store Between Clusters
 
-Several clusters can use one location. Each cluster deletes and sweeps only the
-directories that name it in `.origin`. The credentials of each cluster can still
-read and delete the snapshots of the others, so share a store only between
-clusters that trust each other. The directories of a cluster that you destroyed
-stay until you remove them.
+Several clusters can use one location. Every snapshot directory has a file
+`.origin` with the ID of the cluster that wrote it. Each cluster deletes and
+sweeps only its own directories. The credentials of each cluster can still read
+and delete the snapshots of the others, so share a store only between clusters
+that trust each other. The directories of a cluster that you destroyed stay
+until you remove them.
 
 A store can lie inside another store, for example `team-a` and `team-a/prod`.
 Each store keeps its snapshots in its own `artifacts` directory. The operator
@@ -989,13 +970,12 @@ rules, the stores fail after the upgrade. Create them yourself:
   and ConfigMaps.
 - **Agent, cluster-wide:** `get`, `list` and `watch` on `snapshotstores`, and
   `get` on the namespace `kube-system`.
-- **Agent, in the Snapshot namespace:** a Role named
-  `<release>-agent-snapshot-stores`, bound to the service account of the agent.
-  With `rbac.create: false` the chart does not pass the name of this Role to the
-  operator, so the operator does not change it. Add a rule with `get` on each
-  Secret and ConfigMap that a store names, with `resourceNames`, and change the
-  rules when the stores change. Without a rule, the agent gets `Forbidden`, and
-  a checkpoint or restore fails with `StoreUnavailable`.
+- **Agent, in the Snapshot namespace:** a Role bound to the service account of
+  the agent. With `rbac.create: false` the operator does not change this Role.
+  Add a rule with `get` on each Secret and ConfigMap that a store names, with
+  `resourceNames`, and change the rules when the stores change. Without a rule,
+  the agent gets `Forbidden`, and a checkpoint or restore fails with
+  `StoreUnavailable`.
 
 ### One Installation per Cluster
 

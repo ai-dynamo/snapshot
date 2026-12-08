@@ -105,7 +105,7 @@ change to each other.
 | `s3.bucket` | string | with `s3` | — | The bucket. Immutable. |
 | `s3.prefix` | string | no | none | The key prefix. Immutable. |
 | `s3.credentialsSecretRef` | {name, key} | no | workload identity | A Secret in the Snapshot namespace that holds a shared-credentials file. `key` defaults to `credentials`. |
-| `s3.addressing` | string | no | `virtual` | `path` or `virtual`. A restore from the store fails unless it matches `storage.s3.addressing`, the mode that PageBroker uses. |
+| `s3.addressing` | string | no | `virtual` | `path` or `virtual`. Each store uses its own mode. |
 | `s3.allowHTTP` | bool | no | `false` | Required for an `http://` endpoint. |
 | `s3.caBundleConfigMapRef` | {name, key} | no | system roots | A ConfigMap in the Snapshot namespace that holds a PEM bundle. `key` defaults to `ca.crt`. It must equal the CA bundle of PageBroker. |
 | `allowedNamespaces` | {from, names} | no | every namespace | `from: List` admits only the namespaces in `names`. |

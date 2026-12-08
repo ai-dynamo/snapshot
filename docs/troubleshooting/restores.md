@@ -50,6 +50,10 @@ section. The message names the cause:
 | `claim "<claim>" is not mounted by the agent on this node` | The store is on a claim that is not in `storage.pvc.claimNames` | Add the claim to `storage.pvc.claimNames` and wait for the agent rollout |
 | `claim "<claim>" is not mounted at <path> on this node` | The store is on the snapshot volume or on a listed claim, and the agent pod on this node has no mount at that path | Check the volumes and mounts of the agent pod on the node, and restart the pod when the volume of the claim is missing |
 | `SnapshotStore "<name>" has no store ID` | The operator has not checked the store | Wait until the store has a `status.storeID` |
+| `the agent may not read Secret "<name>"`, `the agent may not read ConfigMap "<name>"` | The Role of the agent has no rule for an object that the S3 store names | Check that the operator runs: it adds the rule. With `rbac.create: false`, add the rule yourself; see [Install with `rbac.create: false`](../operate/configure-storage.md#install-with-rbaccreate-false) |
+| `Secret "<name>" does not exist`, `ConfigMap "<name>" does not exist` | The S3 store names an object that is not in the Snapshot namespace | Create the object in the Snapshot namespace, or correct the name in the `SnapshotStore` |
+| `Secret "<name>" has no value under key "<key>"`, `ConfigMap "<name>" has no value under key "<key>"` | The object has no such key, or the value is empty | Add the key to the object, or set `key` in `credentialsSecretRef` or `caBundleConfigMapRef` of the store |
+| `the credentials and the CA bundle of the store are <n> bytes, and the limit is <m> bytes` | The Secret value and the CA bundle of the S3 store are too large together | Remove the certificates that the endpoint does not need from the CA bundle |
 
 ```bash
 kubectl get snapshotstore

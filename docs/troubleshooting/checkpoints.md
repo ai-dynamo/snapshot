@@ -159,10 +159,11 @@ the store. Three Events on the content say why:
 A content that records no artifact does not wait for a store that no
 `SnapshotStore` serves. A store that exists but cannot be used, for example
 because its claim is not mounted, still blocks the deletion. A sweep removes
-the directory of such a content. Sweeps run every `operator.artifactCleanup.scanInterval`, which is
-10 minutes by default, and each sweep removes a limited number of directories.
-The removal needs an accessible store, a `.origin` file that names this
-cluster, and no `.retained` file, so it can take several sweeps. See
+the directory of such a content. Sweeps run every
+`operator.artifactCleanup.scanInterval`, which is 10 minutes by default, and
+each sweep removes a limited number of directories. The removal needs an
+accessible store, a `.origin` file that names this cluster, and no `.retained`
+file, so it can take several sweeps. See
 [Keep Snapshots with Retain](../operate/configure-storage.md#keep-snapshots-with-retain).
 
 ## After a Failed Checkpoint, Is the Workload Still Running?
