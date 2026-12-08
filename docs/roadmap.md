@@ -118,12 +118,6 @@ The following items are under way.
 
 These items are planned. Scope and order may shift as Q4 work lands.
 
-- **Automatic checkpoint and restore with Grove.** Turn on Snapshot in a Grove
-  workload. Grove checkpoints the first replica once and restores new replicas
-  from it as the workload scales. Grove manages the Pods, and Snapshot does the
-  checkpoint and restore
-  ([ai-dynamo/grove#1020](https://github.com/ai-dynamo/grove/issues/1020),
-  design proposal [ai-dynamo/grove#1021](https://github.com/ai-dynamo/grove/pull/1021)).
 - **Coordinated multi-Pod checkpoint and restore (beta).** Harden it using
   feedback from the alpha
   ([#984](https://github.com/ai-dynamo/snapshot/issues/984)).
@@ -152,10 +146,6 @@ These items are planned. Scope and order may shift as Q4 work lands.
   see durations and failures
   ([#665](https://github.com/ai-dynamo/snapshot/issues/665),
   [#879](https://github.com/ai-dynamo/snapshot/issues/879)).
-- **PyTorch training workers.** A training worker restores from a snapshot
-  taken after initialization and graph capture, then loads the latest weights,
-  so new and restarted workers join a job faster
-  ([#1314](https://github.com/ai-dynamo/snapshot/issues/1314)).
 - **Multi-node on more networks.** Multi-node restore on InfiniBand and RoCE
   networks, in addition to NVLink. It builds on coordinated multi-Pod checkpoint
   and restore ([#324](https://github.com/ai-dynamo/snapshot/issues/324)).
@@ -170,6 +160,16 @@ These items are planned. Scope and order may shift as Q4 work lands.
   [#840](https://github.com/ai-dynamo/snapshot/issues/840),
   [#624](https://github.com/ai-dynamo/snapshot/issues/624); some are good first
   issues).
+- **Automatic checkpoint and restore with Grove.** Turn on Snapshot in a Grove
+  workload. Grove checkpoints the first replica once and restores new replicas
+  from it as the workload scales. Grove manages the Pods, and Snapshot does the
+  checkpoint and restore
+  ([ai-dynamo/grove#1020](https://github.com/ai-dynamo/grove/issues/1020),
+  design proposal [ai-dynamo/grove#1021](https://github.com/ai-dynamo/grove/pull/1021)).
+- **PyTorch training workers.** A training worker restores from a snapshot
+  taken after initialization and graph capture, then loads the latest weights,
+  so new and restarted workers join a job faster
+  ([#1314](https://github.com/ai-dynamo/snapshot/issues/1314)).
 - **Agent Sandbox.** Suspend an
   [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) and resume
   it later from a snapshot, or start new sandboxes from a prepared one, on the
