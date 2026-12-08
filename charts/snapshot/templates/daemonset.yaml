@@ -69,6 +69,9 @@ spec:
       # them to reach an S3 store that runs in the cluster. Other names still
       # resolve: cluster DNS forwards them.
       dnsPolicy: ClusterFirstWithHostNet
+      # The agent waits for the checkpoints and restores in flight before it
+      # stops.
+      terminationGracePeriodSeconds: {{ .Values.daemonset.terminationGracePeriodSeconds }}
       # Labels the agent's volumes s0 rather than with this Pod's own MCS
       # categories. CRIU hands its log on them to the process it checkpoints,
       # and SELinux lets that process write it only at s0.
@@ -139,6 +142,12 @@ spec:
                   fieldPath: spec.nodeName
             - name: SNAPSHOT_LOG_LEVEL
               value: {{ .Values.daemonset.snapshotLogLevel | quote }}
+            # How long the agent waits for the checkpoints and restores in
+            # flight when it is told to stop. Ends before the grace period
+            # does, so the agent can clean up what it cancels before kubelet
+            # kills it.
+            - name: SNAPSHOT_DRAIN_TIMEOUT
+              value: {{ printf "%ds" (max 0 (sub (int .Values.daemonset.terminationGracePeriodSeconds) 60)) | quote }}
             {{- with .Values.daemonset.nriHostNamespace }}
             - name: SNAPSHOT_NRI_HOST_NAMESPACE
               value: {{ . | quote }}

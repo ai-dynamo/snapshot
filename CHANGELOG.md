@@ -207,6 +207,13 @@ commit-level history for each release is on its
   namespace rather than the restore container's (#593), so lookups by PID,
   such as UCX shared-memory endpoints (#802), work after a restore. Only
   checkpoints taken after the upgrade get it; take older ones again.
+- A node agent that is told to stop, as in an upgrade, starts no new
+  checkpoint or restore and waits for the ones in flight on its node. Before,
+  it exited at once, and stopping in the middle of a CRIU dump could leave the
+  workload damaged. The new chart value `daemonset.terminationGracePeriodSeconds`
+  (default 1800) bounds the wait, so an agent Pod can stay `Terminating` for up
+  to 30 minutes. See
+  [Upgrade Snapshot](docs/operate/upgrade.md#upgrade-snapshot).
 
 ### Fixed
 

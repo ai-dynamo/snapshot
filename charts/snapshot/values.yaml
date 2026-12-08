@@ -240,6 +240,14 @@ daemonset:
   # Agent and nsrestore log level (trace, debug, info, warn, error)
   snapshotLogLevel: info
 
+  # How long kubelet waits for the agent Pod to stop before it kills it. An
+  # agent that is told to stop starts no new checkpoint or restore, and waits
+  # for the ones in flight on its node: stopping in the middle of a CRIU dump
+  # leaves the workload damaged. Set this above your longest checkpoint and
+  # restore. The agent cancels what is still in flight 60 seconds before the
+  # period ends.
+  terminationGracePeriodSeconds: 1800
+
   # Limits the restore proxy to Pods in this host namespace on the node, and
   # leaves other restore Pods alone. Set it when other clusters share the
   # nodes, such as vCluster tenants: in a vCluster, set it to the vCluster's

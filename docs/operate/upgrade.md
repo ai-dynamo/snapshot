@@ -38,7 +38,12 @@ For the defaults a new chart version can change, see
 
 During the upgrade:
 
-- The node agent restarts on each GPU node.
+- The node agent restarts on each GPU node. An agent that is told to stop
+  starts no new checkpoint or restore, and waits for the ones in flight on its
+  node before it exits. Its Pod can stay `Terminating` for up to
+  `daemonset.terminationGracePeriodSeconds`, 30 minutes by default, so the
+  rollout takes longer while checkpoints or restores run. A checkpoint or
+  restore that is still in flight when the period ends is cancelled.
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
 - Snapshots taken with an older version still restore. If one cannot, the

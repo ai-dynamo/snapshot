@@ -1,0 +1,42 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: agent drain
+templates:
+  - templates/daemonset.yaml
+tests:
+  # The agent must stop on its own before kubelet kills it, so its drain
+  # timeout ends before the grace period does.
+  - it: gives the agent a grace period and a drain timeout that ends before it
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 1800
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SNAPSHOT_DRAIN_TIMEOUT
+            value: 1740s
+
+  - it: derives the drain timeout from the grace period
+    set:
+      daemonset.terminationGracePeriodSeconds: 600
+    asserts:
+      - equal:
+          path: spec.template.spec.terminationGracePeriodSeconds
+          value: 600
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SNAPSHOT_DRAIN_TIMEOUT
+            value: 540s
+
+  - it: does not drain when the grace period leaves no time to clean up
+    set:
+      daemonset.terminationGracePeriodSeconds: 30
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: SNAPSHOT_DRAIN_TIMEOUT
+            value: 0s
