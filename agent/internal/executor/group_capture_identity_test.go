@@ -195,18 +195,22 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 		exitPhase  string
 		threadOnly bool
 		wantStep   Step
+		recorded   bool
+		captured   bool
 	}{
-		{name: "process present in dump"},
-		{name: "process exits during admission", exitPhase: group.Admitted, wantStep: StepInspectSource},
-		{name: "process exits during net-freeze", exitPhase: group.NetFreeze, wantStep: StepInspectSource},
-		{name: "only a thread has the required ID in the dump", threadOnly: true, wantStep: StepDumpCRIU},
+		{name: "process present in dump", recorded: true, captured: true},
+		{name: "process exits during the admission exchange", exitPhase: "admission", wantStep: StepAdmitGroup},
+		{name: "process exits during the admitted barrier", exitPhase: group.Admitted, wantStep: StepInspectSource},
+		{name: "process exits while recording Started", exitPhase: "record", wantStep: StepInspectSource, recorded: true},
+		{name: "process exits during net-freeze", exitPhase: group.NetFreeze, wantStep: StepInspectSource, recorded: true, captured: true},
+		{name: "only a thread has the required ID in the dump", threadOnly: true, wantStep: StepDumpCRIU, recorded: true, captured: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := groupTestContext(t)
 			child, reap := startCaptureChild(t)
 
 			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
-				if tc.exitPhase != "" {
+				if tc.exitPhase != "" && tc.exitPhase != "record" {
 					return changeDuringGroupWait(s, tc.exitPhase, reap)
 				}
 				return s
@@ -247,9 +251,20 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
 			}
-			req := CheckpointRequest{ContentUID: "content", ContainerName: "main", ContainerID: "source", PodIP: "10.0.0.1", Group: member}
+			recorded := false
+			req := CheckpointRequest{
+				ContentUID: "content", ContainerName: "main", ContainerID: "source", PodIP: "10.0.0.1", Group: member,
+				RecordMemberStarted: func(context.Context) error {
+					recorded = true
+					if tc.exitPhase == "record" {
+						reap()
+					}
+					return nil
+				},
+			}
 			_, err := checkpoint(ctx, rt, logr.Discard(), req, cfg, inspect)
-			assert.Equal(t, tc.exitPhase != group.Admitted, captured)
+			assert.Equal(t, tc.recorded, recorded)
+			assert.Equal(t, tc.captured, captured)
 			assert.Equal(t, tc.exitPhase == "", dumped)
 			if tc.wantStep == "" {
 				require.NoError(t, err)
@@ -265,7 +280,13 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 				require.ErrorContains(t, err, "no longer belongs to the source process tree")
 			}
 			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
-			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			outcome := <-peerEnded
+			reason := session.ReasonMemberFailed
+			if tc.wantStep == StepAdmitGroup {
+				reason = session.ReasonRefused
+			}
+			assert.Equal(t, tc.wantStep != StepAdmitGroup, outcome.committed)
+			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: reason})
 		})
 	}
 }

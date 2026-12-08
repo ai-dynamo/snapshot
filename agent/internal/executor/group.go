@@ -152,14 +152,3 @@ func failGroup(ctx context.Context, log logr.Logger, g *group.Member) {
 		log.Error(err, "Failed to fail the pod group's attempt", "attempt", g.Attempt())
 	}
 }
-
-// recordMemberStarted calls record, the caller's record that the member
-// started, once the attempt has committed. This member has changed nothing
-// yet, so a record that cannot be written leaves it as Snapshot found it, and
-// fails the attempt for the members that already started.
-func recordMemberStarted(ctx context.Context, record func(context.Context) error) error {
-	if record == nil {
-		return nil
-	}
-	return record(ctx)
-}

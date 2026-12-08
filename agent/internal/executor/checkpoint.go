@@ -304,23 +304,31 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		// Every step above only read the source or wrote to the capture's own
 		// staging, so a refusal leaves the source as Snapshot found it.
 		admitStart := time.Now()
-		checkSource := func() error { return checkPinnedContainer(ctx, rt, req.ContainerID, state.PID) }
-		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, checkSource); err != nil {
-			return nil, failStep(StepAdmitGroup, err)
-		}
-		admitDuration = time.Since(admitStart)
-		if err := recordMemberStarted(ctx, req.RecordMemberStarted); err != nil {
-			return nil, failStep(StepRecordGroupStart, err)
-		}
-		// The dump writes the manifest again, now with the group's section.
-		data.PodGroup = groupManifest(req.Group)
-
 		checkProcesses := func() error {
-			if err := checkSource(); err != nil {
+			if err := checkPinnedContainer(ctx, rt, req.ContainerID, state.PID); err != nil {
 				return err
 			}
 			return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
 		}
+		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, checkProcesses); err != nil {
+			return nil, failStep(StepAdmitGroup, err)
+		}
+		admitDuration = time.Since(admitStart)
+		if err := checkProcesses(); err != nil {
+			return nil, failStep(StepInspectSource, err)
+		}
+		if req.RecordMemberStarted != nil {
+			if err := req.RecordMemberStarted(ctx); err != nil {
+				return nil, failStep(StepRecordGroupStart, err)
+			}
+			// The source can change while the status write is in flight.
+			if err := checkProcesses(); err != nil {
+				return nil, failStep(StepInspectSource, err)
+			}
+		}
+		// The dump writes the manifest again, now with the group's section.
+		data.PodGroup = groupManifest(req.Group)
+
 		beforeGroupDump = func() error {
 			if err := req.Group.Barrier(ctx, group.NetFreeze); err != nil {
 				return failStep(StepGroupBarrier, err)
@@ -334,10 +342,6 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 				return failStep(StepGroupBarrier, fmt.Errorf("the capture ended before its dump started: %w", ctx.Err()))
 			}
 			return nil
-		}
-
-		if err := checkProcesses(); err != nil {
-			return nil, failStep(StepInspectSource, err)
 		}
 	}
 
