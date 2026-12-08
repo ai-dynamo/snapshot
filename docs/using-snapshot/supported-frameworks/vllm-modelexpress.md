@@ -25,10 +25,10 @@ Without RDMA, ModelExpress cannot copy the weights between replicas. See
 [Check the RDMA Resource](#check-the-rdma-resource).
 
 > [!NOTE]
-> This example is validated on Snapshot v0.3.0, ModelExpress 0.8.0, and the vLLM
-> nightly image of commit `94e09ea`. vLLM 0.34.0 and older releases do not have
-> the model loader hooks that the example uses. The hooks are expected in vLLM
-> 0.35.0.
+> This example uses Snapshot v0.3.0, ModelExpress 0.8.0, and
+> [vLLM 0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0).
+> It needs vLLM 0.35.0 or later: older releases do not have the model loader
+> hooks that the example uses.
 
 ## How the Example Works
 
@@ -39,7 +39,7 @@ the files in `vllm/`.
 
 | File | Change |
 |------|--------|
-| `Dockerfile` | Adds the ModelExpress client to a vLLM nightly image. |
+| `Dockerfile` | Adds the ModelExpress client to the vLLM 0.35.0 image. |
 | `app.py` | Before the checkpoint, calls `sleep(level=2)`. After the restore, reloads the weights. See the next two sections. |
 | The manifests in `capture/` | Set `load_format` to `modelexpress`, and set `MX_SERVER_ADDRESS` and `UCX_TLS`. |
 | `restore/1-gpu.yaml`, `restore/8-gpu.yaml` | Request the RDMA devices. |
@@ -59,7 +59,7 @@ continues as in the vLLM recipe and writes `vllm-restore-ready`.
 
 ### Image and Settings
 
-The manifests run an image that you build from the `Dockerfile`: a vLLM nightly
+The manifests run an image that you build from the `Dockerfile`: the vLLM 0.35.0
 image with the ModelExpress client. Two environment variables configure the
 client:
 
