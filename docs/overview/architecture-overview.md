@@ -26,6 +26,7 @@ the restore proxy, which Snapshot injects.
 | **CRD installer** | Init container of the operator | Applies the bundled CRDs on every rollout (`crdUpgrade.enabled`). |
 | **Node agent** | DaemonSet, privileged, GPU nodes | The node-local control loop. Watches this node's work orders and restore pods, and executes CRIU and CUDA checkpoint/restore against containers on the node. |
 | **PageBroker** | Container in the agent pod, privileged | Owns the movement of snapshot data between the node and the snapshot store, including the GPU engine that reads and writes GPU payloads. |
+| **Pod group coordinator** | DaemonSet on the Pod network with `podGroups.enabled` (alpha) | Holds the coordination sessions of the pod groups whose rank-0 member runs on its node, for the agents of every member. |
 | **Restore proxy** | PID 1 of each restore destination container | Injected by the agent's NRI plugin at container creation. Waits for the restore, then follows the restored process and exits with its status. |
 | **`nsrestore`** | Short-lived helper, exec'd by the agent | Performs the restore from *inside* the destination container's namespaces. |
 | **`snapshotctl`** | CLI | Lower-level checkpoint and restore from a pod manifest, without the CRDs. See [CLI](../reference/cli.md). |
@@ -297,6 +298,29 @@ its own output. Checkpointed containers need a seccomp profile
 blocking `io_uring`, which CRIU cannot checkpoint, and the chart ships one.
 A snapshot contains the workload's complete memory, so protect the store
 accordingly. See [Allow the Privileged Node Agent](../get-started/installation.md#allow-the-privileged-node-agent).
+
+The pod group coordinator listens on its Pod's IP, at `coordinator.port` for
+agents and port 4225 for probes.
+
+- Agents connect over TLS. With pod groups enabled and no external TLS settings,
+  the operator issues the serving certificate under a private CA. You can bring
+  your own serving Secret and
+  trust bundle instead, for example from cert-manager and trust-manager. See
+  [Pod Groups](../reference/helm-values.md#pod-groups).
+- The coordinator admits an agent by its Pod-bound ServiceAccount token.
+  For a held session, it checks that the member runs on the agent's node.
+  An agent reconnecting to a missing session gets read-only access to learn
+  that the session is gone.
+- Every coordinator of a release serves the same certificate. It proves that a
+  peer is one of this release's coordinators, not which node it runs on.
+
+The coordinator runs as non-root with no capabilities and a read-only root
+filesystem. It uses the Pod network and its own process and IPC namespaces.
+Its ServiceAccount can read the three pod group kinds and create TokenReviews.
+
+The operator replaces its CA when it is missing, invalid, or expired.
+Group attempts can fail while the new certificate and trust bundle propagate. See
+[Built-in Coordinator TLS](../get-started/installation.md#built-in-coordinator-tls).
 
 ## Multi-GPU
 

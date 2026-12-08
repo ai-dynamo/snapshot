@@ -16,6 +16,10 @@ Review the [Prerequisites](prerequisites.md) before installing.
 - The snapshot volume claim, `snapshot-pvc`, or the wiring to an existing claim.
 - Cluster-scoped RBAC for the agent and the operator.
 - The seccomp profile that CRIU needs.
+- With `podGroups.enabled` (alpha), the coordinator DaemonSet and its
+  ServiceAccount. With `rbac.create`, the chart creates its ClusterRole and
+  ClusterRoleBinding. The operator issues the TLS certificate by default.
+  See [Pod Groups](../reference/helm-values.md#pod-groups).
 
 ## Allow the Privileged Node Agent
 
@@ -70,12 +74,21 @@ other options.
 See [PageBroker Staging](../operate/configure-storage.md#pagebroker-staging) for how to
 size it.
 
+### Coordinator Resources
+
+With `podGroups.enabled`, each coordinator Pod requests 100m CPU and 128Mi of
+memory by default. Its limits are 1 CPU and 2Gi of memory. See
+[Pod Groups](../reference/helm-values.md#pod-groups).
+
 ## Built-in Coordinator TLS
 
 The operator issues the coordinator's TLS certificate only when it runs with
 all five coordinator TLS flags: `--coordinator-tls-namespace`,
 `--coordinator-ca-secret`, `--coordinator-tls-secret`, `--coordinator-ca-bundle`
 and `--coordinator-server-name`.
+With `podGroups.enabled`, the chart sets these flags unless you bring your
+own certificate with `coordinator.tls`. Pod groups are off by default, so a
+default installation issues no coordinator certificate.
 
 The issuer identifies its resources with both
 `app.kubernetes.io/managed-by: snapshot-operator` and
@@ -103,8 +116,9 @@ container runtime and its security rules. Set these values when you install:
 
 - `runtime.type=crio`. OpenShift uses CRI-O as its container runtime.
 - `openshift.enabled=true`. This creates the SCC-use RBAC and the required-SCC
-  pod annotations for both components. The agent uses the `privileged` SCC, and
-  the operator uses `anyuid`.
+  Pod annotations for the agent and operator. The agent uses the `privileged`
+  SCC, and the operator uses `anyuid`. With pod groups enabled, the coordinator
+  uses `restricted-v2` and gets its user ID from the namespace's range.
 
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
@@ -248,6 +262,12 @@ The operator and the `snapshot-agent` DaemonSet become ready once the node agent
 and its PageBroker sidecar are running on each GPU node. Each agent pod reports
 `2/2` containers ready. The snapshot volume claim reports `Bound`.
 
+With `podGroups.enabled`, check the coordinator DaemonSet separately:
+
+```bash
+kubectl rollout status daemonset/snapshot-coordinator --namespace snapshot
+```
+
 ## Uninstall
 
 ```bash
@@ -270,7 +290,9 @@ certificates leaves these resources, including the CA's private key.
 Once the operator is uninstalled, or runs without its coordinator TLS flags,
 delete the three resources by name. Use the namespace from
 `--coordinator-tls-namespace` and the names from `--coordinator-ca-secret`,
-`--coordinator-tls-secret`, and `--coordinator-ca-bundle`:
+`--coordinator-tls-secret`, and `--coordinator-ca-bundle`. With the chart, they
+are in the release namespace, named as [Pod
+Groups](../reference/helm-values.md#pod-groups) lists.
 
 ```bash
 kubectl delete --namespace <tls-namespace> \
