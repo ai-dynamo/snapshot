@@ -221,6 +221,12 @@ func (m *Member) Barrier(ctx context.Context, name string) error {
 // clock, which may run behind this member's, so a reason of the member's own
 // would replace the deadline's only because of how the clocks differ.
 func (m *Member) Fail(ctx context.Context) error {
+	return errors.Join(m.failAttempt(ctx), m.session.Close())
+}
+
+// failAttempt reports the failure without closing the owner's connection. If
+// the relay stops waiting, its owner can still report the failure on cleanup.
+func (m *Member) failAttempt(ctx context.Context) error {
 	reason := session.ReasonRefused
 	if m.enteredAdmitted.Load() {
 		reason = session.ReasonMemberFailed
@@ -234,9 +240,9 @@ func (m *Member) Fail(ctx context.Context) error {
 	var abort *session.AbortError
 	if errors.As(err, &abort) || errors.Is(err, session.ErrClosed) {
 		// The attempt had ended already.
-		err = nil
+		return nil
 	}
-	return errors.Join(err, m.session.Close())
+	return err
 }
 
 // awaitEnd returns how the session ended. The member learns that at the latest

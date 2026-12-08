@@ -11,6 +11,7 @@ import (
 	"io"
 	"math"
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -39,8 +40,9 @@ import (
 // on a failure a code, such as NOT_YET, with the session's reason for ABORTED.
 // An insert answered OUTCOME_UNKNOWN may have been stored: its write may have
 // landed before the agent's connection broke, and the key was deleted before
-// the agent could read it back. When the session ends, the agent answers every
-// pending request with ABORTED or CLOSED and closes its end.
+// the agent could read it back. When the session ends, the agent answers
+// pending store requests with ABORTED or CLOSED, even if a change already
+// took effect, and closes its end. A fail that observed the end is acknowledged.
 //
 // A get's wait starts once the coordinator has answered that the key is
 // absent, so while the agent cannot reach the coordinator, the answer can come
@@ -163,9 +165,6 @@ func serveRelay(ctx context.Context, conn net.Conn, m *Member) error {
 		// The relay is gone, or broke the protocol: nothing it asked for is
 		// wanted any more.
 		cancel()
-		if !errors.Is(readErr, io.EOF) {
-			err = readErr
-		}
 	case <-m.session.Done():
 		// Every pending request returns with the session's end now.
 	case <-ctx.Done():
@@ -178,6 +177,11 @@ func serveRelay(ctx context.Context, conn net.Conn, m *Member) error {
 	<-reading
 	p.running.Wait()
 	_ = conn.Close()
+	// The reader may have received a malformed frame just as shutdown began.
+	// Only a clean EOF or the read deadline we set above is a normal stop.
+	if readErr != io.EOF && !errors.Is(readErr, os.ErrDeadlineExceeded) {
+		return readErr
+	}
 	return err
 }
 
@@ -281,7 +285,7 @@ func (p *relayProxy) forward(ctx context.Context, req relayRequest) relayAnswer 
 	case opDelete:
 		err = p.store.Delete(ctx, req.Key)
 	case opFail:
-		err = p.member.Fail(ctx)
+		err = p.member.failAttempt(ctx)
 	default:
 		return relayAnswer{ID: req.ID, Code: codeInvalid}
 	}
@@ -301,9 +305,10 @@ func (p *relayProxy) forward(ctx context.Context, req relayRequest) relayAnswer 
 // answer writes one answer while the caller owns the writer. A failed write
 // is dropped because serveRelay learns from reading when the relay is gone.
 func (p *relayProxy) answer(op string, a relayAnswer) {
-	// A get may have fetched its value before the session ended, then
+	// A store operation may have finished before the session ended, then
 	// queued behind another writer. It must report the observed ending.
-	if op == opGet {
+	switch op {
+	case opGet, opInsert, opDelete:
 		if err := p.member.session.Err(); err != nil {
 			a = failure(a.ID, err)
 		}

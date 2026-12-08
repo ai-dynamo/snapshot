@@ -228,7 +228,7 @@ func TestRelayAnswersAnInsertWhoseOutcomeIsUnknown(t *testing.T) {
 	}
 }
 
-func TestRelayGetFetchedBeforeSessionEndReportsItsEndWhenAnswered(t *testing.T) {
+func TestRelayStoreRepliesQueuedBeforeSessionEndReportItsEnd(t *testing.T) {
 	m := joinAll(t, 1)[0]
 	agent, peer := net.Pipe()
 	t.Cleanup(func() {
@@ -238,13 +238,44 @@ func TestRelayGetFetchedBeforeSessionEndReportsItsEndWhenAnswered(t *testing.T) 
 	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
 	p := &relayProxy{member: m, conn: agent, store: m.session.CuInterpose()}
 	ctx := within(t)
-	require.NoError(t, p.store.Insert(ctx, "reply", []byte("records")))
-	got := p.forward(ctx, relayRequest{Op: opGet, ID: 9, Key: "reply"})
-	require.True(t, got.OK)
+	requests := []relayRequest{
+		{Op: opInsert, ID: 1, Key: "reply", Value: []byte("records")},
+		{Op: opGet, ID: 2, Key: "reply"},
+		{Op: opDelete, ID: 3, Key: "reply"},
+	}
+	var replies []relayAnswer
+	for _, req := range requests {
+		got := p.forward(ctx, req)
+		require.True(t, got.OK)
+		replies = append(replies, got)
+	}
 	require.NoError(t, m.Fail(ctx))
 
-	go p.answer(opGet, got)
-	require.Equal(t, answer{"id": uint64(9), "ok": false, "code": "ABORTED", "reason": session.ReasonRefused}, read(t, peer))
+	for i, req := range requests {
+		go p.answer(req.Op, replies[i])
+		require.Equal(t, answer{"id": req.ID, "ok": false, "code": "ABORTED", "reason": session.ReasonRefused}, read(t, peer))
+	}
+}
+
+func TestRelayCancelDuringFailLeavesTheSessionForOwnerCleanup(t *testing.T) {
+	members := joinAll(t, 2)
+	m := members[0]
+	ownerSession := m.session
+	started := make(chan struct{})
+	m.session = waitingFailSession{Session: ownerSession, started: started}
+	r := openRelay(t, m)
+	write(t, r.conn, map[string]any{"op": "fail", "id": 1})
+	select {
+	case <-started:
+	case <-within(t).Done():
+		t.Fatal("the relay did not start its fail")
+	}
+	require.NoError(t, r.close())
+
+	// The executor retries on the same connection once it can reach the coordinator.
+	m.session = ownerSession
+	require.NoError(t, m.Fail(within(t)))
+	require.ErrorIs(t, members[1].Barrier(within(t), Release), &session.AbortError{Reason: session.ReasonRefused})
 }
 
 func TestRelayFailEndsTheAttemptAsTheMemberWould(t *testing.T) {
@@ -513,6 +544,24 @@ func TestRelayFrameWithAnUnknownFieldEndsTheService(t *testing.T) {
 	assert.ErrorIs(t, err, io.EOF, "the agent closes its end")
 	require.ErrorContains(t, r.close(), `unknown field "x"`)
 	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
+}
+
+func TestRelayKeepsAProtocolErrorWhenCanceledDuringRead(t *testing.T) {
+	agent, peer := net.Pipe()
+	defer peer.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	m := joinAll(t, 1)[0]
+	done := make(chan error, 1)
+	c := readDuringShutdown{agent, make(chan struct{}), make(chan struct{})}
+	go func() {
+		done <- serveRelay(ctx, c, m)
+	}()
+	_, err := peer.Write(binary.LittleEndian.AppendUint32(nil, maxRelayBody+1))
+	require.NoError(t, err)
+	<-c.received
+	cancel()
+	require.ErrorContains(t, <-done, "over the limit")
 }
 
 func TestRelayValueFitsItsFrame(t *testing.T) {
@@ -919,6 +968,41 @@ type holdingSession struct {
 func (s holdingSession) CuInterpose() coordinator.Store { return s.store }
 
 func (holdingSession) Done() <-chan struct{} { return nil }
+
+func (holdingSession) Err() error { return nil }
+
+// waitingFailSession holds the relay's failure until its context is canceled,
+// as a session waiting to reconnect can do.
+type waitingFailSession struct {
+	coordinator.Session
+	started chan struct{}
+}
+
+func (s waitingFailSession) Fail(ctx context.Context, _ string) error {
+	close(s.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// readDuringShutdown delivers a header already read from the socket once
+// serveRelay sets the deadline to stop reading.
+type readDuringShutdown struct {
+	net.Conn
+	received chan struct{}
+	stopping chan struct{}
+}
+
+func (c readDuringShutdown) Read(b []byte) (int, error) {
+	n, err := io.ReadFull(c.Conn, b)
+	close(c.received)
+	<-c.stopping
+	return n, err
+}
+
+func (c readDuringShutdown) SetReadDeadline(deadline time.Time) error {
+	close(c.stopping)
+	return c.Conn.SetReadDeadline(deadline)
+}
 
 // holdingStore holds every insert until release is closed, and counts the
 // inserts it has started.
