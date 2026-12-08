@@ -8,8 +8,19 @@ import (
 	"fmt"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
+
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+)
+
+const (
+	// coldStartRequestedReason is the event for a destination whose restore
+	// proxy has been asked to run the container's own command.
+	coldStartRequestedReason = "ColdStartRequested"
+	// coldStartNotPossibleReason is the event for a destination that the Pod
+	// asked to cold start and that cannot.
+	coldStartNotPossibleReason = "ColdStartNotPossible"
 )
 
 // coldStartable reports whether the container of a failed restore can run its
@@ -137,4 +148,43 @@ func withFallbackSentence(message string, coldStarted []string, total int) strin
 		message += "."
 	}
 	return message + " " + sentence + "."
+}
+
+// requestColdStart asks the restore proxy of one destination container to run
+// the container's own command. It is the only place that writes the cold-start
+// file. proxyPID is the PID that the state checked, so the file goes to the
+// process that was checked. failure is the text of the restore failure that
+// caused the cold start, for the event.
+//
+// It writes once, through the container's root filesystem, as the writers of
+// restore-complete and restore-failed do. It has no fallback to the node's path
+// of the control directory: that path is for a container with no process, and
+// then no proxy reads the file. When the write fails, it reports that a cold
+// start is not possible and returns the error. The caller then ends the
+// restore of that destination as it does without the feature, so the Pod does
+// not claim a cold start that does not happen.
+func (w *NodeController) requestColdStart(ctx context.Context, pod *corev1.Pod, destination string, proxyPID int, failure string) error {
+	if err := w.writeControlSentinelFn(proxyPID, podcontract.ColdStartFile, nil); err != nil {
+		err = fmt.Errorf("write the cold-start request: %w", err)
+		w.reportColdStartNotPossible(ctx, pod, destination, err.Error())
+		return err
+	}
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartRequestedReason,
+		fmt.Sprintf("Restore of container %s failed: %s. Starting the container's own command in place.", destination, failure))
+	return nil
+}
+
+// reportColdStartBlocked emits the event for a destination whose Pod asked for
+// a cold start and that cannot have one. A Pod that did not ask gets no event:
+// its failed restore ends as it did before the feature.
+func (w *NodeController) reportColdStartBlocked(ctx context.Context, pod *corev1.Pod, destination string, state coldStartState) {
+	if !state.optedIn || state.canColdStart() {
+		return
+	}
+	w.reportColdStartNotPossible(ctx, pod, destination, state.blockedReason())
+}
+
+func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *corev1.Pod, destination, reason string) {
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartNotPossibleReason,
+		fmt.Sprintf("Cold start of container %s is not possible: %s", destination, reason))
 }

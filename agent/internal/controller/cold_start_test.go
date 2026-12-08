@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -443,4 +445,109 @@ func TestWithFallbackSentenceDoesNotRepeatAFinalPeriod(t *testing.T) {
 		withFallbackSentence("It failed.", []string{"main"}, 1))
 	assert.Equal(t, "It failed. Falling back to the container command for b.",
 		withFallbackSentence("It failed", []string{"b"}, 2))
+}
+
+func coldStartTestPod() *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "restore-pod", Namespace: "ns", UID: "uid-1"}}
+}
+
+// eventMessages returns the messages of the Pod's events by reason.
+func eventMessages(t *testing.T, w *NodeController) map[string][]string {
+	t.Helper()
+	events, err := w.clientset.CoreV1().Events("ns").List(context.Background(), metav1.ListOptions{})
+	require.NoError(t, err)
+	byReason := map[string][]string{}
+	for _, event := range events.Items {
+		byReason[event.Reason] = append(byReason[event.Reason], event.Message)
+	}
+	return byReason
+}
+
+func TestRequestColdStartWritesAnEmptyFileOnceToTheCheckedProxy(t *testing.T) {
+	pod := coldStartTestPod()
+	w := makeTestController(t, pod)
+	var gotPID int
+	var gotName string
+	var gotContents []byte
+	calls := 0
+	w.writeControlSentinelFn = func(pid int, name string, contents []byte) error {
+		calls++
+		gotPID, gotName, gotContents = pid, name, contents
+		return nil
+	}
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Error("a cold start must not write through the node's Pod directory")
+		return nil
+	}
+
+	require.NoError(t, w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing"))
+
+	assert.Equal(t, 1, calls)
+	assert.Equal(t, 4242, gotPID)
+	assert.Equal(t, podcontract.ColdStartFile, gotName)
+	assert.Empty(t, gotContents)
+	events := eventMessages(t, w)
+	assert.Equal(t, []string{
+		"Restore of container main failed: the checkpoint is missing. Starting the container's own command in place.",
+	}, events[coldStartRequestedReason])
+	assert.Empty(t, events[coldStartNotPossibleReason])
+}
+
+func TestRequestColdStartReportsAFailedWriteAndDoesNotRetry(t *testing.T) {
+	pod := coldStartTestPod()
+	w := makeTestController(t, pod)
+	writeErr := errors.New("no space left on device")
+	calls := 0
+	w.writeControlSentinelFn = func(int, string, []byte) error {
+		calls++
+		return writeErr
+	}
+	w.writePodControlSentinelFn = func(string, string, string, []byte) error {
+		t.Error("a cold start must not fall back to the node's Pod directory")
+		return nil
+	}
+
+	err := w.requestColdStart(context.Background(), pod, "main", 4242, "the checkpoint is missing")
+
+	require.ErrorIs(t, err, writeErr)
+	assert.Equal(t, 1, calls, "the agent writes once, as it does for the other control files")
+	events := eventMessages(t, w)
+	assert.Empty(t, events[coldStartRequestedReason])
+	assert.Equal(t, []string{
+		"Cold start of container main is not possible: write the cold-start request: no space left on device",
+	}, events[coldStartNotPossibleReason])
+}
+
+func TestReportColdStartBlockedSaysWhyOnlyForAPodThatAsked(t *testing.T) {
+	untouched := &executor.RestoreFailure{Step: executor.StepReadManifest}
+	cases := []struct {
+		name  string
+		state coldStartState
+		want  []string
+	}{
+		{
+			name:  "asked, and the restore changed the container",
+			state: coldStartState{optedIn: true, failure: &executor.RestoreFailure{Step: executor.StepMountBundle, ContainerChanged: true}},
+			want: []string{
+				"Cold start of container main is not possible: the restore changed the container while mounting agent bundle into placeholder",
+			},
+		},
+		{
+			name:  "asked, and the proxy is not there",
+			state: coldStartState{optedIn: true, failure: untouched, proxyErr: errors.New("no proxy")},
+			want:  []string{"Cold start of container main is not possible: the restore proxy is not available: no proxy"},
+		},
+		{name: "asked, and it can", state: coldStartState{optedIn: true, failure: untouched, proxyPID: 100}},
+		{name: "did not ask", state: coldStartState{optedIn: false}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := coldStartTestPod()
+			w := makeTestController(t, pod)
+
+			w.reportColdStartBlocked(context.Background(), pod, "main", tc.state)
+
+			assert.Equal(t, tc.want, eventMessages(t, w)[coldStartNotPossibleReason])
+		})
+	}
 }
