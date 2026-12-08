@@ -724,9 +724,9 @@ type holdHarness struct {
 	kills  []int
 }
 
-func newHoldHarness(t *testing.T, policy string, annotations map[string]string) *holdHarness {
+func newHoldHarness(t *testing.T, policy string, annotations map[string]string, mismatches ...compat.Mismatch) *holdHarness {
 	t.Helper()
-	h := &holdHarness{gatedRestore: newGatedRestore(t)}
+	h := &holdHarness{gatedRestore: newGatedRestore(t, mismatches...)}
 	if policy != "" {
 		h.pod.Annotations[podcontract.RestoreFailurePolicyAnnotation] = policy
 	}
@@ -871,4 +871,48 @@ func TestAColdStartThatCannotBeWrittenEndsAsBefore(t *testing.T) {
 	assert.Equal(t, []int{4242}, h.kills)
 	assert.Contains(t, h.message(t), "Fallback could not be prepared: write the cold-start request: no space left on device.")
 	assert.NotContains(t, h.message(t), "Falling back")
+}
+
+var gpuCountMismatch = compat.Mismatch{Check: "gpu-count", Source: "1", Target: "0"}
+
+func TestAPodThePreflightCheckRefusedColdStartsWhenItAsked(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil, gpuCountMismatch)
+
+	h.reconcile(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes)
+	assert.Empty(t, h.kills)
+	condition := h.condition(t)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, condition.Reason, "the reason stays the refusal")
+	assert.Contains(t, condition.Message, "gpu-count")
+	assert.Contains(t, condition.Message, "Falling back to the container command.")
+	assert.Len(t, h.events(t, coldStartRequestedReason), 1)
+	assert.Len(t, h.comparison.calls, 1, "the compatibility check ran once, at the preflight gate")
+}
+
+func TestAPodThePreflightCheckRefusedEndsAsBeforeWhenItDidNotAsk(t *testing.T) {
+	h := newHoldHarness(t, "", nil, gpuCountMismatch)
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes)
+	assert.Empty(t, h.kills)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, h.condition(t).Reason)
+	assert.NotContains(t, h.message(t), "Falling back")
+	assert.Empty(t, h.events(t, coldStartRequestedReason))
+	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
+}
+
+func TestAPodThePreflightCheckRefusedEndsAsBeforeWhenNoProxyRuns(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil, gpuCountMismatch)
+	replaceRestoreProxyCheck(t, func(int) error { return errors.New("the container's PID 1 is \"sleep\"") })
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, h.condition(t).Reason)
+	assert.NotContains(t, h.message(t), "Falling back")
+	events := h.events(t, coldStartNotPossibleReason)
+	require.Len(t, events, 1)
+	assert.Contains(t, events[0].Message, "the restore proxy is not available")
 }
