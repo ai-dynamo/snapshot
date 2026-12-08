@@ -7,8 +7,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 	"testing"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -17,6 +19,8 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -709,4 +713,162 @@ func TestPassWaitsForAPendingDestinationBeforeItStartsAColdStart(t *testing.T) {
 	assert.Empty(t, h.released)
 	assert.Equal(t, podcontract.RestoreReasonInProgress, h.condition(t).Reason)
 	assert.NotContains(t, h.condition(t).Message, "Falling back")
+}
+
+// holdHarness runs one destination through the restore worker with a policy
+// and records what the agent does to the container: the control files it
+// writes and the kills it sends.
+type holdHarness struct {
+	*gatedRestore
+	writes []string
+	kills  []int
+}
+
+func newHoldHarness(t *testing.T, policy string, annotations map[string]string) *holdHarness {
+	t.Helper()
+	h := &holdHarness{gatedRestore: newGatedRestore(t)}
+	if policy != "" {
+		h.pod.Annotations[podcontract.RestoreFailurePolicyAnnotation] = policy
+	}
+	for key, value := range annotations {
+		h.pod.Annotations[key] = value
+	}
+	h.controller.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
+		return nil
+	}
+	h.controller.sendSignalFn = func(_ logr.Logger, pid int, _ syscall.Signal, _ string) error {
+		h.kills = append(h.kills, pid)
+		return nil
+	}
+	replaceRestoreProxyCheck(t, func(int) error { return nil })
+	return h
+}
+
+func (h *holdHarness) failWith(err error) {
+	h.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		return executor.RestoreResult{}, err
+	}
+}
+
+func (h *holdHarness) message(t *testing.T) string { return h.condition(t).Message }
+
+func TestARestoreThatFailsColdStartsWhenThePodAsked(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.failWith(untouched(errors.New("artifact is missing")))
+
+	requeue := h.runRestore(t)
+
+	assert.False(t, requeue)
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes, "the agent asks for a cold start and nothing else")
+	assert.Empty(t, h.kills, "a cold start must not kill the container")
+	condition := h.condition(t)
+	assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+	assert.Contains(t, condition.Message, "artifact is missing")
+	assert.Contains(t, condition.Message, "Falling back to the container command.")
+	assert.Len(t, h.events(t, coldStartRequestedReason), 1)
+}
+
+func TestARestoreThatFailsEndsAsBeforeWhenThePodDidNotAsk(t *testing.T) {
+	for name, policy := range map[string]string{"no annotation": "", "fail": "fail", "unknown value": "cold_start"} {
+		t.Run(name, func(t *testing.T) {
+			h := newHoldHarness(t, policy, nil)
+			h.failWith(untouched(errors.New("artifact is missing")))
+
+			h.runRestore(t)
+
+			assert.Equal(t, []string{"4242 " + podcontract.RestoreFailedFile}, h.writes)
+			assert.Equal(t, []int{4242}, h.kills)
+			assert.NotContains(t, h.message(t), "Falling back")
+			assert.Empty(t, h.events(t, coldStartRequestedReason))
+			assert.Empty(t, h.events(t, coldStartNotPossibleReason), "a Pod that did not ask gets no event")
+		})
+	}
+}
+
+func TestARestoreThatChangedTheContainerEndsAsBeforeAndSaysWhy(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.failWith(changedByCRIU)
+
+	h.runRestore(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.RestoreFailedFile}, h.writes)
+	assert.Equal(t, []int{4242}, h.kills)
+	assert.NotContains(t, h.message(t), "Falling back")
+	events := h.events(t, coldStartNotPossibleReason)
+	require.Len(t, events, 1)
+	assert.Contains(t, events[0].Message, "the restore changed the container while restoring with CRIU")
+}
+
+func TestARestoreWithNoRestoreProxyEndsAsBeforeAndSaysWhy(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.failWith(untouched(errors.New("artifact is missing")))
+	replaceRestoreProxyCheck(t, func(int) error { return errors.New("the container's PID 1 is \"sleep\"") })
+
+	h.runRestore(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.RestoreFailedFile}, h.writes)
+	assert.Equal(t, []int{4242}, h.kills)
+	events := h.events(t, coldStartNotPossibleReason)
+	require.Len(t, events, 1)
+	assert.Contains(t, events[0].Message, "the restore proxy is not available")
+}
+
+func TestARestoreThatCannotRetryColdStartsToo(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart),
+		map[string]string{podcontract.RestoreRetryLimitAnnotation: "2"})
+	h.controller.config.Restore.TimeoutSeconds = 600
+	h.failWith(&executor.RestoreFailure{Step: executor.StepReadManifest, Cause: errors.New("manifest is damaged"), NonRetryable: true})
+
+	h.runRestore(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes)
+	assert.Empty(t, h.kills)
+	assert.Contains(t, h.message(t), "Falling back to the container command.")
+}
+
+func TestARefusedRestoreColdStartsWhenThePodAsked(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.controller.restoreFn = refuseWith(compat.Mismatch{Check: "gpu-count", Source: "1", Target: "0"})
+
+	h.runRestore(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile}, h.writes)
+	assert.Empty(t, h.kills)
+	condition := h.condition(t)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, condition.Reason, "the reason stays the refusal")
+	assert.Contains(t, condition.Message, "Falling back to the container command.")
+}
+
+func TestARefusedRestoreEndsAsBeforeWhenThePodDidNotAsk(t *testing.T) {
+	h := newHoldHarness(t, "", nil)
+	h.controller.restoreFn = refuseWith(compat.Mismatch{Check: "gpu-count", Source: "1", Target: "0"})
+
+	h.runRestore(t)
+
+	assert.Empty(t, h.writes, "today a refused destination keeps its placeholder, and nothing is written")
+	assert.Empty(t, h.kills)
+	assert.Equal(t, podcontract.RestoreReasonIncompatible, h.condition(t).Reason)
+	assert.NotContains(t, h.message(t), "Falling back")
+}
+
+func TestAColdStartThatCannotBeWrittenEndsAsBefore(t *testing.T) {
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.failWith(untouched(errors.New("artifact is missing")))
+	h.controller.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+		h.writes = append(h.writes, fmt.Sprintf("%d %s", pid, name))
+		if name == podcontract.ColdStartFile {
+			return errors.New("no space left on device")
+		}
+		return nil
+	}
+
+	h.runRestore(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.ColdStartFile, "4242 " + podcontract.RestoreFailedFile}, h.writes,
+		"after the cold start fails, the agent writes restore-failed and kills, as it does without the feature")
+	assert.Equal(t, []int{4242}, h.kills)
+	assert.Contains(t, h.message(t), "Fallback could not be prepared: write the cold-start request: no space left on device.")
+	assert.NotContains(t, h.message(t), "Falling back")
 }
