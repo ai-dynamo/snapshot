@@ -15,7 +15,7 @@ Every Snapshot installation needs these.
 
 | Component | Requirement | Notes |
 | --- | --- | --- |
-| Kubernetes | 1.30 or newer | |
+| Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
 | CPU architecture | x86_64 or arm64 | |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
