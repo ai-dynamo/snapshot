@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -117,3 +118,62 @@ func (op *restoreOperation) newColdStartState(ctx context.Context, policy podcon
 	state.proxyPID, state.proxyErr = op.coldStartTarget(ctx)
 	return state
 }
+
+// fallbackSentence ends the condition message when a destination cold starts.
+// After an agent restart, it is how the agent finds the Pod. It names the
+// destinations only when the Pod has several.
+const fallbackSentence = "Falling back to the container command"
+
+// endSentence ends message with one period. A message ends with the text of a
+// cause, such as an error from CRIU or the runtime, and that text may or may
+// not end with a period.
+func endSentence(message string) string {
+	return strings.TrimSuffix(message, ".") + "."
+}
+
+// withFallbackSentence ends message with the fallback sentence.
+func withFallbackSentence(message string, coldStarted []string, total int) string {
+	sentence := fallbackSentence
+	if total > 1 {
+		sentence += " for " + strings.Join(coldStarted, ", ")
+	}
+	return endSentence(message) + " " + sentence + "."
+}
+
+// fallbackFailedSentence ends the message when a cold start could not start.
+const fallbackFailedSentence = "Fallback could not be prepared"
+
+// coldStartFailure is a destination whose cold start could not start.
+type coldStartFailure struct {
+	destination string
+	cause       string
+}
+
+// withFallbackFailedSentence ends message with the failure sentence and the
+// cause of each destination. With one destination the cause follows a colon.
+// With several, each cause follows the name of its destination.
+func withFallbackFailedSentence(message string, failures []coldStartFailure, total int) string {
+	sentence := fallbackFailedSentence + ":"
+	if total > 1 {
+		sentence = fallbackFailedSentence + " for"
+	}
+	causes := make([]string, len(failures))
+	for i, failure := range failures {
+		causes[i] = strings.TrimSuffix(failure.cause, ".")
+		if total > 1 {
+			causes[i] = failure.destination + ": " + causes[i]
+		}
+	}
+	return endSentence(message) + " " + sentence + " " + strings.Join(causes, "; ") + "."
+}
+
+// coldStartTask is the cold start of one destination.
+type coldStartTask struct {
+	// pid is the restore proxy to write the trigger to. 0 means not held.
+	pid int
+	// failure is why the cold start could not start.
+	failure string
+}
+
+// held reports whether the destination waits for a cold start.
+func (t coldStartTask) held() bool { return t.pid != 0 }

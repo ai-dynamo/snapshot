@@ -349,3 +349,115 @@ func TestColdStartStateNeedsEveryPart(t *testing.T) {
 		})
 	}
 }
+
+// A pending destination is not a result yet, so a pass that is not over does
+// not list it as held. The verdict table below covers the messages.
+func TestTallyDoesNotListARestoredOrPendingDestinationAsHeld(t *testing.T) {
+	tally := tallyRestoreResults([]restoreResult{
+		{destination: "a", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 11}},
+		{destination: "b", state: restoreResultSucceeded, coldStart: coldStartTask{pid: 13}},
+		{destination: "c", state: restoreResultPending, coldStart: coldStartTask{pid: 14}},
+	})
+
+	assert.Equal(t, []string{"a"}, tally.coldStarted)
+	assert.Equal(t, []string{"a"}, tally.failed, "a held destination is still a failed one")
+}
+
+func TestVerdictEndsWithTheFallbackSentenceWhenADestinationColdStarts(t *testing.T) {
+	cases := []struct {
+		name        string
+		results     []restoreResult
+		wantReason  string
+		wantMessage string
+	}{
+		{
+			name:       "one destination, failed",
+			results:    []restoreResult{{destination: "main", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 1}}},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for all 1 destination container(s) from PodSnapshot snap: main: boom. " +
+				"Falling back to the container command.",
+		},
+		{
+			name:       "one destination, refused",
+			results:    []restoreResult{{destination: "main", state: restoreResultIncompatible, reason: "gpu-count", coldStart: coldStartTask{pid: 1}}},
+			wantReason: podcontract.RestoreReasonIncompatible,
+			wantMessage: "Refused restore; this node cannot run the checkpoint: gpu-count. " +
+				"Falling back to the container command.",
+		},
+		{
+			name: "one restored and one cold starts",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultSucceeded},
+				{destination: "b", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 2}},
+			},
+			wantReason: podcontract.RestoreReasonPartiallySucceeded,
+			wantMessage: "Restored 1 of 2 destination containers from PodSnapshot snap; not restored: b: boom. " +
+				"Falling back to the container command for b.",
+		},
+		{
+			name: "one cold starts and one cannot",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "changed", coldStart: coldStartTask{pid: 0}},
+				{destination: "b", state: restoreResultFailed, reason: "boom", coldStart: coldStartTask{pid: 2}},
+			},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for all 2 destination container(s) from PodSnapshot snap: a: changed; b: boom. " +
+				"Falling back to the container command for b.",
+		},
+		{
+			name: "two cold start",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "x", coldStart: coldStartTask{pid: 1}},
+				{destination: "b", state: restoreResultIncompatible, reason: "y", coldStart: coldStartTask{pid: 2}},
+			},
+			wantReason: podcontract.RestoreReasonFailed,
+			wantMessage: "Restore failed for 1 destination container(s) and refused 1 incompatible destination(s) " +
+				"from PodSnapshot snap: a: x. Falling back to the container command for a, b.",
+		},
+		{
+			name: "a destination that restored is never held",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultSucceeded, coldStart: coldStartTask{pid: 3}},
+				{destination: "b", state: restoreResultFailed, reason: "boom"},
+			},
+			wantReason:  podcontract.RestoreReasonPartiallySucceeded,
+			wantMessage: "Restored 1 of 2 destination containers from PodSnapshot snap; not restored: b: boom",
+		},
+		{
+			// The pass is not over: no terminal message.
+			name: "a destination is still pending",
+			results: []restoreResult{
+				{destination: "a", state: restoreResultFailed, reason: "x", coldStart: coldStartTask{pid: 1}},
+				{destination: "b", state: restoreResultPending},
+			},
+			wantReason:  podcontract.RestoreReasonInProgress,
+			wantMessage: "Restore from PodSnapshot snap remains in progress: 0 succeeded, 1 failed, 1 pending (b)",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			verdict := tallyRestoreResults(tc.results).verdict("snap")
+			assert.Equal(t, tc.wantReason, verdict.reason)
+			assert.Equal(t, tc.wantMessage, verdict.message)
+		})
+	}
+}
+
+func TestWithFallbackSentenceDoesNotRepeatAFinalPeriod(t *testing.T) {
+	assert.Equal(t, "It failed. Falling back to the container command.",
+		withFallbackSentence("It failed.", []string{"main"}, 1))
+	assert.Equal(t, "It failed. Falling back to the container command for b.",
+		withFallbackSentence("It failed", []string{"b"}, 2))
+}
+
+func TestWithFallbackFailedSentence(t *testing.T) {
+	assert.Equal(t,
+		"It failed. Fallback could not be prepared: no space left.",
+		withFallbackFailedSentence("It failed", []coldStartFailure{{destination: "main", cause: "no space left."}}, 1))
+	assert.Equal(t,
+		"It failed. Fallback could not be prepared for a: x; b: y.",
+		withFallbackFailedSentence("It failed.", []coldStartFailure{{destination: "a", cause: "x"}, {destination: "b", cause: "y"}}, 2))
+}
+
+// heldColdStartHarness records the triggers the pass writes, the Pod condition
+// at each write, and the destinations it releases.
