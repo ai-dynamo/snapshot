@@ -331,11 +331,11 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	// groupDuration is the time spent in the pod group's admission and
 	// barriers, mostly waiting for the other members.
 	var groupDuration time.Duration
+	checkPlaceholder := func() error { return checkPinnedContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID) }
 	if req.Group != nil {
 		// Every check above only read the artifact and the placeholder, so a
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
-		checkPlaceholder := func() error { return checkPinnedContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID) }
 		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest.PodGroup, checkPlaceholder); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
@@ -349,7 +349,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			}
 			// The placeholder can restart while the status write is in flight.
 			if err := checkPlaceholder(); err != nil {
-				return RestoreResult{}, failStep(StepMountBundle, err)
+				return RestoreResult{}, failStep(StepWriteRefreshEnv, err)
 			}
 		}
 	}
@@ -360,6 +360,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		return RestoreResult{}, failStep(StepWriteRefreshEnv, err)
 	}
 
+	if req.Group != nil {
+		// MountBundle opens the namespace by PID after the environment write.
+		if err := checkPlaceholder(); err != nil {
+			return RestoreResult{}, failStep(StepMountBundle, err)
+		}
+	}
 	bundleMount, err := mounts.MountBundle(ctx, snap.PlaceholderPID)
 	if err != nil {
 		return RestoreResult{}, failStep(StepMountBundle, err)

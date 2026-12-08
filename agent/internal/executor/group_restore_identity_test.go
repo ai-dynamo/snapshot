@@ -102,7 +102,8 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 		{name: "replacement during admitted barrier", during: group.Admitted, newPID: 456, state: running, wantStep: StepRecordGroupStart, wantErr: ErrPinnedContainerChanged},
 		{name: "exited during admitted barrier", during: group.Admitted, state: runtimeapi.ContainerState_CONTAINER_EXITED, wantStep: StepRecordGroupStart, wantErr: ErrPinnedContainerChanged},
 		{name: "unavailable during admitted barrier", during: group.Admitted, stateErr: unavailable, wantStep: StepRecordGroupStart, wantErr: unavailable},
-		{name: "replacement during start record", during: "start record", newPID: 456, state: running, wantStep: StepMountBundle, wantErr: ErrPinnedContainerChanged},
+		{name: "replacement during start record", during: "start record", newPID: 456, state: running, wantStep: StepWriteRefreshEnv, wantErr: ErrPinnedContainerChanged},
+		{name: "replacement during environment write", during: "environment write", newPID: 456, state: running, wantStep: StepMountBundle, wantErr: ErrPinnedContainerChanged},
 		{name: "replacement during staging", during: "staging", newPID: 456, state: running, wantStep: StepRunNSRestore, wantErr: ErrPinnedContainerChanged},
 		{name: "removed during staging", during: "staging", state: running, resolveErr: snapshotruntime.ErrContainerNotFound, wantStep: StepRunNSRestore, wantErr: ErrPinnedContainerChanged},
 		{name: "permission denied after staging", during: "staging", stateErr: denied, wantStep: StepRunNSRestore, wantErr: denied},
@@ -118,7 +119,17 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 				return s
 			})
 			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
-			recorded, executed := false, false
+			recorded, wroteEnvironment, executed := false, false, false
+			originalWrite := writeRefreshEnvironmentFunc
+			t.Cleanup(func() { writeRefreshEnvironmentFunc = originalWrite })
+			writeRefreshEnvironmentFunc = func(pid int, _ *specs.Process) error {
+				assert.Equal(t, 123, pid)
+				wroteEnvironment = true
+				if tc.during == "environment write" {
+					change()
+				}
+				return nil
+			}
 			requests := make(chan string, 4)
 			req := RestoreRequest{
 				BasePath:   writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1")),
@@ -158,7 +169,8 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 				require.NotErrorIs(t, err, context.DeadlineExceeded)
 			}
 			assert.Equal(t, tc.wantExec, executed)
-			assert.Equal(t, tc.during == "staging" || tc.during == "start record", recorded)
+			assert.Equal(t, tc.during != "admission" && tc.during != group.Admitted, recorded)
+			assert.Equal(t, tc.during == "environment write" || tc.during == "staging", wroteEnvironment)
 			assert.Equal(t, "placeholder", rt.resolvedID)
 			if tc.byPod {
 				assert.Equal(t, "worker", rt.resolvedByPodContainer)
