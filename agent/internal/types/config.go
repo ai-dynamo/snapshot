@@ -34,6 +34,10 @@ type AgentConfig struct {
 	Checkpoint             CheckpointSpec  `yaml:"checkpoint"`
 	Restore                RestoreSpec     `yaml:"restore"`
 	CRIU                   CRIUSettings    `yaml:"criu"`
+
+	// DrainTimeout is how long the captures and restores in flight at shutdown
+	// get to end before the agent cancels them. Zero cancels them at once.
+	DrainTimeout time.Duration `yaml:"-"`
 }
 
 func (c *AgentConfig) LoadEnvOverrides() {

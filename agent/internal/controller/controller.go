@@ -329,10 +329,16 @@ func (w *NodeController) RestoreWithoutProxy() {
 	w.withoutProxy = true
 }
 
-// Run starts the local pod informers and processes checkpoint/restore events.
+// Run starts the local pod informers and processes checkpoint/restore events
+// until ctx ends. It then starts no new capture or restore, and returns when
+// those in flight have ended. They get config.DrainTimeout to end on their own
+// before Run cancels them.
 func (w *NodeController) Run(ctx context.Context) error {
 	defer w.restoreQueue.ShutDown()
 	defer w.captureQueue.ShutDown()
+	// The captures and restores in flight read the informer caches, so the
+	// informers run until the drain ends.
+	defer close(w.stopCh)
 	// Seed the agent logger onto ctx so the capture path resolves it via log.FromContext.
 	ctx = logr.NewContext(ctx, w.log)
 	w.log.Info("Starting snapshot node controller",
@@ -422,25 +428,34 @@ func (w *NodeController) Run(ctx context.Context) error {
 	go sourceFactory.Start(w.stopCh)
 	syncFuncs = append(syncFuncs, sourceInformer.HasSynced)
 
-	// Close stopCh on cancellation so a stalled cache sync (below) is unblocked by ctx, not only on
-	// the happy path.
-	var stopOnce sync.Once
-	go func() {
-		<-ctx.Done()
-		w.restoreQueue.ShutDown()
-		w.captureQueue.ShutDown()
-		stopOnce.Do(func() { close(w.stopCh) })
-	}()
-
-	if !cache.WaitForCacheSync(w.stopCh, syncFuncs...) {
+	if !cache.WaitForCacheSync(ctx.Done(), syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
 	}
 
-	go w.runRestoreQueue(ctx)
-	go w.runCaptureQueue(ctx)
+	// Captures and restores run on a context that outlives ctx, so a shutdown
+	// does not interrupt the ones in flight. An agent that exits in the middle
+	// of a CRIU dump leaves the workload running in a damaged state.
+	workCtx, cancelWork := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelWork()
+	var work sync.WaitGroup
+	work.Go(func() {
+		runQueue(ctx, w.restoreQueue, &work, func(key client.ObjectKey) { w.processRestoreQueueItem(workCtx, key) })
+	})
+	work.Go(func() {
+		runQueue(ctx, w.captureQueue, &work, func(name string) { w.processCaptureQueueItem(workCtx, name) })
+	})
 	w.log.Info("PodSnapshot node controller started and caches synced")
 	<-ctx.Done()
-	stopOnce.Do(func() { close(w.stopCh) })
+
+	w.log.Info("Shutting down: waiting for the checkpoints and restores in flight", "timeout", w.config.DrainTimeout.String())
+	w.restoreQueue.ShutDown()
+	w.captureQueue.ShutDown()
+	drainTimer := time.AfterFunc(w.config.DrainTimeout, func() {
+		w.log.Info("Drain timeout passed: cancelling the checkpoints and restores in flight")
+		cancelWork()
+	})
+	defer drainTimer.Stop()
+	work.Wait()
 	return nil
 }
 
@@ -515,18 +530,26 @@ func (w *NodeController) restorePodRelevant(pod *corev1.Pod) bool {
 		(hasFinalizer(pod, restorePodFinalizer) || w.restorePodRequested(pod))
 }
 
-// runRestoreQueue gives each pod its own goroutine. A CRIU run holds it for minutes and must not
-// head-of-line block unrelated pods, and there is no fixed worker count to bound it: the node's
-// GPUs and pod capacity already cap how many restores can exist, and a count low enough to matter
-// would instead leave deleted pods Terminating behind the queue, since the restore finalizer comes
-// off in processRestoreQueueItem.
-func (w *NodeController) runRestoreQueue(ctx context.Context) {
+// runQueue gives each key the queue delivers its own goroutine in work, until the queue shuts
+// down. A CRIU run holds it for minutes and must not head-of-line block unrelated keys, and there
+// is no fixed worker count to bound it: the node's GPUs and pod capacity already cap how many
+// captures and restores can exist, and a count low enough to matter would instead leave deleted
+// pods Terminating behind the queue, since the restore finalizer comes off in
+// processRestoreQueueItem. Per-key exclusion still comes from the queue itself.
+//
+// A key delivered after ctx ended is dropped: a queue that shut down still delivers the keys it
+// held, and no capture or restore may start during a shutdown.
+func runQueue[T comparable](ctx context.Context, queue workqueue.TypedInterface[T], work *sync.WaitGroup, process func(T)) {
 	for {
-		key, shutdown := w.restoreQueue.Get()
+		key, shutdown := queue.Get()
 		if shutdown {
 			return
 		}
-		go w.processRestoreQueueItem(ctx, key)
+		if ctx.Err() != nil {
+			queue.Done(key)
+			continue
+		}
+		work.Go(func() { process(key) })
 	}
 }
 
@@ -1611,18 +1634,6 @@ func (w *NodeController) enqueueCaptureForSourcePod(obj interface{}) {
 		if content, ok := contentFromInformerObj(obj); ok {
 			w.captureQueue.Add(content.Name)
 		}
-	}
-}
-
-// runCaptureQueue gives each work order its own goroutine, for the same reasons as the restore
-// queue. Per-key exclusion still comes from the queue itself.
-func (w *NodeController) runCaptureQueue(ctx context.Context) {
-	for {
-		name, shutdown := w.captureQueue.Get()
-		if shutdown {
-			return
-		}
-		go w.processCaptureQueueItem(ctx, name)
 	}
 }
 

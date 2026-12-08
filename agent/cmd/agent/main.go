@@ -27,6 +27,11 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 )
 
+// drainTimeoutEnv holds AgentConfig.DrainTimeout as a Go duration. The chart
+// sets it below the Pod's termination grace period, so the agent stops on its
+// own before kubelet kills it.
+const drainTimeoutEnv = "SNAPSHOT_DRAIN_TIMEOUT"
+
 func main() {
 	runtimeType := flag.String("runtime", cmp.Or(os.Getenv("RUNTIME_TYPE"), snapshotruntime.RuntimeContainerd),
 		"Container runtime backend: containerd or crio")
@@ -43,6 +48,11 @@ func main() {
 	}
 	if err := cfg.Validate(); err != nil {
 		fatal(agentLog, err, "Invalid configuration")
+	}
+	if v := os.Getenv(drainTimeoutEnv); v != "" {
+		if cfg.DrainTimeout, err = time.ParseDuration(v); err != nil {
+			fatal(agentLog, err, "Invalid "+drainTimeoutEnv)
+		}
 	}
 	// A host value that cannot be read is unknown, never fatal: the node keeps
 	// capturing and restoring, and the checks that need it do not apply.
@@ -102,18 +112,23 @@ func main() {
 	// The controller, and the plugin when it registers, run until shutdown. If
 	// either stops early, the agent exits and the DaemonSet restarts it.
 	group, groupCtx := errgroup.WithContext(rootCtx)
+	// A shutdown ends the controller only after the restores in flight, and
+	// those need the plugin. So the plugin runs until the controller returns.
+	pluginCtx, stopPlugin := context.WithCancel(context.Background())
+	defer stopPlugin()
 	// The plugin registers before the controller runs, so every restore knows
 	// whether the node has the restore proxy.
 	plugin := nri.NewPlugin(nodeController, rootLog.WithName("nri"), os.Getenv(nri.HostNamespaceEnv))
-	if err := plugin.Start(groupCtx); err != nil {
+	if err := plugin.Start(pluginCtx); err != nil {
 		agentLog.Error(err, "Restoring without the restore proxy: restore containers keep their own command as PID 1")
 		nodeController.RestoreWithoutProxy()
 	} else {
 		group.Go(func() error {
-			return untilShutdown(rootCtx, "NRI plugin", plugin.Wait(groupCtx))
+			return untilShutdown(rootCtx, "NRI plugin", plugin.Wait(pluginCtx))
 		})
 	}
 	group.Go(func() error {
+		defer stopPlugin()
 		return untilShutdown(rootCtx, "snapshot node controller", nodeController.Run(groupCtx))
 	})
 	if runErr := group.Wait(); runErr != nil {

@@ -23,7 +23,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	clientgotesting "k8s.io/client-go/testing"
@@ -36,6 +38,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -2043,4 +2046,88 @@ func TestRestoreArtifactReady(t *testing.T) {
 	require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
 	_, err = w.restoreArtifactReady(testr.New(t), "inference/restore-worker", file)
 	require.Error(t, err)
+}
+
+// startRunWithCapture starts Run with one work order on the node, whose dump
+// is dump. It returns the function that shuts Run down, and Run's result.
+func startRunWithCapture(t *testing.T, drainTimeout time.Duration, dump func(context.Context) error) (context.CancelFunc, <-chan error) {
+	t.Helper()
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	w := makeNodeController(t, &fakeCheckpointer{}, content, makeSourcePod())
+	w.config.DrainTimeout = drainTimeout
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	w.checkpointFn = func(ctx context.Context, _ CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		return nil, dump(ctx)
+	}
+	w.restoreQueue = workqueue.NewTypedDelayingQueue[client.ObjectKey]()
+	w.stopCh = make(chan struct{})
+	// Run reads work orders through its own informer.
+	object := mustUnstructured(t, content)
+	object.SetGroupVersionKind(snapshotv1alpha1.GroupVersion.WithKind("PodSnapshotContent"))
+	w.dynClient = dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{podSnapshotContentGVR: "PodSnapshotContentList"}, object)
+
+	ctx, shutdown := context.WithCancel(context.Background())
+	t.Cleanup(shutdown)
+	stopped := make(chan error, 1)
+	go func() { stopped <- w.Run(ctx) }()
+	return shutdown, stopped
+}
+
+// TestRunWaitsForCaptureInFlight proves a shutdown neither cancels a capture
+// in flight nor lets Run return before the capture ends.
+func TestRunWaitsForCaptureInFlight(t *testing.T) {
+	dumpCtx := make(chan context.Context, 1)
+	release := make(chan struct{})
+	shutdown, stopped := startRunWithCapture(t, time.Minute, func(ctx context.Context) error {
+		dumpCtx <- ctx
+		<-release
+		return nil
+	})
+	ctx := <-dumpCtx
+
+	shutdown()
+	select {
+	case <-stopped:
+		t.Fatal("Run returned with a capture in flight")
+	case <-time.After(100 * time.Millisecond):
+	}
+	require.NoError(t, ctx.Err(), "the shutdown cancelled the capture in flight")
+
+	close(release)
+	require.NoError(t, <-stopped)
+}
+
+// TestRunCancelsCaptureInFlightAfterDrainTimeout proves a capture that
+// outlasts the drain timeout is cancelled, so Run returns.
+func TestRunCancelsCaptureInFlightAfterDrainTimeout(t *testing.T) {
+	started := make(chan struct{}, 1)
+	shutdown, stopped := startRunWithCapture(t, 10*time.Millisecond, func(ctx context.Context) error {
+		started <- struct{}{}
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	<-started
+
+	shutdown()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not cancel the capture in flight after the drain timeout")
+	}
+}
+
+// TestRunQueueDropsKeysAfterShutdown proves a key the queue still held at
+// shutdown does not start.
+func TestRunQueueDropsKeysAfterShutdown(t *testing.T) {
+	queue := workqueue.NewTyped[string]()
+	queue.Add("queued")
+	ctx, shutdown := context.WithCancel(context.Background())
+	shutdown()
+	queue.ShutDown()
+
+	var work sync.WaitGroup
+	runQueue(ctx, queue, &work, func(key string) { t.Errorf("started %q after the shutdown", key) })
+	work.Wait()
 }
