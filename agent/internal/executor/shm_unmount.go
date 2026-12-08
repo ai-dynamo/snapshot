@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 
@@ -67,17 +69,26 @@ func describeShmHolders(procRoot, shmPath string) string {
 	}
 
 	ownNS := ownMountNamespace(procRoot)
+	shmDev := shmMountDevice(procRoot)
 	var holders []shmHolder
 	for _, process := range processes {
-		// Only a process in this mount namespace can hold this /dev/shm busy:
-		// a Pod with shareProcessNamespace lists every process in the PID
-		// namespace, including sidecars holding their own /dev/shm. A
-		// namespace that cannot be read is kept — the report is best effort,
-		// and skipping an unreadable process could hide a real holder.
+		// Prefer same-namespace processes: a Pod with shareProcessNamespace
+		// lists every process in the PID namespace, including sidecars whose
+		// /dev/shm is a different tmpfs. A process that entered another mount
+		// namespace, though, keeps the files it opened here — the open file
+		// pins the mount it was opened on across setns — so a cross-namespace
+		// process is skipped only when its open references carry a different
+		// mount's device. When that device, or the candidate's references,
+		// cannot be read, the process is kept: the report is best effort, and
+		// skipping it could hide a real holder.
+		crossNamespace := false
 		if ownNS != "" {
-			if procNS, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(process.ObservedPID), "ns", "mnt")); err == nil && procNS != ownNS {
-				continue
+			if procNS, err := os.Readlink(filepath.Join(procRoot, strconv.Itoa(process.ObservedPID), "ns", "mnt")); err == nil {
+				crossNamespace = procNS != ownNS
 			}
+		}
+		if crossNamespace && !referencesOurShmMount(procRoot, process.ObservedPID, shmDev) {
+			continue
 		}
 		references := shmProcessReferences(procRoot, process.ObservedPID, shmPath)
 		if len(references) == 0 {
@@ -114,6 +125,85 @@ func ownMountNamespace(procRoot string) string {
 		return ""
 	}
 	return target
+}
+
+// shmMountDevice returns the device of the tmpfs mounted at shmPath in
+// nsrestore's own view, from procRoot's self mountinfo. Empty when there is no
+// such mount or it cannot be read.
+func shmMountDevice(procRoot string) string {
+	data, err := os.ReadFile(filepath.Join(procRoot, "self", "mountinfo"))
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		// mountinfo: ID parent device root mountpoint options... - fstype ...
+		if len(fields) < 7 {
+			continue
+		}
+		separator := slices.Index(fields, "-")
+		if separator < 4 || separator+1 >= len(fields) {
+			continue
+		}
+		if fields[4] == shmMountPath && fields[separator+1] == "tmpfs" {
+			return fields[2]
+		}
+	}
+	return ""
+}
+
+// referencesOurShmMount reports whether a cross-namespace process keeps a
+// reference on the mount device of our shm tmpfs. An open file pins the mount
+// it was opened on across setns, and st_dev of the proc symlink target, and
+// the dev field of a maps line, identify that mount. An unknown device keeps
+// the candidate: the report is best effort.
+func referencesOurShmMount(procRoot string, pid int, shmDev string) bool {
+	if shmDev == "" {
+		return true
+	}
+	processDir := filepath.Join(procRoot, strconv.Itoa(pid))
+	if shmDeviceOf(filepath.Join(processDir, "cwd")) == shmDev {
+		return true
+	}
+	if shmDeviceOf(filepath.Join(processDir, "root")) == shmDev {
+		return true
+	}
+	fdDir := filepath.Join(processDir, "fd")
+	if entries, err := os.ReadDir(fdDir); err == nil {
+		for _, entry := range entries {
+			if shmDeviceOf(filepath.Join(fdDir, entry.Name())) == shmDev {
+				return true
+			}
+		}
+	}
+	maps, err := os.Open(filepath.Join(processDir, "maps"))
+	if err != nil {
+		return false
+	}
+	defer maps.Close()
+	scanner := bufio.NewScanner(maps)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) >= 4 && fields[3] == shmDev {
+			return true
+		}
+	}
+	return false
+}
+
+// shmDeviceOf stats a proc path (an fd symlink, cwd, root) and returns the
+// device of the mount holding the file. Empty when it cannot be read. A var so
+// tests can stub the device of symlink targets that only exist on a real proc.
+var shmDeviceOf = func(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return ""
+	}
+	return fmt.Sprintf("%d:%d", unix.Major(stat.Dev), unix.Minor(stat.Dev))
 }
 
 // shmProcessReferences returns the kinds of references one process has to

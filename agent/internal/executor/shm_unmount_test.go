@@ -195,6 +195,7 @@ func TestDescribeShmHolders(t *testing.T) {
 
 func TestDescribeShmHoldersSkipsOtherMountNamespaces(t *testing.T) {
 	procRoot := t.TempDir()
+	writeShmMountInfo(t, procRoot, "0:42")
 	// nsrestore's own mount namespace, as /proc/self/ns/mnt reports it.
 	if err := os.MkdirAll(filepath.Join(procRoot, "self", "ns"), 0700); err != nil {
 		t.Fatal(err)
@@ -209,14 +210,64 @@ func TestDescribeShmHoldersSkipsOtherMountNamespaces(t *testing.T) {
 	addShmFD(t, sameNS, "3", "/dev/shm/ipc")
 
 	// A sidecar in another mount namespace (a Pod with shareProcessNamespace)
-	// holds its own /dev/shm, not this one, and must not be reported.
+	// holds its own /dev/shm: its open references carry a different device.
 	otherNS := writeShmProcess(t, procRoot, 21, "/usr/bin/sidecar\x00")
 	addShmMountNS(t, otherNS, "mnt:[2]")
 	addShmFD(t, otherNS, "3", "/dev/shm/ipc")
+	stubShmDeviceOf(t, map[string]string{"/21/": "0:99"})
 
 	want := `pid 20 "worker" (fd)`
 	if got := describeShmHolders(procRoot, shmMountPath); got != want {
 		t.Errorf("describeShmHolders() = %q, want %q", got, want)
+	}
+}
+
+// A process that opened /dev/shm here and then entered another mount
+// namespace keeps the mount pinned through its open file: the device of its
+// fd target is this tmpfs, and it must stay in the report.
+func TestDescribeShmHoldersRetainsCrossNamespaceHolders(t *testing.T) {
+	procRoot := t.TempDir()
+	writeShmMountInfo(t, procRoot, "0:42")
+	if err := os.MkdirAll(filepath.Join(procRoot, "self", "ns"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[1]", filepath.Join(procRoot, "self", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+
+	jumped := writeShmProcess(t, procRoot, 20, "/usr/bin/worker\x00")
+	addShmMountNS(t, jumped, "mnt:[2]")
+	addShmFD(t, jumped, "3", "/dev/shm/ipc")
+	stubShmDeviceOf(t, map[string]string{"/20/fd/3": "0:42"})
+
+	want := `pid 20 "worker" (fd)`
+	if got := describeShmHolders(procRoot, shmMountPath); got != want {
+		t.Errorf("describeShmHolders() = %q, want %q", got, want)
+	}
+}
+
+func writeShmMountInfo(t *testing.T, procRoot, device string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(procRoot, "self"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf("36 35 %s / /dev/shm rw,nosuid,nodev - tmpfs shm rw,uid=0\n", device)
+	if err := os.WriteFile(filepath.Join(procRoot, "self", "mountinfo"), []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func stubShmDeviceOf(t *testing.T, devices map[string]string) {
+	t.Helper()
+	original := shmDeviceOf
+	t.Cleanup(func() { shmDeviceOf = original })
+	shmDeviceOf = func(path string) string {
+		for fragment, device := range devices {
+			if strings.Contains(path, fragment) {
+				return device
+			}
+		}
+		return ""
 	}
 }
 
