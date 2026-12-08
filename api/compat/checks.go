@@ -293,7 +293,7 @@ const CheckLSMLabels Check = "lsm-labels"
 // CheckUserNamespace refuses a restore into a container with a user namespace
 // of its own, as with hostUsers: false. Snapshot supports the node's user
 // namespace only: the agent takes the users in the runtime spec for the node's,
-// as when it gives the restore environment to the container's user. It sits
+// as when it gives the refresh environment to the container's user. It sits
 // outside the policy table, and the compatibility bypass does not waive it.
 const CheckUserNamespace Check = "user-namespace"
 

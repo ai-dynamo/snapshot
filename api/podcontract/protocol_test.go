@@ -226,7 +226,7 @@ func TestParseRestoreComplete(t *testing.T) {
 
 func TestIsReservedControlFile(t *testing.T) {
 	reserved := []string{
-		RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RestoreEnvironmentFile,
+		RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RefreshEnvironmentFile,
 		RestoreProxyBinaryName, CUDAJobFileName,
 	}
 	for _, name := range reserved {

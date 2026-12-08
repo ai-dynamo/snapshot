@@ -128,7 +128,7 @@ const (
 	// the container's own command in its place (an in-place cold start).
 	ColdStartFile = "cold-start"
 
-	// RestoreEnvironmentFile is written by the Snapshot agent before it
+	// RefreshEnvironmentFile is written by the Snapshot agent before it
 	// restores into a destination container, so it exists before
 	// RestoreCompleteFile does. It holds the environment the container runtime
 	// gives the destination container's own process, with Kubernetes
@@ -141,7 +141,7 @@ const (
 	// container's process starts as, and only that user can read it, because
 	// the environment can hold Secret values. A restored process that runs as
 	// another user cannot read it.
-	RestoreEnvironmentFile = "restore-environment"
+	RefreshEnvironmentFile = "refresh-environment"
 
 	// RestoreCompletePIDKey names the restored process's PID, relative to the
 	// destination container's PID namespace, in RestoreCompleteFile.
@@ -166,7 +166,7 @@ const (
 // action must not name one: writing it would act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
-	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RestoreEnvironmentFile,
+	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RefreshEnvironmentFile,
 		RestoreProxyBinaryName, CUDAJobFileName:
 		return true
 	}

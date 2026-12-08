@@ -42,9 +42,9 @@ var execNSRestoreFunc = execNSRestore
 // stats the restored process through /host/proc, which only exists on a real node.
 var validateRestoredProcessFunc = validateRestoredProcess
 
-// writeRestoreEnvironmentFunc is overridden in tests: it writes through
+// writeRefreshEnvironmentFunc is overridden in tests: it writes through
 // /host/proc, which only exists on a real node.
-var writeRestoreEnvironmentFunc = snapshotruntime.WriteRestoreEnvironment
+var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 
 // hostProcPath is overridden in tests: GPU listing reads the host's driver
 // procfs, which only exists on a real node.
@@ -302,8 +302,8 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 
 	// The first change to the destination, and before CRIU, so the file is
 	// there before the restored process runs.
-	if err := writeRestoreEnvironmentFunc(snap.PlaceholderPID, snap.Process); err != nil {
-		return RestoreResult{}, failStep(StepWriteRestoreEnv, err)
+	if err := writeRefreshEnvironmentFunc(snap.PlaceholderPID, snap.Process); err != nil {
+		return RestoreResult{}, failStep(StepWriteRefreshEnv, err)
 	}
 
 	bundleMount, err := mounts.MountBundle(ctx, snap.PlaceholderPID)
