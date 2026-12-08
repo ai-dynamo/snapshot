@@ -200,6 +200,20 @@ type restoreResult struct {
 	state       restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
+	// coldStartPID is the host PID of the restore proxy of a destination that
+	// failed or was refused, and is held to cold start. The agent writes the
+	// trigger to this process, the one it checked. It is 0 for any other result.
+	coldStartPID int
+	// coldStartRelease ends the restore of a held destination as it does
+	// without the feature: it writes restore-failed and kills the placeholder.
+	// The pass calls it when it cannot start the cold start.
+	coldStartRelease func(ctx context.Context)
+	// coldStartRequested is true once the pass has written the trigger, so a
+	// later pass does not write it again.
+	coldStartRequested bool
+	// coldStartFailure says why the pass could not start the cold start of a
+	// destination that was held. It is empty for any other result.
+	coldStartFailure string
 }
 
 type restorePendingError struct {
@@ -623,7 +637,9 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	condition := findRestoredCondition(pod)
 	eventType := corev1.EventTypeWarning
 	reason := restoreAlreadyFailedReason
-	message := condition.Message
+	// After an agent restart, a Pod whose message says that a cold start was
+	// chosen may have one that the restart interrupted.
+	message := w.recoverColdStarts(ctx, pod, condition)
 
 	switch {
 	case isRestoreSucceeded(pod):
@@ -691,7 +707,9 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	// captured on is readable, and still before any of the restore is attempted.
 	skipCompatCheck := w.skipCompatCheckRequested(pod)
 	if err := w.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
-		return nil, err
+		// A refusal keeps the plan: a Pod that asks for a cold start needs its
+		// destinations to start one.
+		return nil, &preflightRefusal{error: err, plan: &restorePlan{artifact: artifact, mappings: mappings}}
 	}
 	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
 		return nil, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s/%s to receive an IP address", pod.Namespace, pod.Name))
@@ -1016,6 +1034,12 @@ type restoreTally struct {
 	incompatibilityReasons []string
 	// failureReasons holds "<destination>: <cause>" for each failed destination.
 	failureReasons []string
+	// coldStarted holds the failed or refused destinations that are held to
+	// cold start. They are also in failed or incompatible.
+	coldStarted []string
+	// coldStartFailures holds the failed or refused destinations whose cold
+	// start the pass could not start. They are also in failed or incompatible.
+	coldStartFailures []coldStartFailure
 }
 
 type restoreVerdict struct {
@@ -1037,6 +1061,11 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 		}
 		return true
 	}
+	if len(tally.coldStarted) != 0 {
+		verdict = w.startColdStarts(ctx, pod, results, func(results []restoreResult) restoreVerdict {
+			return tallyRestoreResults(results).verdict(artifact.SnapshotName)
+		})
+	}
 	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil
 }
 
@@ -1048,6 +1077,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.succeeded = append(tally.succeeded, result.destination)
 		case restoreResultFailed:
 			tally.failed = append(tally.failed, result.destination)
+			tally.markColdStart(result)
 			reason := result.destination
 			if result.reason != "" {
 				reason = fmt.Sprintf("%s: %s", result.destination, result.reason)
@@ -1057,6 +1087,7 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.pending = append(tally.pending, result.destination)
 		case restoreResultIncompatible:
 			tally.incompatible = append(tally.incompatible, result.destination)
+			tally.markColdStart(result)
 			reason := result.reason
 			if len(results) > 1 {
 				reason = fmt.Sprintf("%s: %s", result.destination, reason)
@@ -1075,9 +1106,42 @@ func logWithStep(log logr.Logger, err error) logr.Logger {
 	return log
 }
 
+// markColdStart lists a failed or refused destination that is held to cold
+// start, or whose cold start the pass could not start.
+func (t *restoreTally) markColdStart(result restoreResult) {
+	if result.coldStartPID != 0 {
+		t.coldStarted = append(t.coldStarted, result.destination)
+	}
+	if result.coldStartFailure != "" {
+		t.coldStartFailures = append(t.coldStartFailures, coldStartFailure{destination: result.destination, cause: result.coldStartFailure})
+	}
+}
+
 // verdict concludes one pass, still in progress or terminal, from the counts
-// alone.
+// alone. A terminal verdict whose Pod has a destination held to cold start
+// ends its message with the fallback sentence, and one whose cold start could
+// not start says so. The reason stays the one the counts give.
 func (t restoreTally) verdict(snapshotName string) restoreVerdict {
+	return t.withColdStart(t.outcomeVerdict(snapshotName))
+}
+
+// withColdStart ends the message of a terminal verdict with the sentences for
+// the destinations held to cold start and for those whose cold start could not
+// start. A verdict of a pass that is not over is left as it is.
+func (t restoreTally) withColdStart(verdict restoreVerdict) restoreVerdict {
+	if len(t.pending) != 0 {
+		return verdict
+	}
+	if len(t.coldStarted) != 0 {
+		verdict.message = withFallbackSentence(verdict.message, t.coldStarted, t.total)
+	}
+	if len(t.coldStartFailures) != 0 {
+		verdict.message = withFallbackFailedSentence(verdict.message, t.coldStartFailures, t.total)
+	}
+	return verdict
+}
+
+func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 	switch {
 	case len(t.pending) != 0:
 		return restoreVerdict{
@@ -1183,6 +1247,11 @@ func (w *NodeController) restoreDestinationOnce(
 		if errors.Is(err, errRestoreInterrupted) || errors.Is(err, errRetryScheduled) {
 			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
+		}
+		var held *heldForColdStart
+		if errors.As(err, &held) {
+			result.coldStartPID = held.pid
+			result.coldStartRelease = held.release
 		}
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
@@ -1290,7 +1359,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 		return err
 	}
 	if err != nil {
-		return op.failRestore(ctx, err)
+		return op.failOrHold(ctx, err)
 	}
 	op.announceAttempt(ctx, record)
 
@@ -1318,6 +1387,11 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			// straight back into the same refusal.
 			if record.RetryLimit > 0 {
 				op.forgetAttempts()
+			}
+			// A refused destination has nothing to release: today its
+			// placeholder keeps running.
+			if held := op.holdForColdStart(ctx, incompatible, nil); held != nil {
+				return held
 			}
 			return incompatible
 		}
@@ -1630,6 +1704,12 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
+		var refusal *preflightRefusal
+		if errors.As(cause, &refusal) {
+			if requeue, handled := w.coldStartRefused(ctx, pod, refusal.plan, incompatible); handled {
+				return requeue
+			}
+		}
 		return w.refuseRestore(ctx, pod, incompatible)
 	}
 
