@@ -359,13 +359,31 @@ func readRelayBody(r io.Reader, size int64, req *relayRequest) error {
 		return err
 	}
 	dec := newRelayDecoder(body)
-	if err := dec.fields(map[string]any{
+	seen, err := dec.fields(map[string]any{
 		"op": &req.Op, "id": &req.ID, "key": &req.Key, "value": &req.Value, "wait_ms": &req.WaitMS,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("decode a frame: %w", err)
 	}
 	if dec.body.Len() > 0 {
 		return fmt.Errorf("a frame has %d bytes after its message", dec.body.Len())
+	}
+	required := []string{"op", "id"}
+	switch req.Op {
+	case opGet:
+		required = append(required, "key", "wait_ms")
+	case opInsert:
+		required = append(required, "key", "value")
+	case opDelete:
+		required = append(required, "key")
+	}
+	for _, name := range required {
+		if !seen[name] {
+			return fmt.Errorf("relay request is missing %q", name)
+		}
+	}
+	if len(seen) != len(required) {
+		return fmt.Errorf("unexpected fields for relay operation %.80q", req.Op)
 	}
 	return nil
 }

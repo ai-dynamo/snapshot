@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/netip"
 	"slices"
@@ -91,13 +92,13 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 		call(t, r.conn, map[string]any{"op": "insert", "id": 2, "key": "x", "value": []byte("x")}),
 		"a waiting get does not hold up a later request")
 	assert.Equal(t, answer{"id": uint64(1), "ok": false, "code": "INVALID"},
-		call(t, r.conn, map[string]any{"op": "get", "id": 1, "key": "x"}))
+		call(t, r.conn, map[string]any{"op": "get", "id": 1, "key": "x", "wait_ms": 0}))
 	assert.Equal(t, answer{"id": uint64(3), "ok": false, "code": "INVALID"},
 		call(t, r.conn, map[string]any{"op": "rename", "id": 3}))
 	assert.Equal(t, answer{"id": uint64(4), "ok": false, "code": "EXISTS"},
 		call(t, r.conn, map[string]any{"op": "insert", "id": 4, "key": "x", "value": []byte("y")}))
 	assert.Equal(t, answer{"id": uint64(5), "ok": false, "code": "NOT_FOUND"},
-		call(t, r.conn, map[string]any{"op": "get", "id": 5, "key": "y"}), "a zero wait does not wait")
+		call(t, r.conn, map[string]any{"op": "get", "id": 5, "key": "y", "wait_ms": 0}), "a zero wait does not wait")
 
 	require.NoError(t, peer.Insert(within(t), "inspect.1.cmd", []byte{}))
 	assert.Equal(t, answer{"id": uint64(1), "ok": true, "value": []byte{}}, read(t, r.conn),
@@ -482,7 +483,7 @@ func TestRelayThatStopsReadingDoesNotHoldTheAgent(t *testing.T) {
 			// The pipe is unbuffered. Reading just the header keeps the
 			// agent's writer blocked on the rest of the answer.
 			require.NoError(t, members[1].session.CuInterpose().Insert(within(t), "records", []byte("value")))
-			write(t, conn, map[string]any{"op": "get", "id": 1, "key": "records"})
+			write(t, conn, map[string]any{"op": "get", "id": 1, "key": "records", "wait_ms": 0})
 			var header [4]byte
 			_, err := io.ReadFull(conn, header[:])
 			require.NoError(t, err)
@@ -515,8 +516,8 @@ func TestRelayFrameWithAnUnknownFieldEndsTheService(t *testing.T) {
 }
 
 func TestRelayValueFitsItsFrame(t *testing.T) {
-	for _, value := range [][]byte{nil, {}, []byte("records"), bytes.Repeat([]byte("r"), 1<<16)} {
-		body := frame(t, map[string]any{"value": value})[4:]
+	for _, value := range [][]byte{{}, []byte("records"), bytes.Repeat([]byte("r"), 1<<16)} {
+		body := frame(t, map[string]any{"op": "insert", "id": 0, "key": "x", "value": value})[4:]
 		var req relayRequest
 		require.NoError(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req))
 		require.Equal(t, value, req.Value)
@@ -526,6 +527,53 @@ func TestRelayValueFitsItsFrame(t *testing.T) {
 	var req relayRequest
 	require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req),
 		"declares 5 bytes with 4 left in the frame")
+}
+
+func TestRelayRequestRequiresItsOperationsFields(t *testing.T) {
+	for _, tc := range []struct {
+		request map[string]any
+		want    string
+	}{
+		{map[string]any{"id": 0}, `missing "op"`},
+		{map[string]any{"op": "fail"}, `missing "id"`},
+		{map[string]any{"op": "delete", "id": 0}, `missing "key"`},
+		{map[string]any{"op": "get", "id": 0, "key": "x"}, `missing "wait_ms"`},
+		{map[string]any{"op": "insert", "id": 0, "key": "x"}, `missing "value"`},
+		{map[string]any{"op": "insert", "id": 0, "key": "x", "value": nil}, "unexpected MessagePack type"},
+		{map[string]any{"op": "delete", "id": 0, "key": "x", "wait_ms": 0}, "unexpected fields"},
+	} {
+		body := frame(t, tc.request)[4:]
+		var req relayRequest
+		require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req), tc.want)
+	}
+	// A map with two id entries cannot be represented by a Go map.
+	body := []byte("\x83\xa2op\xa4fail\xa2id\x00\xa2id\x01")
+	var req relayRequest
+	require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req), `duplicate field "id"`)
+}
+
+func TestRelayIDsAndWaitsRequireNonnegativeIntegers(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  uint64
+	}{
+		{0, 0}, {int16(7), 7}, {uint64(math.MaxUint64), math.MaxUint64},
+	} {
+		body := frame(t, map[string]any{"op": "get", "key": "x", "id": tc.value, "wait_ms": tc.value})[4:]
+		var req relayRequest
+		require.NoError(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req))
+		require.Equal(t, tc.want, req.ID)
+		require.Equal(t, tc.want, req.WaitMS)
+	}
+	for _, field := range []string{"id", "wait_ms"} {
+		for _, value := range []any{nil, -1, int64(-33), 0.5} {
+			request := map[string]any{"op": "get", "key": "x", "id": 0, "wait_ms": 0}
+			request[field] = value
+			body := frame(t, request)[4:]
+			var req relayRequest
+			require.Error(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req), "%s=%v", field, value)
+		}
+	}
 }
 
 func TestRelayTextFitsItsFrame(t *testing.T) {
@@ -721,7 +769,7 @@ func TestFabricPeersRefusesARecordItCannotUse(t *testing.T) {
 		{
 			name:    "second field would erase a peer",
 			record:  "\x81\x00\x83\xa5peers\x91\x01\xa9multicast\x90\xa5peers\x90",
-			wantErr: "duplicate inspection field",
+			wantErr: `duplicate field "peers"`,
 		},
 		{
 			name:    "second entry would erase a rank's information",

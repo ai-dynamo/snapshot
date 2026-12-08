@@ -26,9 +26,16 @@ func newRelayDecoder(data []byte) *relayDecoder {
 	return &relayDecoder{Decoder: msgpack.NewDecoder(body), body: body}
 }
 
-func (d *relayDecoder) bytes() ([]byte, error) {
+func (d *relayDecoder) bytes(matches func(byte) bool) ([]byte, error) {
+	code, err := d.PeekCode()
+	if err != nil {
+		return nil, err
+	}
+	if !matches(code) {
+		return nil, fmt.Errorf("unexpected MessagePack type %#x for a byte field", code)
+	}
 	n, err := d.DecodeBytesLen()
-	if err != nil || n == -1 {
+	if err != nil {
 		return nil, err
 	}
 	if n < 0 || n > d.body.Len() {
@@ -55,38 +62,61 @@ func (d *relayDecoder) mapLen() (int, error) {
 
 // fields accepts the named fields of one map and refuses an unknown name
 // before reading its value. Keys and values use the same bounded byte reader.
-func (d *relayDecoder) fields(fields map[string]any) error {
+func (d *relayDecoder) fields(fields map[string]any) (map[string]bool, error) {
 	n, err := d.mapLen()
 	if err != nil {
-		return err
+		return nil, err
 	}
+	seen := make(map[string]bool, len(fields))
 	for range n {
-		name, err := d.bytes()
+		raw, err := d.bytes(msgpcode.IsString)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		switch dst := fields[string(name)].(type) {
+		name := string(raw)
+		if seen[name] {
+			return nil, fmt.Errorf("duplicate field %.80q", name)
+		}
+		switch dst := fields[name].(type) {
 		case *string:
 			var b []byte
-			b, err = d.bytes()
+			b, err = d.bytes(msgpcode.IsString)
 			*dst = string(b)
 		case *[]byte:
-			*dst, err = d.bytes()
+			*dst, err = d.bytes(msgpcode.IsBin)
 		case *uint64:
-			*dst, err = d.DecodeUint64()
+			*dst, err = d.unsigned()
 		case *[]int:
-			if *dst != nil {
-				return fmt.Errorf("duplicate inspection field %q", name)
-			}
 			err = d.ranks(dst)
 		default:
-			return fmt.Errorf("unknown field %.80q", name)
+			return nil, fmt.Errorf("unknown field %.80q", name)
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
+		seen[name] = true
 	}
-	return nil
+	return seen, nil
+}
+
+// DecodeUint64 also accepts nil and wraps signed negatives. Only an unsigned
+// wire type needs the full uint64 range. Decode other integers with their sign.
+func (d *relayDecoder) unsigned() (uint64, error) {
+	code, err := d.PeekCode()
+	if err != nil {
+		return 0, err
+	}
+	if code >= msgpcode.Uint8 && code <= msgpcode.Uint64 {
+		return d.DecodeUint64()
+	}
+	if code == msgpcode.Nil {
+		return 0, errors.New("expected a nonnegative integer")
+	}
+	n, err := d.DecodeInt64()
+	if n < 0 {
+		return 0, errors.New("expected a nonnegative integer")
+	}
+	return uint64(n), err
 }
 
 func (d *relayDecoder) ranks(dst *[]int) error {
@@ -147,7 +177,7 @@ func decodeFabricPeers(data []byte, rank, members int) (own FabricPeers, found b
 		}
 		seen[r] = true
 		var entry FabricPeers
-		if err := d.fields(map[string]any{
+		if _, err := d.fields(map[string]any{
 			"peers": &entry.Peers, "multicast": &entry.Multicast,
 		}); err != nil {
 			return own, false, err
