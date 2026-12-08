@@ -95,6 +95,21 @@ const (
 	// Pod's one restore was already used.
 	RestoreFailedFile = "restore-failed"
 
+	// RefreshEnvironmentFile is written by the Snapshot agent before it
+	// restores into a destination container, so it exists before
+	// RestoreCompleteFile does. It holds the environment the container runtime
+	// gives the destination container's own process, with Kubernetes
+	// references such as the Downward API and Secrets already resolved. The
+	// restored process keeps the source Pod's environment, and reads this file
+	// for values that must follow the restore Pod, such as its name.
+	//
+	// The format is that of /proc/<pid>/environ: NAME=value entries, each
+	// followed by a NUL byte. The file belongs to the user and group the
+	// container's process starts as, and only that user can read it, because
+	// the environment can hold Secret values. A restored process that runs as
+	// another user cannot read it.
+	RefreshEnvironmentFile = "refresh-environment"
+
 	// RestoreCompletePIDKey names the restored process's PID, relative to the
 	// destination container's PID namespace, in RestoreCompleteFile.
 	RestoreCompletePIDKey = "pid"
@@ -114,7 +129,8 @@ const (
 // action must not name one: writing it would act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
-	case RestoreCompleteFile, RestoreFailedFile, RestoreProxyBinaryName, CUDAJobFileName:
+	case RestoreCompleteFile, RestoreFailedFile, RefreshEnvironmentFile,
+		RestoreProxyBinaryName, CUDAJobFileName:
 		return true
 	}
 	return false

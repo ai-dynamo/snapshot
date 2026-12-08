@@ -34,6 +34,19 @@ commit-level history for each release is on its
 
 ### Added
 
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. A restore into a
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive.
+  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
+  it on a control volume that you write yourself: the agent emits a
+  `ControlVolumeOnDisk` warning event without it.
+  See
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
+
 - Lifecycle hooks: `PodSnapshot.spec.containers` and
   `SnapshotJob.spec.podSnapshotTemplate.containers` can set a
   `checkpointReadinessProbe`, which decides when to checkpoint instead of the

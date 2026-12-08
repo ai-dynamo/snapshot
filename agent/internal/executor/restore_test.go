@@ -252,10 +252,12 @@ func TestCleanupRestoreMountsRetainsLibrariesOnlyAfterSuccess(t *testing.T) {
 	}
 }
 
-// TestMain reports the restore proxy as every container's PID 1: the fake
-// runtimes return PIDs that do not exist on the test machine.
+// TestMain reports the restore proxy as every container's PID 1, and drops
+// the refresh environment: the fake runtimes return PIDs that do not exist on
+// the test machine.
 func TestMain(m *testing.M) {
 	readInitCmdline = func(int) (string, error) { return podcontract.RestoreProxyPath, nil }
+	writeRefreshEnvironmentFunc = func(int, *specs.Process) error { return nil }
 	os.Exit(m.Run())
 }
 
@@ -268,11 +270,15 @@ type restoreFakeRuntime struct {
 	imageIDHit             bool
 	env                    []string
 	apparmorProfile        string
+	namespaces             []specs.LinuxNamespace
 }
 
 func (r *restoreFakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
 	r.resolvedID = id
-	return 123, &specs.Spec{Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile}}, nil
+	return 123, &specs.Spec{
+		Process: &specs.Process{Env: r.env, ApparmorProfile: r.apparmorProfile},
+		Linux:   &specs.Linux{Namespaces: r.namespaces},
+	}, nil
 }
 
 func (r *restoreFakeRuntime) ResolveContainerIDByPod(ctx context.Context, pod, ns, ctr string) (string, error) {
@@ -496,6 +502,36 @@ func TestInspectRestoreTakesThePlaceholdersLSMProfile(t *testing.T) {
 	var incompatible *compat.IncompatibleError
 	if !errors.As(err, &incompatible) || incompatible.Mismatches[0].Check != compat.CheckLSMLabels {
 		t.Fatalf("inspectRestore(unlabeled) = %v, want an lsm-labels refusal", err)
+	}
+}
+
+// The agent takes the spec's users for the node's, so the compatibility bypass
+// does not admit a container with a user namespace of its own.
+func TestInspectRestoreRefusesAUserNamespace(t *testing.T) {
+	manifest := types.NewCheckpointManifest(
+		"content-uid-123",
+		"main",
+		types.CRIUDumpManifest{},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.11", nil),
+		types.OverlayManifest{},
+		types.HostManifest{},
+	)
+	rt := &restoreFakeRuntime{namespaces: []specs.LinuxNamespace{{Type: specs.UserNamespace, Path: "/proc/42/ns/user"}}}
+	req := RestoreRequest{
+		ContentUID:               "content-uid-123",
+		ContainerID:              "placeholder-id",
+		PodName:                  "restore-pod",
+		PodNamespace:             "default",
+		ArtifactContainerName:    "main",
+		DestinationContainerName: "main",
+		SkipCompatCheck:          true,
+	}
+
+	_, _, err := inspectRestore(context.Background(), rt, testr.New(t), req, manifest)
+
+	var incompatible *compat.IncompatibleError
+	if !errors.As(err, &incompatible) || incompatible.Mismatches[0].Check != compat.CheckUserNamespace {
+		t.Fatalf("inspectRestore(user namespace) = %v, want a user-namespace refusal", err)
 	}
 }
 
@@ -1230,6 +1266,93 @@ func TestRestoreStepsNameTheFailingPhase(t *testing.T) {
 			}
 			if !strings.HasPrefix(err.Error(), "while "+string(tt.want)+": ") {
 				t.Fatalf("restore error = %q, want it to open with the step", err.Error())
+			}
+		})
+	}
+}
+
+// bundleMounter records the bundle mount, the first change the restore makes
+// in the placeholder.
+type bundleMounter struct{ restoreSourceMounter }
+
+func (m *bundleMounter) MountBundle(ctx context.Context, pid int) (nsmount.MountPoint, error) {
+	*m.events = append(*m.events, "mount bundle")
+	return m.restoreSourceMounter.MountBundle(ctx, pid)
+}
+
+// The refresh environment is written before anything else changes in the
+// placeholder, so it is there before the restored process runs.
+func TestRestoreWritesTheRefreshEnvironmentFirst(t *testing.T) {
+	base := t.TempDir()
+	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manifest := &types.CheckpointManifest{Artifact: types.ArtifactManifest{ContentUID: "content", ContainerName: "main"}}
+	if err := types.WriteManifest(directory, manifest); err != nil {
+		t.Fatal(err)
+	}
+	// PageBroker is unreachable, so the restore stops after the bundle mount.
+	notADirectory := filepath.Join(t.TempDir(), "not-a-directory")
+	if err := os.WriteFile(notADirectory, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	socketPath := filepath.Join(notADirectory, "pagebroker.sock")
+
+	tests := []struct {
+		name       string
+		writeErr   error
+		wantStep   Step
+		wantEvents []string
+	}{
+		{
+			name:       "written",
+			wantStep:   StepPrepareRestore,
+			wantEvents: []string{"write refresh environment", "mount bundle", "unmount bundle"},
+		},
+		{
+			name:       "write fails",
+			writeErr:   errors.New("control volume is read-only"),
+			wantStep:   StepWriteRefreshEnv,
+			wantEvents: []string{"write refresh environment"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var events []string
+			var gotPID int
+			var gotProcess *specs.Process
+			defaultWrite := writeRefreshEnvironmentFunc
+			t.Cleanup(func() { writeRefreshEnvironmentFunc = defaultWrite })
+			writeRefreshEnvironmentFunc = func(pid int, process *specs.Process) error {
+				events = append(events, "write refresh environment")
+				gotPID, gotProcess = pid, process
+				return tt.writeErr
+			}
+			rt := &restoreFakeRuntime{env: []string{"POD_NAME=restore-pod", "PATH=/usr/bin"}}
+			ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+			defer cancel()
+
+			_, err := Restore(ctx, rt, testr.New(t), RestoreRequest{
+				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				PageBrokerControlSocketPath: socketPath, SkipCompatCheck: true,
+			}, &bundleMounter{restoreSourceMounter{events: &events}})
+
+			if got := StepOf(err); got != tt.wantStep {
+				t.Fatalf("StepOf(%v) = %q, want %q", err, got, tt.wantStep)
+			}
+			if !reflect.DeepEqual(events, tt.wantEvents) {
+				t.Errorf("events = %q, want %q", events, tt.wantEvents)
+			}
+			// restoreFakeRuntime resolves every container to PID 123.
+			if gotPID != 123 {
+				t.Errorf("refresh environment written for PID %d, want the placeholder's 123", gotPID)
+			}
+			if gotProcess == nil || !reflect.DeepEqual(gotProcess.Env, rt.env) {
+				t.Errorf("refresh environment process = %+v, want the placeholder's with env %q", gotProcess, rt.env)
 			}
 		})
 	}
