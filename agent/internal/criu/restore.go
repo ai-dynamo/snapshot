@@ -38,17 +38,17 @@ var physicalNVIDIADeviceName = regexp.MustCompile(`^nvidia[0-9]+$`)
 // ExecuteRestore opens the image/work directory FDs, configures inherited
 // resources, and calls go-criu Restore. Returns the namespace-relative PID.
 // preRestore, if set, runs once CRIU has checked its options and before it
-// creates any process or mount. An error from it aborts the restore. ipMap is
-// the restore's IP map, and the restore keeps the Pod's connections to the
-// other members of its group, whose IPs the map has. postRestore, if set, runs
-// once CRIU has restored every process and socket, before it takes sockets out
-// of repair mode and resumes the tasks. An error from it aborts the restore.
+// creates any process or mount. An error from it aborts the restore. keep is
+// what the restore takes from the other members of the Pod's group: the
+// connections to them that it keeps. postRestore, if set, runs once CRIU has
+// restored every process and socket, before it takes sockets out of repair
+// mode and resumes the tasks. An error from it aborts the restore.
 func ExecuteRestore(
 	criuOpts *criurpc.CriuOpts,
 	m *types.CheckpointManifest,
 	checkpointPath string,
 	bundleDir string,
-	ipMap IPMap,
+	keep KeepPlan,
 	preRestore func() error,
 	postRestore func() error,
 	log logr.Logger,
@@ -66,7 +66,7 @@ func ExecuteRestore(
 		return 0, nil, 0, 0, err
 	}
 	prepareStart := time.Now()
-	imageDirPath, removeImageDir, err := prepareRestoreImageDir(checkpointPath, scratchDir, ipMap)
+	imageDirPath, removeImageDir, err := prepareRestoreImageDir(checkpointPath, scratchDir, keep)
 	prepare = time.Since(prepareStart)
 	if err != nil {
 		removeScratch()

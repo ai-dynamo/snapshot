@@ -215,20 +215,23 @@ of its processes runs, until every member has restored its sockets
 (`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
 on for the connections that had it, and lets CRIU continue.
 
-A connection is kept when it runs from the member's Pod IP at checkpoint to
-another member's. For a `hostNetwork` member that IP is its node's. A
-connection from any other address comes back closed on both ends. One that a
-`hostNetwork` member opens to a member on the Pod network is often such a
-connection, because many networks give a node another address to reach Pods
-from. The agent tells a member by its IP alone, so it also keeps a connection
-to anything else at a member's IP: another container of the member's Pod or,
-for a `hostNetwork` member, a service of its node. Such a connection comes
-back connected to the member's new IP, where nothing has its other end, and
-ends with a reset once the hold is lifted.
+A connection is kept when another member's checkpoint has its other end. Once
+its checkpoint is on the node, each member tells the others which established
+connections between the members' Pod IPs at checkpoint its checkpoint has, and
+keeps those that another member has from the other end. For a `hostNetwork`
+member the Pod IP is its node's. A connection from any other address comes
+back closed on both ends. One that a `hostNetwork` member opens to a member on
+the Pod network is often such a connection, because many networks give a node
+another address to reach Pods from. A connection to anything else at a
+member's IP also comes back closed, since no member's checkpoint has its other
+end: another container of the member's Pod or, for a `hostNetwork` member, a
+service of its node.
 
 **Likely causes:**
 
 - Another member failed, or the attempt's deadline passed before every member restored its sockets
+- Another member failed before it told the group of its connections (`read the connections of rank`), and its agent's log carries the step
+- The member's checkpoint has more connections to the members' IPs than it can tell the group of (`over the limit`), which is over 30,000
 - The agent could not attach the hold's filter to the restore container's cgroup. The node needs cgroup v2 and Linux 5.9 or newer, and the agent needs `CAP_BPF` and `CAP_NET_ADMIN`
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 

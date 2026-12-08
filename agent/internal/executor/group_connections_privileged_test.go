@@ -109,6 +109,8 @@ func TestKeptConnectionsOfMembersOnSwappedNodesAreAdmittedAndHeld(t *testing.T) 
 	if err := <-admitted; err != nil {
 		t.Fatal(err)
 	}
+	// The peer's image has the other end of the member's connection.
+	publishConnections(ctx, peer, criu.MemberSockets{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.2:6001", "10.0.0.1:40000")}})
 	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.1", nil),
 		types.OverlayManifest{}, types.HostManifest{})
