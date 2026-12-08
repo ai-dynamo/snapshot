@@ -166,6 +166,13 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	}
 	defer w.capturingContainers.Delete(claim)
 
+	// A checkpoint that started is never run again by an agent that does not
+	// remember starting it. That agent restarted, so it cannot know how far
+	// the checkpoint got.
+	if contentStarted(content) && !w.startedHere(content) {
+		return w.failInterruptedCapture(ctx, content, pod, containerName, errAgentRestarted)
+	}
+
 	if handled, err := w.failCheckpointOnContainerExit(ctx, content, pod); handled {
 		return err
 	}
@@ -309,6 +316,9 @@ func (w *NodeController) runCheckpoint(
 			cuInterposeRequested, contentUID, artifactPath, budget-spent, w.dumpWorthRepeating(ctx, containerPID), onDumpRepeat)
 		if err == nil {
 			return w.markCheckpointReady(ctx, content, artifactPath, containerName, artifact)
+		}
+		if errors.Is(err, errCaptureAlreadyStarted) {
+			return w.failInterruptedCapture(ctx, content, pod, containerName, err)
 		}
 
 		// Measured while the source is still suspended, so the tree the dump was

@@ -90,6 +90,43 @@ them.
 Whether the workload is still running is reported separately. See
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
 
+## A Checkpoint Fails with `CheckpointInterrupted`
+
+The checkpoint started and could not continue. Usually the `snapshot-agent`
+restarted after the checkpoint started. The agent sets the
+`Started` condition on the `PodSnapshotContent` right before the first step
+that changes the workload. An agent that restarts and finds `Started` cannot
+tell how far the checkpoint got, so it never checkpoints that workload again.
+It stops the container named in `status.startedContainerID`, which may still
+be suspended, through the container runtime, and then fails the checkpoint. A
+container that replaced it, or a Pod that replaced the source Pod, is left
+alone. While the kubelet has not reported the source container, or the runtime
+does not stop it, the agent tries again and the checkpoint stays unfinished.
+The source Pod gets a `CheckpointInterrupted` event, and a
+`SourcePodTerminated` event when the container was stopped.
+
+The agent that started a checkpoint fails it the same way when the kubelet
+replaced the source container before a retry. This happens when an attempt
+failed and the agent could not record that failure. The replacement was never
+checkpointed, and `status.startedContainerID` cannot name it, so the agent
+leaves it alone.
+
+Two cases do not end this way. A checkpoint whose snapshot was already
+committed becomes Ready, unless the snapshot is bound to a store
+(`operator.bindNewContents`). A bound snapshot becomes Ready only through the
+commit reply, which the restarted agent never received. A checkpoint that had
+not recorded `Started` is taken by the restarted agent as usual.
+
+The condition's message names the case. Find out why the agent restarted, or
+why the earlier attempt failed, then create a new `PodSnapshot` or
+`SnapshotJob`:
+
+```bash
+kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Failed")].message}'
+kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Started")].lastTransitionTime}'
+kubectl logs $agent -n <snapshot-ns> --all-containers --previous
+```
+
 ## A Checkpoint Fails with `ImageTooLarge`, `StagingUnavailable`, or `StoreExhausted`
 
 Three different shortages, which need different fixes:

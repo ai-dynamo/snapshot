@@ -7,25 +7,45 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
+	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // A checkpoint records Started, with the container it is about to change,
-// right before its first step that changes the workload.
+// right before its first step that changes the workload. An agent process that
+// finds a start it did not record cannot know how far the checkpoint got, so
+// it never runs that checkpoint again: it publishes a committed artifact, or
+// it stops the recorded container and fails the checkpoint.
 
 // startedMessage is the Started condition's message on a Pod checkpointed on
 // its own.
 const startedMessage = "The checkpoint is about to change the source container"
 
-// errCaptureAlreadyStarted is a start that the caller did not record. The
+// errCaptureAlreadyStarted is a start that the caller cannot continue. The
 // checkpoint that recorded it was interrupted.
-var errCaptureAlreadyStarted = errors.New("the checkpoint already recorded Started")
+var errCaptureAlreadyStarted = errors.New("a checkpoint that started is never run again")
+
+// Why a checkpoint that started cannot continue.
+var (
+	errAgentRestarted = fmt.Errorf("the agent restarted after the checkpoint started, and %w", errCaptureAlreadyStarted)
+	errSourceReplaced = fmt.Errorf("the source container was replaced after the checkpoint started, and %w", errCaptureAlreadyStarted)
+)
+
+// startedCapture is a start that this agent process recorded.
+type startedCapture struct {
+	uid         types.UID
+	containerID string
+}
 
 // contentStarted reports whether the PodSnapshotContent records that its
 // checkpoint started.
@@ -84,23 +104,122 @@ func recordStarted(
 }
 
 // recordCaptureStarted records that a Pod's checkpoint started. A retry of a
-// checkpoint this agent process started writes nothing.
+// checkpoint this agent process started on the same container writes nothing.
+// A retry on a container that replaced it is refused, because the record names
+// the only container that an interrupted checkpoint stops.
 func (w *NodeController) recordCaptureStarted(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, containerID string) error {
 	sent, err := recordStarted(ctx, w.client, content, containerID, startedMessage)
 	if sent {
 		// Remembered even when the write returned an error, because it may
 		// have landed all the same.
-		w.startedCaptures.Store(content.Name, content.UID)
+		w.startedCaptures.Store(content.Name, startedCapture{uid: content.UID, containerID: containerID})
 	}
-	if errors.Is(err, errCaptureAlreadyStarted) && w.startedHere(content) {
-		return nil
+	if !errors.Is(err, errCaptureAlreadyStarted) {
+		return err
 	}
-	return err
+	started, here := w.startedCapture(content)
+	switch {
+	case !here:
+		return errAgentRestarted
+	case started.containerID != containerID:
+		return errSourceReplaced
+	}
+	return nil
 }
 
 // startedHere reports whether this agent process recorded that content's
 // checkpoint started.
 func (w *NodeController) startedHere(content *snapshotv1alpha1.PodSnapshotContent) bool {
-	uid, found := w.startedCaptures.Load(content.Name)
-	return found && uid == content.UID
+	_, here := w.startedCapture(content)
+	return here
+}
+
+// startedCapture returns the start this agent process recorded for content.
+func (w *NodeController) startedCapture(content *snapshotv1alpha1.PodSnapshotContent) (startedCapture, bool) {
+	value, found := w.startedCaptures.Load(content.Name)
+	if !found {
+		return startedCapture{}, false
+	}
+	started := value.(startedCapture)
+	return started, started.uid == content.UID
+}
+
+// failInterruptedCapture fails a checkpoint that started and cannot continue,
+// for the reason in cause. How far it got is unknown, so it is never run again.
+// Only the container recorded with Started is stopped, because it may still be
+// suspended. A container or Pod that replaced it was never touched.
+func (w *NodeController) failInterruptedCapture(
+	ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, containerName string, cause error,
+) error {
+	logger := logr.FromContextOrDiscard(ctx)
+	stopped := false
+	if source, found := w.recordedSource(content, pod, containerName); found {
+		var err error
+		// Stopped before the failure is recorded: nothing reconciles a failed
+		// checkpoint again, so nothing would retry a stop that failed after it.
+		if stopped, err = source.End(ctx); err != nil {
+			return fmt.Errorf("end the interrupted checkpoint's source container: %w", err)
+		}
+	}
+	err := w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointInterrupted, cause)
+	if err == nil && stopped {
+		w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminated,
+			"Terminated the recorded source container after the checkpoint was interrupted")
+	}
+	return err
+}
+
+// recordedSource returns the container that content recorded with Started, or
+// false when it recorded none.
+func (w *NodeController) recordedSource(
+	content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, containerName string,
+) (captureSource, bool) {
+	id := content.Status.StartedContainerID
+	if id == "" {
+		return captureSource{}, false
+	}
+	return captureSource{client: w.client, runtime: w.runtime, pod: pod, node: w.config.NodeName, name: containerName, id: id}, true
+}
+
+// captureSource is the container a checkpoint recorded with Started.
+type captureSource struct {
+	client         client.Reader
+	runtime        snapshotruntime.Runtime
+	pod            *corev1.Pod
+	node, name, id string
+}
+
+const sourceCleanupReadTimeout = 5 * time.Second
+
+// End stops only the recorded container, and reports whether it did. A
+// replaced Pod or a new container with no record of the old one does not
+// authorize a stop.
+func (s captureSource) End(ctx context.Context) (bool, error) {
+	key := client.ObjectKeyFromObject(s.pod)
+	var live corev1.Pod
+	readCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceCleanupReadTimeout)
+	err := s.client.Get(readCtx, key, &live)
+	cancel()
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("read source Pod %s before stopping its container: %w", key, err)
+	}
+	if live.UID != s.pod.UID || live.Spec.NodeName != s.node {
+		return false, nil
+	}
+	target := containerStatus(&live, s.name)
+	if target == nil {
+		return false, errors.New("waiting for kubelet to report the recorded source container")
+	}
+	last := target.LastTerminationState.Terminated
+	if s.id != target.ContainerID && (last == nil || s.id != last.ContainerID) {
+		if target.ContainerID == "" {
+			return false, errors.New("waiting for kubelet to report the recorded source container ID")
+		}
+		return false, nil
+	}
+	err = snapshotruntime.StopContainer(ctx, s.runtime, s.id)
+	return err == nil, err
 }

@@ -107,7 +107,8 @@ type PodSnapshotContentStatus struct {
 
 	// StartedContainerID is the runtime ID of the container the checkpoint
 	// started on, as reported in the source Pod status. The agent writes it
-	// with Started, and it never changes afterwards.
+	// with Started, and it never changes afterwards. An agent that restarted
+	// stops only this container.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=1024

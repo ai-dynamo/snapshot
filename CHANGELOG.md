@@ -210,6 +210,21 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- A node agent that restarts during a checkpoint no longer takes that
+  checkpoint again. The interrupted checkpoint had already changed the
+  workload, so the second one could publish a damaged snapshot. The agent now
+  sets `Started` on the `PodSnapshotContent`, with the source container's ID in
+  the new `status.startedContainerID`, right before the first step that changes
+  the workload. A restarted agent that finds `Started` fails the checkpoint
+  with reason `CheckpointInterrupted` and stops only that container, through
+  the container runtime. A container or Pod that replaced it is left alone. The
+  agent that started a checkpoint fails it the same way when the source
+  container was replaced before a retry. A checkpoint that was already committed
+  still becomes Ready, unless its snapshot is bound to a store
+  (`operator.bindNewContents`), and one that had not started is still taken.
+  `status.startedContainerID` cannot change once written. CRD change: deploy
+  the matching CRDs and node agent together. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
 - PageBroker can reach an S3 store that runs in the cluster by its Service
   name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
   runs on the host network and resolved names through the node, which does not

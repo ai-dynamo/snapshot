@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
 	"syscall"
 	"testing"
 	"time"
@@ -14,13 +16,19 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshottypes "github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -126,6 +134,344 @@ func TestRunCheckpointRetriesACaptureItStarted(t *testing.T) {
 
 	assert.Equal(t, 2, dumps)
 	assert.True(t, isContentReady(getContent(t, w, content.Name)))
+}
+
+// startedElsewhere marks content as started by an agent process that is gone.
+func startedElsewhere(content *snapshotv1alpha1.PodSnapshotContent, containerID string) {
+	content.Status.StartedContainerID = containerID
+	meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+	})
+}
+
+// recordStops replaces the runtime with one that records the containers it
+// was asked to stop.
+func recordStops(w *NodeController) *[]string {
+	stopped := &[]string{}
+	w.runtime = &fakeRuntime{resolveContainerPID: 7, terminateContainerFn: func(_ context.Context, id string) error {
+		*stopped = append(*stopped, id)
+		return nil
+	}}
+	return stopped
+}
+
+// A restarted agent has no memory of the checkpoints it started. One it finds
+// started is failed and only the container that started is stopped. It is
+// never dumped again. One that never started is taken as usual.
+func TestReconcileCapture_RestartedAgentNeverRunsAStartedCheckpointAgain(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		started            bool
+		startedContainerID string
+		wantStopped        []string
+	}{
+		{name: "the container that started is stopped", started: true, startedContainerID: "containerd://abc123", wantStopped: []string{"containerd://abc123"}},
+		{name: "a container that replaced it is left alone", started: true, startedContainerID: "containerd://earlier", wantStopped: []string{}},
+		// An old CRD drops the ID from the record. Started still keeps the
+		// checkpoint from running again, and without the ID nothing is stopped.
+		{name: "a start whose ID an old CRD dropped stops nothing", started: true, wantStopped: []string{}},
+		{name: "a checkpoint that never started is taken", wantStopped: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			if tc.started {
+				startedElsewhere(content, tc.startedContainerID)
+			}
+			pod := makeSourcePod()
+			fc := &fakeCheckpointer{}
+			w := makeNodeController(t, fc, content, pod)
+			stopped := recordStops(w)
+			signalled := 0
+			w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+				signalled++
+				return nil
+			}
+			wantDump := !tc.started
+
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+			assert.Equal(t, wantDump, fc.wasCalled())
+			assert.Equal(t, tc.wantStopped, *stopped)
+			assert.Zero(t, signalled, "an interrupted checkpoint's source is stopped only through its recorded ID")
+			events := w.clientset.(*fake.Clientset)
+			assert.Equal(t, len(tc.wantStopped) > 0, sawEventReason(events, reasonSourcePodTerminated))
+			got := getContent(t, w, content.Name)
+			if wantDump {
+				assert.True(t, isContentReady(got))
+				return
+			}
+			failed := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+			assert.True(t, sawEventReason(events, reasonCheckpointInterrupted), "the source Pod's owner must be told")
+		})
+	}
+}
+
+// The dump committed before the agent died, so the checkpoint is complete. It
+// is published, and its source is not touched.
+func TestReconcileCapture_RestartedAgentPublishesAStartedCheckpointThatCommitted(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	startedElsewhere(content, "containerd://abc123")
+	pod := makeSourcePod()
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	stopped := recordStops(w)
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
+	require.NoError(t, os.MkdirAll(dest, 0o755))
+	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{
+		Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"},
+	}))
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	got := getContent(t, w, content.Name)
+	assert.True(t, isContentReady(got))
+	assert.False(t, isContentFailed(got))
+	assert.Empty(t, *stopped)
+}
+
+// The agent that started a checkpoint is not a restarted one. When its outcome
+// was not recorded, the queue runs the work order again and the checkpoint is
+// taken again, whether or not the cache has shown the record yet.
+func TestReconcileCapture_AgentRetriesACheckpointItStarted(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		cacheCaught bool
+	}{
+		{name: "the cache shows the record", cacheCaught: true},
+		{name: "the cache does not show the record yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			pod := makeSourcePod()
+			failedWrites := 0
+			funcs := interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if isContentFailed(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
+						failedWrites++
+						return errors.New("apiserver unavailable")
+					}
+					return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+				},
+			}
+			w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, pod)
+			stopped := recordStops(w)
+			dumps := 0
+			w.checkpointFn = startThenDump(func() error {
+				dumps++
+				if dumps == 1 {
+					return errors.New("dump failed")
+				}
+				return nil
+			})
+
+			require.ErrorContains(t, w.reconcileCapture(context.Background(), content.Name), "apiserver unavailable")
+			require.Equal(t, 1, failedWrites)
+			started := getContent(t, w, content.Name)
+			require.True(t, contentStarted(started))
+			require.False(t, isContentTerminal(started))
+			if tc.cacheCaught {
+				require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, started)))
+			}
+
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+			assert.Equal(t, 2, dumps)
+			assert.Empty(t, *stopped)
+			assert.True(t, isContentReady(getContent(t, w, content.Name)))
+		})
+	}
+}
+
+// A container that replaced the one the checkpoint started on was never
+// changed, and the record cannot name it. The agent that started the
+// checkpoint fails it instead of taking the replacement.
+func TestReconcileCapture_AgentNeverTakesAContainerThatReplacedTheOneItStarted(t *testing.T) {
+	ctx := context.Background()
+	content := makeWorkOrder("content-a", "node-a", "a")
+	pod := makeSourcePod()
+	failedWrites := 0
+	funcs := interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if isContentFailed(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
+				failedWrites++
+				if failedWrites == 1 {
+					return errors.New("apiserver unavailable")
+				}
+			}
+			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+		},
+	}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, pod)
+	stopped := recordStops(w)
+	dumps := 0
+	w.checkpointFn = startThenDump(func() error {
+		dumps++
+		return errors.New("dump failed")
+	})
+	require.ErrorContains(t, w.reconcileCapture(ctx, content.Name), "apiserver unavailable")
+
+	live := &corev1.Pod{}
+	require.NoError(t, w.client.Get(ctx, client.ObjectKeyFromObject(pod), live))
+	source := &live.Status.ContainerStatuses[0]
+	source.LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ContainerID: source.ContainerID, ExitCode: 137}
+	source.ContainerID = "containerd://replacement"
+	require.NoError(t, w.client.Status().Update(ctx, live))
+
+	require.NoError(t, w.reconcileCapture(ctx, content.Name))
+
+	assert.Equal(t, 1, dumps, "the replacement must not be dumped")
+	assert.Equal(t, []string{"containerd://abc123"}, *stopped, "only the recorded container may be stopped")
+	got := getContent(t, w, content.Name)
+	assert.Equal(t, "containerd://abc123", got.Status.StartedContainerID)
+	failed := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+	assert.Contains(t, failed.Message, errSourceReplaced.Error())
+}
+
+// The cache of a restarted agent may not show Started yet. The record then
+// finds it in the API, and the checkpoint is failed before the dump.
+func TestReconcileCapture_RestartedAgentFindsTheStartItsCacheMissed(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	pod := makeSourcePod()
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	stopped := recordStops(w)
+	live := getContent(t, w, content.Name)
+	startedElsewhere(live, "containerd://abc123")
+	require.NoError(t, w.client.Status().Update(context.Background(), live))
+	dumped := false
+	w.checkpointFn = startThenDump(func() error {
+		dumped = true
+		return nil
+	})
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.False(t, dumped)
+	assert.Equal(t, []string{"containerd://abc123"}, *stopped)
+	failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+}
+
+// A stop that fails leaves the checkpoint unfinished, so the queue tries the
+// stop again. A failed checkpoint is never reconciled again, so failing it
+// first would leave the recorded container suspended for good.
+func TestReconcileCapture_RestartedAgentRetriesAStopThatFailed(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	startedElsewhere(content, "containerd://abc123")
+	pod := makeSourcePod()
+	w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+	runtimeDown := true
+	stops := 0
+	w.runtime = &fakeRuntime{terminateContainerFn: func(context.Context, string) error {
+		stops++
+		if runtimeDown {
+			return status.Error(codes.Unavailable, "runtime restarting")
+		}
+		return nil
+	}}
+
+	require.ErrorContains(t, w.reconcileCapture(context.Background(), content.Name), "runtime restarting")
+	assert.False(t, isContentTerminal(getContent(t, w, content.Name)))
+	events := w.clientset.(*fake.Clientset)
+	assert.False(t, sawEventReason(events, reasonSourcePodTerminated))
+
+	runtimeDown = false
+	tried := stops
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.Equal(t, tried+1, stops)
+	failed := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+	assert.True(t, sawEventReason(events, reasonSourcePodTerminated))
+}
+
+// End stops the recorded container only while the source Pod still names it,
+// as its current container or the one the kubelet replaced. Anything else was
+// never touched by the checkpoint.
+func TestCaptureSourceEnd(t *testing.T) {
+	const recorded = "containerd://abc123"
+	restarted := func(pod *corev1.Pod) {
+		pod.Status.ContainerStatuses[0].ContainerID = "containerd://def456"
+		pod.Status.ContainerStatuses[0].LastTerminationState.Terminated = &corev1.ContainerStateTerminated{ContainerID: recorded, ExitCode: 137}
+	}
+	for _, tc := range []struct {
+		name        string
+		live        func(*corev1.Pod)
+		gone        bool
+		stopErr     error
+		wantStopped []string
+		wantErr     string
+	}{
+		{name: "the recorded container still runs", wantStopped: []string{recorded}},
+		{name: "the kubelet restarted the recorded container", live: restarted, wantStopped: []string{recorded}},
+		{name: "a new container with no record of the old one", live: func(pod *corev1.Pod) {
+			pod.Status.ContainerStatuses[0].ContainerID = "containerd://def456"
+		}},
+		{name: "the Pod was replaced", live: func(pod *corev1.Pod) { pod.UID = "replacement-uid" }},
+		{name: "the Pod moved to another node", live: func(pod *corev1.Pod) { pod.Spec.NodeName = "node-b" }},
+		{name: "the Pod is gone", gone: true},
+		{name: "the kubelet has not reported the container", live: func(pod *corev1.Pod) {
+			pod.Status.ContainerStatuses = nil
+		}, wantErr: "waiting for kubelet to report the recorded source container"},
+		{name: "the kubelet has not reported the container ID", live: func(pod *corev1.Pod) {
+			pod.Status.ContainerStatuses[0].ContainerID = ""
+		}, wantErr: "waiting for kubelet to report the recorded source container ID"},
+		{name: "the stop fails", stopErr: status.Error(codes.Internal, "task stuck"), wantStopped: []string{recorded}, wantErr: "task stuck"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recordedPod := makeSourcePod()
+			live := makeSourcePod()
+			if tc.live != nil {
+				tc.live(live)
+			}
+			var objs []client.Object
+			if !tc.gone {
+				objs = append(objs, live)
+			}
+			w := makeNodeController(t, &fakeCheckpointer{}, objs...)
+			// StopContainer retries a stop that fails, so each container is
+			// recorded once.
+			stopped := []string{}
+			w.runtime = &fakeRuntime{terminateContainerFn: func(_ context.Context, id string) error {
+				if !slices.Contains(stopped, id) {
+					stopped = append(stopped, id)
+				}
+				return tc.stopErr
+			}}
+			content := makeWorkOrder("content-a", "node-a", "a")
+			startedElsewhere(content, recorded)
+			source, found := w.recordedSource(content, recordedPod, "main")
+			require.True(t, found)
+
+			ended, err := source.End(context.Background())
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, len(tc.wantStopped) > 0 && tc.wantErr == "", ended)
+			if tc.wantStopped == nil {
+				tc.wantStopped = []string{}
+			}
+			assert.Equal(t, tc.wantStopped, stopped)
+		})
+	}
+}
+
+// A content that never recorded a container has nothing to stop.
+func TestRecordedSourceNeedsARecordedContainer(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	startedElsewhere(content, "")
+	w := makeNodeController(t, &fakeCheckpointer{})
+
+	_, found := w.recordedSource(content, makeSourcePod(), "main")
+
+	assert.False(t, found)
 }
 
 // The agent remembers a start it sent, even when the write returned an error,

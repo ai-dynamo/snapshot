@@ -97,9 +97,9 @@ type NodeController struct {
 	// source container to be ready for the checkpoint.
 	checkpointGates sync.Map
 
-	// startedCaptures maps a work order's name to its UID once this agent process recorded that
-	// its checkpoint started. It is empty after a restart, which tells a checkpoint another
-	// process left interrupted from one this process is still retrying.
+	// startedCaptures maps a work order's name to a startedCapture once this agent process
+	// recorded that its checkpoint started. It is empty after a restart, which tells a checkpoint
+	// another process left interrupted from one this process is still retrying.
 	startedCaptures sync.Map
 	// hookExec runs a lifecycle hook's file action in its container, and
 	// hookHTTP sends its HTTP requests. Tests replace them.

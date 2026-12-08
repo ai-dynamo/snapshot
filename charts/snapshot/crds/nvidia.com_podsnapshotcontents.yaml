@@ -556,7 +556,8 @@ spec:
                 description: |-
                   StartedContainerID is the runtime ID of the container the checkpoint
                   started on, as reported in the source Pod status. The agent writes it
-                  with Started, and it never changes afterwards.
+                  with Started, and it never changes afterwards. An agent that restarted
+                  stops only this container.
                 maxLength: 1024
                 minLength: 1
                 type: string
