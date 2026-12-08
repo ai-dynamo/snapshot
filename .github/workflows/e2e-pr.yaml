@@ -172,23 +172,6 @@ jobs:
           # own content. The label changes only the image config, not the layers.
           build_args: --label io.snapshot.ci.build=${{ github.run_id }}-${{ github.run_attempt }}
 
-      # The restore path extracts the rootfs diff with the bundled tar, run
-      # under the bundled loader. The CPU suite's placeholder is the agent
-      # image itself, so that suite does not see a bundle that an older
-      # userspace cannot run. Checked here, where the agent build cache is warm.
-      - name: Verify the bundled tar on an older placeholder
-        if: ${{ matrix.image == 'agent' }}
-        timeout-minutes: 5
-        env:
-          CACHE_REF_PREFIX: ghcr.io/ai-dynamo/snapshot/cache
-        run: |
-          set -euo pipefail
-          cache_flags="$(hack/ci-cache-flags.sh read agent main)"
-          make docker-export-agent-bundle \
-            BUNDLE_DEST="${RUNNER_TEMP}/agent-bundle" \
-            DOCKER_BUILD_ARGS="${cache_flags}"
-          hack/verify-bundle-glibc.sh "${RUNNER_TEMP}/agent-bundle"
-
       - name: Record digest
         env:
           IMAGE: ${{ matrix.image }}
@@ -212,6 +195,49 @@ jobs:
           path: digest-${{ matrix.image }}.txt
           if-no-files-found: error
           overwrite: true
+
+  # The restore path extracts the rootfs diff with the bundled tar, run under
+  # the bundled loader. The CPU suite's placeholder is the agent image itself,
+  # so that suite does not see a bundle that an older userspace cannot run.
+  # A job of its own: it builds the agent stages again, and the candidate
+  # images must not wait for that.
+  agent_bundle:
+    name: Verify agent restore bundle
+    needs: changes
+    if: ${{ needs.changes.outputs.e2e == 'true' }}
+    runs-on: ubuntu-24.04
+    # Sized as the agent image build.
+    timeout-minutes: 75
+    permissions:
+      contents: read
+      # Reads the layer cache.
+      packages: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify the bundled tar on an older placeholder
+        env:
+          CACHE_REF_PREFIX: ghcr.io/ai-dynamo/snapshot/cache
+        run: |
+          set -euo pipefail
+          cache_flags="$(hack/ci-cache-flags.sh read agent main)"
+          make docker-export-agent-bundle \
+            BUNDLE_DEST="${RUNNER_TEMP}/agent-bundle" \
+            DOCKER_BUILD_ARGS="${cache_flags}"
+          hack/verify-bundle-glibc.sh "${RUNNER_TEMP}/agent-bundle"
 
   # The CPU suite needs an operator with the test hooks, and the operator image
   # above has none. Built from the start of the run and passed as an artifact,
@@ -256,7 +282,8 @@ jobs:
             --build-arg GO_BUILD_TAGS=snapshot_e2e
             --output type=docker,dest=${{ runner.temp }}/operator-test-hooks.tar
 
-      # A re-run replaces the earlier attempt's image.
+      # A re-run replaces the earlier attempt's image. Kept as long as the
+      # candidate images, for a re-run of only the failed jobs.
       - name: Publish image
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -264,7 +291,7 @@ jobs:
           path: ${{ runner.temp }}/operator-test-hooks.tar
           if-no-files-found: error
           overwrite: true
-          retention-days: 1
+          retention-days: 7
 
   # Gives the manifests this attempt built a tag of their own, records them, and
   # fails before any GPU time is spent if that tag does not resolve to them. The
@@ -362,7 +389,7 @@ jobs:
 
   gpu:
     name: GPU
-    needs: [check, cpu, images, candidate]
+    needs: [check, cpu, images, agent_bundle, candidate]
     uses: ./.github/workflows/e2e.yaml
     with:
       snapshot_tag: ${{ needs.candidate.outputs.tag }}
@@ -373,7 +400,7 @@ jobs:
 
   frameworks:
     name: Frameworks
-    needs: [check, cpu, images, candidate]
+    needs: [check, cpu, images, agent_bundle, candidate]
     uses: ./.github/workflows/e2e-frameworks.yaml
     with:
       snapshot_tag: ${{ needs.candidate.outputs.tag }}
@@ -389,7 +416,7 @@ jobs:
   # cancelled or a job it depends on did not succeed.
   pr-e2e:
     name: PR E2E
-    needs: [changes, check, cpu, images, operator_test_hooks, candidate, gpu, frameworks]
+    needs: [changes, check, cpu, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -404,7 +431,7 @@ jobs:
           set -euo pipefail
           jq -e --arg e2e "${E2E}" '
             .changes.result == "success" and
-            ([.check, .cpu, .images, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
+            ([.check, .cpu, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
                then all(.result == "success")
                else all(.result == "skipped") end)
           ' <<< "${RESULTS}"

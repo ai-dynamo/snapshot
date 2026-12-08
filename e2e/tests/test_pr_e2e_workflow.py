@@ -57,6 +57,8 @@ def test_cpu_suite_installs_the_candidate_and_the_operator_with_test_hooks(jobs)
     assert set(cpu["needs"]) == {"candidate", "operator_test_hooks"}
     publish = step(jobs["operator_test_hooks"], "Publish image")
     assert publish["with"]["overwrite"] is True
+    # As long as hack/prune-ghcr.py keeps the candidate images.
+    assert publish["with"]["retention-days"] == 7
     assert cpu["with"] == {
         "snapshot_tag": "${{ needs.candidate.outputs.tag }}",
         "image_digests": "${{ needs.candidate.outputs.digests }}",
@@ -85,12 +87,17 @@ def test_cpu_suite_installs_the_candidate_and_the_operator_with_test_hooks(jobs)
     assert "jq -c 'del(.operator)'" in install
 
 
-def test_the_agent_image_job_checks_the_restore_bundle(jobs):
-    check = step(jobs["images"], "Verify the bundled tar on an older placeholder")
-    assert check["if"] == "${{ matrix.image == 'agent' }}"
+def test_the_restore_bundle_check_does_not_delay_the_candidate(jobs):
+    bundle = jobs["agent_bundle"]
+    assert bundle["needs"] == "changes"
+    check = step(bundle, "Verify the bundled tar on an older placeholder")
     assert "hack/verify-bundle-glibc.sh" in check["run"]
-    names = [s.get("name") for s in jobs["images"]["steps"]]
-    assert names.index("Build and push image") < names.index(check["name"])
+    assert "Verify the bundled tar on an older placeholder" not in [
+        s.get("name") for s in jobs["images"]["steps"]
+    ]
+    # A bundle that fails the check stops the run before the GPU runners.
+    for suite in GPU_SUITES:
+        assert "agent_bundle" in jobs[suite]["needs"]
 
 
 def test_candidate_checks_every_built_image(jobs):

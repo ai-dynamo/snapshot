@@ -238,7 +238,7 @@ jobs:
       # satisfy it. This cluster's placeholder is the agent image itself, so
       # the suite below would not notice that breaking; check it against an
       # older userspace, here, where the agent build's cache is still warm.
-      # e2e-pr.yaml runs the same check in the job that builds the agent image.
+      # e2e-pr.yaml runs the same check in a job of its own.
       - name: Verify the bundled tar on an older placeholder
         if: ${{ !inputs.snapshot_tag }}
         timeout-minutes: 5
