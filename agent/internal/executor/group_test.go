@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -589,9 +590,9 @@ func TestGroupCheckpointFailsTheAttemptBeforeItReleasesTheDump(t *testing.T) {
 		returned <- err
 	}()
 
-	require.Equal(t, "prepare", <-requests)
+	expectGroupStep(t, requests, returned, "prepare")
 	assertPeerStoppedByTheFailure(t, peerEnded)
-	assert.Equal(t, "abort", <-requests)
+	expectGroupStep(t, requests, returned, "abort")
 	err := <-returned
 	assert.Equal(t, StepDumpCRIU, StepOf(err), "%v", err)
 }
@@ -619,9 +620,10 @@ func TestGroupRestoreFailsTheAttemptBeforeItsCleanup(t *testing.T) {
 		returned <- err
 	}()
 
-	require.Equal(t, "staged restore", <-steps)
+	expectGroupStep(t, steps, returned, "staged restore")
 	assertPeerStoppedByTheFailure(t, peerEnded)
-	assert.Equal(t, []string{"unmount bundle", "abort"}, []string{<-steps, <-steps})
+	expectGroupStep(t, steps, returned, "unmount bundle")
+	expectGroupStep(t, steps, returned, "abort")
 	err := <-returned
 	assert.Equal(t, StepMountRestoreSource, StepOf(err), "%v", err)
 }
@@ -636,7 +638,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 	}{
 		{
 			name:      "the peer arrives late",
-			wantSteps: []string{"unmount staging", "validate", "the peer arrives at release", "unmount bundle"},
+			wantSteps: []string{"unmount staging", "validate", "the peer arrives at release", "validate", "unmount bundle"},
 			want:      RestoreResult{PlaceholderHostPID: 123, RestoredPID: 4242},
 		},
 		{
@@ -665,9 +667,10 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 			}
 			validated := make(chan struct{})
+			firstValidation := sync.OnceFunc(func() { close(validated) })
 			validateRestoredProcessFunc = func(string, int, logr.Logger) error {
 				steps <- "validate"
-				close(validated)
+				firstValidation()
 				return nil
 			}
 			req := RestoreRequest{
@@ -924,6 +927,18 @@ func assertPeerStoppedByTheFailure(t *testing.T, peerEnded <-chan peerOutcome) {
 	}
 }
 
+func expectGroupStep(t *testing.T, steps <-chan string, returned <-chan error, want string) {
+	t.Helper()
+	select {
+	case got := <-steps:
+		assert.Equal(t, want, got)
+	case err := <-returned:
+		t.Fatalf("operation returned before %q: %v", want, err)
+	case <-time.After(pageBrokerTestTimeout):
+		t.Fatalf("timed out waiting for %q", want)
+	}
+}
+
 // received closes steps, once nothing sends on it any more, and returns what
 // it holds.
 func received(steps chan string) []string {
@@ -985,7 +1000,13 @@ func recordCheckpointStaging(t *testing.T, staging string, requests chan<- strin
 					t.Errorf("PageBroker received a request that no step of the test sends: %T", request.GetCommand())
 				}
 				if requests != nil {
-					requests <- asked
+					select {
+					case requests <- asked:
+					case <-t.Context().Done():
+						_ = connection.Close()
+						served <- nil
+						return
+					}
 				}
 				err = replyPageBrokerTest(connection, request, response)
 			}

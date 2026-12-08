@@ -9,9 +9,11 @@ import (
 	"net/netip"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/pstree"
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -19,9 +21,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
+	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -159,14 +164,108 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 }
 
 func TestCheckCaptureCUDAProcessesRequiresEveryPIDToStillBelongToTheTree(t *testing.T) {
+	child, reap := startCaptureChild(t)
+	pids := []int{os.Getpid(), child}
+	assert.NoError(t, checkCaptureCUDAProcesses(os.Getpid(), pids))
+	reap()
+	require.ErrorContains(t, checkCaptureCUDAProcesses(os.Getpid(), pids), "no longer belongs to the source process tree")
+}
+
+func startCaptureChild(t *testing.T) (int, func()) {
+	t.Helper()
 	child := exec.CommandContext(t.Context(), "cat")
 	stdin, err := child.StdinPipe()
 	require.NoError(t, err)
 	require.NoError(t, child.Start())
-	t.Cleanup(func() { _ = stdin.Close() })
-	pids := []int{os.Getpid(), child.Process.Pid}
-	assert.NoError(t, checkCaptureCUDAProcesses(os.Getpid(), pids))
-	require.NoError(t, stdin.Close())
-	require.NoError(t, child.Wait())
-	require.ErrorContains(t, checkCaptureCUDAProcesses(os.Getpid(), pids), "no longer belongs to the source process tree")
+	reap := sync.OnceFunc(func() {
+		_ = stdin.Close()
+		_ = child.Wait()
+	})
+	t.Cleanup(reap)
+	return child.Process.Pid, reap
+}
+
+func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
+	const namespacePID = 42
+	originalProc := hostProcPath
+	t.Cleanup(func() { hostProcPath = originalProc })
+	hostProcPath = "/proc"
+	for _, tc := range []struct {
+		name       string
+		exitPhase  string
+		threadOnly bool
+		wantStep   Step
+	}{
+		{name: "process present in dump"},
+		{name: "process exits during admission", exitPhase: group.Admitted, wantStep: StepInspectSource},
+		{name: "process exits during net-freeze", exitPhase: group.NetFreeze, wantStep: StepInspectSource},
+		{name: "only a thread has the required ID in the dump", threadOnly: true, wantStep: StepDumpCRIU},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := groupTestContext(t)
+			child, reap := startCaptureChild(t)
+
+			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+				if tc.exitPhase != "" {
+					return changeDuringGroupWait(s, tc.exitPhase, reap)
+				}
+				return s
+			})
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+			rt := &changingCaptureRuntime{pid: os.Getpid(), state: runtimeapi.ContainerState_CONTAINER_RUNNING}
+			inspect := func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+				return &types.CheckpointContainerSnapshot{
+					PID: rt.pid, RootFS: t.TempDir(), CUDAHostPIDs: []int{child}, CUDANSPIDs: []int{namespacePID},
+				}, 0, nil
+			}
+
+			captured, dumped := false, false
+			originalCapture := captureCheckpointFunc
+			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+			captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, _ *types.CheckpointManifest,
+				_ *types.CheckpointContainerSnapshot, dir, _ string, _ logr.Logger, _ *pagebroker.CustomStorageExecution,
+				_ int, _ func(error) (bool, string), _ func(int, error), beforeGroupDump func() error,
+			) (*checkpointPhaseTimings, error) {
+				captured = true
+				if err := beforeGroupDump(); err != nil {
+					return nil, err
+				}
+				dumped = true
+				root := &pstree.PstreeEntry{Pid: proto.Uint32(1), Ppid: proto.Uint32(0), Pgid: proto.Uint32(1), Sid: proto.Uint32(1)}
+				if tc.threadOnly {
+					root.Threads = []uint32{1, namespacePID}
+					writeOverlayTestImage(t, dir, "pstree.img", "PSTREE", root)
+				} else {
+					child := &pstree.PstreeEntry{Pid: proto.Uint32(namespacePID), Ppid: root.Pid, Pgid: root.Pgid, Sid: root.Sid}
+					writeOverlayTestImage(t, dir, "pstree.img", "PSTREE", root, child)
+				}
+				return &checkpointPhaseTimings{}, nil
+			}
+
+			requests := make(chan string, 4)
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
+			}
+			req := CheckpointRequest{ContentUID: "content", ContainerName: "main", ContainerID: "source", PodIP: "10.0.0.1", Group: member}
+			_, err := checkpoint(ctx, rt, logr.Discard(), req, cfg, inspect)
+			assert.Equal(t, tc.exitPhase != group.Admitted, captured)
+			assert.Equal(t, tc.exitPhase == "", dumped)
+			if tc.wantStep == "" {
+				require.NoError(t, err)
+				assert.Equal(t, []string{"prepare", "commit"}, received(requests))
+				require.NoError(t, member.Leave(ctx))
+				require.NoError(t, (<-peerEnded).err)
+				return
+			}
+			require.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.threadOnly {
+				require.ErrorContains(t, err, "process 42 is missing from pstree.img")
+			} else {
+				require.ErrorContains(t, err, "no longer belongs to the source process tree")
+			}
+			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
+		})
+	}
 }

@@ -315,11 +315,17 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		// The dump writes the manifest again, now with the group's section.
 		data.PodGroup = groupManifest(req.Group)
 
+		checkProcesses := func() error {
+			if err := checkSource(); err != nil {
+				return err
+			}
+			return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
+		}
 		beforeGroupDump = func() error {
 			if err := req.Group.Barrier(ctx, group.NetFreeze); err != nil {
 				return failStep(StepGroupBarrier, err)
 			}
-			if err := checkSource(); err != nil {
+			if err := checkProcesses(); err != nil {
 				return failStep(StepInspectSource, err)
 			}
 			// A released barrier may return success even after cancellation,
@@ -330,10 +336,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			return nil
 		}
 
-		if err := checkSource(); err != nil {
-			return nil, failStep(StepInspectSource, err)
-		}
-		if err := checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs); err != nil {
+		if err := checkProcesses(); err != nil {
 			return nil, failStep(StepInspectSource, err)
 		}
 	}
@@ -351,6 +354,14 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 
 	dumpComplete = true
+
+	// A CUDA process can exit between the last live check and CRIU freezing
+	// the tree. Restore must be able to find every manifest PID in the dump.
+	if req.Group != nil && len(data.CUDA.PIDs) > 0 {
+		if err := criu.CheckDumpedPIDs(tmpDir, data.CUDA.PIDs); err != nil {
+			return nil, failStep(StepDumpCRIU, err)
+		}
+	}
 
 	switchStart := time.Now()
 	artifact, err = commitCheckpointArtifact(ctx, broker, transactionID, bound, req.StoreID)
@@ -529,7 +540,7 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 // delivery mount. When a coordinator is in use, it also checks every participant
 // before capture becomes destructive.
 func inspectCuInterpose(ctx context.Context, state *types.CheckpointContainerSnapshot, requested bool) (*types.CuInterposeManifest, error) {
-	inspection, err := cuda.InspectCuInterposeLibraries(snapshotruntime.HostProcPath, state.CUDAHostPIDs, requested)
+	inspection, err := cuda.InspectCuInterposeLibraries(hostProcPath, state.CUDAHostPIDs, requested)
 	if err != nil {
 		return nil, err
 	}

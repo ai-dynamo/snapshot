@@ -202,11 +202,12 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 
 ### recording that the member started
 
-Once every member of a pod group has accepted, the attempt commits, and the
-agent sets the `Started` condition on the member's `PodSnapshotContent` before
-it changes the source. If it cannot, the member fails the attempt with
-`MemberFailed`, and its own source is left as Snapshot found it. Other members
-that had already started fail with it.
+This step applies when the node agent's group controller records member status.
+After all members accept, it sets `Started` on the member's
+`PodSnapshotContent` before capture changes the source. If the write fails,
+this member stops before CUDA or CRIU starts. It reports `MemberFailed` to
+the group before the attempt deadline. If the deadline has passed, the
+coordinator determines the outcome, which can be `DeadlineExceeded`.
 
 **Likely causes:**
 

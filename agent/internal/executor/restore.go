@@ -50,8 +50,7 @@ var validateRestoredProcessFunc = validateRestoredProcess
 // /host/proc, which only exists on a real node.
 var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 
-// hostProcPath is overridden in tests: GPU listing reads the host's driver
-// procfs, which only exists on a real node.
+// Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
 
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
@@ -204,9 +203,6 @@ func fetchArtifactMetadata(ctx context.Context, broker pagebroker.Client, artifa
 // A RestoreCleanupError still carries the result: the restore itself succeeded.
 func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req RestoreRequest, mounts RestoreMounter) (restored RestoreResult, retErr error) {
 	ctx = logr.NewContext(ctx, log)
-	if mounts == nil {
-		return RestoreResult{}, fmt.Errorf("restore mounter is required")
-	}
 
 	transactionID := ""
 	broker := pagebroker.Client{ControlSocketPath: req.PageBrokerControlSocketPath}
@@ -265,6 +261,9 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	// its cleanup has released its member, and its cleanup's errors join
 	// retErr only after this has run.
 	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
+	if mounts == nil {
+		return RestoreResult{}, fmt.Errorf("restore mounter is required")
+	}
 
 	restoreStart := time.Now()
 	log.Info("=== Starting external restore ===",
@@ -461,7 +460,16 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if result.CleanupError != nil {
 		cleanupErr = errors.Join(cleanupErr, result.CleanupError)
 	}
-	if err := validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log); err != nil {
+	validateRestored := func() error {
+		// The namespace PID is only meaningful inside the original placeholder.
+		if req.Group != nil {
+			if err := waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID); err != nil {
+				return err
+			}
+		}
+		return validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log)
+	}
+	if err := validateRestored(); err != nil {
 		return RestoreResult{}, failStep(StepValidateRestored, err)
 	}
 	if req.Group != nil {
@@ -471,6 +479,10 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			return RestoreResult{}, failStep(StepGroupBarrier, err)
 		}
 		groupDuration += time.Since(releaseStart)
+		// A member can lose its restored process while waiting for its peers.
+		if err := validateRestored(); err != nil {
+			return RestoreResult{}, failStep(StepValidateRestored, err)
+		}
 	}
 
 	// Restored processes still need these paths for lazy core loading and
@@ -820,7 +832,7 @@ func existingMountPaths(targetRoot string, destinations []string, aliases map[st
 }
 
 // waitForPinnedRestoreContainer lets a transient CRI read recover within the
-// attempt's context after staging. A confirmed replacement cannot recover.
+// attempt's context. A confirmed replacement cannot recover.
 func waitForPinnedRestoreContainer(ctx context.Context, rt snapshotruntime.Runtime, id string, expectedPID int) error {
 	var lastErr error
 	err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {

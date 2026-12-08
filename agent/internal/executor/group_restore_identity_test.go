@@ -82,6 +82,16 @@ func (m restoreStagingHook) MountPageBroker(ctx context.Context, bundle nsmount.
 	return mount, err
 }
 
+func TestGroupRestoreRefusesMissingMounter(t *testing.T) {
+	member, peer := joinMembers(t)
+	_, err := Restore(t.Context(), nil, logr.Discard(), RestoreRequest{Group: member}, nil)
+	require.EqualError(t, err, "restore mounter is required")
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	err = peer.Leave(ctx)
+	require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
 func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 	running := runtimeapi.ContainerState_CONTAINER_RUNNING
 	unavailable := status.Error(codes.Unavailable, "CRI is restarting")
@@ -190,6 +200,75 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 				reason = session.ReasonRefused
 			}
 			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: reason})
+		})
+	}
+}
+
+func TestGroupRestoreRechecksProcessesAtRelease(t *testing.T) {
+	exited := errors.New("restored process exited")
+	for _, tc := range []struct {
+		name          string
+		duringRestore bool
+		newPID        int
+		stateErr      error
+		wantErr       error
+	}{
+		{name: "placeholder replaced during reconstruction", duringRestore: true, newPID: 789, wantErr: ErrPinnedContainerChanged},
+		{name: "placeholder replaced during release", newPID: 789, wantErr: ErrPinnedContainerChanged},
+		{name: "restored process exited during release", wantErr: exited},
+		{name: "CRI temporarily unavailable during release", stateErr: status.Error(codes.Unavailable, "CRI is restarting")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &changingRestoreRuntime{newPID: tc.newPID, state: runtimeapi.ContainerState_CONTAINER_RUNNING,
+				stateErr: tc.stateErr, recoverCRI: tc.stateErr != nil}
+			var released bool
+			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+				return changeDuringGroupWait(s, group.Release, func() {
+					released = true
+					rt.changed.Store(true)
+				})
+			})
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
+			originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
+			t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
+			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
+				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			) (*RestoreInNamespaceResult, error) {
+				if tc.duringRestore {
+					rt.changed.Store(true)
+				}
+				return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
+			}
+			validations := 0
+			validateRestoredProcessFunc = func(_ string, pid int, _ logr.Logger) error {
+				validations++
+				assert.Equal(t, 4242, pid)
+				if rt.changed.Load() {
+					assert.Zero(t, tc.newPID, "must not look up the restored PID in a replaced placeholder")
+					return exited
+				}
+				return nil
+			}
+			req := RestoreRequest{
+				BasePath:   writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1")),
+				ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
+				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				PageBrokerControlSocketPath: serveCheckpointStaging(t, t.TempDir()), PageBrokerRestoreMode: "staged",
+			}
+			result, err := Restore(groupTestContext(t), rt, logr.Discard(), req, &cleanupMounter{events: make(chan string, 4)})
+			assert.Equal(t, !tc.duringRestore, released, "an invalid member cannot arrive at release")
+			if tc.wantErr == nil {
+				require.NoError(t, err)
+				assert.Equal(t, 2, validations)
+				assert.Equal(t, 4242, result.RestoredPID)
+				require.NoError(t, member.Leave(groupTestContext(t)))
+				require.NoError(t, (<-peerEnded).err)
+				return
+			}
+			require.ErrorIs(t, err, tc.wantErr)
+			require.Equal(t, StepValidateRestored, StepOf(err))
+			require.Zero(t, result)
+			require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
 		})
 	}
 }

@@ -140,10 +140,12 @@ gave, such as `Refused` or `MemberFailed`.
 
 ### recording that the member started
 
-Once every member of a pod group has accepted, the attempt commits, and the
-agent sets the `nvidia.com/RestoreStarted` condition on the restore Pod before
-it restores anything. If it cannot, the member fails the attempt with
-`MemberFailed`. Other members that had already started fail with it.
+This step applies when the node agent's group controller records member status.
+After all members accept, it sets `nvidia.com/RestoreStarted` on the restore
+Pod before it changes the placeholder. If the write fails, this member stops
+and reports `MemberFailed` to the group before the attempt deadline. If the
+deadline has passed, the coordinator determines the outcome, which can be
+`DeadlineExceeded`.
 
 **Likely causes:**
 
