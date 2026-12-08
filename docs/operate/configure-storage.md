@@ -854,9 +854,9 @@ A request that names another store fails with `StoreNotReady`. Turn binding on
 after the agent rollout finishes; see
 [Enable Artifact Addressing](#enable-artifact-addressing).
 
-A PVC store uses a claim that the operator and every agent mount. The snapshot
-volume is mounted already, and the chart does not accept it in the list. Add any
-other claim to `storage.pvc.claimNames` first; see
+A PVC store uses a claim that the operator and every agent mount. With a PVC
+default store, the snapshot volume is mounted already, and the chart does not
+accept it in the list. Add any other claim to `storage.pvc.claimNames` first; see
 [Add Claims for PVC Stores](#add-claims-for-pvc-stores).
 
 ```yaml
@@ -986,8 +986,7 @@ rules, the stores fail after the upgrade. Create them yourself:
   the CRD `snapshotstores.nvidia.com`; and `get` on the namespace
   `kube-system`, whose UID is the cluster ID.
 - **Operator, in the Snapshot namespace:** `get`, `list` and `watch` on Secrets
-  and ConfigMaps, and `get` and `update` on the Role
-  `<release>-agent-snapshot-stores`.
+  and ConfigMaps.
 - **Agent, cluster-wide:** `get`, `list` and `watch` on `snapshotstores`, and
   `get` on the namespace `kube-system`.
 - **Agent, in the Snapshot namespace:** a Role named

@@ -122,8 +122,9 @@ commit-level history for each release is on its
   [Keep Snapshots with Retain](docs/operate/configure-storage.md#keep-snapshots-with-retain).
 
 - The node agent retries a checkpoint whose store is unavailable, with the
-  retries of its `PodSnapshot`. A restore in progress waits five minutes, then
-  fails with `StoreUnavailable`. The agent reads the Secret and the CA bundle of
+  retries of its `PodSnapshot`. A restore in progress waits five minutes for the
+  store, and fails with `StoreUnavailable` if the store is still unusable then.
+  The agent reads the Secret and the CA bundle of
   an S3 store from the Snapshot namespace and sends them to PageBroker with each
   request, so several S3 stores can differ in endpoint, region and credentials.
   The chart adds a Role for this, and the operator lists in it only the Secrets
