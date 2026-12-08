@@ -215,7 +215,8 @@ TEST_F(BrokerFilesystemArtifactTest, RejectsADescriptorThatDoesNotNameAPublicati
   Broker broker(staging_, storage_);
   for (const std::string handle : {"", "artifacts/content-uid", "artifacts/../containers/main",
            "other/content-uid/containers/main", "/artifacts/content-uid/containers/main",
-           "artifacts/content-uid/containers/main/extra"}) {
+           "artifacts/content-uid/containers/main/extra", "artifacts/content uid/containers/main",
+           "artifacts/content-uid/containers/Main"}) {
     SCOPED_TRACE(handle);
     auto artifact = Artifact();
     artifact.set_artifact_handle(handle);
@@ -229,7 +230,9 @@ TEST_F(BrokerFilesystemArtifactTest, RejectsATargetWithoutASafeIdentity)
 {
   Broker broker(staging_, storage_);
   for (const auto& [uid, container] : std::vector<std::pair<std::string, std::string>>{
-           {"", "main"}, {"content-uid", ""}, {"../escape", "main"}, {"content-uid", "a/b"}}) {
+           {"", "main"}, {"content-uid", ""}, {"../escape", "main"}, {"content-uid", "a/b"},
+           {"content uid", "main"}, {std::string(257, 'u'), "main"}, {"content-uid", "Main"},
+           {"content-uid", std::string(64, 'c')}}) {
     SCOPED_TRACE(uid + ":" + container);
     auto target = Target();
     target.mutable_artifact()->set_artifact_uid(uid);

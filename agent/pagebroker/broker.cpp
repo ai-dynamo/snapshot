@@ -17,6 +17,7 @@
 
 #include "gpu/storage_manifest.hpp"
 #include "gpu/checkpoint.hpp"
+#include "transfer/artifact_identity.hpp"
 #include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
 #include "transfer/engine/posix/posix_copy_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -56,7 +57,6 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
 
 constexpr char kArtifactsDirectory[] = "artifacts";
 constexpr char kContainersDirectory[] = "containers";
-constexpr char kManifestName[] = "manifest.yaml";
 
 // Builds the descriptor of a publication in a filesystem store. Its handle is
 // the path of the publication below the directory of the store.
@@ -66,8 +66,7 @@ ResolveFilesystemTarget(const ArtifactTarget& target)
   const auto& identity = target.artifact();
   if (target.store_id().empty())
     throw std::invalid_argument("artifact target requires a store ID");
-  if (!IsSafePathComponent(identity.artifact_uid()) || !IsSafePathComponent(identity.container_name()))
-    throw std::invalid_argument("artifact target requires an artifact UID and a container name");
+  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
   PublishedArtifact artifact;
   artifact.set_store_id(target.store_id());
   artifact.set_artifact_handle(std::string(kArtifactsDirectory) + "/" + identity.artifact_uid() + "/" +
@@ -89,6 +88,7 @@ FilesystemArtifactDirectory(const PublishedArtifact& artifact)
   if (!IsSafeRelativePath(handle) || components.size() != 4 || components[0] != kArtifactsDirectory ||
       components[2] != kContainersDirectory)
     throw std::invalid_argument("artifact handle does not name a publication in a filesystem store");
+  ValidateArtifactIdentity(components[1], components[3]);
   const Path store(artifact.storage().filesystem().directory());
   if (!store.is_absolute())
     throw std::invalid_argument("filesystem store requires an absolute directory");

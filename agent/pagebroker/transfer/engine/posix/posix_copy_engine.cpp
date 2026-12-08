@@ -14,7 +14,6 @@ namespace fs = std::filesystem;
 
 namespace {
 constexpr char kNodeCacheArtifactsDirectory[] = "artifacts";
-constexpr char kManifestName[] = "manifest.yaml";
 
 Path
 CanonicalPath(Path path)
@@ -52,10 +51,9 @@ PosixCopyEngine::type() const
 
 PreparedRestore
 PosixCopyEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
-    const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const
+    const PublishedArtifact*, bool metadata_only, TransferMode mode) const
 {
   // A publication in a filesystem store arrives as its directory in source.
-  (void)artifact;
   auto prepared = filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation);
   if (metadata_only) {
     std::erase_if(prepared.inventory.files, [](const auto& file) { return file.relative_path != kManifestName; });
@@ -86,19 +84,17 @@ PosixCopyEngine::PrepareCheckpoint(const StorageBackend& destination, const Path
 
 void
 PosixCopyEngine::ValidateCheckpointDestination(const StorageBackend& destination,
-    const PublishedArtifact* artifact, Cancellation cancellation) const
+    const PublishedArtifact*, Cancellation cancellation) const
 {
   cancellation.ThrowIfCancelled();
-  (void)artifact;
   if (storage_root_.empty())
     throw std::invalid_argument("POSIX copy requires filesystem storage");
   filesystem_storage::DestinationPath(destination, storage_root_);
 }
 
 CheckpointInventory
-PosixCopyEngine::InspectCheckpoint(const Path& source, const PublishedArtifact* artifact, Cancellation cancellation) const
+PosixCopyEngine::InspectCheckpoint(const Path& source, const PublishedArtifact*, Cancellation cancellation) const
 {
-  (void)artifact;
   return filesystem_storage::BuildCheckpointInventory(source, cancellation);
 }
 
