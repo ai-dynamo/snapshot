@@ -21,7 +21,7 @@ Every Snapshot installation needs these.
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
 | NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
 | NVIDIA kernel-mode driver | 580 or newer | A restore on a node with an older driver is refused with the `driver-minimum` check |
-| Snapshot store | A `ReadWriteMany` storage class or claim, or an S3-compatible bucket | S3 needs no `ReadWriteMany` storage class. See [Configure Storage](../operate/configure-storage.md) |
+| Snapshot store | A `ReadWriteMany` storage class or claim, or an S3-compatible bucket | See [Configure Storage](../operate/configure-storage.md) |
 | Node agent permissions | A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and `hostNetwork` | See [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent) |
 | Helm | The Helm CLI | |
 
