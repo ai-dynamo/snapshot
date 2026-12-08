@@ -77,7 +77,8 @@ spec:
             medium: Memory
             sizeLimit: 64Gi
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: app
           configMap:
             name: vllm-app
