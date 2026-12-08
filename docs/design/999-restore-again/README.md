@@ -264,7 +264,7 @@ The `lifecycle.postRestore` action will be the recommended way for a restored pr
 
 Each row is the state of one destination container when its agent stops. The middle column is an agent with this change that restarts. The last column is an older agent, replaced by an upgrade to this change. An older agent writes its results on the control volume, and no record. `Restored` is the Pod's `nvidia.com/Restored` condition.
 
-| State when the agent stops | This change, after an agent restart | An older agent, then an upgrade to this change |
+| State when the agent stops | This change, after an agent restart | After agent upgrade |
 | --- | --- | --- |
 | **Restored.**<br>1. `Restored` is `True`.<br>2. `restore-complete` is written. | The record names the running container, so the agent leaves the Pod alone. A container that starts again is restored again. | The agent finds no record, and leaves the Pod alone. The restored process keeps running under the older proxy. A container that starts again is not restored again, as today. Its new proxy waits on `/tmp/snapshot-restore` instead of exiting with code 112. |
 | **Failed.**<br>1. `Restored` is `False`.<br>2. `restore-failed` is written.<br>3. The agent killed the container. | The record names the killed container, so the container that kubelet starts again is restored again. | The agent finds no record, and leaves the Pod alone. The container that starts again is not restored again, as today. Its new proxy waits instead of exiting with code 112, until a startup gate ends the container. |
