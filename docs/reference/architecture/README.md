@@ -146,10 +146,10 @@ restore time into:
    carrying `restore-from`. It preflights the `PodSnapshot`, the bound content
    and the artifact, runs the [compatibility gates](#compatibility-gates),
    resolves the destination container's PID, writes its environment to
-   [`restore-environment`](../workload-contract.md#the-restore-pods-environment),
+   [`refresh-environment`](../workload-contract.md#refreshing-the-environment),
    and mounts the agent's binary bundle and the checkpoint source into that
-   container's mount namespace. The
-   destination container is already alive and idle: the agent's NRI plugin made
+   container's mount namespace. The destination container is already alive and
+   idle: the agent's NRI plugin made
    the restore proxy its PID 1 at creation time, and the proxy is waiting. The
    plugin also reports the container's ID to the restore queue the moment it
    starts, so the restore does not wait for kubelet to publish the container in
@@ -191,7 +191,7 @@ sequenceDiagram
     Note over D: The proxy is PID 1 and waits for the restore
     Note over A,D: Agent setup
     A->>A: Preflight snapshot and content, run compatibility gates
-    A->>D: Write restore-environment
+    A->>D: Write refresh-environment
     A->>P: Open restore transaction, direct or staged
     A->>D: Mount binary bundle and checkpoint source into its namespaces
     Note over A,D: CRIU restore

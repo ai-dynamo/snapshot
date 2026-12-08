@@ -592,7 +592,7 @@ func TestPodEnvironmentLeavesWhatThePodDoesNotSayUnknown(t *testing.T) {
 	assert.Equal(t, compat.Environment{}, podEnvironment(pod, "absent"), "a container not in the pod")
 }
 
-// The restore environment can hold Secret values. The agent warns, once per
+// The refresh environment can hold Secret values. The agent warns, once per
 // restore, when the control volume keeps them on the node's disk.
 func TestRestoreWarnsAboutAControlVolumeOnDisk(t *testing.T) {
 	tests := []struct {

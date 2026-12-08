@@ -253,11 +253,11 @@ func TestCleanupRestoreMountsRetainsLibrariesOnlyAfterSuccess(t *testing.T) {
 }
 
 // TestMain reports the restore proxy as every container's PID 1, and drops
-// the restore environment: the fake runtimes return PIDs that do not exist on
+// the refresh environment: the fake runtimes return PIDs that do not exist on
 // the test machine.
 func TestMain(m *testing.M) {
 	readInitCmdline = func(int) (string, error) { return podcontract.RestoreProxyPath, nil }
-	writeRestoreEnvironmentFunc = func(int, *specs.Process) error { return nil }
+	writeRefreshEnvironmentFunc = func(int, *specs.Process) error { return nil }
 	os.Exit(m.Run())
 }
 
@@ -1280,9 +1280,9 @@ func (m *bundleMounter) MountBundle(ctx context.Context, pid int) (nsmount.Mount
 	return m.restoreSourceMounter.MountBundle(ctx, pid)
 }
 
-// The restore environment is written before anything else changes in the
+// The refresh environment is written before anything else changes in the
 // placeholder, so it is there before the restored process runs.
-func TestRestoreWritesTheRestoreEnvironmentFirst(t *testing.T) {
+func TestRestoreWritesTheRefreshEnvironmentFirst(t *testing.T) {
 	base := t.TempDir()
 	directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
 	if err != nil {
@@ -1311,13 +1311,13 @@ func TestRestoreWritesTheRestoreEnvironmentFirst(t *testing.T) {
 		{
 			name:       "written",
 			wantStep:   StepPrepareRestore,
-			wantEvents: []string{"write restore environment", "mount bundle", "unmount bundle"},
+			wantEvents: []string{"write refresh environment", "mount bundle", "unmount bundle"},
 		},
 		{
 			name:       "write fails",
 			writeErr:   errors.New("control volume is read-only"),
-			wantStep:   StepWriteRestoreEnv,
-			wantEvents: []string{"write restore environment"},
+			wantStep:   StepWriteRefreshEnv,
+			wantEvents: []string{"write refresh environment"},
 		},
 	}
 	for _, tt := range tests {
@@ -1325,10 +1325,10 @@ func TestRestoreWritesTheRestoreEnvironmentFirst(t *testing.T) {
 			var events []string
 			var gotPID int
 			var gotProcess *specs.Process
-			defaultWrite := writeRestoreEnvironmentFunc
-			t.Cleanup(func() { writeRestoreEnvironmentFunc = defaultWrite })
-			writeRestoreEnvironmentFunc = func(pid int, process *specs.Process) error {
-				events = append(events, "write restore environment")
+			defaultWrite := writeRefreshEnvironmentFunc
+			t.Cleanup(func() { writeRefreshEnvironmentFunc = defaultWrite })
+			writeRefreshEnvironmentFunc = func(pid int, process *specs.Process) error {
+				events = append(events, "write refresh environment")
 				gotPID, gotProcess = pid, process
 				return tt.writeErr
 			}
@@ -1349,10 +1349,10 @@ func TestRestoreWritesTheRestoreEnvironmentFirst(t *testing.T) {
 			}
 			// restoreFakeRuntime resolves every container to PID 123.
 			if gotPID != 123 {
-				t.Errorf("restore environment written for PID %d, want the placeholder's 123", gotPID)
+				t.Errorf("refresh environment written for PID %d, want the placeholder's 123", gotPID)
 			}
 			if gotProcess == nil || !reflect.DeepEqual(gotProcess.Env, rt.env) {
-				t.Errorf("restore environment process = %+v, want the placeholder's with env %q", gotProcess, rt.env)
+				t.Errorf("refresh environment process = %+v, want the placeholder's with env %q", gotProcess, rt.env)
 			}
 		})
 	}

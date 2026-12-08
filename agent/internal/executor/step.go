@@ -20,7 +20,7 @@ const (
 	StepVerifyCuInterpose     Step = "verifying cuinterpose library identity"
 	StepInspectPlaceholder    Step = "inspecting placeholder container"
 	StepBuildGPUContext       Step = "building GPU context"
-	StepWriteRestoreEnv       Step = "writing the restore environment"
+	StepWriteRefreshEnv       Step = "writing the refresh environment"
 	StepMountBundle           Step = "mounting agent bundle into placeholder"
 	StepMountCuInterpose      Step = "mounting cuinterpose into placeholder"
 	StepPrepareRestore        Step = "preparing PageBroker restore"

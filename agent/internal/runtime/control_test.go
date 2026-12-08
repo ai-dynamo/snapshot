@@ -149,7 +149,7 @@ func TestWriteControlSentinelWithoutControlDir(t *testing.T) {
 	}
 }
 
-func TestWriteRestoreEnvironment(t *testing.T) {
+func TestWriteRefreshEnvironment(t *testing.T) {
 	uid, gid := os.Getuid(), os.Getgid()
 	tests := []struct {
 		name string
@@ -168,13 +168,13 @@ func TestWriteRestoreEnvironment(t *testing.T) {
 			procRoot, pid, controlDir := fakeContainer(t)
 			process := &specs.Process{Env: tt.env, User: specs.User{UID: uint32(uid), GID: uint32(gid)}}
 
-			if err := writeRestoreEnvironment(procRoot, pid, process); err != nil {
-				t.Fatalf("writeRestoreEnvironment: %v", err)
+			if err := writeRefreshEnvironment(procRoot, pid, process); err != nil {
+				t.Fatalf("writeRefreshEnvironment: %v", err)
 			}
 
-			path := filepath.Join(controlDir, podcontract.RestoreEnvironmentFile)
+			path := filepath.Join(controlDir, podcontract.RefreshEnvironmentFile)
 			if got := readSentinel(t, path); got != tt.want {
-				t.Errorf("restore environment = %q, want %q", got, tt.want)
+				t.Errorf("refresh environment = %q, want %q", got, tt.want)
 			}
 			var st unix.Stat_t
 			if err := unix.Stat(path, &st); err != nil {
@@ -192,19 +192,19 @@ func TestWriteRestoreEnvironment(t *testing.T) {
 
 // As root, the agent gives the file to the process's user and group, whatever
 // they are.
-func TestWriteRestoreEnvironmentGivesTheFileAway(t *testing.T) {
+func TestWriteRefreshEnvironmentGivesTheFileAway(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("only root can give a file to another user")
 	}
 	procRoot, pid, controlDir := fakeContainer(t)
 	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: 65534, GID: 65533}}
 
-	if err := writeRestoreEnvironment(procRoot, pid, process); err != nil {
-		t.Fatalf("writeRestoreEnvironment: %v", err)
+	if err := writeRefreshEnvironment(procRoot, pid, process); err != nil {
+		t.Fatalf("writeRefreshEnvironment: %v", err)
 	}
 
 	var st unix.Stat_t
-	if err := unix.Stat(filepath.Join(controlDir, podcontract.RestoreEnvironmentFile), &st); err != nil {
+	if err := unix.Stat(filepath.Join(controlDir, podcontract.RefreshEnvironmentFile), &st); err != nil {
 		t.Fatal(err)
 	}
 	if st.Uid != 65534 || st.Gid != 65533 {
@@ -214,15 +214,15 @@ func TestWriteRestoreEnvironmentGivesTheFileAway(t *testing.T) {
 
 // Only root can give a file away, so as another user the write fails, and
 // leaves no file behind.
-func TestWriteRestoreEnvironmentFailsWithoutTheOwner(t *testing.T) {
+func TestWriteRefreshEnvironmentFailsWithoutTheOwner(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root can give the file to any user")
 	}
 	procRoot, pid, controlDir := fakeContainer(t)
 	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: 0, GID: 0}}
 
-	if err := writeRestoreEnvironment(procRoot, pid, process); err == nil {
-		t.Fatal("writeRestoreEnvironment gave a file to root without being root")
+	if err := writeRefreshEnvironment(procRoot, pid, process); err == nil {
+		t.Fatal("writeRefreshEnvironment gave a file to root without being root")
 	}
 	entries, err := os.ReadDir(controlDir)
 	if err != nil {
@@ -233,10 +233,10 @@ func TestWriteRestoreEnvironmentFailsWithoutTheOwner(t *testing.T) {
 	}
 }
 
-func TestWriteRestoreEnvironmentWithoutProcess(t *testing.T) {
+func TestWriteRefreshEnvironmentWithoutProcess(t *testing.T) {
 	procRoot, pid, _ := fakeContainer(t)
-	if err := writeRestoreEnvironment(procRoot, pid, nil); err == nil {
-		t.Fatal("writeRestoreEnvironment without a process: want an error")
+	if err := writeRefreshEnvironment(procRoot, pid, nil); err == nil {
+		t.Fatal("writeRefreshEnvironment without a process: want an error")
 	}
 }
 

@@ -112,7 +112,7 @@ def test_guide_pods_satisfy_restore_pod_contract(spec: frameworks.FrameworkSpec)
             volume["persistentVolumeClaim"]["claimName"] for volume in volumes.values()
             if "persistentVolumeClaim" in volume
         } <= cache_claims
-        # The restore pod's control volume receives restore-environment, which
+        # The restore pod's control volume receives refresh-environment, which
         # can hold Secret values, so the guides keep it in memory.
         control = {"medium": "Memory"} if pod is restore else {}
         assert volumes["snapshot-control"] == {"name": "snapshot-control", "emptyDir": control}

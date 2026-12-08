@@ -250,10 +250,10 @@ source container's CUDA processes and GPUs. Check that the source pod still
 holds its GPU allocation and that its CUDA processes are running; a process
 that exited between the checkpoint request and the dump leaves nothing to map.
 
-### writing the restore environment
+### writing the refresh environment
 
 Before it changes the destination container, the agent writes the container's
-environment, from the container's runtime spec, to `restore-environment` in the
+environment, from the container's runtime spec, to `refresh-environment` in the
 container's control directory. It gives the file to the user the container's
 process starts as.
 
@@ -268,7 +268,7 @@ and create it again:
 
 ```bash
 kubectl describe pod <restore-pod> -n <ns>
-kubectl logs $agent -n <snapshot-ns> -c agent | grep "writing the restore environment"
+kubectl logs $agent -n <snapshot-ns> -c agent | grep "writing the refresh environment"
 ```
 
 ### mounting agent bundle into placeholder

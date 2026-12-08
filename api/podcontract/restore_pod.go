@@ -273,7 +273,7 @@ func ensureControlVolume(spec *corev1.PodSpec) error {
 	}
 	if !found {
 		// In memory, as Kubernetes keeps Secret volumes, because
-		// RestoreEnvironmentFile can hold Secret values.
+		// RefreshEnvironmentFile can hold Secret values.
 		spec.Volumes = append(spec.Volumes, corev1.Volume{
 			Name: SnapshotControlVolumeName,
 			VolumeSource: corev1.VolumeSource{
