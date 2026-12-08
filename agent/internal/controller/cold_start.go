@@ -188,3 +188,97 @@ func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *co
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, coldStartNotPossibleReason,
 		fmt.Sprintf("Cold start of container %s is not possible: %s", destination, reason))
 }
+
+// fallbackFailedSentence ends the Restored condition's message when the agent
+// could not start the cold start of a destination that it chose to cold start.
+const fallbackFailedSentence = "Fallback could not be prepared"
+
+// coldStartFailure is a destination whose cold start the agent could not start.
+type coldStartFailure struct {
+	destination string
+	cause       string
+}
+
+// withFallbackFailedSentence ends message with the fallback failed sentence and
+// the cause of each failure. As the restore messages do, it names the
+// destinations only when the Pod has more than one.
+func withFallbackFailedSentence(message string, failures []coldStartFailure, total int) string {
+	if !strings.HasSuffix(message, ".") {
+		message += "."
+	}
+	if total <= 1 {
+		return message + " " + fallbackFailedSentence + ": " + strings.TrimSuffix(failures[0].cause, ".") + "."
+	}
+	causes := make([]string, len(failures))
+	for i, failure := range failures {
+		causes[i] = failure.destination + ": " + strings.TrimSuffix(failure.cause, ".")
+	}
+	return message + " " + fallbackFailedSentence + " for " + strings.Join(causes, "; ") + "."
+}
+
+// startColdStarts ends a pass whose Pod has destinations held to cold start. It
+// returns the verdict to finish the restore with. It does three things in this
+// order:
+//  1. Publish the condition with the fallback sentence. The condition is the
+//     record that a cold start was chosen: after an agent restart, the agent
+//     finds the cold start by it. If the agent cannot record it, it cannot
+//     promise a cold start, and every held destination ends as it does without
+//     the feature.
+//  2. Write the trigger of each held destination, once.
+//  3. End a destination whose trigger could not be written as it does without
+//     the feature, and say so in the verdict, so that the condition never
+//     promises a cold start that does not happen.
+//
+// The caller calls it only when no destination is pending.
+func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, snapshotName string, results []restoreResult) restoreVerdict {
+	verdict := tallyRestoreResults(results).verdict(snapshotName)
+	if err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
+		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
+			fmt.Sprintf("Failed to record %s restore status: %v", verdict.reason, err))
+		return w.releaseColdStarts(ctx, pod, snapshotName, results, func(restoreResult) string {
+			return fmt.Sprintf("record the restore status: %v", err)
+		})
+	}
+	failures := map[string]string{}
+	for i, result := range results {
+		if result.coldStartPID == 0 || result.coldStartRequested {
+			continue
+		}
+		if err := w.requestColdStart(ctx, pod, result.destination, result.coldStartPID, result.reason); err != nil {
+			failures[result.destination] = err.Error()
+			continue
+		}
+		results[i].coldStartRequested = true
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), results[i])
+	}
+	if len(failures) == 0 {
+		return verdict
+	}
+	return w.releaseColdStarts(ctx, pod, snapshotName, results, func(result restoreResult) string {
+		return failures[result.destination]
+	})
+}
+
+// releaseColdStarts ends, as it does without the feature, each held destination
+// that why gives a cause for, and returns the verdict that says so. A held
+// destination that why gives no cause for keeps its hold.
+func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod, snapshotName string, results []restoreResult, why func(restoreResult) string) restoreVerdict {
+	for i, result := range results {
+		if result.coldStartPID == 0 {
+			continue
+		}
+		cause := why(result)
+		if cause == "" {
+			continue
+		}
+		if result.coldStartRelease != nil {
+			result.coldStartRelease(ctx)
+		}
+		result.coldStartPID = 0
+		result.coldStartRelease = nil
+		result.coldStartFailure = cause
+		results[i] = result
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
+	}
+	return tallyRestoreResults(results).verdict(snapshotName)
+}

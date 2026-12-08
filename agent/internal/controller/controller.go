@@ -204,6 +204,16 @@ type restoreResult struct {
 	// failed or was refused, and is held to cold start. The agent writes the
 	// trigger to this process, the one it checked. It is 0 for any other result.
 	coldStartPID int
+	// coldStartRelease ends the restore of a held destination as it does
+	// without the feature: it writes restore-failed and kills the placeholder.
+	// The pass calls it when it cannot start the cold start.
+	coldStartRelease func(ctx context.Context)
+	// coldStartRequested is true once the pass has written the trigger, so a
+	// later pass does not write it again.
+	coldStartRequested bool
+	// coldStartFailure says why the pass could not start the cold start of a
+	// destination that was held. It is empty for any other result.
+	coldStartFailure string
 }
 
 type restorePendingError struct {
@@ -1023,6 +1033,9 @@ type restoreTally struct {
 	// coldStarted holds the failed or refused destinations that are held to
 	// cold start. They are also in failed or incompatible.
 	coldStarted []string
+	// coldStartFailures holds the failed or refused destinations whose cold
+	// start the pass could not start. They are also in failed or incompatible.
+	coldStartFailures []coldStartFailure
 }
 
 type restoreVerdict struct {
@@ -1043,6 +1056,9 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 			emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		}
 		return true
+	}
+	if len(tally.coldStarted) != 0 {
+		verdict = w.startColdStarts(ctx, pod, artifact.SnapshotName, results)
 	}
 	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil
 }
@@ -1085,21 +1101,30 @@ func logWithStep(log logr.Logger, err error) logr.Logger {
 }
 
 // markColdStart lists a failed or refused destination that is held to cold
-// start.
+// start, or whose cold start the pass could not start.
 func (t *restoreTally) markColdStart(result restoreResult) {
 	if result.coldStartPID != 0 {
 		t.coldStarted = append(t.coldStarted, result.destination)
+	}
+	if result.coldStartFailure != "" {
+		t.coldStartFailures = append(t.coldStartFailures, coldStartFailure{destination: result.destination, cause: result.coldStartFailure})
 	}
 }
 
 // verdict concludes one pass, still in progress or terminal, from the counts
 // alone. A terminal verdict whose Pod has a destination held to cold start
-// ends its message with the fallback sentence. The reason stays the one the
-// counts give.
+// ends its message with the fallback sentence, and one whose cold start could
+// not start says so. The reason stays the one the counts give.
 func (t restoreTally) verdict(snapshotName string) restoreVerdict {
 	verdict := t.outcomeVerdict(snapshotName)
-	if len(t.pending) == 0 && len(t.coldStarted) != 0 {
+	if len(t.pending) != 0 {
+		return verdict
+	}
+	if len(t.coldStarted) != 0 {
 		verdict.message = withFallbackSentence(verdict.message, t.coldStarted, t.total)
+	}
+	if len(t.coldStartFailures) != 0 {
+		verdict.message = withFallbackFailedSentence(verdict.message, t.coldStartFailures, t.total)
 	}
 	return verdict
 }
