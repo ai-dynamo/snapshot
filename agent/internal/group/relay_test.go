@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -159,9 +160,39 @@ func TestRelayAnswerCarriesAValueOnlyForAGet(t *testing.T) {
 // An insert the session could not confirm is answered with its own code, so
 // the relay can tell it from a refusal.
 func TestRelayAnswersAnInsertWhoseOutcomeIsUnknown(t *testing.T) {
-	p := &relayProxy{store: unconfirmedStore{}}
-	got := p.forward(within(t), relayRequest{Op: opInsert, ID: 1, Key: "reply", Value: []byte("records")})
-	assert.Equal(t, relayAnswer{ID: 1, Code: "OUTCOME_UNKNOWN"}, got)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"uncertain insert", session.ErrInsertOutcomeUnknown, "OUTCOME_UNKNOWN"},
+		{"session closed during readback", errors.Join(session.ErrInsertOutcomeUnknown, session.ErrClosed), "CLOSED"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &relayProxy{store: unconfirmedStore{err: tc.err}}
+			got := p.forward(within(t), relayRequest{Op: opInsert, ID: 1, Key: "reply", Value: []byte("records")})
+			assert.Equal(t, relayAnswer{ID: 1, Code: tc.want}, got)
+		})
+	}
+}
+
+func TestRelayGetFetchedBeforeSessionEndReportsItsEndWhenAnswered(t *testing.T) {
+	m := joinAll(t, 1)[0]
+	agent, peer := net.Pipe()
+	t.Cleanup(func() {
+		_ = agent.Close()
+		_ = peer.Close()
+	})
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(5*time.Second)))
+	p := &relayProxy{member: m, conn: agent, store: m.session.CuInterpose()}
+	ctx := within(t)
+	require.NoError(t, p.store.Insert(ctx, "reply", []byte("records")))
+	got := p.forward(ctx, relayRequest{Op: opGet, ID: 9, Key: "reply"})
+	require.True(t, got.OK)
+	require.NoError(t, m.Fail(ctx))
+
+	go p.answer(opGet, got)
+	require.Equal(t, answer{"id": uint64(9), "ok": false, "code": "ABORTED", "reason": session.ReasonRefused}, read(t, peer))
 }
 
 func TestRelayFailEndsTheAttemptAsTheMemberWould(t *testing.T) {
@@ -267,6 +298,31 @@ func TestRelayThatGoesAwayLeavesTheSession(t *testing.T) {
 
 	require.NoError(t, r.close())
 	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
+}
+
+func TestRelayCloseWithNoRoomForAnotherRequest(t *testing.T) {
+	meta := session.Meta{
+		Deadline: time.Now().Add(time.Hour),
+		Members:  []session.Member{{ID: "member-0"}, {ID: "member-1", Rank: 1}},
+	}
+	store := &holdingStore{release: make(chan struct{})}
+	r := openRelay(t, &Member{session: holdingSession{metaSession{meta: meta}, store}, id: "member-0"})
+	t.Cleanup(func() { close(store.release) })
+	const capacity = 1 + relayRequestsBesideGets
+	for id := range capacity + 1 {
+		write(t, r.conn, map[string]any{"op": "insert", "id": id, "key": strconv.Itoa(id), "value": []byte("x")})
+	}
+	require.Eventually(t, func() bool { return store.started.Load() == capacity }, 5*time.Second, time.Millisecond)
+	require.NoError(t, r.conn.Close())
+
+	closed := make(chan error, 1)
+	go func() { closed <- r.close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("relay close waited for a request to free room")
+	}
 }
 
 func TestRelayWaitsForRoomInFlight(t *testing.T) {
@@ -661,10 +717,13 @@ func (s recordedStore) Get(context.Context, string, time.Duration) ([]byte, erro
 func (recordedStore) Insert(context.Context, string, []byte) error { return nil }
 
 // unconfirmedStore reports every insert as one whose outcome is unknown.
-type unconfirmedStore struct{ coordinator.Store }
+type unconfirmedStore struct {
+	coordinator.Store
+	err error
+}
 
-func (unconfirmedStore) Insert(context.Context, string, []byte) error {
-	return fmt.Errorf("insert: %w", session.ErrInsertOutcomeUnknown)
+func (s unconfirmedStore) Insert(context.Context, string, []byte) error {
+	return fmt.Errorf("insert: %w", s.err)
 }
 
 // holdingSession is a member's session of rank 0, which never ends, whose

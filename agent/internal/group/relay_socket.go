@@ -114,12 +114,12 @@ var codes = []struct {
 	{session.ErrNotYet, "NOT_YET"},
 	{session.ErrNotFound, "NOT_FOUND"},
 	{session.ErrExists, "EXISTS"},
+	{session.ErrClosed, "CLOSED"},
 	{session.ErrInsertOutcomeUnknown, "OUTCOME_UNKNOWN"},
 	{session.ErrTooLarge, "TOO_LARGE"},
 	{session.ErrTooMany, "TOO_MANY"},
 	{session.ErrInvalid, codeInvalid},
 	{session.ErrForbidden, "FORBIDDEN"},
-	{session.ErrClosed, "CLOSED"},
 	{context.Canceled, "CANCELLED"},
 	{context.DeadlineExceeded, "CANCELLED"},
 }
@@ -251,7 +251,7 @@ func (p *relayProxy) start(ctx context.Context, req relayRequest, size int64) {
 	p.running.Go(func() {
 		defer p.release(size)
 		if duplicate {
-			p.answer(relayAnswer{ID: req.ID, Code: codeInvalid})
+			p.answer(req.Op, relayAnswer{ID: req.ID, Code: codeInvalid})
 			return
 		}
 		answer := p.forward(ctx, req)
@@ -259,7 +259,7 @@ func (p *relayProxy) start(ctx context.Context, req relayRequest, size int64) {
 		p.mu.Lock()
 		delete(p.pending, req.ID)
 		p.mu.Unlock()
-		p.answer(answer)
+		p.answer(req.Op, answer)
 	})
 }
 
@@ -296,9 +296,16 @@ func (p *relayProxy) forward(ctx context.Context, req relayRequest) relayAnswer 
 
 // answer writes one answer. The relay may be gone, which serveRelay learns
 // from reading, so a failed write is dropped.
-func (p *relayProxy) answer(a relayAnswer) {
+func (p *relayProxy) answer(op string, a relayAnswer) {
 	p.writeMu.Lock()
 	defer p.writeMu.Unlock()
+	// A get may have fetched its value before the session ended, then
+	// queued behind another writer. It must report the observed ending.
+	if op == opGet {
+		if err := p.member.session.Err(); err != nil {
+			a = failure(a.ID, err)
+		}
+	}
 	_ = writeRelayFrame(p.conn, &a)
 }
 

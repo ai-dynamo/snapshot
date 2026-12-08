@@ -50,24 +50,31 @@ func (m *Member) OpenRelay(ctx context.Context) (*Relay, error) {
 		_ = unix.Close(fds[1])
 		return nil, fmt.Errorf("serve the relay's session socket: %w", err)
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	serveCtx, cancel := context.WithCancel(ctx)
 	r := &Relay{
 		File:   os.NewFile(uintptr(fds[1]), "relay-session"),
 		Args:   m.relayArgs(),
 		cancel: cancel,
 		served: make(chan error, 1),
 	}
-	go func() { r.served <- serveRelay(ctx, conn, m) }()
+	go func() {
+		err := serveRelay(serveCtx, conn, m)
+		if errors.Is(err, context.Canceled) {
+			// Closing the relay is normal. A cancellation by its caller still
+			// ends the operation with that caller's error.
+			err = ctx.Err()
+		}
+		r.served <- err
+	}()
 	return r, nil
 }
 
-// Close closes this process's copy of the coordinator's end, which ends the
-// service once the coordinator has exited too, and waits for that.
+// Close stops the service after the coordinator exits. The reader may be
+// waiting for room for another request and unable to see EOF on the socket.
 func (r *Relay) Close() error {
 	_ = r.File.Close()
-	err := <-r.served
 	r.cancel()
-	return err
+	return <-r.served
 }
 
 // fabricPeersKey is where the relays' leader records, in the cuinterpose
