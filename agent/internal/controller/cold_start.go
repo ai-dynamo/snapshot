@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -311,6 +312,56 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 	if err := op.failRestore(ctx, task.restoreErr); err != task.restoreErr {
 		op.log.Error(err, "Failed to end the restore after its cold start could not start")
 	}
+}
+
+// preflightRefusal is a refusal that keeps the plan, so a cold start can find the
+// destinations.
+type preflightRefusal struct {
+	error
+	plan *restorePlan
+}
+
+func (e *preflightRefusal) Unwrap() error { return e.error }
+
+// coldStartRefused cold starts the destinations of a refused Pod, if it asked.
+// It returns handled=false when none can.
+func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, plan *restorePlan, incompatible *compat.IncompatibleError) (requeue, handled bool) {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
+	if err != nil {
+		w.log.Error(err, "Using the default restore failure policy")
+	}
+	if policy != podcontract.RestoreFailurePolicyColdStart {
+		return false, false
+	}
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	reason := compat.Reasons(incompatible.Mismatches)
+	results := make([]restoreResult, len(plan.mappings))
+	held := false
+	for i, mapping := range plan.mappings {
+		results[i] = restoreResult{destination: mapping.Destination, state: restoreResultIncompatible, reason: reason}
+		containerID, _ := w.resolveRestoreContainerID(ctx, pod, mapping.Destination, podKey)
+		if containerID == "" {
+			w.reportColdStartNotPossible(ctx, pod, mapping.Destination, "the container did not start")
+			continue
+		}
+		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
+		if hold, ok := op.holdForColdStart(ctx, incompatible, false).(*heldForColdStart); ok {
+			results[i].coldStart.pid = hold.pid
+			held = true
+		}
+	}
+	if !held {
+		return false, false
+	}
+	w.compatibility.logRestoreRefusal(pod, incompatible, reason)
+	base := restoreVerdict{
+		status:  corev1.ConditionFalse,
+		reason:  podcontract.RestoreReasonIncompatible,
+		message: refusalMessage(reason),
+	}
+	w.startColdStarts(ctx, pod, results, base)
+	verdict := tallyRestoreResults(results).withColdStart(base)
+	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
 // heldForColdStart is the error of a destination held for a cold start. It reads

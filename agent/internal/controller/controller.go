@@ -868,7 +868,8 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	// captured on is readable, and still before any of the restore is attempted.
 	skipCompatCheck := w.compatibility.skipCompatCheckRequested(pod)
 	if err := w.compatibility.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
-		return nil, err
+		// The refusal keeps the plan, for a cold start.
+		return nil, &preflightRefusal{error: err, plan: &restorePlan{artifact: artifact, mappings: mappings}}
 	}
 	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
 		return nil, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s/%s to receive an IP address", pod.Namespace, pod.Name))
@@ -1998,6 +1999,12 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	}
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
+		var refusal *preflightRefusal
+		if errors.As(cause, &refusal) {
+			if requeue, handled := w.coldStartRefused(ctx, pod, refusal.plan, incompatible); handled {
+				return requeue
+			}
+		}
 		return w.refuseRestore(ctx, pod, incompatible)
 	}
 
