@@ -170,6 +170,12 @@ a Pod that serves anyway. It leaves the annotation unset.
   changes the restore flow updates the table in the same change, and a reviewer
   checks it. Tests cover the steps they inject failures into, so they catch a
   wrong row, but not a change that nobody classified.
+- **A Pod can end with some containers restored and some cold-started.** A
+  restored container continues from the checkpoint. A cold-started container
+  starts from zero. If the containers share state, they can disagree about it.
+  A Pod whose containers depend on each other this way must not set the policy
+  to `cold-start`. See
+  [Several destination containers](#several-destination-containers).
 - **Probes must suit both starts.** See [Probes](#probes).
 - **A workload that crashes on every start loops**, bounded by the kubelet's
   restart back-off and the restart policy.
@@ -202,19 +208,26 @@ when the restore of destination D has failed:
 
 `requestColdStart` does two steps, in this order:
 
-1. **Publish the terminal condition.** It sets `nvidia.com/Restored` to `False`
-   with the original reason (`RestoreFailed`, or `RestoreIncompatible` when the
-   node refused the checkpoint), and ends the message with `Falling back to the
-   container command.` This is a server-side apply on the status subresource, so
-   conditions owned by the kubelet are untouched.
+1. **Publish the terminal condition.** It sets `nvidia.com/Restored` with the
+   reason that the outcome of the whole Pod has (see
+   [Several destination containers](#several-destination-containers)), and ends
+   the message with `Falling back to the container command.` With several
+   destination containers, the sentence names the ones that cold start:
+   `Falling back to the container command for <names>.` This is a server-side
+   apply on the status subresource, so conditions owned by the kubelet are
+   untouched. The Pod has one condition, so the agent publishes it once, after
+   every destination has a result.
 2. **Write the trigger, then record it.** It writes `cold-start` into the
    destination container's control directory and emits the "cold start
-   requested" event. If it still cannot write the trigger after a few attempts,
-   the agent replaces the condition's message with the failure text and `Fallback
-   could not be prepared: <cause>.` (same reason, still terminal), emits the
-   "cold start not possible" event, and ends the restore as it does today
-   (`restore-failed`, then the kill), so the condition never promises a cold
-   start that does not happen.
+   requested" event. It writes once, as the agent does for `restore-complete`
+   and `restore-failed`. If the write fails, the agent replaces the condition's
+   message with the failure text and `Fallback could not be prepared: <cause>.`
+   (same reason, still terminal), emits the "cold start not possible" event,
+   and ends the restore of that destination as it does today (`restore-failed`,
+   then the kill), so the condition never promises a cold start that does not
+   happen. The trigger goes through the container's root filesystem only. The
+   agent has no node-path fallback for it, because that path is for a container
+   with no process, and then no proxy reads the file.
 
 The condition comes first because it is the record of what is owed: it is what
 the agent finds again after a restart (see
@@ -303,16 +316,30 @@ already allows.
 
 ### Several destination containers
 
-A restore Pod can have several destination containers (the container map). The
-restore outcome is one condition per Pod, so fallback is per Pod too:
+A restore Pod can have several destination containers (the container map).
+Each destination decides for itself. The Pod has one condition, and it reports
+all of them:
 
-- A Pod falls back only if **every** destination that failed or was refused is
-  cold-startable, and none succeeded. A `RestorePartiallySucceeded` Pod does not
-  fall back and ends as it does today.
-- The agent holds back the kill and `restore-failed` for a destination that could
-  cold start until all destinations are done, then either cold starts every one
-  of them, or releases them the way it does today.
+- A destination that failed or was refused, and that can cold start, cold
+  starts. It does not matter whether another destination restored.
+- A destination that cannot cold start ends as it does today.
+- The condition keeps the reasons it has today. If every destination restored,
+  the reason is `RestoreSucceeded`. If at least one restored and at least one
+  did not, it is `RestorePartiallySucceeded`, and the message says what
+  happened to each destination that did not restore: that it cold started, or
+  that it did not and why. If none restored, the reason is `RestoreFailed`
+  (`RestoreIncompatible` when the node refused every destination).
+- A destination that cold starts adds the fallback sentence to the message,
+  whatever the reason.
+- The agent holds back the kill and `restore-failed` for a destination that can
+  cold start until all destinations are done. It then publishes the condition
+  and writes the triggers. The wait is needed because the condition is one
+  record for the Pod, and it comes before the triggers.
 - Each destination has its own trigger and its own proxy.
+
+A restored destination continues from the checkpoint, and a cold-started
+destination starts from zero. The agent does not check that they agree. See
+[Limitations, Risks, and Mitigations](#limitations-risks-and-mitigations).
 
 Sidecars that are not destinations are left alone.
 
@@ -321,8 +348,9 @@ Sidecars that are not destinations are left alone.
 The agent can restart after it has published the condition and before the proxy
 has started the command. The condition's message ends with the fallback sentence,
 which is the record that a cold start was chosen. After a restart, the agent
-finds a Pod with that sentence and checks each destination container, in this
-order:
+finds a Pod with that sentence and checks each destination container that the
+sentence names, in this order. A destination that the sentence does not name is
+not changed:
 
 1. **The trigger exists.** The proxy has not taken it yet, and will. Nothing to do.
 2. **No trigger, and PID 1 is not the proxy.** The command is already running.
@@ -333,8 +361,8 @@ order:
    never wrote the trigger or the proxy is taking it right now. When in doubt,
    the container counts as tainted: the agent replaces the condition's message
    with the failure text and `Fallback could not be prepared: the agent restarted
-   before the cold start was requested.`, then ends the restore as it does today
-   (`restore-failed`, then the kill).
+   before the cold start was requested.`, then ends the restore of that
+   destination as it does today (`restore-failed`, then the kill).
 
 ### Probes
 
@@ -366,8 +394,10 @@ No security impact is expected.
 
 ### Monitoring
 
-- **Condition.** `Restored=False` with the original reason and a message ending
-  `Falling back to the container command.`, or saying why fallback cannot happen.
+- **Condition.** The reason of the Pod's outcome (`RestoreFailed`,
+  `RestoreIncompatible`, or `RestorePartiallySucceeded`) and a message ending
+  `Falling back to the container command.`, or saying why fallback cannot
+  happen.
 - **Events.** On the Pod, like the other restore events (reasons follow
   `docs/development/naming.md`):
   - **Cold start requested.** A Warning, emitted by the agent when it writes the
@@ -404,23 +434,29 @@ Tracking: #322 (design), #689 (implementation), #244 (feature).
   `restore-complete` and `restore-failed`; no `--`, or no command after it,
   exits 113; a command whose own arguments start with `--` is passed on whole; program not found exits 127; `exec` failure exits 126; and without a
   trigger it behaves as today.
-- `requestColdStart`: the condition is published before the trigger; a trigger
-  write failure ends the restore as today with the "could not be prepared"
-  message; and after an agent restart a Pod with the fallback sentence is left
+- `requestColdStart`: the condition is published before the trigger; the
+  trigger is written once; a trigger write failure ends the restore as today
+  with the "could not be prepared" message; and after an agent restart a Pod with the fallback sentence is left
   alone when the trigger exists or PID 1 is not the proxy, and ends as today,
   with the message replaced, when neither holds.
 - The gate: each of the two conditions false on its own gives today's result.
 - Classification: each row of the step table, with a failure injected into that
   step; and every restore `Step` has a row, so a new step without one fails the
   test.
-- Several destinations: all cold-startable and none succeeded cold starts all;
-  one tainted destination releases all; a partial success does not fall back.
+- Several destinations: each destination decides alone. A destination that
+  failed and can cold start cold starts, also when another destination
+  restored. A tainted destination ends as today and does not stop another from
+  cold starting. The condition has the reason of the whole Pod, and its message
+  names the destinations that cold start.
 
 **End to end, on a GPU node.**
 
 - A `Ready` checkpoint whose artifact is missing or unreadable, and an
   incompatible checkpoint, end with the Pod serving the container command, with
   `Restored=False` and the fallback sentence, also with `restartPolicy: Never`.
+- A Pod with two destinations, one that restores and one whose checkpoint is
+  damaged, ends with `RestorePartiallySucceeded`, with the second serving the
+  container command.
 - A truncated rootfs diff (tainted) fails as today.
 - With the policy `fail`, or no annotation, a failed restore stays failed.
 - A healthy restore is unaffected.
