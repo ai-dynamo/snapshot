@@ -233,6 +233,7 @@ const (
 	restoreRequestedReason             = "RestoreRequested"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
+	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restoreStatusFieldManager          = "snapshot-agent-restore"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	snapshotEventComponent             = "snapshot"
@@ -980,6 +981,11 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 			return true
 		}
 	}
+	if !recovering && controlVolumeOnDisk(pod) {
+		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, controlVolumeOnDiskReason,
+			fmt.Sprintf("The %s volume is not in memory, so %s, which can hold Secret values, is stored on the node's disk. Set medium: Memory on the volume.",
+				podcontract.SnapshotControlVolumeName, podcontract.RefreshEnvironmentFile))
+	}
 
 	results := make([]restoreResult, len(plan.mappings))
 	var workers sync.WaitGroup
@@ -997,6 +1003,17 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	workers.Wait()
 
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
+}
+
+// controlVolumeOnDisk reports a Pod whose control volume is not in memory, so
+// the refresh environment it receives is stored on the node's disk.
+func controlVolumeOnDisk(pod *corev1.Pod) bool {
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == podcontract.SnapshotControlVolumeName {
+			return volume.EmptyDir != nil && volume.EmptyDir.Medium != corev1.StorageMediumMemory
+		}
+	}
+	return false
 }
 
 type restoreTally struct {
