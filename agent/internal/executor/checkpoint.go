@@ -177,6 +177,11 @@ type CheckpointRequest struct {
 	// member started. An error fails the attempt: the barrier has passed, so
 	// with session.ReasonMemberFailed. Nil records nothing.
 	RecordMemberStarted func(context.Context) error
+
+	// RecordStarted is called right before the capture's first step that changes
+	// the workload, so the caller can record that the capture started. An error
+	// fails the capture with the workload untouched. Nil records nothing.
+	RecordStarted func(context.Context) error
 }
 
 type checkpointPhaseTimings struct {
@@ -342,6 +347,14 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 				return failStep(StepGroupBarrier, fmt.Errorf("the capture ended before its dump started: %w", ctx.Err()))
 			}
 			return nil
+		}
+	}
+
+	// Every step above only read the source or wrote to the capture's own
+	// staging, so a record that cannot be written leaves the source as found.
+	if req.RecordStarted != nil {
+		if err := req.RecordStarted(ctx); err != nil {
+			return nil, failStep(StepRecordStart, err)
 		}
 	}
 

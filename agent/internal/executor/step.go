@@ -43,6 +43,7 @@ const (
 	StepInspectCuInterpose    Step = "inspecting cuinterpose"
 	StepStageCUDAJobFile      Step = "staging CUDA job file"
 	StepConfigureCheckpoint   Step = "configuring CRIU dump and writing checkpoint manifest"
+	StepRecordStart           Step = "recording that the checkpoint started"
 	StepCheckpointGPU         Step = "checkpointing GPU state"
 	StepDumpCRIU              Step = "dumping with CRIU"
 	StepCaptureOverlay        Step = "capturing rootfs diff"

@@ -57,6 +57,9 @@ type CheckpointParams struct {
 	OnDumpRepeat func(repeat int, err error)
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
+	// RecordStarted records that the capture started. The dump calls it right
+	// before its first step that changes the workload.
+	RecordStarted func(context.Context) error
 }
 
 // singleTargetContainer returns the one capture-target container a source podRef names, from a
@@ -91,6 +94,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if content == nil || content.Spec.Source.NodeName != w.config.NodeName ||
 		!content.DeletionTimestamp.IsZero() || isContentTerminal(content) {
 		w.checkpointGates.Delete(name)
+		w.startedCaptures.Delete(name)
 		return nil
 	}
 
@@ -506,6 +510,9 @@ func (w *NodeController) attemptCheckpoint(
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,
+		RecordStarted: func(ctx context.Context) error {
+			return w.recordCaptureStarted(ctx, content, reportedContainerID(pod, containerName))
+		},
 	}
 	// Success is success even past the deadline: executorCheckpoint returns nil only after it has
 	// stat'd the committed artifact, and the dump has already killed the source. Failing it here
@@ -831,6 +838,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,
+		RecordStarted:        params.RecordStarted,
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.
@@ -879,6 +887,14 @@ func containerIDForName(pod *corev1.Pod, containerName string) string {
 		if cs.Name == containerName {
 			return snapshotruntime.StripCRIScheme(cs.ContainerID)
 		}
+	}
+	return ""
+}
+
+// reportedContainerID returns the container's runtime ID as the Pod status reports it, or "" if absent.
+func reportedContainerID(pod *corev1.Pod, containerName string) string {
+	if status := containerStatus(pod, containerName); status != nil {
+		return status.ContainerID
 	}
 	return ""
 }

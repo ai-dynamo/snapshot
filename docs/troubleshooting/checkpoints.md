@@ -238,6 +238,18 @@ The agent builds CRIU's dump options from the inspected container and writes
 - A mount layout CRIU options cannot express
 - A staging directory that is not writable
 
+### recording that the checkpoint started
+
+The agent sets the `Started` condition on the `PodSnapshotContent`, with the
+source container's ID in `status.startedContainerID`, right before the first
+step that changes the workload. Nothing has changed in the workload yet, so the
+checkpoint fails and the source Pod keeps running.
+
+**Likely causes:**
+
+- The API server did not accept the write, which the message names
+- The `PodSnapshotContent` was deleted or failed while the checkpoint prepared
+
 ### checkpointing GPU state
 
 The agent checkpoints GPU memory for each CUDA process, through the driver's

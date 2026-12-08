@@ -745,6 +745,67 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 	assert.Equal(t, []string{"prepare"}, phases, "a dump the broker never heard about must not be released")
 }
 
+// The start is recorded before the first step that changes the workload, and a
+// record that cannot be written stops the capture there, with no source to
+// recover.
+func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
+	recordFailed := errors.New("apiserver unavailable")
+	for _, tc := range []struct {
+		name      string
+		recordErr error
+		want      []string
+	}{
+		{name: "the record lands", want: []string{"record", "capture"}},
+		{name: "the record cannot be written", recordErr: recordFailed, want: []string{"record"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workingDirectory := t.TempDir()
+			t.Chdir(workingDirectory)
+			requests := make(chan string, 4)
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
+			}
+
+			var order []string
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main",
+				RecordStarted: func(context.Context) error {
+					order = append(order, "record")
+					return tc.recordErr
+				}}
+			dumpFailed := errors.New("dump failed")
+			originalCapture := captureCheckpointFunc
+			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+				*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution,
+				int, func(error) (bool, string), func(int, error), func() error,
+			) (*checkpointPhaseTimings, error) {
+				order = append(order, "capture")
+				return nil, dumpFailed
+			}
+
+			_, err := checkpoint(context.Background(), nil, logr.Discard(), req, cfg,
+				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
+				})
+
+			assert.Equal(t, tc.want, order)
+			// The staging is prepared before the record, so a failed record
+			// must release it too.
+			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+			_, suspended := SuspendedSourceOf(err)
+			if tc.recordErr == nil {
+				require.ErrorIs(t, err, dumpFailed)
+				assert.True(t, suspended)
+				return
+			}
+			require.ErrorIs(t, err, recordFailed)
+			assert.Equal(t, StepRecordStart, StepOf(err))
+			assert.False(t, suspended, "a capture that never started left no source to recover")
+		})
+	}
+}
+
 // The suspend is already paid for, so a dump that fails against a tree CRIU can
 // still seize is repeated. The probe decides, not the shape of the failure.
 func TestCaptureCheckpointRepeatsTheDump(t *testing.T) {
