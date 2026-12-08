@@ -38,23 +38,47 @@ const (
 )
 
 // Bundle layout. Three places have to agree on it: agent/Dockerfile builds it,
-// useInjectedBundle points LD_LIBRARY_PATH and PATH at it, and
-// runtime.restoreTarCmd invokes the tar inside it.
+// useInjectedBundle points PATH at it, and LoaderCommand
+// (used by runtime.restoreTarCmd and the nsrestore shims) invokes the binaries
+// inside it.
 //
-// lib/ and libc/ are separate deliberately. The kernel reads a binary's
-// PT_INTERP before LD_LIBRARY_PATH applies, so criu and ip — exec'd directly —
-// always run under the placeholder's loader; putting a glibc on
-// LD_LIBRARY_PATH would pair that loader with a libc it cannot drive, which
-// fails at exec with "undefined symbol: __tunable_is_initialized". tar escapes
-// PT_INTERP by naming the loader explicitly, and that needs the loader and its
-// glibc as a matched pair, so they live in libc/ — off LD_LIBRARY_PATH.
+// The kernel reads a binary's PT_INTERP before LD_LIBRARY_PATH applies, so a
+// bundled binary exec'd directly runs under the placeholder's loader and glibc,
+// which may be older than the agent's. So every bundled binary that runs inside
+// the placeholder and needs the agent's glibc escapes PT_INTERP by naming the
+// loader explicitly, with `--library-path libc:lib`: libc/ holds the loader and
+// its glibc as a matched pair, lib/ the rest of the closure. Neither is on
+// LD_LIBRARY_PATH. The placeholder's own binaries that criu and tar start (sh,
+// gzip) inherit nsrestore's environment, and would load the bundle's libraries,
+// built against the agent's glibc, in place of their own.
+//
+// criu (started by go-criu as `<path> swrk <fd>`) and the tar and ip it starts
+// from PATH cannot take loader arguments. shim/ holds symlinks to the static
+// nsrestore under their names: started under one of them, nsrestore execs
+// LoaderCommand for the bundled binary and nothing else. criu's path and the
+// front of PATH point at shim/.
+//
+// cuda-checkpoint-helper is not shimmed. nsrestore runs it after CRIU through a
+// descriptor opened beforehand, because CRIU may remove the bundle mount, which
+// would take the loader with it. It needs GLIBC_2.34, the same floor as
+// libcuinterpose, which loads into the workload and cannot be wrapped at all.
+//
+// The bundled loader reads the placeholder's /etc/ld.so.preload, like any
+// loader, so a placeholder that preloads a library built for an older glibc
+// can still break the binaries started through it.
 const (
-	// BundleLibDir holds the non-glibc shared-library closure.
+	// BundleLibDir holds the non-glibc shared-library closure for LoaderCommand.
 	BundleLibDir = "lib"
-	// BundleLibcDir holds the matched loader and glibc, used only by BundleTar.
+	// BundleLibcDir holds the matched loader and glibc for LoaderCommand.
 	BundleLibcDir = "libc"
-	// BundleTar extracts rootfs diffs during restore.
+	// BundleShimDir holds the nsrestore symlinks named after BundleShims.
+	BundleShimDir = "shim"
+	// BundleCRIU restores the checkpoint.
+	BundleCRIU = "criu"
+	// BundleTar extracts rootfs diffs during restore and tmpfs images for criu.
 	BundleTar = "tar"
+	// BundleIP restores links and routes for criu.
+	BundleIP = "ip"
 	// ArchARM64 is the GOARCH value for linux/arm64.
 	ArchARM64 = "arm64"
 	// LoaderAMD64 is the ELF interpreter name on linux/amd64.
@@ -62,6 +86,10 @@ const (
 	// LoaderARM64 is the ELF interpreter name on linux/arm64.
 	LoaderARM64 = "ld-linux-aarch64.so.1"
 )
+
+// BundleShims are the bundled binaries started through shim/. agent/Dockerfile
+// creates one symlink per entry.
+var BundleShims = []string{BundleCRIU, BundleTar, BundleIP}
 
 // BundleLoader is the ELF interpreter in BundleLibcDir for the architecture
 // the agent was built for.
