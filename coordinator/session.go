@@ -25,7 +25,7 @@ import (
 // Session is one member's part in one attempt. Its operations are safe for
 // concurrent use. After a broken connection, the client retries operations
 // whose replies it missed until they succeed, fail for good, the session
-// ends, or the caller's context is done. Store.Insert also bounds its retries.
+// ends, or the caller's context is done.
 //
 // Once the session has ended, every operation reports how, through Err.
 type Session interface {

@@ -27,10 +27,10 @@ type Store interface {
 	// session.ErrExists. A value over its bucket's largest reports
 	// session.ErrTooLarge. A write past the bucket's byte or key limit
 	// reports session.ErrTooMany. Once a publish may have landed, retries
-	// keep its expected revision. Insert returns session.ErrInsertOutcomeUnknown
-	// if the replay budget expires, or if that revision changes and the original
-	// write cannot be confirmed. Another call is a fresh insert, even with the
-	// same key and value.
+	// keep its expected revision. If the key's revision advances and the
+	// original write cannot be confirmed, Insert returns
+	// session.ErrInsertOutcomeUnknown. Another call is a fresh insert, even
+	// with the same key and value.
 	Insert(ctx context.Context, key string, value []byte) error
 
 	// Get returns the value of key. If key is absent, with no wait it reports
@@ -142,11 +142,6 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 		return err
 	}
 
-	// Keep retries well inside the bucket's window. It starts at the
-	// server's first accepted write, while this budget starts before sending.
-	window := st.b.stream.CachedInfo().Config.Duplicates
-	ctx, cancel := context.WithTimeoutCause(ctx, window/2, session.ErrInsertOutcomeUnknown)
-	defer cancel()
 	id := rand.Text()
 	subject := session.Subject(st.b.kv.Bucket(), k)
 	mayHaveWritten := false
@@ -178,8 +173,6 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 		}
 	}
 	switch {
-	case errors.Is(err, context.DeadlineExceeded) && errors.Is(context.Cause(ctx), session.ErrInsertOutcomeUnknown):
-		return session.ErrInsertOutcomeUnknown
 	case err != nil:
 		return err
 	case created, bytes.Equal(held, value):

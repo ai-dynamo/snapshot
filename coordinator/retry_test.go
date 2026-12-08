@@ -85,48 +85,17 @@ func TestDoDoesNotRetryAFullBucket(t *testing.T) {
 	assert.Equal(t, 1, tries)
 }
 
-// TestInsertStopsBeforeDeduplicationExpires holds all publish replies, including
-// revision conflicts, so the client cannot settle the write before its cutoff.
-func TestInsertStopsBeforeDeduplicationExpires(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	b := testInsertBucket(t, ctx)
-
-	reader, writer := testStore(t, b), testStore(t, b)
-	const key = "reply"
-	value := []byte("round complete")
-	sends := 0
-	writer.b.js = insertPublisher{JetStream: b.js, publish: func(writeCtx context.Context, subject string,
-		data []byte, opts ...jetstream.PublishOpt,
-	) (*jetstream.PubAck, error) {
-		sends++
-		ack, err := b.js.Publish(writeCtx, subject, data, opts...)
-		if sends == 1 {
-			require.NoError(t, err)
-			require.False(t, ack.Duplicate)
-			deadline, ok := writeCtx.Deadline()
-			require.True(t, ok)
-			assert.LessOrEqual(t, time.Until(deadline), insertTestWindow/2, "the publish has time left in the window")
-			require.NoError(t, reader.Delete(ctx, key))
-		} else {
-			assert.Error(t, err, "the original revision no longer matches")
-		}
-		return nil, context.DeadlineExceeded
-	}}
-
-	require.ErrorIs(t, writer.Insert(ctx, key, value), session.ErrInsertOutcomeUnknown)
-	require.NoError(t, ctx.Err(), "the stream's window bounds retries before the caller's deadline")
-	require.Greater(t, sends, 1, "the client retried while replies were held")
-	_, err := reader.Get(ctx, key, 0)
-	require.ErrorIs(t, err, session.ErrNotFound, "expiry leaves the consumed reply absent")
-}
-
 // TestDelayedInsertRetryCannotRestoreAConsumedReply lets JetStream process
-// buffered publishes after the client and the deduplication window have expired.
+// buffered publishes after Insert returns and the deduplication window expires.
 func TestDelayedInsertRetryCannotRestoreAConsumedReply(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
-	b := testInsertBucket(t, ctx)
+	const duplicateWindow = 2 * time.Second
+	b := testBucket(t)
+	cfg := b.stream.CachedInfo().Config
+	cfg.Duplicates = duplicateWindow
+	_, err := b.js.UpdateStream(ctx, cfg)
+	require.NoError(t, err)
 
 	reader, writer := testStore(t, b), testStore(t, b)
 	const key = "reply"
@@ -160,18 +129,20 @@ func TestDelayedInsertRetryCannotRestoreAConsumedReply(t *testing.T) {
 		return nil, context.DeadlineExceeded
 	}}
 
-	require.ErrorIs(t, writer.Insert(ctx, key, value), session.ErrInsertOutcomeUnknown)
+	insertCtx, stop := context.WithTimeout(ctx, time.Second)
+	defer stop()
+	assert.ErrorIs(t, writer.Insert(insertCtx, key, value), session.ErrInsertOutcomeUnknown)
 	require.GreaterOrEqual(t, sends, 3, "the client must see the revision conflict")
 	require.NotEmpty(t, delayed, "a publish must be in flight before the client returns")
 	select {
-	case <-time.After(time.Until(stored.Add(insertTestWindow + 100*time.Millisecond))):
+	case <-time.After(time.Until(stored.Add(duplicateWindow + 100*time.Millisecond))):
 	case <-ctx.Done():
 		t.Fatal("the test ended before JetStream's deduplication window expired")
 	}
 	for _, deliver := range delayed {
 		assert.ErrorIs(t, deliver(), jetstream.ErrKeyExists, "late retry must still carry the original revision")
 	}
-	_, err := reader.Get(ctx, key, 0)
+	_, err = reader.Get(ctx, key, 0)
 	require.ErrorIs(t, err, session.ErrNotFound, "the late retry must not restore the consumed reply")
 }
 
@@ -184,19 +155,6 @@ func (p insertPublisher) Publish(ctx context.Context, subject string, value []by
 	opts ...jetstream.PublishOpt,
 ) (*jetstream.PubAck, error) {
 	return p.publish(ctx, subject, value, opts...)
-}
-
-const insertTestWindow = 2 * time.Second
-
-func testInsertBucket(t *testing.T, ctx context.Context) bucket {
-	t.Helper()
-	b := testBucket(t)
-	cfg := b.stream.CachedInfo().Config
-	cfg.Duplicates = insertTestWindow
-	var err error
-	b.stream, err = b.js.UpdateStream(ctx, cfg)
-	require.NoError(t, err)
-	return b
 }
 
 // TestWriteWaitsWhileReconnecting checks that a write is not sent while the
