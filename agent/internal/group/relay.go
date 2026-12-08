@@ -4,7 +4,6 @@
 package group
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/vmihailenco/msgpack/v5"
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -107,14 +105,11 @@ func (m *Member) FabricPeers(ctx context.Context) (FabricPeers, error) {
 	if err != nil {
 		return FabricPeers{}, fmt.Errorf("read %s: %w", fabricPeersKey, err)
 	}
-	var shared map[int]FabricPeers
-	decoder := msgpack.NewDecoder(bytes.NewReader(value))
-	decoder.DisallowUnknownFields(true)
-	if err := decoder.Decode(&shared); err != nil {
+	own, found, err := decodeFabricPeers(value, m.Rank(), len(m.admissions))
+	if err != nil {
 		return FabricPeers{}, fmt.Errorf("decode %s: %w", fabricPeersKey, err)
 	}
-	own, ok := shared[m.Rank()]
-	if !ok {
+	if !found {
 		return FabricPeers{}, fmt.Errorf("%s has no entry for rank %d", fabricPeersKey, m.Rank())
 	}
 	for _, peer := range own.Peers {

@@ -501,11 +501,9 @@ func TestRelayThatStopsReadingDoesNotHoldTheAgent(t *testing.T) {
 func TestRelayFrameWithAnUnknownFieldEndsTheService(t *testing.T) {
 	members := joinAll(t, 2)
 	r := openRelay(t, members[0])
-	// A map whose one field is unknown, and nests arrays as deep as a frame
-	// allows: skipping it would recurse once for each level, past the stack's
-	// limit, which would end the agent.
-	body := append([]byte{0x81, 0xa1, 'x'}, bytes.Repeat([]byte{0x91}, maxRelayBody-4)...)
-	body = append(body, 0xc0)
+	// The unknown name is rejected before its value, which is truncated.
+	body := frame(t, map[string]any{"x": []byte("extra")})[4:]
+	body = body[:len(body)-1]
 	_, err := r.conn.Write(append(binary.LittleEndian.AppendUint32(nil, uint32(len(body))), body...))
 	require.NoError(t, err)
 
@@ -521,10 +519,25 @@ func TestRelayValueFitsItsFrame(t *testing.T) {
 		body := frame(t, map[string]any{"value": value})[4:]
 		var req relayRequest
 		require.NoError(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req))
-		require.Equal(t, value, []byte(req.Value))
+		require.Equal(t, value, req.Value)
 	}
 	body := frame(t, map[string]any{"value": []byte("hello")})[4:]
 	body = body[:len(body)-1]
+	var req relayRequest
+	require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req),
+		"declares 5 bytes with 4 left in the frame")
+}
+
+func TestRelayTextFitsItsFrame(t *testing.T) {
+	for _, field := range []string{"key", "op"} {
+		body := frame(t, map[string]any{field: "hello"})[4:]
+		body = body[:len(body)-1]
+		var req relayRequest
+		require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req),
+			"declares 5 bytes with 4 left in the frame")
+	}
+	body := frame(t, map[string]any{"value": nil})[4:]
+	body = body[:len(body)-2] // The last letter of the field name is missing.
 	var req relayRequest
 	require.ErrorContains(t, readRelayBody(bytes.NewReader(body), int64(len(body)), &req),
 		"declares 5 bytes with 4 left in the frame")
@@ -667,6 +680,53 @@ func TestFabricPeersRefusesARecordItCannotUse(t *testing.T) {
 			name:    "unknown inspection field",
 			record:  "\x81\x00\x81\xa5extra\x91\x01",
 			wantErr: `unknown field "extra"`,
+		},
+		{
+			name:    "peer array longer than the group",
+			record:  "\x81\x00\x81\xa5peers\x94\x00\x01\x01\x02",
+			wantErr: "array declares 4 ranks for 3 members",
+		},
+		{
+			name:    "multicast array with a missing rank",
+			record:  "\x81\x00\x81\xa9multicast\x92\x01",
+			wantErr: "array declares 2 ranks for 3 members (remaining bytes 1)",
+		},
+		{
+			name:    "more records than members",
+			record:  "\x84\x00\x80\x01\x80\x02\x80\x03\x80",
+			wantErr: "map declares 4 ranks for 3 members",
+		},
+		{
+			name:    "rank map missing an entry",
+			record:  "\x82\x00\x80",
+			wantErr: "map declares 2 entries with 2 bytes remaining",
+		},
+		{name: "nil inspection entry", record: "\x81\x00\xc0", wantErr: "expected a MessagePack map"},
+		{name: "nil rank", record: "\x81\xc0\x80", wantErr: "expected an integer rank"},
+		{
+			name:    "nil multicast array",
+			record:  "\x81\x00\x82\xa5peers\x90\xa9multicast\xc0",
+			wantErr: "expected an array of ranks",
+		},
+		{
+			name:    "missing multicast array",
+			record:  "\x81\x00\x81\xa5peers\x90",
+			wantErr: "rank 0 must report both peers and multicast arrays",
+		},
+		{
+			name:    "trailing data after a valid record",
+			record:  "\x81\x00\x82\xa5peers\x90\xa9multicast\x90\xc0",
+			wantErr: "trailing bytes",
+		},
+		{
+			name:    "second field would erase a peer",
+			record:  "\x81\x00\x83\xa5peers\x91\x01\xa9multicast\x90\xa5peers\x90",
+			wantErr: "duplicate inspection field",
+		},
+		{
+			name:    "second entry would erase a rank's information",
+			record:  "\x82\x00\x82\xa5peers\x91\x01\xa9multicast\x90\x00\x80",
+			wantErr: "duplicate inspection entry for rank 0",
 		},
 		{name: "not a map", record: "\x91\x00", wantErr: "decode inspect.fabric-peers"},
 	} {

@@ -4,7 +4,6 @@
 package group
 
 import (
-	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -75,37 +74,13 @@ const (
 )
 
 // relayRequest is one message from the relay. Fields an operation does not
-// use are absent, which decodes as their zero value, and a frame with any other
-// field ends the service.
+// use are absent and keep their zero values.
 type relayRequest struct {
-	Op     string     `msgpack:"op"`
-	ID     uint64     `msgpack:"id"`
-	Key    string     `msgpack:"key,omitempty"`
-	Value  relayValue `msgpack:"value,omitempty"`
-	WaitMS uint64     `msgpack:"wait_ms,omitempty"`
-}
-
-// relayValue reads its bytes directly from the bounded request body.
-type relayValue []byte
-
-func (v *relayValue) DecodeMsgpack(dec *msgpack.Decoder) error {
-	n, err := dec.DecodeBytesLen()
-	if err != nil {
-		return err
-	}
-	if n == -1 {
-		*v = nil
-		return nil
-	}
-	body, ok := dec.Buffered().(*bytes.Buffer)
-	if !ok {
-		return errors.New("relay value requires a bounded frame")
-	}
-	if n < 0 || n > body.Len() {
-		return fmt.Errorf("relay value declares %d bytes with %d left in the frame", n, body.Len())
-	}
-	*v = body.Next(n)[:n:n]
-	return nil
+	Op     string
+	ID     uint64
+	Key    string
+	Value  []byte
+	WaitMS uint64
 }
 
 // relayAnswer is one message to the relay, answering the request with its id.
@@ -374,9 +349,8 @@ func readRelayHeader(r io.Reader) (int64, error) {
 	return int64(size), nil
 }
 
-// readRelayBody reads a frame's body of size bytes into v, and refuses a field
-// v does not have, or bytes after the message.
-func readRelayBody(r io.Reader, size int64, v any) error {
+// readRelayBody reads exactly one request from a frame of size bytes.
+func readRelayBody(r io.Reader, size int64, req *relayRequest) error {
 	body := make([]byte, size)
 	if _, err := io.ReadFull(r, body); err != nil {
 		if err == io.EOF {
@@ -384,18 +358,14 @@ func readRelayBody(r io.Reader, size int64, v any) error {
 		}
 		return err
 	}
-	// Skipping a field recurses once for each level its value nests, without a
-	// limit, so a deep one would overflow the stack, which ends the agent.
-	rest := bytes.NewBuffer(body)
-	dec := msgpack.NewDecoder(rest)
-	dec.DisallowUnknownFields(true)
-	if err := dec.Decode(v); err != nil {
+	dec := newRelayDecoder(body)
+	if err := dec.fields(map[string]any{
+		"op": &req.Op, "id": &req.ID, "key": &req.Key, "value": &req.Value, "wait_ms": &req.WaitMS,
+	}); err != nil {
 		return fmt.Errorf("decode a frame: %w", err)
 	}
-	// The decoder reads a bytes.Buffer directly, without a buffer, so what it
-	// left unread is what follows the message.
-	if rest.Len() > 0 {
-		return fmt.Errorf("a frame has %d bytes after its message", rest.Len())
+	if dec.body.Len() > 0 {
+		return fmt.Errorf("a frame has %d bytes after its message", dec.body.Len())
 	}
 	return nil
 }
