@@ -33,6 +33,7 @@ from snapshot_e2e.workloads import OBSERVATIONS
 from snapshot_e2e.workloads import RELEASE_MARKER
 from snapshot_e2e.workloads import RESTORE_DONE
 from snapshot_e2e.workloads import RESTORE_PROXY
+from snapshot_e2e.workloads import RESTORE_TOKEN_ENV
 from snapshot_e2e.workloads import SIGTERM_EXIT
 from snapshot_e2e.workloads import SOURCE_READY
 from snapshot_e2e.workloads import TestRun
