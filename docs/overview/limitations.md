@@ -12,11 +12,25 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   object and must fit the cluster's object size limit (1.5 MiB with etcd's
   defaults). If every member has a template and failure message at their
   maximum lengths, the object can exceed that limit.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:58a03280a19df1311a69d3467d75bde4c3a26fb19f3caab9b0a594fa3194d903 -->
+
+- Enabling pod groups starts the operator controllers. Checkpoint and restore
+  execution require node agents with pod group support, which the bundled
+  agents do not provide. Checkpoints wait with `AgentNotReady`. Restore
+  attempts can record and claim Pods. If a restore reaches the node check, it
+  waits with `NodeNotGroupCapable` until the formation timeout.
+  See the [Helm Chart Values](../reference/helm-values.md#pod-groups) and the
+  [operator deployment template](../../charts/snapshot/templates/operator-deployment.yaml).
 - A group restore Pod keeps its claim for its lifetime. To retry a failed
   group restore, the workload owner replaces every Pod in the group. An
   attempt marked for deletion stays in use while any Pod carries its claim,
   including released Pods. Automatic cleanup keeps a finished attempt until
   all its recorded Pods are gone.
+
+
+<!-- /coderabbit-ai-generated:v1 -->
 - vGPU is not supported.
 - Runs only on NVIDIA GPUs supported by the required CUDA driver.
 - The checkpointed workload must not have tools that intercept `libcuda.so`
