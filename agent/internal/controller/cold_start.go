@@ -7,10 +7,12 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -229,13 +231,15 @@ func withFallbackFailedSentence(message string, failures []coldStartFailure, tot
 //     the feature, and say so in the verdict, so that the condition never
 //     promises a cold start that does not happen.
 //
-// The caller calls it only when no destination is pending.
-func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, snapshotName string, results []restoreResult) restoreVerdict {
-	verdict := tallyRestoreResults(results).verdict(snapshotName)
+// verdictOf gives the verdict for the results, so that a caller says how the
+// Pod's outcome reads: the counts of a pass, or the refusal of the preflight
+// check. The caller calls it only when no destination is pending.
+func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, verdictOf func([]restoreResult) restoreVerdict) restoreVerdict {
+	verdict := verdictOf(results)
 	if err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
 			fmt.Sprintf("Failed to record %s restore status: %v", verdict.reason, err))
-		return w.releaseColdStarts(ctx, pod, snapshotName, results, func(restoreResult) string {
+		return w.releaseColdStarts(ctx, pod, results, verdictOf, func(restoreResult) string {
 			return fmt.Sprintf("record the restore status: %v", err)
 		})
 	}
@@ -254,7 +258,7 @@ func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, s
 	if len(failures) == 0 {
 		return verdict
 	}
-	return w.releaseColdStarts(ctx, pod, snapshotName, results, func(result restoreResult) string {
+	return w.releaseColdStarts(ctx, pod, results, verdictOf, func(result restoreResult) string {
 		return failures[result.destination]
 	})
 }
@@ -262,7 +266,7 @@ func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, s
 // releaseColdStarts ends, as it does without the feature, each held destination
 // that why gives a cause for, and returns the verdict that says so. A held
 // destination that why gives no cause for keeps its hold.
-func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod, snapshotName string, results []restoreResult, why func(restoreResult) string) restoreVerdict {
+func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, verdictOf func([]restoreResult) restoreVerdict, why func(restoreResult) string) restoreVerdict {
 	for i, result := range results {
 		if result.coldStartPID == 0 {
 			continue
@@ -280,7 +284,62 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 		results[i] = result
 		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
 	}
-	return tallyRestoreResults(results).verdict(snapshotName)
+	return verdictOf(results)
+}
+
+// preflightRefusal is the error of a restore that the compatibility check turned
+// down before any destination started to restore. It reads as the refusal it
+// holds, and keeps the plan, so that a Pod that asks for a cold start can start
+// one in each of its destinations.
+type preflightRefusal struct {
+	error
+	plan *restorePlan
+}
+
+func (e *preflightRefusal) Unwrap() error { return e.error }
+
+// coldStartRefused starts the cold start of the destinations of a Pod that the
+// preflight check refused, when the Pod asked for one. The check refuses the
+// whole Pod, so no destination will restore, and each one that can cold start
+// does. It reports handled as false when no destination can: the refusal then
+// ends as it does without the feature.
+func (w *NodeController) coldStartRefused(ctx context.Context, pod *corev1.Pod, plan *restorePlan, incompatible *compat.IncompatibleError) (requeue, handled bool) {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
+	if err != nil {
+		w.log.Error(err, "Using the default restore failure policy")
+	}
+	if policy != podcontract.RestoreFailurePolicyColdStart {
+		return false, false
+	}
+	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
+	reason := compat.Reasons(incompatible.Mismatches)
+	results := make([]restoreResult, len(plan.mappings))
+	held := false
+	for i, mapping := range plan.mappings {
+		results[i] = restoreResult{destination: mapping.Destination, state: restoreResultIncompatible, reason: reason}
+		containerID, _ := w.resolveRestoreContainerID(ctx, pod, mapping.Destination, podKey)
+		if containerID == "" {
+			w.reportColdStartNotPossible(ctx, pod, mapping.Destination, "the container did not start")
+			continue
+		}
+		op := w.newRestoreOperation(pod, plan, mapping.Destination, containerID, time.Now())
+		if hold, ok := op.holdForColdStart(ctx, incompatible, nil).(*heldForColdStart); ok {
+			results[i].coldStartPID = hold.pid
+			held = true
+		}
+	}
+	if !held {
+		return false, false
+	}
+	w.logRestoreRefusal(pod, incompatible, reason)
+	verdict := w.startColdStarts(ctx, pod, results, func(results []restoreResult) restoreVerdict {
+		return tallyRestoreResults(results).withColdStart(restoreVerdict{
+			status:  corev1.ConditionFalse,
+			reason:  podcontract.RestoreReasonIncompatible,
+			message: refusalMessage(reason),
+		})
+	})
+	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil, true
 }
 
 // heldForColdStart is the error that ends the restore of one destination when

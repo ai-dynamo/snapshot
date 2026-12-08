@@ -705,7 +705,9 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	// captured on is readable, and still before any of the restore is attempted.
 	skipCompatCheck := w.skipCompatCheckRequested(pod)
 	if err := w.preflightCompatibility(ctx, pod, artifact, mappings, skipCompatCheck); err != nil {
-		return nil, err
+		// A refusal keeps the plan: a Pod that asks for a cold start needs its
+		// destinations to start one.
+		return nil, &preflightRefusal{error: err, plan: &restorePlan{artifact: artifact, mappings: mappings}}
 	}
 	if w.config.CRIU.TcpEstablished && pod.Status.PodIP == "" {
 		return nil, newRestorePendingError("PodIPPending", fmt.Sprintf("Waiting for restore Pod %s/%s to receive an IP address", pod.Namespace, pod.Name))
@@ -1058,7 +1060,9 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 		return true
 	}
 	if len(tally.coldStarted) != 0 {
-		verdict = w.startColdStarts(ctx, pod, artifact.SnapshotName, results)
+		verdict = w.startColdStarts(ctx, pod, results, func(results []restoreResult) restoreVerdict {
+			return tallyRestoreResults(results).verdict(artifact.SnapshotName)
+		})
 	}
 	return w.finishRestore(ctx, pod, verdict.status, verdict.reason, verdict.message) != nil
 }
@@ -1116,7 +1120,13 @@ func (t *restoreTally) markColdStart(result restoreResult) {
 // ends its message with the fallback sentence, and one whose cold start could
 // not start says so. The reason stays the one the counts give.
 func (t restoreTally) verdict(snapshotName string) restoreVerdict {
-	verdict := t.outcomeVerdict(snapshotName)
+	return t.withColdStart(t.outcomeVerdict(snapshotName))
+}
+
+// withColdStart ends the message of a terminal verdict with the sentences for
+// the destinations held to cold start and for those whose cold start could not
+// start. A verdict of a pass that is not over is left as it is.
+func (t restoreTally) withColdStart(verdict restoreVerdict) restoreVerdict {
 	if len(t.pending) != 0 {
 		return verdict
 	}
@@ -1692,6 +1702,12 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
+		var refusal *preflightRefusal
+		if errors.As(cause, &refusal) {
+			if requeue, handled := w.coldStartRefused(ctx, pod, refusal.plan, incompatible); handled {
+				return requeue
+			}
+		}
 		return w.refuseRestore(ctx, pod, incompatible)
 	}
 
