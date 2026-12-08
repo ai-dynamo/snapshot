@@ -1091,6 +1091,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	}
 	workers.Wait()
 
+	w.startPassColdStarts(ctx, pod, plan.artifact.SnapshotName, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
 }
 

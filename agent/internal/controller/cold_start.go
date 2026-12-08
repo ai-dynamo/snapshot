@@ -212,9 +212,83 @@ func (w *NodeController) reportColdStartNotPossible(ctx context.Context, pod *co
 type coldStartTask struct {
 	// pid is the restore proxy to write the trigger to. 0 means not held.
 	pid int
+	// release ends the restore the old way: restore-failed, then kill.
+	release func(ctx context.Context)
+	// requested is true once the trigger is written.
+	requested bool
 	// failure is why the cold start could not start.
 	failure string
 }
 
 // held reports whether the destination waits for a cold start.
 func (t coldStartTask) held() bool { return t.pid != 0 }
+
+// startPassColdStarts starts the held cold starts once the pass is over. It runs
+// before the record, so the record sees the outcome.
+func (w *NodeController) startPassColdStarts(ctx context.Context, pod *corev1.Pod, snapshotName string, results []restoreResult) {
+	tally := tallyRestoreResults(results)
+	if len(tally.pending) != 0 || len(tally.coldStarted) == 0 {
+		return
+	}
+	w.startColdStarts(ctx, pod, results, tally.outcomeVerdict(snapshotName))
+}
+
+// startColdStarts starts the cold start of each held destination, in order:
+//  1. Publish the condition. It is the record that a cold start was chosen.
+//     If that fails, release every held destination.
+//  2. Write each trigger, once.
+//  3. Release a destination whose write failed.
+//
+// base is the verdict without the cold-start sentences.
+func (w *NodeController) startColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, base restoreVerdict) {
+	verdict := tallyRestoreResults(results).withColdStart(base)
+	if _, err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
+		w.log.Error(err, "Cannot record the cold start; ending the held destinations without it",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "reason", verdict.reason)
+		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason,
+			fmt.Sprintf("Failed to record %s restore status: %v", verdict.reason, err))
+		causes := map[string]string{}
+		for _, result := range results {
+			if result.coldStart.held() {
+				causes[result.destination] = fmt.Sprintf("record the restore status: %v", err)
+			}
+		}
+		w.releaseColdStarts(ctx, pod, results, causes)
+		return
+	}
+	w.releaseColdStarts(ctx, pod, results, w.requestColdStarts(ctx, pod, results))
+}
+
+// requestColdStarts writes each missing trigger. It returns the cause of each
+// failure, by destination.
+func (w *NodeController) requestColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult) map[string]string {
+	failures := map[string]string{}
+	for i, result := range results {
+		if !result.coldStart.held() || result.coldStart.requested {
+			continue
+		}
+		if err := w.requestColdStart(ctx, pod, result.destination, result.coldStart.pid, result.reason); err != nil {
+			failures[result.destination] = err.Error()
+			continue
+		}
+		results[i].coldStart.requested = true
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), results[i])
+	}
+	return failures
+}
+
+// releaseColdStarts ends the old way each held destination that has a cause.
+func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod, results []restoreResult, causes map[string]string) {
+	for i, result := range results {
+		cause, failed := causes[result.destination]
+		if !result.coldStart.held() || !failed {
+			continue
+		}
+		if result.coldStart.release != nil {
+			result.coldStart.release(ctx)
+		}
+		result.coldStart = coldStartTask{failure: cause}
+		results[i] = result
+		w.finishedRestoreDestinations.Store(restoreContainerKey(pod.UID, result.destination), result)
+	}
+}
