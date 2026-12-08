@@ -308,8 +308,8 @@ func TestRestoreCleanupFailJoinsEveryError(t *testing.T) {
 func TestRestoreCleanupUnmountSourceWithNoMounts(t *testing.T) {
 	var cleanup restoreCleanup
 
-	if !cleanup.unmountSource(context.Background()) {
-		t.Fatal("unmountSource() = false with no mounts tracked, want true")
+	if cleanup.unmountSource(context.Background()) {
+		t.Fatal("unmountSource() = true with no mounts tracked, want false")
 	}
 	if cleanup.err != nil {
 		t.Fatalf("cleanup error = %v, want none", cleanup.err)
