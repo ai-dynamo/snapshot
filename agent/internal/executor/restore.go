@@ -44,6 +44,10 @@ var validateRestoredProcessFunc = validateRestoredProcess
 // procfs, which only exists on a real node.
 var hostProcPath = snapshotruntime.HostProcPath
 
+// cuInterposeBundlePath is overridden in tests: the library bundle only exists
+// in the agent image.
+var cuInterposeBundlePath = nsmount.CuInterposeBundlePath
+
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
 type RestoreMounter interface {
@@ -202,7 +206,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if manifest.CuInterpose != nil {
 		// These libraries belong to the checkpointed process. The agent supplies their
 		// files, but an upgraded bundle may differ from the bytes loaded at capture.
-		if err := cuda.VerifyCuInterposeLibraryIdentity(nsmount.CuInterposeBundlePath, manifest.CuInterpose); err != nil {
+		if err := cuda.VerifyCuInterposeLibraryIdentity(cuInterposeBundlePath, manifest.CuInterpose); err != nil {
 			return RestoreResult{}, failStep(StepVerifyCuInterpose, nonRetryable(err))
 		}
 	}
@@ -265,6 +269,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if err != nil {
 		return RestoreResult{}, failStep(StepMountRestoreSource, err)
 	}
+	// Tracked last: unmountSource takes the last tracked mount as the source.
 	cleanup.track(restoreMount{
 		action: "unmount PageBroker restore source from placeholder",
 		point:  sourceMount,
