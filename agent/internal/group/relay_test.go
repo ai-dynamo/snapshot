@@ -61,6 +61,10 @@ func TestRelaysRunARoundThroughTheSession(t *testing.T) {
 	got, err := members[1].session.CuInterpose().Get(within(t), "inspect.1.cmd", 0)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("INSPECT"), got)
+	assert.Equal(t, answer{"id": uint64(8), "ok": true}, call(t, leader.conn,
+		map[string]any{"op": "delete", "id": 8, "key": "inspect.1.cmd"}))
+	_, err = members[1].session.CuInterpose().Get(within(t), "inspect.1.cmd", 0)
+	require.ErrorIs(t, err, session.ErrNotFound)
 }
 
 func TestRelayDeadlineIsTheSessionsRoundedUpToTheSecond(t *testing.T) {
@@ -372,14 +376,25 @@ func TestRelaysPastTheDeadlineLeaveTheAttemptDeadlineExceeded(t *testing.T) {
 }
 
 func TestRelayThatGoesAwayLeavesTheSession(t *testing.T) {
-	members := joinAll(t, 2)
-	r := openRelay(t, members[0])
-	write(t, r.conn, map[string]any{"op": "get", "id": 1, "key": "inspect.1.cmd", "wait_ms": 60_000})
+	m := joinAll(t, 2)[0]
+	agent, peer := relaySocketPair(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- serveRelay(ctx, agent, m) }()
 
-	require.NoError(t, r.conn.Close())
+	write(t, peer, map[string]any{"op": "get", "id": 1, "key": "inspect.1.cmd", "wait_ms": 60_000})
+	require.Equal(t, answer{"id": uint64(2), "ok": true}, call(t, peer,
+		map[string]any{"op": "insert", "id": 2, "key": "ready", "value": []byte("ready")}))
+	require.NoError(t, peer.Close())
 
-	require.NoError(t, r.close())
-	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("relay did not stop after its peer disconnected")
+	}
+	require.NoError(t, m.session.Err(), "the session outlives its relay")
 }
 
 func TestRelayCloseWithUnreadAnswerIsCleanOnlyBetweenRequests(t *testing.T) {
@@ -741,8 +756,8 @@ func TestFabricPeersDecodesARecordByItsFieldNames(t *testing.T) {
 		},
 		{
 			name:   "multicast before peers",
-			record: "\x81\x00\x82\xa9multicast\x91\x01\xa5peers\x91\x01",
-			want:   FabricPeers{Peers: []int{1}, Multicast: []int{1}},
+			record: "\x81\x00\x82\xa9multicast\x90\xa5peers\x91\x01",
+			want:   FabricPeers{Peers: []int{1}, Multicast: []int{}},
 		},
 		{
 			// Rank 0 as a uint 8, and rank 1 as a uint 16 and as a uint 32.
