@@ -1330,6 +1330,12 @@ func (w *NodeController) restoreDestinationOnce(
 			// Not an outcome: a later pass, or the next agent, carries it on.
 			return result
 		}
+		var held *heldForColdStart
+		if errors.As(err, &held) {
+			result.coldStart.pid = held.pid
+			result.coldStart.containerID = held.containerID
+			result.coldStart.restoreErr = held.err
+		}
 		var incompatible *compat.IncompatibleError
 		if errors.As(err, &incompatible) {
 			result.state = restoreResultIncompatible
@@ -1436,7 +1442,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 		return err
 	}
 	if err != nil {
-		return op.failRestore(ctx, err)
+		return op.failOrHold(ctx, err)
 	}
 	op.announceAttempt(ctx, record)
 
@@ -1464,6 +1470,10 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			// straight back into the same refusal.
 			if record.RetryLimit > 0 {
 				op.forgetAttempts()
+			}
+			// A refused destination keeps its placeholder: nothing to release.
+			if held := op.holdForColdStart(ctx, incompatible, false); held != nil {
+				return held
 			}
 			return incompatible
 		}

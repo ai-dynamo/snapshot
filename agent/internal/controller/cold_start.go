@@ -312,3 +312,47 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 		op.log.Error(err, "Failed to end the restore after its cold start could not start")
 	}
 }
+
+// heldForColdStart is the error of a destination held for a cold start. It reads
+// as the failure it wraps.
+type heldForColdStart struct {
+	err error
+	// pid is the proxy PID that was checked.
+	pid int
+	// containerID is the container to end the old way if the cold start cannot
+	// start. It is empty for a refused destination: its placeholder keeps running.
+	containerID string
+}
+
+func (e *heldForColdStart) Error() string { return e.err.Error() }
+func (e *heldForColdStart) Unwrap() error { return e.err }
+
+// failOrHold holds the destination for a cold start if it can, and otherwise
+// ends it the old way.
+func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) error {
+	if held := op.holdForColdStart(ctx, restoreErr, true); held != nil {
+		return held
+	}
+	return op.failRestore(ctx, restoreErr)
+}
+
+// holdForColdStart returns the hold, or nil when the restore ends the old way.
+// A Pod that asked and cannot get one gets an event. releasable is false for a
+// refused destination: its placeholder keeps running.
+func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) error {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
+	if err != nil {
+		op.log.Error(err, "Using the default restore failure policy")
+	}
+	state := op.newColdStartState(ctx, policy, restoreErr)
+	if !state.canColdStart() {
+		op.controller.reportColdStartBlocked(ctx, op.pod, op.destination, state)
+		return nil
+	}
+	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
+	held := &heldForColdStart{err: restoreErr, pid: state.proxyPID}
+	if releasable {
+		held.containerID = op.containerID
+	}
+	return held
+}
