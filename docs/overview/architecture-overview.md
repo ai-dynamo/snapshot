@@ -59,14 +59,17 @@ results, and both watch what the other wrote.
 
 ## Resources
 
-All three custom resources are in `nvidia.com/v1alpha1`, and every `spec` is
-immutable after creation.
+The custom resources use the `nvidia.com/v1alpha1` API. Each `spec` is immutable
+after creation.
 
 | Resource | Scope | Created by | Role |
 |---|---|---|---|
 | `PodSnapshot` | Namespaced | Caller | The request and the handle. Names the source pod and the single container to checkpoint; later, the thing a restore points at. |
 | `PodSnapshotContent` | Cluster | Operator | The work order *and* the artifact of record. Pins the source pod UID and its node, and carries the store binding. |
 | `SnapshotJob` | Namespaced | Caller | Runs a pod from a template and checkpoints it once ready, producing a `PodSnapshot`. A self-contained checkpoint job. |
+| `PodGroupSnapshot` | Namespaced | Caller | Requests a coordinated checkpoint of a group of Pods. |
+| `PodGroupSnapshotContent` | Cluster | Operator | Records the member artifacts of a group checkpoint. |
+| `PodGroupRestore` | Namespaced | Operator | Tracks the member Pods, claims, and progress of a group restore attempt. |
 
 `PodSnapshotContent` is cluster-scoped because the artifact outlives the
 namespace that requested it, and because its `nvidia.com/snapshot-node` label is
@@ -75,10 +78,15 @@ binding in `status.boundSnapshotContentName`; both objects share one `Ready` /
 `Failed` condition vocabulary, and the operator mirrors the content's terminal
 result onto the snapshot.
 
-Restore has no resource of its own. A pod requests one with the
-`nvidia.com/restore-from` annotation naming a `PodSnapshot` in its namespace,
-plus the rest of the [Restore Pod Contract](../reference/restore-pod-contract.md). The
-agent reports progress on the `nvidia.com/Restored` pod condition.
+For single-Pod restore, the Pod names a `PodSnapshot` in its namespace with
+`nvidia.com/restore-from`. See the
+[Restore Pod Contract](../reference/restore-pod-contract.md). The agent reports
+progress on the `nvidia.com/Restored` Pod condition.
+
+For group restore, the operator creates a
+[PodGroupRestore](../reference/api.md#podgrouprestore) when the first
+[group restore Pod](../reference/restore-pod-contract.md#group-restore-targets)
+declares an existing `PodGroupSnapshot`.
 
 ## Checkpoint Flow
 
@@ -145,10 +153,12 @@ restore time into:
 1. **Agent setup.** The agent's restore queue picks up a pod on its node
    carrying `restore-from`. It preflights the `PodSnapshot`, the bound content
    and the artifact, runs the [Compatibility Gates](#compatibility-gates),
-   resolves the destination container's PID, and mounts the agent's binary
-   bundle and the checkpoint source into that container's mount namespace. The
-   destination container is already alive and idle: the agent's NRI plugin made
-   the restore proxy its PID 1 at creation time, and the proxy is waiting. The
+   resolves the destination container's PID, writes its environment to
+   [`refresh-environment`](../reference/workload-contract.md#refreshing-the-environment),
+   and mounts the agent's binary bundle and the checkpoint source into that
+   container's mount namespace. The destination container is already alive and
+   idle: the agent's NRI plugin made the restore proxy its PID 1 at creation
+   time, and the proxy is waiting. The
    plugin also reports the container's ID to the restore queue the moment it
    starts, so the restore does not wait for kubelet to publish the container in
    the pod status.
@@ -192,6 +202,7 @@ sequenceDiagram
     Note over D: The proxy is PID 1 and waits for the restore
     Note over A,D: Agent setup
     A->>A: Preflight snapshot and content, run compatibility gates
+    A->>D: Write refresh-environment
     A->>P: Open restore transaction, direct or staged
     A->>D: Mount binary bundle and checkpoint source into its namespaces
     Note over A,D: CRIU restore

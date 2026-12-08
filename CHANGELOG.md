@@ -34,6 +34,19 @@ commit-level history for each release is on its
 
 ### Added
 
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. A restore into a
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive.
+  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
+  it on a control volume that you write yourself: the agent emits a
+  `ControlVolumeOnDisk` warning event without it.
+  See
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.
@@ -103,6 +116,9 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- Triton Inference Server recipe: checkpoint and restore the stock Triton image,
+  with no entrypoint program, on one GPU or on eight B200 GPUs. See
+  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
 - `seccomp.applyToSourcePods=false` stops the operator from adding the
   block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
   `podTemplate` sets itself stays. The default, `true`, is unchanged. On
