@@ -30,7 +30,11 @@ from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle
 
 from snapshot_benchmarks import logs, metadata, measurement, results, first_response
-from snapshot_benchmarks.workload import app_configmap, instrument_pod
+from snapshot_benchmarks.workload import (
+    FIRST_RESPONSE_ENV_KEYS,
+    app_configmap,
+    instrument_pod,
+)
 from snapshot_e2e.infra.preflight import load_config
 from snapshot_benchmarks.engines import Engine, ModelSpec
 from snapshot_benchmarks.schema import (
@@ -275,16 +279,16 @@ def run_benchmark(
         )
         source_manifest = instrument_pod(source_manifest, cfg, engine, model, run_id)
         if cfg.first_response:
-            framework_env_keys = {
-                "VLLM_MAX_MODEL_LEN", "VLLM_GPU_MEMORY_UTILIZATION",
-                "SGLANG_CONTEXT_LENGTH", "SGLANG_PAGE_SIZE",
-                "TRTLLM_MAX_NUM_TOKENS", "TRTLLM_MAX_BATCH_SIZE",
-                "TRTLLM_FREE_GPU_MEMORY_FRACTION", "BENCHMARK_DETAILED_TIMING",
-            }
             main = next(c for c in source_manifest["spec"]["containers"] if c["name"] == engine.container_name)
-            result.first_response_controls["framework_environment"] = {
+            environment = {
                 entry["name"]: entry.get("value") for entry in main.get("env", [])
-                if entry["name"] in framework_env_keys
+                if entry["name"] in FIRST_RESPONSE_ENV_KEYS
+            }
+            result.first_response_controls["framework_environment"] = environment
+            # Presence of this map distinguishes validated overrides from older
+            # records that silently omitted model.env, including an empty map.
+            result.first_response_controls["runtime_overrides"] = {
+                key: environment[key] for key in model.env or {}
             }
         for container in source_manifest["spec"].get("initContainers", []):
             if container["name"] == "snapshot-cuda-install":
