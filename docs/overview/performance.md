@@ -211,8 +211,8 @@ from the rest of this page:
 - Model: `Qwen/Qwen3-Next-80B-A3B-Instruct`, with 148 GiB of weights
 - GPU: one NVIDIA B200 for each replica
 - Storage: NFS, for the model cache and the snapshots
-- Versions: Snapshot v0.3.0, ModelExpress 0.8.0, and vLLM at commit `94e09ea`,
-  which is part of [vLLM 0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+- Versions: Snapshot v0.3.0, ModelExpress 0.8.0, and
+  [vLLM 0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
 - Engine: `VLLM_GPU_MEMORY_UTILIZATION` set to `0.95`
 
 Figure 5 shows the time until a new replica can serve requests. With
