@@ -69,7 +69,8 @@ metadata:
 spec:
   volumes:
     - name: snapshot-control
-      emptyDir: {}
+      emptyDir:
+        medium: Memory
   containers:
     - name: engine-0
       image: worker:latest
@@ -124,6 +125,16 @@ required part of the minimum contract so every Snapshot-managed workload and
 tool can discover the control directory without hard-coding its location. The
 builder also injects the deprecated `DYN_SNAPSHOT_CONTROL_DIR` alias during
 the migration window; hand-authored Pods may omit the alias.
+
+The builder creates the control volume with `medium: Memory`, because
+[`refresh-environment`](workload-contract.md#refreshing-the-environment) can
+hold Secret values. Set it on a control volume that you write yourself. Without
+it, the agent emits a `ControlVolumeOnDisk` warning event on the Pod. On a node
+with swap, a memory-backed volume stays out of swap only on kernels that
+support it, as described in
+[Security For Linux Nodes](https://kubernetes.io/docs/concepts/security/linux-security/).
+The restore proxy binary in the volume, about 10 MB per destination container,
+counts against the agent's memory limit.
 
 The `restore-complete` startup probe shown above is optional workload lifecycle
 policy, except on a group target (see
@@ -295,15 +306,25 @@ target, err := podcontract.BuildGroupTarget(
 ```
 
 The startup probe checks every second with `failureThreshold: 2147483647`, so
-it does not expire in practice. Once an attempt exists and one of its Pods
-is scheduled, the formation timeout bounds the wait for the group to form.
-The restore deadline bounds the restore from formation. The workload owner
-bounds the wait until the snapshot exists and the first group Pod is
-scheduled. If that wait expires, the owner deletes the Pods.
+it does not expire in practice. The formation timeout starts when the operator
+first sees a recorded Pod on a node. The restore deadline starts at formation.
+The workload owner bounds the wait before the formation timeout starts. If
+that wait expires, the owner deletes the Pods. While the named
+`PodGroupSnapshot` is missing or being deleted, the Pod waits and the operator
+reports a Normal `SnapshotPending` Event that names the snapshot. The
+operator rechecks after 10 minutes and tries to refresh the Event if the
+snapshot is still unavailable.
 
 The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's
 `resourceVersion`. A claimed Pod serves one restore attempt.
+
+If the agent reports a group-level failure, it writes
+`nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
+Pod status update. The operator uses the group reason if it meets the member
+reason format and length limits. Otherwise, it uses the `Restored` reason
+and includes the group failure details in the member message.
+See [Pod Group Conditions](api.md#pod-group-conditions).
 
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
