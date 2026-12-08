@@ -58,4 +58,8 @@ type RestoreContainerSnapshot struct {
 	LSMMountContext string
 	CUDADeviceMap   string
 	GPUMountAliases map[string]string
+	// Process is the placeholder container's process in its runtime spec: the
+	// environment and user the runtime starts it with. Nil when the runtime
+	// gave no process.
+	Process *specs.Process
 }

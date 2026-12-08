@@ -10,6 +10,7 @@ import (
 	"os"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,6 +43,7 @@ func main() {
 	}
 	bindNewContents := flag.Bool("bind-new-contents", false,
 		"Bind new content to the configured store after all agents support artifact addressing")
+	podGroups := bindPodGroupFlags(flag.CommandLine)
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
 		"Namespace of the ConfigMap PageBroker reads its S3 configuration from; defaults to POD_NAMESPACE")
 	pageBrokerS3ConfigName := flag.String("pagebroker-s3-config-name", DefaultPageBrokerS3ConfigName,
@@ -53,6 +55,10 @@ func main() {
 	sourcePodSeccompProfile := flag.String("source-pod-seccomp-profile", podcontract.DefaultSeccompLocalhostProfile,
 		"Kubelet-local seccomp profile set on SnapshotJob source Pods; empty leaves the Pod template's seccomp settings unchanged")
 	flag.Parse()
+	if err := podGroups.validateRestoreBounds(); err != nil {
+		ctrl.Log.Error(err, "invalid pod group configuration")
+		os.Exit(1)
+	}
 	storageCfg, storeID := mustStorageConfig(*storageConfigPath)
 	captureStoreID, err := newContentStoreID(storeID, *bindNewContents)
 	if err != nil {
@@ -89,6 +95,13 @@ func main() {
 		ctrl.Log.Error(err, "invalid cuinterpose configuration")
 		os.Exit(1)
 	}
+	var agentSelector labels.Selector
+	if podGroups.enabled {
+		if agentSelector, err = podGroups.selector(); err != nil {
+			ctrl.Log.Error(err, "invalid pod group configuration")
+			os.Exit(1)
+		}
+	}
 
 	ctrl.Log.Info("starting snapshot operator", "version", version)
 	if storeID != "" {
@@ -114,9 +127,7 @@ func main() {
 		LeaderElection:                true,
 		LeaderElectionID:              "snapshot-operator.nvidia.com",
 		LeaderElectionReleaseOnCancel: true,
-		Cache: cache.Options{ByObject: map[client.Object]cache.ByObject{
-			&corev1.Pod{}: {Transform: controller.TrimPodForCache},
-		}},
+		Cache:                         operatorCacheOptions(),
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
@@ -196,8 +207,62 @@ func main() {
 		os.Exit(1)
 	}
 
+	// Delete group resources before disabling pod groups so the controllers can
+	// remove their finalizers.
+	if err := setupPodGroupControllers(mgr, podGroups, agentSelector); err != nil {
+		ctrl.Log.Error(err, "unable to set up pod group controllers")
+		os.Exit(1)
+	}
+
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
 		os.Exit(1)
 	}
+}
+
+// operatorCacheOptions keeps only the Pod fields the controllers read.
+func operatorCacheOptions() cache.Options {
+	return cache.Options{ByObject: map[client.Object]cache.ByObject{
+		&corev1.Pod{}: {Transform: controller.TrimPodForCache},
+	}}
+}
+
+// setupPodGroupControllers registers shared indexes before the pod group controllers.
+func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agentSelector labels.Selector) error {
+	if !podGroups.enabled {
+		return nil
+	}
+	if err := controller.IndexPodGroups(context.Background(), mgr.GetFieldIndexer()); err != nil {
+		return fmt.Errorf("index pod groups: %w", err)
+	}
+	podGroupSnapshotReconciler := &controller.PodGroupSnapshotReconciler{
+		Client:             mgr.GetClient(),
+		NonCacheReadClient: mgr.GetAPIReader(),
+		Recorder:           mgr.GetEventRecorderFor("podgroupsnapshot-controller"),
+		AgentNamespace:     podGroups.agentNamespace,
+		AgentSelector:      agentSelector,
+	}
+	if err := podGroupSnapshotReconciler.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up PodGroupSnapshot controller: %w", err)
+	}
+	restoreCreator := &controller.PodGroupRestoreCreator{
+		Client:           mgr.GetClient(),
+		Recorder:         mgr.GetEventRecorderFor("podgrouprestore-creator"),
+		RestoreDeadline:  podGroups.restoreDeadline,
+		FormationTimeout: podGroups.formationTimeout,
+	}
+	if err := restoreCreator.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up PodGroupRestore creator: %w", err)
+	}
+	restoreReconciler := &controller.PodGroupRestoreReconciler{
+		Client:             mgr.GetClient(),
+		NonCacheReadClient: mgr.GetAPIReader(),
+		Recorder:           mgr.GetEventRecorderFor("podgrouprestore-controller"),
+		AgentNamespace:     podGroups.agentNamespace,
+		AgentSelector:      agentSelector,
+	}
+	if err := restoreReconciler.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("set up PodGroupRestore controller: %w", err)
+	}
+	return nil
 }
