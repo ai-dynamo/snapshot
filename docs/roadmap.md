@@ -146,9 +146,11 @@ These items are planned. Scope and order may shift as Q4 work lands.
   see durations and failures
   ([#665](https://github.com/ai-dynamo/snapshot/issues/665),
   [#879](https://github.com/ai-dynamo/snapshot/issues/879)).
-- **Multi-node on more networks.** Multi-node restore on InfiniBand and RoCE
-  networks, in addition to NVLink. It builds on coordinated multi-Pod checkpoint
-  and restore ([#324](https://github.com/ai-dynamo/snapshot/issues/324)).
+- **Multi-node on more networks.** Multi-node restore over RDMA through UCX,
+  which covers InfiniBand, RoCE and AWS EFA, in addition to NVLink. It builds on
+  coordinated multi-Pod checkpoint and restore
+  ([#1426](https://github.com/ai-dynamo/snapshot/issues/1426),
+  [#324](https://github.com/ai-dynamo/snapshot/issues/324)).
 - **Faster checkpoints.** Take checkpoints faster ([#576](https://github.com/ai-dynamo/snapshot/issues/576),
   [#583](https://github.com/ai-dynamo/snapshot/issues/583),
   [#521](https://github.com/ai-dynamo/snapshot/issues/521)).
