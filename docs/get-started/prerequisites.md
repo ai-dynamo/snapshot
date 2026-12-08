@@ -72,3 +72,13 @@ On a node without NRI, or with an older runtime, the agent restores without the
 proxy. Restore pods then need an inert command, and the container does not
 follow the restored workload. See
 [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+
+### Triton Inference Server Recipe
+
+The pinned Triton image has a CUDA forward-compatibility `libcuda` for NVIDIA
+driver 620. On a node with a kernel-mode driver older than 620, the source and
+restore Pods need an empty volume at `/usr/local/cuda/compat` to hide that
+copy. The recipe manifests already mount it. Without the volume, the restore
+does not complete and times out. The eight-GPU recipe also requires
+[Multi-GPU Workloads](#multi-gpu-workloads). See
+[Triton Inference Server Recipe](../operate/cuda-driver.md#triton-inference-server-recipe).
