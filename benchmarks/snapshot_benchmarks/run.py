@@ -250,6 +250,7 @@ def run_benchmark(
         result.first_response_controls = dict(
             model=model.hf_id_or_path, engine_args=engine.constructor_args(model),
             node=cfg.node, code_revision=result.git_sha,
+            detailed_timing=cfg.detailed_timing,
             gpu_count=model.tp, prompt=first_response.PROMPT,
             model_cache=dict(pvc=cfg.model_pvc, offline=True, page_cache_evicted=cfg.drop_page_cache),
             compile_cache="isolated per source; restored snapshot retains compiled state",
@@ -278,7 +279,7 @@ def run_benchmark(
                 "VLLM_MAX_MODEL_LEN", "VLLM_GPU_MEMORY_UTILIZATION",
                 "SGLANG_CONTEXT_LENGTH", "SGLANG_PAGE_SIZE",
                 "TRTLLM_MAX_NUM_TOKENS", "TRTLLM_MAX_BATCH_SIZE",
-                "TRTLLM_FREE_GPU_MEMORY_FRACTION",
+                "TRTLLM_FREE_GPU_MEMORY_FRACTION", "BENCHMARK_DETAILED_TIMING",
             }
             main = next(c for c in source_manifest["spec"]["containers"] if c["name"] == engine.container_name)
             result.first_response_controls["framework_environment"] = {

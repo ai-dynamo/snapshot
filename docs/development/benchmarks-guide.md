@@ -131,7 +131,7 @@ uv run --project benchmarks python -m snapshot_benchmarks report \
 | `--node` | Node for both source and restore pods. |
 | `--engine-args` | JSON constructor arguments using the engine's Python API names. |
 | `--restore-count` | Number of restores per checkpoint; positive integer, default 3. |
-| `--first-response` | Add client-observed first-response samples for cold and restored workloads. |
+| `--first-response` | Add client-observed first-response samples for cold and restored workloads. Available for `run` and `sweep`. |
 | `--repetitions` | Repeat the full `run` sequence sequentially; positive integer, default 1. |
 | `--keep` | Retain resources for debugging after the run. |
 | `--detailed-timing` | Enable engine-source patches and import tracing for the cold-start breakdown. Off by default. |
@@ -181,9 +181,10 @@ Weight sizes are measured from the cached model files, including when cache clea
 The run saves `cache-control.json`, including file sizes and page counts, with its results.
 `resident_pages_after_node_drop` is measured after the node-wide drop and before
 per-file eviction. `resident_pages_after` is measured after per-file eviction.
-This controls client page cache; it does not clear storage-server caches. Restore
-pods do not clear caches. Use `--no-drop-page-cache` to skip this preparation;
-the run records whether cache preparation was skipped.
+This controls client page cache; it does not clear storage-server caches.
+Restore Pods clear the node page cache only with `--first-response` enabled.
+Use `--no-drop-page-cache` to skip this preparation. The run records whether
+cache preparation was skipped.
 
 See [Measurement Boundaries](../overview/performance.md#measurement-boundaries) for the timing
 endpoints and stage definitions. Inference checks are outside the measured
@@ -215,8 +216,15 @@ Add `--first-response --repetitions 3` to the `run` command for matched HTTP
 response measurements. Both paths use the same image, model, GPU allocation,
 engine arguments, prompt, and request handler. The cold source serves one
 request before it pauses for the checkpoint. Each restore serves the same
-request before the existing inference checks. Both paths generate one warm-up
-answer with the same prompt before HTTP sampling.
+request before the existing inference checks. Both paths first generate a
+warm-up answer to `The capital city of Germany is`. The sampled HTTP request
+uses `The capital city of France is`.
+
+The restore-side client starts only after `RestoreSucceeded`. An exec process
+in the destination container before that point can interfere with CRIU's PID
+restoration. The cold-side client starts before checkpoint readiness, because
+the cold listener must serve its request before checkpoint preparation can
+continue.
 
 Disable prefix reuse explicitly for comparable request cache conditions. Use
 `--engine-args '{"enable_prefix_caching":false}'` for vLLM, or
@@ -235,11 +243,16 @@ that use Kubernetes timestamps have second precision and cross-clock
 uncertainty. First response means a complete, non-streaming response, not
 time to first token.
 
-Each sample retains its outcome and HTTP attempts, including failures and
-timeouts. Partial runs appear in the first-response report. Medians exclude
+Each sample retains its outcome and the HTTP attempts returned by the client,
+including failures and timeouts. A later client metadata error preserves those
+attempts and marks the sample as failed. If exec fails before the final JSON
+result marker arrives, completed attempts can be unavailable in the saved sample.
+Partial runs appear in the first-response report. Medians exclude
 failed or missing observations. Reports reject ratios when runtime identities
 or cache controls are missing or differ. Repeated runs with different controls
-appear in separate groups. Inspect the saved model inventory and manifests
+appear in separate groups. Instrumented (`--detailed-timing`) and normal runs
+also form separate groups. Records without a known instrumentation mode cannot
+supply a comparison ratio. Inspect the saved model inventory and manifests
 before comparing results from different clusters.
 
 ## Interpreting Results

@@ -37,12 +37,22 @@ while time.monotonic() < deadline:
         attempts.append(dict(duration_seconds=time.monotonic()-start,
             outcome='failed', error=type(error).__name__))
         time.sleep(min(.25, max(0, deadline-time.monotonic())))
-serving = Path('/snapshot-control/serving-events.jsonl')
-events = [json.loads(line) for line in serving.read_text().splitlines()] if serving.exists() else []
-cache = Path('/startup-spans') / ('cache-control.json' if ROLE == 'cold' else 'restore-cache-control.json')
-print('BENCHMARK_JSON '+json.dumps(dict(outcome=outcome, attempts=attempts,
-    application_ready_ns=events[-1]['wall_ns'] if events else None,
-    cache_control=json.loads(cache.read_text()) if cache.exists() else None)))
+packet = dict(outcome=outcome, attempts=attempts, application_ready_ns=None,
+    cache_control=None, collection_errors={})
+# Metadata failures must not discard completed HTTP attempts. Return the
+# packet even if a timing file is truncated or a cache report is unreadable.
+try:
+    serving = Path('/snapshot-control/serving-events.jsonl')
+    events = [json.loads(line) for line in serving.read_text().splitlines()] if serving.exists() else []
+    packet['application_ready_ns'] = events[-1]['wall_ns'] if events else None
+except Exception as error:
+    packet['collection_errors']['application_ready'] = repr(error)
+try:
+    cache = Path('/startup-spans') / ('cache-control.json' if ROLE == 'cold' else 'restore-cache-control.json')
+    packet['cache_control'] = json.loads(cache.read_text()) if cache.exists() else None
+except Exception as error:
+    packet['collection_errors']['cache_control'] = repr(error)
+print('BENCHMARK_JSON '+json.dumps(packet))
 """
 
 
@@ -52,6 +62,17 @@ def observe(cfg, pod_name, role, samples, folder, *, timeout):
     samples.append(sample)
     primary_error = None
     try:
+        if role == "restore":
+            # A Running placeholder can still be receiving its process tree.
+            # Never exec a client (or metadata probe) into its PID namespace
+            # until CRIU has restored the original PIDs.
+            lifecycle.wait_for_restored_condition(
+                cfg.workload_namespace,
+                pod_name,
+                "True",
+                "RestoreSucceeded",
+                timeout=timeout,
+            )
         lifecycle.wait_for_container_running(
             cfg.workload_namespace,
             pod_name,
@@ -66,6 +87,10 @@ def observe(cfg, pod_name, role, samples, folder, *, timeout):
             )
         )
         sample.update(_pod_metadata(cfg, pod_name))
+        if sample.get("collection_errors"):
+            raise RuntimeError(
+                f"Client metadata collection failed: {sample['collection_errors']}"
+            )
         sample["durations"] = first_response_analysis.durations(sample)
         if sample["outcome"] == "timed_out":
             raise TimeoutError(f"{role} first response timed out")

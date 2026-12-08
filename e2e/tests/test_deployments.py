@@ -187,3 +187,70 @@ def test_reuse_rejects_recreated_resources(monkeypatch, changed):
     objects[changed]["metadata"]["uid"] = "replacement"
     with pytest.raises(AssertionError):
         verify()
+
+
+@pytest.mark.parametrize("failed", ["deployment", "snapshotjob", "configmap", "pvc", "pv"])
+def test_cleanup_attempts_every_owned_resource_and_retries_only_failures(monkeypatch, failed):
+    order = ["deployment", "snapshotjob", "configmap", "pvc", "pv"]
+    owned = dict.fromkeys(order, True)
+    calls = []
+    fail = True
+    error = RuntimeError("cleanup unavailable")
+
+    def action(resource):
+        def clean(*args):
+            calls.append(resource)
+            if fail and resource == failed:
+                raise error
+        return clean
+
+    monkeypatch.setattr(deploy, "delete_deployment", action("deployment"))
+    monkeypatch.setattr(deploy.snap, "cleanup_snapshotjob", action("snapshotjob"))
+    monkeypatch.setattr(
+        deploy.client, "CoreV1Api", lambda: NS(
+            delete_namespaced_config_map=action("configmap"),
+            delete_namespaced_persistent_volume_claim=action("pvc"),
+            delete_persistent_volume=action("pv"),
+        ),
+    )
+    config, run = NS(namespace="ns"), NS(restore_pod="restore", suffix="unique")
+    with pytest.raises(ExceptionGroup) as caught:
+        deploy.cleanup_reuse(config, run, owned)
+    assert caught.value.exceptions == (error,)
+    assert calls == order
+    assert {key for key, value in owned.items() if value} == {failed}
+    fail = False
+    deploy.cleanup_reuse(config, run, owned)
+    assert calls == order + [failed]
+    assert not any(owned.values())
+
+
+def test_cleanup_ignores_absent_resources_and_leaves_unowned_resources_alone(monkeypatch):
+    calls = []
+
+    def absent(*args):
+        calls.append(args)
+        raise deploy.ApiException(status=404)
+
+    monkeypatch.setattr(
+        deploy.client, "CoreV1Api", lambda: NS(delete_namespaced_config_map=absent),
+    )
+    monkeypatch.setattr(deploy, "delete_deployment", lambda *args: pytest.fail("unowned"))
+    owned = dict(configmap=True)
+    deploy.cleanup_reuse(NS(namespace="ns"), NS(suffix="unique"), owned)
+    assert calls == [("unique-app", "ns")]
+    assert owned == dict(configmap=False)
+
+
+def test_cleanup_reports_all_failures(monkeypatch):
+    def failed(*args):
+        raise deploy.ApiException(status=403)
+
+    monkeypatch.setattr(deploy, "delete_deployment", failed)
+    monkeypatch.setattr(deploy.snap, "cleanup_snapshotjob", failed)
+    owned = dict(deployment=True, snapshotjob=True)
+    with pytest.raises(ExceptionGroup) as caught:
+        deploy.cleanup_reuse(NS(namespace="ns"), NS(restore_pod="restore"), owned)
+    assert len(caught.value.exceptions) == 2
+    assert all(error.status == 403 for error in caught.value.exceptions)
+    assert all(owned.values())
