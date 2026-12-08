@@ -17,7 +17,6 @@
 
 #include "gpu/storage_manifest.hpp"
 #include "gpu/checkpoint.hpp"
-#include "transfer/artifact_identity.hpp"
 #include "transfer/engine/model_streamer/model_streamer_transfer_engine.hpp"
 #include "transfer/engine/posix/posix_copy_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -55,62 +54,6 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   return response;
 }
 
-constexpr char kArtifactsDirectory[] = "artifacts";
-constexpr char kContainersDirectory[] = "containers";
-
-// Builds the descriptor of a publication in a filesystem store. Its handle is
-// the path of the publication below the directory of the store.
-PublishedArtifact
-ResolveFilesystemTarget(const ArtifactTarget& target)
-{
-  const auto& identity = target.artifact();
-  if (target.store_id().empty())
-    throw std::invalid_argument("artifact target requires a store ID");
-  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
-  PublishedArtifact artifact;
-  artifact.set_store_id(target.store_id());
-  artifact.set_artifact_handle(std::string(kArtifactsDirectory) + "/" + identity.artifact_uid() + "/" +
-      kContainersDirectory + "/" + identity.container_name());
-  *artifact.mutable_storage() = target.storage();
-  return artifact;
-}
-
-// Returns the directory of a publication in a filesystem store.
-StorageBackend
-FilesystemArtifactDirectory(const PublishedArtifact& artifact)
-{
-  if (artifact.store_id().empty())
-    throw std::invalid_argument("artifact requires a store ID and a handle");
-  const Path handle(artifact.artifact_handle());
-  std::vector<std::string> components;
-  for (const auto& component : handle)
-    components.push_back(component.string());
-  if (!IsSafeRelativePath(handle) || components.size() != 4 || components[0] != kArtifactsDirectory ||
-      components[2] != kContainersDirectory)
-    throw std::invalid_argument("artifact handle does not name a publication in a filesystem store");
-  ValidateArtifactIdentity(components[1], components[3]);
-  const Path store(artifact.storage().filesystem().directory());
-  if (!store.is_absolute())
-    throw std::invalid_argument("filesystem store requires an absolute directory");
-  StorageBackend directory;
-  directory.mutable_filesystem()->set_directory((store / handle).string());
-  return directory;
-}
-
-// Reports whether a publication exists: its directory holds a manifest.
-// Refuses a directory outside the storage root of the engine. Only an absent
-// manifest means that the publication is not there: another error says nothing
-// about it, and the caller must not take it for authoritative absence.
-bool
-FilesystemArtifactPublished(const TransferEngine& engine, const StorageBackend& directory)
-{
-  engine.ValidateCheckpointDestination(directory);
-  std::error_code error;
-  const auto status = fs::status(Path(directory.filesystem().directory()) / kManifestName, error);
-  if (error && status.type() != fs::file_type::not_found)
-    throw TransferError(Failure::STORAGE_ERROR, ("cannot read the manifest of the publication: " + error.message()).c_str());
-  return fs::is_regular_file(status);
-}
 
 Response
 CommitSucceeded(const Request& request, const CheckpointPublication* publication = nullptr)
@@ -616,11 +559,9 @@ Broker::Metadata(const Request& request)
   const auto& storage = operation.has_target() ? operation.target().storage() : operation.artifact().storage();
   if (storage.has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine();
-    const auto artifact = operation.has_target() ? ResolveFilesystemTarget(operation.target()) : operation.artifact();
-    const auto source = FilesystemArtifactDirectory(artifact);
-    if (!FilesystemArtifactPublished(engine, source))
-      return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
-    return StageRestore(request, source, engine, &artifact);
+    const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
+    engine.ValidateArtifact(artifact);
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
   }
   const auto& engine = ArtifactEngine();
   const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
@@ -642,10 +583,8 @@ Broker::Restore(const Request& request)
   const auto& operation = request.staged_restore();
   if (operation.has_artifact() && operation.artifact().storage().has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
-    const auto source = FilesystemArtifactDirectory(operation.artifact());
-    if (!FilesystemArtifactPublished(engine, source))
-      return Fail(request, Failure::ARTIFACT_NOT_FOUND, "publication not found");
-    return StageRestore(request, source, engine, &operation.artifact());
+    engine.ValidateArtifact(operation.artifact());
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(operation.artifact()), engine, &operation.artifact());
   }
   if (operation.has_artifact()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
@@ -741,8 +680,8 @@ Broker::PrepareCheckpoint(const Request& request)
   const auto& operation = request.prepare_staged_checkpoint();
   if (operation.has_target() && operation.target().storage().has_filesystem()) {
     const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
-    const auto artifact = ResolveFilesystemTarget(operation.target());
-    return StageCheckpoint(request, FilesystemArtifactDirectory(artifact), engine, &artifact);
+    const auto artifact = engine.ResolveArtifactTarget(operation.target());
+    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
   }
   if (operation.has_target()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);

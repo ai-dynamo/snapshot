@@ -21,6 +21,19 @@ Path SourcePath(const StorageBackend& source, const Path& storage_root);
 // contains nothing. Does not touch the filesystem; SourcePath still validates the path.
 bool IsWithinRoot(const StorageBackend& storage, const Path& root);
 
+// Resolves a logical target into the descriptor of its publication. The handle
+// is the path of the publication below the directory of the store.
+PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target);
+
+// Returns the directory of a publication in a filesystem store.
+StorageBackend ArtifactDirectory(const PublishedArtifact& artifact);
+
+// Throws unless a publication exists beneath storage_root: its directory holds
+// a manifest. A directory outside the root is refused before the lookup. Only
+// an absent manifest is ARTIFACT_NOT_FOUND; any other error is STORAGE_ERROR,
+// which the caller must not take for authoritative absence.
+void RequirePublished(const StorageBackend& directory, const Path& storage_root);
+
 // Returns a destination beneath storage_root, rejecting symlink components.
 Path DestinationPath(const StorageBackend& destination, const Path& storage_root);
 

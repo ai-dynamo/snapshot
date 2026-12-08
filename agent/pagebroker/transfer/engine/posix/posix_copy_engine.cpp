@@ -109,4 +109,18 @@ PosixCopyEngine::PublishCheckpoint(const Path& source, const StorageBackend& des
   if (publication)
     publication->published = true;
 }
+
+PublishedArtifact
+PosixCopyEngine::ResolveArtifactTarget(const ArtifactTarget& target) const
+{
+  return filesystem_storage::ResolveArtifactTarget(target);
+}
+
+void
+PosixCopyEngine::ValidateArtifact(const PublishedArtifact& artifact) const
+{
+  if (storage_root_.empty())
+    throw std::invalid_argument("POSIX copy requires filesystem storage");
+  filesystem_storage::RequirePublished(filesystem_storage::ArtifactDirectory(artifact), storage_root_);
+}
 }  // namespace snapshot::pagebroker

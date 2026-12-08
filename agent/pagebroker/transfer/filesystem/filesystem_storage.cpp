@@ -13,13 +13,20 @@
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
 
+#include "transfer/artifact_identity.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 #include "gpu/storage_manifest.hpp"
 
 namespace snapshot::pagebroker::filesystem_storage {
 namespace fs = std::filesystem;
 namespace {
+// Layout of a publication below the directory of its store:
+// artifacts/<artifact UID>/containers/<container name>.
+constexpr char kArtifactsDirectory[] = "artifacts";
+constexpr char kContainersDirectory[] = "containers";
+
 bool
 IsPathWithinStorageRoot(const Path& path, const Path& relative)
 {
@@ -140,6 +147,54 @@ SourcePath(const StorageBackend& source, const Path& storage_root)
   if (!fs::is_directory(path))
     throw std::invalid_argument("source must be a storage directory");
   return path;
+}
+
+PublishedArtifact
+ResolveArtifactTarget(const ArtifactTarget& target)
+{
+  const auto& identity = target.artifact();
+  if (target.store_id().empty())
+    throw std::invalid_argument("artifact target requires a store ID");
+  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
+  PublishedArtifact artifact;
+  artifact.set_store_id(target.store_id());
+  artifact.set_artifact_handle(std::string(kArtifactsDirectory) + "/" + identity.artifact_uid() + "/" +
+      kContainersDirectory + "/" + identity.container_name());
+  *artifact.mutable_storage() = target.storage();
+  return artifact;
+}
+
+StorageBackend
+ArtifactDirectory(const PublishedArtifact& artifact)
+{
+  if (artifact.store_id().empty())
+    throw std::invalid_argument("artifact requires a store ID and a handle");
+  const Path handle(artifact.artifact_handle());
+  std::vector<std::string> components;
+  for (const auto& component : handle)
+    components.push_back(component.string());
+  if (!IsSafeRelativePath(handle) || components.size() != 4 || components[0] != kArtifactsDirectory ||
+      components[2] != kContainersDirectory)
+    throw std::invalid_argument("artifact handle does not name a publication in a filesystem store");
+  ValidateArtifactIdentity(components[1], components[3]);
+  const Path store(artifact.storage().filesystem().directory());
+  if (!store.is_absolute())
+    throw std::invalid_argument("filesystem store requires an absolute directory");
+  StorageBackend directory;
+  directory.mutable_filesystem()->set_directory((store / handle).string());
+  return directory;
+}
+
+void
+RequirePublished(const StorageBackend& directory, const Path& storage_root)
+{
+  const Path path = StoragePath(directory, storage_root, "publication");
+  std::error_code error;
+  const auto status = fs::status(path / kManifestName, error);
+  if (error && status.type() != fs::file_type::not_found)
+    throw TransferError(Failure::STORAGE_ERROR, ("cannot read the manifest of the publication: " + error.message()).c_str());
+  if (!fs::is_regular_file(status))
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication not found");
 }
 
 Path
