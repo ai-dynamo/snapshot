@@ -5,6 +5,7 @@
 
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "s3_config.hpp"
 #include "model_streamer_config.hpp"
@@ -58,14 +59,24 @@ class ModelStreamerTransferEngine final : public TransferEngine {
  private:
   // Checks restore settings at startup; process-level settings must remain fixed.
 
-  // Creates a coordinator for native restore submissions.
-  std::shared_ptr<ModelStreamerRestore> CreateRestore() const;
+  friend class ModelStreamerTransferEngineTestPeer;
+  // One native restore session and the connection it is fixed to.
+  struct RestoreSession {
+    S3Connection connection;
+    std::shared_ptr<ModelStreamerRestore> restore;
+  };
 
-  // Reuses a healthy coordinator or replaces a failed native session.
-  std::shared_ptr<ModelStreamerRestore> AcquireRestore() const;
+  // Creates a coordinator for native restore submissions to one connection.
+  std::shared_ptr<ModelStreamerRestore> CreateRestore(const S3Connection& connection) const;
+
+  // Returns the coordinator of the connection: a healthy one is reused, a
+  // failed one is replaced, and a new connection gets its own.
+  std::shared_ptr<ModelStreamerRestore> AcquireRestore(const S3Connection& connection) const;
   S3StorageBackend store_;
   const model_streamer::settings::Options model_streamer_;
+  // Shared by every session, so that they end their native sessions together.
+  const std::shared_ptr<ModelStreamerSessionGate> gate_;
   mutable std::mutex restore_mutex_;
-  mutable std::shared_ptr<ModelStreamerRestore> restore_;
+  mutable std::vector<RestoreSession> sessions_;
 };
 }  // namespace snapshot::pagebroker

@@ -13,6 +13,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -24,21 +25,66 @@
 
 namespace snapshot::pagebroker {
 // Explicit values are fixed for one native session. Empty credentials select
-// the native AWS provider chain. Addressing, TLS/CA and worker configuration use
-// the pinned library's process environment, set before constructing sessions.
+// the native AWS provider chain. TLS/CA and worker configuration use the pinned
+// library's process environment, set before constructing sessions.
 struct ModelStreamerSessionOptions {
   std::string region;
   std::string endpoint;
   std::string access_key_id;
   std::string secret_access_key;
   std::string session_token;
+  // Passed to the session when set. A library that does not know the setting
+  // ignores it and uses the addressing mode of the process environment.
+  std::optional<bool> use_virtual_addressing;
+};
+
+// Lets several restore coordinators share one process. Ending one native
+// session stops the S3 clients of every session until all have ended, so the
+// sessions of one gate end together, while none of them is inside the native
+// library. See "Payload uploads and native restores" in S3.md.
+class ModelStreamerSessionGate {
+ public:
+  // Keeps the handle of one session known to the gate. The handle is read and
+  // written only inside the gate, or by EndAll.
+  class Registration {
+   public:
+    Registration(ModelStreamerSessionGate& gate, void** streamer_handle);
+    ~Registration();
+    Registration(const Registration&) = delete;
+    Registration& operator=(const Registration&) = delete;
+
+   private:
+    ModelStreamerSessionGate& gate_;
+    void** const streamer_handle_;
+  };
+
+  // Blocks while sessions are ending; the session may then use the native
+  // library until Leave. A cancelled restore does not wait here: its caller
+  // withdraws the entries that are still pending.
+  void Enter();
+  void Leave() noexcept;
+  // True while an end waits. A session inside the gate then admits no more
+  // work, so that it drains.
+  bool EndPending() const noexcept;
+  // Waits until no session is inside the gate, then ends every registered
+  // session and clears its handle. Does nothing if this session has already
+  // ended. The caller must be outside the gate.
+  void EndAll(void* const* streamer_handle) noexcept;
+
+ private:
+  mutable std::mutex mutex_;
+  std::condition_variable changed_;
+  std::vector<void**> streamer_handles_;
+  std::size_t inside_ = 0;
+  std::size_t pending_ends_ = 0;
 };
 
 // Materializes restore inventories through Model Streamer while one worker
 // coordinates multiple in-flight submissions and their responses. Concurrent
 // Stage calls must use separate destinations. Healthy native sessions stay open
-// between restores. Only one coordinator may run a native session per process;
-// independent concurrent coordinators are unsupported.
+// between restores. Coordinators that run in the same process must share one
+// ModelStreamerSessionGate; without it, one coordinator ending its native
+// session breaks the others.
 // A failed coordinator may be replaced after its native session has stopped.
 class ModelStreamerRestore {
  public:
@@ -47,7 +93,8 @@ class ModelStreamerRestore {
   explicit ModelStreamerRestore(
       ModelStreamerSessionOptions options,
       std::chrono::milliseconds submission_timeout = kDefaultModelStreamerSubmissionTimeout,
-      const model_streamer::settings::Options& settings = {});
+      const model_streamer::settings::Options& settings = {},
+      std::shared_ptr<ModelStreamerSessionGate> gate = nullptr);
   // Stops and joins the worker. Callers must finish using this object first.
   ~ModelStreamerRestore() noexcept;
   // Prevents copying ownership of the worker and native streamer handle.
@@ -195,13 +242,24 @@ class ModelStreamerRestore {
   void FailEntry(StreamerEntry& entry, std::exception_ptr error) noexcept;
   // Admits pending entries, polls one response, and drains failed submissions.
   void ProcessWork();
-  // Ends the native Model Streamer session if it is running.
+  // Ends the native Model Streamer session if it is running, together with
+  // the sessions of the other coordinators that share the gate.
   void StopStreamer() noexcept;
+  // Worker-only: enters the gate before native work. Returns false when the
+  // session is already inside and an end waits for its active work to drain.
+  bool EnterGate();
+  // Worker-only: leaves the gate if the session is inside it.
+  void LeaveGate() noexcept;
   // Fails active and pending entries through FailEntry, then clears state.
   void FailAll(std::exception_ptr error) noexcept;
 
   std::once_flag start_once_;
+  const std::shared_ptr<ModelStreamerSessionGate> gate_;
+  // Worker-owned. True from EnterGate until the gate is left.
+  bool inside_gate_ = false;
+  // Used by the worker inside the gate; cleared by the gate when sessions end.
   void* streamer_handle_ = nullptr;
+  const ModelStreamerSessionGate::Registration gate_registration_{*gate_, &streamer_handle_};
   const std::chrono::milliseconds submission_timeout_;
   const uintmax_t restore_batch_bytes_;
   const std::size_t restore_preparation_slots_;
