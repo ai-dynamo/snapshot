@@ -39,6 +39,18 @@ func (w *NodeController) restartedDestinations(pod *corev1.Pod) []string {
 	return restarted
 }
 
+// containerRestarted reports whether a destination container restarted after
+// the Pod's restore ended, which is when the agent restores it again. The
+// restore has ended when the agent kept its record or the Pod shows it
+// terminal. A restore in progress is never asked, since the Pod still has the
+// previous restore's record and restartedDestinations would keep it in memory.
+func (w *NodeController) containerRestarted(pod *corev1.Pod) bool {
+	if !w.restoreHandled(pod) && !isRestoreTerminal(pod) {
+		return false
+	}
+	return len(w.restartedDestinations(pod)) > 0
+}
+
 // setRestoreInProgress sets the Pod's ended restore back in progress, so the
 // next run restores the restarted destinations. Until the cached Pod
 // shows the restore in progress, it still shows the ended restore and its

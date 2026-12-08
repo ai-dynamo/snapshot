@@ -104,6 +104,55 @@ func TestRestartedDestinations(t *testing.T) {
 	}
 }
 
+func TestContainerRestarted(t *testing.T) {
+	inProgress := func(pod *corev1.Pod) *corev1.Pod {
+		setRestoredCondition(pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress)
+		return pod
+	}
+	tests := []struct {
+		name        string
+		pod         *corev1.Pod
+		inMemory    map[string]string
+		want        bool
+		wantHandled bool
+	}{
+		{
+			name:        "an ended restore whose container restarted",
+			pod:         endedRestorePod("main=first", "second"),
+			want:        true,
+			wantHandled: true,
+		},
+		{
+			name:        "a handled restore that the cache still shows in progress",
+			pod:         inProgress(endedRestorePod("main=first", "second")),
+			inMemory:    map[string]string{"main": "first"},
+			want:        true,
+			wantHandled: true,
+		},
+		{
+			name:        "an ended restore whose container still runs",
+			pod:         endedRestorePod("main=first", "first"),
+			wantHandled: true,
+		},
+		{
+			name: "a restore in progress with the previous record on the Pod",
+			pod:  inProgress(endedRestorePod("main=first", "second")),
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			w := makeTestController(t, test.pod)
+			if test.inMemory != nil {
+				w.keepRestoreRecord(test.pod, test.inMemory)
+			}
+
+			assert.Equal(t, test.want, w.containerRestarted(test.pod))
+			assert.Equal(t, test.wantHandled, w.restoreHandled(test.pod))
+		})
+	}
+}
+
 func TestSetRestoreInProgress(t *testing.T) {
 	tests := []struct {
 		name string
