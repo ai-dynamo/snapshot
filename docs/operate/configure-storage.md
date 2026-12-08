@@ -890,6 +890,13 @@ or a filesystem cleanup error can defer removal until a later sweep. Legacy
 path-addressed requests are unchanged, and content without a store binding
 keeps using them.
 
+Before the first file of such a checkpoint, PageBroker writes
+`artifacts/<contentUID>/.origin`. The file names the cluster that created the
+directory. Cleanup in one cluster then keeps the snapshots of another cluster
+that shares the store. PageBroker writes the file only when it is absent and
+never changes it. For what the store must support, see
+[Prerequisites](../get-started/prerequisites.md#cleanup-markers-in-a-snapshot-store).
+
 ## Diagnose Slow GPU Restores
 
 Use [Troubleshoot Slow Restores](../troubleshooting/slow-restores.md) to interpret phase times,
