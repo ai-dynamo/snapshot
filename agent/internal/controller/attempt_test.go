@@ -338,6 +338,44 @@ func TestRunCheckpointLeavesASourceItNeverSuspendedAlone(t *testing.T) {
 		"the failure that ended the capture still reaches the source Pod's owner")
 }
 
+// The owner of a source with a liveness probe is warned once, before the dump
+// stops the workload. The checkpoint is taken either way.
+func TestRunCheckpointWarnsAboutALivenessProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		probe *corev1.Probe
+		want  int
+	}{
+		{name: "the target container has a liveness probe", probe: &corev1.Probe{PeriodSeconds: 10, FailureThreshold: 3}, want: 1},
+		{name: "the target container has none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			pod := makeSourcePod()
+			pod.Spec.Containers = []corev1.Container{{Name: "main", LivenessProbe: tc.probe}, {Name: "sidecar", LivenessProbe: tc.probe}}
+			w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+			events := w.clientset.(*fake.Clientset)
+			warnedBeforeDump := 0
+			w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				warnedBeforeDump = len(eventsForReason(events, reasonLivenessProbeDuringCheckpoint))
+				return nil, nil
+			}
+
+			require.NoError(t, w.runCheckpoint(context.Background(), content, pod,
+				"main", "abc123", 42, false, string(content.UID), t.TempDir()))
+
+			assert.Equal(t, tc.want, warnedBeforeDump)
+			warnings := eventsForReason(events, reasonLivenessProbeDuringCheckpoint)
+			require.Len(t, warnings, tc.want)
+			if tc.want > 0 {
+				assert.Equal(t, corev1.EventTypeWarning, warnings[0].Type)
+				assert.Contains(t, warnings[0].Message, "about 20s")
+			}
+			assert.True(t, isContentReady(getContent(t, w, content.Name)))
+		})
+	}
+}
+
 // The shift overflows int64 far enough out, and a zero or negative delay would
 // let fresh attempts run back to back with no backoff.
 func TestAttemptRetryDelayStaysWithinTheBackoff(t *testing.T) {

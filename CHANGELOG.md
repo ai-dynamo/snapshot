@@ -34,6 +34,13 @@ commit-level history for each release is on its
 
 ### Added
 
+- The node agent emits a `LivenessProbeDuringCheckpoint` warning event on a
+  source Pod whose checkpointed container has a liveness probe. The workload is
+  stopped for the whole dump, so a probe with a budget shorter than the
+  checkpoint has the kubelet restart the container, which fails the checkpoint.
+  The checkpoint is still taken. See
+  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
+
 - Refresh environment: before it restores into a container, the node agent
   writes the container's environment to `refresh-environment` in the control
   directory, readable only by the user the container's process starts as. A

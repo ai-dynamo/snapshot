@@ -305,6 +305,7 @@ func (w *NodeController) runCheckpoint(
 	// attempt that suspended one, so nothing else would end a revived source.
 	sourceLive := false
 	logger.V(1).Info("Resolved the capture's retry budget", "retries", budget)
+	w.warnLivenessProbe(ctx, logger, pod, containerName)
 	for {
 		onDumpRepeat := func(repeat int, dumpErr error) {
 			// Refined like the outer loop's, so one cause does not read as two
@@ -436,6 +437,31 @@ func (w *NodeController) reportAttemptFailed(
 		reasonCheckpointAttemptFailed,
 		fmt.Sprintf("Checkpoint attempt failed (%s); retrying, %d of %d retries used: %v",
 			reason, spent, budget, err))
+}
+
+// reasonLivenessProbeDuringCheckpoint warns the source Pod's owner that the
+// kubelet keeps probing a container the checkpoint has stopped.
+const reasonLivenessProbeDuringCheckpoint = "LivenessProbeDuringCheckpoint"
+
+// warnLivenessProbe tells the source Pod's owner that the target container has
+// a liveness probe. The workload is stopped for the whole dump, so a probe
+// whose budget is shorter than the checkpoint has the kubelet restart the
+// container under it. The checkpoint is still taken.
+func (w *NodeController) warnLivenessProbe(ctx context.Context, logger logr.Logger, pod *corev1.Pod, containerName string) {
+	for i := range pod.Spec.Containers {
+		probe := pod.Spec.Containers[i].LivenessProbe
+		if pod.Spec.Containers[i].Name != containerName || probe == nil {
+			continue
+		}
+		// The first failure can come right as the dump starts.
+		budget := time.Duration(probe.PeriodSeconds*(probe.FailureThreshold-1)) * time.Second
+		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
+			reasonLivenessProbeDuringCheckpoint,
+			fmt.Sprintf("Container %q has a liveness probe. The workload is stopped for the whole dump, so the probe can fail "+
+				"and the kubelet can restart the container during the checkpoint. The probe's budget, about %s "+
+				"((failureThreshold - 1) x periodSeconds, less if the probe was already failing), must exceed the "+
+				"checkpoint time", containerName, budget))
+	}
 }
 
 // terminalReason separates a checkpoint that used up its retries from one that
