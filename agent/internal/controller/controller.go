@@ -637,7 +637,9 @@ func (w *NodeController) handleTerminalRestorePod(ctx context.Context, pod *core
 	condition := findRestoredCondition(pod)
 	eventType := corev1.EventTypeWarning
 	reason := restoreAlreadyFailedReason
-	message := condition.Message
+	// After an agent restart, a Pod whose message says that a cold start was
+	// chosen may have one that the restart interrupted.
+	message := w.recoverColdStarts(ctx, pod, condition)
 
 	switch {
 	case isRestoreSucceeded(pod):

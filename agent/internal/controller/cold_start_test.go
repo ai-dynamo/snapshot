@@ -916,3 +916,145 @@ func TestAPodThePreflightCheckRefusedEndsAsBeforeWhenNoProxyRuns(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Contains(t, events[0].Message, "the restore proxy is not available")
 }
+
+const restartedFallbackMessage = "Restore of container main failed: artifact is missing. Falling back to the container command."
+
+// restartedAfterTheCondition is a Pod the agent restarted under, after it
+// published the condition that chose a cold start and before the proxy started
+// the command.
+func restartedAfterTheCondition(t *testing.T, message string) *holdHarness {
+	t.Helper()
+	h := newHoldHarness(t, string(podcontract.RestoreFailurePolicyColdStart), nil)
+	h.pod.Finalizers = []string{restorePodFinalizer}
+	h.pod.Status.Conditions = append(h.pod.Status.Conditions, corev1.PodCondition{
+		Type:    corev1.PodConditionType(podcontract.RestoredCondition),
+		Status:  corev1.ConditionFalse,
+		Reason:  podcontract.RestoreReasonFailed,
+		Message: message,
+	})
+	return h
+}
+
+func TestARestartKeepsAColdStartThatWasRequested(t *testing.T) {
+	h := restartedAfterTheCondition(t, restartedFallbackMessage)
+	h.controller.controlSentinelExistsFn = func(_ int, name string) (bool, error) {
+		return name == podcontract.ColdStartFile, nil
+	}
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes, "the proxy takes the trigger that is there; the agent writes nothing")
+	assert.Empty(t, h.kills)
+	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
+}
+
+func TestARestartLeavesACommandThatAlreadyRuns(t *testing.T) {
+	h := restartedAfterTheCondition(t, restartedFallbackMessage)
+	replaceRestoreProxyCheck(t, func(int) error { return errors.New("the container's PID 1 is \"sleep\"") })
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes)
+	assert.Empty(t, h.kills, "the agent must never kill a command that runs")
+	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
+}
+
+func TestARestartEndsAColdStartThatWasNeverRequested(t *testing.T) {
+	h := restartedAfterTheCondition(t, restartedFallbackMessage)
+
+	h.reconcile(t)
+
+	assert.Equal(t, []string{"4242 " + podcontract.RestoreFailedFile}, h.writes, "the agent ends the restore as it does without the feature")
+	assert.Equal(t, []int{4242}, h.kills)
+	condition := h.condition(t)
+	assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason, "the reason stays")
+	assert.Equal(t,
+		"Restore of container main failed: artifact is missing. "+
+			"Fallback could not be prepared: the agent restarted before the cold start was requested.",
+		condition.Message)
+	assert.Len(t, h.events(t, coldStartNotPossibleReason), 1)
+}
+
+func TestARestartDoesNotLookAtAPodThatChoseNoColdStart(t *testing.T) {
+	h := restartedAfterTheCondition(t, "Restore of container main failed: artifact is missing")
+	h.controller.controlSentinelExistsFn = func(int, string) (bool, error) {
+		t.Error("the agent looked at a container of a Pod that chose no cold start")
+		return false, nil
+	}
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes)
+	assert.Empty(t, h.kills)
+	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
+}
+
+func TestARestartCannotTellWhetherTheTriggerExistsAndLeavesTheContainer(t *testing.T) {
+	h := restartedAfterTheCondition(t, restartedFallbackMessage)
+	h.controller.controlSentinelExistsFn = func(int, string) (bool, error) { return false, errors.New("permission denied") }
+
+	h.reconcile(t)
+
+	assert.Empty(t, h.writes)
+	assert.Empty(t, h.kills)
+	assert.Empty(t, h.events(t, coldStartNotPossibleReason))
+}
+
+func TestRecoveredMessage(t *testing.T) {
+	const failure = "Restore of 2 of 3 containers failed: a: x; b: y."
+	for name, tc := range map[string]struct {
+		message  string
+		total    int
+		kept     []string
+		released []coldStartFailure
+		want     string
+	}{
+		"one destination released": {
+			message:  "Restore of container main failed: boom. Falling back to the container command.",
+			total:    1,
+			released: []coldStartFailure{{cause: "late"}},
+			want:     "Restore of container main failed: boom. Fallback could not be prepared: late.",
+		},
+		"one of two released": {
+			total:    3,
+			message:  failure + " Falling back to the container command for a, b.",
+			kept:     []string{"a"},
+			released: []coldStartFailure{{destination: "b", cause: "late"}},
+			want:     failure + " Falling back to the container command for a. Fallback could not be prepared for b: late.",
+		},
+		"all released": {
+			total:    3,
+			message:  failure + " Falling back to the container command for a, b.",
+			released: []coldStartFailure{{destination: "a", cause: "late"}, {destination: "b", cause: "late"}},
+			want:     failure + " Fallback could not be prepared for a: late; b: late.",
+		},
+		"text after the sentence stays": {
+			total:    3,
+			message:  failure + " Falling back to the container command for a, b. Fallback could not be prepared for c: early.",
+			kept:     []string{"a", "b"},
+			released: []coldStartFailure{{destination: "d", cause: "late"}},
+			want: failure + " Falling back to the container command for a, b. " +
+				"Fallback could not be prepared for c: early. Fallback could not be prepared for d: late.",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			mark, found := findFallbackSentence(tc.message)
+			require.True(t, found)
+
+			assert.Equal(t, tc.want, recoveredMessage(tc.message, mark, tc.kept, tc.released, tc.total))
+		})
+	}
+}
+
+func TestFindFallbackSentence(t *testing.T) {
+	mark, found := findFallbackSentence("x. Falling back to the container command for a-1, b.")
+	require.True(t, found)
+	assert.Equal(t, []string{"a-1", "b"}, mark.destinations)
+
+	mark, found = findFallbackSentence("x. Falling back to the container command.")
+	require.True(t, found)
+	assert.Empty(t, mark.destinations)
+
+	_, found = findFallbackSentence("x. Fallback could not be prepared: late.")
+	assert.False(t, found)
+}
