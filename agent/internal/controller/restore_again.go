@@ -39,11 +39,16 @@ func (w *NodeController) restartedDestinations(pod *corev1.Pod) []string {
 	return restarted
 }
 
-// containerRestarted reports whether a destination container restarted after
-// the Pod's restore ended, which is when the agent restores it again. The
-// restore has ended when the agent kept its record or the Pod shows it
-// terminal. A restore in progress is never asked, since the Pod still has the
-// previous restore's record and restartedDestinations would keep it in memory.
+// A Pod that finished its restore has a terminal Restored condition, and its
+// RestoreContainerIDsAnnotation maps each destination container name to the ID
+// of the container that was restored. So if the restore is terminal and a
+// destination now runs a container with a different ID, that container
+// restarted after the restore, and the agent restores it again.
+//
+// The agent's record in memory also marks a finished restore, before the Pod
+// cache shows the terminal condition. A restore in progress is never checked:
+// the Pod still has the previous restore's record, and restartedDestinations
+// would keep it in memory.
 func (w *NodeController) containerRestarted(pod *corev1.Pod) bool {
 	if !w.restoreHandled(pod) && !isRestoreTerminal(pod) {
 		return false
