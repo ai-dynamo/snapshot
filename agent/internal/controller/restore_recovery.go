@@ -179,7 +179,7 @@ func notRetriedReason(f *executor.RestoreFailure, ctxErr error) string {
 func (op *restoreOperation) containerRunning(ctx context.Context) bool {
 	running, err := op.controller.runtime.ContainerRunning(ctx, op.containerID)
 	if err != nil {
-		op.log.V(1).Info("Cannot read the container's state; taking it as running", "error", err.Error())
+		op.log.Error(err, "Cannot read the container's state; taking it as running")
 		return true
 	}
 	return running
