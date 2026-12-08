@@ -225,3 +225,39 @@ def completed_snapshot(config, run, template, owned, *, timeout=600, containers=
 
     verify()
     return snapshot["metadata"]["name"], source["nodeName"], verify
+
+
+def cleanup_reuse(config, run, owned):
+    """Try each owned resource, retaining failed actions for a teardown retry."""
+    actions = {
+        "deployment": lambda: delete_deployment(config.namespace, run.restore_pod),
+        "snapshotjob": lambda: snap.cleanup_snapshotjob(config, run),
+        "configmap": lambda: client.CoreV1Api().delete_namespaced_config_map(
+            run.suffix + "-app", config.namespace
+        ),
+        "pvc": lambda: client.CoreV1Api().delete_namespaced_persistent_volume_claim(
+            run.suffix + "-cache", config.namespace
+        ),
+        "pv": lambda: client.CoreV1Api().delete_persistent_volume(run.suffix + "-cache"),
+    }
+    errors = []
+    # Stop the controller first. PVC protection can defer a cache deletion
+    # while Pods are still terminating; the NFS PV's reclaim policy is Retain.
+    for resource, action in actions.items():
+        if not owned.get(resource):
+            continue
+        try:
+            action()
+        except ApiException as error:
+            if error.status == 404:
+                owned[resource] = False
+            else:
+                error.add_note(f"Cleanup resource: {resource}")
+                errors.append(error)
+        except Exception as error:
+            error.add_note(f"Cleanup resource: {resource}")
+            errors.append(error)
+        else:
+            owned[resource] = False
+    if errors:
+        raise ExceptionGroup("Deployment reuse cleanup failed", errors)

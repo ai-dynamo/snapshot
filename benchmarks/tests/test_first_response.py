@@ -21,6 +21,19 @@ from snapshot_benchmarks.engines import ModelSpec
 from test_benchmarks import cluster, config
 
 
+@pytest.fixture
+def client_clock(monkeypatch):
+    """Advance only on retry sleeps; scheduler delays cannot consume a budget."""
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr("time.monotonic", lambda: clock.now)
+
+    def sleep(seconds):
+        clock.now += seconds
+
+    monkeypatch.setattr("time.sleep", sleep)
+    return clock
+
+
 def sample(role="cold", seconds=10, outcome="passed"):
     return dict(
         role=role,
@@ -71,7 +84,8 @@ def result(samples):
             ),
             prompt=first.PROMPT,
             prefix_cache_disabled=True,
-            framework_environment={},
+            detailed_timing=False,
+            framework_environment={"BENCHMARK_DETAILED_TIMING": "0"},
             code_revision="fake-commit",
         ),
     ).to_json_dict()
@@ -174,7 +188,7 @@ def test_timeout_before_container_starts_is_serialized(tmp_path):
 @pytest.mark.parametrize(
     "body,expected", [({"text": "Paris"}, "passed"), ({"text": "wrong"}, "failed")]
 )
-def test_client_validates_response_and_records_request_duration(body, expected):
+def test_client_validates_response_and_records_request_duration(client_clock, body, expected):
     output = io.StringIO()
     with patch(
         "urllib.request.urlopen", return_value=io.BytesIO(json.dumps(body).encode())
@@ -186,15 +200,17 @@ def test_client_validates_response_and_records_request_duration(body, expected):
     assert packet["attempts"][0]["duration_seconds"] >= 0
 
 
-def test_client_timeout_preserves_attempts():
+def test_client_timeout_preserves_attempts(client_clock):
     output = io.StringIO()
     with patch(
         "urllib.request.urlopen", side_effect=TimeoutError("request")
     ), contextlib.redirect_stdout(output):
-        exec(first.CLIENT, {"BUDGET": 0.01, "PROMPT": first.PROMPT, "ROLE": "cold"})
+        exec(first.CLIENT, {"BUDGET": 1, "PROMPT": first.PROMPT, "ROLE": "cold"})
     packet = json.loads(output.getvalue().removeprefix("BENCHMARK_JSON "))
     assert packet["outcome"] == "timed_out"
-    assert packet["attempts"][0]["error"] == "TimeoutError"
+    assert len(packet["attempts"]) == 4
+    assert all(attempt["error"] == "TimeoutError" for attempt in packet["attempts"])
+    assert client_clock.now == 1
 
 
 @pytest.mark.parametrize(
@@ -413,3 +429,114 @@ def test_repeated_runs_reject_runtime_difference_between_matched_pairs():
     summary = analysis.summarize_group([first_run, second_run])
     assert summary["ratio"] is None
     assert "mismatched image_id across runs" in summary["errors"]
+
+
+@pytest.mark.parametrize("role", ["cold", "restore"])
+def test_observer_gates_restore_exec_without_delaying_cold_client(tmp_path, role):
+    calls = []
+    with (
+        patch.object(
+            first.lifecycle, "wait_for_restored_condition",
+            side_effect=lambda *args, **kwargs: calls.append("restored"),
+        ) as restored,
+        patch.object(first.lifecycle, "wait_for_container_running"),
+        patch.object(
+            first.measurement, "remote_json",
+            side_effect=lambda *args, **kwargs: calls.append("exec") or sample(role),
+        ),
+        patch.object(first, "_pod_metadata", return_value={}),
+    ):
+        first.observe(config(), "pod", role, [], tmp_path, timeout=7)
+    assert calls == (["restored", "exec"] if role == "restore" else ["exec"])
+    if role == "restore":
+        restored.assert_called_once_with(
+            "workloads", "pod", "True", "RestoreSucceeded", timeout=7,
+        )
+
+
+def test_restore_failure_retains_sample_without_exec(tmp_path):
+    samples = []
+    with (
+        patch.object(
+            first.lifecycle, "wait_for_restored_condition",
+            side_effect=TimeoutError("restore did not complete"),
+        ),
+        patch.object(first.lifecycle, "wait_for_container_running") as running,
+        patch.object(first.measurement, "remote_json") as remote,
+        patch.object(first, "_pod_metadata") as metadata,
+        pytest.raises(TimeoutError),
+    ):
+        first.observe(config(), "pod", "restore", samples, tmp_path, timeout=1)
+    running.assert_not_called()
+    remote.assert_not_called()
+    metadata.assert_not_called()
+    assert samples[0]["outcome"] == "timed_out"
+    assert json.loads((tmp_path / "first-response.json").read_text()) == samples[0]
+
+
+@pytest.mark.parametrize("field", ["application_ready", "cache_control"])
+def test_client_metadata_error_retains_http_attempts(client_clock, field):
+    output = io.StringIO()
+
+    def read_file(path):
+        if "serving-events" in str(path):
+            return "invalid JSON" if field == "application_ready" else '{"wall_ns":1}'
+        return "invalid JSON" if field == "cache_control" else '{"success":true}'
+
+    with (
+        patch("urllib.request.urlopen", return_value=io.BytesIO(b'{"text":"Paris"}')),
+        patch("pathlib.Path.exists", return_value=True),
+        patch("pathlib.Path.read_text", autospec=True, side_effect=read_file),
+        contextlib.redirect_stdout(output),
+    ):
+        exec(first.CLIENT, {"BUDGET": 1, "PROMPT": first.PROMPT, "ROLE": "cold"})
+    packet = json.loads(output.getvalue().removeprefix("BENCHMARK_JSON "))
+    assert packet["attempts"][0]["outcome"] == "passed"
+    assert set(packet["collection_errors"]) == {field}
+
+
+def test_client_collection_error_invalidates_sample_but_keeps_attempts(tmp_path):
+    samples = []
+    packet = sample()
+    packet["collection_errors"] = {"cache_control": "truncated JSON"}
+    with (
+        patch.object(first.lifecycle, "wait_for_container_running"),
+        patch.object(first.measurement, "remote_json", return_value=packet),
+        patch.object(first, "_pod_metadata", return_value={}),
+        pytest.raises(RuntimeError, match="Client metadata collection failed"),
+    ):
+        first.observe(config(), "pod", "cold", samples, tmp_path, timeout=1)
+    saved = json.loads((tmp_path / "first-response.json").read_text())
+    assert saved["attempts"][0]["outcome"] == "passed"
+    assert saved["outcome"] == "failed"
+    assert analysis.summarize(samples)["measured"] == 0
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_instrumentation_mode_is_recorded_from_config_and_manifest(tmp_path, enabled):
+    with cluster(), patch.object(first, "observe"):
+        record = run.run_benchmark(
+            replace(config(), first_response=True, detailed_timing=enabled),
+            cli.ENGINES["vllm"], ModelSpec("Test", "/hf-cache/test"),
+            image="test", evidence_dir=tmp_path, run_id="instrumentation",
+            progress=lambda _: None,
+        )
+    controls = record.first_response_controls
+    assert controls["detailed_timing"] is enabled
+    assert controls["framework_environment"]["BENCHMARK_DETAILED_TIMING"] == (
+        "1" if enabled else "0"
+    )
+
+
+def test_reports_separate_instrumentation_modes_and_unknown_mode():
+    basic = result([sample(), sample("restore", 2)])
+    detailed = copy.deepcopy(basic)
+    detailed["first_response_controls"]["detailed_timing"] = True
+    detailed["first_response_controls"]["framework_environment"]["BENCHMARK_DETAILED_TIMING"] = "1"
+    assert "test | 2 |" in report.render([basic, copy.deepcopy(basic)])
+    assert "test | 2 |" not in report.render([basic, detailed])
+    unknown = copy.deepcopy(basic)
+    del unknown["first_response_controls"]["detailed_timing"]
+    assert "test | 2 |" not in report.render([basic, unknown])
+    assert "missing or invalid detailed_timing" in report.render([unknown])
+    assert analysis.summarize_group([unknown])["ratio"] is None
