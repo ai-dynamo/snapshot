@@ -117,8 +117,8 @@ func SuspendedSourceFailure(err error, suspended SuspendedSource) error {
 	return &sourceNeedsRecoveryError{cause: err, suspended: suspended}
 }
 
-// SuspendedSourceOf returns what a failed capture left behind, and whether the failure left
-// the source needing recovery at all.
+// SuspendedSourceOf reports whether a failed standalone capture needs source
+// recovery and returns the information its caller needs to perform it.
 func SuspendedSourceOf(err error) (SuspendedSource, bool) {
 	var recoverable *sourceNeedsRecoveryError
 	if !errors.As(err, &recoverable) {
@@ -167,7 +167,8 @@ type CheckpointRequest struct {
 	// Group, for a member of a pod group, runs the capture as the member's part
 	// in the group's capture. Nil for a Pod captured on its own. The caller joins
 	// the group and leaves it once the capture has succeeded. A failed capture
-	// fails the attempt for every member.
+	// fails the attempt for every member. If the member started, the caller
+	// cleans up the source using the container ID recorded at start.
 	Group *group.Member
 
 	// RecordMemberStarted, for a member of a pod group, is called once the
@@ -339,9 +340,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 
 	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req.DumpRetriesRemaining, req.DumpWorthRepeating, req.OnDumpRepeat, beforeGroupDump)
 	if err != nil {
-		if StepOf(err) == StepInspectSource {
-			// The source could not be verified after net-freeze. Recovery must
-			// not act on the saved GPU PIDs, which may now belong to another task.
+		if req.Group != nil {
 			return nil, err
 		}
 		repeats := 0

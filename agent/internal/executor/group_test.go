@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -114,7 +115,7 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 		// the manifest, the last step before admission, fails.
 		noStaging     bool
 		wantStep      Step
-		wantDumped    bool
+		captureFails  bool
 		wantCommitted bool
 		wantReason    string
 	}{
@@ -132,10 +133,18 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			wantReason: session.ReasonRefused,
 		},
 		{
+			name:          "the GPU checkpoint fails",
+			podIP:         "10.0.0.1",
+			wantStep:      StepCheckpointGPU,
+			captureFails:  true,
+			wantCommitted: true,
+			wantReason:    session.ReasonMemberFailed,
+		},
+		{
 			name:          "the dump fails",
 			podIP:         "10.0.0.1",
 			wantStep:      StepDumpCRIU,
-			wantDumped:    true,
+			captureFails:  true,
 			wantCommitted: true,
 			wantReason:    session.ReasonMemberFailed,
 		},
@@ -149,10 +158,10 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			}
 			socket := serveCheckpointStaging(t, staging)
 
-			dumped := false
+			captureErr := errors.New("capture failed")
 			stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
-				dumped = true
-				return nil, failStep(StepDumpCRIU, errors.New("the dump failed"))
+				require.True(t, tc.captureFails, "capture started before admission succeeded")
+				return nil, failStep(tc.wantStep, captureErr)
 			})
 			cfg := &types.AgentConfig{
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
@@ -162,7 +171,11 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			_, err := checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
-			assert.Equal(t, tc.wantDumped, dumped)
+			if tc.captureFails {
+				require.ErrorIs(t, err, captureErr)
+			}
+			_, recoverable := SuspendedSourceOf(err)
+			assert.False(t, recoverable)
 			outcome := <-peerEnded
 			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
 			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
@@ -341,6 +354,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 	for _, tc := range []struct {
 		name      string
 		peerFails bool
+		replaced  bool
 		wantSteps []string
 		wantStep  Step
 	}{
@@ -354,14 +368,28 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			wantSteps: []string{"record", "the peer fails"},
 			wantStep:  StepGroupBarrier,
 		},
+		{
+			name:      "the peer fails while the source is replaced",
+			peerFails: true,
+			replaced:  true,
+			wantSteps: []string{"record", "the peer fails"},
+			wantStep:  StepGroupBarrier,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			member, peer := joinMembers(t)
+			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
+			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+				if tc.replaced {
+					return changeDuringGroupWait(s, group.NetFreeze, func() { rt.pid++ })
+				}
+				return s
+			})
 			steps := make(chan string, 4)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
 				group.NetFreeze, tc.peerFails, letGo, steps)
-			socket := serveCheckpointStaging(t, t.TempDir())
+			requests := make(chan string, 4)
+			socket := recordCheckpointStaging(t, t.TempDir(), requests)
 			// Only the dump is replaced. The GPU checkpoint before net-freeze
 			// runs, with no CUDA process to checkpoint.
 			originalDump := dumpCheckpointFunc
@@ -389,7 +417,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			returned := make(chan struct{})
 			go func() {
 				defer close(returned)
-				_, err = checkpoint(groupTestContext(t), checkpointImageRuntime{}, testr.New(t), req, cfg, inspectNothing(t))
+				_, err = checkpoint(groupTestContext(t), rt, testr.New(t), req, cfg, inspectNothing(t))
 			}()
 
 			holdPeer(t, started, returned, letGo)
@@ -398,6 +426,9 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			if tc.peerFails {
 				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
+				_, recoverable := SuspendedSourceOf(err)
+				assert.False(t, recoverable)
+				assert.Equal(t, []string{"prepare", "abort"}, received(requests))
 			} else {
 				require.NoError(t, err)
 				// As the member's caller does once its part succeeded.
@@ -504,7 +535,7 @@ func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
 	ctx, endCapture := context.WithCancel(groupTestContext(t))
 	defer endCapture()
 	member, peer := joinMembersOver(t, time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
-		return endsAtBarrier{Session: s, barrier: group.NetFreeze, end: endCapture}
+		return afterBarrier{Session: s, barrier: group.NetFreeze, after: endCapture}
 	})
 	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
 	requests := make(chan string, 8)
@@ -762,20 +793,18 @@ func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Ses
 	return members[0], members[1]
 }
 
-// endsAtBarrier is a member's session that ends the member's capture, as its
-// deadline would, once barrier has released and before the wait at it
-// returns. A session returns nil from such a wait, since the release was
-// recorded.
-type endsAtBarrier struct {
+// afterBarrier runs the hook once the wait succeeds or fails, before the
+// executor can act on its result.
+type afterBarrier struct {
 	coordinator.Session
 	barrier string
-	end     func()
+	after   func()
 }
 
-func (s endsAtBarrier) Barrier(ctx context.Context, name string) error {
+func (s afterBarrier) Barrier(ctx context.Context, name string) error {
 	err := s.Session.Barrier(ctx, name)
-	if err == nil && name == s.barrier {
-		s.end()
+	if name == s.barrier {
+		s.after()
 	}
 	return err
 }

@@ -543,6 +543,24 @@ func TestSuspendedSourceOf(t *testing.T) {
 	assert.True(t, multiGPU.CuInterposePrepared)
 }
 
+func TestStandaloneCheckpointReturnsRecoveryAfterFailedDump(t *testing.T) {
+	dumpErr := errors.New("dump failed")
+	stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+		return &checkpointPhaseTimings{DumpRetries: 2}, failStep(StepDumpCRIU, dumpErr)
+	})
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: serveCheckpointStaging(t, t.TempDir())},
+	}
+	req := CheckpointRequest{ContentUID: "content", ContainerName: "main", DumpRetriesRemaining: 2}
+	_, err := checkpoint(t.Context(), checkpointImageRuntime{}, logr.Discard(), req, cfg, inspectNothing(t))
+	require.ErrorIs(t, err, dumpErr)
+	require.Equal(t, StepDumpCRIU, StepOf(err))
+	suspended, needsRecovery := SuspendedSourceOf(err)
+	require.True(t, needsRecovery)
+	require.Equal(t, SuspendedSource{DumpRetriesUsed: 2}, suspended)
+}
+
 // TestCheckpointCommitFailureReleasesOnlySettledFailures drives a completed dump
 // into a failed commit and records what the broker is asked to do next. The dump
 // itself is stubbed: the decision under test is the deferred cleanup's.

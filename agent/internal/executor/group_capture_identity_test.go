@@ -17,6 +17,8 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -26,12 +28,12 @@ import (
 )
 
 // Change the local runtime after the member publishes its admission or after
-// the named barrier releases, before the executor resumes.
+// the named barrier returns, before the executor resumes.
 func changeDuringGroupWait(s coordinator.Session, phase string, change func()) coordinator.Session {
 	if phase == "admission" {
 		return sessionWithAdmissionHook{s, change}
 	}
-	return endsAtBarrier{Session: s, barrier: phase, end: change}
+	return afterBarrier{Session: s, barrier: phase, after: change}
 }
 
 type sessionWithAdmissionHook struct {
@@ -58,15 +60,16 @@ func (s storeWithAdmissionHook) Insert(ctx context.Context, key string, value []
 
 type changingCaptureRuntime struct {
 	checkpointImageRuntime
-	pid   int
-	state runtimeapi.ContainerState
+	pid      int
+	state    runtimeapi.ContainerState
+	stateErr error
 }
 
 func (r *changingCaptureRuntime) ContainerState(_ context.Context, id string) (runtimeapi.ContainerState, error) {
 	if id != "source" {
 		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("unexpected container ID")
 	}
-	return r.state, nil
+	return r.state, r.stateErr
 }
 
 func (r *changingCaptureRuntime) ResolveContainer(_ context.Context, id string) (int, *specs.Spec, error) {
@@ -77,16 +80,19 @@ func (r *changingCaptureRuntime) ResolveContainer(_ context.Context, id string) 
 }
 
 func TestGroupCheckpointRechecksTheSource(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "CRI is restarting")
 	for _, tc := range []struct {
 		name, phase string
 		exited      bool
 		cancel      bool
+		stateErr    error
 		wantStep    Step
 	}{
 		{name: "replacement during admission", phase: "admission", wantStep: StepAdmitGroup},
 		{name: "exited during the admitted barrier", phase: group.Admitted, exited: true, wantStep: StepInspectSource},
 		{name: "replacement during the admitted barrier", phase: group.Admitted, wantStep: StepInspectSource},
 		{name: "replacement during net-freeze", phase: group.NetFreeze, wantStep: StepInspectSource},
+		{name: "CRI unavailable after net-freeze", phase: group.NetFreeze, stateErr: unavailable, wantStep: StepInspectSource},
 		{name: "replacement as net-freeze releases to a canceled capture", phase: group.NetFreeze, cancel: true, wantStep: StepInspectSource},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -95,9 +101,12 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
 			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				return changeDuringGroupWait(s, tc.phase, func() {
-					if tc.exited {
+					switch {
+					case tc.stateErr != nil:
+						rt.stateErr = tc.stateErr
+					case tc.exited:
 						rt.state = runtimeapi.ContainerState_CONTAINER_EXITED
-					} else {
+					default:
 						rt.pid++
 					}
 					if tc.cancel {
@@ -106,9 +115,10 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 				})
 			})
 			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+			requests := make(chan string, 4)
 			cfg := &types.AgentConfig{
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
-				PageBroker: types.PageBrokerSpec{ControlSocketPath: serveCheckpointStaging(t, t.TempDir())},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
 			}
 			req := CheckpointRequest{ContentUID: "content", ContainerName: "main", ContainerID: "source", PodIP: "10.0.0.1", Group: member}
 			if tc.phase != group.NetFreeze {
@@ -128,9 +138,15 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 			}
 			_, err := checkpoint(ctx, rt, logr.Discard(), req, cfg, inspectNothing(t))
 			require.Equal(t, tc.wantStep, StepOf(err), "%v", err)
-			require.ErrorIs(t, err, ErrPinnedContainerChanged)
+			if tc.stateErr != nil {
+				require.ErrorIs(t, err, tc.stateErr)
+				require.NotErrorIs(t, err, ErrPinnedContainerChanged)
+			} else {
+				require.ErrorIs(t, err, ErrPinnedContainerChanged)
+			}
 			_, recoverable := SuspendedSourceOf(err)
-			assert.False(t, recoverable, "recovery must not act on the stale source")
+			assert.False(t, recoverable)
+			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
 			outcome := <-peerEnded
 			reason := session.ReasonMemberFailed
 			if tc.phase == "admission" {
