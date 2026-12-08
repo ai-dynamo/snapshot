@@ -237,24 +237,6 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 
-### recording that the member started
-
-This step applies when the node agent's group controller records member status.
-After all members accept, it sets `Started` on the member's
-`PodSnapshotContent` before capture changes the source. If the write fails,
-this member stops before CUDA or CRIU starts. It reports `MemberFailed` to
-the group before the attempt deadline. If the deadline has passed, the
-coordinator determines the outcome, which can be `DeadlineExceeded`.
-
-**Likely causes:**
-
-- The API server was unreachable or refused the status write
-- The `PodSnapshotContent` was deleted or already failed
-
-```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the member started'
-```
-
 ### staging CUDA job file
 
 For a driver-managed GPU checkpoint, the agent copies the CUDA checkpoint job
@@ -282,10 +264,20 @@ source container's ID in `status.startedContainerID`, right before the first
 step that changes the workload. Nothing has changed in the workload yet, so the
 checkpoint fails and the source Pod keeps running.
 
+For a member of a pod group, this comes once every member has accepted and the
+attempt has committed. If the write fails, the member stops before CUDA or
+CRIU starts and reports `MemberFailed` to the group before the attempt
+deadline. If the deadline has passed, the coordinator determines the outcome,
+which can be `DeadlineExceeded`.
+
 **Likely causes:**
 
 - The API server did not accept the write, which the message names
 - The `PodSnapshotContent` was deleted or failed while the checkpoint prepared
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the checkpoint started'
+```
 
 ### checkpointing GPU state
 
