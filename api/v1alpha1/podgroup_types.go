@@ -75,7 +75,7 @@ const (
 const (
 	// PodGroupReasonSourcePodUnscheduled means admission is waiting for a
 	// member's source Pod to be scheduled to a node.
-	PodGroupReasonSourcePodUnscheduled = "SourcePodUnscheduled"
+	PodGroupReasonSourcePodUnscheduled = ReasonSourcePodUnscheduled
 	// PodGroupReasonAgentNotReady means admission is waiting for the node agent
 	// of a member's node: no agent Pod runs there, it is not Ready, or it does
 	// not support a compatible group protocol. The condition's message names

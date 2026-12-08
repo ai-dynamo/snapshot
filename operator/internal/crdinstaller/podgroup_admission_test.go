@@ -217,7 +217,7 @@ func TestPodGroupSnapshotAdmission(t *testing.T) {
 			for i := range snapshot.Status.Members {
 				m := &snapshot.Status.Members[i]
 				m.PodSnapshot = &snapshotv1.ObjectIdentity{
-					Name: snapshot.Name + "-" + m.ID,
+					Name: snapshot.Name + "." + m.ID,
 					UID:  types.UID(fmt.Sprintf("00000000-0000-4000-8001-%012d", i+1)),
 				}
 				m.Phase = tc.phase
