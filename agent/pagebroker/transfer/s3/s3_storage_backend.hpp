@@ -42,8 +42,10 @@ class S3StorageBackend {
   PreparedRestore PrepareRestore(const PublishedArtifact& storage, bool metadata_only,
       TransferMode mode, Cancellation cancellation) const;
 
+  // Location of the origin record of the artifact. Rejects an invalid handle.
+  S3ObjectLocation OriginObject(const PublishedArtifact& storage) const;
   // Writes the origin record of the artifact unless the object exists. An empty
-  // record writes nothing.
+  // record writes nothing. The broker bounds the size of the record.
   void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
 
   // Publishes payloads and the final index while retaining uncertain retry state.

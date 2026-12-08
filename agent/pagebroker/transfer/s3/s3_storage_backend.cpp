@@ -20,19 +20,19 @@ constexpr char kS3UriPrefix[] = "s3://";
 constexpr char kPayloadDirectory[] = "data";
 const std::string kPayloadPrefix = std::string(kPayloadDirectory) + "/";
 
-constexpr char kArtifactsPrefix[] = "artifacts/";
-constexpr char kContainersComponent[] = "/containers/";
+const std::string kArtifactsPrefix = std::string(kArtifactsDirectory) + "/";
+const std::string kContainersComponent = "/" + std::string(kContainersDirectory) + "/";
 
 void
 ValidateArtifactHandle(std::string_view handle)
 {
   if (!handle.starts_with(kArtifactsPrefix))
     throw std::invalid_argument("invalid S3 artifact handle");
-  handle.remove_prefix(sizeof(kArtifactsPrefix) - 1);
+  handle.remove_prefix(kArtifactsPrefix.size());
   const auto separator = handle.find(kContainersComponent);
   if (separator == handle.npos)
     throw std::invalid_argument("invalid S3 artifact handle");
-  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
+  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + kContainersComponent.size()));
 }
 
 }  // namespace
@@ -84,7 +84,7 @@ S3StorageBackend::ResolveTarget(const ArtifactTarget& target) const
   if (target.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "target belongs to another store");
   filesystem_storage::ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
-  const auto handle = std::string(kArtifactsPrefix) + identity.artifact_uid() + kContainersComponent + identity.container_name();
+  const auto handle = kArtifactsPrefix + identity.artifact_uid() + kContainersComponent + identity.container_name();
   PublishedArtifact artifact;
   artifact.set_store_id(config_.store_id);
   artifact.set_artifact_handle(handle);
@@ -217,15 +217,23 @@ S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, bool metadata
   return prepared;
 }
 
+S3ObjectLocation
+S3StorageBackend::OriginObject(const PublishedArtifact& storage) const
+{
+  ValidateArtifactHandle(storage.artifact_handle());
+  const auto& handle = storage.artifact_handle();
+  // The content UID starts after the prefix, so a UID that equals the name of
+  // the containers directory is not taken for the separator.
+  const auto directory = handle.substr(0, handle.find(kContainersComponent, kArtifactsPrefix.size()));
+  return {config_.bucket, KeyPrefix() + directory + "/" + kOriginName};
+}
+
 void
 S3StorageBackend::WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const
 {
   if (origin.empty())
     return;
-  ValidateArtifactHandle(storage.artifact_handle());
-  const auto& handle = storage.artifact_handle();
-  const S3ObjectLocation object{
-      config_.bucket, KeyPrefix() + handle.substr(0, handle.find(kContainersComponent)) + "/" + kOriginName};
+  const auto object = OriginObject(storage);
   auto& client = Client();
   if (client.Head(object, cancellation).has_value())
     return;

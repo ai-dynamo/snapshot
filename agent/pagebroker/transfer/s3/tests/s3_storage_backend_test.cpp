@@ -192,15 +192,20 @@ TEST(S3StorageBackendTest, WritesNoOriginRecordWhenTheRecordIsEmpty)
   EXPECT_NO_THROW(backend.WriteOrigin(artifact, "", {}));
 }
 
-TEST(S3StorageBackendTest, ChecksTheOriginRecordBeforeStorageIO)
+TEST(S3StorageBackendTest, PlacesTheOriginRecordInTheArtifactDirectory)
 {
   S3StorageBackend backend(TestConfig());
   PublishedArtifact artifact;
   artifact.set_store_id("test-store");
-  artifact.set_artifact_handle("artifacts/content-1/containers/main");
-  EXPECT_THROW(backend.WriteOrigin(artifact, std::string(64 * 1024 + 1, 'x'), {}), std::invalid_argument);
+  const auto key = [&](const char* handle) {
+    artifact.set_artifact_handle(handle);
+    return backend.OriginObject(artifact).key;
+  };
+  EXPECT_EQ(key("artifacts/content-1/containers/main"), "artifacts/content-1/.origin");
+  // A content UID that equals the name of the containers directory.
+  EXPECT_EQ(key("artifacts/containers/containers/main"), "artifacts/containers/.origin");
   artifact.set_artifact_handle("artifacts/content-1");
-  EXPECT_THROW(backend.WriteOrigin(artifact, "record", {}), std::invalid_argument);
+  EXPECT_THROW(backend.OriginObject(artifact), std::invalid_argument);
 }
 
 TEST(S3StorageBackendTest, RejectsUnsafeIdentitiesAndAcceptsOpaqueUtf8Uids)
