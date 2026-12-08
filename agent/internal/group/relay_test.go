@@ -201,7 +201,7 @@ func TestRelayAnswerCarriesAValueOnlyForAGet(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &relayProxy{store: recordedStore{record: tc.value}}
-			got := p.forward(within(t), relayRequest{Op: tc.op, ID: 1, Key: "records", Value: tc.value})
+			got := forwarded(p, within(t), relayRequest{Op: tc.op, ID: 1, Key: "records", Value: tc.value})
 			body, err := msgpack.Marshal(&got)
 			require.NoError(t, err)
 			assert.Equal(t, tc.want, body)
@@ -222,7 +222,7 @@ func TestRelayAnswersAnInsertWhoseOutcomeIsUnknown(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &relayProxy{store: unconfirmedStore{err: tc.err}}
-			got := p.forward(within(t), relayRequest{Op: opInsert, ID: 1, Key: "reply", Value: []byte("records")})
+			got := forwarded(p, within(t), relayRequest{Op: opInsert, ID: 1, Key: "reply", Value: []byte("records")})
 			assert.Equal(t, relayAnswer{ID: 1, Code: tc.want}, got)
 		})
 	}
@@ -245,7 +245,7 @@ func TestRelayStoreRepliesQueuedBeforeSessionEndReportItsEnd(t *testing.T) {
 	}
 	var replies []relayAnswer
 	for _, req := range requests {
-		got := p.forward(ctx, req)
+		got := forwarded(p, ctx, req)
 		require.True(t, got.OK)
 		replies = append(replies, got)
 	}
@@ -928,6 +928,13 @@ func call(t *testing.T, conn net.Conn, request map[string]any) answer {
 	return read(t, conn)
 }
 
+// forwarded collects the single answer to a request without a relay socket.
+func forwarded(p *relayProxy, ctx context.Context, req relayRequest) relayAnswer {
+	var got relayAnswer
+	p.forward(ctx, req, func(a relayAnswer) { got = a })
+	return got
+}
+
 // recordedSession is a member's session of rank 0 whose relays' leader
 // recorded record, and nothing else.
 type recordedSession struct {
@@ -944,6 +951,11 @@ type recordedStore struct {
 
 func (s recordedStore) Get(context.Context, string, time.Duration) ([]byte, error) {
 	return s.record, nil
+}
+
+func (s recordedStore) GetTo(_ context.Context, _ string, _ time.Duration, consume func([]byte)) error {
+	consume(s.record)
+	return nil
 }
 
 func (recordedStore) Insert(context.Context, string, []byte) error { return nil }

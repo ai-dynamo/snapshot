@@ -202,8 +202,8 @@ type relayProxy struct {
 
 	// requests and bytes are the relay's room in flight. A request takes its
 	// room before the agent reads its body, and gives it back once its answer
-	// is written. A get's answer, at most the session's largest value, counts
-	// only as one of the requests.
+	// is written. A get's answer, at most the session's largest value, is bounded
+	// separately: the store holds a delivery slot until the socket write ends.
 	requests, bytes *semaphore.Weighted
 }
 
@@ -253,53 +253,55 @@ func (p *relayProxy) start(ctx context.Context, req relayRequest, size int64) {
 	p.mu.Unlock()
 	p.running.Go(func() {
 		defer p.release(size)
-		answer := relayAnswer{ID: req.ID, Code: codeInvalid}
-		if !duplicate {
-			answer = p.forward(ctx, req)
+		send := func(answer relayAnswer) {
+			p.writer <- struct{}{}
+			defer func() { <-p.writer }()
+			if !duplicate {
+				// Keep the id while its answer is queued. Once this writer starts
+				// the frame, the relay can reuse the id as soon as it reads it.
+				p.mu.Lock()
+				delete(p.pending, req.ID)
+				p.mu.Unlock()
+			}
+			p.answer(req.Op, answer)
 		}
-
-		p.writer <- struct{}{}
-		defer func() { <-p.writer }()
-		if !duplicate {
-			// Keep the id while its answer is queued. Once this writer starts
-			// the frame, the relay can reuse the id as soon as it reads it.
-			p.mu.Lock()
-			delete(p.pending, req.ID)
-			p.mu.Unlock()
+		if duplicate {
+			send(relayAnswer{ID: req.ID, Code: codeInvalid})
+			return
 		}
-		p.answer(req.Op, answer)
+		p.forward(ctx, req, send)
 	})
 }
 
-// forward runs one request in the relay's namespace.
-func (p *relayProxy) forward(ctx context.Context, req relayRequest) relayAnswer {
-	var (
-		value []byte
-		err   error
-	)
+// forward runs one request in the relay's namespace and sends its answer.
+func (p *relayProxy) forward(ctx context.Context, req relayRequest, send func(relayAnswer)) {
+	var err error
 	switch req.Op {
 	case opInsert:
 		err = p.store.Insert(ctx, req.Key, req.Value)
 	case opGet:
-		value, err = p.store.Get(ctx, req.Key, waitOf(req.WaitMS))
+		err = p.store.GetTo(ctx, req.Key, waitOf(req.WaitMS), func(value []byte) {
+			if value == nil {
+				value = []byte{}
+			}
+			send(relayAnswer{ID: req.ID, OK: true, Value: &value})
+		})
+		if err == nil {
+			return
+		}
 	case opDelete:
 		err = p.store.Delete(ctx, req.Key)
 	case opFail:
 		err = p.member.failAttempt(ctx)
 	default:
-		return relayAnswer{ID: req.ID, Code: codeInvalid}
+		send(relayAnswer{ID: req.ID, Code: codeInvalid})
+		return
 	}
 	if err != nil {
-		return failure(req.ID, err)
+		send(failure(req.ID, err))
+		return
 	}
-	answer := relayAnswer{ID: req.ID, OK: true}
-	if req.Op == opGet {
-		if value == nil {
-			value = []byte{}
-		}
-		answer.Value = &value
-	}
-	return answer
+	send(relayAnswer{ID: req.ID, OK: true})
 }
 
 // answer writes one answer while the caller owns the writer. A failed write
