@@ -424,3 +424,9 @@ config:
 # deploys for them. The chart installs their CRDs either way.
 podGroups:
   enabled: false
+  # Time allowed for a restore after all members form the group.
+  # Use a duration in whole seconds from 1s through 24h.
+  restoreDeadline: 1h
+  # Time allowed for the group to form after the operator first sees a member scheduled.
+  # Use a duration in whole seconds from 1s through 24h.
+  formationTimeout: 30m
