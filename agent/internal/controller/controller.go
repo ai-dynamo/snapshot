@@ -981,7 +981,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 			return true
 		}
 	}
-	if !recovering && controlVolumeOnDisk(pod) {
+	if !restoreStarted && controlVolumeOnDisk(pod) {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, controlVolumeOnDiskReason,
 			fmt.Sprintf("The %s volume is not in memory, so %s, which can hold Secret values, is stored on the node's disk. Set medium: Memory on the volume.",
 				podcontract.SnapshotControlVolumeName, podcontract.RefreshEnvironmentFile))
