@@ -268,9 +268,10 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- toYaml $limits -}}
 {{- end -}}
 
-{{/* Non-empty when S3 credentials come from storage.s3.credentialEndpoint. */}}
+{{/* Non-empty when S3 credentials come from storage.s3.credentialEndpoint.
+     Empty when the value is null, as helm upgrade --reuse-values leaves it. */}}
 {{- define "snapshot.s3CredentialEndpointEnabled" -}}
-{{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialEndpoint.url -}}true{{- end -}}
+{{- if and (eq .Values.storage.type "s3") (.Values.storage.s3.credentialEndpoint | default dict).url -}}true{{- end -}}
 {{- end -}}
 
 {{/* The certificate file PageBroker's image trusts by default. The reader used
@@ -314,17 +315,18 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- define "snapshot.validateS3Settings" -}}
 {{- if eq .Values.storage.type "s3" -}}
 {{- $s3 := .Values.storage.s3 -}}
-{{- if $s3.credentialEndpoint.url -}}
+{{- $credentialEndpoint := $s3.credentialEndpoint | default dict -}}
+{{- if $credentialEndpoint.url -}}
 {{- if $s3.credentialsSecretRef -}}
 {{- fail "storage.s3.credentialEndpoint.url and storage.s3.credentialsSecretRef are two credential sources; set one" -}}
 {{- end -}}
-{{- if not (hasPrefix "https://" ($s3.credentialEndpoint.url | lower)) -}}
+{{- if not (hasPrefix "https://" ($credentialEndpoint.url | lower)) -}}
 {{- fail "storage.s3.credentialEndpoint.url must be an https URL" -}}
 {{- end -}}
-{{- if not $s3.credentialEndpoint.tokenAudience -}}
+{{- if not $credentialEndpoint.tokenAudience -}}
 {{- fail "storage.s3.credentialEndpoint.tokenAudience is required with storage.s3.credentialEndpoint.url: a token without an audience is also valid for the Kubernetes API" -}}
 {{- end -}}
-{{- if lt ($s3.credentialEndpoint.tokenExpirationSeconds | int) 600 -}}
+{{- if lt ($credentialEndpoint.tokenExpirationSeconds | int) 600 -}}
 {{- fail "storage.s3.credentialEndpoint.tokenExpirationSeconds must be at least 600" -}}
 {{- end -}}
 {{- end -}}

@@ -10,7 +10,7 @@ metadata:
   labels:
     {{- include "snapshot.labels" . | nindent 4 }}
     app.kubernetes.io/component: operator
-  {{- with .Values.operator.serviceAccount.annotations }}
+  {{- with (.Values.operator.serviceAccount | default dict).annotations }}
   annotations:
     {{- toYaml . | nindent 4 }}
   {{- end }}
