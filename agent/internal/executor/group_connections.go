@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -333,9 +332,10 @@ func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, 
 // checkKeptConnections refuses, before g's attempt commits, a restore that
 // could not keep its connections to g's other members: one whose IP map moves
 // two Pods to one IP or maps an IP that is not IPv4, or, for a capture that
-// kept its established connections, one of members that share an IP, as
-// checkMemberIPs tells, or one where a hold of no connection cannot be
-// installed on the placeholder's cgroup, at cgroupRoot, and lifted.
+// kept its established connections, one whose members do not share their IPs
+// as they did at capture, as checkSharedIPs tells, or one where a hold of no
+// connection cannot be installed on the placeholder's cgroup, at cgroupRoot,
+// and lifted.
 //
 // None of this depends on the restore Pod's network namespace: the map is of
 // Pod IPs, which for a Pod on the host network is its node's, and the hold is
@@ -343,7 +343,7 @@ func heldCgroup(manifest *types.CheckpointManifest, cgroupRoot string) (string, 
 func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, targetPodIP, cgroupRoot string) error {
 	keepsConnections := manifest.CRIUDump.CRIU.TcpEstablished
 	if keepsConnections {
-		if err := checkMemberIPs(g, manifest.PodGroup.Members); err != nil {
+		if err := checkSharedIPs(g, manifest.PodGroup.Members); err != nil {
 			return err
 		}
 	}
@@ -360,40 +360,38 @@ func checkKeptConnections(g *group.Member, manifest *types.CheckpointManifest, t
 	return cgrouphold.Check(cgroupPath)
 }
 
-// checkMemberIPs refuses a pod group that keeps its TCP connections when two
-// of g's members have one IP now, as their admissions tell, or had one in
-// captured, the member table that a restore reads from its artifact, which a
-// capture does not have. A restore maps each member's IP at capture to its IP
-// now and keeps the connections between those IPs, so it tells the members
-// apart by their IPs alone. The Pods of members that use hostNetwork on one
-// node all have the node's IP.
-func checkMemberIPs(g *group.Member, captured []types.PodGroupManifestMember) error {
-	ids, ips := make([]string, len(captured)), make([]netip.Addr, len(captured))
+// checkSharedIPs refuses the restore of a pod group that keeps its TCP
+// connections unless the members that had one IP in captured, the member
+// table that the restore reads from its artifact, are the members that have
+// one IP now, as their admissions tell. Members with one IP are hostNetwork
+// Pods on one node, which have the node's IP.
+//
+// The restore moves each IP of the capture to one IP, and both addresses of
+// every kept connection with it. Members that shared a node have connections
+// to the one IP they had, which cannot move to two, so they must come back on
+// one node. Members that did not share a node must not come back on one: two
+// connections that differed only in their members' IPs would then be one.
+//
+// Every member reads the same admissions and the same table, so every member
+// finds the same pair.
+func checkSharedIPs(g *group.Member, captured []types.PodGroupManifestMember) error {
+	ids, admissions := g.MemberIDs(), g.Admissions()
 	for rank, member := range captured {
-		ids[rank], ips[rank] = member.ID, member.PodIP
-	}
-	if err := distinctIPs(ids, ips, "in the checkpoint"); err != nil {
-		return err
-	}
-	admissions := g.Admissions()
-	ips = make([]netip.Addr, len(admissions))
-	for rank, admission := range admissions {
-		ips[rank] = admission.PodIP
-	}
-	return distinctIPs(g.MemberIDs(), ips, "now")
-}
-
-// distinctIPs refuses members, whose IDs and IPs are ids and ips, by rank,
-// when two of them have one IP. when says of which time the IPs are.
-func distinctIPs(ids []string, ips []netip.Addr, when string) error {
-	ranks := make(map[netip.Addr]int, len(ips))
-	for rank, ip := range ips {
-		if other, shared := ranks[ip]; shared {
-			return fmt.Errorf("members %s and %s both have the IP %s %s, and the restore of a pod group that keeps "+
-				"its TCP connections tells the members apart by their IPs: hostNetwork Pods on one node share the "+
-				"node's IP, so such a group can have only one hostNetwork member on a node", ids[other], ids[rank], ip, when)
+		for other := range rank {
+			was, is := captured[other].PodIP, admissions[other].PodIP
+			switch shared, shares := member.PodIP == was, admissions[rank].PodIP == is; {
+			case shared && !shares:
+				return fmt.Errorf("members %s and %s had one IP at capture, %s, as hostNetwork Pods on one node do, "+
+					"and have the IPs %s and %s now: members that shared a node at capture must restore onto one "+
+					"node, since the restore of a pod group that keeps its TCP connections moves an IP to one IP",
+					ids[other], ids[rank], was, is, admissions[rank].PodIP)
+			case shares && !shared:
+				return fmt.Errorf("members %s and %s both have the IP %s now, as hostNetwork Pods on one node do, "+
+					"and had the IPs %s and %s at capture: only members that shared a node at capture can restore "+
+					"onto one node, since the restore of a pod group that keeps its TCP connections moves each IP "+
+					"to an IP of its own", ids[other], ids[rank], is, was, member.PodIP)
+			}
 		}
-		ranks[ip] = rank
 	}
 	return nil
 }

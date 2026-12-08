@@ -531,44 +531,14 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 	}
 }
 
-// Two members with one IP, as two hostNetwork Pods on one node have, cannot be
-// told apart by a restore that keeps their TCP connections. A member refuses
-// such an attempt before it commits, at capture and at restore, with what the
-// shared IP means, and nothing of its Pod has changed. A group that keeps no
-// connection is not refused for it.
-func TestGroupRefusesTwoMembersWithOneIPBeforeItCommits(t *testing.T) {
-	const explains = ", and the restore of a pod group that keeps its TCP connections tells the members apart by " +
-		"their IPs: hostNetwork Pods on one node share the node's IP, so such a group can have only one " +
-		"hostNetwork member on a node"
-	const sharedNow = "members member-0 and member-1 both have the IP 10.0.0.2 now" + explains
-	for _, tc := range []struct {
-		name             string
-		keepsConnections bool
-		wantStep         Step
-		wantErr          string
-		wantSteps        []string
-		wantCommitted    bool
-		wantReason       string
-	}{
-		{
-			name:             "a capture that keeps its TCP connections",
-			keepsConnections: true,
-			wantStep:         StepAdmitGroup,
-			wantErr:          sharedNow,
-			wantReason:       session.ReasonRefused,
-		},
-		{
-			name:          "a capture that keeps no TCP connection",
-			wantStep:      StepDumpCRIU,
-			wantErr:       "the dump failed",
-			wantSteps:     []string{"record", "dump"},
-			wantCommitted: true,
-			wantReason:    session.ReasonMemberFailed,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+// Two members with one IP are hostNetwork Pods on one node. A capture admits
+// them, whether or not it keeps their TCP connections: it commits and goes on
+// to its dump.
+func TestGroupCaptureAdmitsTwoMembersWithOneIP(t *testing.T) {
+	for _, keepsConnections := range []bool{true, false} {
+		t.Run(fmt.Sprintf("keeps connections %t", keepsConnections), func(t *testing.T) {
 			member, peer := joinMembers(t)
-			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
 			socket := serveCheckpointStaging(t, t.TempDir())
 			steps := make(chan string, 8)
 			stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
@@ -578,7 +548,7 @@ func TestGroupRefusesTwoMembersWithOneIPBeforeItCommits(t *testing.T) {
 			cfg := &types.AgentConfig{
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
-				CRIU:       types.CRIUSettings{TcpEstablished: tc.keepsConnections},
+				CRIU:       types.CRIUSettings{TcpEstablished: keepsConnections},
 			}
 			req := CheckpointRequest{
 				ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.2", Group: member,
@@ -589,17 +559,27 @@ func TestGroupRefusesTwoMembersWithOneIPBeforeItCommits(t *testing.T) {
 			}
 			_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
 
-			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
-			assert.ErrorContains(t, err, tc.wantErr)
-			assert.Equal(t, tc.wantSteps, received(steps), "what the capture did to its source")
+			assert.Equal(t, StepDumpCRIU, StepOf(err), "%v", err)
+			assert.Equal(t, []string{"record", "dump"}, received(steps), "what the capture did to its source")
 			outcome := <-peerEnded
-			assert.Equal(t, tc.wantCommitted, outcome.committed, "whether the peer passed the admitted barrier")
-			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: tc.wantReason})
+			assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
+			require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonMemberFailed})
 		})
 	}
+}
 
-	sharedInCheckpoint := capturedAs("member-0", "member-0", "member-1")
-	sharedInCheckpoint.Members[1].PodIP = sharedInCheckpoint.Members[0].PodIP
+// The restore of a pod group that keeps its TCP connections moves each IP of
+// the capture to one IP of its own. So members that had one IP at capture, as
+// hostNetwork Pods on one node have, must have one IP now, and members that
+// had IPs of their own must have IPs of their own now. A member refuses
+// anything else before the attempt commits: the message names the two members
+// and says what restores, and nothing of its Pod has changed. A group that
+// keeps no connection is not checked: its restore does not use the members'
+// IPs. TestKeptConnectionsOfTwoMembersWithOneIPAreAdmittedAndHeld admits
+// members that share their IP as at capture, on a real cgroup.
+func TestGroupRestoreRefusesMembersThatDoNotShareTheirIPsAsAtCapture(t *testing.T) {
+	sharedAtCapture := capturedAs("member-0", "member-0", "member-1")
+	sharedAtCapture.Members[1].PodIP = sharedAtCapture.Members[0].PodIP
 	for _, tc := range []struct {
 		name            string
 		captured        *types.PodGroupManifest
@@ -612,27 +592,30 @@ func TestGroupRefusesTwoMembersWithOneIPBeforeItCommits(t *testing.T) {
 		wantReason      string
 	}{
 		{
-			name:            "a restore whose members have one IP now",
+			name:            "members with IPs of their own that have one IP now",
 			captured:        capturedAs("member-0", "member-0", "member-1"),
 			targetPodIP:     "10.0.0.2",
 			keptConnections: true,
 			wantStep:        StepAdmitGroup,
-			wantErr:         sharedNow,
-			wantReason:      session.ReasonRefused,
+			wantErr: "members member-0 and member-1 both have the IP 10.0.0.2 now, as hostNetwork Pods on one node " +
+				"do, and had the IPs 10.0.0.1 and 10.0.0.2 at capture: only members that shared a node at capture " +
+				"can restore onto one node",
+			wantReason: session.ReasonRefused,
 		},
 		{
-			name:            "a restore whose members had one IP at capture",
-			captured:        sharedInCheckpoint,
+			name:            "members with one IP that have IPs of their own now",
+			captured:        sharedAtCapture,
 			targetPodIP:     "10.0.0.1",
 			keptConnections: true,
 			wantStep:        StepAdmitGroup,
-			wantErr:         "members member-0 and member-1 both have the IP 10.0.0.1 in the checkpoint" + explains,
-			wantReason:      session.ReasonRefused,
+			wantErr: "members member-0 and member-1 had one IP at capture, 10.0.0.1, as hostNetwork Pods on one node " +
+				"do, and have the IPs 10.0.0.1 and 10.0.0.2 now: members that shared a node at capture must restore " +
+				"onto one node",
+			wantReason: session.ReasonRefused,
 		},
 		{
-			// Both members had one IP, and both have one IP now.
-			name:          "a restore that keeps no TCP connection",
-			captured:      sharedInCheckpoint,
+			name:          "members with one IP that have one IP now, without kept connections",
+			captured:      sharedAtCapture,
 			targetPodIP:   "10.0.0.2",
 			wantStep:      StepMountBundle,
 			wantErr:       "the bundle mount failed",
@@ -678,8 +661,9 @@ func TestGroupRefusesTwoMembersWithOneIPBeforeItCommits(t *testing.T) {
 }
 
 // Every member has the same admissions, and the same member table in its
-// artifact, so every member finds the members that share an IP.
-func TestCheckMemberIPsRefusesTheSameMembersOnEveryMember(t *testing.T) {
+// artifact, so every member finds the same members whose IPs are not shared
+// as at capture, also among more than two.
+func TestCheckSharedIPsRefusesTheSameMembersOnEveryMember(t *testing.T) {
 	member, peer := joinMembers(t)
 	shared := group.Admission{PodIP: netip.MustParseAddr("10.0.0.7")}
 	admitted := make(chan error, 1)
@@ -689,12 +673,9 @@ func TestCheckMemberIPsRefusesTheSameMembersOnEveryMember(t *testing.T) {
 	captured := capturedAs("member-0", "member-0", "member-1").Members
 
 	for _, m := range []*group.Member{member, peer} {
-		assert.ErrorContains(t, checkMemberIPs(m, nil), "members member-0 and member-1 both have the IP 10.0.0.7 now")
-		// The members had distinct IPs at capture.
-		assert.ErrorContains(t, checkMemberIPs(m, captured), "members member-0 and member-1 both have the IP 10.0.0.7 now")
+		assert.ErrorContains(t, checkSharedIPs(m, captured), "members member-0 and member-1 both have the IP 10.0.0.7 now")
 		captured[1].PodIP = captured[0].PodIP
-		assert.ErrorContains(t, checkMemberIPs(m, captured),
-			"members member-0 and member-1 both have the IP 10.0.0.1 in the checkpoint")
+		assert.NoError(t, checkSharedIPs(m, captured), "members that had one IP, and have one now")
 		captured[1].PodIP = netip.MustParseAddr("10.0.0.2")
 	}
 }
@@ -2004,6 +1985,58 @@ func TestGroupRestoreHoldsTheConnectionsOfMembersOnSwappedNodes(t *testing.T) {
 	// The peer has another IP now, so the member leaves it no port.
 	assert.Equal(t, criu.KeepPlan{Connections: []criu.TCPTuple{tcpTuple("10.0.0.1:40000", "10.0.0.2:6001")}}, passedPlan(t, k),
 		"the plan the agent passes nsrestore")
+}
+
+// Two members that had one IP at capture, as hostNetwork Pods on one node
+// have, and have one IP now, both restore into their node's network
+// namespace. The member holds its connection to the peer, whose two addresses
+// are that one IP, with both moved, and not its connection to something else
+// at that IP, whose other end no member's image has. It leaves the peer the
+// ports that the peer's image listens on.
+func TestGroupRestoreHoldsTheConnectionOfTwoMembersWithOneIP(t *testing.T) {
+	member, peer := joinMembers(t)
+	ctx := groupTestContext(t)
+	now := group.Admission{PodIP: netip.MustParseAddr("10.0.0.9"), CaptureID: "capture-1"}
+	admitted := make(chan error, 1)
+	go func() { admitted <- peer.Admit(ctx, now) }()
+	require.NoError(t, member.Admit(ctx, now))
+	require.NoError(t, <-admitted)
+	publishConnections(ctx, peer, criu.MemberSockets{
+		Candidates:  []criu.TCPTuple{tcpTuple("10.0.0.1:6001", "10.0.0.1:40000")},
+		ListenPorts: []uint16{6001, 35000},
+	})
+	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+		types.NewSourcePodManifest("source-id", 456, "node-1", "source-pod", "default", "10.0.0.1", nil),
+		types.OverlayManifest{}, types.HostManifest{})
+	manifest.PodGroup = capturedAs("member-0", "member-0", "member-1")
+	manifest.PodGroup.Members[1].PodIP = manifest.PodGroup.Members[0].PodIP
+	manifest.CRIUDump.CRIU.TcpEstablished = true
+	require.NoError(t, checkSharedIPs(member, manifest.PodGroup.Members))
+	staging := t.TempDir()
+	writeConnectionsImage(t, staging,
+		[2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:40000"), netip.MustParseAddrPort("10.0.0.1:6001")},
+		// To the node's kubelet.
+		[2]netip.AddrPort{netip.MustParseAddrPort("10.0.0.1:40001"), netip.MustParseAddrPort("10.0.0.1:10250")})
+	_, held := stubInstallHold(t, &fakeHold{})
+	snap := &types.RestoreContainerSnapshot{CgroupRoot: "/kubepods.slice/cri-containerd-5256.scope"}
+
+	k, err := keepConnections(ctx, testr.New(t), member, manifest, "10.0.0.9", snap, staging)
+	require.NoError(t, err)
+	defer k.close()
+	// As the restore does once nsrestore has exited, which this test has not
+	// started.
+	defer func() { _ = k.wait(errors.New("nsrestore did not run")) }()
+
+	assert.Equal(t, []criu.TCPConnection{keptConnection("10.0.0.9:40000", "10.0.0.9:6001")}, *held,
+		"the connections the agent holds")
+	cmd := &exec.Cmd{}
+	k.inherit(cmd)
+	assert.Equal(t, []string{"--peer-ips", "10.0.0.1=10.0.0.9", "--peer-sync-fd", "3", "--keep-plan-fd", "4"}, cmd.Args,
+		"what the agent passes nsrestore")
+	assert.Equal(t, criu.KeepPlan{
+		Connections: []criu.TCPTuple{tcpTuple("10.0.0.1:40000", "10.0.0.1:6001")},
+		AvoidPorts:  []uint16{6001, 35000},
+	}, passedPlan(t, k), "the plan the agent passes nsrestore")
 }
 
 // tcpTuple returns the connection from local to remote.

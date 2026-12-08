@@ -129,7 +129,7 @@ gave, such as `Refused` or `MemberFailed`.
 
 - The checkpoint was captured on its own, or by another member of the group
 - The members restore different captures
-- Two members have one IP now, or had one at checkpoint, and the checkpoint kept TCP connections (`both have the IP`). `hostNetwork` Pods on one node share the node's IP, and the restore tells the members apart by their IPs. Schedule the restore Pods so that no two `hostNetwork` members are on one node
+- Two members that had one IP at checkpoint have two now, or two that had IPs of their own have one now, and the checkpoint kept TCP connections (`must restore onto one node`, `can restore onto one node`). `hostNetwork` Pods on one node share the node's IP, and the restore moves each IP of the checkpoint to one IP. Schedule the restore Pods of the `hostNetwork` members that shared a node onto one node, and no other two `hostNetwork` members onto one node
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 
@@ -219,8 +219,10 @@ A connection is kept when another member's checkpoint has its other end. Once
 its checkpoint is on the node, each member tells the others which established
 connections between the members' Pod IPs at checkpoint its checkpoint has, and
 keeps those that another member has from the other end. For a `hostNetwork`
-member the Pod IP is its node's. A connection from any other address comes
-back closed on both ends. One that a `hostNetwork` member opens to a member on
+member the Pod IP is its node's, which two `hostNetwork` members on one node
+share. Their connections are kept as any other member's, and the restore Pods
+of such members must be on one node again. A connection from any other
+address comes back closed on both ends. One that a `hostNetwork` member opens to a member on
 the Pod network is often such a connection, because many networks give a node
 another address to reach Pods from. A connection to anything else at a
 member's IP also comes back closed, since no member's checkpoint has its other
@@ -338,7 +340,7 @@ them.
 **Likely causes:**
 
 - A file, socket or mount the process had open at checkpoint is not present in the placeholder
-- A listening port already taken (`Can't bind inet socket`, `Address already in use`). A `hostNetwork` Pod listens on its node's ports, so every port the workload listened on must be free on the restore Pod's node
+- A listening port already taken (`Can't bind inet socket`, `Address already in use`). A `hostNetwork` Pod listens on its node's ports, so every port the workload listened on must be free on the restore Pod's node, which they are not where another restore of the same checkpoint runs
 - A socket bound to an address that the restore Pod does not have (`Cannot assign requested address`). A restore moves the Pod's IP and no other address, so a socket that a `hostNetwork` Pod bound to another address of its node restores only on that node
 - A kernel or CRIU version that cannot recreate a resource the dump recorded
 - An AppArmor profile CRIU cannot apply
