@@ -16,7 +16,6 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
-	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -109,26 +108,20 @@ func (op *restoreOperation) notifyPostRestore(ctx context.Context) error {
 	if op.postRestore == nil {
 		return nil
 	}
-	target := op.postRestoreTarget()
 	return retryNotify(logr.NewContext(ctx, op.log), op.log, op.postRestorePeriod, op.controller.postRestoreWaitFn,
-		func(ctx context.Context) error {
-			err := op.postRestore.Notify(ctx, target)
-			if err != nil && op.containerReplaced() {
-				return fmt.Errorf("%w; last error: %w", errContainerReplaced, err)
-			}
-			return err
-		})
+		op.notifyAttempt)
 }
 
-// containerReplaced reports whether the cached Pod status shows the
-// destination running a container other than the one this restore ran in.
-func (op *restoreOperation) containerReplaced() bool {
-	pod, err := op.controller.restorePodLister.Pods(op.pod.Namespace).Get(op.pod.Name)
-	if err != nil || pod.UID != op.pod.UID {
-		return false
+// notifyAttempt runs the post-restore action once, for retryNotify. If the
+// action fails and the destination now runs another container, it returns
+// errContainerReplaced, which stops the retries: the next run restores the
+// new container, so there is nothing left to notify.
+func (op *restoreOperation) notifyAttempt(ctx context.Context) error {
+	err := op.postRestore.Notify(ctx, op.postRestoreTarget())
+	if err != nil && op.containerReplaced() {
+		return fmt.Errorf("%w; last error: %w", errContainerReplaced, err)
 	}
-	running := restoreContainerIDFromStatus(pod, op.destination)
-	return running != "" && running != snapshotruntime.StripCRIScheme(op.containerID)
+	return err
 }
 
 func (op *restoreOperation) postRestoreTarget() lifecyclehooks.PostRestoreTarget {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
@@ -16,7 +17,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
+	corev1listers "k8s.io/client-go/listers/core/v1"
 	clientgotesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
@@ -257,6 +260,62 @@ func TestSetRestoreInProgressKeepsTheRecordWhenTheWriteFails(t *testing.T) {
 	assert.True(t, w.restoreHandled(cached))
 	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreStatusUpdateFailedReason))
+}
+
+func TestContainerReplaced(t *testing.T) {
+	tests := []struct {
+		name   string
+		cached func(*corev1.Pod) *corev1.Pod
+		want   bool
+	}{
+		{
+			name:   "runs the restored container",
+			cached: func(pod *corev1.Pod) *corev1.Pod { return pod },
+		},
+		{
+			name: "runs another container",
+			cached: func(pod *corev1.Pod) *corev1.Pod {
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				return pod
+			},
+			want: true,
+		},
+		{
+			name: "runs no container",
+			cached: func(pod *corev1.Pod) *corev1.Pod {
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{}}
+				return pod
+			},
+		},
+		{
+			name: "another Pod has the name",
+			cached: func(pod *corev1.Pod) *corev1.Pod {
+				pod.UID = "other-uid"
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://ctr-new"
+				return pod
+			},
+		},
+		{
+			name:   "gone from the cache",
+			cached: func(*corev1.Pod) *corev1.Pod { return nil },
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			w := makeTestController(t, nil)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			if cached := test.cached(pod.DeepCopy()); cached != nil {
+				require.NoError(t, indexer.Add(cached))
+			}
+			w.restorePodLister = corev1listers.NewPodLister(indexer)
+			op := w.newRestoreOperation(pod, &restorePlan{artifact: &restoreArtifact{}}, "main", testContainerID, time.Now())
+
+			assert.Equal(t, test.want, op.containerReplaced())
+		})
+	}
 }
 
 // endedRestorePod returns a Pod whose restore succeeded with recorded as its
