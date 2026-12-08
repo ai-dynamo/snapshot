@@ -87,6 +87,12 @@ commit-level history for each release is on its
 
 ### Changed
 
+- PageBroker reads S3 restores with Model Streamer 0.18.1 instead of 0.17.0. On
+  a restore, the request to a credential endpoint now uses the CA bundle from
+  `storage.s3.caBundleConfigMapRef`, as the S3 requests do. No action is
+  necessary on upgrade. See
+  [Use workload identity for S3](docs/operations/storage.md#use-workload-identity-for-s3).
+
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
