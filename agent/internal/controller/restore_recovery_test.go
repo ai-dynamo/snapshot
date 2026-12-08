@@ -62,7 +62,7 @@ func TestChooseRecovery(t *testing.T) {
 			failure: changed, left: budget{time: time.Minute}, want: endRestore,
 		},
 	}
-	for code := range nonRetryableCodes {
+	for code := range nonRetryablePageBrokerCodes {
 		cases[code.String()+" in a step error"] = struct {
 			failure *executor.RestoreFailure
 			ctxErr  error
@@ -83,7 +83,7 @@ func TestChooseRecovery(t *testing.T) {
 
 func TestNonRetryableCodesNameTheArtifactOrTheRequest(t *testing.T) {
 	var nonRetryable []string
-	for code := range nonRetryableCodes {
+	for code := range nonRetryablePageBrokerCodes {
 		nonRetryable = append(nonRetryable, code.String())
 	}
 	assert.ElementsMatch(t, []string{
