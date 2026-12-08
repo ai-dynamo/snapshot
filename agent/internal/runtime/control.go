@@ -10,11 +10,38 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
+
+// openContainerControlDir opens the snapshot-control directory of the
+// container that hostPID runs in, through procRoot/<pid>/root, resolving the
+// path inside the container's root (RESOLVE_IN_ROOT).
+func openContainerControlDir(procRoot string, hostPID int) (*os.File, error) {
+	if hostPID <= 0 {
+		return nil, fmt.Errorf("invalid host PID %d", hostPID)
+	}
+	rootPath := filepath.Join(procRoot, strconv.Itoa(hostPID), "root")
+	rootFD, err := unix.Open(rootPath, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
+	}
+	defer unix.Close(rootFD)
+	rel := strings.TrimPrefix(podcontract.SnapshotControlMountPath, "/")
+	fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("open %s in container root %s: %w", podcontract.SnapshotControlMountPath, rootPath, err)
+	}
+	return os.NewFile(uintptr(fd), filepath.Join(rootPath, rel)), nil
+}
 
 // KubeletPodsDir is kubelet's per-Pod directory, seen through the node's root
 // filesystem: the agent runs with hostPID, so /host/proc/1 is the node's init.
@@ -72,7 +99,13 @@ func openPodControlDir(podsDir, podUID, containerName string) (*os.File, error) 
 // WriteFileInDir writes name in dir: write fills a new file under a random
 // name, which is then renamed over name. Readers never see a partial file, and
 // the rename replaces whatever name was, without following it.
-func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) (retErr error) {
+func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) error {
+	return writeFileInDir(dir, name, perm, -1, -1, write)
+}
+
+// writeFileInDir is WriteFileInDir, and gives the file to uid and gid before
+// it gets its name. -1 keeps the agent's own.
+func writeFileInDir(dir *os.File, name string, perm os.FileMode, uid, gid int, write func(io.Writer) error) (retErr error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
 		return fmt.Errorf("invalid file name %q", name)
 	}
@@ -105,6 +138,12 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 		_ = f.Close()
 		return err
 	}
+	if uid >= 0 || gid >= 0 {
+		if err := f.Chown(uid, gid); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
 	if err := f.Close(); err != nil {
 		return err
 	}
@@ -112,4 +151,35 @@ func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.W
 		return fmt.Errorf("rename %s to %s in %s: %w", tmp, name, dir.Name(), err)
 	}
 	return nil
+}
+
+// WriteRefreshEnvironment writes podcontract.RefreshEnvironmentFile into the
+// snapshot-control volume of the container that hostPID runs in. It holds
+// process's environment, and only process's user can read it: the environment
+// can hold Secret values. process is the container's process in its runtime
+// spec. The container must run in the node's user namespace, where the spec's
+// user is the node's: the restore's inspect gate refuses any other.
+func WriteRefreshEnvironment(hostPID int, process *specs.Process) error {
+	return writeRefreshEnvironment(HostProcPath, hostPID, process)
+}
+
+func writeRefreshEnvironment(procRoot string, hostPID int, process *specs.Process) error {
+	if process == nil {
+		return errors.New("the container's runtime spec has no process")
+	}
+	dir, err := openContainerControlDir(procRoot, hostPID)
+	if err != nil {
+		return fmt.Errorf("%s: %w", podcontract.RefreshEnvironmentFile, err)
+	}
+	defer dir.Close()
+	// The format of /proc/<pid>/environ.
+	var environ []byte
+	for _, entry := range process.Env {
+		environ = append(append(environ, entry...), 0)
+	}
+	return writeFileInDir(dir, podcontract.RefreshEnvironmentFile, 0o600,
+		int(process.User.UID), int(process.User.GID), func(w io.Writer) error {
+			_, err := w.Write(environ)
+			return err
+		})
 }
