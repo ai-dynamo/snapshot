@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/go-logr/logr"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
@@ -56,6 +57,25 @@ func refuseUnlabeledRestore(manifest *types.CheckpointManifest, lsmProfile strin
 		Check:  compat.CheckLSMLabels,
 		Source: "no recorded process labels",
 		Target: lsmProfile,
+	}})
+}
+
+// refuseUserNamespaceRestore is the inspect gate's user namespace rule. It
+// reads only the runtime spec, which lists a user namespace, or ID mappings,
+// for a container that is not in the node's. The compatibility bypass does not
+// waive it.
+func refuseUserNamespaceRestore(spec *specs.Spec) error {
+	if spec == nil || spec.Linux == nil {
+		return nil
+	}
+	isUser := func(ns specs.LinuxNamespace) bool { return ns.Type == specs.UserNamespace }
+	if len(spec.Linux.UIDMappings) == 0 && !slices.ContainsFunc(spec.Linux.Namespaces, isUser) {
+		return nil
+	}
+	return compat.NewIncompatibleError(compat.GateInspect, []compat.Mismatch{{
+		Check:  compat.CheckUserNamespace,
+		Source: "any user namespace",
+		Target: "own user namespace",
 	}})
 }
 
