@@ -189,7 +189,8 @@ type checkpointPhaseTimings struct {
 	// barriers, mostly waiting for the other members.
 	GroupDuration time.Duration
 	// HoldInstallDuration is the time it took to install the hold on the
-	// source container's traffic, for a capture that holds it.
+	// source container's traffic, for a capture that holds it, and to freeze
+	// the source of a pod group member before that.
 	HoldInstallDuration time.Duration
 }
 
@@ -628,7 +629,8 @@ var captureCheckpointFunc = captureCheckpoint
 
 // captureCheckpoint checkpoints the GPU state and dumps the source. For a dump
 // that skips CRIU's network lock, it drops the source container's traffic
-// itself, from before the dump: see holdsSourceTraffic.
+// itself, from before the dump: see holdsSourceTraffic. It freezes the source
+// of a pod group member before that: see freezeSource.
 func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, retriesRemaining int, worthRepeating func(error) (bool, string), onRepeat func(int, error), g *group.Member) (*checkpointPhaseTimings, error) {
 	timings := &checkpointPhaseTimings{}
 
@@ -640,8 +642,8 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	timings.CUDACheckpointDuration = gpuDuration
 
 	if g != nil {
-		// No member's network freezes while another member still has a step
-		// that needs it.
+		// No member freezes, or loses its network, while another member still
+		// has a step that needs it.
 		barrierStart := time.Now()
 		if err := g.Barrier(ctx, group.NetFreeze); err != nil {
 			return nil, failStep(StepGroupBarrier, err)
@@ -655,18 +657,26 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 	holdsTraffic := criuOpts.GetNetworkLock() == criurpc.CriuNetworkLockMethod_SKIP
 	if holdsTraffic && g != nil {
 		holdStart := time.Now()
+		// The member's source runs no code from here on, so none of it sees
+		// the hold. It stays frozen across every dump and the waits between
+		// them: CRIU freezes a cgroup that it found frozen again after a dump
+		// that failed.
+		if err := freezeSource(ctx, log, state.HostCgroupPath); err != nil {
+			return nil, failStep(StepFreezeSource, err)
+		}
 		hold, err := holdSource(log, state.HostCgroupPath)
 		if err != nil {
 			return nil, failStep(StepHoldSourceTraffic, err)
 		}
 		// The dump ends the source, and the agent terminates a member whose
-		// capture failed after it started. Until then the hold stays, so a
-		// member that a failed dump resumed does not send to a peer that has
-		// dumped, whose node would answer with a reset. That makes a failed
-		// dump safe to repeat: the member is held from here until its source
-		// is gone, across every dump and the waits between them, and passes
-		// each barrier once. The kernel's timers run on under the hold, as
-		// under CRIU's lock, so a connection that is held for longer than its
+		// capture failed after it started. Until then the hold stays, so what
+		// the kernel still sends for a member's sockets after a dump that
+		// failed does not reach a peer that has dumped, whose node would
+		// answer with a reset. That makes a failed dump safe to repeat: the
+		// member is frozen and held from here until its source is gone,
+		// across every dump and the waits between them, and passes each
+		// barrier once. The kernel's timers run on under the hold, as under
+		// CRIU's lock, so a connection that is held for longer than its
 		// retransmissions allow still ends on this side.
 		defer hold.release(true)
 		// The member's sockets are without keepalive from here on, in every

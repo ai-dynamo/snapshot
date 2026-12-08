@@ -44,6 +44,9 @@ func admitCapture(ctx context.Context, g *group.Member, podIP, podUID, container
 	if err := checkSourceHold(state.HostCgroupPath); err != nil {
 		return group.FabricPeers{}, err
 	}
+	if err := checkSourceFreeze(state.HostCgroupPath); err != nil {
+		return group.FabricPeers{}, err
+	}
 	ip, err := netip.ParseAddr(podIP)
 	if err != nil {
 		return group.FabricPeers{}, fmt.Errorf("the Pod's IP: %w", err)

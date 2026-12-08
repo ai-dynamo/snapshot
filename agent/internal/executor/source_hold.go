@@ -4,6 +4,7 @@
 package executor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/cgrouphold"
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/tcphold"
 )
 
@@ -22,12 +24,19 @@ import (
 // looks at the source's cgroup.
 const sourceEndPollInterval = 50 * time.Millisecond
 
+// sourceFreezeTimeout is how long the kernel has to freeze every task of a
+// pod group member's source. It is the time CRIU gives the freeze that starts
+// a dump.
+const sourceFreezeTimeout = 10 * time.Second
+
 // Seams: a hold attaches programs to a container's cgroup, which takes the
-// agent's capabilities, as changing the sockets of its processes does, and a
-// source ends when CRIU or the agent ends it.
+// agent's capabilities, as freezing the cgroup and changing the sockets of its
+// processes do, and a source ends when CRIU or the agent ends it.
 var (
-	checkSourceHoldFunc = cgrouphold.Check
-	holdSourceFunc      = func(cgroupPath string) (connectionHold, error) {
+	checkSourceFreezeFunc = snapshotruntime.CheckCgroupFreeze
+	freezeSourceFunc      = snapshotruntime.FreezeCgroup
+	checkSourceHoldFunc   = cgrouphold.Check
+	holdSourceFunc        = func(cgroupPath string) (connectionHold, error) {
 		installed, err := cgrouphold.InstallAll(cgroupPath)
 		if err != nil {
 			return nil, err
@@ -60,8 +69,9 @@ type suspendedKeepalive interface {
 // namespace, and that lock goes away with the Pod.
 //
 // A member's hold stays whatever its dump does, so a member repeats a failed
-// dump without a packet leaving it in between. The hold of a Pod captured on
-// its own is in place for each dump: see dumpHeld.
+// dump without a packet leaving it in between. Its source is frozen before the
+// hold is installed: see freezeSource. The hold of a Pod captured on its own
+// is in place for each dump, and CRIU alone freezes that Pod: see dumpHeld.
 func holdsSourceTraffic(req CheckpointRequest, tcpEstablished bool) bool {
 	return req.Group != nil || (req.HostNetwork && tcpEstablished)
 }
@@ -75,6 +85,38 @@ func checkSourceHold(cgroupPath string) error {
 			"the container's traffic on it during the dump: check that the node uses cgroup v2")
 	}
 	return checkSourceHoldFunc(cgroupPath)
+}
+
+// checkSourceFreeze refuses the capture of a pod group member whose source
+// container's cgroup, at cgroupPath, the agent could not freeze, before the
+// capture touches the source.
+func checkSourceFreeze(cgroupPath string) error {
+	return checkSourceFreezeFunc(cgroupPath)
+}
+
+// freezeSource freezes the source container of a pod group member, whose
+// cgroup is at cgroupPath, before the member's traffic is held. The source
+// then runs no code until its dump has ended it: not while the member waits
+// for the group's other members to hold their traffic, and not between a dump
+// that failed and its repeat. So no code of the workload sees its network
+// silent and acts on that, and nothing opens a socket once the keepalive of
+// the member's sockets is off. CRIU takes the cgroup over frozen for each
+// dump, and freezes it again when the dump fails: see
+// snapshotruntime.FreezeCgroup.
+//
+// A freeze that fails leaves the source running. A capture that fails after
+// the freeze leaves it frozen: the agent terminates a member whose capture
+// failed after it started, and SIGKILL ends a frozen task.
+//
+// Only a member is frozen here. A Pod captured on its own lives on after a
+// dump that failed, so it is frozen by CRIU alone, which thaws it.
+func freezeSource(ctx context.Context, log logr.Logger, cgroupPath string) error {
+	start := time.Now()
+	if err := freezeSourceFunc(ctx, cgroupPath, sourceFreezeTimeout); err != nil {
+		return err
+	}
+	log.Info("Froze the source container", "cgroup", cgroupPath, "took", time.Since(start).String())
+	return nil
 }
 
 // sourceHold drops every packet of a source container, in both directions, in
@@ -112,9 +154,11 @@ func holdSource(log logr.Logger, cgroupPath string) (*sourceHold, error) {
 
 // suspendKeepalive turns SO_KEEPALIVE off on the source's connected TCP
 // sockets that have it on. It runs right after the hold is installed, before
-// a probe that the hold drops can count against a connection, and before CRIU
-// freezes the source. A member whose dump is repeated stays without keepalive
-// for as long as it is held.
+// a probe that the hold drops can count against a connection. A member is
+// frozen by then, so it has no socket that this misses. A Pod captured on its
+// own still runs until CRIU freezes it, and a socket that it connects in
+// between keeps its keepalive. A member whose dump is repeated stays without
+// keepalive for as long as it is held.
 //
 // The kernel's other TCP timers run on under the hold: a connection with
 // unsent data still ends when its retransmissions, or its TCP_USER_TIMEOUT,

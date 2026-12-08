@@ -200,6 +200,7 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 - The agent cannot hold the source container's traffic on its cgroup (`can hold connections`): the node does not use cgroup v2, or the agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities
+- The agent cannot freeze the source container's cgroup (`cannot be frozen`): the node does not use cgroup v2, or its kernel is older than 5.2
 
 ### recording that the member started
 
@@ -255,12 +256,12 @@ it.
 ### waiting for the pod group's other members
 
 Once its GPU state is checkpointed, a member of a pod group waits at the
-`net-freeze` barrier until every other member arrives, so no member's network
-freezes while another member still needs it. Each member then holds its source
-container's traffic and waits at the `net-held` barrier until every other
-member holds its own, so no member's dump takes its sockets away while another
-member can still send to them. The step fails when the attempt ends first. The
-source has stopped by then.
+`net-freeze` barrier until every other member arrives, so no member freezes, or
+loses its network, while another member still needs it. Each member then
+freezes its source container, holds the container's traffic and waits at the
+`net-held` barrier until every other member holds its own, so no member's dump
+takes its sockets away while another member can still send to them. The step
+fails when the attempt ends first. The source has stopped by then.
 
 **Likely causes:**
 
@@ -270,6 +271,30 @@ source has stopped by then.
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
+### freezing the source container
+
+Before it holds the traffic of a pod group member's source container, the
+agent freezes the container's cgroup, and waits up to 10 seconds for the kernel
+to report every task frozen. The source then runs no code until its dump has
+ended it, also while the member waits for the group's other members and while
+the agent repeats a failed dump. A freeze that does not complete is undone,
+and the member fails. The agent checks that it can freeze the cgroup when it
+admits the member, before the attempt commits, and a member that fails that
+check is refused under [admitting the pod group](#admitting-the-pod-group).
+The agent does not freeze a Pod captured on its own: CRIU freezes it for each
+dump.
+
+**Likely causes:**
+
+- A task of the container is in an uninterruptible sleep, for example in I/O on
+  a network file system that does not answer
+- The source container ended before the freeze
+- The node does not use cgroup v2, or its kernel is older than 5.2
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'freez'
 ```
 
 ### holding the source container's traffic
@@ -287,9 +312,9 @@ no connection ends for a keepalive probe that got no answer. The checkpoint
 records the sockets with the keepalive they had. The agent removes
 the programs once the container's processes are gone, or right after a failed
 dump of a Pod captured on its own, which CRIU has resumed, and whose sockets
-get their keepalive back first. A pod group member stays held after a failed
-dump, also while the agent repeats the dump within the checkpoint's retry
-limit.
+get their keepalive back first. A pod group member stays frozen and held after
+a failed dump, also while the agent repeats the dump within the checkpoint's
+retry limit.
 
 **Likely causes:**
 

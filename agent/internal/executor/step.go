@@ -43,6 +43,7 @@ const (
 	StepStageCUDAJobFile      Step = "staging CUDA job file"
 	StepConfigureCheckpoint   Step = "configuring CRIU dump and writing checkpoint manifest"
 	StepCheckpointGPU         Step = "checkpointing GPU state"
+	StepFreezeSource          Step = "freezing the source container"
 	StepHoldSourceTraffic     Step = "holding the source container's traffic"
 	StepDumpCRIU              Step = "dumping with CRIU"
 	StepCaptureOverlay        Step = "capturing rootfs diff"

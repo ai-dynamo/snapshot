@@ -37,7 +37,11 @@ var sourceHoldStubbed bool
 // sourceHoldStub is what a test gave the capture in place of the hold on its
 // source's traffic.
 type sourceHoldStub struct {
-	hold *fakeHold
+	// steps gets "freeze" when the capture freezes the source, unless it is
+	// nil, and freezeErr fails that freeze.
+	steps     chan<- string
+	freezeErr error
+	hold      *fakeHold
 	// keepalive is the keepalive of the source's sockets.
 	keepalive *fakeKeepalive
 	// sourceEnds lets the source end, once, when closed.
@@ -75,23 +79,39 @@ func (k *fakeKeepalive) Resume() (int, error) {
 	return 1, nil
 }
 
-// stubSourceHold replaces the hold on a source's traffic until the test ends:
-// the check passes, the install records "hold" on steps, unless it is nil, and
-// the source ends only once the test closes sourceEnds. The lift records
-// "lift". The keepalive of the source's sockets is the stub's fakeKeepalive,
-// which records on steps too.
+// stubSourceHold replaces the hold on a source's traffic, and the freeze of a
+// pod group member's source, until the test ends: the checks pass, the freeze
+// records "freeze" and the install "hold" on steps, unless it is nil, and the
+// source ends only once the test closes sourceEnds. The lift records "lift".
+// The keepalive of the source's sockets is the stub's fakeKeepalive, which
+// records on steps too.
 func stubSourceHold(t *testing.T, steps chan<- string) *sourceHoldStub {
 	t.Helper()
 	originalCheck, originalHold, originalEnded := checkSourceHoldFunc, holdSourceFunc, sourceEndedFunc
 	originalSuspend, originalTurnOn := suspendKeepaliveFunc, turnKeepaliveOnFunc
+	originalCheckFreeze, originalFreeze := checkSourceFreezeFunc, freezeSourceFunc
 	sourceHoldStubbed = true
 	t.Cleanup(func() {
 		checkSourceHoldFunc, holdSourceFunc, sourceEndedFunc = originalCheck, originalHold, originalEnded
 		suspendKeepaliveFunc, turnKeepaliveOnFunc = originalSuspend, originalTurnOn
+		checkSourceFreezeFunc, freezeSourceFunc = originalCheckFreeze, originalFreeze
 		sourceHoldStubbed = false
 	})
 	stub := &sourceHoldStub{
+		steps:     steps,
 		keepalive: &fakeKeepalive{steps: steps}, sourceEnds: make(chan struct{}), lifted: make(chan struct{}),
+	}
+	checkSourceFreezeFunc = func(cgroupPath string) error {
+		assert.Equal(t, testSourceCgroup, cgroupPath, "the cgroup the capture checks for its freeze")
+		return nil
+	}
+	freezeSourceFunc = func(_ context.Context, cgroupPath string, timeout time.Duration) error {
+		assert.Equal(t, testSourceCgroup, cgroupPath, "the cgroup the capture freezes")
+		assert.Equal(t, sourceFreezeTimeout, timeout, "the time the freeze has")
+		if stub.steps != nil {
+			stub.steps <- "freeze"
+		}
+		return stub.freezeErr
 	}
 	suspendKeepaliveFunc = func(cgroupPath string) (suspendedKeepalive, error) {
 		assert.Equal(t, testSourceCgroup, cgroupPath, "the cgroup whose sockets lose their keepalive")
@@ -167,12 +187,12 @@ func stubDump(t *testing.T, steps chan<- string, err error) *criurpc.CriuNetwork
 	return lock
 }
 
-// A member of a pod group holds its traffic once every member has arrived at
-// net-freeze, turns the keepalive of its sockets off, and dumps only once
-// every member holds. The hold then stays until the member's source has ended,
-// whether the dump succeeded or failed. A dump that succeeded gets the
-// keepalive back in its images. The sockets of a member whose capture failed
-// do not get it back: the agent terminates that member.
+// A member of a pod group freezes its source once every member has arrived at
+// net-freeze, holds its traffic, turns the keepalive of its sockets off, and
+// dumps only once every member holds. The hold then stays until the member's
+// source has ended, whether the dump succeeded or failed. A dump that
+// succeeded gets the keepalive back in its images. The sockets of a member
+// whose capture failed do not get it back: the agent terminates that member.
 func TestGroupCheckpointHoldsItsTrafficUntilItsSourceEnds(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -184,18 +204,18 @@ func TestGroupCheckpointHoldsItsTrafficUntilItsSourceEnds(t *testing.T) {
 	}{
 		{
 			name:      "the dump succeeds",
-			wantSteps: []string{"record", "hold", "keepalive off", "the peer arrives at net-held", "dump", "fix images"},
+			wantSteps: []string{"record", "freeze", "hold", "keepalive off", "the peer arrives at net-held", "dump", "fix images"},
 		},
 		{
 			name:      "the dump fails",
 			dumpErr:   failStep(StepDumpCRIU, errors.New("the dump failed")),
-			wantSteps: []string{"record", "hold", "keepalive off", "the peer arrives at net-held", "dump"},
+			wantSteps: []string{"record", "freeze", "hold", "keepalive off", "the peer arrives at net-held", "dump"},
 			wantStep:  StepDumpCRIU,
 		},
 		{
 			name:      "the peer fails instead of holding its traffic",
 			peerFails: true,
-			wantSteps: []string{"record", "hold", "keepalive off", "the peer fails"},
+			wantSteps: []string{"record", "freeze", "hold", "keepalive off", "the peer fails"},
 			wantStep:  StepGroupBarrier,
 		},
 	} {
@@ -209,7 +229,7 @@ func TestGroupCheckpointHoldsItsTrafficUntilItsSourceEnds(t *testing.T) {
 			held := make(chan struct{})
 			stub := stubSourceHold(t, nil)
 			// Not the lift, which comes after the steps are read.
-			stub.keepalive.steps = steps
+			stub.steps, stub.keepalive.steps = steps, steps
 			install, suspend := holdSourceFunc, suspendKeepaliveFunc
 			holdSourceFunc = func(cgroupPath string) (connectionHold, error) {
 				steps <- "hold"
@@ -265,8 +285,8 @@ func TestGroupCheckpointHoldsItsTrafficUntilItsSourceEnds(t *testing.T) {
 
 // A session reports the release of net-held, as of any barrier, even to a
 // capture whose context has ended since. A member whose capture ended as
-// net-held released holds its traffic by then, and stops before its first
-// dump. The hold stays until the source has ended.
+// net-held released is frozen and holds its traffic by then, and stops before
+// its first dump. The hold stays until the source has ended.
 func TestGroupCheckpointThatEndsAsNetHeldReleasesNeverDumps(t *testing.T) {
 	ctx, endCapture := context.WithCancel(groupTestContext(t))
 	defer endCapture()
@@ -278,7 +298,7 @@ func TestGroupCheckpointThatEndsAsNetHeldReleasesNeverDumps(t *testing.T) {
 	steps := make(chan string, 8)
 	stub := stubSourceHold(t, nil)
 	// Not the lift, which comes after the steps are read.
-	stub.keepalive.steps = steps
+	stub.steps, stub.keepalive.steps = steps, steps
 	install := holdSourceFunc
 	holdSourceFunc = func(cgroupPath string) (connectionHold, error) {
 		steps <- "hold"
@@ -296,9 +316,58 @@ func TestGroupCheckpointThatEndsAsNetHeldReleasesNeverDumps(t *testing.T) {
 	assert.Equal(t, StepGroupBarrier, StepOf(err), "%v", err)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
-	assert.Equal(t, []string{"hold", "keepalive off"}, received(steps))
+	assert.Equal(t, []string{"freeze", "hold", "keepalive off"}, received(steps))
 	stub.assertHeldUntilTheSourceEnds(t)
 	assert.Equal(t, 1, stub.hold.lifts)
+}
+
+// A member whose source cannot be frozen fails before anything holds its
+// traffic, and never dumps. The failed freeze has left the source running.
+func TestGroupCheckpointFailsWhenItCannotFreezeItsSource(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	steps := make(chan string, 8)
+	stub := stubSourceHold(t, steps)
+	stub.freezeErr = errors.New("freeze the cgroup: the kernel did not freeze every task within 10s")
+	stubDump(t, steps, nil)
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+
+	assert.Equal(t, StepFreezeSource, StepOf(err), "%v", err)
+	require.ErrorContains(t, err, "the kernel did not freeze every task")
+	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
+	assert.Equal(t, []string{"freeze"}, received(steps))
+}
+
+// A member whose source's cgroup cannot be frozen is refused before the
+// attempt commits.
+func TestGroupCheckpointRefusesASourceItCannotFreeze(t *testing.T) {
+	member, peer := joinMembers(t)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	socket := serveCheckpointStaging(t, t.TempDir())
+	stubSourceHold(t, nil)
+	checkSourceFreezeFunc = func(string) error { return errors.New("the cgroup cannot be frozen: no cgroup.freeze") }
+	stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
+		t.Error("the capture went on past its admission")
+		return nil, errors.New("stop")
+	})
+	cfg := &types.AgentConfig{
+		Storage:    types.StorageSpec{BasePath: t.TempDir()},
+		PageBroker: types.PageBrokerSpec{ControlSocketPath: socket},
+	}
+	req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", PodIP: "10.0.0.1", Group: member}
+	_, err := checkpoint(groupTestContext(t), nil, testr.New(t), req, cfg, inspectNothing(t))
+
+	assert.Equal(t, StepAdmitGroup, StepOf(err), "%v", err)
+	require.ErrorContains(t, err, "the cgroup cannot be frozen")
+	outcome := <-peerEnded
+	assert.False(t, outcome.committed, "whether the peer passed the admitted barrier")
+	require.ErrorIs(t, outcome.err, &session.AbortError{Reason: session.ReasonRefused})
 }
 
 // A member whose source's cgroup cannot hold its traffic is refused before
@@ -352,7 +421,10 @@ func TestGroupCheckpointRefusesASourceWhoseTrafficItCannotHold(t *testing.T) {
 // only when CRIU would lock with rules in the node's firewall. Its sockets are
 // without keepalive while it is held: a dump that succeeded gets the
 // keepalive back in its images, and a source that a failed dump resumed gets
-// it back in its sockets, before the hold is lifted.
+// it back in its sockets, before the hold is lifted. The agent never freezes
+// it: CRIU does, for each dump. A Pod on the Pod network gets none of this: the
+// agent leaves its traffic and its keepalive alone, and CRIU locks its
+// network.
 func TestCheckpointHoldsTheTrafficOfAHostNetworkPodThatKeepsItsConnections(t *testing.T) {
 	for _, tc := range []struct {
 		name                        string
@@ -503,7 +575,7 @@ func TestCheckpointFailsWhenItCannotChangeItsSourcesKeepalive(t *testing.T) {
 			name:                       "a pod group member whose keepalive cannot be turned off",
 			group:                      true,
 			suspendErr:                 errors.New("copy fd 7 of 1234: operation not permitted"),
-			wantSteps:                  []string{"hold", "keepalive off", "lift"},
+			wantSteps:                  []string{"freeze", "hold", "keepalive off", "lift"},
 			wantStep:                   StepHoldSourceTraffic,
 			wantErr:                    "turn keepalive off on the source container's TCP sockets: copy fd 7 of 1234: operation not permitted",
 			wantHeldUntilTheSourceEnds: true,
@@ -512,7 +584,7 @@ func TestCheckpointFailsWhenItCannotChangeItsSourcesKeepalive(t *testing.T) {
 			name:                       "a pod group member whose images cannot be rewritten",
 			group:                      true,
 			fixErr:                     errors.New("failed to replace files.img"),
-			wantSteps:                  []string{"hold", "keepalive off", "dump", "fix images", "lift"},
+			wantSteps:                  []string{"freeze", "hold", "keepalive off", "dump", "fix images", "lift"},
 			wantErr:                    "turn keepalive back on in the checkpoint's images: failed to replace files.img",
 			wantHeldUntilTheSourceEnds: true,
 		},
