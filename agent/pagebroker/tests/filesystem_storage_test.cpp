@@ -20,7 +20,6 @@
 #include "tests/temporary_directory.hpp"
 #include "transfer/engine/transfer_engine.hpp"
 #include "transfer/filesystem/filesystem_storage.hpp"
-#include "transfer/filesystem/origin_publication.hpp"
 
 namespace snapshot::pagebroker {
 namespace fs = std::filesystem;

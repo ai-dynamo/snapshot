@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "filesystem_storage.hpp"
-#include "transfer/filesystem/origin_publication.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>
