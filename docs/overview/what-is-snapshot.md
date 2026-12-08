@@ -105,8 +105,9 @@ pod, and the cluster that runs it. A serving platform, a controller, or a GitOps
 pipeline, such as NVIDIA Dynamo, chooses which pods to checkpoint and when to
 restore them. It asks Snapshot through Kubernetes resources. Snapshot then does
 the checkpoint and restore on the GPU nodes, and keeps the snapshots in the
-snapshot store. Your inference workload, for example vLLM, SGLang, or
-TensorRT-LLM, is the pod that Snapshot checkpoints and restores.
+snapshot store. Your inference workload, for example vLLM, SGLang,
+TensorRT-LLM, or Triton Inference Server, is the pod that Snapshot checkpoints
+and restores.
 
 ```mermaid
 flowchart TB
@@ -118,7 +119,7 @@ flowchart TB
     op["Operator"] --> agent["Node agent"] --> proxy["Restore proxy"]
   end
   subgraph cluster["Kubernetes cluster with NVIDIA GPU nodes"]
-    workload["Inference workload pod<br/>vLLM, SGLang, TensorRT-LLM"]
+    workload["Inference workload pod<br/>vLLM, SGLang, TensorRT-LLM, Triton"]
     store[("Snapshot store")]
   end
   caller -->|"PodSnapshot, SnapshotJob,<br/>restore-from annotation"| op
