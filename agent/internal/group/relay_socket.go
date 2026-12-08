@@ -388,7 +388,12 @@ func waitOf(ms uint64) time.Duration {
 // clean end of the stream before a frame is io.EOF.
 func readRelayHeader(r io.Reader) (int64, error) {
 	var header [4]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+	if n, err := io.ReadFull(r, header[:]); err != nil {
+		// A Unix peer that closes with unread answers resets the stream.
+		// Between requests, that is the same departure as a clean EOF.
+		if n == 0 && errors.Is(err, unix.ECONNRESET) {
+			return 0, io.EOF
+		}
 		return 0, err
 	}
 	size := binary.LittleEndian.Uint32(header[:])

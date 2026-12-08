@@ -382,6 +382,35 @@ func TestRelayThatGoesAwayLeavesTheSession(t *testing.T) {
 	assert.NoError(t, members[0].session.Err(), "the session outlives its relay")
 }
 
+func TestRelayCloseWithUnreadAnswerIsCleanOnlyBetweenRequests(t *testing.T) {
+	m := joinAll(t, 1)[0]
+	reply, err := encodeRelayFrame(&relayAnswer{ID: 1, OK: true})
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name    string
+		partial []byte
+	}{
+		{"between requests", nil},
+		{"during a header", []byte{2, 0}},
+		{"during a body", []byte{2, 0, 0, 0, 0x81}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent, peer := relaySocketPair(t)
+			_, err := agent.Write(reply)
+			require.NoError(t, err)
+			_, err = peer.Write(tc.partial)
+			require.NoError(t, err)
+			require.NoError(t, peer.Close())
+			err = serveRelay(t.Context(), agent, m)
+			if len(tc.partial) == 0 {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, unix.ECONNRESET)
+			}
+		})
+	}
+}
+
 func TestRelayCloseWithNoRoomForAnotherRequest(t *testing.T) {
 	meta := session.Meta{
 		Deadline: time.Now().Add(time.Hour),
