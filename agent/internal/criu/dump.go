@@ -15,6 +15,7 @@ import (
 	"time"
 
 	criulib "github.com/checkpoint-restore/go-criu/v8"
+	"github.com/checkpoint-restore/go-criu/v8/crit/images/pstree"
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"golang.org/x/sys/unix"
@@ -196,6 +197,32 @@ func BuildDumpOptions(
 	}
 
 	return criuOpts, nil
+}
+
+// CheckDumpedPIDs verifies that each required PID is a process in the dump's
+// PID namespace. CRIU also records thread IDs, which do not identify processes.
+func CheckDumpedPIDs(checkpointDir string, required []int) error {
+	tree, err := decodeImage(checkpointDir, pstreeImageFilename, &pstree.PstreeEntry{})
+	if err != nil {
+		return err
+	}
+	if tree.Magic != "PSTREE" {
+		return fmt.Errorf("unexpected %s image type %q", pstreeImageFilename, tree.Magic)
+	}
+	processes := make(map[int]struct{}, len(tree.Entries))
+	for _, entry := range tree.Entries {
+		task, ok := entry.Message.(*pstree.PstreeEntry)
+		if !ok {
+			return fmt.Errorf("unexpected %s entry type %T", pstreeImageFilename, entry.Message)
+		}
+		processes[int(task.GetPid())] = struct{}{}
+	}
+	for _, pid := range required {
+		if _, ok := processes[pid]; !ok {
+			return fmt.Errorf("process %d is missing from %s", pid, pstreeImageFilename)
+		}
+	}
+	return nil
 }
 
 // ExecuteDump opens the image directory FD, runs the CRIU dump, and cleans up.

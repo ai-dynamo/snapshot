@@ -23,6 +23,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -116,8 +117,8 @@ func SuspendedSourceFailure(err error, suspended SuspendedSource) error {
 	return &sourceNeedsRecoveryError{cause: err, suspended: suspended}
 }
 
-// SuspendedSourceOf returns what a failed capture left behind, and whether the failure left
-// the source needing recovery at all.
+// SuspendedSourceOf reports whether a failed standalone capture needs source
+// recovery and returns the information its caller needs to perform it.
 func SuspendedSourceOf(err error) (SuspendedSource, bool) {
 	var recoverable *sourceNeedsRecoveryError
 	if !errors.As(err, &recoverable) {
@@ -135,6 +136,7 @@ type CheckpointRequest struct {
 	NodeName      string
 	PodName       string
 	PodNamespace  string
+	PodUID        string
 	PodIP         string
 	Clientset     kubernetes.Interface
 
@@ -142,7 +144,8 @@ type CheckpointRequest struct {
 	StoreID string
 
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
-	// the dump while the workload is still suspended and still dumpable.
+	// the dump while the workload is still suspended and still dumpable. A member of a pod
+	// group never repeats its dump, whatever the budget: see captureCheckpoint.
 	DumpRetriesRemaining int
 
 	// DumpWorthRepeating reports whether repeating could reach a different outcome,
@@ -160,6 +163,20 @@ type CheckpointRequest struct {
 	// CuInterposeRequested is the workload's explicit opt-in. Capture then fails unless
 	// every CUDA process loaded the shim. Without it, a loaded shim is still captured.
 	CuInterposeRequested bool
+
+	// Group, for a member of a pod group, runs the capture as the member's part
+	// in the group's capture. Nil for a Pod captured on its own. The caller joins
+	// the group and leaves it once the capture has succeeded. A failed capture
+	// fails the attempt for every member. If the member started, the caller
+	// cleans up the source using the container ID recorded at start.
+	Group *group.Member
+
+	// RecordMemberStarted, for a member of a pod group, is called once the
+	// attempt has committed, right after the admitted barrier and before the
+	// member's first irreversible step, so the caller can record that the
+	// member started. An error fails the attempt: the barrier has passed, so
+	// with session.ReasonMemberFailed. Nil records nothing.
+	RecordMemberStarted func(context.Context) error
 }
 
 type checkpointPhaseTimings struct {
@@ -168,6 +185,9 @@ type checkpointPhaseTimings struct {
 	OverlayCaptureDuration time.Duration
 	// DumpRetries counts repeats of the dump against the same suspended tree.
 	DumpRetries int
+	// GroupDuration is the time a pod group member spent at the group's
+	// barriers, mostly waiting for the other members.
+	GroupDuration time.Duration
 }
 
 // Checkpoint captures a container through PageBroker and commits its artifact.
@@ -182,6 +202,41 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	ctx = logr.NewContext(ctx, log)
 	checkpointStart := time.Now()
 	log.Info("=== Starting checkpoint operation ===")
+
+	transactionID := uuid.NewString()
+	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
+	committed := false
+	preparationAttempted := false
+	dumpComplete := false
+	var gpu *pagebroker.CustomStorageExecution
+	defer func() {
+		if gpu != nil {
+			defer gpu.Close()
+		}
+		if !preparationAttempted || committed {
+			return
+		}
+		// gpu.Abort is also that execution's teardown, so the GPU path always
+		// releases. A dial failure is no answer from the broker, so a completed
+		// dump is kept, unless it is a pod group member's: the member's failure
+		// fails the attempt, which never runs again, so nothing could publish
+		// the dump.
+		if gpu == nil && dumpComplete && req.Group == nil &&
+			(pagebroker.CommitWorthRetrying(retErr) || pagebroker.IsDialError(retErr)) {
+			return
+		}
+		if gpu != nil {
+			if err := gpu.Abort(ctx); err != nil {
+				retErr = errors.Join(retErr, CleanupFailure(fmt.Errorf("abort PageBroker checkpoint: %w", err)))
+			}
+		} else {
+			retErr = abortCheckpointTransaction(broker, transactionID, retErr)
+		}
+	}()
+	// Deferred after the release of the dump, so it runs first: the other
+	// members learn of the failure without waiting for the PageBroker abort,
+	// which alone can take pageBrokerAbortTimeout.
+	defer failGroupOnFailure(ctx, log, req.Group, &retErr)
 
 	bound := req.StoreID != ""
 	var target *pagebroker.ArtifactTarget
@@ -209,34 +264,6 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		return nil, failStep(StepInspectSource, err)
 	}
 	usePageBrokerGPU := cfg.CustomStorageAvailable && len(state.CUDAHostPIDs) > 0
-	transactionID := uuid.NewString()
-	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
-	committed := false
-	preparationAttempted := false
-	dumpComplete := false
-	var gpu *pagebroker.CustomStorageExecution
-	defer func() {
-		if gpu != nil {
-			defer gpu.Close()
-		}
-		if !preparationAttempted || committed {
-			return
-		}
-		// gpu.Abort is also that execution's teardown, so the GPU path always
-		// releases. A dial failure is no answer from the broker, so a completed
-		// dump is kept.
-		if gpu == nil && dumpComplete &&
-			(pagebroker.CommitWorthRetrying(retErr) || pagebroker.IsDialError(retErr)) {
-			return
-		}
-		if gpu != nil {
-			if err := gpu.Abort(ctx); err != nil {
-				retErr = errors.Join(retErr, CleanupFailure(fmt.Errorf("abort PageBroker checkpoint: %w", err)))
-			}
-		} else {
-			retErr = abortCheckpointTransaction(broker, transactionID, retErr)
-		}
-	}()
 	var executionContext *pagebroker.GpuContext
 	if usePageBrokerGPU {
 		executionContext, err = pagebroker.NewGPUContext(state.CUDANSPIDs, cuda.GPUUUIDs(state.GPUs), "")
@@ -271,9 +298,58 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	if err != nil {
 		return nil, failStep(StepConfigureCheckpoint, err)
 	}
+	var admitDuration time.Duration
+	var beforeGroupDump func() error
+	if req.Group != nil {
+		// Every step above only read the source or wrote to the capture's own
+		// staging, so a refusal leaves the source as Snapshot found it.
+		admitStart := time.Now()
+		checkProcesses := func() error {
+			if err := checkPinnedContainer(ctx, rt, req.ContainerID, state.PID); err != nil {
+				return err
+			}
+			return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
+		}
+		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, checkProcesses); err != nil {
+			return nil, failStep(StepAdmitGroup, err)
+		}
+		admitDuration = time.Since(admitStart)
+		if err := checkProcesses(); err != nil {
+			return nil, failStep(StepInspectSource, err)
+		}
+		if req.RecordMemberStarted != nil {
+			if err := req.RecordMemberStarted(ctx); err != nil {
+				return nil, failStep(StepRecordGroupStart, err)
+			}
+			// The source can change while the status write is in flight.
+			if err := checkProcesses(); err != nil {
+				return nil, failStep(StepInspectSource, err)
+			}
+		}
+		// The dump writes the manifest again, now with the group's section.
+		data.PodGroup = groupManifest(req.Group)
 
-	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req.DumpRetriesRemaining, req.DumpWorthRepeating, req.OnDumpRepeat)
+		beforeGroupDump = func() error {
+			if err := req.Group.Barrier(ctx, group.NetFreeze); err != nil {
+				return failStep(StepGroupBarrier, err)
+			}
+			if err := checkProcesses(); err != nil {
+				return failStep(StepInspectSource, err)
+			}
+			// A released barrier may return success even after cancellation,
+			// and CRIU cannot cancel a dump once it starts.
+			if ctx.Err() != nil {
+				return failStep(StepGroupBarrier, fmt.Errorf("the capture ended before its dump started: %w", ctx.Err()))
+			}
+			return nil
+		}
+	}
+
+	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req.DumpRetriesRemaining, req.DumpWorthRepeating, req.OnDumpRepeat, beforeGroupDump)
 	if err != nil {
+		if req.Group != nil {
+			return nil, err
+		}
 		repeats := 0
 		if captureTimings != nil {
 			repeats = captureTimings.DumpRetries
@@ -282,6 +358,14 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 
 	dumpComplete = true
+
+	// A CUDA process can exit between the last live check and CRIU freezing
+	// the tree. Restore must be able to find every manifest PID in the dump.
+	if req.Group != nil && len(data.CUDA.PIDs) > 0 {
+		if err := criu.CheckDumpedPIDs(tmpDir, data.CUDA.PIDs); err != nil {
+			return nil, failStep(StepDumpCRIU, err)
+		}
+	}
 
 	switchStart := time.Now()
 	artifact, err = commitCheckpointArtifact(ctx, broker, transactionID, bound, req.StoreID)
@@ -292,23 +376,31 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	switchDuration := time.Since(switchStart)
 
 	wall := time.Since(checkpointStart)
+	// groupDuration is the time spent in the pod group's admission and
+	// barriers, mostly waiting for the other members.
+	groupDuration := admitDuration + captureTimings.GroupDuration
 	unaccounted := remainingDuration(wall,
 		gpuDeviceMapDuration,
 		captureTimings.CUDACheckpointDuration,
 		captureTimings.CRIUDumpDuration,
 		captureTimings.OverlayCaptureDuration,
 		switchDuration,
+		groupDuration,
 	)
+	phases := map[string]string{
+		"gpu_device_map":                gpuDeviceMapDuration.String(),
+		"cuda_checkpoint":               captureTimings.CUDACheckpointDuration.String(),
+		"criu_dump":                     captureTimings.CRIUDumpDuration.String(),
+		"overlay_capture":               captureTimings.OverlayCaptureDuration.String(),
+		"remove_old_version_and_switch": switchDuration.String(),
+		"unaccounted":                   unaccounted.String(),
+	}
+	if req.Group != nil {
+		phases["group"] = groupDuration.String()
+	}
 	summary := map[string]any{
 		"duration": wall.String(),
-		"phases": map[string]string{
-			"gpu_device_map":                gpuDeviceMapDuration.String(),
-			"cuda_checkpoint":               captureTimings.CUDACheckpointDuration.String(),
-			"criu_dump":                     captureTimings.CRIUDumpDuration.String(),
-			"overlay_capture":               captureTimings.OverlayCaptureDuration.String(),
-			"remove_old_version_and_switch": switchDuration.String(),
-			"unaccounted":                   unaccounted.String(),
-		},
+		"phases":   phases,
 	}
 	if !req.StartedAt.IsZero() {
 		summary["started_to_complete"] = time.Since(req.StartedAt).String()
@@ -316,6 +408,19 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	log.Info("Checkpoint timing summary", "checkpoint", summary)
 
 	return artifact, nil
+}
+
+func checkCaptureCUDAProcesses(pid int, cudaPIDs []int) error {
+	if len(cudaPIDs) == 0 {
+		return nil
+	}
+	tree := snapshotruntime.ProcessTreePIDs(pid)
+	for _, cudaPID := range cudaPIDs {
+		if !slices.Contains(tree, cudaPID) {
+			return fmt.Errorf("CUDA process %d no longer belongs to the source process tree rooted at PID %d", cudaPID, pid)
+		}
+	}
+	return nil
 }
 
 func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
@@ -439,7 +544,7 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 // delivery mount. When a coordinator is in use, it also checks every participant
 // before capture becomes destructive.
 func inspectCuInterpose(ctx context.Context, state *types.CheckpointContainerSnapshot, requested bool) (*types.CuInterposeManifest, error) {
-	inspection, err := cuda.InspectCuInterposeLibraries(snapshotruntime.HostProcPath, state.CUDAHostPIDs, requested)
+	inspection, err := cuda.InspectCuInterposeLibraries(hostProcPath, state.CUDAHostPIDs, requested)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +655,7 @@ func withDumpDirectory(err error, dir string) error {
 // against a live process tree, which a unit test cannot satisfy.
 var captureCheckpointFunc = captureCheckpoint
 
-func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, retriesRemaining int, worthRepeating func(error) (bool, string), onRepeat func(int, error)) (*checkpointPhaseTimings, error) {
+func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings, data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string, log logr.Logger, gpu *pagebroker.CustomStorageExecution, retriesRemaining int, worthRepeating func(error) (bool, string), onRepeat func(int, error), beforeGroupDump func() error) (*checkpointPhaseTimings, error) {
 	timings := &checkpointPhaseTimings{}
 
 	// GPU capture must finish before CRIU and filesystem capture.
@@ -559,6 +664,25 @@ func captureCheckpoint(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSett
 		return nil, failStep(StepCheckpointGPU, err)
 	}
 	timings.CUDACheckpointDuration = gpuDuration
+
+	if beforeGroupDump != nil {
+		// No member's network freezes while another member still has a step
+		// that needs it. CRIU then drops the Pod's traffic once it freezes the
+		// processes, and keeps it dropped after the dump ends them.
+		//
+		// A member does not repeat a failed dump. CRIU unlocks the Pod's network
+		// and resumes its processes when a dump fails, while a peer that already
+		// dumped stays behind its own lock. Keepalive or an application timeout
+		// could then close a connection on this side only, which the restore would
+		// keep on the other. Until a two-Pod test shows repeats are safe, a failed
+		// dump fails the attempt.
+		retriesRemaining = 0
+		barrierStart := time.Now()
+		if err := beforeGroupDump(); err != nil {
+			return nil, err
+		}
+		timings.GroupDuration = time.Since(barrierStart)
+	}
 
 	// Recorded once the workload is suspended, so a later probe compares against
 	// the tree the dump was meant to capture. Only a capture that may repeat pays
@@ -650,6 +774,15 @@ func dumpCheckpoint(
 	timings *checkpointPhaseTimings,
 	log logr.Logger,
 ) error {
+	// CRIU runs to the end, even once the capture's deadline, or a pod group
+	// attempt's, has passed: go-criu takes no context, and stopping CRIU
+	// mid-dump would leave the tree as CRIU had it, possibly frozen in its
+	// cgroup or running CRIU's parasite code, with the Pod's network locked.
+	// A dump that succeeds kills the tree and keeps the network lock, so the
+	// Pod's traffic stays dropped, as after any capture. One that fails
+	// resumes the tree and unlocks the network. Past the deadline, the
+	// capture then fails at its commit, the first step after the dump that
+	// takes ctx.
 	criuDumpDuration, err := criu.ExecuteDump(criuOpts, checkpointDir, criuSettings, log)
 	if err != nil {
 		return failStep(StepDumpCRIU, err)

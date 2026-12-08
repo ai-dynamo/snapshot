@@ -200,6 +200,24 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 
+### recording that the member started
+
+This step applies when the node agent's group controller records member status.
+After all members accept, it sets `Started` on the member's
+`PodSnapshotContent` before capture changes the source. If the write fails,
+this member stops before CUDA or CRIU starts. It reports `MemberFailed` to
+the group before the attempt deadline. If the deadline has passed, the
+coordinator determines the outcome, which can be `DeadlineExceeded`.
+
+**Likely causes:**
+
+- The API server was unreachable or refused the status write
+- The `PodSnapshotContent` was deleted or already failed
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the member started'
+```
+
 ### staging CUDA job file
 
 For a driver-managed GPU checkpoint, the agent copies the CUDA checkpoint job
@@ -293,6 +311,7 @@ re-taking the checkpoint from a fresh replica.
 - The final destination ran out of space or became unavailable
 - PageBroker restarted (`TRANSACTION_NOT_FOUND`)
 - The transaction expired
+- The checkpoint's timeout, or its pod group attempt's deadline, passed during the CRIU dump, which runs to the end
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c pagebroker
