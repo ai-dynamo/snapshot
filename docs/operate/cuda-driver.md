@@ -117,6 +117,30 @@ change, so check it after each upgrade.
 Forward compatibility applies only to some GPUs. See
 [Forward Compatibility](https://docs.nvidia.com/deploy/cuda-compatibility/latest/forward-compatibility.html).
 
+## Triton Inference Server Recipe
+
+The Triton image has a CUDA forward-compatibility copy of `libcuda` in
+`/usr/local/cuda/compat`. On a node with an older kernel-mode driver, Triton
+loads this copy, but `cuda-checkpoint-helper` loads the library of the node.
+With two versions, the restore does not complete. For the driver versions, see
+[Triton Inference Server Recipe](../get-started/prerequisites.md#triton-inference-server-recipe).
+
+The recipe mounts an empty `cuda-compat` volume at `/usr/local/cuda/compat` in
+the source and restore Pods. The volume hides the copy, so Triton loads the
+library of the node, the same as PageBroker and `cuda-checkpoint-helper`. On a
+node with a newer kernel-mode driver, the volume has no effect.
+
+The eight-GPU recipe requires the user-mode driver minimum of
+[Multi-GPU Workloads](../get-started/prerequisites.md#multi-gpu-workloads). On a
+node with an older driver, the volume gives Triton that older driver, so the
+eight-GPU recipe does not meet the minimum. Give Triton, PageBroker, and the
+`agent` container the same newer user-mode driver, as
+[Select a Newer User-Mode Driver](#select-a-newer-user-mode-driver) describes.
+This is not validated with Triton.
+
+If only PageBroker gets the newer user-mode driver, the checkpoint of Triton
+stops responding, on one GPU or on eight. See [If It Fails](#if-it-fails).
+
 ## If It Fails
 
 If PageBroker meets the CustomStorage minimum but the workload does not, a

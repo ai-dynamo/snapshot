@@ -245,6 +245,10 @@ def multi_restore_pod(
         for destination in destinations
     }
     spec = base_pod_spec(config, run, RESTORE_COMMAND, False)
+    # In memory, as podcontract.Build creates the control volume.
+    for volume in spec["volumes"]:
+        if volume["name"] == "snapshot-control":
+            volume["emptyDir"] = {"medium": "Memory"}
     spec["securityContext"] = {
         "seccompProfile": {
             "type": "Localhost",
