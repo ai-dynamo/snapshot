@@ -398,8 +398,17 @@ def _first_response_group_key(result):
     inventory = controls.get("model_inventory") or {}
     controls["model_inventory"] = {
         key: inventory.get(key)
-        for key in ("files", "resolved_model_path", "requested_revision")
+        for key in ("resolved_model_path", "requested_revision")
     }
+    # Residency counters describe each eviction, not the model's identity.
+    # Sorting also makes inventory order irrelevant to repeated-run grouping.
+    controls["model_inventory"]["files"] = sorted(
+        (
+            {key: entry.get(key) for key in ("file", "bytes")}
+            for entry in inventory.get("files") or []
+        ),
+        key=lambda entry: json.dumps(entry, sort_keys=True),
+    )
     model = result.get("model") or {}
     environment = result.get("environment") or {}
     # Measured checkpoint byte counts can vary without changing controls.
