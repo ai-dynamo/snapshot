@@ -11,24 +11,30 @@ listed per feature. If a feature is not listed, the baseline is all it needs.
 
 ## Baseline Prerequisites
 
-- Kubernetes 1.30 or newer, with NVIDIA GPU nodes on x86_64 or arm64, running
-  Linux kernel 5.13 or newer.
-- containerd or CRI-O as the container runtime. The chart defaults to
-  containerd. For CRI-O and OpenShift, see [Installation](installation.md).
-- [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer,
-  with MIG disabled.
-- NVIDIA kernel-mode driver 580 or newer. A restore on a node with an older
-  kernel-mode driver is refused with the `driver-minimum` check.
-- A shared snapshot store that every node agent can reach: either a
-  `ReadWriteMany` storage class (or an existing `ReadWriteMany` claim) for the
-  snapshot volume, or an S3-compatible bucket, which needs no `ReadWriteMany`
-  storage class. See [Configure Storage](../operate/configure-storage.md).
-- A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and
-  `hostNetwork` for the node agent. See
-  [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent).
-- The [Helm](https://helm.sh/docs/intro/install) CLI.
+Every Snapshot installation needs these.
+
+| Component | Requirement | Notes |
+| --- | --- | --- |
+| Kubernetes | 1.30 or newer | |
+| Linux kernel | 5.13 or newer | |
+| CPU architecture | x86_64 or arm64 | |
+| Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
+| NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
+| NVIDIA kernel-mode driver | 580 or newer | A restore on a node with an older driver is refused with the `driver-minimum` check |
+| Snapshot store | A `ReadWriteMany` storage class or claim, or an S3-compatible bucket | S3 needs no `ReadWriteMany` storage class. See [Configure Storage](../operate/configure-storage.md) |
+| Node agent permissions | A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and `hostNetwork` | See [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent) |
+| Helm | The Helm CLI | |
 
 ## Prerequisites by Feature
+
+Some features need more than the baseline. A feature that is not listed needs
+only the baseline.
+
+| Feature | Requirement | Details |
+| --- | --- | --- |
+| GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
+| Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
+| Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 
 ### GPU CustomStorage
 
@@ -65,13 +71,3 @@ On a node without NRI, or with an older runtime, the agent restores without the
 proxy. Restore pods then need an inert command, and the container does not
 follow the restored workload. See
 [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
-
-### Triton Inference Server Recipe
-
-The pinned Triton image has a CUDA forward-compatibility `libcuda` for NVIDIA
-driver 620. On a node with a kernel-mode driver older than 620, the source and
-restore Pods need an empty volume at `/usr/local/cuda/compat` to hide that
-copy. The recipe manifests already mount it. Without the volume, the restore
-does not complete and times out. The eight-GPU recipe also requires
-[Multi-GPU Workloads](#multi-gpu-workloads). See
-[Triton Inference Server Recipe](../operate/cuda-driver.md#triton-inference-server-recipe).
