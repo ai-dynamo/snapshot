@@ -169,10 +169,10 @@ func (op *restoreOperation) attemptFailed(ctx, restoreCtx context.Context, recor
 		return errRetryScheduled
 	case retriesExhausted:
 		op.reportFailedAttempt(ctx, record, failure, recoveryNoRetriesLeft)
-		err = op.failRestore(ctx, op.retriesExhausted(ctx, record, left.attempts > 0, err))
+		err = op.failOrHold(ctx, op.retriesExhausted(ctx, record, left.attempts > 0, err))
 	default:
 		op.reportFailedAttempt(ctx, record, failure, recoveryNotRetried+whyNotRetried(failure, restoreCtx.Err()))
-		err = op.failRestore(ctx, err)
+		err = op.failOrHold(ctx, err)
 	}
 	op.recordLastFailure(record, failure)
 	return err

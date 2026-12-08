@@ -282,3 +282,54 @@ func (w *NodeController) releaseColdStarts(ctx context.Context, pod *corev1.Pod,
 	}
 	return tallyRestoreResults(results).verdict(snapshotName)
 }
+
+// heldForColdStart is the error that ends the restore of one destination when
+// the destination is held to cold start instead of ending as it does without
+// the feature. It reads as the failure it holds, so a caller that reads the
+// failure, such as the one that tells a refusal from a failed restore, sees no
+// change. The pass at the end reads the PID and the release from it.
+type heldForColdStart struct {
+	err error
+	// pid is the host PID of the restore proxy that the state checked.
+	pid int
+	// release ends the restore as it does without the feature. It is nil when
+	// there is nothing to do: a refused destination keeps its placeholder
+	// running.
+	release func(ctx context.Context)
+}
+
+func (e *heldForColdStart) Error() string { return e.err.Error() }
+func (e *heldForColdStart) Unwrap() error { return e.err }
+
+// failOrHold ends the failed restore of one destination. A destination that
+// can cold start is held: the agent writes neither restore-failed nor the
+// kill, and the pass at the end starts the cold start. Any other destination
+// ends as it does without the feature.
+func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) error {
+	release := func(ctx context.Context) {
+		if got := op.failRestore(ctx, restoreErr); got != restoreErr {
+			op.log.Error(got, "Failed to end the restore after its cold start could not start")
+		}
+	}
+	if held := op.holdForColdStart(ctx, restoreErr, release); held != nil {
+		return held
+	}
+	return op.failRestore(ctx, restoreErr)
+}
+
+// holdForColdStart returns the error that holds this destination for a cold
+// start, or nil when the restore ends as it does without the feature. When the
+// Pod asked for a cold start and cannot have one, it says so in an event.
+func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, release func(ctx context.Context)) error {
+	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
+	if err != nil {
+		op.log.Error(err, "Using the default restore failure policy")
+	}
+	state := op.newColdStartState(ctx, policy, restoreErr)
+	if !state.canColdStart() {
+		op.controller.reportColdStartBlocked(ctx, op.pod, op.destination, state)
+		return nil
+	}
+	op.log.Info("Holding the container for a cold start", "pid", state.proxyPID)
+	return &heldForColdStart{err: restoreErr, pid: state.proxyPID, release: release}
+}
