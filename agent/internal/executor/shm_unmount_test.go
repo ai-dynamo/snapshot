@@ -246,6 +246,44 @@ func TestDescribeShmHoldersRetainsCrossNamespaceHolders(t *testing.T) {
 	}
 }
 
+// maps prints the device zero-padded hexadecimal where mountinfo prints
+// decimal: a maps-only cross-namespace holder reads 00:2a for this 0:42
+// tmpfs, and must be retained; a different device is not.
+func TestDescribeShmHoldersRetainsCrossNamespaceMapsOnlyHolders(t *testing.T) {
+	procRoot := t.TempDir()
+	writeShmMountInfo(t, procRoot, "0:42")
+	if err := os.MkdirAll(filepath.Join(procRoot, "self", "ns"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("mnt:[1]", filepath.Join(procRoot, "self", "ns", "mnt")); err != nil {
+		t.Fatal(err)
+	}
+
+	ours := writeShmProcess(t, procRoot, 20, "/usr/bin/worker\x00")
+	addShmMountNS(t, ours, "mnt:[2]")
+	writeShmMapsDevice(t, ours, "00:2a", "/dev/shm/ipc")
+
+	theirs := writeShmProcess(t, procRoot, 21, "/usr/bin/sidecar\x00")
+	addShmMountNS(t, theirs, "mnt:[2]")
+	writeShmMapsDevice(t, theirs, "00:2b", "/dev/shm/other")
+
+	want := `pid 20 "worker" (mmap)`
+	if got := describeShmHolders(procRoot, shmMountPath); got != want {
+		t.Errorf("describeShmHolders() = %q, want %q", got, want)
+	}
+}
+
+func writeShmMapsDevice(t *testing.T, processDir, device string, paths ...string) {
+	t.Helper()
+	var contents strings.Builder
+	for i, path := range paths {
+		fmt.Fprintf(&contents, "7f000000-7f001000 rw-s 00000000 %s %d %s\n", device, i+100, path)
+	}
+	if err := os.WriteFile(filepath.Join(processDir, "maps"), []byte(contents.String()), 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func writeShmMountInfo(t *testing.T, procRoot, device string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Join(procRoot, "self"), 0700); err != nil {

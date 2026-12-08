@@ -158,20 +158,25 @@ func shmMountDevice(procRoot string) string {
 // the dev field of a maps line, identify that mount. An unknown device keeps
 // the candidate: the report is best effort.
 func referencesOurShmMount(procRoot string, pid int, shmDev string) bool {
-	if shmDev == "" {
+	shmMajor, shmMinor, known := parseDevicePair(shmDev, 10)
+	if !known {
 		return true
+	}
+	matchesDevice := func(device string, base int) bool {
+		major, minor, ok := parseDevicePair(device, base)
+		return ok && major == shmMajor && minor == shmMinor
 	}
 	processDir := filepath.Join(procRoot, strconv.Itoa(pid))
-	if shmDeviceOf(filepath.Join(processDir, "cwd")) == shmDev {
+	if matchesDevice(shmDeviceOf(filepath.Join(processDir, "cwd")), 10) {
 		return true
 	}
-	if shmDeviceOf(filepath.Join(processDir, "root")) == shmDev {
+	if matchesDevice(shmDeviceOf(filepath.Join(processDir, "root")), 10) {
 		return true
 	}
 	fdDir := filepath.Join(processDir, "fd")
 	if entries, err := os.ReadDir(fdDir); err == nil {
 		for _, entry := range entries {
-			if shmDeviceOf(filepath.Join(fdDir, entry.Name())) == shmDev {
+			if matchesDevice(shmDeviceOf(filepath.Join(fdDir, entry.Name())), 10) {
 				return true
 			}
 		}
@@ -184,11 +189,35 @@ func referencesOurShmMount(procRoot string, pid int, shmDev string) bool {
 	scanner := bufio.NewScanner(maps)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 4 && fields[3] == shmDev {
+		if len(fields) < 4 {
+			continue
+		}
+		// maps prints the device zero-padded hexadecimal, mountinfo decimal:
+		// the same tmpfs reads 00:2a here and 0:42 there.
+		if matchesDevice(fields[3], 16) {
 			return true
 		}
 	}
 	return false
+}
+
+// parseDevicePair reads a "major:minor" device pair in the given base:
+// mountinfo and st_dev print decimal, maps prints zero-padded hexadecimal.
+func parseDevicePair(device string, base int) (major, minor uint64, ok bool) {
+	majorField, minorField, found := strings.Cut(device, ":")
+	if !found {
+		return 0, 0, false
+	}
+	var err error
+	major, err = strconv.ParseUint(majorField, base, 32)
+	if err != nil {
+		return 0, 0, false
+	}
+	minor, err = strconv.ParseUint(minorField, base, 32)
+	if err != nil {
+		return 0, 0, false
+	}
+	return major, minor, true
 }
 
 // shmDeviceOf stats a proc path (an fd symlink, cwd, root) and returns the
