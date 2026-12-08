@@ -341,9 +341,9 @@ func (s *Server) cleanBuckets(ctx context.Context, uid types.UID, names []string
 	return errors.Join(errs...)
 }
 
-// Remove ends the session and deletes its control bucket before forgetting
-// the session and disconnecting its members. Failed deletions are retried by
-// the next call. A member that misses the outcome learns it lost its session.
+// Remove ends an open session with DeadlineExceeded at or after its deadline,
+// or Cancelled before it. It deletes the control bucket before forgetting the
+// session and disconnecting its members. The next call retries failed deletions.
 func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 	s.control.Lock()
 	defer s.control.Unlock()
@@ -351,8 +351,12 @@ func (s *Server) Remove(ctx context.Context, uid types.UID) error {
 		return errShutdown
 	}
 	if a := s.lookup(uid); a != nil {
-		if err := a.end(ctx, []byte(session.ReasonCancelled)); err != nil && !ended(err) {
-			s.cfg.Log.Error(err, "Cancelling a session before removing it failed", "attempt", uid)
+		reason := session.ReasonCancelled
+		if !s.cfg.Clock.Now().Before(a.spec.Deadline) {
+			reason = session.ReasonDeadlineExceeded
+		}
+		if err := a.end(ctx, []byte(reason)); err != nil && !ended(err) {
+			s.cfg.Log.Error(err, "Ending a session before removing it failed", "attempt", uid, "reason", reason)
 		}
 		if err := s.deleteBucket(ctx, session.ControlBucket(string(uid))); err != nil {
 			return fmt.Errorf("remove attempt %s: %w", uid, err)
@@ -403,4 +407,56 @@ func (s *Server) isShutdown() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.shutdown
+}
+
+// FailUncommitted fails the session of an attempt with reason, which must be a
+// valid condition reason, unless every member has arrived at
+// session.BarrierAdmitted, which commits the attempt. The host fails a session
+// this way before the commit when its group resource's deletion has started
+// or one of its members has failed. It reads the control stream's sequence
+// before the arrivals. An intervening write makes it read again before
+// recording the end. A commit recorded first keeps the session open. Once
+// FailUncommitted has seen the commit, it leaves the session open, even if an
+// arrival is deleted. It returns nil once the session has ended, however it
+// ended, and when it leaves a committed session open. It reports
+// session.ErrNotFound for an attempt with no session.
+func (s *Server) FailUncommitted(ctx context.Context, uid types.UID, reason string) error {
+	ctx, cancel := context.WithTimeout(ctx, tryTimeout)
+	defer cancel()
+	if err := session.ValidateReason(reason); err != nil {
+		return err
+	}
+	if s.isShutdown() {
+		return errShutdown
+	}
+	a := s.lookup(uid)
+	if a == nil {
+		return fmt.Errorf("attempt %s: %w", uid, session.ErrNotFound)
+	}
+	return a.failUncommitted(ctx, reason)
+}
+
+// SessionState is what the coordinator holds of an attempt.
+type SessionState uint8
+
+const (
+	SessionAbsent SessionState = iota
+	SessionLive
+	SessionEnded
+)
+
+// State returns the session state. A session is ended once the coordinator
+// records its outcome or observes a member's outcome in the control stream.
+func (s *Server) State(uid types.UID) SessionState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.attempts[uid]
+	switch {
+	case a == nil:
+		return SessionAbsent
+	case a.hasOutcomeLocked():
+		return SessionEnded
+	default:
+		return SessionLive
+	}
 }
