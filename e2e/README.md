@@ -77,30 +77,55 @@ Pull requests are tested by `e2e-pr.yaml` on their copy-pr-bot mirror branch
 `pull_request`. A pull request from a trusted author with signed commits is
 mirrored automatically; any other needs a maintainer's `/ok to test <sha>`.
 
-On each mirror push the workflow first checks whether the pull request touches
-the images, chart, CRDs, harness, or these workflows, comparing against where it
-branched from `main`. If it does, the operator, agent, and pagebroker images
-are built from the mirrored commit and pushed to GHCR as
-`v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
-rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
-`e2e-frameworks.yaml` run only once the CPU suite succeeds, and install the
-same images. The suites install them under a tag that
-the `Verify candidate images` job adds for each run attempt,
-`v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
-new images under the per-commit tag, and a node that resolved that tag in an
-earlier attempt can keep returning the earlier images. Each suite receives the
-build recorded in `SNAPSHOT_E2E_IMAGE_DIGESTS`, a JSON object keyed `operator`,
-`agent`, and `pagebroker`. With it set, `setup.py` uses `imagePullPolicy: Always` and verifies the running content against the recorded image's platform manifest. Registry mirrors and provenance-only differences do not cause a mismatch. Registry reads allow three attempts for transient failures; different content or a failed lookup fails setup.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e84fc26f4d4fb1b37bbd95e2bca8243bd045718356526dc2227d97b3f4868b10 -->
+
+On each mirror push, [PR E2E](../.github/workflows/e2e-pr.yaml) checks for
+changes to the images, chart, CRDs, harness, or workflows since the branch
+diverged from `main`. If any match, it builds the operator, agent, and
+PageBroker images from the mirrored commit. It pushes them to GHCR with the tag
+`v0.0.0-pull-request-<number>-g<sha8>`.
+
+The `Verify candidate images` job checks the published digests and adds a tag
+for the run attempt: `v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`.
+A rerun can replace the per-commit tag, so the suites use the attempt tag.
+
+The CPU suite waits for candidate verification and the operator artifact
+described below. The GPU and framework suites wait for CPU,
+`Validate repository`, and `Verify agent restore bundle` to pass. The bundle
+check runs alongside the image builds and tests the bundled tar on an older
+userspace.
+
+The GPU and framework suites install all three candidate images. Each suite
+receives its expected digests in `SNAPSHOT_E2E_IMAGE_DIGESTS`, a JSON object
+keyed by image name. The [installer](snapshot_e2e/infra/setup.py) defaults to
+`imagePullPolicy: Always` when it receives expected digests. It verifies the
+running content against the recorded platform manifests. Registry mirrors and
+provenance-only differences do not cause a mismatch. Registry reads allow
+three attempts for transient failures. Different content or a failed lookup
+fails setup.
 
 The native GPU workflow runs independent lifecycle tests with two workers, then runs `serial` tests alone. Both phases report test durations and upload JUnit results.
 
-The `PR E2E` check passes only when every suite the change needed passed, or
-when the change needed none of them. The scheduled registry prune deletes
-pull request images seven days after they are pushed.
+The `PR E2E` check requires change detection to pass. If E2E is needed, all
+other jobs it depends on must pass. Otherwise, those jobs must be skipped.
+The scheduled registry prune deletes pull request images seven days after they
+are pushed.
 
 ### CPU Mode (k3d)
 
-On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candidate agent and PageBroker images from GHCR, and the installer checks their digests. The CPU tests need an operator with the test hooks, which the candidate operator does not have. The `Build operator image with test hooks` job of `e2e-pr.yaml` builds it from the start of the run and passes it as a workflow artifact. The CPU job imports that image into the node. The `Verify agent restore bundle` job of `e2e-pr.yaml` checks the restore bundle against an older userspace.
+On a pull request, [E2E CPU (k3d)](../.github/workflows/e2e-cpu.yaml) builds no
+images. The k3d node pulls the candidate agent and PageBroker images from GHCR.
+The installer checks the digests of these two images.
+
+The `Build operator image with test hooks` job builds a separate operator image
+with `GO_BUILD_TAGS=snapshot_e2e`. It uploads the image as an artifact for seven
+days so a CPU job rerun can download it. The CPU job imports the image into k3d
+and uses `imagePullPolicy: IfNotPresent`. The operator image stays out of the
+registry, and the CPU job omits the candidate operator digest from its checks.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
 
