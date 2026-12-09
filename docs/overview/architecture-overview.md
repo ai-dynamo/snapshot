@@ -88,6 +88,16 @@ For group restore, the operator creates a
 [group restore Pod](../reference/restore-pod-contract.md#group-restore-targets)
 declares an existing `PodGroupSnapshot`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3dc9bffba805b2d3453cb8dd22598a07f26e4f059be7b3f448e1f9da2d4bf211 -->
+
+When the [built-in coordinator TLS issuer](../get-started/installation.md#built-in-coordinator-tls)
+is enabled, the operator provides a serving Secret to the coordinator and a
+trust bundle ConfigMap to the agents.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Checkpoint Flow
 
 From a ready pod to a stored artifact:
