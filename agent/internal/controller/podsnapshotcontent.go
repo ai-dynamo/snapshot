@@ -19,7 +19,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
@@ -335,6 +334,9 @@ func (w *NodeController) runCheckpoint(
 		// Settled while the cache lagged behind. Its outcome is already written.
 		if errors.Is(err, errContentSettled) {
 			return nil
+		}
+		if errors.Is(err, errReadCaptureState) {
+			return err
 		}
 		if errors.Is(err, errCaptureAlreadyStarted) {
 			return w.failInterruptedCapture(ctx, content, pod, containerName, err)
@@ -992,21 +994,4 @@ func artifactLookupError(err error) error {
 		return nil
 	}
 	return fmt.Errorf("look up the committed artifact: %w", err)
-}
-
-// contentNameFromInformerObj extracts the object name from a dynamic informer object,
-// handling the DeletedFinalStateUnknown tombstone.
-func contentNameFromInformerObj(obj interface{}) (string, bool) {
-	if accessor, err := meta.Accessor(obj); err == nil {
-		return accessor.GetName(), true
-	}
-	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
-	if !ok {
-		return "", false
-	}
-	accessor, err := meta.Accessor(tombstone.Obj)
-	if err != nil {
-		return "", false
-	}
-	return accessor.GetName(), true
 }

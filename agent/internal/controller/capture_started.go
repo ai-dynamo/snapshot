@@ -35,10 +35,12 @@ const startedMessage = "The checkpoint is about to change the source container"
 // checkpoint that recorded it was interrupted.
 var errCaptureAlreadyStarted = errors.New("a checkpoint that started is never run again")
 
-// errContentSettled is a work order that is already Ready, Failed or being
-// deleted when the agent records the start. Whatever settled it also wrote its
-// outcome, so the caller writes nothing.
-var errContentSettled = errors.New("the work order is already settled")
+// A settled or removed work order needs no further action. A failed read
+// leaves its state unknown, so the caller requeues it.
+var (
+	errContentSettled   = errors.New("the work order is already settled")
+	errReadCaptureState = errors.New("cannot verify checkpoint start")
+)
 
 // Why a checkpoint that started cannot continue.
 var (
@@ -71,9 +73,21 @@ func recordStarted(
 ) (sent bool, err error) {
 	current := content.DeepCopy()
 	for attempt := 0; ; attempt++ {
-		// Checked before Started. A content read again after a conflict may be
-		// one this agent process already failed, and its own start must not let
-		// the checkpoint run again.
+		// A first start is guarded by the optimistic write below. Reusing a
+		// cached start skips that write, so check the live work order first.
+		if attempt > 0 || contentStarted(content) {
+			current = &snapshotv1alpha1.PodSnapshotContent{}
+			err := c.Get(ctx, client.ObjectKeyFromObject(content), current)
+			if apierrors.IsNotFound(err) {
+				return false, errContentSettled
+			}
+			if err != nil {
+				return false, fmt.Errorf("%w for PodSnapshotContent %s: %w", errReadCaptureState, content.Name, err)
+			}
+			if current.UID != content.UID {
+				return false, errContentSettled
+			}
+		}
 		if !current.DeletionTimestamp.IsZero() || isContentTerminal(current) {
 			return false, fmt.Errorf("%w: PodSnapshotContent %s", errContentSettled, current.Name)
 		}
@@ -99,13 +113,6 @@ func recordStarted(
 		}
 		if !apierrors.IsConflict(err) {
 			return true, fmt.Errorf("record that the checkpoint started on PodSnapshotContent %s: %w", content.Name, err)
-		}
-		current = &snapshotv1alpha1.PodSnapshotContent{}
-		if err := c.Get(ctx, client.ObjectKey{Name: content.Name}, current); err != nil {
-			return false, fmt.Errorf("read PodSnapshotContent %s again: %w", content.Name, err)
-		}
-		if current.UID != content.UID {
-			return false, fmt.Errorf("PodSnapshotContent %s was replaced", content.Name)
 		}
 	}
 	return false, fmt.Errorf("record that the checkpoint started on PodSnapshotContent %s: the write conflicted %d times",

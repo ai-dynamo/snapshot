@@ -391,12 +391,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 	w.contentIndexer = contentInformer.GetIndexer()
 	// Handlers only enqueue: reconciling inline would block delivery for the length of a dump.
 	// The resync re-enqueues everything, which is the backstop for a not-yet-quiesced source.
-	if _, err := contentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: w.enqueueContent,
-		UpdateFunc: func(_, newObj interface{}) {
-			w.enqueueContent(newObj)
-		},
-	}); err != nil {
+	if _, err := contentInformer.AddEventHandler(w.contentEventHandler()); err != nil {
 		return fmt.Errorf("failed to add snapshot-content informer handler: %w", err)
 	}
 	go dynFactory.Start(w.stopCh)
@@ -1593,9 +1588,20 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	return true
 }
 
+func (w *NodeController) contentEventHandler() cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: w.enqueueContent,
+		UpdateFunc: func(_, newObj interface{}) {
+			w.enqueueContent(newObj)
+		},
+		DeleteFunc: w.enqueueContent,
+	}
+}
+
 func (w *NodeController) enqueueContent(obj interface{}) {
-	if name, ok := contentNameFromInformerObj(obj); ok {
-		w.captureQueue.Add(name)
+	// PodSnapshotContent is cluster-scoped, so the informer key is its name.
+	if key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
+		w.captureQueue.Add(key)
 	}
 }
 

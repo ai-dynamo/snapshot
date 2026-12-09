@@ -23,6 +23,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -295,8 +296,16 @@ func TestReconcileCapture_AgentLeavesTheSourceOfADeletingCheckpointItStarted(t *
 
 	deleting.Finalizers = nil
 	require.NoError(t, w.client.Update(ctx, deleting))
-	require.NoError(t, w.contentIndexer.Delete(mustUnstructured(t, deleting)))
-	require.NoError(t, w.reconcileCapture(ctx, content.Name))
+	removed := mustUnstructured(t, deleting)
+	require.NoError(t, w.contentIndexer.Delete(removed))
+	for _, event := range []any{removed, cache.DeletedFinalStateUnknown{Key: deleting.Name}} {
+		w.contentEventHandler().OnDelete(event)
+		require.Equal(t, 1, w.captureQueue.Len(), "removing the content queues its name")
+		name, shutdown := w.captureQueue.Get()
+		require.False(t, shutdown)
+		require.Equal(t, deleting.Name, name)
+		w.processCaptureQueueItem(ctx, name)
+	}
 
 	assert.False(t, w.startedHere(deleting), "a content that is gone is forgotten")
 }
@@ -533,6 +542,91 @@ func TestReconcileCapture_AgentLeavesAWorkOrderThatSettledBehindItsCache(t *test
 	}
 }
 
+// cacheRecordedStart brings the informer up to this process's Started write.
+// Subsequent API changes stay invisible to the informer.
+func cacheRecordedStart(t *testing.T, w *NodeController, name string) *snapshotv1alpha1.PodSnapshotContent {
+	t.Helper()
+	live := getContent(t, w, name)
+	require.NoError(t, w.recordCaptureStarted(t.Context(), live, "containerd://abc123"))
+	require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, live)))
+	return live
+}
+
+func TestReconcileCapture_RechecksACachedStartBeforeDump(t *testing.T) {
+	for _, state := range []string{"Ready", "Failed", "deleting", "removed", "replaced"} {
+		t.Run(state, func(t *testing.T) {
+			ctx := t.Context()
+			content := makeWorkOrder("content-a", "node-a", "a")
+			if state == "deleting" {
+				content.Finalizers = []string{"test-finalizer"}
+			}
+			w := makeNodeController(t, &fakeCheckpointer{}, content, makeSourcePod())
+			stopped := recordStops(w)
+			live := cacheRecordedStart(t, w, content.Name)
+			switch state {
+			case "Ready", "Failed":
+				meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{Type: state, Status: metav1.ConditionTrue, Reason: "Settled"})
+				require.NoError(t, w.client.Status().Update(ctx, live))
+			case "deleting", "removed", "replaced":
+				require.NoError(t, w.client.Delete(ctx, live))
+				if state == "replaced" {
+					replacement := makeWorkOrder(content.Name, "node-a", "b")
+					replacement.UID = "replacement-uid"
+					require.NoError(t, w.client.Create(ctx, replacement))
+				}
+			}
+			w.checkpointFn = startThenDump(func() error {
+				t.Fatal("the cached start allowed another dump")
+				return nil
+			})
+			var version string
+			if state != "removed" {
+				version = getContent(t, w, content.Name).ResourceVersion
+			}
+
+			require.NoError(t, w.reconcileCapture(ctx, content.Name))
+
+			assert.Empty(t, *stopped)
+			assert.Empty(t, w.clientset.(*fake.Clientset).Actions(), "no event is sent")
+			if state != "removed" {
+				assert.Equal(t, version, getContent(t, w, content.Name).ResourceVersion, "no status is written")
+			}
+		})
+	}
+}
+
+func TestReconcileCapture_RetriesWhenACachedStartCannotBeVerified(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	unavailable := errors.New("apiserver unavailable")
+	failNextRead := false
+	funcs := interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && failNextRead {
+			failNextRead = false
+			return unavailable
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}}
+	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content, makeSourcePod())
+	stopped := recordStops(w)
+	started := cacheRecordedStart(t, w, content.Name)
+	dumps := 0
+	w.checkpointFn = startThenDump(func() error {
+		dumps++
+		return nil
+	})
+
+	failNextRead = true
+	require.ErrorIs(t, w.reconcileCapture(t.Context(), content.Name), unavailable)
+	assert.Zero(t, dumps)
+	assert.Empty(t, *stopped)
+	assert.Empty(t, w.clientset.(*fake.Clientset).Actions())
+	assert.Equal(t, started.ResourceVersion, getContent(t, w, content.Name).ResourceVersion)
+
+	require.NoError(t, w.reconcileCapture(t.Context(), content.Name))
+	assert.Equal(t, 1, dumps)
+	assert.True(t, isContentReady(getContent(t, w, content.Name)))
+}
+
 // A container that replaced the one the checkpoint started on was never
 // changed, and the record cannot name it. The agent that started the
 // checkpoint fails it instead of taking the replacement.
@@ -737,13 +831,13 @@ func TestRecordCaptureStartedRemembersOnlyAStartItSent(t *testing.T) {
 		want     bool
 	}{
 		{name: "the write returned an error", patchErr: errors.New("apiserver timeout"), want: true},
-		{name: "the write conflicted and the read again failed", patchErr: conflictErr(), readErr: errors.New("apiserver unavailable")},
+		{name: "the write conflicted and the read again failed", patchErr: conflictErr(), readErr: errors.New("apiserver unavailable"), wantErr: errReadCaptureState},
 		{name: "the write conflicted and the content read again had started", patchErr: conflictErr(), reread: func(content *snapshotv1alpha1.PodSnapshotContent) {
 			startedElsewhere(content, "containerd://abc123")
 		}, wantErr: errAgentRestarted},
 		{name: "the write conflicted and the content read again was replaced", patchErr: conflictErr(), reread: func(content *snapshotv1alpha1.PodSnapshotContent) {
 			content.UID = "replacement-uid"
-		}},
+		}, wantErr: errContentSettled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := makeWorkOrder("content-a", "node-a", "a")
