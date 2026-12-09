@@ -38,14 +38,9 @@ For the defaults a new chart version can change, see
 
 During the upgrade:
 
-- The node agent restarts on each GPU node. A checkpoint that the restart
-  interrupts after it recorded `Started` fails with `CheckpointInterrupted`
-  and is not taken again. Create a new `PodSnapshot` or `SnapshotJob` after
-  the upgrade. See [Troubleshoot Checkpoints](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
-  A node agent from a release without `status.startedContainerID` does not
-  record `Started` for a Pod checkpointed on its own. The new agent takes such
-  a checkpoint again, on a workload the old agent may have changed. When you
-  upgrade from such a release, let running checkpoints finish first.
+- The node agent restarts on each GPU node. Let running checkpoints finish
+  before you upgrade. A checkpoint that the restart interrupts fails with
+  `CheckpointInterrupted`.
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
 - Snapshots taken with an older version still restore. If one cannot, the
@@ -66,13 +61,9 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   three minor versions.
 - The order in which the parts finish does not matter. The new operator works
   with the old node agents, and the new node agents work with the old operator
-  and CRDs, while the rollout completes. CRDs that lack
-  `status.startedContainerID` make the API server drop it from the node
-  agent's writes. A node agent that restarts in that window still never takes
-  an interrupted checkpoint again, and a committed snapshot that is not bound
-  to a store still becomes Ready. But when the agent fails a checkpoint with
-  `CheckpointInterrupted`, it cannot stop the source container. If that
-  container stays stopped, delete the source Pod.
+  and CRDs, while the rollout completes. Until the CRDs are updated, an agent
+  that fails an interrupted checkpoint cannot stop its source container. If
+  that container stays stopped, delete the source Pod.
 
 ## How the CRDs Are Updated
 

@@ -92,46 +92,24 @@ Whether the workload is still running is reported separately. See
 
 ## A Checkpoint Fails with `CheckpointInterrupted`
 
-The checkpoint started and could not continue. Usually the `snapshot-agent`
-restarted after the checkpoint started. The agent sets the
-`Started` condition on the `PodSnapshotContent` right before the first step
-that changes the workload. An agent that restarts and finds `Started` cannot
-tell how far the checkpoint got, so it never checkpoints that workload again.
-It stops the container named in `status.startedContainerID`, which may still
-be suspended, through the container runtime, and then fails the checkpoint. A
-container that replaced it, or a Pod that replaced the source Pod, is left
-alone. While the kubelet has not reported the source container, or the runtime
-does not stop it, the agent tries again and the checkpoint stays unfinished.
+The checkpoint started to change the workload and could not finish. Usually
+the `snapshot-agent` restarted during the checkpoint. The restarted agent does
+not take the checkpoint again. It stops the container in
+`status.startedContainerID`, which can still be suspended, and fails the
+checkpoint. A container or Pod that replaced it is left alone. The same failure
+occurs when the kubelet replaced the source container between two attempts.
 The source Pod gets a `CheckpointInterrupted` event, and a
-`SourcePodTerminated` event when the container was stopped. A checkpoint that
-is being deleted is not failed, but its recorded container is stopped the same
-way. That stop is retried only while the `PodSnapshotContent` exists. If the
-object is removed first, for example while the agent is down, nothing stops the
-container, and it may stay suspended. Delete the source Pod in that case.
+`SourcePodTerminated` event when the agent stopped the container.
 
-The agent that started a checkpoint fails it the same way when the kubelet
-replaced the source container before a retry. This happens when an attempt
-failed and the agent could not record that failure. The replacement was never
-checkpointed, and `status.startedContainerID` cannot name it, so the agent
-leaves it alone.
+If the `PodSnapshotContent` is gone before the agent stops the container, for
+example because the agent was down, the container can stay suspended. Delete
+the source Pod in that case.
 
-Two cases do not end this way. A checkpoint whose snapshot was already
-committed becomes Ready, unless the snapshot is bound to a store
-(`operator.bindNewContents`). A bound snapshot becomes Ready only through the
-commit reply, which the restarted agent never received. While the agent cannot
-read a committed snapshot's manifest, for example because a network file system
-refuses the read, it stops nothing and tries again. The checkpoint stays
-unfinished, and the agent log shows `look up the committed artifact`. A
-checkpoint that had not recorded `Started` is taken by the restarted agent as
-usual.
-
-The condition's message names the case. Find out why the agent restarted, or
-why the earlier attempt failed, then create a new `PodSnapshot` or
-`SnapshotJob`:
+To find the cause, read the condition's message and the previous agent log.
+Then create a new `PodSnapshot` or `SnapshotJob`:
 
 ```bash
 kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Failed")].message}'
-kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Started")].lastTransitionTime}'
 kubectl logs $agent -n <snapshot-ns> --all-containers --previous
 ```
 
@@ -185,8 +163,7 @@ discovers its CUDA processes and GPUs.
 **Likely causes:**
 
 - The container exited before the agent reached it
-- The container exited or was replaced after the agent inspected it, for
-  example while the agent recorded that the checkpoint started
+- The container exited or was replaced after the agent inspected it
 - The runtime uses a snapshotter without an overlay upper directory
 - CUDA processes sit in nested PID namespaces
 - GPU discovery failed inside the container
@@ -247,6 +224,23 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 
+### recording that the checkpoint started
+
+The agent sets `Started` on the `PodSnapshotContent` before capture changes the
+source. For a pod group member, this happens after all members accept. If the
+write fails, the capture stops before CUDA or CRIU starts. A member reports
+`MemberFailed` to the group before the attempt deadline. If the deadline has
+passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
+
+**Likely causes:**
+
+- The API server was unreachable or refused the status write
+- The `PodSnapshotContent` was deleted or already failed
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the checkpoint started'
+```
+
 ### staging CUDA job file
 
 For a driver-managed GPU checkpoint, the agent copies the CUDA checkpoint job
@@ -266,28 +260,6 @@ The agent builds CRIU's dump options from the inspected container and writes
 
 - A mount layout CRIU options cannot express
 - A staging directory that is not writable
-
-### recording that the checkpoint started
-
-The agent sets the `Started` condition on the `PodSnapshotContent`, with the
-source container's ID in `status.startedContainerID`, right before the first
-step that changes the workload. Nothing has changed in the workload yet, so the
-checkpoint fails and the source Pod keeps running.
-
-For a member of a pod group, this comes once every member has accepted and the
-attempt has committed. If the write fails, the member stops before CUDA or
-CRIU starts and reports `MemberFailed` to the group before the attempt
-deadline. If the deadline has passed, the coordinator determines the outcome,
-which can be `DeadlineExceeded`.
-
-**Likely causes:**
-
-- The API server did not accept the write, which the message names
-- The `PodSnapshotContent` was deleted or failed while the checkpoint prepared
-
-```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the checkpoint started'
-```
 
 ### checkpointing GPU state
 
@@ -330,7 +302,7 @@ CRIU logged.
 - A file descriptor CRIU cannot dump, such as an io_uring instance when the seccomp profile from the supported frameworks is missing, a socket to a peer outside the container, or an open file on a volume the checkpoint did not record
 - A handle on `/dev/nvidiactl` that stays open after the GPU state is checkpointed. CRIU reports it as `Can't dump file <n> of that type [20666] (chr 195:255)`. The GPU metrics of Triton Inference Server, which are on by default, cause this. Start Triton with `--allow-gpu-metrics=false`, as [Prepare a Triton Inference Server Workload](../using-snapshot/supported-frameworks/triton.md#image-and-settings) does
 - Missing ptrace permission
-- The kubelet restarted the container during the dump because its liveness probe failed. The source Pod then has a `LivenessProbeDuringCheckpoint` event from the agent and a `Killing` event from the kubelet. See [Pod Requirements](../reference/workload-contract.md#pod-requirements)
+- The kubelet restarted the container because its liveness probe failed during the dump. See [Pod Requirements](../reference/workload-contract.md#pod-requirements)
 
 The agent log carries the CRIU error. Check the source pod against the
 [supported frameworks](../using-snapshot/README.md).
