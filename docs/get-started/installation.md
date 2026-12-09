@@ -72,10 +72,36 @@ size it.
 
 ## Built-in Coordinator TLS
 
-The operator issues the coordinator's TLS certificate only when it runs with
-all five coordinator TLS flags: `--coordinator-tls-namespace`,
-`--coordinator-ca-secret`, `--coordinator-tls-secret`, `--coordinator-ca-bundle`
-and `--coordinator-server-name`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f78e0fd0efc516a8e31677a44b2345b8489c00e0f1fb9c952cedb98aa0cac8c2 -->
+
+The [Helm chart](../../charts/snapshot/templates/operator-deployment.yaml)
+does not configure the issuer. For a coordinator you deploy separately, set all
+five [operator flags](../../operator/cmd/manager/coordinator_tls_config.go) to use
+the built-in issuer without cert-manager. If you supply your own certificates,
+omit all five flags. The operator rejects a partial configuration at startup.
+
+Set these flags on the operator:
+
+| Flag | Value |
+| --- | --- |
+| `--coordinator-tls-namespace` | Namespace for all three resources. |
+| `--coordinator-ca-secret` | Name of the CA Secret. Only the issuer needs its `ca.crt` and `ca.key`. |
+| `--coordinator-tls-secret` | Name of the serving Secret. Mount `tls.crt` and `tls.key` in the coordinator's [`--tls-cert-dir`](../../coordinator/cmd/snapshot-coordinator/main.go). |
+| `--coordinator-ca-bundle` | Name of the trust bundle ConfigMap. Mount `ca.crt` for the agents. |
+| `--coordinator-server-name` | DNS name in the serving certificate. Configure the [agents to verify this name](../../coordinator/connect.go). The flag does not accept an IP address. |
+
+Use [different names for the two Secrets](../../operator/internal/coordinatortls/config.go).
+If PageBroker uses S3, choose a different ConfigMap name for the trust bundle
+and the PageBroker S3 configuration when both use the same namespace.
+
+In the TLS namespace, grant the operator's service account `create` on Secrets
+and ConfigMaps. Grant `get` and `update` on the two named Secrets and the named
+ConfigMap. The [issuer](../../operator/internal/coordinatortls/issuer.go) does not
+need `list` or `watch` on these resources.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The issuer identifies its resources with both
 `app.kubernetes.io/managed-by: snapshot-operator` and
@@ -262,10 +288,15 @@ stored snapshots, delete the claim yourself:
 kubectl delete pvc <pvc-name> --namespace snapshot
 ```
 
-The operator creates three resources when it issues the coordinator's TLS
-certificate: the CA Secret, the serving Secret, and the trust bundle ConfigMap.
-Uninstalling Snapshot, turning `podGroups.enabled` off, or switching to your own
-certificates leaves these resources, including the CA's private key.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0854a253535c848fdb6b0164efa8090e5009e2d11847c7b428898d1473ddbae1 -->
+
+Uninstalling Snapshot or disabling the issuer leaves the three resources it
+created, including the CA's private key: the CA Secret, the serving Secret,
+and the trust bundle ConfigMap.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Once the operator is uninstalled, or runs without its coordinator TLS flags,
 delete the three resources by name. Use the namespace from
