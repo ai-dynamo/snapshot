@@ -17,6 +17,13 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 )
 
+// stagingGuard measures the node volume and the image's minimum size.
+type stagingGuard struct {
+	path        string
+	capacity    func(string) (int64, error)
+	minimumSize func(string, []int) (int64, error)
+}
+
 // reasonImageTooLarge ends a capture this node can never stage. Staging that is
 // merely occupied is a different condition: it frees up, and the broker reports
 // it as StagingUnavailable.
@@ -30,19 +37,19 @@ const reasonImageTooLarge = "ImageTooLarge"
 // the floor on what the dump must write, against the volume's total size. A
 // capture that passes here can still run out of room, which arrives later as
 // ENOSPC.
-func (w *NodeController) checkStagingCapacity(ctx context.Context, containerPID int) error {
-	stagingPath := w.config.PageBroker.StagingPath
+func (w stagingGuard) checkStagingCapacity(ctx context.Context, containerPID int) error {
+	stagingPath := w.path
 	if stagingPath == "" {
 		return nil
 	}
 	logger := logr.FromContextOrDiscard(ctx)
-	total, err := w.stagingCapacityFn(stagingPath)
+	total, err := w.capacity(stagingPath)
 	if err != nil {
 		logger.V(1).Info("Cannot measure staging; skipping the capacity check", "error", err.Error())
 		return nil
 	}
 	pids := snapshotruntime.ProcessTreePIDs(containerPID)
-	minimum, err := w.minimumImageSizeFn(snapshotruntime.HostProcPath, pids)
+	minimum, err := w.minimumSize(snapshotruntime.HostProcPath, pids)
 	if err != nil {
 		logger.V(1).Info("Cannot size the image; skipping the capacity check", "error", err.Error())
 		return nil
@@ -60,7 +67,7 @@ func (w *NodeController) checkStagingCapacity(ctx context.Context, containerPID 
 // says whether retrying this one is worth anything. Which volume filled matters
 // as much as how full it is: staging is transient and frees up between attempts,
 // while the artifact store holds committed checkpoints and does not.
-func (w *NodeController) refineFullStaging(ctx context.Context, failure captureFailure, err error, containerPID int) (captureFailure, error) {
+func (w stagingGuard) refineFullStaging(ctx context.Context, failure captureFailure, err error, containerPID int) (captureFailure, error) {
 	var spaceErr *executor.DumpSpaceError
 	if !errors.As(err, &spaceErr) || spaceErr.Dir == "" {
 		return failure, err
@@ -73,12 +80,12 @@ func (w *NodeController) refineFullStaging(ctx context.Context, failure captureF
 	}
 	// The dump's directory is usually released before the failure is classified;
 	// its nearest surviving ancestor reports the same capacity.
-	measured, ok := stagingAncestor(spaceErr.Dir, w.config.PageBroker.StagingPath)
+	measured, ok := stagingAncestor(spaceErr.Dir, w.path)
 	if !ok {
 		logger.V(1).Info("The dump's volume is gone; reporting the failure unrefined", "dir", spaceErr.Dir)
 		return failure, err
 	}
-	total, capacityErr := w.stagingCapacityFn(measured)
+	total, capacityErr := w.capacity(measured)
 	if capacityErr != nil {
 		logger.V(1).Info("Cannot measure staging; reporting the dump failure unrefined", "error", capacityErr.Error())
 		return failure, err
@@ -90,7 +97,7 @@ func (w *NodeController) refineFullStaging(ctx context.Context, failure captureF
 		logger.V(1).Info("The source is gone; reporting the dump failure unrefined")
 		return failure, err
 	}
-	minimum, sizeErr := w.minimumImageSizeFn(snapshotruntime.HostProcPath, pids)
+	minimum, sizeErr := w.minimumSize(snapshotruntime.HostProcPath, pids)
 	if sizeErr != nil {
 		logger.V(1).Info("Cannot size the image; reporting the dump failure unrefined", "error", sizeErr.Error())
 		return failure, err
@@ -110,8 +117,8 @@ func (w *NodeController) refineFullStaging(ctx context.Context, failure captureF
 
 // isStagingDir reports whether a dump wrote to the node's staging volume. An
 // unset staging path means the agent has none, so nothing it dumped was staged.
-func (w *NodeController) isStagingDir(dir string) bool {
-	staging := w.config.PageBroker.StagingPath
+func (w stagingGuard) isStagingDir(dir string) bool {
+	staging := w.path
 	if staging == "" {
 		return false
 	}
@@ -146,7 +153,7 @@ func stagingAncestor(dir, staging string) (string, bool) {
 //
 // The probe answers whether another dump can run, not whether it could end
 // differently; an image too large for its volume ends the same way every time.
-func (w *NodeController) dumpWorthRepeating(ctx context.Context, containerPID int) func(error) (bool, string) {
+func (w stagingGuard) dumpWorthRepeating(ctx context.Context, containerPID int) func(error) (bool, string) {
 	return func(err error) (bool, string) {
 		failure, _ := w.refineFullStaging(ctx, classifyCaptureFailure(err), err, containerPID)
 		switch failure.reason {

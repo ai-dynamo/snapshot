@@ -688,8 +688,9 @@ func TestRunCheckpointDoesNotRetryAFullStagingDumpWhoseAbortFailed(t *testing.T)
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
 	w.config.PageBroker.StagingPath = staging
-	w.stagingCapacityFn = func(string) (int64, error) { return 8 << 30, nil }
-	w.minimumImageSizeFn = func(string, []int) (int64, error) { return 1 << 30, nil }
+	w.staging.path = staging
+	w.staging.capacity = func(string) (int64, error) { return 8 << 30, nil }
+	w.staging.minimumSize = func(string, []int) (int64, error) { return 1 << 30, nil }
 
 	attempts := 0
 	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {

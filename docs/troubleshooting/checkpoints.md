@@ -61,6 +61,31 @@ If a `SnapshotJob` created it, create a new `SnapshotJob` with the probe fixed
 in `podSnapshotTemplate.containers` instead: the `SnapshotJob` copies its
 template into the `PodSnapshot` it creates.
 
+## A Pod Group Member Fails Without Reaching a Step
+
+A member of a `PodGroupSnapshot` can fail before its checkpoint reaches a step.
+The reason is on the member's `PodSnapshot` and in the group's status:
+
+| Reason | Cause | What to do |
+| --- | --- | --- |
+| `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Let `PodGroupSnapshot` create member snapshots and enable pod groups on their agents. See [Pod Group Membership](../reference/api.md#pod-group-membership) |
+| `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
+| `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
+| `CheckpointInterrupted` | The agent found a checkpoint that had already started. It tries to stop the recorded container. If it cannot stop it, the source may still be suspended | Check the member's message, then take a new `PodGroupSnapshot` |
+
+A member that fails before it starts is left as Snapshot found it. The
+`Started` condition on its `PodSnapshotContent` shows that it started. After an
+interruption, check the member's message to see whether the source may still
+be running or suspended.
+
+```bash
+kubectl get podgroupsnapshot <name> -n <ns> -o jsonpath='{.status.members}'
+```
+
+If the content disappears during a source-stop retry, the running agent
+keeps trying to stop the originally recorded container. An agent restart
+ends this retry once the content is gone.
+
 ## A Checkpoint Fails with `RetriesExhausted`
 
 The checkpoint was retried as often as its retry limit allows and failed every
@@ -137,6 +162,12 @@ agent resumes it for another attempt. The outcome is reported on that pod:
 `SourcePodResumed` when the agent put it back for another attempt,
 `SourcePodTerminated` when the checkpoint ended, and `SourcePodTerminationFailed`
 when it could not be stopped.
+
+For a group member that recorded `Started`, the agent uses the recorded
+container ID when it stops a source after failure. The member stays pending
+while the runtime cannot confirm cleanup. If the dump already ended the
+source, the checkpoint failure is recorded without a `SourcePodTerminated`
+event.
 
 ```bash
 kubectl get events -n <ns> --field-selector involvedObject.name=<source-pod>
@@ -231,6 +262,8 @@ source. For a pod group member, this happens after all members accept. If the
 write fails, the capture stops before CUDA or CRIU starts. A member reports
 `MemberFailed` to the group before the attempt deadline. If the deadline has
 passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
+If the agent loses the start write's response, it reads the work order again
+before it acts on the source. A recorded start goes through interruption recovery.
 
 **Likely causes:**
 

@@ -52,6 +52,13 @@ commit-level history for each release is on its
   See
   [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
 
+- Alpha pod group checkpoint and restore with `podGroups.enabled`. The
+  node agent records the container that started a group checkpoint, restores
+  into the destination pinned by its attempt, and resumes pending cleanup
+  after a restart. Group restore completion markers identify the container
+  instance they release. See
+  [Group Restore Targets](docs/reference/restore-pod-contract.md#group-restore-targets).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.

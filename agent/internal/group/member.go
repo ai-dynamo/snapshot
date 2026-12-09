@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
@@ -55,7 +56,7 @@ type Admission struct {
 
 // Member is one member's part in one attempt. The caller joins, hands the
 // member to its capture or restore, and leaves once that has succeeded. A
-// capture or restore that fails calls Fail, which also closes the connection.
+// capture or restore that fails calls FailAttempt to report the failure.
 type Member struct {
 	session coordinator.Session
 	agent   coordinator.Store
@@ -186,6 +187,20 @@ func (m *Member) Barrier(ctx context.Context, name string) error {
 	return nil
 }
 
+// failureReportTimeout bounds reporting a member's failure to the coordinator.
+const failureReportTimeout = 30 * time.Second
+
+// FailAttempt fails the attempt and closes its connection, even when the
+// member's own context was cancelled. It waits up to failureReportTimeout
+// for the coordinator to accept the report or publish the attempt's end.
+func (m *Member) FailAttempt(ctx context.Context, log logr.Logger) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureReportTimeout)
+	defer cancel()
+	if err := m.Fail(ctx); err != nil {
+		log.Error(err, "Failed to fail the pod group's attempt", "attempt", m.Attempt())
+	}
+}
+
 // Fail ends the attempt for every member, unless it has ended already, and
 // closes the connection. The reason is session.ReasonRefused, which leaves
 // every member as Snapshot found it, until the member calls the Admitted
@@ -234,16 +249,32 @@ func (m *Member) awaitEnd(ctx context.Context, deadline time.Time) error {
 // early would fail the attempt once the grace period passed. It returns once
 // the session has ended, or ctx has.
 func (m *Member) Leave(ctx context.Context) error {
-	err := m.session.Leave(ctx)
-	if err == nil {
-		select {
-		case <-m.session.Done():
-			if !errors.Is(m.session.Err(), session.ErrClosed) {
-				err = m.session.Err()
-			}
-		case <-ctx.Done():
-			err = ctx.Err()
+	if err := m.MarkDone(ctx); err != nil {
+		return errors.Join(err, m.session.Close())
+	}
+	return m.WaitForEnd(ctx)
+}
+
+// MarkDone records that this member has completed its part of the attempt.
+// The caller keeps the connection until WaitForEnd can close it.
+func (m *Member) MarkDone(ctx context.Context) error {
+	return m.session.Leave(ctx)
+}
+
+// Err returns this member's observed session failure, if any.
+func (m *Member) Err() error { return m.session.Err() }
+
+// WaitForEnd keeps the member connected until the coordinator ends the
+// session or ctx is done, without reporting an outcome to the coordinator.
+func (m *Member) WaitForEnd(ctx context.Context) error {
+	var err error
+	select {
+	case <-m.session.Done():
+		if !errors.Is(m.session.Err(), session.ErrClosed) {
+			err = m.session.Err()
 		}
+	case <-ctx.Done():
+		err = ctx.Err()
 	}
 	return errors.Join(err, m.session.Close())
 }

@@ -41,12 +41,15 @@ var ForwardedSignals = []os.Signal{
 // lost, so it is slow.
 const DefaultPollInterval = 5 * time.Second
 
+// ContainerIDArgPrefix is the argument NRI passes to a group proxy before --.
+const ContainerIDArgPrefix = "--container-id="
+
 // Config is what Run needs from the process around it.
 type Config struct {
 	// ControlDir holds ColdStartFile, RestoreCompleteFile and
 	// RestoreFailedFile.
 	ControlDir string
-	// Args are the proxy's arguments: a "--", then the container's command.
+	// Args hold the optional group container ID, a "--", and the container's command.
 	Args []string
 	// ProcRoot is normally /proc. The restored PID is read relative to it.
 	ProcRoot string
@@ -80,6 +83,12 @@ func ControlDirFromEnv() string {
 // is how a restarted proxy knows the Pod's one restore is spent.
 func Run(cfg Config) int {
 	log := cfg.Log
+	var containerID string
+	if len(cfg.Args) > 0 {
+		if id, ok := strings.CutPrefix(cfg.Args[0], ContainerIDArgPrefix); ok {
+			containerID, cfg.Args = id, cfg.Args[1:]
+		}
+	}
 	// Look before waiting: a restore result already here was left by an earlier
 	// container, so the restore is spent. The same file arriving while the proxy
 	// waits is a fresh result, and waitForRestore cannot tell the two apart.
@@ -131,6 +140,10 @@ func Run(cfg Config) int {
 	if err != nil {
 		log.Error(err, "Invalid restore-complete file")
 		return podcontract.RestoreProxyErrorExitCode
+	}
+	if complete.ContainerID != "" && complete.ContainerID != containerID {
+		log.Info("Restore completed for an earlier container; restores are not repeatable")
+		return podcontract.RestoreNotRepeatableExitCode
 	}
 	pid := complete.PID
 	log.Info("Restore complete", "pid", pid, "cmdline", readCmdline(cfg.ProcRoot, pid))

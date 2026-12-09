@@ -9,13 +9,13 @@ import (
 	"net/netip"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	"k8s.io/utils/clock"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -148,19 +148,22 @@ func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 		{name: "after the attempt commits", committed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// The coordinator's clock runs behind the members', so it ends the
-			// session a moment past the deadline the members see.
-			members := joinUntil(t, 2, time.Now().Add(time.Second), 500*time.Millisecond)
-			if tc.committed {
-				each(t, members, func(ctx context.Context, m *Member) error { return m.Barrier(ctx, Admitted) })
-			}
-			time.Sleep(time.Until(members[1].session.Meta().Deadline))
+			synctest.Test(t, func(t *testing.T) {
+				deadline := time.Now()
+				s := &deadlineSession{
+					metaSession: metaSession{meta: session.Meta{Deadline: deadline}},
+					done:        make(chan struct{}),
+				}
+				m := &Member{session: s}
+				m.enteredAdmitted.Store(tc.committed)
+				// The coordinator reaches the deadline after the member does.
+				time.AfterFunc(time.Second, func() { close(s.done) })
 
-			require.NoError(t, members[1].Fail(within(t)))
-			for _, m := range members {
-				<-m.session.Done()
-				assert.ErrorIs(t, m.session.Err(), &session.AbortError{Reason: session.ReasonDeadlineExceeded})
-			}
+				require.NoError(t, m.Fail(t.Context()))
+				assert.Equal(t, time.Second, time.Since(deadline), "the member waits for the coordinator")
+				assert.Empty(t, s.failure, "the member must not publish its own reason")
+				assert.True(t, s.closed)
+			})
 		})
 	}
 }
@@ -169,15 +172,8 @@ func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 // and joins each of them.
 func joinAll(t *testing.T, n int) []*Member {
 	t.Helper()
-	return joinUntil(t, n, time.Now().Add(time.Hour), 0)
-}
-
-// joinUntil is joinAll for an attempt with deadline, whose coordinator's clock
-// runs lag behind the members'.
-func joinUntil(t *testing.T, n int, deadline time.Time, lag time.Duration) []*Member {
-	t.Helper()
-	srv := coordinatortest.Start(t, func(cfg *server.Config) { cfg.Clock = laggingClock{lag: lag} })
-	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline}
+	srv := coordinatortest.Start(t)
+	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: time.Now().Add(time.Hour)}
 	// Listed out of rank order: a member takes its rank from the session.
 	for rank := n - 1; rank >= 0; rank-- {
 		spec.Members = append(spec.Members, session.Member{ID: fmt.Sprintf("member-%d", rank), Rank: rank})
@@ -206,14 +202,29 @@ func each(t *testing.T, members []*Member, op func(context.Context, *Member) err
 	require.NoError(t, g.Wait())
 }
 
-// laggingClock runs lag behind the real clock, as a coordinator's clock may run
-// behind a member's.
-type laggingClock struct {
-	clock.RealClock
-	lag time.Duration
+// deadlineSession ends when the test's coordinator reaches its deadline.
+type deadlineSession struct {
+	metaSession
+	done    chan struct{}
+	failure string
+	closed  bool
 }
 
-func (c laggingClock) Now() time.Time { return time.Now().Add(-c.lag) }
+func (s *deadlineSession) Done() <-chan struct{} { return s.done }
+
+func (*deadlineSession) Err() error {
+	return &session.AbortError{Reason: session.ReasonDeadlineExceeded}
+}
+
+func (s *deadlineSession) Fail(_ context.Context, reason string) error {
+	s.failure = reason
+	return nil
+}
+
+func (s *deadlineSession) Close() error {
+	s.closed = true
+	return nil
+}
 
 // metaSession is a member's session of rank 0 that has only its Meta.
 type metaSession struct {

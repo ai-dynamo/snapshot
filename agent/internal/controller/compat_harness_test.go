@@ -68,8 +68,9 @@ func newGatedRestore(t *testing.T, mismatches ...compat.Mismatch) *gatedRestore 
 	w := makeTestController(t, pod, snapshot, content)
 	logs := &logRecorder{}
 	w.log = logr.New(&recordingSink{recorder: logs})
+	w.compatibility.log = w.log
 	comparison := &comparisonSpy{mismatches: mismatches}
-	w.compareFn = comparison.compare
+	w.compatibility.compare = comparison.compare
 
 	path := writeTestArtifact(t, w.config.Storage.BasePath, string(content.UID), &types.CheckpointManifest{
 		Artifact: types.ArtifactManifest{ContentUID: string(content.UID), ContainerName: gatedRestoreContainer},
@@ -112,8 +113,7 @@ func (r *gatedRestore) reconcile(t *testing.T) {
 // reports from.
 func (r *gatedRestore) runRestore(t *testing.T) bool {
 	t.Helper()
-	return r.controller.restorePodContainers(
-		context.Background(),
+	return r.controller.restorePodContainers(context.Background(),
 		r.pod,
 		&restorePlan{artifact: r.artifact, mappings: gatedRestoreMappings()},
 		fmt.Sprintf("%s/%s", r.pod.Namespace, r.pod.Name),

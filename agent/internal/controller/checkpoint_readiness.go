@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -36,6 +38,13 @@ type checkpointGate struct {
 	nextCheck   time.Time
 }
 
+// checkpointReadiness owns readiness probes for both capture paths.
+type checkpointReadiness struct {
+	checkpointGates *sync.Map
+	clientset       kubernetes.Interface
+	status          contentStatus
+}
+
 // getCheckpointGate returns the work order's gate, building it on the first
 // call. Without a checkpointReadinessProbe the gate is the container's Ready
 // condition, as before. With one, building it refuses a probe that can never
@@ -44,16 +53,16 @@ type checkpointGate struct {
 //
 // A nil gate means the work order failed here; err is then the error of
 // writing that status.
-func (w *NodeController) getCheckpointGate(
+func (w checkpointReadiness) getCheckpointGate(
 	ctx context.Context,
 	content *snapshotv1alpha1.PodSnapshotContent,
 	pod *corev1.Pod,
-	containerName string,
+	containerName string, exec lifecyclehooks.Execer, httpClient *http.Client,
 ) (*checkpointGate, error) {
 	if gate, ok := w.checkpointGates.Load(content.Name); ok {
 		return gate.(*checkpointGate), nil
 	}
-	gate, err := newCheckpointGate(findCheckpointReadinessProbe(content, containerName), w.hookExec, w.hookHTTP)
+	gate, err := newCheckpointGate(findCheckpointReadinessProbe(content, containerName), exec, httpClient)
 	if err == nil {
 		err = gate.handler.Check(pod, containerName)
 	}
@@ -62,7 +71,7 @@ func (w *NodeController) getCheckpointGate(
 		err = fmt.Errorf("checkpoint readiness probe of container %q: %w", containerName, err)
 		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
 			reasonInvalidCheckpointReadinessProbe, err.Error())
-		return nil, w.setSnapshotContentFailed(ctx, content, reasonInvalidCheckpointReadinessProbe, err)
+		return nil, w.status.setSnapshotContentFailed(ctx, content, reasonInvalidCheckpointReadinessProbe, err)
 	}
 	if gate.emitEvents {
 		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeNormal,

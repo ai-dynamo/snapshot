@@ -67,6 +67,13 @@ func IsCleanupFailure(err error) bool {
 	return errors.As(err, &cleanup)
 }
 
+// CheckpointResult reports publication and what the dump did before it returned.
+type CheckpointResult struct {
+	Artifact    *pagebroker.PublishedArtifact
+	SourceEnded bool
+	DumpRetries int
+}
+
 // sourceNeedsRecoveryError reports a failure after CUDA or CRIU had already touched the source,
 // which leaves it suspended rather than running. What becomes of it is the caller's decision.
 //
@@ -186,6 +193,7 @@ type checkpointPhaseTimings struct {
 	OverlayCaptureDuration time.Duration
 	// DumpRetries counts repeats of the dump against the same suspended tree.
 	DumpRetries int
+	SourceEnded bool
 	// GroupDuration is the time a pod group member spent at the group's
 	// barriers, mostly waiting for the other members.
 	GroupDuration time.Duration
@@ -194,12 +202,18 @@ type checkpointPhaseTimings struct {
 // Checkpoint captures a container through PageBroker and commits its artifact.
 // The broker owns storage publication and, when supported, CUDA CustomStorage.
 func Checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req CheckpointRequest, cfg *types.AgentConfig) (*pagebroker.PublishedArtifact, error) {
+	result, err := checkpoint(ctx, rt, log, req, cfg, inspectContainer)
+	return result.Artifact, err
+}
+
+// CheckpointMember captures a group member and returns the evidence its recovery needs.
+func CheckpointMember(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req CheckpointRequest, cfg *types.AgentConfig) (CheckpointResult, error) {
 	return checkpoint(ctx, rt, log, req, cfg, inspectContainer)
 }
 
 func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req CheckpointRequest, cfg *types.AgentConfig,
 	inspect func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error),
-) (artifact *pagebroker.PublishedArtifact, retErr error) {
+) (result CheckpointResult, retErr error) {
 	ctx = logr.NewContext(ctx, log)
 	checkpointStart := time.Now()
 	log.Info("=== Starting checkpoint operation ===")
@@ -244,7 +258,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	var finalDir string
 	if bound {
 		if err := coordination.ValidateBinding(req.StoreID, req.ContentUID, req.ContainerName); err != nil {
-			return nil, failStep(StepResolveCheckpointPath, fmt.Errorf("validate storage binding: %w", err))
+			return result, failStep(StepResolveCheckpointPath, fmt.Errorf("validate storage binding: %w", err))
 		}
 		target = &pagebroker.ArtifactTarget{
 			StoreId: req.StoreID,
@@ -257,19 +271,19 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		var err error
 		finalDir, err = nsmount.ResolveArtifactPath(cfg.Storage.BasePath, req.ContentUID, req.ContainerName)
 		if err != nil {
-			return nil, failStep(StepResolveCheckpointPath, err)
+			return result, failStep(StepResolveCheckpointPath, err)
 		}
 	}
 	state, gpuDeviceMapDuration, err := inspect(ctx, rt, log, req)
 	if err != nil {
-		return nil, failStep(StepInspectSource, err)
+		return result, failStep(StepInspectSource, err)
 	}
 	usePageBrokerGPU := cfg.CustomStorageAvailable && len(state.CUDAHostPIDs) > 0
 	var executionContext *pagebroker.GpuContext
 	if usePageBrokerGPU {
 		executionContext, err = pagebroker.NewGPUContext(state.CUDANSPIDs, cuda.GPUUUIDs(state.GPUs), "")
 		if err != nil {
-			return nil, failStep(StepBuildGPUContext, err)
+			return result, failStep(StepBuildGPUContext, err)
 		}
 	}
 	preparationAttempted = true
@@ -277,27 +291,27 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	tmpDir, gpu, err = prepareCheckpointTarget(ctx, broker, transactionID, bound, target, finalDir, executionContext)
 	if err != nil {
 		preparationAttempted = !pagebroker.IsDialError(err)
-		return nil, failStep(StepPrepareCheckpoint, err)
+		return result, failStep(StepPrepareCheckpoint, err)
 	}
 
 	state.CuInterpose, err = inspectCuInterpose(ctx, state, req.CuInterposeRequested)
 	if err != nil {
-		return nil, failStep(StepInspectCuInterpose, err)
+		return result, failStep(StepInspectCuInterpose, err)
 	}
 	cudaJobFile := ""
 	if len(state.CUDAHostPIDs) > 0 && !usePageBrokerGPU {
 		cudaJobFile, err = cuda.StageJobFile(state.RootFS, tmpDir)
 		if err != nil {
-			return nil, failStep(StepStageCUDAJobFile, err)
+			return result, failStep(StepStageCUDAJobFile, err)
 		}
 		if err := cuda.CheckJobFile(cudaJobFile, len(state.GPUs.Devices), state.CuInterpose.UsesCoordinator()); err != nil {
-			return nil, failStep(StepStageCUDAJobFile, err)
+			return result, failStep(StepStageCUDAJobFile, err)
 		}
 	}
 
 	criuOpts, data, err := configureCheckpoint(log, state, req, cfg, tmpDir, usePageBrokerGPU)
 	if err != nil {
-		return nil, failStep(StepConfigureCheckpoint, err)
+		return result, failStep(StepConfigureCheckpoint, err)
 	}
 	// checkProcesses checks that the source is still the one inspected above,
 	// after a step that waited on something else.
@@ -313,11 +327,11 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		// staging, so a refusal leaves the source as Snapshot found it.
 		admitStart := time.Now()
 		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, checkProcesses); err != nil {
-			return nil, failStep(StepAdmitGroup, err)
+			return result, failStep(StepAdmitGroup, err)
 		}
 		admitDuration = time.Since(admitStart)
 		if err := checkProcesses(); err != nil {
-			return nil, failStep(StepInspectSource, err)
+			return result, failStep(StepInspectSource, err)
 		}
 	}
 
@@ -325,11 +339,11 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	// staging, so a record that cannot be written leaves the source as found.
 	if req.RecordStarted != nil {
 		if err := req.RecordStarted(ctx); err != nil {
-			return nil, failStep(StepRecordStart, err)
+			return result, failStep(StepRecordStart, err)
 		}
 		// The source can change while the status write is in flight.
 		if err := checkProcesses(); err != nil {
-			return nil, failStep(StepInspectSource, err)
+			return result, failStep(StepInspectSource, err)
 		}
 	}
 
@@ -355,31 +369,31 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 
 	captureTimings, err := captureCheckpointFunc(ctx, criuOpts, &cfg.CRIU, data, state, tmpDir, cudaJobFile, log, gpu, req.DumpRetriesRemaining, req.DumpWorthRepeating, req.OnDumpRepeat, beforeGroupDump)
+	if captureTimings != nil {
+		result.DumpRetries = captureTimings.DumpRetries
+		result.SourceEnded = captureTimings.SourceEnded
+	}
 	if err != nil {
 		if req.Group != nil {
-			return nil, err
+			return result, err
 		}
-		repeats := 0
-		if captureTimings != nil {
-			repeats = captureTimings.DumpRetries
-		}
-		return nil, sourceNeedsRecovery(err, state.CUDAHostPIDs, data.CuInterpose.UsesCoordinator(), usePageBrokerGPU, repeats)
+		return result, sourceNeedsRecovery(err, state.CUDAHostPIDs, data.CuInterpose.UsesCoordinator(), usePageBrokerGPU, result.DumpRetries)
 	}
-
+	result.SourceEnded = true
 	dumpComplete = true
 
 	// A CUDA process can exit between the last live check and CRIU freezing
 	// the tree. Restore must be able to find every manifest PID in the dump.
 	if req.Group != nil && len(data.CUDA.PIDs) > 0 {
 		if err := criu.CheckDumpedPIDs(tmpDir, data.CUDA.PIDs); err != nil {
-			return nil, failStep(StepDumpCRIU, err)
+			return result, failStep(StepDumpCRIU, err)
 		}
 	}
 
 	switchStart := time.Now()
-	artifact, err = commitCheckpointArtifact(ctx, broker, transactionID, bound, req.StoreID)
+	result.Artifact, err = commitCheckpointArtifact(ctx, broker, transactionID, bound, req.StoreID)
 	if err != nil {
-		return nil, failStep(StepCommitCheckpoint, err)
+		return result, failStep(StepCommitCheckpoint, err)
 	}
 	committed = true
 	switchDuration := time.Since(switchStart)
@@ -416,7 +430,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	}
 	log.Info("Checkpoint timing summary", "checkpoint", summary)
 
-	return artifact, nil
+	return result, nil
 }
 
 func checkCaptureCUDAProcesses(pid int, cudaPIDs []int) error {
@@ -797,6 +811,7 @@ func dumpCheckpoint(
 		return failStep(StepDumpCRIU, err)
 	}
 	timings.CRIUDumpDuration = criuDumpDuration
+	timings.SourceEnded = true
 
 	// Recorded from the images CRIU wrote, so the manifest states what the
 	// dump did rather than what the node was expected to allow.

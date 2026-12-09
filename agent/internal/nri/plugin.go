@@ -26,6 +26,7 @@ import (
 	ktypes "k8s.io/apimachinery/pkg/types"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/restoreproxy"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
@@ -213,11 +214,18 @@ func dropsArgs(nriVersion string) bool {
 // retries it: running the image's own command instead would start the
 // workload from scratch in a container the agent is about to restore into.
 func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
-	if _, ok := pod.GetAnnotations()[podcontract.RestoreFromAnnotation]; !ok {
+	annotations := pod.GetAnnotations()
+	_, standalone := annotations[podcontract.RestoreFromAnnotation]
+	_, group := annotations[podcontract.RestoreFromGroupAnnotation]
+	_, claimed := annotations[podcontract.RestoreGroupUIDAnnotation]
+	if !standalone && !group && !claimed {
 		return nil, nil, nil
 	}
 	if p.hostNamespace != "" && pod.GetNamespace() != p.hostNamespace {
 		return nil, nil, nil
+	}
+	if claimed && !group {
+		return nil, nil, fmt.Errorf("snapshot: a claimed Pod must declare %s", podcontract.RestoreFromGroupAnnotation)
 	}
 	namespace, name, uid := podIdentity(pod)
 	log := p.log.WithValues("pod", namespace+"/"+name, "container", ctr.GetName())
@@ -225,10 +233,8 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *
 	lookupCtx, cancel := context.WithTimeout(ctx, lookupTimeout)
 	defer cancel()
 	destinations, err := p.restorer.RestoreDestinations(lookupCtx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name:        name,
-		Namespace:   namespace,
-		UID:         ktypes.UID(uid),
-		Annotations: pod.GetAnnotations(),
+		Name: name, Namespace: namespace, UID: ktypes.UID(uid),
+		Annotations: annotations, Labels: pod.GetLabels(),
 	}})
 	if err != nil {
 		log.Error(err, "Cannot resolve restore destinations")
@@ -252,7 +258,11 @@ func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *
 	adjust := &api.ContainerAdjustment{}
 	// The container's own command follows the proxy, after a "--" used for in-place cold start.
 	// ctr.GetArgs() contains the container's own command and arguments.
-	adjust.SetArgs(append([]string{podcontract.RestoreProxyPath, "--"}, ctr.GetArgs()...))
+	args := []string{podcontract.RestoreProxyPath}
+	if group {
+		args = append(args, restoreproxy.ContainerIDArgPrefix+snapshotruntime.StripCRIScheme(ctr.GetId()))
+	}
+	adjust.SetArgs(append(append(args, "--"), ctr.GetArgs()...))
 	p.created.Store(ctr.GetId(), destination{
 		pod:       ktypes.NamespacedName{Namespace: namespace, Name: name},
 		uid:       ktypes.UID(uid),

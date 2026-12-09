@@ -25,7 +25,6 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -151,22 +150,21 @@ func contentScheme(t *testing.T) *runtime.Scheme {
 // different index state override w.contentIndexer after construction.
 func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Object) *NodeController {
 	t.Helper()
-	s := contentScheme(t)
-	w := &NodeController{
-		config:    &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}},
-		clientset: k8sfake.NewClientset(),
-		client: crfake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
-			WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).Build(),
-		runtime:      &fakeRuntime{},
-		log:          logr.Discard(),
-		captureQueue: newTestCaptureQueue(t),
-		// The capture path recovers the source on failure, which signals it.
-		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
-		hostProcPath: "/proc",
-	}
-	// Set the clock and requeue as newDefaultController does.
-	w.nowFn = time.Now
-	w.requeueCaptureFn = w.captureQueue.AddAfter
+	typed := crfake.NewClientBuilder().WithScheme(contentScheme(t)).WithObjects(objs...).
+		WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).Build()
+	return captureTestController(t, fc, typed, objs...)
+}
+
+func captureTestController(t *testing.T, fc *fakeCheckpointer, typed client.Client, objs ...client.Object) *NodeController {
+	t.Helper()
+	cfg := &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}}
+	w := newDefaultController(cfg, k8sfake.NewClientset(), typed, nil, &fakeRuntime{}, noopInjector{}, logr.Discard())
+	t.Cleanup(w.captureQueue.ShutDown)
+	t.Cleanup(w.restoreQueue.ShutDown)
+	w.hostProcPath = "/proc"
+	w.sendSignalFn = (&testNodeProcesses{}).Signal
+	w.reviveGPUProcessesFn = (&testNodeProcesses{}).Revive
+	w.manifests.fetch = nil
 	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
 	for _, o := range objs {
 		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
@@ -176,19 +174,8 @@ func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Objec
 		}
 	}
 	w.checkpointFn = fc.fn
+	w.memberCapture = w.newMemberCapture()
 	return w
-}
-
-// newTestCaptureQueue builds the capture workqueue with the production rate limiter, shut down at
-// test end so its delaying goroutine does not outlive the test.
-func newTestCaptureQueue(t *testing.T) workqueue.TypedRateLimitingInterface[string] {
-	t.Helper()
-	q := workqueue.NewTypedRateLimitingQueueWithConfig(
-		workqueue.DefaultTypedControllerRateLimiter[string](),
-		workqueue.TypedRateLimitingQueueConfig[string]{Name: "capture-contents-test"},
-	)
-	t.Cleanup(q.ShutDown)
-	return q
 }
 
 // makeWorkOrder builds a PodSnapshotContent work order pinned to a node.

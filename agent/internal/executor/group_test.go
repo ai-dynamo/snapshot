@@ -17,6 +17,7 @@ import (
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8stypes "k8s.io/apimachinery/pkg/types"
@@ -43,6 +44,11 @@ func TestGroupRestoreRefusesAnotherMembersArtifact(t *testing.T) {
 	}{
 		{name: "the member's own artifact", captured: capturedAs("worker", "leader", "worker")},
 		{name: "an artifact captured on its own", want: "not captured as a member of a pod group"},
+		{
+			name:     "another member's artifact at the same rank",
+			captured: capturedAs("saved-worker", "leader", "saved-worker"),
+			want:     "the artifact is member saved-worker at rank 1 of its capture, not member worker at rank 1",
+		},
 		{
 			name:     "another member's artifact",
 			captured: capturedAs("leader", "leader", "worker"),
@@ -239,6 +245,7 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			req := RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: tc.targetPodIP, WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination: testGroupRestoreDestination{},
 			}
 			_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
 
@@ -306,12 +313,13 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 	for _, tc := range []struct {
 		name      string
 		recordErr error
+		writeErr  error
 		wantSteps []string
 		wantStep  Step
 	}{
 		{
 			name:      "the record is written",
-			wantSteps: []string{"record", "mount the bundle"},
+			wantSteps: []string{"record", "write environment", "mount the bundle"},
 			wantStep:  StepMountBundle,
 		},
 		{
@@ -319,6 +327,12 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 			recordErr: errors.New("the API server refused the write"),
 			wantSteps: []string{"record"},
 			wantStep:  StepRecordGroupStart,
+		},
+		{
+			name:      "the environment cannot be written",
+			writeErr:  errors.New("control volume is read-only"),
+			wantSteps: []string{"record", "write environment"},
+			wantStep:  StepWriteRefreshEnv,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -328,6 +342,14 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
 
 			var steps []string
+			originalExec := execNSRestoreFunc
+			t.Cleanup(func() { execNSRestoreFunc = originalExec })
+			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot,
+				nsmount.MountPoint, string, *pagebroker.CustomStorageExecution,
+			) (*RestoreInNamespaceResult, error) {
+				steps = append(steps, "run nsrestore")
+				return nil, errors.New("unexpected nsrestore")
+			}
 			mounter := stoppingMounter{stop: func() error {
 				steps = append(steps, "mount the bundle")
 				return errors.New("stop at the first irreversible step")
@@ -335,6 +357,10 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 			req := RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination: testGroupRestoreDestination{writeEnvironment: func(context.Context, *specs.Process) error {
+					steps = append(steps, "write environment")
+					return tc.writeErr
+				}},
 				RecordMemberStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
@@ -343,6 +369,9 @@ func TestGroupRestoreRecordsThatTheMemberStartedBeforeItsFirstIrreversibleStep(t
 			_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
 
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
+			if tc.writeErr != nil {
+				require.ErrorIs(t, err, tc.writeErr)
+			}
 			assert.Equal(t, tc.wantSteps, steps)
 			outcome := <-peerEnded
 			assert.True(t, outcome.committed, "whether the peer passed the admitted barrier")
@@ -379,7 +408,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				if tc.replaced {
 					return changeDuringGroupWait(s, group.NetFreeze, func() { rt.pid++ })
 				}
@@ -499,11 +528,12 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 // then fails at its commit. The attempt has ended, and never runs again, so
 // the dump is released rather than kept for a commit that cannot come.
 func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
-	deadline := time.Now().Add(2 * time.Second)
-	member, peer := joinMembersUntil(t, deadline)
-	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
 	requests := make(chan string, 8)
 	socket := recordCheckpointStaging(t, t.TempDir(), requests)
+	srv := coordinatortest.Start(t)
+	deadline := time.Now().Add(2 * time.Second)
+	member, peer := joinMembersOver(t, srv, deadline, nil)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
 	// The capture's context ends at the attempt's deadline, as its caller's does.
 	ctx, cancel := context.WithDeadline(groupTestContext(t), deadline)
 	defer cancel()
@@ -535,7 +565,7 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
 	ctx, endCapture := context.WithCancel(groupTestContext(t))
 	defer endCapture()
-	member, peer := joinMembersOver(t, time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
+	member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Hour), func(s coordinator.Session) coordinator.Session {
 		return afterBarrier{Session: s, barrier: group.NetFreeze, after: endCapture}
 	})
 	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
@@ -611,6 +641,7 @@ func TestGroupRestoreFailsTheAttemptBeforeItsCleanup(t *testing.T) {
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		GroupDestination:            testGroupRestoreDestination{},
 		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
 	}
 	returned := make(chan error, 1)
@@ -639,7 +670,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 		{
 			name:      "the peer arrives late",
 			wantSteps: []string{"unmount staging", "validate", "the peer arrives at release", "validate", "unmount bundle"},
-			want:      RestoreResult{PlaceholderHostPID: 123, RestoredPID: 4242},
+			want:      RestoreResult{RestoredPID: 4242},
 		},
 		{
 			name:      "the peer fails instead of arriving",
@@ -676,6 +707,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			req := RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination:            testGroupRestoreDestination{},
 				PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
 			}
 			var restored RestoreResult
@@ -750,6 +782,7 @@ func TestGroupRestoreThatPanicsFailsTheAttempt(t *testing.T) {
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		GroupDestination: testGroupRestoreDestination{},
 	}
 
 	require.PanicsWithValue(t, "the bundle mount panicked", func() {
@@ -762,21 +795,14 @@ func TestGroupRestoreThatPanicsFailsTheAttempt(t *testing.T) {
 // members, member-0 and member-1, and joins both.
 func joinMembers(t *testing.T) (*group.Member, *group.Member) {
 	t.Helper()
-	return joinMembersUntil(t, time.Now().Add(time.Hour))
+	return joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Hour), nil)
 }
 
-// joinMembersUntil is joinMembers for an attempt with deadline.
-func joinMembersUntil(t *testing.T, deadline time.Time) (*group.Member, *group.Member) {
-	t.Helper()
-	return joinMembersOver(t, deadline, func(s coordinator.Session) coordinator.Session { return s })
-}
-
-// joinMembersOver is joinMembersUntil, with member-0 over what wrap returns
-// for its session.
-func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Session) coordinator.Session,
+// joinMembersOver creates a session on srv and joins both test members. When
+// wrap is set, it wraps member-0's session.
+func joinMembersOver(t *testing.T, srv *coordinatortest.Coordinator, deadline time.Time, wrap func(coordinator.Session) coordinator.Session,
 ) (*group.Member, *group.Member) {
 	t.Helper()
-	srv := coordinatortest.Start(t)
 	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline,
 		Members: []session.Member{{ID: "member-0", Rank: 0}, {ID: "member-1", Rank: 1}}}
 	require.NoError(t, srv.Ensure(groupTestContext(t), spec))
@@ -785,7 +811,7 @@ func joinMembersOver(t *testing.T, deadline time.Time, wrap func(coordinator.Ses
 		id := fmt.Sprintf("member-%d", rank)
 		s, err := coordinator.Connect(groupTestContext(t), srv.Config(spec.UID, id))
 		require.NoError(t, err)
-		if rank == 0 {
+		if rank == 0 && wrap != nil {
 			s = wrap(s)
 		}
 		m := group.NewMember(s, string(spec.UID), id)

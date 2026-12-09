@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -21,7 +22,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes/fake"
@@ -36,12 +39,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
-	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/coordinator"
 )
 
 const (
@@ -54,9 +59,12 @@ type fakeRuntime struct {
 	containerIDByPod     string
 	resolvedContainerIDs []string
 	resolveContainerPID  int
+	resolveContainerPIDs map[string]int
 	terminateContainerFn func(context.Context, string) error
+	containerStateFn     func(context.Context, string) (runtimeapi.ContainerState, error)
 	// podUID is the Pod's UID on the node, as the runtime reports it.
-	podUID string
+	podUID   string
+	podUIDFn func(context.Context, string) (string, error)
 }
 
 var _ snapshotruntime.Runtime = (*fakeRuntime)(nil)
@@ -66,7 +74,11 @@ func (r *fakeRuntime) ResolveContainer(_ context.Context, id string) (int, *spec
 	defer r.mu.Unlock()
 	r.resolvedContainerIDs = append(r.resolvedContainerIDs, id)
 	if r.resolveContainerPID > 0 {
-		return r.resolveContainerPID, &specs.Spec{}, nil
+		pid := r.resolveContainerPID
+		if mapped, ok := r.resolveContainerPIDs[id]; ok {
+			pid = mapped
+		}
+		return pid, &specs.Spec{}, nil
 	}
 	return 0, nil, errors.New("not implemented")
 }
@@ -88,17 +100,23 @@ func (r *fakeRuntime) ResolveContainerImageID(_ context.Context, _ string) (stri
 	return "", errors.New("not implemented")
 }
 
-func (r *fakeRuntime) ResolveContainerPodUID(_ context.Context, _ string) (string, error) {
+func (r *fakeRuntime) ResolveContainerPodUID(ctx context.Context, id string) (string, error) {
+	if r.podUIDFn != nil {
+		return r.podUIDFn(ctx, id)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.podUID != "" {
 		return r.podUID, nil
 	}
-	return "", errors.New("not implemented")
+	return "", errors.New("the runtime cannot identify the Pod UID")
 }
 
-func (r *fakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
-	return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("not implemented")
+func (r *fakeRuntime) ContainerState(ctx context.Context, id string) (runtimeapi.ContainerState, error) {
+	if r.containerStateFn != nil {
+		return r.containerStateFn(ctx, id)
+	}
+	return runtimeapi.ContainerState_CONTAINER_RUNNING, nil
 }
 
 func (r *fakeRuntime) TerminateContainer(ctx context.Context, id string) error {
@@ -151,10 +169,14 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		testr.New(t),
 	)
 	t.Cleanup(w.restoreQueue.ShutDown)
-	if w.checkpointFn == nil || w.restoreFn == nil || w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil || w.controlSentinelExistsFn == nil || w.sendSignalFn == nil || w.restoreQueue == nil {
+	if w.checkpointFn == nil || w.restoreFn == nil || w.podVolumes == nil || w.restoreQueue == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
-	if w.compareFn == nil {
+	if w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil ||
+		w.controlSentinelExistsFn == nil || w.sendSignalFn == nil {
+		t.Fatal("default controller must initialize standalone marker and signal operations")
+	}
+	if w.compatibility.compare == nil {
 		t.Fatal("default controller must compare restore compatibility")
 	}
 }
@@ -181,30 +203,29 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		clientBuilder = clientBuilder.WithRuntimeObjects(pod)
 	}
 	clientBuilder = clientBuilder.WithStatusSubresource(&corev1.Pod{})
-	w := &NodeController{
-		config: &types.AgentConfig{
-			NodeName: testNodeName,
-			Storage:  types.StorageSpec{Type: "pvc", BasePath: t.TempDir()},
-		},
-		clientset:                 fake.NewClientset(coreObjects...),
-		client:                    clientBuilder.Build(),
-		runtime:                   &fakeRuntime{},
-		injector:                  noopInjector{},
-		restoreFn:                 executor.Restore,
-		writeControlSentinelFn:    func(int, string, []byte) error { return nil },
-		writePodControlSentinelFn: func(string, string, string, []byte) error { return nil },
-		controlSentinelExistsFn:   func(int, string) (bool, error) { return false, nil },
-		sendSignalFn:              func(logr.Logger, int, syscall.Signal, string) error { return nil },
-		restoreQueue:              workqueue.NewTypedDelayingQueue[client.ObjectKey](),
-		compareFn:                 compat.Compare,
-		log:                       testr.New(t),
-		captureQueue:              newTestCaptureQueue(t),
-		stopCh:                    make(chan struct{}),
+	cfg := &types.AgentConfig{
+		NodeName: testNodeName,
+		Storage:  types.StorageSpec{Type: "pvc", BasePath: t.TempDir()},
 	}
-	// Set the clock and requeue as newDefaultController does.
-	w.nowFn = time.Now
-	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w := newDefaultController(cfg, fake.NewClientset(coreObjects...), clientBuilder.Build(), nil, &fakeRuntime{}, noopInjector{}, testr.New(t))
+	w.podVolumes = &recordedRestoreVolumes{
+		PodControlVolumes: snapshotruntime.PodControlVolumes{PodsDir: t.TempDir()},
+		read:              func(string, string, string) ([]byte, error) { return nil, nil },
+		write:             func(context.Context, string, string, string, []byte) error { return nil },
+	}
+	w.manifests.fetch = nil
+	w.restorePodLister = corev1listers.NewPodLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc}))
+	w.sendSignalFn = (&testNodeProcesses{}).Signal
+	w.reviveGPUProcessesFn = (&testNodeProcesses{}).Revive
+	w.groupStatus = targetstatus.NewWriter(w.clientset)
+	w.writeControlSentinelFn = func(int, string, []byte) error { return nil }
+	w.controlSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
+	w.writePodControlSentinelFn = func(uid, container, name string, data []byte) error {
+		return w.podVolumes.Write(context.Background(), uid, container, name, data)
+	}
 	t.Cleanup(w.restoreQueue.ShutDown)
+	t.Cleanup(w.captureQueue.ShutDown)
+	w.memberCapture = w.newMemberCapture()
 	return w
 }
 
@@ -472,7 +493,7 @@ func TestProcessRestoreQueueItemUsesCachedPod(t *testing.T) {
 	w := makeTestController(t, pod)
 	w.restoreQueue.ShutDown()
 	testClock := clocktesting.NewFakeClock(time.Now())
-	w.restoreQueue = workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[client.ObjectKey]{Clock: testClock})
+	w.restoreQueue = workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[client.ObjectKey](), workqueue.TypedRateLimitingQueueConfig[client.ObjectKey]{Clock: testClock})
 	t.Cleanup(w.restoreQueue.ShutDown)
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, indexer.Add(pod))
@@ -509,6 +530,84 @@ func TestPreflightRestore(t *testing.T) {
 	assert.Equal(t, "main", plan.artifact.SourceContainerName)
 	assert.Equal(t, path, plan.artifact.Path)
 	assert.Equal(t, []podcontract.ContainerMapping{{Source: "main", Destination: "main"}}, plan.mappings)
+}
+
+func TestStandaloneRestoreRefusesGroupMembership(t *testing.T) {
+	for _, field := range []string{"PodSnapshot", "PodSnapshotContent"} {
+		t.Run(field, func(t *testing.T) {
+			pod := restorePod(map[string]string{
+				podcontract.RestoreFromAnnotation: "snapshot-a", podcontract.SkipCompatCheckAnnotation: "true",
+			})
+			snapshot, content := readySnapshotObjects()
+			membership := &snapshotv1alpha1.PodGroupSnapshotMembership{
+				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+				MemberID:       "leader",
+			}
+			if field == "PodSnapshot" {
+				snapshot.Spec.PodGroup = membership
+				// Membership can be refused even before the snapshot is Ready.
+				snapshot.Status = snapshotv1alpha1.PodSnapshotStatus{}
+			} else {
+				content.Spec.PodGroup = membership
+				content.Status = snapshotv1alpha1.PodSnapshotContentStatus{}
+			}
+			w := makeTestController(t, pod, snapshot, content)
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				t.Fatal("standalone restore must not execute for a group member")
+				return executor.RestoreResult{}, nil
+			}
+			require.Nil(t, w.podGroups)
+			require.True(t, w.compatibility.skipCompatCheckRequested(pod))
+
+			assert.False(t, w.reconcileRestorePod(t.Context(), pod))
+			payload := string(lastPodStatusApply(t, w).GetPatch())
+			assert.Contains(t, payload, podcontract.RestoreReasonIncompatible)
+			assert.Contains(t, payload, "Member leader of PodGroupSnapshotContent captured-pair restores only with its group")
+		})
+	}
+}
+
+func TestStandaloneGroupMemberRefusalDoesNotReachAReplacementPod(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, _ := readySnapshotObjects()
+	snapshot.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
+		ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+		MemberID:       "leader",
+	}
+	snapshot.Status = snapshotv1alpha1.PodSnapshotStatus{}
+	w := makeTestController(t, pod, snapshot)
+	clientset := w.clientset.(*fake.Clientset)
+	pods := clientset.CoreV1().Pods(pod.Namespace)
+	replacement := pod.DeepCopy()
+	replacement.UID = "replacement-uid"
+	replacement.Annotations = map[string]string{podcontract.RestoreFromGroupAnnotation: "another-snapshot"}
+	failReads(w, func(obj client.Object) error {
+		if _, reading := obj.(*snapshotv1alpha1.PodSnapshot); reading {
+			require.NoError(t, pods.Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+			_, err := pods.Create(t.Context(), replacement, metav1.CreateOptions{})
+			require.NoError(t, err)
+		}
+		return nil
+	})
+	clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		if action.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		var patch corev1.Pod
+		require.NoError(t, json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch))
+		if patch.UID != "" && patch.UID != replacement.UID {
+			return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), pod.Name, errors.New("stale Pod UID"))
+		}
+		return false, nil, nil
+	})
+
+	assert.True(t, w.reconcileRestorePod(t.Context(), pod), "a conflict requeues through the normal routing check")
+
+	live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, replacement.UID, live.UID)
+	assert.Nil(t, findRestoredCondition(live), "the stale preflight must not report on the replacement")
+	assert.Empty(t, eventsForReason(clientset, podcontract.RestoreReasonIncompatible))
 }
 
 func TestReconcileRestorePodRunsMappedDestinationsConcurrently(t *testing.T) {
@@ -1465,6 +1564,78 @@ func TestReconcileRestorePodRunsPreflightOnce(t *testing.T) {
 	assert.Equal(t, 2, getCalls, "preflight should read PodSnapshot and PodSnapshotContent once")
 }
 
+func TestGroupRestoreFinalizerPatchPreservesConcurrentChanges(t *testing.T) {
+	for _, row := range []struct {
+		name          string
+		add, replaced bool
+	}{
+		{name: "add", add: true},
+		{name: "remove"},
+		{name: "add after replacement", add: true, replaced: true},
+		{name: "remove after replacement", replaced: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Log("Race a member's finalizer patch with another writer")
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			pod.ResourceVersion = "1"
+			if !row.add {
+				pod.Finalizers = []string{restorePodFinalizer}
+				setPodCondition(&pod.Status, corev1.PodCondition{Type: podcontract.RestoredCondition,
+					Status: corev1.ConditionTrue, Reason: podcontract.RestoreReasonSucceeded})
+			}
+			h := newRestoreHarness(t, rg)
+			h.setup().sessionConfig = func(context.Context, string, string, group.SessionNode) (coordinator.Config, error) {
+				return coordinator.Config{}, group.ErrNoAttempt
+			}
+			const other = "other.example.com/protect"
+			writes := 0
+			h.prependPodReactor("patch", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				if action.GetSubresource() != "" {
+					return false, nil, nil
+				}
+				writes++
+				var patch corev1.Pod
+				if err := json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &patch); err != nil {
+					return true, nil, err
+				}
+				assert.Equal(t, pod.UID, patch.UID)
+				if writes == 1 {
+					assert.Equal(t, "1", patch.ResourceVersion)
+					obj, err := h.pods.Tracker().Get(action.GetResource(), pod.Namespace, pod.Name)
+					if err != nil {
+						return true, nil, err
+					}
+					live := obj.(*corev1.Pod)
+					live.ResourceVersion = "2"
+					live.Finalizers = append(live.Finalizers, other)
+					if row.replaced {
+						live.UID = "replacement"
+					}
+					if err := h.pods.Tracker().Update(action.GetResource(), live, pod.Namespace); err != nil {
+						return true, nil, err
+					}
+					return true, nil, apierrors.NewConflict(action.GetResource().GroupResource(), pod.Name, errors.New("Pod changed"))
+				}
+				assert.Equal(t, "2", patch.ResourceVersion)
+				return false, nil, nil
+			})
+			h.step()
+			h.reconcile(pod)
+
+			live := h.live(pod)
+			assert.Contains(t, live.Finalizers, other)
+			if row.replaced {
+				assert.Equal(t, 1, writes, "do not retry on the replacement")
+				assert.Equal(t, !row.add, hasFinalizer(live, restorePodFinalizer))
+			} else {
+				assert.Equal(t, 2, writes)
+				assert.Equal(t, row.add, hasFinalizer(live, restorePodFinalizer))
+			}
+		})
+	}
+}
+
 func TestRestoreFinalizerIsNotAddedWhilePreflightIsPending(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "missing-snapshot"})
 	w := makeTestController(t, pod)
@@ -2042,14 +2213,84 @@ func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T
 	require.NoError(t, err)
 }
 
+func TestRestoreDestinationsForGroup(t *testing.T) {
+	pod := restorePod(map[string]string{
+		podcontract.RestoreFromGroupAnnotation:   "pair",
+		podcontract.RestoreGroupLabelsAnnotation: "replica",
+		podcontract.RestoreMemberLabelAnnotation: "member",
+	})
+	pod.Labels = map[string]string{"replica": "1", "member": "worker"}
+	t.Run("pod groups are disabled", func(t *testing.T) {
+		target := pod.DeepCopy()
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		w := makeTestController(t, target)
+		got, err := w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "pod groups are disabled on this agent")
+		assert.Empty(t, got)
+
+		got, err = w.RestoreDestinations(t.Context(), multiRestorePod())
+		require.NoError(t, err)
+		assert.Equal(t, []string{"engine-0", "engine-1"}, got)
+	})
+
+	t.Run("explicit map before any claim or snapshot", func(t *testing.T) {
+		target := pod.DeepCopy()
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		w := makeTestController(t, target)
+		w.EnablePodGroups(group.DiscoveryConfig{Selector: labels.Everything()})
+		got, err := w.RestoreDestinations(t.Context(), target)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"engine"}, got)
+
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine,main=copy"
+		_, err = w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "names 2 destinations")
+
+		delete(target.Labels, "member")
+		target.Annotations[podcontract.RestoreContainerMapAnnotation] = "main=engine"
+		_, err = w.RestoreDestinations(t.Context(), target)
+		require.ErrorContains(t, err, "invalid member ID")
+	})
+
+	t.Run("implicit map uses the binding for the member label", func(t *testing.T) {
+		_, content := readySnapshotObjects()
+		groupContent := &snapshotv1alpha1.PodGroupSnapshotContent{
+			ObjectMeta: metav1.ObjectMeta{Name: "group-content", UID: "group-content-uid"},
+			Status: snapshotv1alpha1.PodGroupSnapshotContentStatus{
+				Members: []snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{{
+					ID: "worker", Content: snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID},
+				}},
+			},
+		}
+		snapshot := &snapshotv1alpha1.PodGroupSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: "pair", Namespace: pod.Namespace},
+			Status: snapshotv1alpha1.PodGroupSnapshotStatus{
+				BoundGroupContentRef: &snapshotv1alpha1.ObjectIdentity{Name: groupContent.Name, UID: groupContent.UID},
+			},
+		}
+		w := makeTestController(t, pod, snapshot, groupContent, content)
+		w.EnablePodGroups(group.DiscoveryConfig{Selector: labels.Everything()})
+		got, err := w.RestoreDestinations(t.Context(), pod)
+		require.NoError(t, err)
+		assert.Equal(t, content.Spec.Source.PodRef.Containers, got)
+
+		snapshot.Status.BoundGroupContentRef.UID = "replaced"
+		require.NoError(t, w.client.Update(t.Context(), snapshot))
+		_, err = w.RestoreDestinations(t.Context(), pod)
+		require.ErrorContains(t, err, "not replaced")
+	})
+}
+
 func TestRestoreArtifactReady(t *testing.T) {
 	w := makeTestController(t, nil)
-	ready, err := w.restoreArtifactReady(testr.New(t), "inference/restore-worker", w.config.Storage.BasePath+"/missing")
+	ready, err := w.artifacts.restoreArtifactReady(testr.New(t), "inference/restore-worker", w.config.Storage.BasePath+"/missing")
 	require.NoError(t, err)
 	assert.False(t, ready)
 
 	file := w.config.Storage.BasePath + "/file"
 	require.NoError(t, os.WriteFile(file, []byte("x"), 0o600))
-	_, err = w.restoreArtifactReady(testr.New(t), "inference/restore-worker", file)
+	_, err = w.artifacts.restoreArtifactReady(testr.New(t), "inference/restore-worker", file)
 	require.Error(t, err)
 }
+
+const wantContainerOperationAttempts = 4

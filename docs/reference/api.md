@@ -352,6 +352,11 @@ or the reason for the wait or failure.
 | `TargetPodDeleted`     | A restore Pod was lost or replaced after formation. |
 | `PodIPChanged`         | A restore Pod's IP or destination container changed after pinning. |
 
+A released member whose post-restore action fails reports
+`Restored=False` with reason `PostRestoreCleanupPending` while the agent ends
+its pinned destination. This reason classifies as `Pending`. The agent
+reports `RestoreFailed` after cleanup.
+
 ## Restore
 
 The caller sets these annotations on the new pod to trigger a restore:
@@ -365,9 +370,11 @@ The caller sets these annotations on the new pod to trigger a restore:
 Snapshot then reports restore progress with a pod status condition, written by
 the node agent and not set by the caller:
 
-| Pod condition         | Description                                                                                                                                                         |
-|-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `nvidia.com/Restored` | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
+| Pod condition                   | Description                                                                                                                                                         |
+|---------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `nvidia.com/Restored`           | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
+| `nvidia.com/RestoreStarted`     | Group restore targets only. `True` once the group's restore commits, before the node agent changes the pod. Never removed.                                         |
+| `nvidia.com/GroupRestoreFailed` | Group restore targets only. `True` when the member failed for a reason of the group, which is its reason. Set with `nvidia.com/Restored` `False`, `RestoreFailed`. |
 
 ## Labels
 
