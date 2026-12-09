@@ -98,8 +98,9 @@ bucket instead, set `storage.type: s3`.
 - A bucket with versioning keeps an old version and a delete marker for every
   object that Snapshot deletes. That covers each deleted snapshot and the test
   object of the store access check, which the operator writes and deletes every
-  ten minutes. Add a lifecycle rule under `<prefix>/artifacts/`, as in this
-  example for the prefix `team-a`:
+  ten minutes. Add a lifecycle rule under the `artifacts/` directory of the
+  store: `<prefix>/artifacts/`, or `artifacts/` when the prefix is empty. This
+  example is for the prefix `team-a`:
 
   ```json
   {
@@ -115,9 +116,11 @@ bucket instead, set `storage.type: s3`.
   }
   ```
 
-  The rule removes old versions for good. After one day, bucket versioning
-  cannot restore a deleted snapshot. One day is only an example. Choose the
-  retention period that your site needs.
+  The rule removes old versions for good. Old versions become eligible for
+  removal after one day. They can stay longer, for example until the next
+  midnight UTC. After they are removed, bucket versioning cannot restore a
+  deleted snapshot. One day is only an example. Choose the retention period
+  that your site needs.
 
 ### Required S3 Settings
 
