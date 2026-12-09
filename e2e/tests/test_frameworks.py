@@ -349,7 +349,7 @@ def _prepare_workload(
         if guide_pvc is not None:
             snap.ensure_pvc(guide_pvc)
 
-    if framework.has_app:
+    if framework.has_guide_program:
         k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
     return model_cache
 
@@ -366,7 +366,7 @@ def _prepare_inference_check(
     prompts its model's tokenizer formats; for a stock server, the outputs of
     one KServe v2 inference, which the restored server must give again.
     """
-    if not framework.has_app:
+    if not framework.has_guide_program:
         return 1, inference.kserve_infer(config.namespace, run.source_pod, framework.model)
     main = next(c for c in source.spec.containers if c.name == frameworks.CONTAINER)
     model, revision, parallelism = frameworks.guide_model(main.args)
@@ -381,7 +381,7 @@ def _verify_restored_inference(
     restored_text: str,
 ) -> None:
     """Checks that the restored Pod serves, against what _prepare_inference_check read."""
-    if not framework.has_app:
+    if not framework.has_guide_program:
         outputs = inference.kserve_infer(config.namespace, run.restore_pod, framework.model)
         assert outputs.keys() == inference_check.keys() and all(
             len(outputs[name]) == len(values)

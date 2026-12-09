@@ -75,7 +75,7 @@ class FrameworkSpec:
         return f"{self.name}-{self.recipe}" if self.recipe else self.name
 
     @property
-    def has_app(self) -> bool:
+    def has_guide_program(self) -> bool:
         return self.restore_ready_file is not None
 
     @property
