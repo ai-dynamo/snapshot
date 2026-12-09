@@ -771,17 +771,21 @@ and one location has one `Ready` store.
   ```
 
   The endpoint, region, bucket and prefix must equal the `storage.s3` values.
-  Write the prefix in its cleaned form: no leading or trailing `/`, no `//`,
-  and no `.` segment. Leave `prefix` out when `storage.s3.prefix` is empty. Give the store the credentials Secret, CA
-  bundle, addressing and `allowHTTP` of `storage.s3` too. Set
-  `credentialsSecretRef.key` to `storage.s3.credentialsSecretKey` and
+  Write the endpoint with a lowercase scheme. Write the prefix in its cleaned
+  form: no leading or trailing `/`, no `//`, and no `.` segment. Leave `prefix`
+  out when the cleaned prefix is empty. Give the store the credentials Secret,
+  CA bundle and addressing of `storage.s3` too, and leave `addressing` out when
+  `storage.s3.addressing` is empty. Set `allowHTTP` to the value of
+  `storage.s3.allowHttp`. Set `credentialsSecretRef.key` to
+  `storage.s3.credentialsSecretKey` and
   `caBundleConfigMapRef.key` to `storage.s3.caBundleConfigMapKey`. A store that
   omits a key uses the default key, and the check fails when the object has no
   such key.
 
-- **Another name at the same location:** delete the snapshots that use the old
-  store, delete the old store, create the new store at the same location,
-  change `storage.defaultStoreName`, and run `helm upgrade`. The old store is
+- **Another name at the same location:** stop creating snapshots, delete the
+  snapshots that use the old store, delete the old store, create the new store
+  at the same location, change `storage.defaultStoreName`, and run
+  `helm upgrade`. The old store is
   removed only when no snapshot uses it, and the new store becomes `Ready` only
   after that. Deleting a snapshot removes its data, so do this only when the
   snapshots are no longer needed. If the operator restarts after you delete the
