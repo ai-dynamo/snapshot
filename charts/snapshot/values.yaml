@@ -164,9 +164,8 @@ storage:
       tokenAudience: ""
       # Lifetime of the token; kubelet rotates it before it expires. At least 600.
       tokenExpirationSeconds: 3600
-    # Bucket addressing PageBroker uses against the endpoint: "virtual"
-    # (bucket.endpoint/key, PageBroker's default when empty) or "path"
-    # (endpoint/bucket/key), which most self-hosted S3-compatible stores need.
+    # PageBroker and operator cleanup default to virtual-hosted addressing.
+    # Set storage.s3.addressing to "path" if your endpoint requires path-style requests.
     addressing: ""
     # Accept a plain-http endpoint. PageBroker refuses one otherwise.
     allowHttp: false
