@@ -1,7 +1,6 @@
 # Prepare an SGLang Workload
 
-This guide makes an SGLang workload snapshot-ready. You do not change the image
-or add an entrypoint program. SGLang runs its own server,
+This guide makes an SGLang workload snapshot-ready. SGLang runs its own server,
 `sglang.launch_server`, from an SGLang image. The server prepares itself for
 the checkpoint when it starts. In the restore Pod, a second container tells the
 restored server to resume.
@@ -70,8 +69,8 @@ The server uses these settings:
   their requests.
 
 The restored server keeps the admin API key that it read when it started. The
-`resume` container reads the key from the same Secret. Do not change the Secret
-between the checkpoint and the restore.
+`resume` container reads the key from the same Secret. Keep the same key in the
+Secret from the checkpoint to the restore.
 
 ### Model Cache
 
