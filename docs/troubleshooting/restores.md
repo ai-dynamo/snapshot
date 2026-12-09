@@ -37,8 +37,10 @@ backing store can differ; only the path inside the container has to match.
 
 The snapshot is bound to a `SnapshotStore`, and the agent on the restore Pod's
 node cannot use that store. For a restore that has not started, the agent fails
-it before it reads anything, so nothing was restored. A restore that is already
-in progress is handled at the end of this section. The message names the cause:
+it before it reads anything, so nothing was restored. A restore that finds a
+usable copy in the node cache does not need the store, so it does not fail with
+this reason. A restore that is already in progress is handled at the end of this
+section. The message names the cause:
 
 | Message | Cause | What to do |
 | --- | --- | --- |
