@@ -3,13 +3,20 @@
 
 name: Seed Shared Model Cache
 
-# Run by hand to copy the Triton e2e model into the shared CI model cache that
-# e2e-frameworks.yaml mounts. The copy is skipped when the cache already has
-# the model. Delete this workflow with hack/ci-seed-triton-model-cache.py once
-# the cache owners add the model themselves.
+# Run by hand to copy a model that the e2e tests read into the shared CI model
+# cache that e2e-frameworks.yaml mounts, for models that the cache owners do
+# not add. The models are listed in e2e/snapshot_e2e/infra/seed_model_cache.py;
+# keep the model options below in step with that list.
 
 on:
   workflow_dispatch:
+    inputs:
+      model:
+        description: Model to copy into the shared model cache
+        required: true
+        default: triton-densenet-onnx
+        type: choice
+        options: [triton-densenet-onnx]
 
 concurrency:
   group: ${{ github.workflow }}
@@ -20,7 +27,7 @@ permissions:
 
 jobs:
   seed:
-    name: Copy the Triton model into the shared model cache
+    name: Copy ${{ inputs.model }} into the shared model cache
     runs-on: prod-deploy-tester-v1
     timeout-minutes: 20
     env:
@@ -56,4 +63,6 @@ jobs:
 
       - name: Copy the model
         timeout-minutes: 12
-        run: uv run --locked --project e2e python hack/ci-seed-triton-model-cache.py
+        env:
+          MODEL: ${{ inputs.model }}
+        run: uv run --locked --project e2e python -m snapshot_e2e.infra.seed_model_cache --model "${MODEL}"
