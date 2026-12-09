@@ -152,21 +152,69 @@ func (w *NodeController) failInterruptedCapture(
 	ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, containerName string, cause error,
 ) error {
 	logger := logr.FromContextOrDiscard(ctx)
-	stopped := false
-	if source, found := w.recordedSource(content, pod, containerName); found {
-		var err error
-		// Stopped before the failure is recorded: nothing reconciles a failed
-		// checkpoint again, so nothing would retry a stop that failed after it.
-		if stopped, err = source.End(ctx); err != nil {
-			return fmt.Errorf("end the interrupted checkpoint's source container: %w", err)
-		}
+	// Stopped before the failure is recorded: nothing reconciles a failed
+	// checkpoint again, so nothing would retry a stop that failed after it.
+	stopped, err := w.endRecordedSource(ctx, content, pod, containerName)
+	if err != nil {
+		return err
 	}
-	err := w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointInterrupted, cause)
+	err = w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointInterrupted, cause)
 	if err == nil && stopped {
 		w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminated,
 			"Terminated the recorded source container after the checkpoint was interrupted")
 	}
 	return err
+}
+
+// endDeletedCapture stops the source container of a checkpoint that is being
+// deleted after it started under an agent process that is gone. The recorded
+// container may still be suspended, so it is stopped as for any interrupted
+// checkpoint. The checkpoint is not failed, because it is going away.
+func (w *NodeController) endDeletedCapture(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
+	containerName, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	if err != nil {
+		return nil
+	}
+	pod := &corev1.Pod{}
+	key := client.ObjectKey{Namespace: content.Spec.PodSnapshotRef.Namespace, Name: content.Spec.Source.PodRef.Name}
+	if err := w.client.Get(ctx, key, pod); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get source pod %s: %w", key, err)
+	}
+	// A Pod that replaced the source was never touched.
+	if reason, _ := classifySourcePodIdentity(content, pod); reason != "" {
+		return nil
+	}
+	// A capture of the same container in this process ends or recovers it.
+	claim := string(pod.UID) + "/" + containerName
+	if _, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
+		return nil
+	}
+	defer w.capturingContainers.Delete(claim)
+	stopped, err := w.endRecordedSource(ctx, content, pod, containerName)
+	if err == nil && stopped {
+		w.emitRecoveryEvent(ctx, logr.FromContextOrDiscard(ctx), pod, reasonSourcePodTerminated,
+			"Terminated the recorded source container after the checkpoint was interrupted")
+	}
+	return err
+}
+
+// endRecordedSource stops the container that content recorded with Started,
+// and reports whether it did. A content that recorded none stops nothing.
+func (w *NodeController) endRecordedSource(
+	ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, containerName string,
+) (bool, error) {
+	source, found := w.recordedSource(content, pod, containerName)
+	if !found {
+		return false, nil
+	}
+	stopped, err := source.End(ctx)
+	if err != nil {
+		return false, fmt.Errorf("end the interrupted checkpoint's source container: %w", err)
+	}
+	return stopped, nil
 }
 
 // recordedSource returns the container that content recorded with Started, or

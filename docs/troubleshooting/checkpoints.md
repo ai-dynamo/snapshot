@@ -103,7 +103,9 @@ container that replaced it, or a Pod that replaced the source Pod, is left
 alone. While the kubelet has not reported the source container, or the runtime
 does not stop it, the agent tries again and the checkpoint stays unfinished.
 The source Pod gets a `CheckpointInterrupted` event, and a
-`SourcePodTerminated` event when the container was stopped.
+`SourcePodTerminated` event when the container was stopped. A checkpoint that
+is being deleted is not failed, but its recorded container is stopped the same
+way.
 
 The agent that started a checkpoint fails it the same way when the kubelet
 replaced the source container before a retry. This happens when an attempt

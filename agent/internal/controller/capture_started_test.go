@@ -208,6 +208,47 @@ func TestReconcileCapture_RestartedAgentNeverRunsAStartedCheckpointAgain(t *test
 	}
 }
 
+// A checkpoint that is being deleted is not failed, but the source container it
+// recorded may still be suspended after the agent restarted, so it is stopped
+// all the same. A Pod or container that replaced it is left alone.
+func TestReconcileCapture_RestartedAgentStopsTheSourceOfADeletingCheckpoint(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		startedContainerID string
+		replacedPod        bool
+		wantStopped        []string
+	}{
+		{name: "the recorded container is stopped", startedContainerID: "containerd://abc123", wantStopped: []string{"containerd://abc123"}},
+		{name: "a container that replaced it is left alone", startedContainerID: "containerd://earlier", wantStopped: []string{}},
+		{name: "a Pod that replaced the source is left alone", startedContainerID: "containerd://abc123", replacedPod: true, wantStopped: []string{}},
+		{name: "a start whose ID an old CRD dropped stops nothing", wantStopped: []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			startedElsewhere(content, tc.startedContainerID)
+			now := metav1.Now()
+			content.DeletionTimestamp = &now
+			content.Finalizers = []string{"test-finalizer"}
+			pod := makeSourcePod()
+			if tc.replacedPod {
+				pod.UID = "replacement-uid"
+			}
+			fc := &fakeCheckpointer{}
+			w := makeNodeController(t, fc, content, pod)
+			stopped := recordStops(w)
+
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+			assert.False(t, fc.wasCalled())
+			assert.Equal(t, tc.wantStopped, *stopped)
+			events := w.clientset.(*fake.Clientset)
+			assert.Equal(t, len(tc.wantStopped) > 0, sawEventReason(events, reasonSourcePodTerminated))
+			got := getContent(t, w, content.Name)
+			assert.False(t, isContentTerminal(got), "a checkpoint that is going away is not failed")
+		})
+	}
+}
+
 // The dump committed before the agent died, so the checkpoint is complete. It
 // is published, and its source is not touched.
 func TestReconcileCapture_RestartedAgentPublishesAStartedCheckpointThatCommitted(t *testing.T) {

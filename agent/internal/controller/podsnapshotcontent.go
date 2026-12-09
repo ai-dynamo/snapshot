@@ -91,9 +91,16 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if err != nil {
 		return err
 	}
-	if content == nil || content.Spec.Source.NodeName != w.config.NodeName ||
-		!content.DeletionTimestamp.IsZero() || isContentTerminal(content) {
+	if content == nil || content.Spec.Source.NodeName != w.config.NodeName || isContentTerminal(content) {
 		w.checkpointGates.Delete(name)
+		w.startedCaptures.Delete(name)
+		return nil
+	}
+	if !content.DeletionTimestamp.IsZero() {
+		w.checkpointGates.Delete(name)
+		if contentStarted(content) && !w.startedHere(content) {
+			return w.endDeletedCapture(ctx, content)
+		}
 		w.startedCaptures.Delete(name)
 		return nil
 	}
