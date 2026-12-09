@@ -553,12 +553,13 @@ func TestSharedCredentialsFileProviderFailsWithoutKeys(t *testing.T) {
 func TestNewS3BackendAddressing(t *testing.T) {
 	for _, tc := range []struct {
 		name, endpoint, addressing string
-		wantPathStyle              bool
+		wantHost, wantPath         string
 	}{
-		{name: "default AWS"},
-		{name: "default custom endpoint", endpoint: "https://s3.example.com", wantPathStyle: true},
-		{name: "explicit virtual", endpoint: "https://s3.example.com", addressing: "virtual"},
-		{name: "explicit path", endpoint: "https://s3.example.com", addressing: "path", wantPathStyle: true},
+		{name: "default AWS", wantHost: "checkpoints.s3.us-east-1.amazonaws.com", wantPath: "/"},
+		{name: "explicit path AWS", addressing: "path", wantHost: "s3.us-east-1.amazonaws.com", wantPath: "/checkpoints"},
+		{name: "default custom endpoint", endpoint: "https://s3.example.com", wantHost: "checkpoints.s3.example.com", wantPath: "/"},
+		{name: "explicit virtual", endpoint: "https://s3.example.com", addressing: "virtual", wantHost: "checkpoints.s3.example.com", wantPath: "/"},
+		{name: "explicit path", endpoint: "https://s3.example.com", addressing: "path", wantHost: "s3.example.com", wantPath: "/checkpoints"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			credentialsPath := filepath.Join(t.TempDir(), "credentials")
@@ -576,13 +577,8 @@ func TestNewS3BackendAddressing(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.NotNil(t, recorder.request)
-			if tc.wantPathStyle {
-				assert.Equal(t, "/checkpoints", strings.TrimSuffix(recorder.request.URL.Path, "/"))
-				assert.Equal(t, "s3.example.com", recorder.request.URL.Host)
-			} else {
-				assert.Equal(t, "/", recorder.request.URL.Path)
-				assert.True(t, strings.HasPrefix(recorder.request.URL.Host, "checkpoints."), recorder.request.URL.Host)
-			}
+			assert.Equal(t, tc.wantHost, recorder.request.URL.Host)
+			assert.Equal(t, strings.TrimSuffix(tc.wantPath, "/"), strings.TrimSuffix(recorder.request.URL.Path, "/"))
 		})
 	}
 }

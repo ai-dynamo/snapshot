@@ -121,8 +121,8 @@ func NewS3Backend(ctx context.Context, cfg S3Config) (*S3Backend, error) {
 		}
 		if cfg.Endpoint != "" {
 			o.BaseEndpoint = aws.String(cfg.Endpoint)
-			o.UsePathStyle = cfg.Addressing != "virtual"
 		}
+		o.UsePathStyle = cfg.Addressing == "path"
 	})
 	b.bucket = cfg.Bucket
 	b.artifactsPrefix = s3ArtifactsPrefix(cfg.Prefix)
