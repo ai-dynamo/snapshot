@@ -132,22 +132,26 @@ func TestCoordinatorArgvContract(t *testing.T) {
 	}
 
 	// Restore already runs inside the restored namespaces.
-	binary, argvFile = fakeCoordinator(t, 0)
-	// A pod group member's coordinator inherits its session socket as a relay.
-	relay, agent := sessionSocket(t)
-	if err := RestoreCuInterpose(context.Background(), "/tmp/checkpoint", []int{623}, binary, relay); err != nil {
-		t.Fatalf("RestoreCuInterpose() error = %v", err)
+	restoreArgs := []string{"--restore", "--checkpoint-dir", "/tmp/checkpoint", "--socket-dir", cuInterposeSocketDir, "--process", "623"}
+	for _, mode := range []string{"standalone", "group"} {
+		t.Run("restore/"+mode, func(t *testing.T) {
+			binary, argvFile := fakeCoordinator(t, 0)
+			want := restoreArgs
+			var relay *CuInterposeRelay
+			var agent *os.File
+			if mode == "group" {
+				relay, agent = sessionSocket(t)
+				want = append(want, "--session-fd", "3", "--rank", "1", "--relay-ranks", "0,1")
+			}
+			require.NoError(t, RestoreCuInterpose(context.Background(), "/tmp/checkpoint", []int{623}, binary, relay))
+			argv, err := os.ReadFile(argvFile)
+			require.NoError(t, err)
+			require.Equal(t, want, strings.Split(strings.TrimSuffix(string(argv), "\n"), "\n"))
+			if relay != nil {
+				requireSessionByte(t, relay, agent)
+			}
+		})
 	}
-	argv, _ = os.ReadFile(argvFile)
-	want = strings.Join([]string{
-		"--restore", "--checkpoint-dir", "/tmp/checkpoint",
-		"--socket-dir", cuInterposeSocketDir, "--process", "623",
-		"--session-fd", "3", "--rank", "1", "--relay-ranks", "0,1", "",
-	}, "\n")
-	if string(argv) != want {
-		t.Fatalf("restore argv:\n%s", argv)
-	}
-	requireSessionByte(t, relay, agent)
 }
 
 // A relay that runs in the source container inherits its session socket after

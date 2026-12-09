@@ -7,7 +7,9 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -19,8 +21,11 @@ import (
 	"github.com/go-logr/logr/testr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
+	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
@@ -134,10 +139,23 @@ func TestRestoreGPUReportsACoordinatorThatFailsAfterTheCUDARestore(t *testing.T)
 	dir := t.TempDir()
 	calls := filepath.Join(dir, "calls")
 	helper := filepath.Join(dir, "cuda-checkpoint-helper")
-	require.NoError(t, os.WriteFile(helper, []byte("#!/bin/sh\necho \"helper $*\" >> "+calls+"\n"), 0o700))
+	t.Setenv("RESTORE_TEST_CALLS", calls)
+	require.NoError(t, os.WriteFile(helper, []byte(`#!/bin/sh
+echo "helper $*" >> "$RESTORE_TEST_CALLS"
+`), 0o700))
 	coordinator := filepath.Join(dir, "cuinterpose-coordinator")
-	require.NoError(t, os.WriteFile(coordinator, []byte("#!/bin/sh\necho \"coordinator $1\" >> "+calls+"\n"+
-		"echo 'rank 1 could not import the memory of rank 0' >&2\nexit 3\n"), 0o700))
+	require.NoError(t, os.WriteFile(coordinator, []byte(`#!/bin/sh
+set -eu
+echo "coordinator $1" >> "$RESTORE_TEST_CALLS"
+previous=
+for arg in "$@"; do
+	if [ "$previous" = --session-fd ]; then fd=$arg; fi
+	previous=$arg
+done
+printf '%s\n' "$@" >&"$fd"
+echo 'rank 1 could not import the memory of rank 0' >&2
+exit 3
+`), 0o700))
 	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
 		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
 	// The CUDA process had PID 7 in the source's PID namespace, and is PID
@@ -152,7 +170,9 @@ func TestRestoreGPUReportsACoordinatorThatFailsAfterTheCUDARestore(t *testing.T)
 	gpuMounts, err := criu.PrepareGPUDeviceMounts(nil, log)
 	require.NoError(t, err)
 
-	_, err = restoreGPU(context.Background(), manifest, RestoreOptions{CheckpointPath: dir}, processes, 4242,
+	peer, socket := restoreSessionSocket(t)
+	relay := &cuda.CuInterposeRelay{Session: socket, Args: []string{"--rank", "1", "--relay-ranks", "0,1", "--deadline", "2000000000"}}
+	_, err = restoreGPU(context.Background(), manifest, RestoreOptions{CheckpointPath: dir, Relay: relay}, processes, 4242,
 		gpuMounts, "", helper, coordinator, log)
 
 	assert.Equal(t, StepRestoreCUDA, StepOf(err), "%v", err)
@@ -165,4 +185,52 @@ func TestRestoreGPUReportsACoordinatorThatFailsAfterTheCUDARestore(t *testing.T)
 		"helper --action unlock --pid 4242",
 		"coordinator --restore",
 	}, strings.Split(strings.TrimSpace(string(recorded)), "\n"), "the coordinator runs once CUDA is restored and unlocked")
+	require.NoError(t, socket.Close())
+	args, err := io.ReadAll(peer)
+	require.NoError(t, err)
+	require.Equal(t, []string{"--restore", "--checkpoint-dir", dir, "--socket-dir", "/tmp",
+		"--process", "7", "--session-fd", "3", "--rank", "1", "--relay-ranks", "0,1", "--deadline", "2000000000"},
+		strings.Split(strings.TrimSuffix(string(args), "\n"), "\n"))
+}
+
+func TestNSRestoreChildReceivesRelaySocketAndArgs(t *testing.T) {
+	// The namespace, binary, and root already occupy the first three extra descriptors.
+	directory, err := os.Open(t.TempDir())
+	require.NoError(t, err)
+	defer directory.Close()
+	peer, socket := restoreSessionSocket(t)
+
+	cmd := exec.Command("sh", "-eu", "-c", `
+while [ "$#" -gt 0 ]; do
+	case "$1" in
+		--relay-session-fd) fd=$2 ;;
+		--relay-args) args=$2 ;;
+		*) exit 1 ;;
+	esac
+	shift 2
+done
+printf '%s' "$args" >&"$fd"
+`, "nsrestore")
+	cmd.ExtraFiles = []*os.File{directory, directory, directory}
+	inheritRelay(cmd, &group.Relay{File: socket, Args: []string{"--rank", "1", "--relay-ranks", "0,1", "--deadline", "2000000000"}})
+	output, err := cmd.CombinedOutput()
+	require.NoError(t, err, "%s", output)
+	// Closing the parent's copy makes a missing write show up as EOF.
+	require.NoError(t, socket.Close())
+	got, err := io.ReadAll(peer)
+	require.NoError(t, err)
+	require.Equal(t, "--rank 1 --relay-ranks 0,1 --deadline 2000000000", string(got))
+}
+
+func restoreSessionSocket(t *testing.T) (peer, socket *os.File) {
+	t.Helper()
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	require.NoError(t, err)
+	peer = os.NewFile(uintptr(fds[0]), "agent")
+	socket = os.NewFile(uintptr(fds[1]), "relay")
+	t.Cleanup(func() {
+		peer.Close()
+		socket.Close()
+	})
+	return peer, socket
 }

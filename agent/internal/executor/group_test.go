@@ -1132,7 +1132,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 // fails with the coordinator's error and returns no restored process, so its
 // caller has nothing to signal restore-complete for, and the attempt fails
 // before any member arrives at release.
-func TestGroupRestoreWhoseCoordinatorFailsAfterTheCUDARestoreFailsTheAttempt(t *testing.T) {
+func TestGroupRestoreFailsTheAttemptWhenNSRestoreReportsACoordinatorFailure(t *testing.T) {
 	member, peer := joinMembers(t)
 	peerEnded := runPeer(t, peer,
 		group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)

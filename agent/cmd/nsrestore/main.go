@@ -24,6 +24,10 @@ import (
 )
 
 func main() {
+	run(executor.RestoreInNamespace)
+}
+
+func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*executor.RestoreInNamespaceResult, error)) {
 	// Logs go to stderr so stdout is reserved for the structured result.
 	log := logging.ConfigureLogger("stderr").WithName("nsrestore")
 
@@ -93,7 +97,7 @@ func main() {
 	if err := json.Unmarshal([]byte(*gpuMountAliases), &opts.GPUMountAliases); err != nil {
 		fatal(log, err, "invalid GPU device paths")
 	}
-	result, err := executor.RestoreInNamespace(ctx, opts, log)
+	result, err := restore(ctx, opts, log)
 	if err != nil {
 		// The host agent reads the cause from stdout; stderr only reaches its logs.
 		_ = json.NewEncoder(os.Stdout).Encode(executor.RestoreInNamespaceResult{Error: err.Error(), Step: string(executor.StepOf(err))})
