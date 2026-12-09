@@ -47,7 +47,8 @@ func TestHealthEndpoint(t *testing.T) {
 	assert.Equal(t, http.StatusOK, probe(addr, "/readyz"))
 	assert.Equal(t, http.StatusOK, probe(addr, "/healthz"))
 
-	require.NoError(t, h.stop())
+	err = h.stop()
 	stopped = true
+	require.NoError(t, err)
 	assert.Equal(t, 0, probe(addr, "/healthz"), "closed")
 }
