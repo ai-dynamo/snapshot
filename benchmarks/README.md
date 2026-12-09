@@ -35,7 +35,8 @@ per model, so they run manually, outside the e2e CI suite.
 - `snapshot_benchmarks/workload.py` — benchmark mounts and fresh caches added
   to those guide pods
 - `instrumentation/` — timers projected alongside the guide application;
-  used with `docs/using-snapshot/<engine>/app.py`
+  used with `docs/using-snapshot/<engine>/app.py`, or for SGLang
+  `e2e/framework-workloads/sglang/app.py`
 - `snapshot_benchmarks/logs.py` — parses the node agent's "Restore timing
   summary" log line for sub-second-precision phase timing
 - `snapshot_benchmarks/metadata.py` — collects GPU/driver/storage/placement

@@ -52,7 +52,7 @@ values they use.
    | File | What it is |
    |---|---|
    | `model-cache-pvc.yaml` | The model cache PVC, shared by all recipes. |
-   | `<framework>/app.py` | The program that prepares the framework for checkpoint and resumes it after restore. Triton has none. |
+   | `<framework>/app.py` | The program that prepares the framework for checkpoint and resumes it after restore. SGLang and Triton have none. |
    | `<framework>/capture/<model>.yaml` | The source Deployment, for a `PodSnapshot`. |
    | `<framework>/capture/<model>-snapshotjob.yaml` | The `SnapshotJob`. |
    | `<framework>/restore/1-gpu.yaml`, `8-gpu.yaml` | The restore Deployments, by GPU count. |

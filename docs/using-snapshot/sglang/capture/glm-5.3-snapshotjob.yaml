@@ -10,6 +10,12 @@ spec:
   podSnapshotTemplate:
     targetContainers:
       - main
+    containers:
+      - name: main
+        checkpointReadinessProbe:
+          httpGet:
+            path: /health
+            port: api
   podTemplate:
     metadata:
       annotations:
@@ -21,7 +27,7 @@ spec:
         nvidia.com/gpu.product: NVIDIA-B200
       initContainers:
         - name: model-cache
-          image: lmsysorg/sglang:v0.5.21@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
           command:
             - python3
@@ -43,31 +49,66 @@ spec:
               mountPath: /hf-cache
       containers:
         - name: main
-          image: lmsysorg/sglang:v0.5.21@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
           command:
             - python3
-            - -u
-            - /snapshot-app/app.py
+            - -m
+            - sglang.launch_server
           args:
-            - --mode
-            - snapshot
-            - |-
-              {
-                "model_path": "RadixArk/GLM-5.3-NVFP4",
-                "revision": "363e8f086905afd83db356a620f9aa401c23800a",
-                "tp_size": 8,
-                "ep_size": 8,
-                "dtype": "bfloat16", "quantization": "modelopt_fp4",
-                "kv_cache_dtype": "fp8_e4m3", "page_size": 64,
-                "context_length": 131072, "mem_fraction_static": 0.85,
-                "max_running_requests": 32, "cuda_graph_max_bs_decode": 32,
-                "chunked_prefill_size": 8192,
-                "moe_runner_backend": "flashinfer_trtllm", "moe_a2a_backend": "none",
-                "speculative_algorithm": "EAGLE", "speculative_num_steps": 5,
-                "speculative_eagle_topk": 1, "speculative_num_draft_tokens": 6
-              }
+            - --model-path
+            - RadixArk/GLM-5.3-NVFP4
+            - --revision
+            - 363e8f086905afd83db356a620f9aa401c23800a
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --enable-memory-saver
+            - --checkpoint-prepare-on-startup
+            - --tp-size
+            - "8"
+            - --ep-size
+            - "8"
+            - --dtype
+            - bfloat16
+            - --quantization
+            - modelopt_fp4
+            - --kv-cache-dtype
+            - fp8_e4m3
+            - --page-size
+            - "64"
+            - --context-length
+            - "131072"
+            - --mem-fraction-static
+            - "0.85"
+            - --max-running-requests
+            - "32"
+            - --cuda-graph-max-bs-decode
+            - "32"
+            - --chunked-prefill-size
+            - "8192"
+            - --moe-runner-backend
+            - flashinfer_trtllm
+            - --moe-a2a-backend
+            - none
+            - --speculative-algorithm
+            - EAGLE
+            - --speculative-num-steps
+            - "5"
+            - --speculative-eagle-topk
+            - "1"
+            - --speculative-num-draft-tokens
+            - "6"
           env:
+            - name: SGLANG_ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sglang-admin-api-key
+                  key: key
+            # The paused server runs no generation, so /health must not send one.
+            - name: SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION
+              value: "false"
             - name: HF_HOME
               value: /hf-cache
             - name: HF_HUB_OFFLINE
@@ -97,9 +138,6 @@ spec:
               mountPath: /dev/shm
             - name: model-cache
               mountPath: /hf-cache
-            - name: app
-              mountPath: /snapshot-app
-              readOnly: true
       volumes:
         - name: shm
           emptyDir:
@@ -108,6 +146,3 @@ spec:
         - name: model-cache
           persistentVolumeClaim:
             claimName: model-cache
-        - name: app
-          configMap:
-            name: sglang-app

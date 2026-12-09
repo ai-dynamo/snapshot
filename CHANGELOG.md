@@ -131,6 +131,11 @@ commit-level history for each release is on its
 
 ### Changed
 
+- The SGLang recipes run SGLang's own server, `sglang.launch_server`, and use
+  its `/checkpoint` routes instead of the `app.py` program. Create the
+  `sglang-admin-api-key` Secret before you deploy them. The restore profiles add
+  a `resume` container that resumes the restored server. See
+  [Prepare an SGLang Workload](docs/using-snapshot/supported-frameworks/sglang.md).
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`

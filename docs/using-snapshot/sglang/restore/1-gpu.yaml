@@ -30,14 +30,14 @@ spec:
         nvidia.com/gpu.present: "true"
       containers:
         - name: main
-          image: lmsysorg/sglang:v0.5.21@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
           # The source's command. Snapshot replaces it with its restore proxy,
           # which waits for the restore and then follows the restored process.
           command:
             - python3
-            - -u
-            - /snapshot-app/app.py
+            - -m
+            - sglang.launch_server
           env:
             - name: SNAPSHOT_CONTROL_DIR
               value: /snapshot-control
@@ -47,13 +47,19 @@ spec:
           resources:
             limits:
               nvidia.com/gpu: "1"
-          readinessProbe:
+          # Holds the readiness probe until the restore is complete.
+          startupProbe:
             exec:
               command:
                 - cat
-                - /snapshot-control/sglang-restore-ready
+                - /snapshot-control/restore-complete
             periodSeconds: 1
             failureThreshold: 1800
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: api
+            periodSeconds: 1
           volumeMounts:
             - name: model-cache
               mountPath: /hf-cache
@@ -62,8 +68,63 @@ spec:
               subPath: main
             - name: shm
               mountPath: /dev/shm
-            - name: app
-              mountPath: /snapshot-app
+        - name: resume
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+          args:
+            - |
+              import json
+              import os
+              import pathlib
+              import time
+              import urllib.error
+              import urllib.request
+              restored = pathlib.Path("/snapshot-control/restore-complete")
+              while not restored.exists():
+                  time.sleep(1)
+              request = urllib.request.Request(
+                  "http://127.0.0.1:8000/checkpoint/restore",
+                  method="POST",
+                  headers={"Authorization": "Bearer " + os.environ["SGLANG_ADMIN_API_KEY"]},
+              )
+              while True:
+                  try:
+                      with urllib.request.urlopen(request, timeout=300) as response:
+                          print(response.read().decode(), flush=True)
+                      break
+                  except urllib.error.HTTPError as error:
+                      body = error.read().decode()
+                      print(error.code, body, flush=True)
+                      if error.code != 400 or json.loads(body)["state"] == "failed":
+                          raise SystemExit(1)
+                  except OSError as error:
+                      print(error, flush=True)
+                  time.sleep(1)
+              while True:
+                  time.sleep(3600)
+          env:
+            - name: SGLANG_ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sglang-admin-api-key
+                  key: key
+            # The SGLang image requests every GPU, which this container does not need.
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+          volumeMounts:
+            - name: snapshot-control
+              mountPath: /snapshot-control
+              subPath: main
               readOnly: true
       volumes:
         - name: model-cache
@@ -76,6 +137,3 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 1Gi
-        - name: app
-          configMap:
-            name: sglang-app
