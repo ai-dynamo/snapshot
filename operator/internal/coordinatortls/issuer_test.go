@@ -164,6 +164,15 @@ func TestIssuerRepairsResources(t *testing.T) {
 		{"CA key is missing", damageResource(ca, func(r *issuerResources) {
 			delete(r.ca.Data, caKeyKey)
 		}), all},
+		{"CA has an unhandled critical extension", replaceCA(func(c *x509.Certificate) {
+			c.ExtraExtensions = []pkix.Extension{{
+				Id: asn1.ObjectIdentifier{1, 2, 3, 4}, Critical: true, Value: []byte{0x05, 0x00},
+			}}
+		}), all},
+		{"CA excludes the server name", replaceCA(func(c *x509.Certificate) {
+			c.ExcludedDNSDomains = []string{issuerConfig("").ServerName}
+			c.PermittedDNSDomainsCritical = true
+		}), all},
 		{"CA expired", atCAExpiry(0), all},
 		{"CA near expiry and serving still verified", atCAExpiry(-renewalWindow / 2), servingOnly},
 		{"bundle lacks the CA", damageResource(bundle, func(r *issuerResources) {
@@ -242,6 +251,15 @@ func damageResource(
 		t.Helper()
 		edit(r)
 		require.NoError(t, c.Update(t.Context(), r.objects()[index]))
+		return issuedAt
+	}
+}
+
+func replaceCA(edit func(*x509.Certificate)) func(*testing.T, *issuerResources, client.Client) time.Time {
+	return func(t *testing.T, r *issuerResources, c client.Client) time.Time {
+		t.Helper()
+		r.ca.Data[caCertKey], r.ca.Data[caKeyKey] = issueTestCA(t, edit)
+		require.NoError(t, c.Update(t.Context(), &r.ca))
 		return issuedAt
 	}
 }
@@ -356,17 +374,23 @@ func TestCAValidity(t *testing.T) {
 		{"unknown usage", func(c *x509.Certificate) { c.UnknownExtKeyUsage = []asn1.ObjectIdentifier{{1, 2, 3, 4}} }, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			template := &x509.Certificate{
-				Subject: pkix.Name{CommonName: "ca"}, NotBefore: issuedAt.Add(-time.Hour), NotAfter: issuedAt.Add(time.Hour),
-				IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
-			}
-			tt.edit(template)
-			certPEM, keyPEM, err := issue(template, nil)
-			require.NoError(t, err)
-			_, err = validCA(certPEM, keyPEM, issuedAt)
+			certPEM, keyPEM := issueTestCA(t, tt.edit)
+			_, err := validCA(certPEM, keyPEM, issuedAt)
 			assert.Equal(t, tt.ok, err == nil, "%v", err)
 		})
 	}
+}
+
+func issueTestCA(t *testing.T, edit func(*x509.Certificate)) ([]byte, []byte) {
+	t.Helper()
+	template := &x509.Certificate{
+		Subject: pkix.Name{CommonName: "ca"}, NotBefore: issuedAt.Add(-time.Hour), NotAfter: issuedAt.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	edit(template)
+	certPEM, keyPEM, err := issue(template, nil)
+	require.NoError(t, err)
+	return certPEM, keyPEM
 }
 
 func TestConfigValidate(t *testing.T) {

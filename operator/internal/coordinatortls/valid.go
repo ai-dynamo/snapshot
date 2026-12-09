@@ -25,7 +25,8 @@ const (
 
 // validCA returns the CA that ca.crt and ca.key hold when it may sign: the two
 // load together, the certificate is a CA whose key signs certificates, and it
-// permits server authentication and is valid at now.
+// permits server authentication without DNS name constraints, has no unhandled
+// critical extensions, and is valid at now.
 func validCA(certPEM, keyPEM []byte, now time.Time) (*authority, error) {
 	if len(certPEM) == 0 || len(keyPEM) == 0 {
 		return nil, errors.New("ca.crt or ca.key is missing")
@@ -37,6 +38,10 @@ func validCA(certPEM, keyPEM []byte, now time.Time) (*authority, error) {
 	switch {
 	case !signsCertificates(pair.Leaf):
 		return nil, errors.New("ca.crt is not a CA that signs certificates")
+	case len(pair.Leaf.UnhandledCriticalExtensions) != 0:
+		return nil, errors.New("ca.crt has an unhandled critical extension")
+	case len(pair.Leaf.PermittedDNSDomains) != 0 || len(pair.Leaf.ExcludedDNSDomains) != 0:
+		return nil, errors.New("ca.crt has DNS name constraints")
 	case (len(pair.Leaf.ExtKeyUsage) != 0 || len(pair.Leaf.UnknownExtKeyUsage) != 0) &&
 		!slices.Contains(pair.Leaf.ExtKeyUsage, x509.ExtKeyUsageServerAuth) &&
 		!slices.Contains(pair.Leaf.ExtKeyUsage, x509.ExtKeyUsageAny):
