@@ -200,7 +200,9 @@ TEST(S3ConfigTest, AFileWithOnlyLimitsDefinesNoStore)
   EXPECT_EQ(config.active_transactions, 3u);
   EXPECT_EQ(config.transfer.upload_limits.active_files, 1u);
   EXPECT_EQ(config.transfer.upload_limits.request_retries, 7u);
-  EXPECT_TRUE(ParseS3Config("{}").store_id.empty());
+  EXPECT_TRUE(ParseS3Config(R"({"limits":{}})").store_id.empty());
+  // An empty file is a store file with its fields missing, not a limits file.
+  EXPECT_THROW(ParseS3Config("{}"), std::invalid_argument);
   // One store field makes the file a store, which then needs all its fields.
   EXPECT_THROW(ParseS3Config(R"({"limits":{},"bucket":"checkpoint-bucket"})"), std::invalid_argument);
   EXPECT_THROW(ParseS3Config(R"({"limits":{},"allowHttp":true})"), std::invalid_argument);

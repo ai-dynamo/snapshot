@@ -303,9 +303,9 @@ ParseS3Config(std::string_view text)
   ValidateConfigFields(value);
 
   S3Config config;
-  // A file with no field but the limits defines no store. Its limits apply to
-  // the stores that requests name.
-  if (value.size() > value.count(kLimitsKey)) {
+  // A file with the limits and no other field defines no store. Its limits
+  // apply to the stores that requests name. An empty file is not such a file.
+  if (!value.contains(kLimitsKey) || value.size() > 1) {
     config.store_id = ReadField<std::string>(value, kStoreIdKey);
     if (!IsValidStoreID(config.store_id))
       throw std::invalid_argument("S3 storeId must be a nonempty bounded identifier");
