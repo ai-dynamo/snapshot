@@ -109,6 +109,52 @@ func TestRelayAnswersInAnyOrderAndRefusesAnIDAlreadyPending(t *testing.T) {
 		"the first get with id 1 is still the one answered, with its empty value")
 }
 
+// Reading a frame header proves that the real writer has started. Its body
+// cannot fit in the socket until the peer drains it.
+func TestRelayHoldsGETDeliveryUntilItsWholeAnswerIsWritten(t *testing.T) {
+	value := make([]byte, 64<<10)
+	returned := make(chan struct{})
+	store := observedGetStore{Store: recordedStore{record: value}, returned: returned}
+	meta := session.Meta{Members: []session.Member{{ID: "rank-0"}}}
+	member := &Member{session: holdingSession{metaSession{meta: meta}, store}}
+	agent, peer := relaySocketPair(t)
+	done := make(chan error, 1)
+	go func() { done <- serveRelay(t.Context(), agent, member) }()
+	t.Cleanup(func() {
+		_ = peer.Close()
+		<-done
+	})
+
+	write(t, peer, map[string]any{"op": "get", "id": 9, "key": "data", "wait_ms": 0})
+	var header [4]byte
+	_, err := io.ReadFull(peer, header[:])
+	require.NoError(t, err)
+	select {
+	case <-returned:
+		t.Fatal("GetTo returned while the reply was still blocked on the socket")
+	default:
+	}
+
+	got, err := relaytest.ReadFrame(io.MultiReader(bytes.NewReader(header[:]), peer))
+	require.NoError(t, err)
+	require.Equal(t, answer{"id": uint64(9), "ok": true, "value": value}, got)
+	select {
+	case <-returned:
+	case <-within(t).Done():
+		t.Fatal("GetTo still holds the delivery after the peer read the reply")
+	}
+}
+
+type observedGetStore struct {
+	coordinator.Store
+	returned chan struct{}
+}
+
+func (s observedGetStore) GetTo(ctx context.Context, key string, wait time.Duration, consume func([]byte)) error {
+	defer close(s.returned)
+	return s.Store.GetTo(ctx, key, wait, consume)
+}
+
 func TestRelayKeepsAnIDUntilItsWholeAnswerIsWritten(t *testing.T) {
 	members := joinAll(t, 2)
 	agent, peer := relaySocketPair(t)
@@ -1047,7 +1093,7 @@ func (s unconfirmedStore) Insert(context.Context, string, []byte) error {
 // relay store is store.
 type holdingSession struct {
 	metaSession
-	store *holdingStore
+	store coordinator.Store
 }
 
 func (s holdingSession) CuInterpose() coordinator.Store { return s.store }

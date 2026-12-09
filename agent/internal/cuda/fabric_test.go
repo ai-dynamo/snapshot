@@ -19,7 +19,14 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
-// gb300Fabric is what nvidia-smi 580.173.02 prints for legacyFabricQuery on a
+// These literals describe the driver's command line independently of the query
+// built by the agent. The canned output has its columns in this order.
+const (
+	driverLegacyQuery = "--query-gpu=uuid,fabric.state,fabric.status,fabric.clusterUuid,fabric.cliqueId"
+	driverTypedQuery  = driverLegacyQuery + ",fabric.cliques.entries"
+)
+
+// gb300Fabric is what nvidia-smi 580.173.02 prints for driverLegacyQuery on a
 // GB300 node, whose four GPUs have registered with their NVLink fabric, with
 // its UUIDs replaced.
 const gb300Fabric = `GPU-00000000-0000-4000-8000-000000000000, Completed, Success, a1b2c3d4-0000-4000-8000-00000000c1a5, 1
@@ -28,7 +35,7 @@ GPU-00000000-0000-4000-8000-000000000002, Completed, Success, a1b2c3d4-0000-4000
 GPU-00000000-0000-4000-8000-000000000003, Completed, Success, a1b2c3d4-0000-4000-8000-00000000c1a5, 1
 `
 
-// typedFabric is fabricQuery's output for two GPUs in a partition with
+// typedFabric is driverTypedQuery's output for two GPUs in a partition with
 // multicast teams, as nvidia-smi 615.71.09 formats a GPU's cliques by type:
 // "%s:%u" for each, joined by " | ". It was not read from a node with a
 // fabric.
@@ -39,8 +46,8 @@ GPU-b, Completed, Success, cluster-a, 1, Unicast Pointer:1 | Multicast Pointer:1
 func TestParseNvidiaSmiFabric(t *testing.T) {
 	for _, tc := range []struct {
 		name string
-		// typed is whether the output is fabricQuery's, with a GPU's cliques
-		// by type, or legacyFabricQuery's.
+		// typed is whether the output is driverTypedQuery's, with a GPU's cliques
+		// by type, or driverLegacyQuery's.
 		typed     bool
 		output    string
 		uuid      string
@@ -289,13 +296,13 @@ func TestReadGPUFabricSaysWhyNvidiaSMIFailed(t *testing.T) {
 
 	for range 2 {
 		_, err := ReadGPUFabric(context.Background(), []string{"GPU-00000000-0000-0000-0000-000000000000"})
-		require.EqualError(t, err, "nvidia-smi "+legacyFabricQuery+": exit status 6: No devices were found")
+		require.EqualError(t, err, "nvidia-smi "+driverLegacyQuery+": exit status 6: No devices were found")
 	}
 	assert.Equal(t, 2, queries(), "a failed query is not reused")
 }
 
 func TestReadGPUFabricReadsTheCliquesByType(t *testing.T) {
-	asked := fakeNvidiaSMI(t, fabricQuery, `cat <<'EOF'
+	asked := fakeNvidiaSMI(t, driverTypedQuery, `cat <<'EOF'
 `+typedFabric+`EOF`)
 
 	for _, uuid := range []string{"GPU-a", "GPU-b"} {
@@ -305,14 +312,14 @@ func TestReadGPUFabricReadsTheCliquesByType(t *testing.T) {
 		assert.Equal(t, []types.FabricClique{{Type: "Unicast Pointer", ID: 1}, {Type: "Multicast Pointer", ID: 1}},
 			got[0].Cliques)
 	}
-	assert.Equal(t, 1, asked(fabricQuery), "one query serves another restore's GPUs")
-	assert.Zero(t, asked(legacyFabricQuery))
+	assert.Equal(t, 1, asked(driverTypedQuery), "one query serves another restore's GPUs")
+	assert.Zero(t, asked(driverLegacyQuery))
 }
 
 // An nvidia-smi older than v615 does not know a GPU's cliques by type. The
 // agent asks it for them once, and from then on only for the rest.
 func TestReadGPUFabricAsksAnOlderNvidiaSMIForTheCliquesByTypeOnce(t *testing.T) {
-	asked := fakeNvidiaSMI(t, legacyFabricQuery, `cat <<'EOF'
+	asked := fakeNvidiaSMI(t, driverLegacyQuery, `cat <<'EOF'
 `+gb300Fabric+`EOF`)
 
 	for range 3 {
@@ -328,33 +335,33 @@ func TestReadGPUFabricAsksAnOlderNvidiaSMIForTheCliquesByTypeOnce(t *testing.T) 
 		nodeFabric.readAt = nodeFabric.readAt.Add(-fabricLifetime)
 		nodeFabric.Unlock()
 	}
-	assert.Equal(t, 1, asked(fabricQuery), "the queries for the cliques by type")
-	assert.Equal(t, 3, asked(legacyFabricQuery))
+	assert.Equal(t, 1, asked(driverTypedQuery), "the queries for the cliques by type")
+	assert.Equal(t, 3, asked(driverLegacyQuery))
 }
 
 // Only an nvidia-smi that does not know the field is asked again without it.
 func TestReadGPUFabricDoesNotAskAgainWithoutTheCliquesByTypeAfterAnotherFailure(t *testing.T) {
-	asked := fakeNvidiaSMI(t, fabricQuery, `echo 'No devices were found'; exit 6`)
+	asked := fakeNvidiaSMI(t, driverTypedQuery, `echo 'No devices were found'; exit 6`)
 
 	for range 2 {
 		_, err := ReadGPUFabric(context.Background(), []string{"GPU-a"})
-		require.EqualError(t, err, "nvidia-smi "+fabricQuery+": exit status 6: No devices were found")
+		require.EqualError(t, err, "nvidia-smi "+driverTypedQuery+": exit status 6: No devices were found")
 	}
-	assert.Equal(t, 2, asked(fabricQuery))
-	assert.Zero(t, asked(legacyFabricQuery))
+	assert.Equal(t, 2, asked(driverTypedQuery))
+	assert.Zero(t, asked(driverLegacyQuery))
 }
 
 // fakeNodeFabric installs an nvidia-smi older than v615, as on a GB300 node,
-// that answers legacyFabricQuery for every GPU of the node with body, which
+// that answers driverLegacyQuery for every GPU of the node with body, which
 // may read the file $queries. It returns how many times it has answered.
 func fakeNodeFabric(t *testing.T, body string) (queries func() int) {
 	t.Helper()
-	asked := fakeNvidiaSMI(t, legacyFabricQuery, body)
-	return func() int { return asked(legacyFabricQuery) }
+	asked := fakeNvidiaSMI(t, driverLegacyQuery, body)
+	return func() int { return asked(driverLegacyQuery) }
 }
 
 // fakeNvidiaSMI installs an nvidia-smi that answers the query knows, which is
-// fabricQuery or legacyFabricQuery, for every GPU of the node with body. Body
+// driverTypedQuery or driverLegacyQuery, for every GPU of the node with body. Body
 // may read the file $queries, which has a line for each time it ran. The
 // nvidia-smi refuses any other query as one refuses a field it does not know.
 // fakeNvidiaSMI forgets what ReadGPUFabric read and learned before, and
@@ -377,7 +384,7 @@ test "$#" = 2
 test "$2" = "--format=csv,noheader"
 echo "$1" >> '` + all + `'
 if [ "$1" != "` + knows + `" ]; then
-  echo 'Field "` + fabricCliquesField + `" is not a valid field to query.'
+  echo 'Field "fabric.cliques.entries" is not a valid field to query.'
   echo
   exit 2
 fi
