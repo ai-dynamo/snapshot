@@ -19,59 +19,45 @@ no models left, delete models/, this module and the workflow.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import os
 import posixpath
-import shlex
 import subprocess
-import urllib.request
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from snapshot_e2e.framework_workloads import MANIFESTS_DIR
-from snapshot_e2e.framework_workloads import load_manifest
+from snapshot_e2e import k8s
+from snapshot_e2e import lifecycle
+from snapshot_e2e.framework_workloads import shared_model_cache_volume
 from snapshot_e2e.frameworks import MODEL_CACHE_MOUNT
 from snapshot_e2e.frameworks import SharedModelCache
+from snapshot_e2e.infra import pod_files
 from snapshot_e2e.infra.models import CacheModel
 from snapshot_e2e.infra.models.triton_densenet_onnx import triton_densenet_onnx
+from snapshot_e2e.infra.setup import create_host_namespace
 
 POD = "seed"
 IMAGE = "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0"
 # Records the URL each downloaded file came from, so a changed URL is copied again.
 SOURCES_FILE = ".seed-sources.json"
-DOWNLOAD_TIMEOUT_SECONDS = 300
 
 MODELS: dict[str, Callable[[], CacheModel]] = {
     "triton-densenet-onnx": triton_densenet_onnx,
 }
 
 
-def kubectl(*args: str, stdin: bytes | None = None) -> str:
-    completed = subprocess.run(["kubectl", *args], input=stdin, capture_output=True, check=False)
-    if completed.returncode != 0:
-        stderr = completed.stderr.decode(errors="replace").strip()
-        raise SystemExit(f"kubectl {' '.join(args[:3])} failed: {stderr}")
-    return completed.stdout.decode(errors="replace")
-
-
-def apply(*objects: dict[str, Any]) -> None:
-    items = {"apiVersion": "v1", "kind": "List", "items": list(objects)}
-    kubectl("apply", "-f", "-", stdin=json.dumps(items).encode())
-
-
-def resources(name: str, cache: SharedModelCache, labels: dict[str, str]) -> list[dict[str, Any]]:
-    volume = load_manifest(MANIFESTS_DIR / "shared-model-cache-pv.yaml")
-    volume["metadata"] = {"name": name, "labels": labels}
-    volume["spec"]["nfs"] = {"server": cache.server, "path": cache.path}
+def resources(config: k8s.E2EConfig, cache: SharedModelCache) -> list[dict[str, Any]]:
+    name = config.namespace
+    volume, claim = shared_model_cache_volume(config=config, cache=cache)
+    volume["metadata"]["name"] = name
     volume["spec"]["claimRef"] = {"namespace": name, "name": cache.pvc_name}
-    claim = load_manifest(MANIFESTS_DIR / "shared-model-cache-pvc.yaml")
-    claim["metadata"] = {"name": cache.pvc_name, "namespace": name, "labels": labels}
     claim["spec"]["volumeName"] = name
     pod = {
         "apiVersion": "v1",
         "kind": "Pod",
-        "metadata": {"name": POD, "namespace": name, "labels": labels},
+        "metadata": {"name": POD, "namespace": name},
         "spec": {
             "restartPolicy": "Never",
             "activeDeadlineSeconds": 1800,
@@ -94,64 +80,37 @@ def resources(name: str, cache: SharedModelCache, labels: dict[str, str]) -> lis
     return [volume, claim, pod]
 
 
-def in_pod(namespace: str, script: str, stdin: bytes | None = None) -> str:
-    interactive = ["-i"] if stdin is not None else []
-    return kubectl("exec", "-n", namespace, POD, *interactive, "--", "sh", "-c", script, stdin=stdin)
-
-
-def read(namespace: str, path: str) -> str:
-    return in_pod(namespace, f"cat {shlex.quote(path)} 2>/dev/null || true")
-
-
-def present(namespace: str, path: str) -> bool:
-    return in_pod(namespace, f"test -s {shlex.quote(path)} && echo yes || echo no").strip() == "yes"
-
-
-def write(namespace: str, path: str, data: bytes, suffix: str) -> None:
-    part = shlex.quote(f"{path}.part-{suffix}")
-    directory = shlex.quote(posixpath.dirname(path))
-    in_pod(namespace, f"mkdir -p {directory} && cat > {part} && mv {part} {shlex.quote(path)}", data)
-
-
-def download(url: str) -> bytes:
-    with urllib.request.urlopen(url, timeout=DOWNLOAD_TIMEOUT_SECONDS) as response:
-        data = response.read()
-        expected = response.headers.get("Content-Length")
-    if expected is not None and len(data) != int(expected):
-        raise SystemExit(f"{url}: got {len(data)} of {expected} bytes")
-    return data
-
-
 def seed(namespace: str, model: CacheModel, suffix: str) -> None:
     root = posixpath.join(MODEL_CACHE_MOUNT, model.directory)
     sources_path = posixpath.join(root, SOURCES_FILE)
     try:
-        sources = json.loads(read(namespace, sources_path) or "{}")
+        sources = json.loads(pod_files.read(namespace, POD, sources_path) or "{}")
     except json.JSONDecodeError:
         sources = {}
 
     for relative, url in model.downloads.items():
         target = posixpath.join(root, relative)
-        if sources.get(relative) == url and present(namespace, target):
+        if sources.get(relative) == url and pod_files.present(namespace, POD, target):
             print(f"{target} is already in the shared model cache")
             continue
-        data = download(url)
+        data = pod_files.download(url)
         digest = hashlib.sha256(data).hexdigest()
         print(f"Copying {url} ({len(data)} bytes, sha256 {digest}) to {target}")
-        write(namespace, target, data, suffix)
-        copied = in_pod(namespace, f"sha256sum {shlex.quote(target)}").split()[0]
+        pod_files.write(namespace, POD, target, data, suffix)
+        copied = pod_files.sha256(namespace, POD, target)
         if copied != digest:
             raise SystemExit(f"{target} has sha256 {copied} after the copy, expected {digest}")
         sources[relative] = url
-        write(namespace, sources_path, (json.dumps(sources, indent=2, sort_keys=True) + "\n").encode(), suffix)
+        sources_text = json.dumps(sources, indent=2, sort_keys=True) + "\n"
+        pod_files.write(namespace, POD, sources_path, sources_text.encode(), suffix)
 
     for relative, content in model.files.items():
         target = posixpath.join(root, relative)
-        if read(namespace, target) == content:
+        if pod_files.read(namespace, POD, target) == content:
             print(f"{target} is already in the shared model cache")
             continue
         print(f"Writing {target}")
-        write(namespace, target, content.encode(), suffix)
+        pod_files.write(namespace, POD, target, content.encode(), suffix)
 
 
 def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
@@ -170,18 +129,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
     suffix = f"{run_id}-{attempt}"
     name = f"snapshot-e2e-model-cache-{suffix}"
-    labels = {
-        "snapshot-e2e": "true",
-        "snapshot.github/run-id": run_id,
-        "snapshot.github/run-attempt": attempt,
-    }
+    config = dataclasses.replace(k8s.E2EConfig.from_env(), namespace=name)
+    k8s.configure(config)
+    volume, claim, pod = resources(config, cache)
 
     try:
-        apply({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": labels}})
-        apply(*resources(name, cache, labels))
-        kubectl("wait", "-n", name, f"pod/{POD}", "--for=condition=Ready", "--timeout=5m")
+        create_host_namespace(name)
+        lifecycle.ensure_pv(volume)
+        lifecycle.ensure_pvc(claim)
+        k8s.create_pod(pod)
+        lifecycle.wait_for_pod_ready(name, POD, timeout=300)
         seed(name, model, suffix)
-    except SystemExit:
+    except BaseException:
         subprocess.run(["kubectl", "describe", "-n", name, f"pod/{POD}"], check=False)
         raise
     finally:

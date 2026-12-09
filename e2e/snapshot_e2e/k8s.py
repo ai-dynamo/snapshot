@@ -329,12 +329,13 @@ def exec_command(
     command: str,
     *,
     container: str | None = None,
+    shell: tuple[str, ...] = ("/bin/bash", "-lc"),
 ) -> str:
     return stream(
         client.CoreV1Api().connect_get_namespaced_pod_exec,
         pod,
         namespace,
-        command=["/bin/bash", "-lc", command],
+        command=[*shell, command],
         container=container,
         stderr=True,
         stdin=False,
@@ -352,6 +353,7 @@ def exec_payload(
     command: str,
     *,
     container: str | None = None,
+    shell: tuple[str, ...] = ("/bin/bash", "-lc"),
 ) -> str:
     """Exec output with whatever the login shell printed first dropped.
 
@@ -360,7 +362,7 @@ def exec_payload(
     matching a substring in it.
     """
     output = exec_command(
-        namespace, pod, f"echo {PAYLOAD_MARKER}; {command}", container=container
+        namespace, pod, f"echo {PAYLOAD_MARKER}; {command}", container=container, shell=shell
     )
     _, marker, payload = output.partition(PAYLOAD_MARKER)
     if not marker:
