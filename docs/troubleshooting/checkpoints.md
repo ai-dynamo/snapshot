@@ -10,6 +10,28 @@ that never becomes Ready. Then it lists each step a checkpoint can fail at, with
 the likely causes and what to check. To find which step failed, see
 [Reading a Failure Message](reading-a-failure-message.md).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7994dfca81b8640e9ec3d523ea406203bb8b923d80b8f3c41551a49cfe0a2929 -->
+
+## A SnapshotJob Cannot Create Its Source Job
+
+A `SnapshotJob` can have an empty status and repeated `SourceJobCreateFailed`
+events when the operator cannot create its source Job. Check the event message:
+
+```bash
+kubectl get events --namespace <namespace> --field-selector involvedObject.name=<snapshotjob>
+```
+
+On OpenShift or another cluster with `OwnerReferencesPermissionEnforcement`,
+the message can report an owner reference permission error. Check the
+[operator RBAC requirements](../get-started/installation.md#what-the-chart-installs).
+The [source Job controller](../../operator/internal/controller/snapshotjob_source_job.go)
+records this event for other creation errors too. Follow the event message if it
+reports a different cause.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## A Snapshot Never Becomes Ready
 
 A `PodSnapshot` becomes Ready only after the `snapshot-agent` confirms the

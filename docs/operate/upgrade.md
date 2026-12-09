@@ -48,6 +48,16 @@ If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
 agent needs.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e5a618a1fcf2182d4cbf256c4f3249a596ac6699c359047232ee5516c251f3b6 -->
+
+If you set `rbac.create=false`, check the
+[operator RBAC requirements](../get-started/installation.md#what-the-chart-installs)
+before you upgrade.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Supported Upgrades
 
 <!--
