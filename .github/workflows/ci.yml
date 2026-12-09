@@ -51,6 +51,16 @@ jobs:
       - name: Check generated installer against the image payload
         working-directory: operator
         run: go test ./internal/protocol -run '^TestCuInterposeInstallerImage' -count=1 -v
+      - name: Check group restore completion after a FABRIC import
+        env:
+          SNAPSHOT_CUINTERPOSE_TEST_DIR: ${{ runner.temp }}/cuinterpose-relay
+        shell: bash
+        run: |
+          mkdir -p "$SNAPSHOT_CUINTERPOSE_TEST_DIR"
+          docker run --rm --network=none "$SNAPSHOT_CUINTERPOSE_TEST_IMAGE" \
+            tar -C /cuinterpose/build -cf - cuinterpose-coordinator fabric_participant |
+            tar -C "$SNAPSHOT_CUINTERPOSE_TEST_DIR" -xf -
+          go test -count=1 -run '^TestFabricImportControlsGroupRestoreCompletion$' ./agent/internal/controller
 
   test:
     runs-on: ubuntu-24.04
