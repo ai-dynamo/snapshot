@@ -144,6 +144,54 @@ payload checksums.
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
+## Pod Groups
+
+Pod groups are alpha. See
+[SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+
+| Value                        | Default | Description |
+|------------------------------|---------|-------------|
+| `podGroups.enabled`          | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+| `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
+| `podGroups.formationTimeout` | `30m`   | Time allowed to form the group after the operator first sees a recorded Pod on a node. A duration in whole seconds, from `1s` to `24h`. |
+
+With `rbac.create: true`, enabling pod groups grants the operator access to
+`PodGroupRestore` objects and permission to patch Pods across namespaces to
+claim restore targets. Grant users or workload controllers read access to
+`podgrouprestores` in the workload namespace if they need to observe attempts.
+
+### Turn Pod Groups Off
+
+Each `PodGroupSnapshot` and `PodGroupRestore` holds a finalizer that only the
+operator's group controllers remove. Delete all group resources while the
+controllers and their permissions are still deployed. Follow these steps before
+turning off `podGroups.enabled`.
+
+1. Stop creating `PodGroupSnapshot` objects and group restore Pods.
+2. To retire the group restore Pods, scale down or delete the workloads that
+   create them, and wait until their Pods are gone.
+3. Delete every `PodGroupRestore` and `PodGroupSnapshot`. A deleted
+   `PodGroupSnapshot` is unavailable for restore. The following command
+   waits for them to be gone.
+
+   ```bash
+   kubectl delete podgrouprestores,podgroupsnapshots --all --all-namespaces
+   ```
+
+4. Check that none is left. The following command prints
+   `No resources found` when both lists are empty.
+
+   ```bash
+   kubectl get podgrouprestores,podgroupsnapshots --all-namespaces
+   ```
+
+5. Set `podGroups.enabled=false` with `helm upgrade`.
+
+If you turned pod groups off while group resources remain, set
+`podGroups.enabled=true` on the same Helm release. Then follow the steps above.
+Leave the `nvidia.com/snapshot-podgroup-in-use` finalizer in place. Removing it
+by hand can leave the cluster-scoped `PodGroupSnapshotContent` in the cluster.
+
 ## Agent Config (`config.*`)
 
 `config.*` renders into the agent ConfigMap. The agent reads it at startup, so

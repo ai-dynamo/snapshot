@@ -12,9 +12,14 @@ import (
 	"testing"
 
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+
+	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
-const chartCRDDir = "../../../charts/snapshot/crds"
+const (
+	chartCRDDir       = "../../../charts/snapshot/crds"
+	chartOperatorRBAC = "../../../charts/snapshot/templates/operator-rbac.yaml"
+)
 
 func readCRDDir(t *testing.T, dir string) map[string]string {
 	t.Helper()
@@ -88,6 +93,44 @@ func TestNamedAccessorsAreEmbedded(t *testing.T) {
 		}
 		if !slices.Contains(All(), manifest) {
 			t.Errorf("%s: accessor returns a manifest that is not in All()", name)
+		}
+	}
+}
+
+// The group kinds have no named accessor: the crd-installer reaches them only
+// through All().
+func TestAllIncludesThePodGroupCRDs(t *testing.T) {
+	for _, name := range []string{"podgroupsnapshots.nvidia.com", "podgroupsnapshotcontents.nvidia.com", "podgrouprestores.nvidia.com"} {
+		if !slices.ContainsFunc(All(), func(manifest string) bool {
+			return strings.Contains(manifest, "\n  name: "+name+"\n")
+		}) {
+			t.Errorf("All() has no CRD named %s; run 'make generate'", name)
+		}
+	}
+}
+
+// The crd-installer may get and patch only the CRDs that the chart names, so a
+// CRD missing from that list stops the operator from starting.
+func TestChartLetsTheInstallerApplyEveryCRD(t *testing.T) {
+	rbac, err := os.ReadFile(chartOperatorRBAC)
+	if err != nil {
+		t.Fatalf("read %s: %v", chartOperatorRBAC, err)
+	}
+	for _, manifest := range All() {
+		manifestJSON, err := utilyaml.ToJSON([]byte(manifest))
+		if err != nil {
+			t.Fatalf("convert CRD to JSON: %v", err)
+		}
+		var crd struct {
+			Metadata struct {
+				Name string `json:"name"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(manifestJSON, &crd); err != nil {
+			t.Fatalf("decode CRD: %v", err)
+		}
+		if !strings.Contains(string(rbac), "- "+crd.Metadata.Name+"\n") {
+			t.Errorf("%s does not let the crd-installer apply %s", chartOperatorRBAC, crd.Metadata.Name)
 		}
 	}
 }
@@ -298,4 +341,60 @@ func nestedSlice(t *testing.T, object map[string]any, fields ...string) []any {
 		t.Fatalf("field %q in path %q has type %T, want array", field, strings.Join(fields, "."), parent[field])
 	}
 	return value
+}
+
+// Kubebuilder markers cannot refer to the shared limit constant.
+func TestDeadlineMaximumMatchesTheConstant(t *testing.T) {
+	generated := readCRDDir(t, ".")
+	for name, fields := range map[string][]string{
+		"nvidia.com_podgroupsnapshots.yaml": {"deadlineSeconds"},
+		"nvidia.com_podgrouprestores.yaml":  {"deadlineSeconds", "formationTimeoutSeconds"},
+	} {
+		manifestJSON, err := utilyaml.ToJSON([]byte(generated[name]))
+		if err != nil {
+			t.Fatalf("%s: convert to JSON: %v", name, err)
+		}
+		var crd map[string]any
+		if err := json.Unmarshal(manifestJSON, &crd); err != nil {
+			t.Fatalf("%s: decode: %v", name, err)
+		}
+		versions := nestedSlice(t, crd, "spec", "versions")
+		if len(versions) == 0 {
+			t.Fatalf("%s: no versions", name)
+		}
+		for _, version := range versions {
+			schema := nestedMap(t, version.(map[string]any), "schema", "openAPIV3Schema", "properties")
+			for _, field := range fields {
+				limit := nestedMap(t, schema, "spec", "properties", field)["maximum"]
+				if limit != float64(v1alpha1.PodGroupMaxDeadlineSeconds) {
+					t.Errorf("%s: %s maximum = %v, want %d", name, field, limit, v1alpha1.PodGroupMaxDeadlineSeconds)
+				}
+			}
+		}
+	}
+}
+
+func TestRestoreMappingsAreKeyedBySource(t *testing.T) {
+	manifestJSON, err := utilyaml.ToJSON([]byte(readCRDDir(t, ".")["nvidia.com_podgrouprestores.yaml"]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var crd map[string]any
+	if err := json.Unmarshal(manifestJSON, &crd); err != nil {
+		t.Fatal(err)
+	}
+	versions := nestedSlice(t, crd, "spec", "versions")
+	if len(versions) == 0 {
+		t.Fatal("PodGroupRestore CRD has no versions")
+	}
+	for _, version := range versions {
+		status := nestedMap(t, version.(map[string]any), "schema", "openAPIV3Schema", "properties", "status", "properties")
+		for _, field := range []string{"pods", "members"} {
+			mappings := nestedMap(t, status, field, "items", "properties", "containerMappings")
+			keys := nestedSlice(t, mappings, "x-kubernetes-list-map-keys")
+			if mappings["x-kubernetes-list-type"] != "map" || !slices.Equal(keys, []any{"source"}) {
+				t.Errorf("status.%s containerMappings must be keyed by source", field)
+			}
+		}
+	}
 }

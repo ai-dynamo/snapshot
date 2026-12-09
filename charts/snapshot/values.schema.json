@@ -54,6 +54,22 @@
           }
         }
       }
+    },
+    "podGroups": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "restoreDeadline": {
+          "type": "string",
+          "minLength": 1
+        },
+        "formationTimeout": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   }
 }

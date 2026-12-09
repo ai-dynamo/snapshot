@@ -72,6 +72,7 @@ spec:
           persistentVolumeClaim:
             claimName: model-cache
         - name: snapshot-control
-          emptyDir: {}
+          emptyDir:
+            medium: Memory
         - name: cuda-compat
           emptyDir: {}
