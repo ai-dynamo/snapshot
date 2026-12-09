@@ -54,14 +54,7 @@ PosixCopyEngine::PrepareRestore(const StorageBackend& source, Cancellation cance
     const PublishedArtifact*, bool metadata_only, TransferMode mode) const
 {
   // A publication in a filesystem store arrives as its directory in source.
-  auto prepared = filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation);
-  if (metadata_only) {
-    std::erase_if(prepared.inventory.files, [](const auto& file) { return file.relative_path != kManifestName; });
-    prepared.inventory.directories.clear();
-    if (prepared.inventory.files.empty())
-      throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication has no manifest.yaml");
-  }
-  return prepared;
+  return filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation, metadata_only);
 }
 
 RestoreAccess
@@ -105,6 +98,9 @@ PosixCopyEngine::PublishCheckpoint(const Path& source, const StorageBackend& des
   ValidateCheckpointDestination(destination, publication ? &publication->artifact : nullptr, cancellation);
   if (publication && !fs::is_regular_file(source / kManifestName))
     throw std::invalid_argument("checkpoint requires manifest.yaml");
+  // A published handle is never replaced, as in an S3 store. The agent recovers it by its target.
+  if (publication && fs::exists(fs::symlink_status(filesystem_storage::DestinationPath(destination, storage_root_))))
+    throw TransferError(Failure::TRANSACTION_CONFLICT, "checkpoint is already published; recover using its ID");
   filesystem_storage::PublishCheckpoint(source, destination, storage_root_, inventory, mode, cancellation);
   if (publication)
     publication->published = true;

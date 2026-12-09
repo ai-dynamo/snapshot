@@ -59,6 +59,9 @@ class BrokerFilesystemArtifactTest : public BrokerTransferTest {
     *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
     const auto prepared = broker.HandleRequest(request);
     EXPECT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+    // With no staging directory the files below would land in the working directory.
+    if (!prepared.has_staged_checkpoint_directory())
+      return {};
     const Path output(prepared.staged_checkpoint_directory().image_directory());
     std::ofstream(output / "manifest.yaml") << "manifest";
     std::ofstream(output / "pages.img") << "pages";
@@ -138,6 +141,41 @@ TEST_F(BrokerFilesystemArtifactTest, MetadataStagesOnlyTheManifestAndEchoesTheDe
   }
 }
 
+TEST_F(BrokerFilesystemArtifactTest, MetadataReadsTheManifestWithoutAWalkOfThePublication)
+{
+  Broker broker(staging_, storage_);
+  const auto artifact = Publish(broker, "save");
+  // A walk of the tree refuses a symbolic link. A metadata read does not look at it.
+  fs::create_symlink("pages.img", Store() / kHandle / "link");
+
+  auto metadata = RequestFor("metadata");
+  *metadata.mutable_get_artifact_metadata()->mutable_artifact() = artifact;
+  EXPECT_TRUE(broker.HandleRequest(metadata).has_get_artifact_metadata_complete());
+
+  auto restore = RequestFor("load");
+  *restore.mutable_staged_restore()->mutable_artifact() = artifact;
+  EXPECT_TRUE(broker.HandleRequest(restore).has_failure());
+}
+
+TEST_F(BrokerFilesystemArtifactTest, CommitDoesNotReplaceAPublishedHandle)
+{
+  Broker broker(staging_, storage_);
+  Publish(broker, "save");
+
+  auto request = RequestFor("again");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+  const auto prepared = broker.HandleRequest(request);
+  ASSERT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+  std::ofstream(Path(prepared.staged_checkpoint_directory().image_directory()) / "manifest.yaml") << "other";
+  request.mutable_commit();
+
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::TRANSACTION_CONFLICT);
+  std::ifstream published(Store() / kHandle / "manifest.yaml");
+  const std::string content((std::istreambuf_iterator<char>(published)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(content, "manifest");
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "pages.img"));
+}
+
 TEST_F(BrokerFilesystemArtifactTest, MissingPublicationIsNotFound)
 {
   Broker broker(staging_, storage_);
@@ -166,6 +204,16 @@ TEST_F(BrokerFilesystemArtifactTest, AManifestThatCannotBeReadIsAStorageErrorAnd
   auto restore = RequestFor("load");
   *restore.mutable_staged_restore()->mutable_artifact() = Artifact();
   EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::STORAGE_ERROR);
+
+  // A link to a missing file is an entry too, although it cannot be followed.
+  fs::remove(Store() / kHandle / "manifest.yaml");
+  fs::create_symlink("missing", Store() / kHandle / "manifest.yaml");
+  auto dangling = RequestFor("lookup-dangling");
+  *dangling.mutable_get_artifact_metadata()->mutable_target() = Target();
+  EXPECT_EQ(broker.HandleRequest(dangling).failure().code(), Failure::STORAGE_ERROR);
+  auto dangling_restore = RequestFor("load-dangling");
+  *dangling_restore.mutable_staged_restore()->mutable_artifact() = Artifact();
+  EXPECT_EQ(broker.HandleRequest(dangling_restore).failure().code(), Failure::STORAGE_ERROR);
 
   // A manifest that is a directory exists, so it is not absence either.
   fs::remove(Store() / kHandle / "manifest.yaml");

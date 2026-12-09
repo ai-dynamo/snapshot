@@ -229,7 +229,8 @@ RequirePublished(const StorageBackend& directory, const Path& storage_root)
 {
   const Path path = StoragePath(directory, storage_root, "publication");
   std::error_code error;
-  const auto status = fs::status(path / kManifestName, error);
+  // The link itself is examined, so a dangling link is an entry and not absence.
+  const auto status = fs::symlink_status(path / kManifestName, error);
   if (status.type() == fs::file_type::not_found)
     throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication not found");
   if (error)
@@ -353,6 +354,25 @@ BuildInventory(const Path& source, Cancellation cancellation, std::size_t limit,
 }
 }  // namespace
 
+namespace {
+// The inventory of a metadata read: the manifest alone, with no walk of the tree.
+CheckpointInventory
+BuildManifestInventory(const Path& source)
+{
+  ValidateSourceRoot(source);
+  const Path manifest = source / kManifestName;
+  const auto status = fs::symlink_status(manifest);
+  if (!fs::exists(status))
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication has no manifest.yaml");
+  if (!fs::is_regular_file(status))
+    throw TransferError(Failure::STORAGE_ERROR, "the manifest of the publication is not a regular file");
+  CheckpointInventory inventory;
+  inventory.root_permissions = fs::symlink_status(source).permissions();
+  inventory.files.push_back(CheckpointFile{manifest.string(), kManifestName, fs::file_size(manifest), status.permissions()});
+  return inventory;
+}
+}  // namespace
+
 CheckpointInventory
 BuildCheckpointInventory(const Path& source, Cancellation cancellation, std::size_t limit)
 {
@@ -375,14 +395,17 @@ OpenDirectory(const Path& directory)
 }
 
 PreparedRestore
-PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation)
+PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation,
+    bool metadata_only)
 {
   cancellation.ThrowIfCancelled();
   PreparedRestore prepared;
   prepared.mode = mode;
   prepared.local_source = SourcePath(source, storage_root);
   prepared.source = OpenDirectory(prepared.local_source);
-  if (mode == TransferMode::Staged)
+  if (metadata_only)
+    prepared.inventory = BuildManifestInventory(prepared.local_source);
+  else if (mode == TransferMode::Staged)
     prepared.inventory = BuildCpuRestoreInventory(prepared.local_source, cancellation);
   return prepared;
 }

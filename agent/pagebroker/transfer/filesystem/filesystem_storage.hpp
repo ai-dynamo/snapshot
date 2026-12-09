@@ -64,8 +64,9 @@ CheckpointInventory BuildCpuRestoreInventory(const Path& source, Cancellation ca
 FileDescriptor OpenDirectory(const Path& directory);
 
 // Retains the source descriptor and scans files only when staging is requested.
+// A metadata read takes the manifest alone and does not scan.
 PreparedRestore PrepareRestore(const StorageBackend& source, const Path& storage_root,
-    TransferMode mode, Cancellation cancellation = {});
+    TransferMode mode, Cancellation cancellation = {}, bool metadata_only = false);
 
 // Returns local access, borrowing the original GPU source when one was prepared.
 RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destination);
