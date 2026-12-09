@@ -20,6 +20,11 @@ import (
 // resyncPeriod is how often the issuer checks its resources.
 const resyncPeriod = time.Minute
 
+const (
+	componentLabel          = "app.kubernetes.io/component"
+	coordinatorTLSComponent = "coordinator-tls"
+)
+
 // Issuer keeps the three resources valid. It is a manager.Runnable that runs
 // on the leader only.
 type Issuer struct {
@@ -64,7 +69,7 @@ func (i *Issuer) Reconcile(ctx context.Context, now time.Time) error {
 
 func (i *Issuer) ensureCA(ctx context.Context, now time.Time) (*authority, error) {
 	secret := &corev1.Secret{ObjectMeta: i.meta(i.cfg.CASecret)}
-	if err := client.IgnoreNotFound(i.reader.Get(ctx, client.ObjectKeyFromObject(secret), secret)); err != nil {
+	if err := i.readResource(ctx, secret, "Secret", "--coordinator-ca-secret"); err != nil {
 		return nil, fmt.Errorf("read the coordinator's CA Secret: %w", err)
 	}
 	ca, invalid := validCA(secret.Data[caCertKey], secret.Data[caKeyKey], now)
@@ -93,7 +98,7 @@ func (i *Issuer) ensureCA(ctx context.Context, now time.Time) (*authority, error
 
 func (i *Issuer) ensureBundle(ctx context.Context, ca *authority) error {
 	bundle := &corev1.ConfigMap{ObjectMeta: i.meta(i.cfg.CABundle)}
-	if err := client.IgnoreNotFound(i.reader.Get(ctx, client.ObjectKeyFromObject(bundle), bundle)); err != nil {
+	if err := i.readResource(ctx, bundle, "ConfigMap", "--coordinator-ca-bundle"); err != nil {
 		return fmt.Errorf("read the coordinator's CA bundle: %w", err)
 	}
 	certPEM := string(encodeCertificate(ca.cert.Raw))
@@ -110,7 +115,7 @@ func (i *Issuer) ensureBundle(ctx context.Context, ca *authority) error {
 
 func (i *Issuer) ensureServing(ctx context.Context, ca *authority, now time.Time) error {
 	secret := &corev1.Secret{ObjectMeta: i.meta(i.cfg.TLSSecret)}
-	if err := client.IgnoreNotFound(i.reader.Get(ctx, client.ObjectKeyFromObject(secret), secret)); err != nil {
+	if err := i.readResource(ctx, secret, "Secret", "--coordinator-tls-secret"); err != nil {
 		return fmt.Errorf("read the coordinator's serving Secret: %w", err)
 	}
 	invalid := validServing(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey],
@@ -133,11 +138,27 @@ func (i *Issuer) ensureServing(ctx context.Context, ca *authority, now time.Time
 	return nil
 }
 
-// write labels obj as the operator's, keeping its other labels. Then it
+// readResource accepts an absent resource or one managed by this issuer.
+func (i *Issuer) readResource(ctx context.Context, obj client.Object, kind, flag string) error {
+	key := client.ObjectKeyFromObject(obj)
+	if err := i.reader.Get(ctx, key, obj); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	objectLabels := obj.GetLabels()
+	if objectLabels[operatortypes.ManagedByLabel] != operatortypes.ManagedByOperator ||
+		objectLabels[componentLabel] != coordinatorTLSComponent {
+		return fmt.Errorf("name collision: %s %s selected by %s has missing or different issuer labels", kind, key, flag)
+	}
+	return nil
+}
+
+// write labels obj as the issuer's, keeping its other labels. Then it
 // creates obj when it was absent, and otherwise updates it on the
 // resourceVersion read, so that a concurrent write makes it fail.
 func (i *Issuer) write(ctx context.Context, obj client.Object) error {
-	obj.SetLabels(labels.Merge(obj.GetLabels(), operatortypes.Labels()))
+	issuerLabels := operatortypes.Labels()
+	issuerLabels[componentLabel] = coordinatorTLSComponent
+	obj.SetLabels(labels.Merge(obj.GetLabels(), issuerLabels))
 	if obj.GetResourceVersion() == "" {
 		return i.writer.Create(ctx, obj)
 	}

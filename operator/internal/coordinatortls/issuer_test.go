@@ -97,8 +97,10 @@ func TestIssuerCreatesAndReusesResources(t *testing.T) {
 	assert.Equal(t, corev1.SecretTypeTLS, state.serving.Type)
 	assert.Len(t, state.ca.Data, 2)
 	assert.Len(t, state.serving.Data, 2)
+	wantLabels := operatortypes.Labels()
+	wantLabels["app.kubernetes.io/component"] = "coordinator-tls"
 	for _, obj := range state.objects() {
-		assert.Equal(t, operatortypes.Labels(), obj.GetLabels())
+		assert.Equal(t, wantLabels, obj.GetLabels())
 	}
 	caKey := state.ca.Data[caKeyKey]
 	assert.NotContains(t, state.bundle.Data[bundleKey], "PRIVATE KEY")
@@ -137,7 +139,8 @@ func TestIssuerCreatesAndReusesResources(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, elliptic.P256(), ec.Curve)
 	}
-	require.NoError(t, issuer.Reconcile(t.Context(), issuedAt))
+	reinstalled := NewIssuer(cfg, c, c)
+	require.NoError(t, reinstalled.Reconcile(t.Context(), issuedAt))
 	requireWrites(t, state, readResources(t, c, cfg), [3]bool{})
 }
 
@@ -204,8 +207,8 @@ func TestIssuerRepairsResources(t *testing.T) {
 		}), servingOnly},
 		{"before serving renewal window", atServingRenewal(-time.Second), [3]bool{}},
 		{"serving certificate enters renewal window", atServingRenewal(0), servingOnly},
-		{"valid data with changed labels", damageResource(serving, func(r *issuerResources) {
-			r.serving.Labels = map[string]string{"other": "kept"}
+		{"valid data with an unrelated label", damageResource(serving, func(r *issuerResources) {
+			r.serving.Labels["other"] = "kept"
 		}), [3]bool{}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -230,6 +233,47 @@ func TestIssuerRepairsResources(t *testing.T) {
 			}
 			require.NoError(t, issuer.Reconcile(t.Context(), now))
 			requireWrites(t, after, readResources(t, c, cfg), [3]bool{})
+		})
+	}
+}
+
+// TestIssuerRejectsNameCollisions covers unlabeled resources, resources
+// managed by another tool, and operator resources without the TLS component.
+func TestIssuerRejectsNameCollisions(t *testing.T) {
+	cfg := issuerConfig("snapshot")
+	for _, tt := range []struct {
+		name, kind, flag string
+		change           func(*issuerResources) client.Object
+	}{
+		{"unlabeled CA", "Secret", "--coordinator-ca-secret", func(r *issuerResources) client.Object {
+			r.ca.Labels = nil
+			r.ca.Data = map[string][]byte{"foreign": []byte("another component's data")}
+			return &r.ca
+		}},
+		{"bundle managed by another tool", "ConfigMap", "--coordinator-ca-bundle", func(r *issuerResources) client.Object {
+			r.bundle.Labels[operatortypes.ManagedByLabel] = "storage-admin"
+			r.bundle.Data = map[string]string{"bundle.pem": "another component's bundle"}
+			r.bundle.BinaryData = map[string][]byte{"metadata": {1, 2, 3}}
+			return &r.bundle
+		}},
+		{"serving Secret with an issuer label removed", "Secret", "--coordinator-tls-secret", func(r *issuerResources) client.Object {
+			delete(r.serving.Labels, "app.kubernetes.io/component")
+			return &r.serving
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			c := fake.NewClientBuilder().Build()
+			issuer := NewIssuer(cfg, c, c)
+			require.NoError(t, issuer.Reconcile(t.Context(), issuedAt))
+			before := readResources(t, c, cfg)
+			obj := tt.change(before)
+			require.NoError(t, c.Update(t.Context(), obj))
+
+			err := issuer.Reconcile(t.Context(), issuedAt)
+			assert.ErrorContains(t, err, "name collision")
+			assert.ErrorContains(t, err, tt.kind+" "+client.ObjectKeyFromObject(obj).String())
+			assert.ErrorContains(t, err, tt.flag)
+			assert.Equal(t, before, readResources(t, c, cfg))
 		})
 	}
 }
@@ -318,6 +362,8 @@ func replaceServing(
 func TestIssuerReusesCAAfterBundleConflict(t *testing.T) {
 	cfg := issuerConfig("snapshot")
 	bundle := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: cfg.Namespace, Name: cfg.CABundle}}
+	bundle.Labels = operatortypes.Labels()
+	bundle.Labels["app.kubernetes.io/component"] = "coordinator-tls"
 	conflict := true
 	c := fake.NewClientBuilder().WithObjects(bundle).WithInterceptorFuncs(interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
@@ -327,7 +373,7 @@ func TestIssuerReusesCAAfterBundleConflict(t *testing.T) {
 				if err := c.Get(ctx, client.ObjectKeyFromObject(obj), other); err != nil {
 					return err
 				}
-				other.Labels = map[string]string{"other": "kept"}
+				other.Labels["other"] = "kept"
 				if err := c.Update(ctx, other); err != nil {
 					return err
 				}
