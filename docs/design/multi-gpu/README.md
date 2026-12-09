@@ -725,6 +725,30 @@ During teardown, participants can remove their existing references concurrently 
 During reconstruction, importers must wait for creators to make the new objects available, and memory binding must wait for every device to join.
 A process can create one resource and import another, so the coordinator applies these dependencies per resource rather than dividing processes into separate creator and importer groups.
 
+The last two barriers cover all multicast objects together, or one object at a time.
+The `--multicast-restore` argument of the [coordinator CLI](#coordinator-cli) selects the order:
+
+| Order | Operations after `RESTORE_MULTICAST_IMPORTERS` |
+| --- | --- |
+| `bulk` | `RESTORE_MULTICAST_DEVICES` attaches the devices of every object. `RESTORE_MULTICAST_BINDINGS` then restores every binding, mapping, and access permission. |
+| `serial` | For each object in turn, `ADD_MULTICAST_GROUP` attaches its devices and `BIND_MULTICAST_GROUP` restores its bindings, mappings, and access permissions. The coordinator starts the next object only after every participant has replied. `FINISH_MULTICAST_GROUPS` then verifies that every object was restored. |
+
+On NVIDIA kernel-mode driver 580.82.07, a `bulk` restore of a workload with 13 eight-GPU multicast objects sometimes left one of the last attached objects unusable.
+Every CUDA call of the restore succeeded, and the first multicast access to that object failed with `CUDA_ERROR_NVLINK_UNCORRECTABLE`.
+The `serial` order did not show this failure in the same tests.
+In release 580.82.07, the driver's Resource Manager answers a repeated successful reply to a multicast team setup request with a release request for the team, also while the team is in use.
+Release 580.105.08 ignores such a reply for a team in use (`memorymulticastfabricTeamSetupResponseCallback` in the [open GPU kernel modules](https://github.com/NVIDIA/open-gpu-kernel-modules)).
+The link between this driver behavior and the failure is an inference from the driver source: no repeated reply was observed, and the failure was tested on 580.82.07 only.
+The default order, `auto`, uses 580.105.08 as its cutoff: it selects `serial` when the kernel-mode driver is older than 580.105.08 or the coordinator cannot read its version, and `bulk` otherwise.
+The coordinator reads the version from `/sys/module/nvidia/version`, then from `/proc/driver/nvidia/version`.
+
+Before the coordinator uses the `serial` order, it asks every participant whether its library supports the per-object operations.
+The request changes no state.
+A library from an earlier release does not answer it.
+In that case `auto` uses the `bulk` order, and an explicit `serial` fails before any resource is restored.
+A checkpoint with fewer than two multicast objects always uses the `bulk` operations.
+The coordinator reports its choice on standard error as `multicast restore: requested=<order> order=<serial|bulk>`, and adds `kernel-driver=<version>` when `auto` chose the order by the driver version.
+
 ### API
 
 #### Kubernetes opt-in
@@ -801,7 +825,7 @@ The agent invokes the coordinator with an explicit participant list:
 ```text
 cuinterpose-coordinator (--inspect | --prepare | --restore)
     --socket-dir DIR --process PID [--process PID ...]
-    [--checkpoint-dir DIR]
+    [--checkpoint-dir DIR] [--multicast-restore (auto | serial | bulk)]
 ```
 
 | Argument | Contract |
@@ -812,6 +836,7 @@ cuinterpose-coordinator (--inspect | --prepare | --restore)
 | `--socket-dir DIR` | Required directory containing participant control sockets. |
 | `--process PID` | Required namespace PID of a participant. Repeat for every participant. The coordinator does not discover additional processes. |
 | `--checkpoint-dir DIR` | Required for `--prepare` and `--restore`, and rejected with `--inspect`. |
+| `--multicast-restore ORDER` | Order in which `--restore` reconstructs multicast objects: `auto` (default), `serial`, or `bulk`. See [Restore](#restore). `serial` and `bulk` are rejected with `--inspect` and `--prepare`. |
 
 Select exactly one operation.
 The [capture](#capture) and [restore](#restore) sequences define when the agent invokes each operation relative to the CUDA Driver and CRIU.

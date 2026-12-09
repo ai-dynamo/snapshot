@@ -504,7 +504,11 @@ pub fn prepare(state: &mut ProcessState) -> Result<()> {
 /// Application threads remain paused throughout restore. Since the peer FD service uses
 /// only the export cache, reconstruction can hold the registry lock even during driver
 /// calls that wait for other processes.
-pub fn restore(state: &mut ProcessState, operation: Operation) -> Result<()> {
+pub fn restore(
+    state: &mut ProcessState,
+    operation: Operation,
+    selected: Option<AllocationId>,
+) -> Result<()> {
     let allocations: std::collections::BTreeMap<_, _> = state
         .memblocks
         .iter()
@@ -516,6 +520,9 @@ pub fn restore(state: &mut ProcessState, operation: Operation) -> Result<()> {
         let Memblock::Multicast(object) = memblock else {
             continue;
         };
+        if selected.is_some_and(|selected| selected != *id) {
+            continue;
+        }
         let creator = object.reference.creator_pid == namespace_pid;
         if (operation == Operation::RestoreMulticastCreators && !creator)
             || (operation == Operation::RestoreMulticastImporters && creator)
