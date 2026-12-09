@@ -50,7 +50,7 @@ def _workload_image(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("SNAPSHOT_E2E_WORKLOAD_IMAGE", AGENT_IMAGE)
 
 
-@pytest.fixture(params=sorted(name for name, spec in frameworks.FRAMEWORKS.items() if spec.has_app))
+@pytest.fixture(params=sorted(name for name, spec in frameworks.FRAMEWORKS.items() if spec.has_guide_program))
 def spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
     return frameworks.FRAMEWORKS[request.param]
 
