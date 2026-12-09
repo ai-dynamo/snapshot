@@ -5,13 +5,15 @@
 
 The framework e2e reads its models from the shared model cache
 (SharedModelCache), which its owners fill with Hugging Face models. MODELS
-lists the models they do not add. The Seed Shared Model Cache workflow
+lists the models they do not add, and each of them has its own file in
+models/. The Seed Shared Model Cache workflow
 (.github/workflows/seed-model-cache.yaml) runs this module to copy one of them
 in from a short-lived Pod on the host cluster. A file that is already in the
 cache is not copied again.
 
-When the cache owners add a listed model themselves, remove it from MODELS and
-from the workflow's model options. With no models left, delete both.
+When the cache owners add a listed model themselves, delete its file in
+models/, and remove it from MODELS and from the workflow's model options. With
+no models left, delete models/, this module and the workflow.
 """
 
 from __future__ import annotations
@@ -25,51 +27,20 @@ import shlex
 import subprocess
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
 from typing import Any
 
-from snapshot_e2e import frameworks
-from snapshot_e2e.framework_workloads import GUIDE_CACHE_INIT_CONTAINER
 from snapshot_e2e.framework_workloads import MANIFESTS_DIR
 from snapshot_e2e.framework_workloads import load_manifest
 from snapshot_e2e.frameworks import MODEL_CACHE_MOUNT
 from snapshot_e2e.frameworks import SharedModelCache
+from snapshot_e2e.infra.models import CacheModel
+from snapshot_e2e.infra.models.triton_densenet_onnx import triton_densenet_onnx
 
 POD = "seed"
 IMAGE = "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0"
 # Records the URL each downloaded file came from, so a changed URL is copied again.
 SOURCES_FILE = ".seed-sources.json"
 DOWNLOAD_TIMEOUT_SECONDS = 300
-
-
-@dataclass(frozen=True)
-class CacheModel:
-    """The files of one model, under directory in the shared model cache."""
-
-    directory: str
-    downloads: dict[str, str] = field(default_factory=dict)
-    files: dict[str, str] = field(default_factory=dict)
-
-
-def triton_densenet_onnx() -> CacheModel:
-    """The Triton recipe's model, as the recipe's model-cache init container writes it."""
-    manifest = frameworks.FRAMEWORKS["triton"].deployment_manifest
-    deployment = load_manifest(manifest)
-    init = next(
-        c
-        for c in deployment["spec"]["template"]["spec"]["initContainers"]
-        if c["name"] == GUIDE_CACHE_INIT_CONTAINER
-    )
-    url, model_dir, config = init["args"][1:4]
-    directory = posixpath.relpath(model_dir, MODEL_CACHE_MOUNT)
-    if directory.startswith(".."):
-        raise SystemExit(f"{manifest}: {model_dir} is not under {MODEL_CACHE_MOUNT}")
-    return CacheModel(
-        directory=directory,
-        downloads={"1/model.onnx": url},
-        files={"config.pbtxt": config},
-    )
-
 
 MODELS: dict[str, Callable[[], CacheModel]] = {
     "triton-densenet-onnx": triton_densenet_onnx,
