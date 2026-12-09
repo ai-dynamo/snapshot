@@ -8,7 +8,7 @@ metadata:
 spec:
   source:
     podRef:
-      # Replace <pod-id> with the suffix of the source pod's name.
+      # Replace the placeholder with the suffix of the source pod's name.
       name: sglang-deepseek-v4-1-flash-source-<pod-id>
       containers:
         - main

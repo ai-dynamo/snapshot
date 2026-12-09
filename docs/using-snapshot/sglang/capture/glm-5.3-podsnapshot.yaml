@@ -8,7 +8,7 @@ metadata:
 spec:
   source:
     podRef:
-      # Replace <pod-id> with the suffix of the source pod's name.
+      # Replace the placeholder with the suffix of the source pod's name.
       name: sglang-glm-5-3-source-<pod-id>
       containers:
         - main
