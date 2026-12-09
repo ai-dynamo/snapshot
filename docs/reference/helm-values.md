@@ -163,12 +163,8 @@ that the operator and agents support pod groups. See
 | `podGroups.enabled`                   | `false`                                     | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
 | `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
 | `podGroups.formationTimeout` | `30m`   | Time allowed to form the group after the operator first sees a recorded Pod on a node. A duration in whole seconds, from `1s` to `24h`. |
-| `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535. |
-| `coordinator.maxMemoryBytes`          | `1073741824`                                | Caps total data and control reservations separately. To start, the coordinator needs room for one member's data and a 256-member session's control bucket. |
-| `coordinator.memberBytes`             | Unset: the coordinator uses its default                                   | Bytes each member reserves in its session's Snapshot bucket. |
-| `coordinator.maxValueBytes`           | Unset: the coordinator uses its default                                  | Largest value an agent may write, in bytes, up to 33488896. See sizing below. |
-| `coordinator.maxLibraryValueBytes`    | Unset: the coordinator uses its default                                      | Largest value a communication library may write to a session, in bytes. Must be at most `coordinator.maxValueBytes`. |
-| `coordinator.maxLibraryKeys`          | Unset: the coordinator uses its default                                      | How many keys communication libraries may write to a session, deleted ones included.                                               |
+| `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535, except 4225, which is reserved for health probes. |
+| `coordinator.maxMemoryBytes`          | `1073741824`                                | Caps total data and control reservations separately. See [Coordinator Tuning](#coordinator-tuning). |
 | `coordinator.resources`               | 100m CPU / 128Mi request, 1 CPU / 2Gi limit | Coordinator resources. Go's soft limit is 90% of the memory limit, when set; see sizing below.             |
 | `coordinator.tls.serving.secretName`  | `""`                                        | Your own `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`, in the release namespace. Empty: the operator issues one.        |
 | `coordinator.tls.trust.configMapName` | `""`                                        | Your own ConfigMap holding the CA bundle agents trust, in the release namespace.                                                   |
@@ -191,43 +187,6 @@ The chart also deploys these resources:
   your own. With `rbac.create`, its Role and RoleBinding,
   `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
 
-The coordinator's `/tmp` is an `emptyDir` in memory, sized to
-`coordinator.maxMemoryBytes` plus 64 MiB. It holds the control buckets' file
-store, which `coordinator.maxMemoryBytes` also bounds.
-
-Size `coordinator.resources.limits.memory` for all of these:
-
-- The data cap, `coordinator.maxMemoryBytes`.
-- The control store in memory, also capped by `coordinator.maxMemoryBytes`,
-  with the volume's 64 MiB margin.
-- Reply buffers for concurrent reads. These scale with `coordinator.maxValueBytes`.
-- Runtime and ingest-queue overhead, with headroom for garbage collection.
-
-The default 2 GiB limit is not a worst-case guarantee. Go's 90% soft limit helps
-with garbage collection but cannot prevent an out-of-memory kill.
-
-Each session reserves separate data and control space when it opens.
-The data reservation is the larger of `memberBytes` times the member count
-and the largest Snapshot record, plus `maxLibraryKeys` times the largest
-library record. A record includes its subject, headers, and framing. The control
-reservation is based on the member count and is counted against a separate
-limit of `coordinator.maxMemoryBytes`.
-
-The coordinator checks that `coordinator.maxMemoryBytes` can hold the data
-reservation of a one-member session and the control bucket of a 256-member
-session in their separate stores. It refuses to start if either reservation
-cannot fit.
-
-While capacity is full, members wait to join. The coordinator becomes ready
-while sessions wait and rechecks each attempt every five seconds. If there is
-room for a control bucket at a check, the coordinator reports `DeadlineExceeded`
-for an expired attempt. For an attempt still within its deadline, the
-coordinator reports `Refused` if its data reservation can never fit.
-
-To fit more sessions, raise `coordinator.maxMemoryBytes`. If data capacity
-limits the number of sessions, you can also reduce `coordinator.memberBytes`,
-`coordinator.maxValueBytes`, or the library limits.
-
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
 the release namespace:
@@ -248,6 +207,56 @@ With `rbac.create: true`, enabling pod groups grants the operator access to
 `PodGroupRestore` objects and permission to patch Pods across namespaces to
 claim restore targets. Grant users or workload controllers read access to
 `podgrouprestores` in the workload namespace if they need to observe attempts.
+
+### Coordinator Tuning
+
+Unset tuning values use the coordinator's defaults.
+
+| Value | Default | Description |
+| --- | --- | --- |
+| `coordinator.memberBytes` | Unset | Bytes reserved for data per member. |
+| `coordinator.maxValueBytes` | Unset | Largest value an agent can write, in bytes, up to 33488896. |
+| `coordinator.maxLibraryValueBytes` | Unset (4 KiB) | Largest value a communication library can write to a session, in bytes. Must be at most `coordinator.maxValueBytes`. |
+| `coordinator.maxLibraryKeys` | Unset | Maximum number of keys communication libraries can write per session, including deleted keys. |
+
+The coordinator's `/tmp` is an `emptyDir` in memory, sized to
+`coordinator.maxMemoryBytes` plus 64 MiB. It holds the state used to coordinate
+sessions.
+
+Size `coordinator.resources.limits.memory` for all of these:
+
+- The data cap, `coordinator.maxMemoryBytes`.
+- The control state in memory, also capped by `coordinator.maxMemoryBytes`,
+  with the volume's 64 MiB margin.
+- Reply buffers for concurrent reads. These scale with `coordinator.maxValueBytes`.
+- Runtime and ingest-queue overhead, with headroom for garbage collection.
+
+The default 2 GiB limit is not a worst-case guarantee. Go's 90% soft limit helps
+with garbage collection but cannot prevent an out-of-memory kill.
+
+Each session reserves separate data and control space when it opens.
+The data reservation is the larger of `memberBytes` times the member count
+and the largest record an agent can write, plus `maxLibraryKeys` times the
+largest library record. A record includes its subject, headers, and framing.
+The control reservation is based on the member count and is counted against a
+separate limit of `coordinator.maxMemoryBytes`.
+
+The coordinator checks that `coordinator.maxMemoryBytes` can cover the data
+reservation of a one-member session and the separate control reservation of a
+256-member session. It refuses to start if either reservation cannot fit.
+
+While capacity is full, members wait to join. The coordinator becomes ready
+while sessions wait and rechecks each attempt every five seconds. If there is
+room for an attempt's control state at a check, the coordinator reports
+`DeadlineExceeded` for an expired attempt. For an attempt still within its
+deadline, the coordinator reports `Refused` if its data reservation can never
+fit.
+
+To fit more sessions, raise `coordinator.maxMemoryBytes`. If data capacity
+limits the number of sessions, you can also reduce `coordinator.memberBytes`,
+`coordinator.maxValueBytes`, or the library limits.
+When lowering `coordinator.maxValueBytes` below 4 KiB, also lower
+`coordinator.maxLibraryValueBytes` to at most that limit.
 
 ### Turn Pod Groups Off
 

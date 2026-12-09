@@ -98,6 +98,10 @@ or the Secret type differ, the issuer leaves the existing resource unchanged
 and logs a name collision. Set the flag shown in the error to an unused name,
 or ask the resource owner to free the configured name.
 
+The chart derives the issuer's resource names from the release name. If those
+names are in use by other resources, install with a different release name or
+set `fullnameOverride` to an unused name.
+
 The built-in issuer generates ECDSA P-256 keys. It creates a CA that is valid
 for 10 years and replaces it only when it is missing, invalid, or expired.
 A serving certificate has a one-year lifetime. Its chain works only while

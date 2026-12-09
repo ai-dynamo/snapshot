@@ -35,6 +35,7 @@ only the baseline.
 | GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
+| Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
 
 ### GPU CustomStorage
 
@@ -77,9 +78,6 @@ follow the restored workload. See
 Pod groups are alpha and off by default. See
 [Pod Groups](../reference/helm-values.md#pod-groups). They require:
 
-- Kubernetes 1.32 or newer. On older clusters, the coordinator refuses agent
-  tokens that lack the node name in their Pod binding. See
-  [Managing Service Accounts](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/#additional-metadata-in-pod-bound-tokens).
 - An API server whose `--service-account-issuer` is an `https` URL. Only then
   does the API server serve its ServiceAccount issuer discovery endpoints,
   which the coordinator reads to verify tokens. Otherwise the coordinator exits

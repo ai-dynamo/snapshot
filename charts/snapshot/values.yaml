@@ -240,23 +240,18 @@ pageBroker:
 coordinator:
   # The port on the Pod's IP that agents connect to over TLS.
   port: 4224
-  # Caps total data reservations in memory and total control reservations
-  # in the file store separately. Sessions reserve both when they open.
-  # The file store uses a memory-backed /tmp sized to this cap plus 64 MiB.
-  # Size limits.memory for both stores, reply buffers, and runtime overhead.
-  # See the sizing notes in helm-values.md.
+  # Caps data and control reservations separately. The coordinator uses this
+  # value plus 64 MiB to size its memory-backed /tmp for control state.
+  # See Coordinator Tuning in helm-values.md for memory sizing.
   maxMemoryBytes: 1073741824
-  # Bytes reserved in the Snapshot bucket per member. Unset uses the
-  # coordinator's built-in default.
+  # Session tuning. Unset values use the coordinator's defaults.
+  # Bytes reserved for data per member.
   memberBytes: null
-  # Largest value an agent may write, in bytes. Unset uses the
-  # coordinator's built-in default.
+  # Largest value an agent may write, in bytes.
   maxValueBytes: null
-  # Largest value a communication library may write, in bytes. Unset uses
-  # the coordinator's built-in default.
+  # Largest value a communication library may write, in bytes.
   maxLibraryValueBytes: null
-  # Number of library keys per session, including deleted keys. Unset uses
-  # the coordinator's built-in default.
+  # Number of library keys per session, including deleted keys.
   maxLibraryKeys: null
   # The coordinator gives Go 90% of limits.memory as a soft limit. This leaves
   # headroom but cannot prevent an OOM. Without a limit it leaves Go unchanged.

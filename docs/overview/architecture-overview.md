@@ -311,8 +311,10 @@ agents and port 4225 for probes.
   For a held session, it checks that the member runs on the agent's node.
   An agent reconnecting to a missing session gets read-only access to learn
   that the session is gone.
-- Every coordinator of a release serves the same certificate. It proves that a
-  peer is one of this release's coordinators, not which node it runs on.
+- Agents verify the serving certificate for the configured server name against
+  the trust bundle. With the built-in issuer, each release has its own private
+  CA. Every coordinator of a release serves the same certificate. Agents use
+  the coordinator Pod's placement to identify its node.
 
 The coordinator runs as non-root with no capabilities and a read-only root
 filesystem. It uses the Pod network and its own process and IPC namespaces.

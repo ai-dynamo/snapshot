@@ -80,6 +80,9 @@ spec:
             - {{ printf "--max-library-keys=%d" (int64 .) | quote }}
             {{- end }}
           env:
+            # Override the agent image's default GPU and driver access.
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
             - name: NODE_NAME
               valueFrom:
                 fieldRef:

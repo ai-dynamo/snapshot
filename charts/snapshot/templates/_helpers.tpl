@@ -460,9 +460,6 @@ true
 {{- end -}}
 {{- $c := .Values.coordinator -}}
 {{- $tls := $c.tls -}}
-{{- if not (int64 $c.maxMemoryBytes) -}}
-{{- fail "coordinator.maxMemoryBytes must be set and nonzero because it sizes /tmp" -}}
-{{- end -}}
 {{- $healthPort := include "snapshot.coordinatorHealthPort" . | int64 -}}
 {{- if eq (int64 $c.port) $healthPort -}}
 {{- fail (printf "coordinator.port %d is reserved for health probes" $healthPort) -}}
@@ -487,13 +484,23 @@ true
        operator's issuer writes, which an issuer still running, or enabled
        again later, would overwrite. */ -}}
 {{- $builtInSecrets := list (include "snapshot.coordinatorCASecretName" .) (include "snapshot.coordinatorTLSSecretName" .) -}}
+{{- $builtInBundle := include "snapshot.coordinatorCABundleName" . -}}
 {{- range $path, $name := dict "coordinator.tls.serving.secretName" $tls.serving.secretName "coordinator.tls.trust.secretName" $tls.trust.secretName -}}
 {{- if has $name $builtInSecrets -}}
 {{- fail (printf "%s %q is a Secret the operator issues: name your own Secret" $path $name) -}}
 {{- end -}}
 {{- end -}}
-{{- if eq $tls.trust.configMapName (include "snapshot.coordinatorCABundleName" .) -}}
+{{- if eq $tls.trust.configMapName $builtInBundle -}}
 {{- fail (printf "coordinator.tls.trust.configMapName %q is the ConfigMap the operator issues: name your own ConfigMap" $tls.trust.configMapName) -}}
+{{- end -}}
+{{- if and (eq .Values.storage.type "s3") (include "snapshot.coordinatorBuiltInIssuer" .) -}}
+{{- $s3 := .Values.storage.s3 -}}
+{{- if eq $s3.caBundleConfigMapRef $builtInBundle -}}
+{{- fail (printf "storage.s3.caBundleConfigMapRef %q is the ConfigMap the operator issues: name your own ConfigMap" $s3.caBundleConfigMapRef) -}}
+{{- end -}}
+{{- if has $s3.credentialsSecretRef $builtInSecrets -}}
+{{- fail (printf "storage.s3.credentialsSecretRef %q is a Secret the operator issues: name your own Secret" $s3.credentialsSecretRef) -}}
+{{- end -}}
 {{- end -}}
 {{- if $tls.serverName -}}
 {{- $serverName := include "snapshot.coordinatorServerName" . -}}

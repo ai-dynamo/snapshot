@@ -61,15 +61,12 @@ rolls the coordinator Pods. Switching between
 built-in and external TLS also rolls the operator. Agents with pod group
 support use `coordinator.port` and the trust settings to connect.
 
+When a coordinator shuts down, its open sessions fail with `CoordinatorLost`.
+Let group work finish before you upgrade or change values that roll the
+coordinator Pods.
+
 The coordinator listens on its Pod's IP, so other services on the node can
 use the same port numbers.
-
-When upgrading from a chart that set the four coordinator session limits,
-use `helm upgrade --reset-values --values <your-values-file>` with the
-overrides you need. Remove `coordinator.healthPort` from that file.
-`--reuse-values` carries forward values from the old chart. The strict
-schema rejects its health port setting, and old session limits override
-the coordinator's defaults.
 
 ## Supported Upgrades
 
