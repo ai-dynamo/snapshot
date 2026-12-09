@@ -135,7 +135,10 @@ that store for the whole life of the content.
 
 **Retiring a store.** A protection finalizer holds the store while content
 references it. A terminating store takes no new snapshots, but it still
-serves restores and cleanup. The `reclaimPolicy` field decides what happens
+serves restores and cleanup. The operator does not tell the agent when an admin
+deletes a store. The agent reads the store from the API server at each
+operation, so it finds a terminating or missing store by itself. The
+`reclaimPolicy` field decides what happens
 to the snapshots when their content is deleted. `Delete` removes the
 snapshots. `Retain` keeps them and marks them in the store, so cleanup never
 removes them. The operator copies the policy onto the content at binding, and
@@ -190,7 +193,7 @@ binding. See [Default store](#default-store).
 | Rollback with retained data | The previous release ignores `reclaimPolicy` and `.retained`. After a rollback, its sweep deletes retained directories in the store that `storage.*` names, and the deletion of a `Retain` content deletes its data. | The new release cannot prevent this. The rollback procedure tells the administrator to copy retained data out of that store first. The previous operator does not reach the locations of other stores. |
 | Nested stores | The location of one store is a parent of the location of another store, in this cluster or in another cluster. | Nesting is allowed, because each store keeps its snapshots under its own `artifacts/` directory. A sweep looks only there and deletes only orphans named by a UUID. A content deletion removes only the handles recorded on that content. The operator refuses a store whose location lies inside the `artifacts/` directory of an older store; see [Store uniqueness](#store-uniqueness). |
 | Old agent, new store | During a rolling upgrade, an agent from before this proposal receives content bound to a non-default store. | The agent passes its startup store to PageBroker. That store's `storeID` does not match the content, so PageBroker returns `STORE_MISMATCH`, and the checkpoint fails before any I/O. That agent treats the failure as final: the `PodSnapshot` fails with `BrokerRejected` and is not retried. The snapshot needs a new attempt after the node is upgraded. Create non-default stores only after every node runs the new agent. |
-| Restore from several S3 stores | The native restore engine holds one session per PageBroker process. A session is fixed to one endpoint, one region, one set of credentials, and one addressing mode. The engine reads its CA bundle once, at start. | Restores whose stores share the endpoint, the region, the credentials, and the addressing mode run in parallel. A restore that differs in any of the four waits until the other restores drain. PageBroker then replaces the session. A long restore delays the other restores, and a waiting transaction can expire. An S3 store whose CA bundle differs from PageBroker's startup bundle cannot restore. The operator therefore refuses such a store with `RestoreSettingsMismatch`, instead of letting checkpoints succeed and restores fail. Parallel restore across sessions is follow-up work; see [Agent and PageBroker](#agent-and-pagebroker). |
+| Restore from several S3 stores | The native restore engine keeps one session for each connection, at most four. A connection is one endpoint, one region, one set of credentials, and one addressing mode. The engine reads its CA bundle once, at start. | Restores from stores that differ in endpoint, region, credentials, or addressing run in parallel, each in its own session, up to four. A restore that needs a fifth session fails with `STORAGE_UNAVAILABLE`. The sessions end together, so a failed restore of one store delays the others and does not fail them. An S3 store whose CA bundle differs from PageBroker's startup bundle cannot restore. The operator therefore refuses such a store with `RestoreSettingsMismatch`, instead of letting checkpoints succeed and restores fail. See [Agent and PageBroker](#agent-and-pagebroker). |
 | Any namespace may use a store | A store is cluster-scoped, and by default any `PodSnapshot` can name it. A team's store is therefore not reserved for that team, and another namespace can checkpoint into it and restore from it. | A store has an optional `allowedNamespaces` field. When it is absent, every namespace can use the store. With `from: List`, only the listed namespaces can bind to it, and an empty list allows none. The operator checks it when it binds a `PodSnapshot` and when it resolves a `SnapshotJob`. Content that is already bound keeps working, because the binding is frozen. Workloads never see the store's credentials. RBAC on naming a store is a non-goal. |
 | Default misconfigured | `storage.defaultStoreName` names a store that does not exist, is not Ready, or is being deleted. Unnamed `PodSnapshot`s fail. | The default is one configured name, so two defaults cannot exist. An unnamed `PodSnapshot` fails with the same reasons as a named one, and retries until the store is usable. The operator reports a missing default at start, and a Warning event flags a terminating default; see [Default store](#default-store). |
 
@@ -392,8 +395,9 @@ type CheckpointStorageBinding struct {
    because that store does not come back. A missing store or a store that is not
    Ready is a wait: the job reports `StoreNotFound` or `StoreNotReady`, starts
    no pod, and a namespace that `allowedNamespaces` does not admit is a wait
-   with `NamespaceNotAllowed`; the job and continues when the store appears or
-   becomes Ready. A store and a job that are applied together therefore succeed
+   with `NamespaceNotAllowed`; the job waits and continues when the store
+   appears, becomes Ready, or admits the namespace. A store and a job that are
+   applied together therefore succeed
    in either order.
 2. The `PodSnapshot` reconciler reads `spec.snapshotStoreName`. When the field
    is empty, the reconciler reads the default store name from the operator's
@@ -597,8 +601,8 @@ message DirectRestoreRequest {
 
 PageBroker trusts `store_id` and `StorageBackend` as it trusts its startup
 configuration today. The binding check belongs to the agent. PageBroker caches
-S3 clients by `store_id`, `addressing`, `allow_http`, the location, and
-`settings_digest`. The agent computes `settings_digest` as a SHA-256 digest of
+S3 clients by `store_id`, `addressing`, the location, and `settings_digest`. The
+agent computes `settings_digest` as a SHA-256 digest of
 the credentials and CA bundle bytes, and sends it in the request, so rotated
 credentials or a changed setting get a new client. PageBroker does not hash the
 bytes, and it needs no cryptographic library for this. PageBroker cannot check
@@ -687,16 +691,14 @@ bundle once, at start. PageBroker passes the addressing mode of the store to the
 engine for each session. A session is fixed to one endpoint, one region, one set
 of credentials, and one addressing mode for its whole life. Explicit credentials
 stay fixed. Empty credentials select the default chain of the SDK, which
-refreshes tokens inside the session. Restores whose stores share all four run in
-parallel in one session, as today. That includes stores in the same region that
-use the same workload identity. When the next restore differs in any of the
-four, or when the credentials have changed, that restore waits until the running
-restores drain. While it waits, new restores on the current session queue behind
-it, so the wait is bounded by the restores that already run. PageBroker then
-ends the session and starts a session with the new settings. This reuses the
-path that replaces a failed session today. Until restores run in parallel across
-sessions, a long restore delays the other restores, and a waiting transaction
-can expire.
+refreshes tokens inside the session. Restores from stores that differ in
+endpoint, region, credentials, or addressing run in parallel, each in its own
+session, up to four. Stores that share all four use one session. That includes
+stores in the same region that use the same workload identity. A restore that
+needs a fifth session fails with `STORAGE_UNAVAILABLE`. The sessions end
+together, and only when none of them reads, because ending one session stops the
+S3 clients of the others. A failed restore of one store therefore delays the
+others and does not fail them.
 
 The CA bundle of the engine is fixed at start and shared by every session. An S3
 store with another CA bundle could checkpoint but never restore. The operator
@@ -743,8 +745,7 @@ in the request:
    hands them to its S3 tooling only through the environment of the child
    process, as today. Credentials never appear in command arguments. PageBroker
    does not store them in a transaction record, so a call after a PageBroker
-   restart carries them again. The CA bundle is not secret. Where a tool needs
-   a path, PageBroker writes the bundle to its own scratch space.
+   restart carries them again. The CA bundle is not secret.
 
 A store with no `credentialsSecretRef` uses workload identity. The agent
 leaves `credentials` empty. PageBroker and the operator then use the default
@@ -1141,10 +1142,10 @@ touched.
 - **PageBroker:** per-request `StorageBackend`, client cache, and two stores
   live. `.origin` is written before the first object and never overwritten.
   Credentials from the request are not written to disk or to a transaction
-  record. Restores from stores that differ in endpoint, region, or credentials
-  queue and run in turn. A waiting restore starts after the running restores
-  end, even when new restores arrive. Stores that share them restore in
-  parallel. With a store that has no Secret, an upload and a restore each run
+  record. Restores from stores that differ in endpoint, region, credentials, or
+  addressing restore at the same time through separate sessions, up to four. A
+  fifth fails with `STORAGE_UNAVAILABLE`. Stores that share all four restore in
+  one session. With a store that has no Secret, an upload and a restore each run
   past one token lifetime.
 - **End to end:** two S3 stores and one PVC store in one cluster, with a
   checkpoint and a cross-node restore through each. A store terminates only
@@ -1189,6 +1190,3 @@ touched.
   last record. Belongs with restoring the snapshot of another cluster.
   Deferred. Until then, `Retain` in the creating cluster keeps such a
   snapshot.
-- **Parallel restore from several stores.** Needs a restore worker per store
-  connection, or a change in the native engine. Deferred, with the session
-  queue as the interim.
