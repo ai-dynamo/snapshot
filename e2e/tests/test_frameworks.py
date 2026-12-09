@@ -34,6 +34,7 @@ import os
 import re
 
 import pytest
+from kubernetes import client
 
 from snapshot_e2e import benchmark as benchmark_result
 from snapshot_e2e import framework_workloads as fw
@@ -143,22 +144,7 @@ def test_framework_checkpoint_restore_serves_inference(
         _record_storage_environment(result, config)
         framework_image = frameworks.framework_image(framework)
         result.update_environment(frameworkImage=framework_image)
-        # Shared NFS cache when configured (offline, no download); otherwise the
-        # guide's own cache plumbing, which downloads from Hugging Face.
-        model_cache = frameworks.SharedModelCache.from_env()
-        result.update_environment(
-            modelCacheMode="shared-nfs" if model_cache is not None else "framework-default"
-        )
-        if model_cache is not None:
-            pv, pvc = fw.shared_model_cache_volume(config=config, cache=model_cache)
-            snap.ensure_pv(pv)
-            snap.ensure_pvc(pvc)
-        else:
-            guide_pvc = fw.model_cache_pvc(config=config, spec=framework)
-            if guide_pvc is not None:
-                snap.ensure_pvc(guide_pvc)
-
-        k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
+        model_cache = _prepare_workload(result, config, framework)
         source_manifest = fw.source_pod(
             config=config,
             run=run,
@@ -177,9 +163,7 @@ def test_framework_checkpoint_restore_serves_inference(
         source_libraries = (
             fw.cuinterpose_library_hashes(config, source) if multi_gpu == "enabled" else None
         )
-        source_main = next(c for c in source.spec.containers if c.name == frameworks.CONTAINER)
-        model, revision, parallelism = frameworks.guide_model(source_main.args)
-        prompts = inference.chat_prompts(config.namespace, run.source_pod, model, revision)
+        parallelism, inference_check = _prepare_inference_check(config, run, framework, source)
         result.update_environment(comparisonDimensions={
             "multiGpu": multi_gpu or "disabled",
             "tensorParallelSize": parallelism,
@@ -267,26 +251,22 @@ def test_framework_checkpoint_restore_serves_inference(
             ),
         )
         assert restored_pod.spec.node_name == source_node
-        restored_text = restored_text.strip()
         restore_node = restored_pod.spec.node_name
         result.redact(restore_node, "restore-node")
-        assert restored_text, f"{framework.restore_ready_file} is empty"
-        print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
         if source_libraries is not None:
             assert fw.cuinterpose_library_hashes(config, restored_pod) == source_libraries, (
                 "restored guide libraries differ from the captured bundle"
             )
 
-        answers = inference.verify_chat_answers(config.namespace, run.restore_pod, prompts)
-        print(f"[{framework.name}] /generate after restore: {answers!r}")
+        _verify_restored_inference(config, run, framework, inference_check, restored_text)
 
-        # The container's own command, the source's app.py, must not have
-        # run: the restore proxy replaces it. Had it loaded a model, its log
-        # would show the pre-checkpoint line and the "restore" would be an
-        # ordinary cold start wearing a Restored condition.
+        # The container's own command must not have run: the restore proxy
+        # replaces it. Had it started the workload, its log would show the
+        # cold-start line and the "restore" would be an ordinary cold start
+        # wearing a Restored condition.
         restore_logs = k8s.pod_logs(config.namespace, run.restore_pod, tail_lines=2000)
-        assert "pre-checkpoint output=" not in restore_logs, (
-            "the restore container loaded a model itself instead of being restored"
+        assert framework.cold_start_log not in restore_logs, (
+            "the restore container started the workload itself instead of being restored"
         )
         result.mark_event("inference.verified")
         result.finish_test()
@@ -336,6 +316,67 @@ def test_framework_checkpoint_restore_serves_inference(
         except Exception as debug_exc:  # noqa: BLE001 - must not mask the original failure
             print(f"framework debug dump failed: {type(debug_exc).__name__}: {debug_exc}")
         raise
+
+
+def _prepare_workload(
+    result: benchmark_result.BenchmarkRecorder,
+    config: k8s.E2EConfig,
+    framework: frameworks.FrameworkSpec,
+) -> frameworks.SharedModelCache | None:
+    """Puts the model where the framework's Pods read it, and creates the
+    guide program's ConfigMap.
+
+    Returns the shared cache for the Pods to mount, or None when they use the
+    guide's own model cache claim.
+    """
+    # Shared NFS cache when configured (offline, no download); otherwise the
+    # guide's own cache plumbing, which downloads from Hugging Face.
+    model_cache = frameworks.SharedModelCache.from_env()
+    result.update_environment(
+        modelCacheMode="shared-nfs" if model_cache is not None else "framework-default"
+    )
+    if model_cache is not None:
+        pv, pvc = fw.shared_model_cache_volume(config=config, cache=model_cache)
+        snap.ensure_pv(pv)
+        snap.ensure_pvc(pvc)
+    else:
+        guide_pvc = fw.model_cache_pvc(config=config, spec=framework)
+        if guide_pvc is not None:
+            snap.ensure_pvc(guide_pvc)
+
+    k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
+    return model_cache
+
+
+def _prepare_inference_check(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    framework: frameworks.FrameworkSpec,
+    source: client.V1Pod,
+) -> tuple[int, dict[str, str]]:
+    """Reads from the Ready source Pod what _verify_restored_inference needs.
+
+    Returns the tensor parallel size and the chat prompts the guide program's
+    model's tokenizer formats.
+    """
+    main = next(c for c in source.spec.containers if c.name == frameworks.CONTAINER)
+    model, revision, parallelism = frameworks.guide_model(main.args)
+    return parallelism, inference.chat_prompts(config.namespace, run.source_pod, model, revision)
+
+
+def _verify_restored_inference(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    framework: frameworks.FrameworkSpec,
+    inference_check: dict[str, str],
+    restored_text: str,
+) -> None:
+    """Checks that the restored Pod serves, against what _prepare_inference_check read."""
+    restored_text = restored_text.strip()
+    assert restored_text, f"{framework.restore_ready_file} is empty"
+    print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
+    answers = inference.verify_chat_answers(config.namespace, run.restore_pod, inference_check)
+    print(f"[{framework.name}] /generate after restore: {answers!r}")
 
 
 def _record_gpu_environment(

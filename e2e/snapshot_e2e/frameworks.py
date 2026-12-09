@@ -64,6 +64,10 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
+    capture_manifest: str = "qwen3-0.6b"
+    # Logged only when the container's own command starts the workload, which
+    # the restore proxy replaces: in a restore Pod's log it means a cold start.
+    cold_start_log: str = "pre-checkpoint output="
 
     @property
     def case_name(self) -> str:
@@ -75,7 +79,7 @@ class FrameworkSpec:
 
     @property
     def deployment_manifest(self) -> Path:
-        return self.manifest_dir / "capture" / f"{self.recipe or 'qwen3-0.6b'}.yaml"
+        return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}.yaml"
 
     @property
     def restore_deployment_manifest(self) -> Path:
