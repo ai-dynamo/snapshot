@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
@@ -182,8 +181,8 @@ func executeRestore(
 	}()
 
 	// Unmount placeholder's /dev/shm so CRIU can recreate tmpfs with checkpointed content
-	if err := syscall.Unmount("/dev/shm", 0); err != nil {
-		return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("failed to unmount /dev/shm before restore: %w", err))
+	if err := unmountShmForCRIU(realShmUnmountOps); err != nil {
+		return nil, 0, nil, failStep(StepRestoreCRIU, err)
 	}
 
 	if err := snapshotruntime.RemountProcSys(true); err != nil {
