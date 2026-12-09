@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -293,6 +294,39 @@ func TestReconcileCapture_RestartedAgentPublishesAStartedCheckpointThatCommitted
 		Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"},
 	}))
 
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	got := getContent(t, w, content.Name)
+	assert.True(t, isContentReady(got))
+	assert.False(t, isContentFailed(got))
+	assert.Empty(t, *stopped)
+}
+
+// A committed checkpoint whose manifest the agent cannot read, as when a network
+// file system refuses the read, may still be complete. The agent retries
+// instead of stopping the source or failing the checkpoint, and publishes it
+// once the manifest can be read.
+func TestReconcileCapture_RestartedAgentWaitsForACommittedCheckpointItCannotRead(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a file whatever its mode")
+	}
+	content := makeWorkOrder("content-a", "node-a", "a")
+	startedElsewhere(content, "containerd://abc123")
+	w := makeNodeController(t, &fakeCheckpointer{}, content, makeSourcePod())
+	stopped := recordStops(w)
+	dest := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
+	require.NoError(t, os.MkdirAll(dest, 0o755))
+	require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{
+		Artifact: snapshottypes.ArtifactManifest{ContentUID: string(content.UID), ContainerName: "main"},
+	}))
+	manifest := filepath.Join(dest, "manifest.yaml")
+	require.NoError(t, os.Chmod(manifest, 0))
+
+	require.ErrorIs(t, w.reconcileCapture(context.Background(), content.Name), fs.ErrPermission)
+	assert.Empty(t, *stopped)
+	assert.False(t, isContentTerminal(getContent(t, w, content.Name)))
+
+	require.NoError(t, os.Chmod(manifest, 0o600))
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
 	got := getContent(t, w, content.Name)

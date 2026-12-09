@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"strings"
@@ -247,8 +248,13 @@ func (w *NodeController) recoverCommittedArtifact(
 	content *snapshotv1alpha1.PodSnapshotContent,
 	contentUID, containerName, artifactPath string,
 ) (bool, error) {
-	if content.Spec.Storage != nil || !artifactPresent(artifactPath, contentUID, containerName) {
+	if content.Spec.Storage != nil {
 		return false, nil
+	}
+	// A lookup that failed is retried. Taken for an absence, it would stop the source and fail a
+	// checkpoint that may have committed.
+	if present, err := artifactPresent(artifactPath, contentUID, containerName); !present || err != nil {
+		return false, err
 	}
 	return true, w.markCheckpointReady(ctx, content, artifactPath, "", nil)
 }
@@ -960,16 +966,32 @@ func isContentFailed(content *snapshotv1alpha1.PodSnapshotContent) bool {
 	return meta.IsStatusConditionTrue(content.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 }
 
-// artifactPresent reports whether a completed checkpoint directory already exists on disk.
-func artifactPresent(destination, contentUID, containerName string) bool {
+// artifactPresent reports whether a completed checkpoint directory already exists on disk. An
+// error means the file system could not tell, so the caller must not act on an absence.
+func artifactPresent(destination, contentUID, containerName string) (bool, error) {
 	info, err := os.Stat(destination)
-	if err != nil || !info.IsDir() {
-		return false
+	if err != nil {
+		return false, artifactLookupError(err)
+	}
+	if !info.IsDir() {
+		return false, nil
 	}
 	manifest, err := types.ReadManifest(destination)
-	return err == nil &&
-		manifest.Artifact.ContentUID == contentUID &&
-		manifest.Artifact.ContainerName == containerName
+	if err != nil {
+		return false, artifactLookupError(err)
+	}
+	return manifest.Artifact.ContentUID == contentUID && manifest.Artifact.ContainerName == containerName, nil
+}
+
+// artifactLookupError keeps an error from the file system, such as a read that a network file
+// system refused. A file that does not exist, or a manifest that was read but is not valid, is no
+// artifact and returns nil.
+func artifactLookupError(err error) error {
+	var pathErr *fs.PathError
+	if errors.Is(err, fs.ErrNotExist) || !errors.As(err, &pathErr) {
+		return nil
+	}
+	return fmt.Errorf("look up the committed artifact: %w", err)
 }
 
 // contentNameFromInformerObj extracts the object name from a dynamic informer object,

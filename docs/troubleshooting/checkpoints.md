@@ -118,8 +118,12 @@ leaves it alone.
 Two cases do not end this way. A checkpoint whose snapshot was already
 committed becomes Ready, unless the snapshot is bound to a store
 (`operator.bindNewContents`). A bound snapshot becomes Ready only through the
-commit reply, which the restarted agent never received. A checkpoint that had
-not recorded `Started` is taken by the restarted agent as usual.
+commit reply, which the restarted agent never received. While the agent cannot
+read a committed snapshot's manifest, for example because a network file system
+refuses the read, it stops nothing and tries again. The checkpoint stays
+unfinished, and the agent log shows `look up the committed artifact`. A
+checkpoint that had not recorded `Started` is taken by the restarted agent as
+usual.
 
 The condition's message names the case. Find out why the agent restarted, or
 why the earlier attempt failed, then create a new `PodSnapshot` or
