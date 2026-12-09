@@ -249,6 +249,36 @@ func TestReconcileCapture_RestartedAgentStopsTheSourceOfADeletingCheckpoint(t *t
 	}
 }
 
+// The agent process that started a checkpoint already ended or put back its
+// source. A deletion leaves that source alone on every delivery, so the start
+// stays remembered until the content is gone.
+func TestReconcileCapture_AgentLeavesTheSourceOfADeletingCheckpointItStarted(t *testing.T) {
+	ctx := context.Background()
+	content := makeWorkOrder("content-a", "node-a", "a")
+	content.Finalizers = []string{"test-finalizer"}
+	w := makeNodeController(t, &fakeCheckpointer{}, content, makeSourcePod())
+	stopped := recordStops(w)
+	live := getContent(t, w, content.Name)
+	require.NoError(t, w.recordCaptureStarted(ctx, live, "containerd://abc123"))
+	require.NoError(t, w.client.Delete(ctx, live))
+	deleting := getContent(t, w, content.Name)
+	require.NoError(t, w.contentIndexer.Update(mustUnstructured(t, deleting)))
+
+	for range 2 {
+		require.NoError(t, w.reconcileCapture(ctx, content.Name))
+	}
+
+	assert.Empty(t, *stopped)
+	assert.True(t, w.startedHere(deleting))
+
+	deleting.Finalizers = nil
+	require.NoError(t, w.client.Update(ctx, deleting))
+	require.NoError(t, w.contentIndexer.Delete(mustUnstructured(t, deleting)))
+	require.NoError(t, w.reconcileCapture(ctx, content.Name))
+
+	assert.False(t, w.startedHere(deleting), "a content that is gone is forgotten")
+}
+
 // The dump committed before the agent died, so the checkpoint is complete. It
 // is published, and its source is not touched.
 func TestReconcileCapture_RestartedAgentPublishesAStartedCheckpointThatCommitted(t *testing.T) {

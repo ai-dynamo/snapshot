@@ -105,7 +105,9 @@ does not stop it, the agent tries again and the checkpoint stays unfinished.
 The source Pod gets a `CheckpointInterrupted` event, and a
 `SourcePodTerminated` event when the container was stopped. A checkpoint that
 is being deleted is not failed, but its recorded container is stopped the same
-way.
+way. That stop is retried only while the `PodSnapshotContent` exists. If the
+object is removed first, for example while the agent is down, nothing stops the
+container, and it may stay suspended. Delete the source Pod in that case.
 
 The agent that started a checkpoint fails it the same way when the kubelet
 replaced the source container before a retry. This happens when an attempt

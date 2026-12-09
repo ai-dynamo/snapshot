@@ -98,10 +98,11 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	}
 	if !content.DeletionTimestamp.IsZero() {
 		w.checkpointGates.Delete(name)
+		// A start this process recorded stays remembered until the content is
+		// gone, so every delivery of the deletion leaves its source alone.
 		if contentStarted(content) && !w.startedHere(content) {
 			return w.endDeletedCapture(ctx, content)
 		}
-		w.startedCaptures.Delete(name)
 		return nil
 	}
 
