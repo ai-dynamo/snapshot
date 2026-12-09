@@ -62,8 +62,8 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
 | `pageBroker.s3.limits`                    | `{}`                      | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
 | `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
-| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch and shared admission budget in bytes; an oversized file runs alone. Does not cap total staging memory. |
-| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Retained batches per S3 restore, including preparation in progress; 1–20. Does not increase native download admission limits. |
+| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch size in bytes, and the bytes one S3 connection downloads at once; an oversized file runs alone. Does not cap total staging memory. |
+| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Batches that PageBroker holds at once for all S3 restores together, prepared or being downloaded; 1–20. Does not increase native download admission limits. |
 
 ## S3 Transfer Limits
 

@@ -144,6 +144,10 @@ commit-level history for each release is on its
 
 ### Changed
 
+- `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
+  the S3 restore batches of PageBroker as a whole, not of each restore. Restores
+  that run at the same time share the slots, so raise the value if they slow
+  each other down.
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`

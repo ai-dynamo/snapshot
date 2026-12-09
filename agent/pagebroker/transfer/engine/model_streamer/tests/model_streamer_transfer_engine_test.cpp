@@ -30,17 +30,6 @@
 namespace fs = std::filesystem;
 using namespace snapshot::pagebroker;
 
-namespace snapshot::pagebroker {
-class ModelStreamerTransferEngineTestPeer {
- public:
-  static std::shared_ptr<ModelStreamerRestore> Acquire(
-      const ModelStreamerTransferEngine& engine, const S3Connection& connection)
-  {
-    return engine.AcquireRestore(connection);
-  }
-};
-}  // namespace snapshot::pagebroker
-
 namespace {
 struct FakeResponse {
   RunaiFileStreamerSubmissionId submission_id;
@@ -298,11 +287,47 @@ TEST_F(ModelStreamerTransferEngineTest, ReplacesTerminallyFailedRestoreSession)
     ASSERT_TRUE(restored);
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "recovered");
     EXPECT_EQ(starts, 2);
+    // No restore runs, so the coordinator and its session are gone.
+    EXPECT_EQ(ends, 2);
     EXPECT_NO_THROW(engine.StageRestore(prepare(), root / "third"));
-    EXPECT_EQ(starts, 2);
-    EXPECT_EQ(ends, 1);
+    EXPECT_EQ(starts, 3);
+    EXPECT_EQ(ends, 3);
   }
-  EXPECT_EQ(ends, 2);
+  EXPECT_EQ(ends, 3);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, OverlappingRestoresShareOneSessionThatEndsWithTheLast)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  std::ofstream(root_.path() / "data") << "123456789";
+  // Longer than the responses are held.
+  options_.restore_timeout = std::chrono::seconds(10);
+  ModelStreamerTransferEngine engine(Config());
+  // Building the engine starts no session.
+  EXPECT_EQ(starts, 0U);
+
+  hold_responses = true;
+  auto first = std::async(std::launch::async, [&] { return engine.StageRestore(Prepared(), root_.path() / "first"); });
+  auto second = std::async(std::launch::async, [&] { return engine.StageRestore(Prepared(), root_.path() / "second"); });
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  while (next_submission_id != 2 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  // Both restores are inside the library on one session.
+  EXPECT_EQ(next_submission_id, 2U);
+  EXPECT_EQ(starts, 1U);
+  EXPECT_EQ(ends, 0U);
+  hold_responses = false;
+  EXPECT_NO_THROW(first.get());
+  EXPECT_NO_THROW(second.get());
+  // The session ended once, when the last of the two returned.
+  EXPECT_EQ(starts, 1U);
+  EXPECT_EQ(ends, 1U);
+
+  // A later restore gets a new coordinator and session, which end with it.
+  EXPECT_NO_THROW(engine.StageRestore(Prepared(), root_.path() / "third"));
+  EXPECT_EQ(starts, 2U);
+  EXPECT_EQ(ends, 2U);
 }
 
 TEST_F(ModelStreamerTransferEngineTest, ConfiguredStoreRequiresArtifactForStorageOperations)
@@ -708,35 +733,4 @@ TEST_F(ModelStreamerTransferEngineTest, PassesTheAddressingModeOfTheStore)
   ModelStreamerTransferEngine engine(Config());
   EXPECT_THROW(engine.StageRestore(Prepared(), root_.path() / "failed"), std::runtime_error);
   EXPECT_EQ(configured.at("use_virtual_addressing"), "0");
-}
-
-TEST_F(ModelStreamerTransferEngineTest, KeepsOneSessionForEachConnection)
-{
-  ModelStreamerTransferEngine engine(Config());
-  auto other = options_.connection;
-  other.region = "other-region";
-  const auto first = ModelStreamerTransferEngineTestPeer::Acquire(engine, options_.connection);
-  EXPECT_EQ(ModelStreamerTransferEngineTestPeer::Acquire(engine, options_.connection), first);
-  const auto second = ModelStreamerTransferEngineTestPeer::Acquire(engine, other);
-  EXPECT_NE(second, first);
-  EXPECT_EQ(ModelStreamerTransferEngineTestPeer::Acquire(engine, other), second);
-  EXPECT_EQ(ModelStreamerTransferEngineTestPeer::Acquire(engine, options_.connection), first);
-  EXPECT_EQ(starts, 0U);
-}
-
-TEST_F(ModelStreamerTransferEngineTest, LimitsTheNumberOfSessions)
-{
-  ModelStreamerTransferEngine engine(Config());
-  auto connection = options_.connection;
-  std::vector<std::shared_ptr<ModelStreamerRestore>> in_use;
-  in_use.push_back(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
-  for (int i = 0; i < 3; ++i) {
-    connection.region = "region-" + std::to_string(i);
-    in_use.push_back(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
-  }
-  connection.region = "one-too-many";
-  EXPECT_THROW(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection), TransferError);
-  // A session that no restore is using makes room.
-  in_use.pop_back();
-  EXPECT_NO_THROW(ModelStreamerTransferEngineTestPeer::Acquire(engine, connection));
 }

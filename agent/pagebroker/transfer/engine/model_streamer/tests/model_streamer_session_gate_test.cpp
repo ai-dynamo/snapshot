@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <filesystem>
 #include <future>
 #include <map>
 #include <memory>
@@ -171,6 +172,25 @@ class ModelStreamerSessionGateTest : public ::testing::Test {
     fake.requests_on_stopped_session = fake.ends_with_work_in_another_session = 0;
   }
 
+  // Releases held responses when a test ends, also after a failed assertion.
+  // Declare it after the futures of the test: a future of a held restore would
+  // otherwise block until the submission timeout.
+  struct ReleaseHeldResponses {
+    ~ReleaseHeldResponses()
+    {
+      std::lock_guard lock(fake.mutex);
+      fake.held.clear();
+      fake.changed.notify_all();
+    }
+  };
+
+  // By default three batches may exist at once, which is what one restore
+  // prepares ahead.
+  static std::shared_ptr<ModelStreamerRestoreResources> Resources(std::size_t batch_slots = 3)
+  {
+    return std::make_shared<ModelStreamerRestoreResources>(batch_slots);
+  }
+
   // One file of one byte per batch when the batch size is one byte.
   static CheckpointInventory Inventory(const std::string& store, unsigned files = 1)
   {
@@ -181,12 +201,12 @@ class ModelStreamerSessionGateTest : public ::testing::Test {
   }
 
   static std::unique_ptr<ModelStreamerRestore> Session(
-      const std::shared_ptr<ModelStreamerSessionGate>& gate, ModelStreamerSessionOptions options = {})
+      const std::shared_ptr<ModelStreamerRestoreResources>& resources, ModelStreamerSessionOptions options = {})
   {
     model_streamer::settings::Options settings;
     settings.restore_batch_bytes = 1;
     return std::make_unique<ModelStreamerRestore>(
-        std::move(options), kDefaultModelStreamerSubmissionTimeout, settings, gate);
+        std::move(options), kDefaultModelStreamerSubmissionTimeout, settings, resources);
   }
 
   template <typename Predicate>
@@ -199,9 +219,9 @@ class ModelStreamerSessionGateTest : public ::testing::Test {
   static bool WaitForEndPending(const ModelStreamerSessionGate& gate)
   {
     const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (!gate.EndPending() && std::chrono::steady_clock::now() < deadline)
+    while (!gate.HasPendingEnds() && std::chrono::steady_clock::now() < deadline)
       std::this_thread::sleep_for(1ms);
-    return gate.EndPending();
+    return gate.HasPendingEnds();
   }
 
   static void Set(std::set<std::string>& stores, const std::string& store, bool present)
@@ -219,14 +239,15 @@ class ModelStreamerSessionGateTest : public ::testing::Test {
 
 TEST_F(ModelStreamerSessionGateTest, SessionsOfOneGateRestoreAtTheSameTime)
 {
-  const auto gate = std::make_shared<ModelStreamerSessionGate>();
-  const auto a = Session(gate);
-  const auto b = Session(gate);
+  const auto resources = Resources();
+  const auto a = Session(resources);
+  const auto b = Session(resources);
   Set(fake.held, "a", true);
   Set(fake.held, "b", true);
 
   auto restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "a"); });
   auto restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
+  const ReleaseHeldResponses release;
   // Both submissions are inside the native library before either completes.
   ASSERT_TRUE(WaitFor([] { return fake.submitted["a"] == 1 && fake.submitted["b"] == 1; }));
   Set(fake.held, "a", false);
@@ -241,18 +262,21 @@ TEST_F(ModelStreamerSessionGateTest, SessionsOfOneGateRestoreAtTheSameTime)
 
 TEST_F(ModelStreamerSessionGateTest, FailedSessionEndsOnlyAfterTheOtherSessionDrains)
 {
-  const auto gate = std::make_shared<ModelStreamerSessionGate>();
-  const auto a = Session(gate);
-  const auto b = Session(gate);
+  const auto resources = Resources();
+  const auto a = Session(resources);
+  const auto b = Session(resources);
   Set(fake.held, "b", true);
   Set(fake.failing, "a", true);
 
-  auto restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
+  std::future<void> restore_a;
+  std::future<void> restore_b;
+  const ReleaseHeldResponses release;
+  restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
   ASSERT_TRUE(WaitFor([] { return fake.submitted["b"] == 1; }));
-  auto restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "a"); });
+  restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "a"); });
 
   // The failed session must end, but the other one has work in the library.
-  ASSERT_TRUE(WaitForEndPending(*gate));
+  ASSERT_TRUE(WaitForEndPending(resources->gate));
   {
     std::lock_guard lock(fake.mutex);
     EXPECT_EQ(fake.ends, 0U);
@@ -276,21 +300,35 @@ TEST_F(ModelStreamerSessionGateTest, FailedSessionEndsOnlyAfterTheOtherSessionDr
 
 TEST_F(ModelStreamerSessionGateTest, RestoreContinuesOnANewSessionAfterAnotherSessionFails)
 {
-  const auto gate = std::make_shared<ModelStreamerSessionGate>();
-  const auto a = Session(gate);
-  const auto b = Session(gate);
+  // There is a slot for every batch of the test, so only the pending end can
+  // hold a batch back.
+  const auto resources = Resources(4);
+  const auto a = Session(resources);
+  const auto b = Session(resources);
   Set(fake.held, "b", true);
   Set(fake.failing, "a", true);
 
-  // Three batches; the first is held inside the library.
-  auto restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b", 3), temporary_.path() / "b"); });
+  std::future<void> restore_a;
+  std::future<void> restore_b;
+  std::future<void> later_restore_b;
+  const ReleaseHeldResponses release;
+  // One batch of the healthy session is held inside the library.
+  restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
   ASSERT_TRUE(WaitFor([] { return fake.submitted["b"] == 1; }));
-  auto restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "a"); });
-  ASSERT_TRUE(WaitForEndPending(*gate));
+  restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "a"); });
+  ASSERT_TRUE(WaitForEndPending(resources->gate));
+  // Two more batches for the healthy session arrive while the end waits.
+  later_restore_b =
+      std::async(std::launch::async, [&] { b->Stage(Inventory("b", 2), temporary_.path() / "b-later"); });
+  EXPECT_EQ(later_restore_b.wait_for(50ms), std::future_status::timeout);
 
   Set(fake.held, "b", false);
   EXPECT_NO_THROW(restore_b.get());
+  EXPECT_NO_THROW(later_restore_b.get());
   EXPECT_THROW(restore_a.get(), std::runtime_error);
+  // The later restore staged its files, on a new session.
+  for (const char* file : {"0", "1"})
+    EXPECT_EQ(std::filesystem::file_size(temporary_.path() / "b-later" / file), 1U);
 
   std::lock_guard lock(fake.mutex);
   // While the end waited, the healthy session admitted no further batch.
@@ -303,11 +341,11 @@ TEST_F(ModelStreamerSessionGateTest, RestoreContinuesOnANewSessionAfterAnotherSe
 
 TEST_F(ModelStreamerSessionGateTest, SessionThatNeverStartedEndsNoOtherSession)
 {
-  const auto gate = std::make_shared<ModelStreamerSessionGate>();
-  const auto b = Session(gate);
+  const auto resources = Resources();
+  const auto b = Session(resources);
   ASSERT_NO_THROW(b->Stage(Inventory("b"), temporary_.path() / "b"));
   {
-    const auto unused = Session(gate);
+    const auto unused = Session(resources);
   }
   {
     std::lock_guard lock(fake.mutex);
@@ -320,13 +358,13 @@ TEST_F(ModelStreamerSessionGateTest, SessionThatNeverStartedEndsNoOtherSession)
 
 TEST_F(ModelStreamerSessionGateTest, PassesTheAddressingModeOfTheSession)
 {
-  const auto gate = std::make_shared<ModelStreamerSessionGate>();
+  const auto resources = Resources();
   const std::pair<std::optional<bool>, const char*> cases[] = {{false, "0"}, {true, "1"}};
   for (const auto& [mode, expected] : cases) {
     ModelStreamerSessionOptions options;
     options.region = "us-east-1";
     options.use_virtual_addressing = mode;
-    const auto session = Session(gate, options);
+    const auto session = Session(resources, options);
     ASSERT_NO_THROW(session->Stage(Inventory("a"), temporary_.path() / expected));
     std::lock_guard lock(fake.mutex);
     ASSERT_FALSE(fake.credentials.empty());
@@ -335,9 +373,158 @@ TEST_F(ModelStreamerSessionGateTest, PassesTheAddressingModeOfTheSession)
 
   ModelStreamerSessionOptions options;
   options.region = "us-east-1";
-  const auto session = Session(gate, options);
+  const auto session = Session(resources, options);
   ASSERT_NO_THROW(session->Stage(Inventory("a"), temporary_.path() / "unset"));
   std::lock_guard lock(fake.mutex);
   EXPECT_FALSE(fake.credentials.back().contains("use_virtual_addressing"));
+}
+
+TEST_F(ModelStreamerSessionGateTest, SessionsShareTheBatchSlots)
+{
+  const auto resources = Resources(1);
+  const auto a = Session(resources);
+  const auto b = Session(resources);
+  Set(fake.held, "a", true);
+
+  std::future<void> restore_a;
+  std::future<void> restore_b;
+  const ReleaseHeldResponses release;
+  restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "a"); });
+  ASSERT_TRUE(WaitFor([] { return fake.submitted["a"] == 1; }));
+  restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
+
+  // The first restore holds the only batch slot, so the second prepares
+  // nothing.
+  EXPECT_EQ(restore_b.wait_for(50ms), std::future_status::timeout);
+  EXPECT_FALSE(std::filesystem::exists(temporary_.path() / "b" / "0"));
+  {
+    std::lock_guard lock(fake.mutex);
+    EXPECT_EQ(fake.submitted["b"], 0U);
+  }
+
+  Set(fake.held, "a", false);
+  EXPECT_NO_THROW(restore_a.get());
+  EXPECT_NO_THROW(restore_b.get());
+}
+
+TEST_F(ModelStreamerSessionGateTest, RestoresOfOneSessionShareTheBatchSlots)
+{
+  const auto a = Session(Resources(1));
+  Set(fake.held, "a", true);
+
+  std::future<void> first;
+  std::future<void> second;
+  const ReleaseHeldResponses release;
+  first = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "first"); });
+  ASSERT_TRUE(WaitFor([] { return fake.submitted["a"] == 1; }));
+  second = std::async(std::launch::async, [&] { a->Stage(Inventory("a"), temporary_.path() / "second"); });
+
+  // The first restore holds the only batch slot, so the second prepares
+  // nothing, although both use the same session.
+  EXPECT_EQ(second.wait_for(50ms), std::future_status::timeout);
+  EXPECT_FALSE(std::filesystem::exists(temporary_.path() / "second" / "0"));
+
+  Set(fake.held, "a", false);
+  EXPECT_NO_THROW(first.get());
+  EXPECT_NO_THROW(second.get());
+}
+
+TEST_F(ModelStreamerSessionGateTest, AWaitingRestoreGetsTheNextBatchSlot)
+{
+  const auto resources = Resources(1);
+  const auto a = Session(resources);
+  const auto b = Session(resources);
+  Set(fake.held, "a", true);
+  Set(fake.held, "b", true);
+
+  std::future<void> restore_a;
+  std::future<void> restore_b;
+  const ReleaseHeldResponses release;
+  restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a", 3), temporary_.path() / "a"); });
+  ASSERT_TRUE(WaitFor([] { return fake.submitted["a"] == 1; }));
+  restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
+  // Give the second restore time to join the line.
+  EXPECT_EQ(restore_b.wait_for(50ms), std::future_status::timeout);
+
+  // The first restore returns its slot and has two batches to go, but the
+  // slot goes to the restore that waits.
+  Set(fake.held, "a", false);
+  ASSERT_TRUE(WaitFor([] { return fake.submitted["b"] == 1; }));
+  {
+    std::lock_guard lock(fake.mutex);
+    EXPECT_EQ(fake.submitted["a"], 1U);
+  }
+
+  Set(fake.held, "b", false);
+  EXPECT_NO_THROW(restore_a.get());
+  EXPECT_NO_THROW(restore_b.get());
+}
+
+TEST_F(ModelStreamerSessionGateTest, FailedRestoreReturnsItsBatchSlot)
+{
+  const auto resources = Resources(1);
+  const auto a = Session(resources);
+  const auto b = Session(resources);
+  Set(fake.failing, "a", true);
+
+  EXPECT_THROW(a->Stage(Inventory("a"), temporary_.path() / "a"), std::runtime_error);
+  EXPECT_TRUE(resources->batch_slots.TryAcquire(this, false));
+  resources->batch_slots.Release();
+  EXPECT_NO_THROW(b->Stage(Inventory("b"), temporary_.path() / "b"));
+}
+
+TEST_F(ModelStreamerSessionGateTest, RestoreWithSeveralBatchesFinishesWithOneBatchSlot)
+{
+  // One batch exists at a time, so the restore retires each batch before the next.
+  const auto resources = Resources(1);
+  const auto a = Session(resources);
+
+  EXPECT_NO_THROW(a->Stage(Inventory("a", 5), temporary_.path() / "a"));
+  std::lock_guard lock(fake.mutex);
+  EXPECT_EQ(fake.submitted["a"], 5U);
+}
+
+TEST(RestoreBatchSlotsTest, TakesSlotsUpToTheLimit)
+{
+  RestoreBatchSlots slots(2);
+  const int a = 0;
+  EXPECT_TRUE(slots.TryAcquire(&a, false));
+  EXPECT_TRUE(slots.TryAcquire(&a, false));
+  EXPECT_FALSE(slots.TryAcquire(&a, false));
+  slots.Release();
+  EXPECT_TRUE(slots.TryAcquire(&a, false));
+}
+
+TEST(RestoreBatchSlotsTest, TheFirstRestoreInLineTakesTheFreeSlot)
+{
+  RestoreBatchSlots slots(1);
+  const int a = 0, b = 0, c = 0;
+  EXPECT_TRUE(slots.TryAcquire(&a, true));
+  EXPECT_FALSE(slots.TryAcquire(&b, true));
+  EXPECT_FALSE(slots.TryAcquire(&c, true));
+  slots.Release();
+  // The slot is free, but two restores wait ahead.
+  EXPECT_FALSE(slots.TryAcquire(&a, false));
+  EXPECT_FALSE(slots.TryAcquire(&c, true));
+  EXPECT_TRUE(slots.TryAcquire(&b, true));
+  slots.Release();
+  EXPECT_TRUE(slots.TryAcquire(&c, true));
+}
+
+TEST(RestoreBatchSlotsTest, ARestoreThatLeavesTheLineDoesNotBlockIt)
+{
+  RestoreBatchSlots slots(1);
+  const int a = 0, b = 0, c = 0;
+  EXPECT_TRUE(slots.TryAcquire(&a, true));
+  EXPECT_FALSE(slots.TryAcquire(&b, true));
+  EXPECT_FALSE(slots.TryAcquire(&c, true));
+  slots.LeaveLine(&b);
+  slots.Release();
+  EXPECT_TRUE(slots.TryAcquire(&c, true));
+}
+
+TEST(RestoreBatchSlotsTest, RejectsALimitOfZero)
+{
+  EXPECT_THROW(RestoreBatchSlots(0), std::invalid_argument);
 }
 }  // namespace

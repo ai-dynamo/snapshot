@@ -17,6 +17,7 @@
 namespace snapshot::pagebroker {
 // Artifact operations require descriptors resolved or validated by this engine
 // at request admission through ResolveArtifactTarget() or ValidateArtifact().
+// Restore coordinators and their native sessions exist only while a restore runs.
 class ModelStreamerTransferEngine final : public TransferEngine {
  public:
   // Binds artifact operations to the configured S3 store.
@@ -59,7 +60,6 @@ class ModelStreamerTransferEngine final : public TransferEngine {
  private:
   // Checks restore settings at startup; process-level settings must remain fixed.
 
-  friend class ModelStreamerTransferEngineTestPeer;
   // One native restore session and the connection it is fixed to.
   struct RestoreSession {
     S3Connection connection;
@@ -70,13 +70,27 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   std::shared_ptr<ModelStreamerRestore> CreateRestore(const S3Connection& connection) const;
 
   // Returns the coordinator of the connection: a healthy one is reused, a
-  // failed one is replaced, and a new connection gets its own.
+  // failed one is replaced, and a new connection gets its own. Counts the
+  // caller as a running restore; pair it with ReleaseRestore().
   std::shared_ptr<ModelStreamerRestore> AcquireRestore(const S3Connection& connection) const;
+
+  // Ends one running restore. After the last one, destroys every coordinator,
+  // so that an idle PageBroker holds no native session or worker. The caller
+  // waits here for the sessions to end.
+  void ReleaseRestore() const noexcept;
+
+  // Holds the coordinator of one restore from AcquireRestore() to ReleaseRestore().
+  class RunningRestore;
   S3StorageBackend store_;
   const model_streamer::settings::Options model_streamer_;
-  // Shared by every session, so that they end their native sessions together.
-  const std::shared_ptr<ModelStreamerSessionGate> gate_;
+  // Shared by every coordinator, so that they end their native sessions
+  // together and stage within one set of batch slots.
+  const std::shared_ptr<ModelStreamerRestoreResources> restore_resources_;
   mutable std::mutex restore_mutex_;
+  // The coordinators that running restores use or may use again. Empty while
+  // no restore runs.
   mutable std::vector<RestoreSession> sessions_;
+  // Guarded by restore_mutex_.
+  mutable std::size_t running_restores_ = 0;
 };
 }  // namespace snapshot::pagebroker
