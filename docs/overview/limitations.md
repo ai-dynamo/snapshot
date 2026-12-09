@@ -67,3 +67,17 @@ snapshot containing UUID-to-device-path metadata. Older snapshots retain
 their existing behavior; Snapshot does not infer missing device mappings.
 This path remapping does not relax hardware, driver, or CUDA-state compatibility
 requirements, nor establish multi-GPU workload support.
+
+### Grouped FABRIC Restore
+
+For a cuInterpose group checkpoint that contains a shared multicast object,
+the agent checks whether its destination GPUs share a multicast clique.
+The full placement check requires `nvidia-smi` 615 or newer on each destination
+node. This version reports the unicast and multicast cliques separately.
+See the [NVIDIA System Management Interface release notes](https://docs.nvidia.com/deploy/nvidia-smi/index.html#changes-between-nvidia-smi-v615-update-and-v610).
+
+On a node with `nvidia-smi` 580, CUDA compatibility libraries from driver 620
+can enable FABRIC restore. The node tool still reports only the legacy unicast
+clique. The agent logs that it could check only the legacy clique and proceeds
+if the other placement checks pass. Restore can then fail if the destination
+GPUs lack a common multicast clique.
