@@ -339,8 +339,13 @@ func TestRunCheckpointLeavesASourceItNeverSuspendedAlone(t *testing.T) {
 }
 
 // The owner of a source with a liveness probe is warned once, before the dump
-// stops the workload. The checkpoint is taken either way.
+// stops the workload, however many attempts the checkpoint takes. The
+// checkpoint is taken either way.
 func TestRunCheckpointWarnsAboutALivenessProbe(t *testing.T) {
+	attemptRetryInitialDelayOriginal := attemptRetryInitialDelay
+	t.Cleanup(func() { attemptRetryInitialDelay = attemptRetryInitialDelayOriginal })
+	attemptRetryInitialDelay = time.Millisecond
+
 	for _, tc := range []struct {
 		name  string
 		probe *corev1.Probe
@@ -354,16 +359,25 @@ func TestRunCheckpointWarnsAboutALivenessProbe(t *testing.T) {
 			pod := makeSourcePod()
 			pod.Spec.Containers = []corev1.Container{{Name: "main", LivenessProbe: tc.probe}, {Name: "sidecar", LivenessProbe: tc.probe}}
 			w := makeNodeController(t, &fakeCheckpointer{}, content, pod)
+			w.config.Checkpoint.DefaultRetryLimit = ptr.To(1)
 			events := w.clientset.(*fake.Clientset)
-			warnedBeforeDump := 0
+			warnedBeforeDump, dumps := 0, 0
 			w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				dumps++
+				if dumps > 1 {
+					return nil, nil
+				}
 				warnedBeforeDump = len(eventsForReason(events, reasonLivenessProbeDuringCheckpoint))
-				return nil, nil
+				return nil, executor.SuspendedSourceFailure(
+					pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting"), executor.SuspendedSource{})
 			}
 
+			// A retry only follows a source the recovery could put back, so the
+			// live test process stands in for one.
 			require.NoError(t, w.runCheckpoint(context.Background(), content, pod,
-				"main", "abc123", 42, false, string(content.UID), t.TempDir()))
+				"main", "abc123", os.Getpid(), false, string(content.UID), t.TempDir()))
 
+			require.Equal(t, 2, dumps)
 			assert.Equal(t, tc.want, warnedBeforeDump)
 			warnings := eventsForReason(events, reasonLivenessProbeDuringCheckpoint)
 			require.Len(t, warnings, tc.want)

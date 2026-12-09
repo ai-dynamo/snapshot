@@ -77,7 +77,9 @@ func TestRunCheckpointLeavesTheSourceAloneWhenTheStartIsNotRecorded(t *testing.T
 	pod := makeSourcePod()
 	funcs := interceptor.Funcs{
 		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			if contentStarted(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
+			// Only the record is refused, so a failure write that carried
+			// Started would land and be caught below.
+			if written := obj.(*snapshotv1alpha1.PodSnapshotContent); contentStarted(written) && !isContentFailed(written) {
 				return errors.New("apiserver unavailable")
 			}
 			return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
@@ -164,9 +166,13 @@ func TestReconcileCapture_RestartedAgentNeverRunsAStartedCheckpointAgain(t *test
 		name               string
 		started            bool
 		startedContainerID string
+		// rememberedReplaced is a start this process remembers for an earlier
+		// content of the same name.
+		rememberedReplaced bool
 		wantStopped        []string
 	}{
 		{name: "the container that started is stopped", started: true, startedContainerID: "containerd://abc123", wantStopped: []string{"containerd://abc123"}},
+		{name: "a start remembered for a replaced content is not this one's", started: true, startedContainerID: "containerd://abc123", rememberedReplaced: true, wantStopped: []string{"containerd://abc123"}},
 		{name: "a container that replaced it is left alone", started: true, startedContainerID: "containerd://earlier", wantStopped: []string{}},
 		// An old CRD drops the ID from the record. Started still keeps the
 		// checkpoint from running again, and without the ID nothing is stopped.
@@ -181,6 +187,9 @@ func TestReconcileCapture_RestartedAgentNeverRunsAStartedCheckpointAgain(t *test
 			pod := makeSourcePod()
 			fc := &fakeCheckpointer{}
 			w := makeNodeController(t, fc, content, pod)
+			if tc.rememberedReplaced {
+				w.startedCaptures.Store(content.Name, startedCapture{uid: "replaced-uid", containerID: tc.startedContainerID})
+			}
 			stopped := recordStops(w)
 			signalled := 0
 			w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
@@ -217,12 +226,17 @@ func TestReconcileCapture_RestartedAgentStopsTheSourceOfADeletingCheckpoint(t *t
 		name               string
 		startedContainerID string
 		replacedPod        bool
-		wantStopped        []string
+		podGone            bool
+		// claimed is a container that a capture in this process holds.
+		claimed     bool
+		wantStopped []string
 	}{
 		{name: "the recorded container is stopped", startedContainerID: "containerd://abc123", wantStopped: []string{"containerd://abc123"}},
 		{name: "a container that replaced it is left alone", startedContainerID: "containerd://earlier", wantStopped: []string{}},
 		{name: "a Pod that replaced the source is left alone", startedContainerID: "containerd://abc123", replacedPod: true, wantStopped: []string{}},
 		{name: "a start whose ID an old CRD dropped stops nothing", wantStopped: []string{}},
+		{name: "a container a capture in this process holds is left alone", startedContainerID: "containerd://abc123", claimed: true, wantStopped: []string{}},
+		{name: "a source Pod that is gone has nothing to stop", startedContainerID: "containerd://abc123", podGone: true, wantStopped: []string{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := makeWorkOrder("content-a", "node-a", "a")
@@ -234,8 +248,15 @@ func TestReconcileCapture_RestartedAgentStopsTheSourceOfADeletingCheckpoint(t *t
 			if tc.replacedPod {
 				pod.UID = "replacement-uid"
 			}
+			objs := []client.Object{content}
+			if !tc.podGone {
+				objs = append(objs, pod)
+			}
 			fc := &fakeCheckpointer{}
-			w := makeNodeController(t, fc, content, pod)
+			w := makeNodeController(t, fc, objs...)
+			if tc.claimed {
+				w.capturingContainers.Store(string(pod.UID)+"/main", "content-b")
+			}
 			stopped := recordStops(w)
 
 			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
@@ -333,6 +354,74 @@ func TestReconcileCapture_RestartedAgentWaitsForACommittedCheckpointItCannotRead
 	assert.True(t, isContentReady(got))
 	assert.False(t, isContentFailed(got))
 	assert.Empty(t, *stopped)
+}
+
+// Only the committed checkpoint's own manifest is an artifact. A file system
+// that cannot answer returns an error, so the agent acts on nothing.
+func TestArtifactPresent(t *testing.T) {
+	const uid, container = "content-a-uid", "main"
+	writeManifest := func(t *testing.T, dest, contentUID string) {
+		require.NoError(t, snapshottypes.WriteManifest(dest, &snapshottypes.CheckpointManifest{
+			Artifact: snapshottypes.ArtifactManifest{ContentUID: contentUID, ContainerName: container},
+		}))
+	}
+	// unreadable makes path unreadable until the test ends.
+	unreadable := func(t *testing.T, path string) {
+		require.NoError(t, os.Chmod(path, 0))
+		t.Cleanup(func() { _ = os.Chmod(path, 0o755) })
+	}
+	for _, tc := range []struct {
+		name     string
+		setup    func(t *testing.T, dest string)
+		want     bool
+		wantPerm bool
+	}{
+		{name: "no directory"},
+		{name: "a directory without a manifest", setup: func(t *testing.T, dest string) {
+			require.NoError(t, os.MkdirAll(dest, 0o755))
+		}},
+		{name: "a manifest that is not valid", setup: func(t *testing.T, dest string) {
+			require.NoError(t, os.MkdirAll(dest, 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(dest, "manifest.yaml"), []byte("{"), 0o600))
+		}},
+		{name: "another checkpoint's manifest", setup: func(t *testing.T, dest string) {
+			require.NoError(t, os.MkdirAll(dest, 0o755))
+			writeManifest(t, dest, "content-b-uid")
+		}},
+		{name: "the committed checkpoint", want: true, setup: func(t *testing.T, dest string) {
+			require.NoError(t, os.MkdirAll(dest, 0o755))
+			writeManifest(t, dest, uid)
+		}},
+		{name: "a manifest that cannot be read", wantPerm: true, setup: func(t *testing.T, dest string) {
+			require.NoError(t, os.MkdirAll(dest, 0o755))
+			writeManifest(t, dest, uid)
+			unreadable(t, filepath.Join(dest, "manifest.yaml"))
+		}},
+		{name: "a directory that cannot be searched", wantPerm: true, setup: func(t *testing.T, dest string) {
+			require.NoError(t, os.MkdirAll(dest, 0o755))
+			writeManifest(t, dest, uid)
+			unreadable(t, filepath.Dir(dest))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.wantPerm && os.Geteuid() == 0 {
+				t.Skip("root reads a file whatever its mode")
+			}
+			dest := filepath.Join(t.TempDir(), "artifacts", uid, "containers", container)
+			if tc.setup != nil {
+				tc.setup(t, dest)
+			}
+
+			present, err := artifactPresent(dest, uid, container)
+
+			if tc.wantPerm {
+				require.ErrorIs(t, err, fs.ErrPermission)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, present)
+		})
+	}
 }
 
 // The agent that started a checkpoint is not a restarted one. When its outcome
@@ -581,7 +670,7 @@ func TestCaptureSourceEnd(t *testing.T) {
 		{name: "the kubelet has not reported the container ID", live: func(pod *corev1.Pod) {
 			pod.Status.ContainerStatuses[0].ContainerID = ""
 		}, wantErr: "waiting for kubelet to report the recorded source container ID"},
-		{name: "the stop fails", stopErr: status.Error(codes.Internal, "task stuck"), wantStopped: []string{recorded}, wantErr: "task stuck"},
+		{name: "the stop fails", stopErr: status.Error(codes.Internal, "task stuck"), wantStopped: []string{recorded}, wantErr: "rpc error: code = Internal desc = task stuck"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recordedPod := makeSourcePod()
@@ -611,7 +700,7 @@ func TestCaptureSourceEnd(t *testing.T) {
 			ended, err := source.End(context.Background())
 
 			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
+				require.EqualError(t, err, tc.wantErr)
 			} else {
 				require.NoError(t, err)
 			}
@@ -643,16 +732,29 @@ func TestRecordCaptureStartedRemembersOnlyAStartItSent(t *testing.T) {
 		name     string
 		patchErr error
 		readErr  error
+		reread   func(*snapshotv1alpha1.PodSnapshotContent)
+		wantErr  error
 		want     bool
 	}{
 		{name: "the write returned an error", patchErr: errors.New("apiserver timeout"), want: true},
 		{name: "the write conflicted and the read again failed", patchErr: conflictErr(), readErr: errors.New("apiserver unavailable")},
+		{name: "the write conflicted and the content read again had started", patchErr: conflictErr(), reread: func(content *snapshotv1alpha1.PodSnapshotContent) {
+			startedElsewhere(content, "containerd://abc123")
+		}, wantErr: errAgentRestarted},
+		{name: "the write conflicted and the content read again was replaced", patchErr: conflictErr(), reread: func(content *snapshotv1alpha1.PodSnapshotContent) {
+			content.UID = "replacement-uid"
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := makeWorkOrder("content-a", "node-a", "a")
 			patched := false
 			funcs := interceptor.Funcs{
-				SubResourcePatch: func(context.Context, client.Client, string, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+				// Only the first write fails, so a check the agent skips lets a
+				// later write land.
+				SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					if patched {
+						return c.SubResource(subResource).Patch(ctx, obj, patch, opts...)
+					}
 					patched = true
 					return tc.patchErr
 				},
@@ -660,13 +762,21 @@ func TestRecordCaptureStartedRemembersOnlyAStartItSent(t *testing.T) {
 					if patched && tc.readErr != nil {
 						return tc.readErr
 					}
-					return c.Get(ctx, key, obj, opts...)
+					if err := c.Get(ctx, key, obj, opts...); err != nil || !patched || tc.reread == nil {
+						return err
+					}
+					tc.reread(obj.(*snapshotv1alpha1.PodSnapshotContent))
+					return nil
 				},
 			}
 			w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-			require.Error(t, w.recordCaptureStarted(context.Background(), content, "containerd://abc123"))
+			err := w.recordCaptureStarted(context.Background(), content, "containerd://abc123")
 
+			require.Error(t, err)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
 			assert.Equal(t, tc.want, w.startedHere(content))
 		})
 	}
