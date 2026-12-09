@@ -485,8 +485,10 @@ func TestArtifactCheckpointRequestCarriesALargeCABundle(t *testing.T) {
 		}}},
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	_, err = Client{ControlSocketPath: listener.Addr().String()}.PrepareArtifactCheckpoint(
-		context.Background(), "transaction", target, nil)
+		ctx, "transaction", target, nil)
 
 	if errors.Is(err, errMessageTooLarge) {
 		t.Fatalf("a 100 KiB CA bundle was refused by the frame check: %v", err)
