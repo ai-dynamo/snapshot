@@ -292,6 +292,8 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
     throw std::system_error(errno, std::generic_category(), "check origin file");
 
   // Write a private name first and rename it, so no reader sees a partial record.
+  // The agent and the operator derive the same bytes for one content UID, so a
+  // writer that replaces the record of another leaves its content unchanged.
   std::random_device entropy;
   const std::string temporary = std::string(kOriginName) + "." + std::to_string(entropy()) + std::to_string(entropy());
   if (!CreateFileExclusive(fd, temporary.c_str(), origin))
