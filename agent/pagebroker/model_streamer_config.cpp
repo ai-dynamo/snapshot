@@ -357,16 +357,16 @@ ConfigureEnvironment(const Options& options, const S3Config* storage)
   environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
   environment[kAwsConfigFileEnv] = kNoFile;
   environment[kAwsSharedCredentialsFileEnv] = kNoFile;
-  if (storage) {
-    const auto& connection = storage->transfer.connection;
-    environment[kAwsCaBundleEnv] = connection.ca_file;
-    if (connection.UsesDefaultCredentialChain()) {
-      // The native chain takes the token exchange region only from AWS_DEFAULT_REGION.
-      if (const auto region = TokenExchangeRegion(connection); !region.empty()) {
-        environment[kAwsRegionEnv] = region;
-        environment[kAwsDefaultRegionEnv] = region;
-      }
-    }
+  if (storage)
+    environment[kAwsCaBundleEnv] = storage->transfer.connection.ca_file;
+  // The native chain takes the token exchange region only from AWS_DEFAULT_REGION.
+  // The configured region is kept in every mode, for a request with no credentials.
+  // Only a startup store on the default chain falls back to its own region.
+  const bool startup_chain = storage && storage->transfer.connection.UsesDefaultCredentialChain();
+  if (const auto region = TokenExchangeRegion(startup_chain ? storage->transfer.connection : S3Connection{});
+      !region.empty()) {
+    environment[kAwsRegionEnv] = region;
+    environment[kAwsDefaultRegionEnv] = region;
   }
   UnsetUnlistedAwsVariables(environment);
   for (const auto& [name, value] : environment) {

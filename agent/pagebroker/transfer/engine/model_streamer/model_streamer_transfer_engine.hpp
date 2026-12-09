@@ -10,7 +10,6 @@
 #include "s3_config.hpp"
 #include "model_streamer_config.hpp"
 #include "transfer/s3/s3_storage_backend.hpp"
-#include "transfer/s3/s3_store_cache.hpp"
 
 #include "model_streamer_restore.hpp"
 #include "transfer/engine/transfer_engine.hpp"
@@ -65,7 +64,8 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage = {}) const override;
 
  private:
-  // Selects the store of a request: the storage that it names, else the startup store.
+  // The store of a request: built from the storage that it names for this
+  // call, else the startup store.
   std::shared_ptr<const S3StorageBackend> BackendFor(const std::string& store_id, const S3Storage* storage) const;
 
   // One native restore session and the connection it is fixed to.
@@ -91,9 +91,11 @@ class ModelStreamerTransferEngine final : public TransferEngine {
   class RunningRestore;
   const S3TransferOptions defaults_;
   const model_streamer::settings::Options model_streamer_;
+  // Counts the S3 operations of every store, so that uploadActiveFiles and the
+  // upload buffer bound the process and not each store.
+  const std::shared_ptr<S3OperationPermits> operation_permits_;
   // The startup store. Null when the engine serves only the stores that requests name.
   const std::shared_ptr<const S3StorageBackend> store_;
-  mutable S3StoreCache cache_;
   // Shared by every coordinator, so that they end their native sessions
   // together and stage within one set of batch slots.
   const std::shared_ptr<ModelStreamerRestoreResources> restore_resources_;

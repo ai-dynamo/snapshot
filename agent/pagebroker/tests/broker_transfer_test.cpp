@@ -787,7 +787,6 @@ SecretStorage()
   storage.set_bucket("test-bucket");
   storage.set_credentials(kSecret);
   storage.set_ca_bundle(kBundle);
-  storage.set_settings_digest("digest-1");
   return storage;
 }
 }  // namespace

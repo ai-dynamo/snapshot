@@ -33,8 +33,6 @@ data:
   # this separate lets another resolver supply them without changing agent APIs.
   storage.yaml: |
     {{- if eq .Values.storage.type "pvc" }}
-    {{- /* Keep pvc as the first key: PageBroker reads it to start without an S3
-           store (IsPvcStorageConfig in agent/pagebroker/daemon.cpp). */}}
     pvc:
       namespace: {{ .Release.Namespace | quote }}
       claimName: {{ required "storage.pvc.name is required" .Values.storage.pvc.name | quote }}

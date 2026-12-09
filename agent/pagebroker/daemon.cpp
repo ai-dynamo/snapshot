@@ -52,26 +52,6 @@ using snapshot::pagebroker::Request;
 using snapshot::pagebroker::Response;
 
 namespace {
-// The first key of the storage.yaml of a PVC install. The chart renders the file in
-// charts/snapshot/templates/configmap.yaml and keeps this key first.
-constexpr char kPvcStorageKey[] = "pvc:";
-
-// A PVC install passes its storage.yaml. The filesystem engine serves the stores on
-// claims, so such a file starts no S3 store.
-bool
-IsPvcStorageConfig(const std::filesystem::path& path)
-{
-  std::ifstream file(path);
-  std::string line;
-  while (std::getline(file, line)) {
-    const auto first = line.find_first_not_of(" \t\r");
-    if (first == std::string::npos || line[first] == '#')
-      continue;
-    return std::string_view(line).substr(first).starts_with(kPvcStorageKey);
-  }
-  return false;
-}
-
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
@@ -796,7 +776,7 @@ RunDaemon(const DaemonOptions& options)
   std::optional<S3Config> config;
   model_streamer::settings::Options model_streamer;
   try {
-    if (!options.storage_config.empty() && !IsPvcStorageConfig(options.storage_config)) {
+    if (!options.storage_config.empty()) {
       config = ReadS3Config(options.storage_config);
       if (config->active_transactions >= options.max_concurrent_requests)
         throw std::invalid_argument("S3 transaction admission must leave a connection available for Abort");
@@ -849,8 +829,7 @@ RunDaemon(const DaemonOptions& options)
     return Fail("protect control socket", {errno, std::generic_category()});
   }
   // Without a startup store, requests that name an S3 store share the default admission limit,
-  // and one connection stays free for Abort. With a single connection the limit is zero, and
-  // the broker refuses those requests.
+  // and one connection stays free for Abort. With a single connection the limit is zero.
   const unsigned request_store_transactions = config
       ? 0u
       : static_cast<unsigned>(std::min<size_t>(kDefaultS3ActiveTransactions,

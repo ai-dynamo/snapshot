@@ -248,11 +248,7 @@ spec:
             - {{ .Values.pageBroker.maxConcurrentRequests | quote }}
             - --custom-storage-staging-bytes-per-gpu
             - {{ .Values.pageBroker.stagingBytesPerGPU | int64 | quote }}
-            {{- if and .Values.pageBroker.artifactAddressing (eq .Values.storage.type "pvc") }}
-            # Enable only with a broker implementing the PVC artifact backend.
-            - --storage-config
-            - /etc/snapshot/storage.yaml
-            {{- else if eq .Values.storage.type "s3" }}
+            {{- if eq .Values.storage.type "s3" }}
             # Resolved by the operator, not rendered by this chart: the JSON
             # file's storeId requires the Go identity computation the chart
             # cannot reproduce. See operator/cmd/manager/pagebroker_storage_config.go.

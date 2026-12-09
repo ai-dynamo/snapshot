@@ -21,7 +21,8 @@ struct CheckpointPublication;
 class S3StorageBackend {
  public:
   // Validates and retains startup settings; the rclone client is created on demand.
-  explicit S3StorageBackend(S3Config config);
+  // Backends given the same permits share one S3 operation limit.
+  explicit S3StorageBackend(S3Config config, std::shared_ptr<S3OperationPermits> operation_permits = nullptr);
   // Keeps the lazy client and its shared resource limits owned by this backend.
   S3StorageBackend(const S3StorageBackend&) = delete;
   S3StorageBackend& operator=(const S3StorageBackend&) = delete;
@@ -74,6 +75,7 @@ class S3StorageBackend {
   bool ConfirmIndex(const S3ObjectLocation& object, const std::string& index, Cancellation cancellation) const;
 
   const S3Config config_;
+  const std::shared_ptr<S3OperationPermits> operation_permits_;
   mutable std::once_flag client_once_;
   mutable std::unique_ptr<S3Client> client_;
 };

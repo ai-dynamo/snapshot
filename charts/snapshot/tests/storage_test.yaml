@@ -130,7 +130,7 @@ tests:
     set:
       pageBroker.artifactAddressing: true
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[1].args
           content: --storage-config
         template: templates/daemonset.yaml
@@ -144,7 +144,7 @@ tests:
       pageBroker.artifactAddressing: true
       operator.bindNewContents: true
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[1].args
           content: --storage-config
         template: templates/daemonset.yaml

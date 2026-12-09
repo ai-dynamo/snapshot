@@ -407,11 +407,14 @@ TEST_F(ModelStreamerTransferEngineTest, StagesConcurrentRestoresOnTheirOwnStoreC
     std::unique_lock lock(native_mutex);
     EXPECT_TRUE(native_changed.wait_for(lock, std::chrono::seconds(5), [] { return next_submission_id >= 2; }));
     EXPECT_EQ(starts, 2U);
+    EXPECT_EQ(ends, 0U);
   }
   hold_responses = false;
 
   EXPECT_NO_THROW(first.get());
   EXPECT_NO_THROW(second.get());
+  // Both coordinators went when the last restore returned.
+  EXPECT_EQ(ends, 2U);
   std::sort(configured_endpoints.begin(), configured_endpoints.end());
   EXPECT_EQ(configured_endpoints, (std::vector<std::string>{kFirstEndpoint, kSecondEndpoint}));
   for (const auto& destination : {first_destination, second_destination}) {
@@ -808,7 +811,6 @@ RequestTarget(const std::string& store_id)
   storage->set_bucket("local-test-bucket");
   storage->set_addressing("path");
   storage->set_credentials("[default]\naws_access_key_id=request-key\naws_secret_access_key=request-secret\n");
-  storage->set_settings_digest("digest-1");
   return target;
 }
 
@@ -893,6 +895,19 @@ TEST_F(ModelStreamerTransferEngineTest, KeepsTheStoreCheckForRequestsWithoutStor
   EXPECT_EQ(engine.ResolveArtifactTarget(RequestTarget("another-store")).store_id(), "another-store");
 }
 
+// Every request for a store is checked in full.
+TEST_F(ModelStreamerTransferEngineTest, ChecksEveryRequestForAStore)
+{
+  ModelStreamerTransferEngine engine(options_);
+  auto target = RequestTarget("request-store");
+  target.mutable_storage()->mutable_s3()->set_endpoint("http://s3.example.invalid");
+  target.mutable_storage()->mutable_s3()->set_allow_http(true);
+  EXPECT_NO_THROW(engine.ResolveArtifactTarget(target));
+  // The same store without allowHttp is refused, also after an accepted request.
+  target.mutable_storage()->mutable_s3()->set_allow_http(false);
+  EXPECT_THROW(engine.ResolveArtifactTarget(target), std::invalid_argument);
+}
+
 TEST_F(ModelStreamerTransferEngineTest, RestoresWithTheConnectionOfThePreparedStore)
 {
   fail_first_session = false;
@@ -909,6 +924,46 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresWithTheConnectionOfThePreparedSt
   EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
   EXPECT_EQ(configured.at("region"), "request-region");
   EXPECT_EQ(configured.at("access_key_id"), "request-key");
+  EXPECT_EQ(starts, 1);
+}
+
+namespace {
+// The checkpoint index that the store of the request returns.
+constexpr char kRequestIndex[] =
+    R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,"directories":[],)"
+    R"("files":[{"path":"data","mode":384,"size":9},{"path":"manifest.yaml","mode":384,"size":8}]})";
+}  // namespace
+
+// GNU ld's method wrapper receives the implicit this pointer first.
+extern "C" std::optional<std::string>
+__wrap__ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE(
+    S3Client*, const S3ObjectLocation& object, std::size_t, Cancellation)
+{
+  EXPECT_EQ(object.key, "artifacts/content-1/containers/main/index.json");
+  return kRequestIndex;
+}
+
+// The restore that the engine prepares for a request reads with the connection
+// of that request, not with the settings that the engine started with.
+TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectionOfItsStore)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  const auto payload = root_.path() / "artifacts/content-1/containers/main/data";
+  fs::create_directories(payload);
+  std::ofstream(payload / "data") << "requested";
+  std::ofstream(payload / "manifest.yaml") << "manifest";
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
+  EXPECT_EQ(configured.at("region"), "us-east-1");
+  EXPECT_EQ(configured.at("access_key_id"), "request-key");
+  EXPECT_EQ(configured.at("secret_access_key"), "request-secret");
+  std::ifstream restored(root_.path() / "restored" / "data");
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "requested");
   EXPECT_EQ(starts, 1);
 }
 

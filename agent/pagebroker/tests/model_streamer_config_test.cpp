@@ -177,7 +177,11 @@ TEST_F(ModelStreamerConfigTest, WithoutAStartupStoreTheDefaultChainIgnoresAmbien
   setenv("AWS_PROFILE", "other", 1);
   setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
   setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/var/run/fake/web-identity-token", 1);
+  setenv("AWS_DEFAULT_REGION", "eu-central-1", 1);
   ConfigureEnvironment(Options{}, nullptr);
+  // The configured token exchange region stays for a request with no credentials.
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "eu-central-1");
+  EXPECT_STREQ(std::getenv("AWS_REGION"), "eu-central-1");
   for (const auto* name : {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_PROFILE"})
     EXPECT_EQ(std::getenv(name), nullptr) << name;
   EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
@@ -194,6 +198,7 @@ TEST_F(ModelStreamerConfigTest, StaticCredentialsStillIsolateTheAmbientEnvironme
   setenv("AWS_PROFILE", "other", 1);
   setenv("AWS_SHARED_CREDENTIALS_FILE", "/mounted/credentials", 1);
   setenv("AWS_ROLE_ARN", "arn:aws:iam::000000000000:role/fake-role", 1);
+  setenv("AWS_REGION", "eu-central-1", 1);
   S3Config storage;
   storage.transfer.connection.region = "us-west-2";
   storage.transfer.connection.access_key_id = "fake-key";
@@ -206,7 +211,12 @@ TEST_F(ModelStreamerConfigTest, StaticCredentialsStillIsolateTheAmbientEnvironme
   EXPECT_STREQ(std::getenv("AWS_CONFIG_FILE"), "/dev/null");
   EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
   EXPECT_STREQ(std::getenv("AWS_ROLE_ARN"), "arn:aws:iam::000000000000:role/fake-role");
-  // The token exchange region belongs to the default chain of the startup store only.
+  // The configured token exchange region stays. The region of the static store is not used for it.
+  EXPECT_STREQ(std::getenv("AWS_DEFAULT_REGION"), "eu-central-1");
+  EXPECT_STREQ(std::getenv("AWS_REGION"), "eu-central-1");
+  unsetenv("AWS_REGION");
+  unsetenv("AWS_DEFAULT_REGION");
+  ConfigureEnvironment(Options{}, &storage);
   EXPECT_EQ(std::getenv("AWS_DEFAULT_REGION"), nullptr);
 }
 

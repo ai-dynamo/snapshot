@@ -56,7 +56,8 @@ StorageOf(const StorageBackend& storage)
 
 ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer)
     : defaults_(config.transfer), model_streamer_(std::move(model_streamer)),
-      store_(std::make_shared<S3StorageBackend>(std::move(config))), cache_(defaults_),
+      operation_permits_(std::make_shared<S3OperationPermits>(defaults_.upload_limits.active_files)),
+      store_(std::make_shared<S3StorageBackend>(std::move(config), operation_permits_)),
       restore_resources_(std::make_shared<ModelStreamerRestoreResources>(model_streamer_))
 {
   ValidateModelStreamerEnvironment(store_->config().transfer);
@@ -68,7 +69,8 @@ ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_
 
 ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3TransferOptions defaults,
     model_streamer::settings::Options model_streamer)
-    : defaults_(std::move(defaults)), model_streamer_(std::move(model_streamer)), cache_(defaults_),
+    : defaults_(std::move(defaults)), model_streamer_(std::move(model_streamer)),
+      operation_permits_(std::make_shared<S3OperationPermits>(defaults_.upload_limits.active_files)),
       restore_resources_(std::make_shared<ModelStreamerRestoreResources>(model_streamer_))
 {
 }
@@ -77,7 +79,7 @@ std::shared_ptr<const S3StorageBackend>
 ModelStreamerTransferEngine::BackendFor(const std::string& store_id, const S3Storage* storage) const
 {
   if (storage)
-    return cache_.Backend(store_id, *storage);
+    return std::make_shared<S3StorageBackend>(RequestS3Config(defaults_, store_id, *storage), operation_permits_);
   if (!store_)
     throw std::invalid_argument("configured I/O engine not found");
   return store_;

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -141,6 +142,36 @@ class S3ResponseError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
+// Counts the S3 operations that run at one time. Clients that share one object
+// share its limit, so the limit holds for the process and not for each store.
+class S3OperationPermits {
+ public:
+  // limit is the number of operations that may hold a permit together.
+  explicit S3OperationPermits(unsigned limit);
+  S3OperationPermits(const S3OperationPermits&) = delete;
+  S3OperationPermits& operator=(const S3OperationPermits&) = delete;
+
+  // Holds one permit until it is destroyed.
+  class Permit {
+   public:
+    // Waits for a free permit. Throws when the caller is cancelled or its
+    // deadline passes first, and when the caller has no deadline.
+    Permit(S3OperationPermits& permits, const Cancellation& cancellation);
+    ~Permit();
+    Permit(const Permit&) = delete;
+    Permit& operator=(const Permit&) = delete;
+
+   private:
+    S3OperationPermits& permits_;
+  };
+
+ private:
+  const unsigned limit_;
+  std::mutex mutex_;
+  std::condition_variable_any changed_;
+  unsigned active_ = 0;
+};
+
 // Performs bounded rclone uploads and small metadata requests. Payload restores
 // remain with Model Streamer; Get is intended for bounded metadata objects.
 // Every call requires a caller deadline, including time spent waiting for admission.
@@ -151,7 +182,11 @@ class S3Client {
  public:
   // Static credentials are passed to rclone as given. Without them rclone runs
   // the default credential chain on the workload identity variables captured here.
-  explicit S3Client(S3Connection connection, S3Limits limits = {});
+  // Clients given the same permits share one operation limit, and with it one
+  // buffer budget: each admitted operation gets buffer_budget / active_files.
+  // Without permits the client counts only its own operations.
+  explicit S3Client(S3Connection connection, S3Limits limits = {},
+                    std::shared_ptr<S3OperationPermits> permits = nullptr);
   S3Client(const S3Client&) = delete;
   S3Client& operator=(const S3Client&) = delete;
 
@@ -177,8 +212,6 @@ class S3Client {
   const S3Limits limits_;
   std::vector<std::string> environment_;
   std::vector<std::string> arguments_;
-  std::mutex mutex_;
-  std::condition_variable_any changed_;
-  unsigned active_ = 0;
+  const std::shared_ptr<S3OperationPermits> permits_;
 };
 } // namespace snapshot::pagebroker

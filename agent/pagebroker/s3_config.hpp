@@ -50,8 +50,7 @@ struct S3Config {
 };
 
 // Builds the settings of the store that a request names. Limits and timeouts
-// come from defaults and the CA bundle from AWS_CA_BUNDLE, as for the startup
-// store; without it the system roots apply. The bundle of the request is not used.
+// come from defaults. The CA bundle comes from AWS_CA_BUNDLE, not from the request.
 S3Config RequestS3Config(const S3TransferOptions& defaults, const std::string& store_id,
     const v1::S3Storage& storage);
 

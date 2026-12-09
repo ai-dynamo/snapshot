@@ -1331,7 +1331,8 @@ class DaemonThreadGuard {
 };
 }  // namespace
 
-TEST(DaemonFrameTest, StartsWithAPvcStorageConfigAndNoS3Store)
+// A storage config always names the startup S3 store.
+TEST(DaemonFrameTest, RefusesToStartWithAStorageConfigThatIsNotAnS3Store)
 {
   test::TemporaryDirectory root;
   DaemonOptions options;
@@ -1340,7 +1341,19 @@ TEST(DaemonFrameTest, StartsWithAPvcStorageConfigAndNoS3Store)
   options.staging_directory = root.path() / "staging";
   options.storage_root = root.path() / "storage";
   options.storage_config = root.path() / "storage.yaml";
-  std::ofstream(options.storage_config) << "pvc:\n  namespace: \"snapshot\"\n  claimName: \"claim\"\n  basePath: \"/\"\n";
+  std::ofstream(options.storage_config) << "pvc:\n  claimName: \"claim\"\n";
+  EXPECT_NE(RunDaemon(options), ExitCode::SUCCESS);
+  EXPECT_FALSE(std::filesystem::exists(options.socket_path));
+}
+
+TEST(DaemonFrameTest, StartsWithNoStorageConfigAndNoS3Store)
+{
+  test::TemporaryDirectory root;
+  DaemonOptions options;
+  options.enable_gpu = false;
+  options.socket_path = root.path() / "pagebroker.sock";
+  options.staging_directory = root.path() / "staging";
+  options.storage_root = root.path() / "storage";
   ExitCode exit_code = ExitCode::FAILURE;
   std::thread daemon([&] { exit_code = RunDaemon(options); });
   DaemonThreadGuard guard(daemon);

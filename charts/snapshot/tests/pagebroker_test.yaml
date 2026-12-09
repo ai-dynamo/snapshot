@@ -86,7 +86,7 @@ tests:
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
 
-  - it: passes store identity when the artifact backend is explicitly enabled
+  - it: passes no storage config on a PVC install when the artifact backend is enabled
     template: templates/daemonset.yaml
     set:
       pageBroker.artifactAddressing: true
@@ -101,8 +101,6 @@ tests:
             - "16"
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
-            - --storage-config
-            - /etc/snapshot/storage.yaml
 
   - it: mounts the checkpoint PVC in both containers at the same path
     template: templates/daemonset.yaml
