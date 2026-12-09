@@ -155,10 +155,23 @@ Pod groups are alpha. See
 | `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
 | `podGroups.formationTimeout` | `30m`   | Time allowed to form the group after the operator first sees a recorded Pod on a node. A duration in whole seconds, from `1s` to `24h`. |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6772386fe12250201eb8e43a8c90c1b01c4679435d7563dd35421e56e80c53e4 -->
+
 With `rbac.create: true`, enabling pod groups grants the operator access to
 `PodGroupRestore` objects and permission to patch Pods across namespaces to
 claim restore targets. Grant users or workload controllers read access to
 `podgrouprestores` in the workload namespace if they need to observe attempts.
+
+Group checkpoint and restore also require a coordinator that serves group
+sessions. The chart does not deploy that coordinator. If you run a host with
+[Group Session Support](../../coordinator/groups/doc.go), grant its service
+account cluster-wide `get`, `list`, and `watch` on these `nvidia.com` resources:
+`podgroupsnapshots`, `podgrouprestores`, and `podgroupsnapshotcontents`. See
+[Group Resource Watches](../../coordinator/groups/setup.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Turn Pod Groups Off
 
