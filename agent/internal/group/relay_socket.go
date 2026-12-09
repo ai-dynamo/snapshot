@@ -146,15 +146,7 @@ var relayAnswerTimeout = 5 * time.Second
 func serveRelay(ctx context.Context, conn relayConn, m *Member) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	p := &relayProxy{
-		conn:     conn,
-		member:   m,
-		store:    m.session.CuInterpose(),
-		pending:  make(map[uint64]bool),
-		writer:   make(chan struct{}, 1),
-		requests: semaphore.NewWeighted(int64(len(m.session.Meta().Members) - 1 + relayRequestsBesideGets)),
-		bytes:    semaphore.NewWeighted(maxRelayBytes),
-	}
+	p := newRelayProxy(conn, m)
 	var readErr error
 	reading := make(chan struct{})
 	go func() {
@@ -214,6 +206,18 @@ type relayProxy struct {
 	// is written. A get's answer, at most the session's largest value, is bounded
 	// separately: the store holds a delivery slot until the socket write ends.
 	requests, bytes *semaphore.Weighted
+}
+
+func newRelayProxy(conn relayConn, m *Member) *relayProxy {
+	return &relayProxy{
+		conn:     conn,
+		member:   m,
+		store:    m.session.CuInterpose(),
+		pending:  make(map[uint64]bool),
+		writer:   make(chan struct{}, 1),
+		requests: semaphore.NewWeighted(int64(len(m.session.Meta().Members) - 1 + relayRequestsBesideGets)),
+		bytes:    semaphore.NewWeighted(maxRelayBytes),
+	}
 }
 
 // read starts every request the relay sends, each once the relay has room for

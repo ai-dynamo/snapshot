@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -505,43 +506,62 @@ func TestRelayCloseWithNoRoomForAnotherRequest(t *testing.T) {
 	}
 }
 
+// bufferedRelayInput supplies the request frames from memory. The peer receives
+// the answers on the Unix socket as usual.
+type bufferedRelayInput struct {
+	*net.UnixConn
+	input *bytes.Reader
+}
+
+func (c bufferedRelayInput) Read(buf []byte) (int, error) { return c.input.Read(buf) }
+
 func TestRelayWaitsForRoomInFlight(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		inserts int
-		value   []byte
-		want    int32
+		want    int
 	}{
-		// A get for the other member, and the requests besides.
-		{"by requests", 10, []byte("x"), 1 + relayRequestsBesideGets},
-		{"by bytes", 3, make([]byte, maxRelayBody-1024), 2},
+		// A get for the other member and four other requests.
+		{"by requests", 10, 5},
+		{"by bytes", 3, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			meta := session.Meta{
-				Deadline: time.Now().Add(time.Hour),
-				Members:  []session.Member{{ID: "member-0"}, {ID: "member-1", Rank: 1}},
-			}
-			store := &holdingStore{release: make(chan struct{})}
-			r := openRelay(t, &Member{session: holdingSession{metaSession{meta: meta}, store}, id: "member-0"})
-			var frames []byte
-			for id := range tc.inserts {
-				frames = append(frames, frame(t, map[string]any{"op": "insert", "id": id, "key": strconv.Itoa(id), "value": tc.value})...)
-			}
-			written := make(chan error, 1)
-			go func() {
-				_, err := r.conn.Write(frames)
-				written <- err
-			}()
+			agent, peer := relaySocketPair(t)
+			synctest.Test(t, func(t *testing.T) {
+				var frames []byte
+				var headerOffset int
+				for id := range tc.inserts {
+					if id == tc.want {
+						headerOffset = len(frames)
+					}
+					frames = append(frames, frame(t, map[string]any{
+						"op": "insert", "id": id, "key": strconv.Itoa(id), "value": []byte("x"),
+					})...)
+				}
+				input := bytes.NewReader(frames)
+				store := &holdingStore{release: make(chan struct{})}
+				meta := session.Meta{Members: []session.Member{{ID: "member-0"}, {ID: "member-1", Rank: 1}}}
+				member := &Member{session: holdingSession{metaSession{meta: meta}, store}, id: "member-0"}
+				p := newRelayProxy(bufferedRelayInput{agent, input}, member)
+				if tc.name == "by bytes" {
+					// Leave room for exactly the first two bodies, excluding their headers.
+					bodyBytes := headerOffset - 4*tc.want
+					require.True(t, p.bytes.TryAcquire(2*maxRelayBody-int64(bodyBytes)))
+				}
+				done := make(chan error, 1)
+				go func() { done <- p.read(t.Context()) }()
+				synctest.Wait()
 
-			require.Eventually(t, func() bool { return store.started.Load() == tc.want }, 10*time.Second, time.Millisecond)
-			time.Sleep(50 * time.Millisecond)
-			assert.Equal(t, tc.want, store.started.Load(), "the agent reads no request past the relay's room")
-
-			close(store.release)
-			for range tc.inserts {
-				assert.Equal(t, true, read(t, r.conn)["ok"])
-			}
-			require.NoError(t, <-written)
+				assert.EqualValues(t, tc.want, store.started.Load())
+				assert.Equal(t, headerOffset+4, len(frames)-input.Len(),
+					"the next header was read, and its body is still in the input")
+				close(store.release)
+				for range tc.inserts {
+					require.Equal(t, true, read(t, peer)["ok"])
+				}
+				require.ErrorIs(t, <-done, io.EOF)
+				p.running.Wait()
+			})
 		})
 	}
 }
