@@ -70,6 +70,32 @@ other options.
 See [PageBroker Staging](../operate/configure-storage.md#pagebroker-staging) for how to
 size it.
 
+## Built-in Coordinator TLS
+
+The operator issues the coordinator's TLS certificate only when it runs with
+all five coordinator TLS flags: `--coordinator-tls-namespace`,
+`--coordinator-ca-secret`, `--coordinator-tls-secret`, `--coordinator-ca-bundle`
+and `--coordinator-server-name`.
+
+The issuer identifies its resources with both
+`app.kubernetes.io/managed-by: snapshot-operator` and
+`app.kubernetes.io/component: coordinator-tls`. It requires type `Opaque` for
+the CA Secret and `kubernetes.io/tls` for the serving Secret. If these labels
+or the Secret type differ, the issuer leaves the existing resource unchanged
+and logs a name collision. Set the flag shown in the error to an unused name,
+or ask the resource owner to free the configured name.
+
+The built-in issuer generates ECDSA P-256 keys. It creates a CA that is valid
+for 10 years and replaces it only when it is missing, invalid, or expired.
+A serving certificate has a one-year lifetime. Its chain works only while
+the CA is valid. The issuer renews the serving certificate 90 days before
+its expiry and signs it with the current CA.
+
+The trust bundle holds only the current CA. When the CA changes, each kubelet
+refreshes the mounted serving certificate and trust bundle on its own schedule.
+Reconnects can fail until both mounts refresh. Wait for both mounts to show
+the new certificates, then retry any group attempts that failed.
+
 ## Install on OpenShift
 
 OpenShift needs two settings that a standard install does not, for its
@@ -234,4 +260,19 @@ stored snapshots, delete the claim yourself:
 
 ```bash
 kubectl delete pvc <pvc-name> --namespace snapshot
+```
+
+The operator creates three resources when it issues the coordinator's TLS
+certificate: the CA Secret, the serving Secret, and the trust bundle ConfigMap.
+Uninstalling Snapshot, turning `podGroups.enabled` off, or switching to your own
+certificates leaves these resources, including the CA's private key.
+
+Once the operator is uninstalled, or runs without its coordinator TLS flags,
+delete the three resources by name. Use the namespace from
+`--coordinator-tls-namespace` and the names from `--coordinator-ca-secret`,
+`--coordinator-tls-secret`, and `--coordinator-ca-bundle`:
+
+```bash
+kubectl delete --namespace <tls-namespace> \
+  secret/<ca-secret-name> secret/<serving-secret-name> configmap/<trust-bundle-name>
 ```
