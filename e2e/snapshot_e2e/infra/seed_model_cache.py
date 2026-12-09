@@ -30,6 +30,8 @@ from typing import Any
 
 from snapshot_e2e import k8s
 from snapshot_e2e import lifecycle
+from snapshot_e2e.framework_workloads import MANIFESTS_DIR
+from snapshot_e2e.framework_workloads import load_manifest
 from snapshot_e2e.framework_workloads import shared_model_cache_volume
 from snapshot_e2e.frameworks import MODEL_CACHE_MOUNT
 from snapshot_e2e.frameworks import SharedModelCache
@@ -39,7 +41,6 @@ from snapshot_e2e.infra.models.triton_densenet_onnx import triton_densenet_onnx
 from snapshot_e2e.infra.setup import create_host_namespace
 
 POD = "seed"
-IMAGE = "busybox:1.37.0@sha256:9db7b59979c38555a39def84a31fb98b5296952f9e3afd4f6f11f05b07adfab0"
 # Records the URL each downloaded file came from, so a changed URL is copied again.
 SOURCES_FILE = ".seed-sources.json"
 
@@ -54,29 +55,11 @@ def resources(config: k8s.E2EConfig, cache: SharedModelCache) -> list[dict[str, 
     volume["metadata"]["name"] = name
     volume["spec"]["claimRef"] = {"namespace": name, "name": cache.pvc_name}
     claim["spec"]["volumeName"] = name
-    pod = {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {"name": POD, "namespace": name},
-        "spec": {
-            "restartPolicy": "Never",
-            "activeDeadlineSeconds": 1800,
-            # The e2e Pods mount the cache from GPU nodes, and the chart already pulls IMAGE there.
-            "nodeSelector": {"nvidia.com/gpu.present": "true"},
-            "tolerations": [
-                {"key": key, "operator": "Exists", "effect": "NoSchedule"}
-                for key in ("nvidia.com/gpu", "dedicated", "CriticalAddonsOnly")
-            ],
-            "containers": [{
-                "name": "main",
-                "image": IMAGE,
-                "command": ["sleep", "1800"],
-                "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}},
-                "volumeMounts": [{"name": "cache", "mountPath": MODEL_CACHE_MOUNT}],
-            }],
-            "volumes": [{"name": "cache", "persistentVolumeClaim": {"claimName": cache.pvc_name}}],
-        },
-    }
+    pod = load_manifest(MANIFESTS_DIR / "seed-model-cache-pod.yaml")
+    pod["metadata"]["name"] = POD
+    pod["metadata"]["namespace"] = name
+    pod["spec"]["containers"][0]["volumeMounts"][0]["mountPath"] = MODEL_CACHE_MOUNT
+    pod["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"] = cache.pvc_name
     return [volume, claim, pod]
 
 
