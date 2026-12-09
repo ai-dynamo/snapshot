@@ -182,29 +182,14 @@ source replica itself. Continue with
      --timeout=30m
    ```
 
-3. List the generated pod. Use its name in the `PodSnapshot` that you create in
-   [Checkpoint a Pod](../checkpoint.md):
+3. List the generated pod. Use its name in the recipe's `PodSnapshot`,
+   [`capture/qwen3-0.6b-podsnapshot.yaml`](../sglang/capture/qwen3-0.6b-podsnapshot.yaml),
+   when you checkpoint in [Checkpoint a Pod](../checkpoint.md):
 
    ```bash
    kubectl get pods \
      --namespace "$WORKLOAD_NAMESPACE" \
      --selector app=sglang-qwen3-0-6b-source
-   ```
-
-4. In that `PodSnapshot`, add the `postRestore` hook of the `main` container,
-   so that Snapshot tells the restored server to resume. The SGLang
-   `SnapshotJob` manifests already have it:
-
-   ```yaml
-   spec:
-     containers:
-       - name: main
-         lifecycle:
-           postRestore:
-             httpPost:
-               path: /resume
-               port: 8001
-             timeoutSeconds: 30
    ```
 
 ## Next Steps
