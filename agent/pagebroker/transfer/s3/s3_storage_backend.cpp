@@ -11,7 +11,6 @@
 
 #include "transfer/filesystem/filesystem_storage.hpp"
 #include "transfer/engine/transfer_engine.hpp"
-#include "transfer/artifact_identity.hpp"
 #include <string_view>
 
 namespace snapshot::pagebroker {
@@ -33,7 +32,7 @@ ValidateArtifactHandle(std::string_view handle)
   const auto separator = handle.find(kContainersComponent);
   if (separator == handle.npos)
     throw std::invalid_argument("invalid S3 artifact handle");
-  ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
+  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
 }
 
 }  // namespace
@@ -83,7 +82,7 @@ S3StorageBackend::ResolveTarget(const ArtifactTarget& target) const
     throw std::invalid_argument("artifact target requires a store ID");
   if (target.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "target belongs to another store");
-  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
+  filesystem_storage::ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
   const auto handle = std::string(kArtifactsPrefix) + identity.artifact_uid() + kContainersComponent + identity.container_name();
   PublishedArtifact artifact;
   artifact.set_store_id(config_.store_id);

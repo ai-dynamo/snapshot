@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
@@ -15,13 +16,17 @@
 #include <utility>
 #include <vector>
 
-#include "transfer/artifact_identity.hpp"
+#include <nlohmann/json.hpp>
+
 #include "transfer/engine/transfer_engine.hpp"
 #include "gpu/storage_manifest.hpp"
 
 namespace snapshot::pagebroker::filesystem_storage {
 namespace fs = std::filesystem;
 namespace {
+constexpr std::size_t kMaxArtifactUidBytes = 256;
+constexpr std::size_t kMaxContainerNameBytes = 63;
+
 // Layout of a publication below the directory of its store:
 // artifacts/<artifact UID>/containers/<container name>.
 constexpr char kArtifactsDirectory[] = "artifacts";
@@ -131,6 +136,40 @@ ReplaceDirectory(const Path& from, const Path& to)
 }
 }  // namespace
 
+void
+ValidateArtifactIdentity(std::string_view uid, std::string_view container)
+{
+  if (uid.empty() || uid.size() > kMaxArtifactUidBytes || uid == "." || uid == ".." ||
+      uid.find_first_of("/\\") != uid.npos)
+    throw std::invalid_argument("invalid artifact UID");
+  try {
+    (void)nlohmann::json(std::string(uid)).dump(); // Validate UTF-8 before decoding below.
+  }
+  catch (const nlohmann::json::type_error&) {
+    throw std::invalid_argument("invalid artifact UID");
+  }
+  // Match the Go identity contract's Unicode whitespace and control exclusions.
+  for (std::size_t i = 0; i < uid.size();) {
+    auto code = static_cast<unsigned char>(uid[i++]);
+    unsigned point = code;
+    if (code >= 0xc0) {
+      const unsigned continuation = code < 0xe0 ? 1 : code < 0xf0 ? 2 : 3;
+      point = code & (0x7f >> (continuation + 1));
+      for (unsigned n = 0; n < continuation; ++n)
+        point = (point << 6) | (static_cast<unsigned char>(uid[i++]) & 0x3f);
+    }
+    if (point <= 0x20 || (point >= 0x7f && point <= 0xa0) || point == 0x1680 ||
+        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
+        point == 0x202f || point == 0x205f || point == 0x3000)
+      throw std::invalid_argument("invalid artifact UID");
+  }
+  auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+  if (container.empty() || container.size() > kMaxContainerNameBytes ||
+      !alnum(container.front()) || !alnum(container.back()) ||
+      !std::all_of(container.begin(), container.end(), [&](char c) { return alnum(c) || c == '-'; }))
+    throw std::invalid_argument("invalid artifact container name");
+}
+
 bool
 IsWithinRoot(const StorageBackend& storage, const Path& root)
 {
@@ -191,10 +230,12 @@ RequirePublished(const StorageBackend& directory, const Path& storage_root)
   const Path path = StoragePath(directory, storage_root, "publication");
   std::error_code error;
   const auto status = fs::status(path / kManifestName, error);
-  if (error && status.type() != fs::file_type::not_found)
+  if (status.type() == fs::file_type::not_found)
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication not found");
+  if (error)
     throw TransferError(Failure::STORAGE_ERROR, ("cannot read the manifest of the publication: " + error.message()).c_str());
   if (!fs::is_regular_file(status))
-    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication not found");
+    throw TransferError(Failure::STORAGE_ERROR, "the manifest of the publication is not a regular file");
 }
 
 Path

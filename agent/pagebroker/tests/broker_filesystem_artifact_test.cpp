@@ -166,6 +166,13 @@ TEST_F(BrokerFilesystemArtifactTest, AManifestThatCannotBeReadIsAStorageErrorAnd
   auto restore = RequestFor("load");
   *restore.mutable_staged_restore()->mutable_artifact() = Artifact();
   EXPECT_EQ(broker.HandleRequest(restore).failure().code(), Failure::STORAGE_ERROR);
+
+  // A manifest that is a directory exists, so it is not absence either.
+  fs::remove(Store() / kHandle / "manifest.yaml");
+  fs::create_directory(Store() / kHandle / "manifest.yaml");
+  auto second_metadata = RequestFor("lookup-directory");
+  *second_metadata.mutable_get_artifact_metadata()->mutable_target() = Target();
+  EXPECT_EQ(broker.HandleRequest(second_metadata).failure().code(), Failure::STORAGE_ERROR);
 }
 
 TEST_F(BrokerFilesystemArtifactTest, RefusesAPublicationOutsideTheStorageRootBeforeLookingForIt)

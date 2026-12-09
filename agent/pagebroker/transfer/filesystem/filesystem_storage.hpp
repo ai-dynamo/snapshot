@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <string_view>
 
 #include "pagebroker_types.hpp"
 #include "transfer/checkpoint_inventory.hpp"
@@ -20,6 +21,11 @@ Path SourcePath(const StorageBackend& source, const Path& storage_root);
 // Reports whether a filesystem location is lexically beneath root. An empty root
 // contains nothing. Does not touch the filesystem; SourcePath still validates the path.
 bool IsWithinRoot(const StorageBackend& storage, const Path& root);
+
+// Checks the identity of an artifact, for every kind of store. The UID is one
+// path component of valid UTF-8 with no whitespace or control characters. The
+// container name is a DNS label. Throws std::invalid_argument.
+void ValidateArtifactIdentity(std::string_view uid, std::string_view container);
 
 // Resolves a logical target into the descriptor of its publication. The handle
 // is the path of the publication below the directory of the store.
