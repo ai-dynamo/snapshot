@@ -55,6 +55,7 @@ values they use.
    | `<framework>/app.py` | The program that prepares the framework for checkpoint and resumes it after restore. SGLang and Triton have none. |
    | `<framework>/capture/<model>.yaml` | The source Deployment, for a `PodSnapshot`. |
    | `<framework>/capture/<model>-snapshotjob.yaml` | The `SnapshotJob`. |
+   | `<framework>/capture/<model>-podsnapshot.yaml` | The `PodSnapshot`, for a recipe that needs a `postRestore` hook. Only SGLang has one. |
    | `<framework>/restore/1-gpu.yaml`, `8-gpu.yaml` | The restore Deployments, by GPU count. |
 
 3. **Pick the namespace** where the workload runs, creating it if it does not
