@@ -147,8 +147,10 @@ func TestRun(t *testing.T) {
 			require.Equal(t, http.StatusOK, probe(health, "/healthz"), "liveness")
 			return probe(health, "/readyz") == http.StatusOK
 		})
+		isReadyLog := func(l string) bool { return strings.Contains(l, "Coordinator ready") }
+		poll(t, "readiness log", func() bool { return slices.ContainsFunc(logs.all(), isReadyLog) })
 		lines := logs.all()
-		ready := slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, "Coordinator ready") })
+		ready := slices.IndexFunc(lines, isReadyLog)
 		opened := slices.IndexFunc(lines, func(l string) bool {
 			return strings.Contains(l, "Session opened") && strings.Contains(l, string(served.UID))
 		})
