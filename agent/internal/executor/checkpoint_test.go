@@ -745,18 +745,25 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 	assert.Equal(t, []string{"prepare"}, phases, "a dump the broker never heard about must not be released")
 }
 
-// The start is recorded before the first step that changes the workload, and a
-// record that cannot be written stops the capture there, with no source to
-// recover.
+// The start is recorded before the first step that changes the workload. A
+// record that cannot be written, or a source that changed while it was
+// written, stops the capture there, with no source to recover.
 func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
 	recordFailed := errors.New("apiserver unavailable")
+	dumpFailed := errors.New("dump failed")
 	for _, tc := range []struct {
-		name      string
-		recordErr error
-		want      []string
+		name         string
+		recordErr    error
+		changeSource bool
+		want         []string
+		wantErr      error
+		wantStep     Step
 	}{
-		{name: "the record lands", want: []string{"record", "capture"}},
-		{name: "the record cannot be written", recordErr: recordFailed, want: []string{"record"}},
+		{name: "the record lands", want: []string{"record", "capture"}, wantErr: dumpFailed},
+		{name: "the record cannot be written", recordErr: recordFailed, want: []string{"record"},
+			wantErr: recordFailed, wantStep: StepRecordStart},
+		{name: "the source changes while the record is written", changeSource: true, want: []string{"record"},
+			wantErr: ErrPinnedContainerChanged, wantStep: StepInspectSource},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workingDirectory := t.TempDir()
@@ -767,13 +774,16 @@ func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
 			}
 
+			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
 			var order []string
-			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main",
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", ContainerID: "source",
 				RecordStarted: func(context.Context) error {
 					order = append(order, "record")
+					if tc.changeSource {
+						rt.pid = 2
+					}
 					return tc.recordErr
 				}}
-			dumpFailed := errors.New("dump failed")
 			originalCapture := captureCheckpointFunc
 			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
@@ -784,23 +794,22 @@ func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
 				return nil, dumpFailed
 			}
 
-			_, err := checkpoint(context.Background(), nil, logr.Discard(), req, cfg,
+			_, err := checkpoint(context.Background(), rt, logr.Discard(), req, cfg,
 				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
-					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
+					return &types.CheckpointContainerSnapshot{PID: 1, RootFS: workingDirectory}, 0, nil
 				})
 
 			assert.Equal(t, tc.want, order)
 			// The staging is prepared before the record, so a failed record
 			// must release it too.
 			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+			require.ErrorIs(t, err, tc.wantErr)
 			_, suspended := SuspendedSourceOf(err)
-			if tc.recordErr == nil {
-				require.ErrorIs(t, err, dumpFailed)
+			if tc.wantErr == dumpFailed {
 				assert.True(t, suspended)
 				return
 			}
-			require.ErrorIs(t, err, recordFailed)
-			assert.Equal(t, StepRecordStart, StepOf(err))
+			assert.Equal(t, tc.wantStep, StepOf(err))
 			assert.False(t, suspended, "a capture that never started left no source to recover")
 		})
 	}

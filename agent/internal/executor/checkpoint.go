@@ -299,18 +299,19 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	if err != nil {
 		return nil, failStep(StepConfigureCheckpoint, err)
 	}
+	// checkProcesses checks that the source is still the one inspected above,
+	// after a step that waited on something else.
+	checkProcesses := func() error {
+		if err := checkPinnedContainer(ctx, rt, req.ContainerID, state.PID); err != nil {
+			return err
+		}
+		return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
+	}
 	var admitDuration time.Duration
-	var checkProcesses func() error
 	if req.Group != nil {
 		// Every step above only read the source or wrote to the capture's own
 		// staging, so a refusal leaves the source as Snapshot found it.
 		admitStart := time.Now()
-		checkProcesses = func() error {
-			if err := checkPinnedContainer(ctx, rt, req.ContainerID, state.PID); err != nil {
-				return err
-			}
-			return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
-		}
 		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, checkProcesses); err != nil {
 			return nil, failStep(StepAdmitGroup, err)
 		}
@@ -326,14 +327,14 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		if err := req.RecordStarted(ctx); err != nil {
 			return nil, failStep(StepRecordStart, err)
 		}
-	}
-
-	var beforeGroupDump func() error
-	if req.Group != nil {
 		// The source can change while the status write is in flight.
 		if err := checkProcesses(); err != nil {
 			return nil, failStep(StepInspectSource, err)
 		}
+	}
+
+	var beforeGroupDump func() error
+	if req.Group != nil {
 		// The dump writes the manifest again, now with the group's section.
 		data.PodGroup = groupManifest(req.Group)
 

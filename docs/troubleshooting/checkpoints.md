@@ -177,6 +177,8 @@ discovers its CUDA processes and GPUs.
 **Likely causes:**
 
 - The container exited before the agent reached it
+- The container exited or was replaced after the agent inspected it, for
+  example while the agent recorded that the checkpoint started
 - The runtime uses a snapshotter without an overlay upper directory
 - CUDA processes sit in nested PID namespaces
 - GPU discovery failed inside the container
