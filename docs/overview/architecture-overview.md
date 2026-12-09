@@ -20,15 +20,22 @@ Snapshot installs as one Helm release: a control-plane Deployment and a
 privileged DaemonSet on GPU nodes. Nothing runs in the workload's own pod except
 the restore proxy, which Snapshot injects.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8c4c1c195b267adcda07288b2f6c220d4964256478ba1db776bfee319ba64156 -->
+
 | Component | Runs as | Responsibility |
 |---|---|---|
 | **Operator** (`manager`) | Deployment, one per cluster | Reconciles the CRDs. Turns a `PodSnapshot` into a node-addressed work order, mirrors results back, cascades deletes, and runs the in-process maintenance queue that removes artifacts from storage. |
 | **CRD installer** | Init container of the operator | Applies the bundled CRDs on every rollout (`crdUpgrade.enabled`). |
 | **Node agent** | DaemonSet, privileged, GPU nodes | The node-local control loop. Watches this node's work orders and restore pods, and executes CRIU and CUDA checkpoint/restore against containers on the node. |
 | **PageBroker** | Container in the agent pod, privileged | Owns the movement of snapshot data between the node and the snapshot store, including the GPU engine that reads and writes GPU payloads. |
+| **[Snapshot Coordinator](../design/snapshot-coordinator/README.md)** | Separate Pod when deployed | Hosts sessions for group checkpoints and restores. |
 | **Restore proxy** | PID 1 of each restore destination container | Injected by the agent's NRI plugin at container creation. Waits for the restore, then follows the restored process and exits with its status. |
 | **`nsrestore`** | Short-lived helper, exec'd by the agent | Performs the restore from *inside* the destination container's namespaces. |
 | **`snapshotctl`** | CLI | Lower-level checkpoint and restore from a pod manifest, without the CRDs. See [CLI](../reference/cli.md). |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```mermaid
 flowchart LR

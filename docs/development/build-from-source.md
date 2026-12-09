@@ -36,10 +36,20 @@ make docker-build-agent docker-build-pagebroker docker-build-operator \
   VERSION=<tag>
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:de7bce10de208f489bd5ce9a5e360e60e7ff4a622706116fd26d15114010f3a9 -->
+
 This produces `<registry>/agent:<tag>`, `<registry>/pagebroker:<tag>`, and
 `<registry>/operator:<tag>`. The agent and PageBroker images must be built from
 the same checkout: they speak an internal protocol and the chart pulls both at
 `image.agent.tag`.
+
+The agent image build also builds `snapshot-coordinator`. If you invoke Docker
+Buildx directly, supply the `coordinator` named build context shown in the
+[root Makefile](../../Makefile).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## 3. Push the Images
 
@@ -71,11 +81,18 @@ See [Installation](../get-started/installation.md) for storage and uninstall opt
 
 Common `make` targets from the repo root:
 
-- `make build` - Compile the agent, the operator, and the coordinator module
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8c0cee2466a5126bf15661b865d38e02eacd09d8b6a9ccc82a3e36058a36bb0f -->
+
+- `make build` - Build the agent, operator, and coordinator binaries
+- `make -C coordinator build` - Build [Snapshot Coordinator](../design/snapshot-coordinator/README.md) at `coordinator/bin/snapshot-coordinator` and compile the coordinator packages
 - `make test` - Run unit tests across every Go module
 - `make lint` - Run linters
 - `make helm-lint` - Lint the Helm chart
 - `make check` - The full pre-merge gate (generate, license headers, fmt, tidy, lint, and more)
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The PageBroker image build runs its native unit tests without a local S3 service,
 Python test harness, GPU, or cluster.
