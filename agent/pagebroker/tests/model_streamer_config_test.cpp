@@ -62,6 +62,15 @@ TEST_F(ModelStreamerConfigTest, OmissionUsesLibraryAndPageBrokerDefaults)
   EXPECT_FALSE(env.contains("RUNAI_STREAMER_FS_QUEUE_DEPTH"));
 }
 
+TEST_F(ModelStreamerConfigTest, AFileWithOnlyLimitsSetsTheReaderDefaults)
+{
+  const auto limits = ParseS3Config(R"({"limits":{"uploadPartBytes":8388608,"requestSeconds":30}})");
+  const auto env = ResolveOptions({}, &limits).NativeEnvironment();
+  EXPECT_EQ(env.at("RUNAI_STREAMER_S3_MAX_RETRIES"), "3");
+  EXPECT_EQ(env.at("RUNAI_STREAMER_S3_REQUEST_TIMEOUT_MS"), "30000");
+  EXPECT_EQ(env.at("RUNAI_STREAMER_CHUNK_BYTESIZE"), "8388608");
+}
+
 TEST_F(ModelStreamerConfigTest, UploadTuningDoesNotChangeReaderMemoryOrConnections)
 {
   S3Config storage;

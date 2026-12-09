@@ -85,8 +85,10 @@ tests:
             - "16"
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
 
-  - it: passes no storage config on a PVC install when the artifact backend is enabled
+  - it: passes only the limits file as the storage config on a PVC install when the artifact backend is enabled
     template: templates/daemonset.yaml
     set:
       pageBroker.artifactAddressing: true
@@ -101,6 +103,8 @@ tests:
             - "16"
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
 
   - it: mounts the checkpoint PVC in both containers at the same path
     template: templates/daemonset.yaml
@@ -266,6 +270,8 @@ tests:
             - "16"
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
 
 
   - it: applies the configured pinned-memory budget to the owning process

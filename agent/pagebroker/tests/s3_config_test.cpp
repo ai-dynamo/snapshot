@@ -191,6 +191,22 @@ TEST(S3ConfigTest, OptionalLimitsPreserveDefaults)
   }
 }
 
+TEST(S3ConfigTest, AFileWithOnlyLimitsDefinesNoStore)
+{
+  const auto config = ParseS3Config(R"({"limits":{"stagingBytes":4096,"activeTransactions":3,"uploadActiveFiles":1,"uploadRequestRetries":7}})");
+  EXPECT_TRUE(config.store_id.empty());
+  EXPECT_TRUE(config.bucket.empty());
+  EXPECT_EQ(config.staging_bytes, 4096u);
+  EXPECT_EQ(config.active_transactions, 3u);
+  EXPECT_EQ(config.transfer.upload_limits.active_files, 1u);
+  EXPECT_EQ(config.transfer.upload_limits.request_retries, 7u);
+  EXPECT_TRUE(ParseS3Config("{}").store_id.empty());
+  // One store field makes the file a store, which then needs all its fields.
+  EXPECT_THROW(ParseS3Config(R"({"limits":{},"bucket":"checkpoint-bucket"})"), std::invalid_argument);
+  EXPECT_THROW(ParseS3Config(R"({"limits":{},"allowHttp":true})"), std::invalid_argument);
+  EXPECT_THROW(ParseS3Config(R"({"limits":{"unknown":1}})"), std::invalid_argument);
+}
+
 TEST(S3ConfigTest, ReportsFieldsWithoutSuppliedValues)
 {
   auto expect_error = [](const std::string& text, const char* field) {
@@ -375,6 +391,33 @@ TEST(RequestS3ConfigTest, ParsesTheCredentialsOfTheRequest)
   EXPECT_TRUE(connection.use_virtual_addressing);
   storage.set_credentials("[default]\naws_access_key_id=fake-key\n");
   EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+}
+
+TEST(RequestS3ConfigTest, WebIdentityWithoutARegionOnPageBrokerRefusesAStoreWithNoCredentials)
+{
+  const char* names[] = {"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_REGION", "AWS_DEFAULT_REGION"};
+  std::vector<std::optional<std::string>> saved;
+  for (const auto* name : names) {
+    const auto* value = std::getenv(name);
+    saved.push_back(value ? std::optional<std::string>(value) : std::nullopt);
+    unsetenv(name);
+  }
+  auto storage = RequestStorage();
+  EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+  setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/test-only/token", 1);
+  // The store has a region, but the native reader cannot use it for the token exchange.
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  for (const auto* region : {"AWS_REGION", "AWS_DEFAULT_REGION"}) {
+    setenv(region, "eu-west-1", 1);
+    EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+    unsetenv(region);
+  }
+  storage.set_credentials("[default]\naws_access_key_id=fake-key\naws_secret_access_key=fake-secret\n");
+  EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+  for (std::size_t i = 0; i < saved.size(); ++i) {
+    if (saved[i]) setenv(names[i], saved[i]->c_str(), 1);
+    else unsetenv(names[i]);
+  }
 }
 
 TEST(RequestS3ConfigTest, RefusesAnIncompleteOrUnsafeStore)

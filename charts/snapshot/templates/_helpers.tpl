@@ -333,6 +333,14 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 
 {{/* Fails the render on S3 settings PageBroker would refuse at startup. */}}
 {{- define "snapshot.validateS3Settings" -}}
+{{- /* The limits reach PageBroker with every storage.type. */ -}}
+{{- $allowed := list "transactionSeconds" "stagingBytes" "activeTransactions" "uploadPartBytes" "uploadBufferBytes" "uploadActiveFiles" "requestSeconds" "uploadRequestRetries" "uploadConnectSeconds" -}}
+{{- $limits := ((.Values.pageBroker.s3 | default dict).limits | default dict) -}}
+{{- range $key, $_ := $limits -}}
+{{- if not (has $key $allowed) -}}
+{{- fail (printf "pageBroker.s3.limits.%s is not a PageBroker S3 limit" $key) -}}
+{{- end -}}
+{{- end -}}
 {{- if eq .Values.storage.type "s3" -}}
 {{- $s3 := .Values.storage.s3 -}}
 {{- if $s3.credentialEndpoint.url -}}
@@ -355,13 +363,6 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- end -}}
 {{- if and (not $s3.allowHttp) (hasPrefix "http://" ($s3.endpoint | default "" | lower)) -}}
 {{- fail "storage.s3.endpoint is plain http; set storage.s3.allowHttp=true to accept it" -}}
-{{- end -}}
-{{- $allowed := list "transactionSeconds" "stagingBytes" "activeTransactions" "uploadPartBytes" "uploadBufferBytes" "uploadActiveFiles" "requestSeconds" "uploadRequestRetries" "uploadConnectSeconds" -}}
-{{- $limits := ((.Values.pageBroker.s3 | default dict).limits | default dict) -}}
-{{- range $key, $_ := $limits -}}
-{{- if not (has $key $allowed) -}}
-{{- fail (printf "pageBroker.s3.limits.%s is not a PageBroker S3 limit" $key) -}}
-{{- end -}}
 {{- end -}}
 {{- $activeTransactions := int64 8 -}}
 {{- if hasKey $limits "activeTransactions" -}}

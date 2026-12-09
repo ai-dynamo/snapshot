@@ -774,16 +774,19 @@ RunDaemon(const DaemonOptions& options)
   // worker threads. Cached native settings cannot be changed per operation.
   using namespace snapshot::pagebroker;
   std::optional<S3Config> config;
+  // A storage file with only limits defines no startup store.
+  bool startup_store = false;
   model_streamer::settings::Options model_streamer;
   try {
     if (!options.storage_config.empty()) {
       config = ReadS3Config(options.storage_config);
-      if (config->active_transactions >= options.max_concurrent_requests)
+      startup_store = !config->store_id.empty();
+      if (startup_store && config->active_transactions >= options.max_concurrent_requests)
         throw std::invalid_argument("S3 transaction admission must leave a connection available for Abort");
     }
     if (!options.model_streamer_config.empty())
       model_streamer = model_streamer::settings::ReadConfig(options.model_streamer_config);
-    if (config)
+    if (startup_store)
       config->transfer.connection = LoadS3Credentials(std::move(config->transfer.connection));
     model_streamer = model_streamer::settings::ResolveOptions(std::move(model_streamer), config ? &*config : nullptr);
   }
@@ -792,8 +795,8 @@ RunDaemon(const DaemonOptions& options)
     std::cerr << error.what() << '\n';
     return ExitCode::INVALID_ARGUMENTS;
   }
-  model_streamer::settings::ConfigureEnvironment(model_streamer, config ? &*config : nullptr);
-  if (config) {
+  model_streamer::settings::ConfigureEnvironment(model_streamer, startup_store ? &*config : nullptr);
+  if (startup_store) {
     std::cerr << "S3 credentials: "
               << (config->transfer.connection.UsesDefaultCredentialChain() ? "default credential chain"
                                                                            : "credentials file")
@@ -828,11 +831,11 @@ RunDaemon(const DaemonOptions& options)
   if (chmod(options.socket_path.c_str(), S_IRUSR | S_IWUSR)) {
     return Fail("protect control socket", {errno, std::generic_category()});
   }
-  // Without a startup store, requests that name an S3 store share the default admission limit,
+  // Without a startup store, requests that name an S3 store share the configured admission limit,
   // and one connection stays free for Abort. With a single connection the limit is zero.
-  const unsigned request_store_transactions = config
+  const unsigned request_store_transactions = startup_store
       ? 0u
-      : static_cast<unsigned>(std::min<size_t>(kDefaultS3ActiveTransactions,
+      : static_cast<unsigned>(std::min<size_t>(config ? config->active_transactions : kDefaultS3ActiveTransactions,
             options.max_concurrent_requests > 1 ? options.max_concurrent_requests - 1 : 0));
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),

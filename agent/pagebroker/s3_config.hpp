@@ -32,7 +32,8 @@ void ValidateModelStreamerEnvironment(const S3TransferOptions& options);
 inline constexpr std::uint64_t kDefaultS3StagingBytes = 1ULL << 40;
 inline constexpr unsigned kDefaultS3ActiveTransactions = 8;
 
-// Resolved startup settings for one store. Static credentials are supplied
+// Resolved startup settings for one store. An empty store ID means that the
+// file defines no store and holds only limits. Static credentials are supplied
 // externally through AWS_SHARED_CREDENTIALS_FILE and snapshotted once by the
 // daemon; without that variable the default credential chain is used.
 struct S3Config {
@@ -59,6 +60,7 @@ inline constexpr char kPathAddressing[] = "path";
 inline constexpr char kVirtualAddressing[] = "virtual";
 
 // Parses bounded startup JSON and validates fields, locations and limits.
+// A file with only limits gives a configuration with no store.
 // Credential fields are rejected; external credential resolution is separate.
 S3Config ParseS3Config(std::string_view text);
 // Reads at most the configuration size limit plus one byte, then parses it so

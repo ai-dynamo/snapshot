@@ -886,6 +886,27 @@ TEST_F(BrokerTransferTest, S3RequestsWithoutAStartupStoreShareOneAdmissionLimit)
   EXPECT_EQ(prepare("second", "content-2").failure().code(), Failure::INSUFFICIENT_STORAGE);
 }
 
+TEST_F(BrokerTransferTest, S3RequestsWithoutAStartupStoreUseTheConfiguredLimits)
+{
+  // A configuration with no store ID holds only limits. One staged byte admits one checkpoint.
+  S3Config limits;
+  limits.staging_bytes = 1;
+  Broker broker(staging_, storage_, nullptr, limits, kDefaultTransactionLifetime, {}, {}, {}, 8);
+  UseEngine(broker, std::make_unique<RecordingS3Engine>());
+  auto prepare = [&](const std::string& transaction, const std::string& uid) {
+    auto request = RequestFor(transaction);
+    auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+    target->set_store_id("store-1");
+    target->mutable_artifact()->set_artifact_uid(uid);
+    target->mutable_artifact()->set_container_name("main");
+    *target->mutable_storage()->mutable_s3() = SecretStorage();
+    return broker.HandleRequest(request);
+  };
+
+  ASSERT_TRUE(prepare("first", "content-1").has_staged_checkpoint_directory());
+  EXPECT_EQ(prepare("second", "content-2").failure().code(), Failure::INSUFFICIENT_STORAGE);
+}
+
 TEST_F(BrokerTransferTest, S3RequestsWithoutAStartupStoreAreRefusedWhenTheLimitIsZero)
 {
   Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, {}, {}, 0);

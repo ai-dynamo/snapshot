@@ -1331,7 +1331,7 @@ class DaemonThreadGuard {
 };
 }  // namespace
 
-// A storage config always names the startup S3 store.
+// A storage config names the startup S3 store or holds only limits.
 TEST(DaemonFrameTest, RefusesToStartWithAStorageConfigThatIsNotAnS3Store)
 {
   test::TemporaryDirectory root;
@@ -1344,6 +1344,38 @@ TEST(DaemonFrameTest, RefusesToStartWithAStorageConfigThatIsNotAnS3Store)
   std::ofstream(options.storage_config) << "pvc:\n  claimName: \"claim\"\n";
   EXPECT_NE(RunDaemon(options), ExitCode::SUCCESS);
   EXPECT_FALSE(std::filesystem::exists(options.socket_path));
+}
+
+// The limits of a file with no store do not have to leave a connection for Abort:
+// the daemon lowers the admission limit of named stores itself.
+TEST(DaemonFrameTest, StartsWithAStorageConfigThatHoldsOnlyLimits)
+{
+  test::TemporaryDirectory root;
+  DaemonOptions options;
+  options.enable_gpu = false;
+  options.socket_path = root.path() / "pagebroker.sock";
+  options.staging_directory = root.path() / "staging";
+  options.storage_root = root.path() / "storage";
+  options.max_concurrent_requests = 2;
+  options.storage_config = root.path() / "limits.json";
+  std::ofstream(options.storage_config) << R"({"limits":{"activeTransactions":8,"uploadActiveFiles":1}})";
+  ExitCode exit_code = ExitCode::FAILURE;
+  std::thread daemon([&] { exit_code = RunDaemon(options); });
+  DaemonThreadGuard guard(daemon);
+
+  const std::string request = PaddedCommit(16);
+  const int connection = Connect(options.socket_path);
+  ASSERT_GE(connection, 0);
+  const bool sent = SendFrame(connection, request.size(), request);
+  const auto response = ReadResponse(connection);
+  close(connection);
+  ASSERT_TRUE(sent);
+  ASSERT_TRUE(response.has_value());
+  EXPECT_EQ(response->failure().code(), Failure::TRANSACTION_NOT_FOUND);
+
+  raise(SIGTERM);
+  daemon.join();
+  EXPECT_EQ(exit_code, ExitCode::SUCCESS);
 }
 
 TEST(DaemonFrameTest, StartsWithNoStorageConfigAndNoS3Store)

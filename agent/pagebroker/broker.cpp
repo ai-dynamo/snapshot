@@ -296,10 +296,12 @@ class GpuCompletion {
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
     Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
-    : lifetime_(config ? config->transaction_lifetime : lifetime), staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
+    : staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
 {
-  startup_store_ = config.has_value();
-  if (config) {
+  // A configuration with no store ID holds only the limits of the stores that requests name.
+  startup_store_ = config && !config->store_id.empty();
+  lifetime_ = startup_store_ ? config->transaction_lifetime : lifetime;
+  if (startup_store_) {
     resources_ = std::make_shared<TransactionResources>(config->staging_bytes, config->active_transactions);
     io_engines_.push_back(std::make_unique<ModelStreamerTransferEngine>(std::move(*config), std::move(model_streamer)));
     // An object store has no filesystem root of its own. The POSIX engine
@@ -310,8 +312,9 @@ Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engin
   } else {
     io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(storage_root), std::move(node_cache_root)));
     // Requests that name their S3 storage share one admission limit. A limit of zero refuses them.
-    request_store_resources_ = std::make_shared<TransactionResources>(kDefaultS3StagingBytes, request_store_transactions);
-    io_engines_.push_back(std::make_unique<ModelStreamerTransferEngine>(S3TransferOptions{}, std::move(model_streamer)));
+    const S3Config limits = config.value_or(S3Config{});
+    request_store_resources_ = std::make_shared<TransactionResources>(limits.staging_bytes, request_store_transactions);
+    io_engines_.push_back(std::make_unique<ModelStreamerTransferEngine>(limits.transfer, std::move(model_streamer)));
   }
   // A new daemon starts with no transactions; discard staging from the previous
   // instance without changing published artifacts.

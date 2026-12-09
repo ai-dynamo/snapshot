@@ -61,7 +61,7 @@ tests:
     asserts:
       - notContains:
           path: spec.template.spec.containers[1].args
-          content: --storage-config
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
       - notContains:
           path: spec.template.spec.containers[1].args
           content: /etc/snapshot/storage.yaml
@@ -100,6 +100,8 @@ tests:
               items:
                 - key: storage.yaml
                   path: storage.yaml
+                - key: pagebroker-s3-limits.json
+                  path: pagebroker-s3-limits.json
 
   - it: gives the manager the same resolved backend configuration as PageBroker
     template: templates/operator-deployment.yaml
@@ -132,7 +134,7 @@ tests:
     asserts:
       - notContains:
           path: spec.template.spec.containers[1].args
-          content: --storage-config
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
         template: templates/daemonset.yaml
       - notContains:
           path: spec.template.spec.containers[0].args
@@ -146,7 +148,7 @@ tests:
     asserts:
       - notContains:
           path: spec.template.spec.containers[1].args
-          content: --storage-config
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
         template: templates/daemonset.yaml
       - contains:
           path: spec.template.spec.containers[0].args

@@ -29,8 +29,9 @@ inline constexpr char kAwsConfigFileEnv[] = "AWS_CONFIG_FILE";
 // The inputs of web identity and container credentials. Under the default
 // credential chain these are the only ambient AWS_* variables that rclone and
 // the native reader receive; the region is chosen by TokenExchangeRegion.
+inline constexpr char kAwsWebIdentityTokenFileEnv[] = "AWS_WEB_IDENTITY_TOKEN_FILE";
 inline constexpr const char* kWorkloadIdentityVariables[] = {"AWS_ROLE_ARN",
-                                                             "AWS_WEB_IDENTITY_TOKEN_FILE",
+                                                             kAwsWebIdentityTokenFileEnv,
                                                              "AWS_ROLE_SESSION_NAME",
                                                              "AWS_STS_REGIONAL_ENDPOINTS",
                                                              "AWS_CONTAINER_CREDENTIALS_FULL_URI",
@@ -65,7 +66,8 @@ struct S3Connection {
 };
 
 // Region of the workload identity token exchange, for rclone and the native
-// reader alike: AWS_REGION, else AWS_DEFAULT_REGION, else the store's region.
+// reader alike: AWS_REGION, else AWS_DEFAULT_REGION, else the region of the
+// startup store. A store that a request names never supplies it.
 inline std::string
 TokenExchangeRegion(const S3Connection& connection)
 {

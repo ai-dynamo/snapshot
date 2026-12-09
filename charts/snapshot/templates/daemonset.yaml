@@ -254,8 +254,12 @@ spec:
             # cannot reproduce. See operator/cmd/manager/pagebroker_storage_config.go.
             - --storage-config
             - /etc/snapshot-s3/pagebroker-s3-config.json
+            {{- else }}
+            # Only limits, for the S3 stores that requests name.
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+            {{- if .Values.pageBroker.transferEngine.modelStreamer }}
             - --model-streamer-config
             - {{ include "snapshot.modelStreamerConfigPath" . }}
             {{- end }}
@@ -313,7 +317,7 @@ spec:
               subPath: {{ required "storage.s3.caBundleConfigMapKey is required with storage.s3.caBundleConfigMapRef" .Values.storage.s3.caBundleConfigMapKey | quote }}
               readOnly: true
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+            {{- if .Values.pageBroker.transferEngine.modelStreamer }}
             - name: model-streamer-config
               mountPath: {{ include "snapshot.modelStreamerMountDir" . }}
               readOnly: true
@@ -332,6 +336,10 @@ spec:
             items:
               - key: storage.yaml
                 path: storage.yaml
+              {{- if eq .Values.storage.type "pvc" }}
+              - key: pagebroker-s3-limits.json
+                path: pagebroker-s3-limits.json
+              {{- end }}
         - name: pagebroker
           emptyDir:
             medium: Memory
@@ -393,7 +401,7 @@ spec:
               - key: {{ .Values.storage.s3.caBundleConfigMapKey }}
                 path: {{ .Values.storage.s3.caBundleConfigMapKey }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+        {{- if .Values.pageBroker.transferEngine.modelStreamer }}
         - name: model-streamer-config
           configMap:
             name: {{ include "snapshot.fullname" . }}-config

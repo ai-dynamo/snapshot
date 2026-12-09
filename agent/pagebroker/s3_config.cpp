@@ -268,8 +268,13 @@ RequestS3Config(const S3TransferOptions& defaults, const std::string& store_id, 
   connection.region = storage.region();
   connection.use_virtual_addressing = addressing != kPathAddressing;
   connection.ca_file = Environment(kAwsCaBundleEnv);
-  if (storage.credentials().empty())
+  if (storage.credentials().empty()) {
+    // The native reader takes the region of the web identity token exchange only
+    // from this process, so the region of the store cannot stand in for it.
+    if (!Environment(kAwsWebIdentityTokenFileEnv).empty() && TokenExchangeRegion(S3Connection{}).empty())
+      throw std::invalid_argument("a store with no credentials needs AWS_REGION on PageBroker for web identity");
     connection.Validate();
+  }
   else
     connection = ParseCredentials(storage.credentials(), std::move(connection));
 
@@ -298,13 +303,17 @@ ParseS3Config(std::string_view text)
   ValidateConfigFields(value);
 
   S3Config config;
-  config.store_id = ReadField<std::string>(value, kStoreIdKey);
-  if (!IsValidStoreID(config.store_id))
-    throw std::invalid_argument("S3 storeId must be a nonempty bounded identifier");
-  config.transfer.connection = ParseConnection(value);
-  config.bucket = ReadField<std::string>(value, kBucketKey);
-  config.prefix = value.contains(kPrefixKey) ? ReadField<std::string>(value, kPrefixKey) : std::string();
-  config.ValidateLocation();
+  // A file with no field but the limits defines no store. Its limits apply to
+  // the stores that requests name.
+  if (value.size() > value.count(kLimitsKey)) {
+    config.store_id = ReadField<std::string>(value, kStoreIdKey);
+    if (!IsValidStoreID(config.store_id))
+      throw std::invalid_argument("S3 storeId must be a nonempty bounded identifier");
+    config.transfer.connection = ParseConnection(value);
+    config.bucket = ReadField<std::string>(value, kBucketKey);
+    config.prefix = value.contains(kPrefixKey) ? ReadField<std::string>(value, kPrefixKey) : std::string();
+    config.ValidateLocation();
+  }
   ParseTransferLimits(value, config);
   return config;
 }

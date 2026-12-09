@@ -72,6 +72,15 @@ rejects a key PageBroker does not know, an `activeTransactions` at or above
 `pageBroker.maxConcurrentRequests`, and an `addressing` other than `path` or
 `virtual`; PageBroker enforces the remaining bounds at startup.
 
+The limits and `pageBroker.transferEngine.modelStreamer` apply with every
+`storage.type`. With `storage.type: pvc` they apply to the S3 stores that
+requests name. In that installation:
+
+- PageBroker lowers `activeTransactions` to
+  `pageBroker.maxConcurrentRequests - 1` when it is higher, and the chart does
+  not reject it.
+- `transactionSeconds` limits only the wait for one native restore submission.
+
 | Key | Default | Bounds |
 |-----|---------|--------|
 | `transactionSeconds` | 7200 | 1 to 7200 |

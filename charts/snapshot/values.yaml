@@ -222,13 +222,14 @@ pageBroker:
   # uploadBufferBytes, uploadActiveFiles, requestSeconds, uploadRequestRetries,
   # uploadConnectSeconds. stagingBytes defaults to the
   # staging volume cap (staging.sizeLimit), so PageBroker refuses a restore the
-  # volume cannot hold instead of filling it. Used with storage.type=s3 only.
+  # volume cannot hold instead of filling it. With storage.type=pvc the limits
+  # apply to the S3 stores that requests name.
   s3:
     limits: {}
   transferEngine:
     # S3 restore batching and reader tuning, written as given to the JSON
     # file PageBroker reads with --model-streamer-config. Empty passes no file.
-    # Used with storage.type=s3 only.
+    # Applies with every storage.type.
     # restoreBatchBytes defaults to 10000000000 (10 GB); an oversized file
     # runs alone. This is not a limit on total checkpoint staging memory.
     modelStreamer: {}

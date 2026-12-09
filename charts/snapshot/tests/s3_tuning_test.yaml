@@ -319,20 +319,63 @@ tests:
                   path: model-streamer.json
         template: templates/daemonset.yaml
 
-  - it: renders none of it for a PVC install
+  - it: gives PageBroker the limits and the Model Streamer file in a PVC install
     set:
       storage.type: pvc
       storage.s3.addressing: path
       storage.s3.caBundleConfigMapRef: s3-ca
       pageBroker.transferEngine.modelStreamer.s3Reader.concurrency: 2
+      pageBroker.s3.limits.activeTransactions: 4
+      pageBroker.s3.limits.uploadActiveFiles: 1
+      pageBroker.s3.limits.uploadPartBytes: 16777216
       operator.bindNewContents: false
     asserts:
       - notExists:
           path: data["pagebroker-s3.yaml"]
         template: templates/configmap.yaml
-      - notExists:
-          path: data["model-streamer.json"]
+      - equal:
+          path: data["pagebroker-s3-limits.json"]
+          value: '{"limits":{"activeTransactions":4,"stagingBytes":60129542144,"uploadActiveFiles":1,"uploadPartBytes":16777216}}'
         template: templates/configmap.yaml
+      - equal:
+          path: data["model-streamer.json"]
+          value: '{"s3Reader":{"concurrency":2}}'
+        template: templates/configmap.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --storage-config
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: /etc/snapshot/pagebroker-s3-limits.json
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes[?(@.name == "storage-config")].configMap.items
+          content:
+            key: pagebroker-s3-limits.json
+            path: pagebroker-s3-limits.json
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: /etc/snapshot-model-streamer/model-streamer.json
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: model-streamer-config
+            mountPath: /etc/snapshot-model-streamer
+            readOnly: true
+        template: templates/daemonset.yaml
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: model-streamer-config
+            configMap:
+              name: snapshot-config
+              items:
+                - key: model-streamer.json
+                  path: model-streamer.json
+        template: templates/daemonset.yaml
       - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
@@ -340,13 +383,36 @@ tests:
           any: true
         template: templates/daemonset.yaml
       - notContains:
-          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
-          content: --model-streamer-config
-        template: templates/daemonset.yaml
-      - notContains:
           path: spec.template.spec.containers[0].args
           content: --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
         template: templates/operator-deployment.yaml
+
+  - it: renders only the staging cap as a limit in a PVC install when nothing else is set
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+    asserts:
+      - equal:
+          path: data["pagebroker-s3-limits.json"]
+          value: '{"limits":{"stagingBytes":60129542144}}'
+        template: templates/configmap.yaml
+      - notExists:
+          path: data["model-streamer.json"]
+        template: templates/configmap.yaml
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --model-streamer-config
+        template: templates/daemonset.yaml
+
+  - it: rejects a limit PageBroker does not know in a PVC install
+    template: templates/configmap.yaml
+    set:
+      storage.type: pvc
+      operator.bindNewContents: false
+      pageBroker.s3.limits.uploadWorkers: 2
+    asserts:
+      - failedTemplate:
+          errorPattern: "pageBroker.s3.limits.uploadWorkers is not a PageBroker S3 limit"
 
   - it: reads a staging cap written with a decimal exponent
     template: templates/configmap.yaml
