@@ -9,6 +9,7 @@ Each implementation loads the corresponding manual guide templates.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol
 
 
@@ -68,6 +69,7 @@ class Engine(Protocol):
 
     name: str
     guide: str
+    guide_dir: Path
     container_name: str
     version_probe_command: str
 

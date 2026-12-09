@@ -56,7 +56,7 @@ class FrameworkSpec:
     # traceback. The restored process keeps the dead source container's stdout,
     # so this file is the only place such a failure is visible.
     restore_error_file: str
-    # The guides' model cache PVC manifest, relative to manifest_dir.
+    # The guides' model cache PVC manifest, relative to FRAMEWORKS_DIR.
     model_cache_manifest: str | None = None
     # Overrides RESTORE_TIMEOUT_SECONDS for this framework's restore-condition
     # and restore-outcome waits.
@@ -64,6 +64,7 @@ class FrameworkSpec:
     source_ready_timeout_seconds: int = SOURCE_READY_TIMEOUT_SECONDS
     checkpoint_timeout_seconds: int = CHECKPOINT_TIMEOUT_SECONDS
     recipe: str | None = None
+    workloads_dir: Path = FRAMEWORKS_DIR
 
     @property
     def case_name(self) -> str:
@@ -71,7 +72,7 @@ class FrameworkSpec:
 
     @property
     def manifest_dir(self) -> Path:
-        return FRAMEWORKS_DIR / self.name
+        return self.workloads_dir / self.name
 
     @property
     def deployment_manifest(self) -> Path:
@@ -96,12 +97,11 @@ class FrameworkSpec:
     def model_cache_manifest_path(self) -> Path | None:
         if self.model_cache_manifest is None:
             return None
-        return self.manifest_dir / self.model_cache_manifest
+        return FRAMEWORKS_DIR / self.model_cache_manifest
 
 
-# The model cache PVC every recipe mounts, relative to the framework's manifest
-# directory.
-MODEL_CACHE_PVC_MANIFEST = "../model-cache-pvc.yaml"
+# The model cache PVC every recipe mounts, relative to FRAMEWORKS_DIR.
+MODEL_CACHE_PVC_MANIFEST = "model-cache-pvc.yaml"
 
 FRAMEWORKS: dict[str, FrameworkSpec] = {
     "vllm": FrameworkSpec(
