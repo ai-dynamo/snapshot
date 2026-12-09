@@ -290,6 +290,13 @@ RestoreBatchSlots::WaitUntilAvailable(const void* restore, Clock::time_point unt
   changed_.wait_until(lock, until, [&] { return MayTake(restore); });
 }
 
+std::size_t
+RestoreBatchSlots::Waiting()
+{
+  std::lock_guard lock(mutex_);
+  return line_.size();
+}
+
 void
 RestoreBatchSlots::LeaveLine(const void* restore) noexcept
 {
@@ -834,15 +841,16 @@ ModelStreamerRestore::PrepareNextBatch(RestoreProgress& progress)
   auto& file = progress.next_file;
   if (file == progress.inventory.files.end())
     return false;
-  // Own the entry before filesystem work. Failed insertion destroys the still
-  // unprepared entry; outer cleanup drains any previously published batches.
-  auto& entry = *progress.submissions.emplace_back(std::make_shared<StreamerEntry>());
-  entry.restore_state = progress.restore_state;
-  entry.cancellation = progress.stage_stop;
+  auto batch = std::make_shared<StreamerEntry>();
+  batch->restore_state = progress.restore_state;
+  batch->cancellation = progress.stage_stop;
   // Every restore in PageBroker shares the batch slots. Take one before any
   // file is allocated; ReleaseMappings returns it.
   AcquireBatchSlot(progress);
-  entry.batch_slots = &resources_->batch_slots;
+  batch->batch_slots = &resources_->batch_slots;
+  // Own the entry before filesystem work. A failed insertion destroys it, which
+  // returns the slot; outer cleanup drains the published batches.
+  auto& entry = *progress.submissions.emplace_back(std::move(batch));
   while (file != progress.inventory.files.end()) {
     const Path staged = progress.destination / file->relative_path;
     if (file->size_bytes == 0) {
@@ -883,9 +891,9 @@ void
 ModelStreamerRestore::AcquireBatchSlot(RestoreProgress& progress)
 {
   auto& slots = resources_->batch_slots;
-  // The back entry is the batch being prepared. Any other is published.
-  while (!slots.TryAcquire(&progress, progress.submissions.size() == 1)) {
-    if (progress.submissions.size() > 1) {
+  // A restore with published batches retires one instead of waiting in line.
+  while (!slots.TryAcquire(&progress, progress.submissions.empty())) {
+    if (!progress.submissions.empty()) {
       WaitAndRetireFrontBatch(progress);
       continue;
     }

@@ -443,8 +443,11 @@ TEST_F(ModelStreamerSessionGateTest, AWaitingRestoreGetsTheNextBatchSlot)
   restore_a = std::async(std::launch::async, [&] { a->Stage(Inventory("a", 3), temporary_.path() / "a"); });
   ASSERT_TRUE(WaitFor([] { return fake.submitted["a"] == 1; }));
   restore_b = std::async(std::launch::async, [&] { b->Stage(Inventory("b"), temporary_.path() / "b"); });
-  // Give the second restore time to join the line.
-  EXPECT_EQ(restore_b.wait_for(50ms), std::future_status::timeout);
+  // Wait until the second restore is in line; no response announces it.
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (resources->batch_slots.Waiting() != 1 && std::chrono::steady_clock::now() < deadline)
+    std::this_thread::sleep_for(1ms);
+  ASSERT_EQ(resources->batch_slots.Waiting(), 1U);
 
   // The first restore returns its slot and has two batches to go, but the
   // slot goes to the restore that waits.

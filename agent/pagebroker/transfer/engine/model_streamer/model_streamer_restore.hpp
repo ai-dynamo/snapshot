@@ -95,6 +95,8 @@ class RestoreBatchSlots {
   bool TryAcquire(const void* restore, bool wait_in_line);
   // Waits until the restore may take a slot or the time passes. Takes nothing.
   void WaitUntilAvailable(const void* restore, Clock::time_point until);
+  // The number of restores that wait in line.
+  std::size_t Waiting();
   // Removes the restore from the line, if it is there.
   void LeaveLine(const void* restore) noexcept;
   void Release() noexcept;
