@@ -57,6 +57,13 @@ type PodSnapshotContentSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=1
 	Containers []ContainerSnapshotConfig `json:"containers,omitempty"`
+
+	// PodGroup identifies the member in its PodGroupSnapshotContent. A member
+	// is checkpointed and restored only with its group.
+	// The PodSnapshot controller copies this field unchanged from the bound
+	// PodSnapshot.
+	// +optional
+	PodGroup *PodGroupSnapshotMembership `json:"podGroup,omitempty"`
 }
 
 // PodSnapshotReference is a cross-namespace reference to a PodSnapshot.

@@ -122,8 +122,9 @@ Forward compatibility applies only to some GPUs. See
 The Triton image has a CUDA forward-compatibility copy of `libcuda` in
 `/usr/local/cuda/compat`. On a node with an older kernel-mode driver, Triton
 loads this copy, but `cuda-checkpoint-helper` loads the library of the node.
-With two versions, the restore does not complete. For the driver versions, see
-[Triton Inference Server Recipe](../get-started/prerequisites.md#triton-inference-server-recipe).
+With two versions, the restore does not complete. The pinned Triton image has
+the copy for NVIDIA driver 620, so this applies on a node with a kernel-mode
+driver older than 620.
 
 The recipe mounts an empty `cuda-compat` volume at `/usr/local/cuda/compat` in
 the source and restore Pods. The volume hides the copy, so Triton loads the

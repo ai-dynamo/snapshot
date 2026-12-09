@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	containerd "github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/errdefs"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -250,4 +253,83 @@ func TestTerminateContainerPreservesContextAndBackendErrors(t *testing.T) {
 		require.Equal(t, 1, service.stopCalls)
 		require.Equal(t, runtimeapi.ContainerState_CONTAINER_RUNNING, container.State)
 	})
+}
+
+// TestResolveContainerClassifiesAbsence tests the SDK and CRI adapters at the
+// closest transport boundary.
+func TestResolveContainerClassifiesAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		newRuntime func(*testing.T, error) Runtime
+	}{
+		{name: "containerd", newRuntime: func(t *testing.T, err error) Runtime {
+			client, createErr := containerd.New("", containerd.WithServices(containerd.WithContainerStore(&failedContainerStore{err: err})))
+			require.NoError(t, createErr)
+			return &ContainerdRuntime{client: client}
+		}},
+		{name: "CRI-O", newRuntime: func(_ *testing.T, err error) Runtime {
+			return &CRIORuntime{svc: &failedContainerStatus{err: err}}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := tc.newRuntime(t, errdefs.ErrNotFound).ResolveContainer(t.Context(), "container-id")
+			require.ErrorIs(t, err, ErrContainerNotFound)
+			require.ErrorIs(t, err, errdefs.ErrNotFound)
+			_, _, err = tc.newRuntime(t, markerNotFound{}).ResolveContainer(t.Context(), "container-id")
+			require.ErrorIs(t, err, ErrContainerNotFound)
+			_, _, err = tc.newRuntime(t, status.Error(codes.NotFound, "container vanished")).ResolveContainer(t.Context(), "container-id")
+			require.ErrorIs(t, err, ErrContainerNotFound)
+			require.Equal(t, codes.NotFound, status.Code(err))
+			_, _, err = tc.newRuntime(t, status.Error(codes.Unavailable, "runtime unavailable")).ResolveContainer(t.Context(), "container-id")
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.NotErrorIs(t, err, ErrContainerNotFound)
+		})
+	}
+}
+
+type markerNotFound struct{}
+
+func (markerNotFound) Error() string { return "no such container" }
+func (markerNotFound) NotFound()     {}
+
+type failedContainerStore struct {
+	containers.Store
+	err error
+}
+
+func (s *failedContainerStore) Get(context.Context, string) (containers.Container, error) {
+	return containers.Container{}, s.err
+}
+
+type failedContainerStatus struct {
+	internalapi.RuntimeService
+	err error
+}
+
+func (s *failedContainerStatus) ContainerStatus(context.Context, string, bool) (*runtimeapi.ContainerStatusResponse, error) {
+	return nil, s.err
+}
+
+func TestReadContainerState(t *testing.T) {
+	service, container := newRecordingRuntimeService()
+	for _, state := range []runtimeapi.ContainerState{
+		runtimeapi.ContainerState_CONTAINER_RUNNING,
+		runtimeapi.ContainerState_CONTAINER_EXITED,
+		runtimeapi.ContainerState_CONTAINER_UNKNOWN,
+	} {
+		container.State = state
+		got, err := readContainerState(t.Context(), service, container.Id)
+		require.NoError(t, err)
+		require.Equal(t, state, got)
+	}
+
+	missing := &failedContainerStatus{err: status.Error(codes.NotFound, "removed")}
+	got, err := readContainerState(t.Context(), missing, container.Id)
+	require.NoError(t, err)
+	require.Equal(t, runtimeapi.ContainerState_CONTAINER_EXITED, got)
+
+	unavailable := &failedContainerStatus{err: status.Error(codes.Unavailable, "restarting")}
+	got, err = readContainerState(t.Context(), unavailable, container.Id)
+	require.ErrorIs(t, err, unavailable.err)
+	require.Equal(t, runtimeapi.ContainerState_CONTAINER_UNKNOWN, got)
 }

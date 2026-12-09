@@ -29,6 +29,7 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -93,6 +94,10 @@ func (r *fakeRuntime) ResolveContainerPodUID(_ context.Context, _ string) (strin
 		return r.podUID, nil
 	}
 	return "", errors.New("not implemented")
+}
+
+func (r *fakeRuntime) ContainerState(context.Context, string) (runtimeapi.ContainerState, error) {
+	return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("not implemented")
 }
 
 func (r *fakeRuntime) TerminateContainer(_ context.Context, _ string) error {

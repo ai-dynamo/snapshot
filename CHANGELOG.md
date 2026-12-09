@@ -34,6 +34,19 @@ commit-level history for each release is on its
 
 ### Added
 
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. A restore into a
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive.
+  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
+  it on a control volume that you write yourself: the agent emits a
+  `ControlVolumeOnDisk` warning event without it.
+  See
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.
@@ -229,6 +242,19 @@ commit-level history for each release is on its
   (#1002). An install with `rbac.create=false` must add this rule to its own
   operator ClusterRole. Before, the SnapshotJob kept an empty status and
   repeated a `SourceJobCreateFailed` event.
+- Checkpoint and restore work on SELinux nodes, such as OpenShift (#1221). The
+  node agent Pod runs at SELinux level `s0`, and CRIU now sees SELinux, so a
+  snapshot records each process's label. Snapshots taken on SELinux nodes by
+  earlier agent versions have no labels, and a restore refuses them under
+  `lsm-labels`: take them again.
+- On an SELinux node, a restored process can use its `/dev/shm` when the
+  restore Pod has other SELinux categories than the source Pod. Before, CRIU
+  made `/dev/shm` again with the source Pod's label. The restore succeeded, but
+  each read or write of `/dev/shm` failed with `Permission denied`. Plain
+  Kubernetes gives each Pod its own categories. On OpenShift, the Pods of a
+  namespace share them, unless an SCC or `seLinuxOptions.level` sets others
+  (#1221). The fix is in the restore, so it also applies to snapshots taken
+  before the upgrade.
 
 ### Deprecated
 

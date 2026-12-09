@@ -31,7 +31,20 @@ const (
 	PodSnapshotConditionReady = "Ready"
 	// PodSnapshotConditionFailed is True when the checkpoint or binding failed terminally.
 	PodSnapshotConditionFailed = "Failed"
+	// PodSnapshotConditionStarted is True on a group member's PodSnapshotContent
+	// once the node agent is about to take the member's first irreversible
+	// step. The agent sets it once and never removes it; its
+	// lastTransitionTime is the member's startedAt in its PodGroupSnapshot.
+	PodSnapshotConditionStarted = "Started"
 )
+
+// ReasonStalePodReference means the source Pod's UID differs from the pinned
+// UID because the source Pod was replaced.
+const ReasonStalePodReference = "StalePodReference"
+
+// ReasonSourcePodUnscheduled means checkpoint admission is waiting for a
+// source Pod to be scheduled to a node.
+const ReasonSourcePodUnscheduled = "SourcePodUnscheduled"
 
 // IsPodSnapshotSucceeded reports whether the PodSnapshot's Ready condition is True.
 func IsPodSnapshotSucceeded(s *PodSnapshot) bool {
@@ -69,6 +82,13 @@ type PodSnapshotSpec struct {
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=1
 	Containers []ContainerSnapshotConfig `json:"containers,omitempty"`
+
+	// PodGroup identifies the member in its PodGroupSnapshotContent. A member
+	// is checkpointed and restored only with its group.
+	// The PodGroupSnapshot controller sets this field on the member snapshots
+	// it creates.
+	// +optional
+	PodGroup *PodGroupSnapshotMembership `json:"podGroup,omitempty"`
 }
 
 // PodSnapshotSource identifies the workload a PodSnapshot was taken from.

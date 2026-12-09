@@ -69,7 +69,8 @@ metadata:
 spec:
   volumes:
     - name: snapshot-control
-      emptyDir: {}
+      emptyDir:
+        medium: Memory
   containers:
     - name: engine-0
       image: worker:latest
@@ -125,15 +126,28 @@ tool can discover the control directory without hard-coding its location. The
 builder also injects the deprecated `DYN_SNAPSHOT_CONTROL_DIR` alias during
 the migration window; hand-authored Pods may omit the alias.
 
+The builder creates the control volume with `medium: Memory`, because
+[`refresh-environment`](workload-contract.md#refreshing-the-environment) can
+hold Secret values. Set it on a control volume that you write yourself. Without
+it, the agent emits a `ControlVolumeOnDisk` warning event on the Pod. On a node
+with swap, a memory-backed volume stays out of swap only on kernels that
+support it, as described in
+[Security For Linux Nodes](https://kubernetes.io/docs/concepts/security/linux-security/).
+The restore proxy binary in the volume, about 10 MB per destination container,
+counts against the agent's memory limit.
+
 The `restore-complete` startup probe shown above is optional workload lifecycle
-policy. Set `Options.EnableStartupGate` when Kubernetes must withhold readiness
-and liveness until restore completes. Kubernetes supports only one
+policy, except on a group target (see
+[Group Restore Targets](#group-restore-targets)), which always carries it. Set
+`Options.EnableStartupGate` when Kubernetes must withhold readiness and
+liveness until restore completes. Kubernetes supports only one
 startup probe, so the builder then replaces any existing startup probe with the
 canonical restore-completion gate while preserving workload liveness and
 readiness probes. Its failure threshold allows 1,800 consecutive one-second
 failures; if restoration exceeds that budget, kubelet kills the container, and
-the restore is lost (see restart policy below). The node agent always writes
-the sentinel but does not require or inspect the optional probe.
+the restore is lost (see restart policy below). A group target's budget is
+longer: see [Group Restore Targets](#group-restore-targets). The node agent
+always writes the sentinel but does not require or inspect the optional probe.
 
 `Options.SeccompProfile` controls the localhost profile on restore destination
 containers only. The standard Snapshot Helm installation deploys
@@ -238,3 +252,89 @@ Without the proxy:
   runs the inert command and is not restored. Delete the Pod to restore again.
 - The proxy's exit codes, 112, 113, 126 and 127, do not apply, and there is no
   cold start.
+
+## Group Restore Targets
+
+> [!NOTE]
+> Group restore is alpha. See
+> [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
+
+A group restore Pod declares its snapshot and membership at creation. The
+workload controller supplies the labels that identify the group and member.
+
+| Annotation                       | Value |
+|----------------------------------|-------|
+| `nvidia.com/restore-from-group`   | The `PodGroupSnapshot` name in the Pod's namespace. |
+| `nvidia.com/restore-group-labels` | Comma-separated keys of the labels whose values identify the group. |
+| `nvidia.com/restore-member-label` | Key of the label whose value is the member ID. |
+| `nvidia.com/restore-container-map` | Optional `source=destination` pair when the destination container has a different name. |
+
+On Pods with `nvidia.com/restore-from-group`, the agent reports
+`Restored=False` with reason `RestoreIncompatible` for a malformed group
+restore declaration. The operator creates no attempt for that Pod.
+The declaration is malformed when:
+
+- The Pod also carries `nvidia.com/restore-from`.
+- `nvidia.com/restore-from-group` is empty or gives an invalid object name.
+- `nvidia.com/restore-group-labels` is empty, contains an invalid label key,
+  or includes the reserved `nvidia.com/podgroupsnapshot` label.
+- A label named in `nvidia.com/restore-group-labels` is missing from the Pod or
+  has an empty value.
+- `nvidia.com/restore-member-label` is missing or names an invalid or missing
+  label, its value is not a DNS label, or it also appears in
+  `nvidia.com/restore-group-labels`.
+
+A Pod that names a valid snapshot that does not exist waits for that snapshot,
+just as a single-Pod restore does.
+
+Use `podcontract.BuildGroupTarget` to set the annotations and shape the
+destination. It adds the control volume, mount, environment, and
+`restore-complete` startup probe.
+
+```go
+target, err := podcontract.BuildGroupTarget(
+    pod,
+    podcontract.GroupTargetRequest{
+        SnapshotName:         "prepared-model",
+        GroupLabelKeys:       []string{"workload.example.com/replica"},
+        MemberLabelKey:       "workload.example.com/member",
+        SourceContainer:      "main",
+        DestinationContainer: "server",
+    },
+    podcontract.Options{SeccompProfile: podcontract.DefaultSeccompLocalhostProfile},
+)
+```
+
+The startup probe checks every second with `failureThreshold: 2147483647`, so
+it does not expire in practice. The formation timeout starts when the operator
+first sees a recorded Pod on a node. The restore deadline starts at formation.
+The workload owner bounds the wait before the formation timeout starts. If
+that wait expires, the owner deletes the Pods. While the named
+`PodGroupSnapshot` is missing or being deleted, the Pod waits and the operator
+reports a Normal `SnapshotPending` Event that names the snapshot. The
+operator rechecks after 10 minutes and tries to refresh the Event if the
+snapshot is still unavailable.
+
+The operator validates each Pod before it claims it. The claim writes only
+`nvidia.com/restore-group-uid` in a patch conditional on the Pod's
+`resourceVersion`. A claimed Pod serves one restore attempt.
+
+If the agent reports a group-level failure, it writes
+`nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
+Pod status update. The operator uses the group reason if it meets the member
+reason format and length limits. Otherwise, it uses the `Restored` reason
+and includes the group failure details in the member message.
+See [Pod Group Conditions](api.md#pod-group-conditions).
+
+- Give the destination an inert command. It runs on nodes without the restore
+  proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
+- Let each destination start independently. An init container that waits for
+  peers can prevent the group from forming.
+- Restore a member only with its group. Agents with group support refuse a
+  standalone restore of a `PodSnapshot` or content with `spec.podGroup` with
+  reason `RestoreIncompatible`. Standalone restore of a member is unsupported
+  on older agents.
+- Use `podcontract.ClassifyRestoreOutcome` to read progress. `GroupPending`,
+  `SnapshotPending`, and `ContentPending` classify as `Pending`.
+- A group member's `restore-complete` contains the attempt UID under `attempt`.
+  The agent uses it to confirm that this attempt released the destination.

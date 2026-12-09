@@ -11,7 +11,9 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -236,8 +238,15 @@ func classifySourceJobTerminal(job *batchv1.Job) sourceJobTerminalResult {
 // of a capture that died with it, so DeadlineExceeded wins the aggregate.
 func snapshotJobTerminalFailure(job *batchv1.Job, snap *snapshotv1alpha1.PodSnapshot) *snapshotJobFailure {
 	if snap != nil {
-		if snapshotv1alpha1.IsPodSnapshotFailed(snap) {
+		failed := meta.FindStatusCondition(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+		if failed != nil && failed.Status == metav1.ConditionTrue {
 			if terminal := classifySourceJobTerminal(job); terminal.state == sourceJobDeadlineExceeded {
+				// The Job knows when its deadline expired. The PodSnapshot
+				// can also say what it observed before the Pod disappeared.
+				boundName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, "")
+				if boundName == "" && failed.Reason == podSnapshotReasonSourcePodNotFound && failed.Message != "" {
+					terminal.failure.cause = fmt.Errorf("%s: %w", failed.Message, terminal.failure.cause)
+				}
 				return terminal.failure
 			}
 			reason, message := captureFailureReason(snap)
