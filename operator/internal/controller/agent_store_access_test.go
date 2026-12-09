@@ -262,3 +262,25 @@ func TestDuplicateStoreStillRefreshesTheAgentRules(t *testing.T) {
 	require.Len(t, rules, 1)
 	assert.Equal(t, []string{"creds", "other-creds"}, rules[0].ResourceNames, "the old Secret is no longer granted")
 }
+
+func TestAStoreThatIsNotReconciledStillGetsTheAgentRules(t *testing.T) {
+	f := newStoreFixture(t, pvcStoreObject("default", baseTime), s3Referencing("other", "creds", ""), credentialsSecret("creds"), agentRole())
+	withAgentAccess(f)
+	f.r.BindingEnabled = false
+
+	f.reconcile(t, "other")
+
+	assert.Empty(t, f.get(t, "other").Status.Conditions, "the store is not reconciled")
+	require.NotEmpty(t, f.agentRules(t))
+	assert.Equal(t, []string{"creds"}, f.agentRules(t)[0].ResourceNames)
+}
+
+func TestAStoreThatIsNotReconciledRetriesAFailedRoleUpdate(t *testing.T) {
+	f := newStoreFixture(t, s3Referencing("other", "creds", ""), credentialsSecret("creds")) // the Role does not exist
+	withAgentAccess(f)
+	f.r.BindingEnabled = false
+
+	_, err := f.r.Reconcile(t.Context(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "other"}})
+
+	require.Error(t, err)
+}

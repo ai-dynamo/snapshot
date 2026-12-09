@@ -141,7 +141,8 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return r.reconcileDeletion(ctx, store)
 	}
 	if !r.reconciled(store.Name) {
-		return ctrl.Result{}, nil
+		// A store that is not reconciled still names a Secret and a CA bundle that the agent reads.
+		return ctrl.Result{}, r.AgentAccess.Ensure(ctx)
 	}
 	if err := r.addFinalizer(ctx, store); err != nil {
 		return ctrl.Result{}, err
