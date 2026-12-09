@@ -35,10 +35,10 @@ probe waits for a `ready-for-snapshot` file, which SGLang does not write. See
 
 ### After the Restore
 
-After restore, the `resume` container of the restore pod sends
-`POST /checkpoint/restore` with the admin API key. The server then allocates
-the KV cache again and continues generation. `GET /ready` returns a 200 status
-only after the server resumes.
+After restore, Snapshot sends the `postRestore` POST to the `resume` container
+of the restore pod. That container sends `POST /checkpoint/restore` with the
+admin API key, and the server then allocates the KV cache again and continues
+generation. `GET /ready` returns a 200 status only after the server resumes.
 To check that the restore worked, see
 [Verify the Restored Pod](../restore.md#verify-the-restored-pod).
 
@@ -65,9 +65,9 @@ Snapshot control volume at `/snapshot-control`, and mount the same model cache
 at `/hf-cache`.
 
 SGLang writes nothing to the control volume. Snapshot writes `restore-complete`
-there, and the `resume` container and the restore pod's startup probe read it
-to know when the restore is complete. The recipe manifests already mount it. If
-you write your own manifest, see
+there, and the restore pod's startup probe reads it to know when the restore is
+complete. The recipe manifests already mount it. If you write your own
+manifest, see
 [Pod Requirements](../../reference/workload-contract.md#pod-requirements).
 
 ## Create the Admin API Key Secret
@@ -189,6 +189,22 @@ source replica itself. Continue with
    kubectl get pods \
      --namespace "$WORKLOAD_NAMESPACE" \
      --selector app=sglang-qwen3-0-6b-source
+   ```
+
+4. In that `PodSnapshot`, add the `postRestore` hook of the `main` container,
+   so that Snapshot tells the restored server to resume. The SGLang
+   `SnapshotJob` manifests already have it:
+
+   ```yaml
+   spec:
+     containers:
+       - name: main
+         lifecycle:
+           postRestore:
+             httpPost:
+               path: /resume
+               port: 8001
+             timeoutSeconds: 30
    ```
 
 ## Next Steps

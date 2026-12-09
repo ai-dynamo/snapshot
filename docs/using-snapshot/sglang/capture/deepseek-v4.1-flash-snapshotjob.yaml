@@ -16,6 +16,13 @@ spec:
           httpGet:
             path: /health
             port: api
+        lifecycle:
+          postRestore:
+            httpPost:
+              path: /resume
+              # The resume container's port. A port name would resolve against main.
+              port: 8001
+            timeoutSeconds: 30
   podTemplate:
     metadata:
       annotations:

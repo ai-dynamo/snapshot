@@ -72,6 +72,8 @@ spec:
               subPath: main
             - name: shm
               mountPath: /dev/shm
+        # Snapshot's postRestore hook calls this container, which adds the
+        # admin API key that the hook cannot send.
         - name: resume
           image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
@@ -80,35 +82,29 @@ spec:
             - -c
           args:
             - |
-              import json
+              import http.server
               import os
-              import pathlib
-              import time
               import urllib.error
               import urllib.request
-              restored = pathlib.Path("/snapshot-control/restore-complete")
-              while not restored.exists():
-                  time.sleep(1)
-              request = urllib.request.Request(
-                  "http://127.0.0.1:8000/checkpoint/restore",
-                  method="POST",
-                  headers={"Authorization": "Bearer " + os.environ["SGLANG_ADMIN_API_KEY"]},
-              )
-              while True:
-                  try:
-                      with urllib.request.urlopen(request, timeout=300) as response:
-                          print(response.read().decode(), flush=True)
-                      break
-                  except urllib.error.HTTPError as error:
-                      body = error.read().decode()
-                      print(error.code, body, flush=True)
-                      if error.code != 400 or json.loads(body)["state"] == "failed":
-                          raise SystemExit(1)
-                  except OSError as error:
-                      print(error, flush=True)
-                  time.sleep(1)
-              while True:
-                  time.sleep(3600)
+              class Resume(http.server.BaseHTTPRequestHandler):
+                  def do_POST(self):
+                      request = urllib.request.Request(
+                          "http://127.0.0.1:8000/checkpoint/restore",
+                          method="POST",
+                          headers={"Authorization": "Bearer " + os.environ["SGLANG_ADMIN_API_KEY"]},
+                      )
+                      try:
+                          with urllib.request.urlopen(request, timeout=25) as response:
+                              status, body = response.status, response.read()
+                      except urllib.error.HTTPError as error:
+                          status, body = error.code, error.read()
+                      except OSError as error:
+                          status, body = 503, str(error).encode()
+                      print(status, body.decode(), flush=True)
+                      self.send_response(status)
+                      self.end_headers()
+                      self.wfile.write(body)
+              http.server.HTTPServer(("", 8001), Resume).serve_forever()
           env:
             - name: SGLANG_ADMIN_API_KEY
               valueFrom:
@@ -118,6 +114,9 @@ spec:
             # The SGLang image requests every GPU, which this container does not need.
             - name: NVIDIA_VISIBLE_DEVICES
               value: void
+          ports:
+            - name: resume
+              containerPort: 8001
           resources:
             requests:
               cpu: 100m
@@ -125,11 +124,6 @@ spec:
             limits:
               cpu: 100m
               memory: 64Mi
-          volumeMounts:
-            - name: snapshot-control
-              mountPath: /snapshot-control
-              subPath: main
-              readOnly: true
       volumes:
         - name: model-cache
           persistentVolumeClaim:
