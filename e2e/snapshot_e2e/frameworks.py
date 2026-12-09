@@ -19,8 +19,8 @@ from pathlib import Path
 import yaml
 
 FRAMEWORKS_DIR = Path(__file__).resolve().parent.parent.parent / "docs" / "using-snapshot"
-# The SGLang guide runs SGLang's own server. The e2e and benchmark runs keep the
-# in-process engine program it replaced.
+# The e2e and benchmark runs use their own copy of the SGLang workload, so the
+# SGLang guide can change without changing them.
 FRAMEWORK_WORKLOADS_DIR = Path(__file__).resolve().parent.parent / "framework-workloads"
 
 CONTAINER = "main"

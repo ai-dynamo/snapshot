@@ -702,9 +702,9 @@ one-time GitHub Pages configuration.
 ## Framework Images
 
 The framework e2e workloads use the programs and manifests under
-`docs/using-snapshot/<framework>/` (`vllm`, `tensorrt-llm`). SGLang's are under
-`e2e/framework-workloads/sglang/`: the SGLang guide runs SGLang's own server, and
-the e2e and benchmark runs keep the `app.py` program it replaced. Each
+`docs/using-snapshot/<framework>/` (`vllm`, `tensorrt-llm`). SGLang's are a copy
+under `e2e/framework-workloads/sglang/`, so the SGLang guide can change without
+changing the e2e and benchmark runs. Each
 framework runs the upstream image unmodified. The exact image reference is
 `spec.template.spec.containers[0].image` in that framework's own
 capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
