@@ -52,7 +52,7 @@ support this:
   `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
   shows the same event.
 
-On a store without this support, a checkpoint in which PageBroker writes
+On an S3 service without this support, a checkpoint in which PageBroker writes
 `.origin` fails.
 
 ### GPU CustomStorage

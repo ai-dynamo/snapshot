@@ -168,9 +168,13 @@ rclone-process-test: build/rclone-process-test
 
 .PHONY: rclone-process-test
 
-# Intercept only metadata GET; payload probes must not be part of preparation.
+# Intercept every S3Client call: preparation must read only the index, and
+# publication must write the origin record before the payload.
 build/s3-restore-inventory-test: $(call objects,$(S3_INVENTORY_TEST_SOURCES)) $(PROTO_OBJECT)
 	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
+		-Wl,--wrap=_ZN8snapshot10pagebroker8S3Client4HeadERKNS0_16S3ObjectLocationENS0_12CancellationE \
+		-Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3PutERKNS0_16S3ObjectLocationERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEmNS0_12CancellationE \
+		-Wl,--wrap=_ZN8snapshot10pagebroker8S3Client11UploadFilesERKNSt10filesystem7__cxx114pathERKNS0_16S3ObjectLocationERKSt6vectorINS0_12S3UploadFileESaISB_EENS0_12CancellationE \
 		-lprotobuf $(GTEST_FLAGS) $(TRANSFER_FLAGS) -o $@
 
 s3-restore-inventory-test: build/s3-restore-inventory-test

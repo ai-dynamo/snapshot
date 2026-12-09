@@ -77,16 +77,8 @@ Path PrepareCheckpoint(const StorageBackend& destination, const Path& storage_ro
 
 // Writes the origin record of the artifact that holds destination, whole or not
 // at all. An existing record is kept, and an empty origin writes nothing.
+// Fails when the existing entry is not a regular file.
 void WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin);
-
-// Renames from to to in directory and fails with EEXIST when to exists.
-using RenameNoReplaceFn = int (*)(int directory, const char* from, const char* to);
-// Internal step of WriteOriginIfAbsent for a filesystem without hard links,
-// declared here for its tests. Publishes the complete file temporary as the
-// origin record of directory unless a record exists, and removes temporary.
-// Fails with ENOTSUP when the filesystem has no rename that keeps an existing
-// file. A null function selects renameat2.
-void PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn rename_no_replace = nullptr);
 
 // Publishes by direct rename or staged copy, checking cancellation before promotion.
 void PublishCheckpoint(const Path& source, const StorageBackend& destination, const Path& storage_root,

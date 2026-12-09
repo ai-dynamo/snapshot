@@ -257,6 +257,10 @@ S3StorageBackend::PublishCheckpoint(const Path& source, CheckpointInventory inve
     WriteOrigin(publication.artifact, publication.origin, cancellation);
     publication.pending_index = UploadCheckpointPayloads(source, inventory, publication.artifact, cancellation);
   }
+  else if (!publication.origin.empty() && !Client().Head(OriginObject(publication.artifact), cancellation)) {
+    // Cleanup removed the artifact after the upload, so the index would name missing payload.
+    throw CheckpointError(Failure::STORAGE_ERROR, "the artifact was removed before its index was published");
+  }
   // Retry the saved index verbatim when the preceding publication outcome was uncertain.
   PublishIndex(publication.artifact, publication.pending_index, cancellation);
   publication.published = true;

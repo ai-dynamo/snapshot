@@ -42,12 +42,6 @@ class S3StorageBackend {
   PreparedRestore PrepareRestore(const PublishedArtifact& storage, bool metadata_only,
       TransferMode mode, Cancellation cancellation) const;
 
-  // Location of the origin record of the artifact. Rejects an invalid handle.
-  S3ObjectLocation OriginObject(const PublishedArtifact& storage) const;
-  // Writes the origin record of the artifact unless the object exists. An empty
-  // record writes nothing. The broker bounds the size of the record.
-  void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
-
   // Publishes payloads and the final index while retaining uncertain retry state.
   void PublishCheckpoint(const Path& source, CheckpointInventory inventory, CheckpointPublication& publication,
       Cancellation cancellation) const;
@@ -69,6 +63,11 @@ class S3StorageBackend {
   // confirm a retry; different bytes conflict, and an unconfirmed write reports
   // OUTCOME_UNKNOWN so callers can retry with the exact saved index.
   void PublishIndex(const PublishedArtifact& storage, const std::string& index, Cancellation cancellation) const;
+
+  // Location of the origin record of the artifact.
+  S3ObjectLocation OriginObject(const PublishedArtifact& storage) const;
+  // Writes the origin record unless the object exists. An empty record writes nothing.
+  void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
 
   // Initializes one shared rclone client safely on the first operation that needs it.
   S3Client& Client() const;

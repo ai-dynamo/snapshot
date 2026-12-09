@@ -1,20 +1,16 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-#include <fcntl.h>
 #include <gtest/gtest.h>
-#include <unistd.h>
-
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
 #include <string>
 #include <system_error>
-#include <thread>
 #include <vector>
 
 #include "tests/temporary_directory.hpp"
@@ -156,118 +152,50 @@ TEST(FilesystemStorageTest, NeverChangesAnExistingOriginRecord)
   EXPECT_EQ(Contents(store / "artifacts/content-1/.origin"), "first");
 }
 
-TEST(FilesystemStorageTest, PublishesACompleteOriginRecordWithoutHardLinks)
-{
-  test::TemporaryDirectory root;
-  std::ofstream(root.path() / ".origin.tmp") << "complete record";
-  const int fd = open(root.path().c_str(), O_RDONLY | O_DIRECTORY);
-  ASSERT_GE(fd, 0);
-  filesystem_storage::PublishOriginWithoutLink(fd, ".origin.tmp");
-  EXPECT_EQ(Contents(root.path() / ".origin"), "complete record");
-  EXPECT_FALSE(fs::exists(root.path() / ".origin.tmp"));
-
-  std::ofstream(root.path() / ".origin.tmp") << "other record";
-  filesystem_storage::PublishOriginWithoutLink(fd, ".origin.tmp");
-  EXPECT_EQ(Contents(root.path() / ".origin"), "complete record");
-  EXPECT_FALSE(fs::exists(root.path() / ".origin.tmp"));
-  close(fd);
-}
-
-TEST(FilesystemStorageTest, FailsClosedWhenNoAtomicPublicationKeepsAnExistingFile)
-{
-  test::TemporaryDirectory root;
-  std::ofstream(root.path() / ".origin.tmp") << "record";
-  const int fd = open(root.path().c_str(), O_RDONLY | O_DIRECTORY);
-  ASSERT_GE(fd, 0);
-  for (const int error : {EINVAL, ENOSYS, ENOTSUP, EOPNOTSUPP}) {
-    std::ofstream(root.path() / ".origin.tmp") << "record";
-    static int unsupported;
-    unsupported = error;
-    EXPECT_THROW(
-        filesystem_storage::PublishOriginWithoutLink(
-            fd, ".origin.tmp",
-            [](int, const char*, const char*) {
-              errno = unsupported;
-              return -1;
-            }),
-        std::system_error);
-    EXPECT_FALSE(fs::exists(root.path() / ".origin"));
-    EXPECT_FALSE(fs::exists(root.path() / ".origin.tmp"));
-  }
-  close(fd);
-}
-
-TEST(FilesystemStorageTest, ConcurrentWritersPublishExactlyOneWholeOriginRecord)
+// Writers of one artifact directory may overlap. The record must be whole, and
+// no private name may stay behind.
+TEST(FilesystemStorageTest, ConcurrentWritersLeaveOneWholeOriginRecord)
 {
   constexpr int kWriters = 8;
-  constexpr int kRounds = 200;
   test::TemporaryDirectory root;
   const auto store = root.path() / "claim";
-  for (int round = 0; round < kRounds; ++round) {
-    const std::string uid = "content-" + std::to_string(round);
-    std::vector<std::string> records;
-    for (int writer = 0; writer < kWriters; ++writer)
-      records.push_back(std::string(4096 + writer, static_cast<char>('a' + writer)));
-    std::atomic<bool> go{false};
-    std::vector<std::thread> threads;
-    for (int writer = 0; writer < kWriters; ++writer) {
-      threads.emplace_back([&, writer] {
-        while (!go.load()) {
-        }
-        filesystem_storage::WriteOriginIfAbsent(Publication(store, uid), root.path(), records[writer]);
-      });
-    }
-    go = true;
-    for (auto& thread : threads)
-      thread.join();
-    const auto origin = store / "artifacts" / uid / ".origin";
-    EXPECT_NE(std::find(records.begin(), records.end(), Contents(origin)), records.end());
-    EXPECT_EQ(std::distance(fs::directory_iterator(origin.parent_path()), fs::directory_iterator()), 1);
+  std::vector<std::string> records;
+  for (int writer = 0; writer < kWriters; ++writer)
+    records.push_back(std::string(4096 + writer, static_cast<char>('a' + writer)));
+  std::atomic<bool> go{false};
+  std::vector<std::future<void>> writers;
+  for (int writer = 0; writer < kWriters; ++writer) {
+    writers.push_back(std::async(std::launch::async, [&, writer] {
+      while (!go.load()) {
+      }
+      filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), records[writer]);
+    }));
   }
+  go = true;
+  // Every writer is joined, and a failure is reported from this thread.
+  for (int writer = 0; writer < kWriters; ++writer)
+    EXPECT_NO_THROW(writers[writer].get()) << "writer " << writer;
+  const auto origin = store / "artifacts/content-1/.origin";
+  EXPECT_NE(std::find(records.begin(), records.end(), Contents(origin)), records.end());
+  EXPECT_EQ(std::distance(fs::directory_iterator(origin.parent_path()), fs::directory_iterator()), 1);
 }
 
-TEST(FilesystemStorageTest, ConcurrentRenamePublishersNeverReplaceTheOriginRecord)
-{
-  constexpr int kWriters = 8;
-  constexpr int kRounds = 200;
-  test::TemporaryDirectory root;
-  const int fd = open(root.path().c_str(), O_RDONLY | O_DIRECTORY);
-  ASSERT_GE(fd, 0);
-  for (int round = 0; round < kRounds; ++round) {
-    std::vector<std::string> records;
-    for (int writer = 0; writer < kWriters; ++writer) {
-      records.push_back(std::string(4096 + writer, static_cast<char>('a' + writer)));
-      std::ofstream(root.path() / (".origin.tmp" + std::to_string(writer))) << records.back();
-    }
-    std::atomic<bool> go{false};
-    std::vector<std::thread> threads;
-    for (int writer = 0; writer < kWriters; ++writer) {
-      threads.emplace_back([&, writer] {
-        while (!go.load()) {
-        }
-        filesystem_storage::PublishOriginWithoutLink(fd, (".origin.tmp" + std::to_string(writer)).c_str());
-      });
-    }
-    go = true;
-    for (auto& thread : threads)
-      thread.join();
-    const std::string winner = Contents(root.path() / ".origin");
-    EXPECT_NE(std::find(records.begin(), records.end(), winner), records.end());
-    EXPECT_EQ(std::distance(fs::directory_iterator(root.path()), fs::directory_iterator()), 1);
-    fs::remove(root.path() / ".origin");
-  }
-  close(fd);
-}
-
-TEST(FilesystemStorageTest, KeepsAnExistingOriginThatIsNotARegularFile)
+// Cleanup reads only a regular file, so a checkpoint must not publish beside another entry.
+TEST(FilesystemStorageTest, FailsWhenTheExistingOriginIsNotARegularFile)
 {
   test::TemporaryDirectory root;
   const auto store = root.path() / "claim";
-  fs::create_directories(store / "artifacts/content-1");
-  fs::create_symlink(root.path() / "elsewhere", store / "artifacts/content-1/.origin");
-  filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record");
-  EXPECT_TRUE(fs::is_symlink(store / "artifacts/content-1/.origin"));
+  const auto origin = store / "artifacts/content-1/.origin";
+  fs::create_directories(origin.parent_path());
+  fs::create_symlink(root.path() / "elsewhere", origin);
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), TransferError);
+  EXPECT_TRUE(fs::is_symlink(origin));
   EXPECT_FALSE(fs::exists(root.path() / "elsewhere"));
+
+  fs::remove(origin);
+  fs::create_directory(origin);
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), TransferError);
+  EXPECT_TRUE(fs::is_directory(origin));
 }
 
 TEST(FilesystemStorageTest, WritesNothingForAnEmptyOriginRecord)

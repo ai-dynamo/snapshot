@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
 #include <random>
 #include <stdexcept>
@@ -48,22 +49,6 @@ CreateFileExclusive(int directory, const char* name, const std::string& bytes)
     throw std::system_error(error, std::generic_category(), "write origin file");
   }
   return true;
-}
-
-// Publishes the complete file temporary as the origin record of directory unless a
-// record exists, and removes temporary. A link keeps an existing record. A filesystem
-// without hard links publishes by a rename that does not replace.
-void
-PublishOrigin(int directory, const char* temporary)
-{
-  const int error = linkat(directory, temporary, directory, kOriginName, 0) == 0 ? 0 : errno;
-  if (error == EPERM || error == ENOTSUP || error == EOPNOTSUPP || error == ENOSYS) {
-    PublishOriginWithoutLink(directory, temporary);
-    return;
-  }
-  unlinkat(directory, temporary, 0);
-  if (error != 0 && error != EEXIST)
-    throw std::system_error(error, std::generic_category(), "publish origin file");
 }
 
 bool
@@ -297,35 +282,25 @@ WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root,
   const int fd = descriptor.get();
 
   struct stat existing {};
-  if (fstatat(fd, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0)
+  if (fstatat(fd, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    // Cleanup reads only a regular file, so any other entry would block it.
+    if (!S_ISREG(existing.st_mode))
+      throw TransferError(Failure::STORAGE_ERROR, "the origin record of the artifact directory is not a regular file");
     return;
+  }
   if (errno != ENOENT)
     throw std::system_error(errno, std::generic_category(), "check origin file");
 
-  // Write a private name first and publish it, so no reader sees a partial record.
+  // Write a private name first and rename it, so no reader sees a partial record.
   std::random_device entropy;
   const std::string temporary = std::string(kOriginName) + "." + std::to_string(entropy()) + std::to_string(entropy());
   if (!CreateFileExclusive(fd, temporary.c_str(), origin))
     throw std::system_error(EEXIST, std::generic_category(), "create origin file");
-  PublishOrigin(fd, temporary.c_str());
-}
-
-void
-PublishOriginWithoutLink(int directory, const char* temporary, RenameNoReplaceFn rename_no_replace)
-{
-  const int renamed = rename_no_replace ? rename_no_replace(directory, temporary, kOriginName)
-                                        : renameat2(directory, temporary, directory, kOriginName, RENAME_NOREPLACE);
-  if (renamed == 0)
-    return;
-  const int error = errno;
-  unlinkat(directory, temporary, 0);
-  if (error == EEXIST)
-    return;
-  // A plain rename could replace a record that another writer published meanwhile.
-  if (error == EINVAL || error == ENOSYS || error == ENOTSUP || error == EOPNOTSUPP)
-    throw std::system_error(ENOTSUP, std::generic_category(),
-        "publish origin file: the filesystem supports no atomic publication that keeps an existing file");
-  throw std::system_error(error, std::generic_category(), "publish origin file");
+  if (renameat(fd, temporary.c_str(), fd, kOriginName) != 0) {
+    const int error = errno;
+    unlinkat(fd, temporary.c_str(), 0);
+    throw std::system_error(error, std::generic_category(), "publish origin file");
+  }
 }
 
 void

@@ -388,7 +388,7 @@ TEST_F(BrokerFilesystemArtifactTest, RefusesAnEngineOtherThanPosixCopy)
   EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
 }
 
-TEST_F(BrokerFilesystemArtifactTest, WritesTheOriginRecordBeforeThePublicationAndNeverChangesIt)
+TEST_F(BrokerFilesystemArtifactTest, CommitLeavesTheOriginRecordAndALaterContainerKeepsIt)
 {
   Broker broker(staging_, storage_);
   const auto origin = Store() / "artifacts/content-uid/.origin";
