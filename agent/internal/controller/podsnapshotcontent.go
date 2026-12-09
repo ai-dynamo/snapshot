@@ -599,7 +599,7 @@ func (w *NodeController) attemptCheckpoint(
 	var origin []byte
 	if content.Spec.Storage != nil {
 		var err error
-		if storage, err = w.resolveStorage(content.Spec.Storage); err != nil {
+		if storage, err = w.resolveStorage(ctx, content.Spec.Storage); err != nil {
 			return nil, err
 		}
 		if origin, err = w.originRecord(ctx, content); err != nil {
