@@ -199,14 +199,12 @@ func TestRun(t *testing.T) {
 		g := k.createCapture(t, true, member{"a", node}, member{"b", otherNode})
 		s, err := connect(ctx, g.UID, "a")
 		require.NoError(t, err)
-		arrived := make(chan error, 1)
-		go func() { arrived <- s.Barrier(ctx, session.BarrierAdmitted) }()
 		require.NoError(t, k.k8s.Delete(ctx, g))
 		select {
-		case err := <-arrived:
-			require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonCancelled})
+		case <-s.Done():
+			require.ErrorIs(t, s.Err(), &session.AbortError{Reason: session.ReasonCancelled})
 		case <-time.After(timeout):
-			t.Fatal("the barrier did not end")
+			t.Fatal("the session did not end")
 		}
 		k.release(t, g)
 	})
