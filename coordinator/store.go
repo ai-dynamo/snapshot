@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
@@ -103,6 +104,19 @@ type store struct {
 	deliveries *semaphore.Weighted
 }
 
+// A delivery holds one Store slot for a GetTo caller and any read that can
+// outlive it. The last of them to finish returns the slot.
+type delivery struct {
+	slots *semaphore.Weighted
+	holds atomic.Int32
+}
+
+func (d *delivery) release() {
+	if d != nil && d.holds.Add(-1) == 0 {
+		d.slots.Release(1)
+	}
+}
+
 // key returns the bucket key of a caller's key.
 func (st *store) key(key string) (string, error) {
 	switch {
@@ -176,7 +190,7 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 	if errors.Is(err, session.ErrInsertOutcomeUnknown) {
 		// Read back the original write if it is still present. Retrying
 		// with the new revision could overwrite its delete marker.
-		found, readErr := st.lookup(ctx, k)
+		found, readErr := st.lookup(ctx, k, nil)
 		if readErr == nil && found.messageID == id {
 			return nil
 		}
@@ -225,13 +239,16 @@ func (st *store) get(ctx context.Context, key string, wait time.Duration, consum
 // room until the consumer returns. An absent key gives the room back before
 // the caller starts its metadata-only watch.
 func (st *store) read(ctx context.Context, k string, consume func([]byte)) ([]byte, error) {
+	var slot *delivery
 	if consume != nil {
 		if err := st.s.acquire(ctx, st.deliveries, 1); err != nil {
 			return nil, err
 		}
-		defer st.deliveries.Release(1)
+		slot = &delivery{slots: st.deliveries}
+		slot.holds.Store(1)
+		defer slot.release()
 	}
-	r, err := st.lookup(ctx, k)
+	r, err := st.lookup(ctx, k, slot)
 	if err == nil && consume != nil {
 		consume(r.value)
 		return nil, nil
@@ -241,12 +258,14 @@ func (st *store) read(ctx context.Context, k string, consume func([]byte)) ([]by
 
 // lookup reads the latest record of k, or reports session.ErrNotFound if k is
 // absent, within the connection's budget.
-func (st *store) lookup(ctx context.Context, k string) (record, error) {
+func (st *store) lookup(ctx context.Context, k string, slot *delivery) (record, error) {
 	if err := st.s.alive(); err != nil {
 		return record{}, err
 	}
 	var r record
-	if err := st.s.read(ctx, st.cost, latest(st.b, k, &r)); err != nil {
+	cost := st.cost
+	cost.delivery = slot
+	if err := st.s.read(ctx, cost, latest(st.b, k, &r)); err != nil {
 		return record{}, err
 	}
 	if r.deleted {
@@ -291,7 +310,7 @@ func (st *store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	found, err := st.lookup(ctx, k)
+	found, err := st.lookup(ctx, k, nil)
 	if errors.Is(err, session.ErrNotFound) {
 		return nil
 	}
