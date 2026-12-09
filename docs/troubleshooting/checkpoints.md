@@ -90,6 +90,29 @@ them.
 Whether the workload is still running is reported separately. See
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
 
+## A Checkpoint Fails with `CheckpointInterrupted`
+
+The checkpoint started to change the workload and could not finish. Usually
+the `snapshot-agent` restarted during the checkpoint. The restarted agent does
+not take the checkpoint again. It stops the container in
+`status.startedContainerID`, which can still be suspended, and fails the
+checkpoint. A container or Pod that replaced it is left alone. The same failure
+occurs when the kubelet replaced the source container between two attempts.
+The source Pod gets a `CheckpointInterrupted` event, and a
+`SourcePodTerminated` event when the agent stopped the container.
+
+If the `PodSnapshotContent` is gone before the agent stops the container, for
+example because the agent was down, the container can stay suspended. Delete
+the source Pod in that case.
+
+To find the cause, read the condition's message and the previous agent log.
+Then create a new `PodSnapshot` or `SnapshotJob`:
+
+```bash
+kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Failed")].message}'
+kubectl logs $agent -n <snapshot-ns> --all-containers --previous
+```
+
 ## A Checkpoint Fails with `ImageTooLarge`, `StagingUnavailable`, or `StoreExhausted`
 
 Three different shortages, which need different fixes:
@@ -140,6 +163,7 @@ discovers its CUDA processes and GPUs.
 **Likely causes:**
 
 - The container exited before the agent reached it
+- The container exited or was replaced after the agent inspected it
 - The runtime uses a snapshotter without an overlay upper directory
 - CUDA processes sit in nested PID namespaces
 - GPU discovery failed inside the container
@@ -200,14 +224,13 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 
-### recording that the member started
+### recording that the checkpoint started
 
-This step applies when the node agent's group controller records member status.
-After all members accept, it sets `Started` on the member's
-`PodSnapshotContent` before capture changes the source. If the write fails,
-this member stops before CUDA or CRIU starts. It reports `MemberFailed` to
-the group before the attempt deadline. If the deadline has passed, the
-coordinator determines the outcome, which can be `DeadlineExceeded`.
+The agent sets `Started` on the `PodSnapshotContent` before capture changes the
+source. For a pod group member, this happens after all members accept. If the
+write fails, the capture stops before CUDA or CRIU starts. A member reports
+`MemberFailed` to the group before the attempt deadline. If the deadline has
+passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
 
 **Likely causes:**
 
@@ -215,7 +238,7 @@ coordinator determines the outcome, which can be `DeadlineExceeded`.
 - The `PodSnapshotContent` was deleted or already failed
 
 ```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the member started'
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the checkpoint started'
 ```
 
 ### staging CUDA job file
@@ -279,6 +302,7 @@ CRIU logged.
 - A file descriptor CRIU cannot dump, such as an io_uring instance when the seccomp profile from the supported frameworks is missing, a socket to a peer outside the container, or an open file on a volume the checkpoint did not record
 - A handle on `/dev/nvidiactl` that stays open after the GPU state is checkpointed. CRIU reports it as `Can't dump file <n> of that type [20666] (chr 195:255)`. The GPU metrics of Triton Inference Server, which are on by default, cause this. Start Triton with `--allow-gpu-metrics=false`, as [Prepare a Triton Inference Server Workload](../using-snapshot/supported-frameworks/triton.md#image-and-settings) does
 - Missing ptrace permission
+- The kubelet restarted the container because its liveness probe failed during the dump. See [Pod Requirements](../reference/workload-contract.md#pod-requirements)
 
 The agent log carries the CRIU error. Check the source pod against the
 [supported frameworks](../using-snapshot/README.md).

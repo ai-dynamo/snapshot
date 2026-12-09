@@ -38,7 +38,9 @@ For the defaults a new chart version can change, see
 
 During the upgrade:
 
-- The node agent restarts on each GPU node.
+- The node agent restarts on each GPU node. Let running checkpoints finish
+  before you upgrade. A checkpoint that the restart interrupts fails with
+  `CheckpointInterrupted`.
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
 - Snapshots taken with an older version still restore. If one cannot, the
@@ -59,7 +61,9 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   three minor versions.
 - The order in which the parts finish does not matter. The new operator works
   with the old node agents, and the new node agents work with the old operator
-  and CRDs, while the rollout completes.
+  and CRDs, while the rollout completes. Until the CRDs are updated, an agent
+  that fails an interrupted checkpoint cannot stop its source container. If
+  that container stays stopped, delete the source Pod.
 
 ## How the CRDs Are Updated
 

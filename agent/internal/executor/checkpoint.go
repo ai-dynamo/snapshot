@@ -171,12 +171,13 @@ type CheckpointRequest struct {
 	// cleans up the source using the container ID recorded at start.
 	Group *group.Member
 
-	// RecordMemberStarted, for a member of a pod group, is called once the
-	// attempt has committed, right after the admitted barrier and before the
-	// member's first irreversible step, so the caller can record that the
-	// member started. An error fails the attempt: the barrier has passed, so
-	// with session.ReasonMemberFailed. Nil records nothing.
-	RecordMemberStarted func(context.Context) error
+	// RecordStarted is called right before the capture's first step that changes
+	// the workload, so the caller can record that the capture started. For a
+	// member of a pod group that is once the attempt has committed, right after
+	// the admitted barrier. An error fails the capture with the workload
+	// untouched, and a member's attempt with session.ReasonMemberFailed, since
+	// the barrier has passed. Nil records nothing.
+	RecordStarted func(context.Context) error
 }
 
 type checkpointPhaseTimings struct {
@@ -298,18 +299,19 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	if err != nil {
 		return nil, failStep(StepConfigureCheckpoint, err)
 	}
+	// checkProcesses checks that the source is still the one inspected above,
+	// after a step that waited on something else.
+	checkProcesses := func() error {
+		if err := checkPinnedContainer(ctx, rt, req.ContainerID, state.PID); err != nil {
+			return err
+		}
+		return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
+	}
 	var admitDuration time.Duration
-	var beforeGroupDump func() error
 	if req.Group != nil {
 		// Every step above only read the source or wrote to the capture's own
 		// staging, so a refusal leaves the source as Snapshot found it.
 		admitStart := time.Now()
-		checkProcesses := func() error {
-			if err := checkPinnedContainer(ctx, rt, req.ContainerID, state.PID); err != nil {
-				return err
-			}
-			return checkCaptureCUDAProcesses(state.PID, state.CUDAHostPIDs)
-		}
 		if err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, checkProcesses); err != nil {
 			return nil, failStep(StepAdmitGroup, err)
 		}
@@ -317,15 +319,22 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		if err := checkProcesses(); err != nil {
 			return nil, failStep(StepInspectSource, err)
 		}
-		if req.RecordMemberStarted != nil {
-			if err := req.RecordMemberStarted(ctx); err != nil {
-				return nil, failStep(StepRecordGroupStart, err)
-			}
-			// The source can change while the status write is in flight.
-			if err := checkProcesses(); err != nil {
-				return nil, failStep(StepInspectSource, err)
-			}
+	}
+
+	// Every step above only read the source or wrote to the capture's own
+	// staging, so a record that cannot be written leaves the source as found.
+	if req.RecordStarted != nil {
+		if err := req.RecordStarted(ctx); err != nil {
+			return nil, failStep(StepRecordStart, err)
 		}
+		// The source can change while the status write is in flight.
+		if err := checkProcesses(); err != nil {
+			return nil, failStep(StepInspectSource, err)
+		}
+	}
+
+	var beforeGroupDump func() error
+	if req.Group != nil {
 		// The dump writes the manifest again, now with the group's section.
 		data.PodGroup = groupManifest(req.Group)
 
