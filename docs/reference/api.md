@@ -319,9 +319,30 @@ Read the condition's `reason` and `message` for detail.
 | `Ready`    | For a group snapshot, every member is `Checkpointed` and the bound group content is Ready. For a group restore, every member is `Released`. For group content, every member is bound and Ready. |
 | `Failed`   | The attempt failed. |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:190217c709a24720dcd39981f5b0cc49985c8f0f7c8cf768b644544a02dc9a5a -->
+
 Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
 Once admission starts, the reason is `Admitting` while the members admit,
 or the reason for the wait or failure.
+
+The attempt commits when all members pass the admission barrier. Before that,
+the coordinator can end the session if deletion of the group resource starts
+or if a member reports failure. After the barrier, deletion in progress or a
+member failure in status does not by itself end the session. The coordinator
+still removes the session when the group resource is gone. See
+[Session Reconciliation](../../coordinator/groups/decide.go).
+
+When a member failure triggers cancellation before the barrier completes, the
+coordinator selects `DeadlineExceeded`, `Cancelled`, or `CoordinatorLost`
+from failed member status, and uses `Refused` if none of those reasons appears.
+If the deadline has passed, the coordinator records `DeadlineExceeded` in
+place of `Cancelled`. Members keep their original status reasons. See
+[Member Failure Reasons](../../coordinator/groups/attempt.go) and
+[Admission Check](../../coordinator/server/hosted_session.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Reason                  | Meaning |
 |-------------------------|---------|
