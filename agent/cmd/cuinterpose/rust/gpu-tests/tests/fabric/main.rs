@@ -231,12 +231,14 @@ fn importer() {
 }
 
 /// Passes the memory of `creator` to `importer`, runs `checkpoint` on both once the
-/// importer has mapped it, and has each check the memory after the restore.
-fn share_memory_through(checkpoint: impl FnOnce(&process::Child, &process::Child)) {
+/// importer is ready, and has each check the memory after the restore.
+fn share_memory_through(
+    importer: process::Child,
+    checkpoint: impl FnOnce(&process::Child, &process::Child),
+) {
     let creator = spawn("creator");
-    let importer = spawn("importer");
     importer.send(&creator.recv::<(Vec<u8>, usize)>());
-    assert_eq!(importer.recv::<String>(), "mapped");
+    assert_eq!(importer.recv::<String>(), "ready");
     checkpoint(&creator, &importer);
     // The importer writes, and the creator reads what it wrote.
     for child in [&importer, &creator] {
@@ -273,25 +275,27 @@ fn memory_imported_before_any_context_is_current_maps_and_restores() {
         _ => {}
     }
     require_fabric();
-    share_memory_through(|creator, importer| {
+    share_memory_through(spawn("importer"), |creator, importer| {
         shim::checkpoint(&[creator.pid(), importer.pid()], true);
     });
 }
 
-/// Imports the creator's memory before this process has a current context, then maps it
-/// on GPU 1.
-fn contextless_importer() {
+/// Import the creator's memory before this process has a current context.
+fn import_without_context() -> (CUmemGenericAllocationHandle, usize) {
     cu!(cuInit(0));
     let mut current = std::ptr::null_mut();
     cu!(cuCtxGetCurrent(&mut current));
     assert!(current.is_null());
     let (bytes, size) = channel().recv::<(Vec<u8>, usize)>();
-    // The driver permits a FABRIC import without a context, so the shim must as well.
-    let memory = import(&bytes);
+    (import(&bytes), size)
+}
+
+fn contextless_importer() {
+    let (memory, size) = import_without_context();
     cuda::make_primary_current(1);
     let address = cuda::map(memory, size, cuda::device(1));
     cuda::assert_bytes(address, CONTENTS, "importer before checkpoint");
-    channel().send(&"mapped");
+    channel().send(&"ready");
     expect("restored");
     assert_eq!(import_kinds(), [Some(FabricKind::Memory)]);
     cuda::assert_bytes(address, CONTENTS, "importer after restore");
@@ -300,6 +304,42 @@ fn contextless_importer() {
     expect("stop");
     cuda::unmap(address, size);
     cu!(cuMemRelease(memory));
+}
+
+#[test]
+fn unmapped_memory_from_a_hidden_gpu_can_be_mapped_after_restore() {
+    match process::role().as_deref() {
+        Some("creator") => return memory_creator(0),
+        Some("importer") => {
+            let (memory, size) = import_without_context();
+            assert!(cuda::properties_of(memory).location.id < 0);
+            channel().send(&"ready");
+            expect("restored");
+            cuda::make_primary_current(0);
+            let address = cuda::map(memory, size, cuda::device(0));
+            cuda::assert_bytes(address, CONTENTS, "first mapping after restore");
+            cuda::write_bytes(address, WRITTEN);
+            channel().send(&"ok");
+            expect("stop");
+            cuda::unmap(address, size);
+            cu!(cuMemRelease(memory));
+            return;
+        }
+        _ => {}
+    }
+    require_fabric();
+    let gpus = std::env::var("CUDA_VISIBLE_DEVICES").unwrap_or_else(|_| "0,1".into());
+    let second = gpus
+        .split(',')
+        .nth(1)
+        .expect("the importer needs a second GPU");
+    let importer = process::spawn_with(
+        "importer",
+        process::Options::default().env("CUDA_VISIBLE_DEVICES", second),
+    );
+    share_memory_through(importer, |creator, importer| {
+        shim::checkpoint(&[creator.pid(), importer.pid()], true);
+    });
 }
 
 #[test]
@@ -312,7 +352,7 @@ fn memory_restored_into_a_process_with_its_gpus_renumbered_stays_on_its_creators
     require_fabric();
     // The creator's GPU, which is device 1 to every process before the checkpoint.
     let creator_gpu = cuda::device_uuid(1);
-    share_memory_through(|creator, importer| {
+    share_memory_through(spawn("importer"), |creator, importer| {
         importer.send(&creator_gpu);
         shim::checkpoint_swapping_gpus(&[creator.pid(), importer.pid()], &[importer.pid()]);
     });
@@ -334,7 +374,7 @@ fn renumbered_importer() {
     let address = cuda::map(memory, size, cuda::device(0));
     cuda::assert_bytes(address, CONTENTS, "importer before checkpoint");
     let reported = reported_gpu(memory);
-    channel().send(&"mapped");
+    channel().send(&"ready");
     let creator_gpu = channel().recv::<[u8; 16]>();
     expect("restored");
     assert_eq!(cuda::device_uuid(0), creator_gpu, "device 0 after restore");

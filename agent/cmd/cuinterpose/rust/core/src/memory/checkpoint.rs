@@ -3,9 +3,8 @@
 
 //! Validate, inspect, and update the local checkpoint state.
 
-use super::vmm::{Allocation, Mapping, access_metadata, context_device, location_metadata};
+use super::vmm::{Allocation, Mapping, access_metadata, location_metadata};
 use super::{Memblock, ProcessState, sharing};
-use crate::driver::Context;
 use crate::error::{Error, Result};
 use crate::runtime;
 use cudarc::driver::sys::CUresult::*;
@@ -316,11 +315,8 @@ impl ProcessState {
                     // FABRIC holders import the owner's new handle, wherever the owner runs.
                     if let Some(old) = allocation.fabric {
                         let new = super::fabric::replacement(replacements, old)?;
-                        allocation.driver = Some(Context::run(
-                            allocation.context,
-                            context_device(&allocation.properties),
-                            || crate::driver::import_fabric(&new),
-                        )?);
+                        // Import needs no context, and the creator's GPU can be invisible here.
+                        allocation.driver = Some(crate::driver::import_fabric(&new)?);
                         allocation.fabric = Some(new);
                         continue;
                     }

@@ -747,13 +747,15 @@ mod tests {
         use cudarc::driver::sys::*;
         use std::collections::BTreeSet;
         use std::ffi::{CStr, c_void};
-        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
         use std::sync::{Condvar, Mutex};
         use std::time::Duration;
 
         /// The handles that imports returned and no release took back.
         static LIVE: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
         static IMPORTS: AtomicU64 = AtomicU64::new(0);
+        pub(super) static CURRENT_CONTEXT: AtomicUsize = AtomicUsize::new(0x77);
+        pub(super) static IMPORT_DEVICE: AtomicI32 = AtomicI32::new(1);
         /// Set to make the next property query fail.
         pub(super) static REFUSE_QUERY: AtomicBool = AtomicBool::new(false);
 
@@ -831,7 +833,18 @@ mod tests {
         }
 
         unsafe extern "C" fn cuCtxGetCurrent(context: *mut *mut c_void) -> CUresult {
-            unsafe { context.write(0x77 as *mut c_void) };
+            unsafe { context.write(CURRENT_CONTEXT.load(Ordering::SeqCst) as *mut c_void) };
+            CUDA_SUCCESS
+        }
+
+        unsafe extern "C" fn cuDevicePrimaryCtxRetain(
+            out: *mut *mut c_void,
+            device: CUdevice,
+        ) -> CUresult {
+            if device < 0 {
+                return CUresult::CUDA_ERROR_INVALID_DEVICE;
+            }
+            unsafe { out.write(0x77 as *mut c_void) };
             CUDA_SUCCESS
         }
 
@@ -867,7 +880,7 @@ mod tests {
                 unsafe {
                     (*properties).location = CUmemLocation {
                         type_: CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
-                        id: 1,
+                        id: IMPORT_DEVICE.load(Ordering::SeqCst),
                     }
                 };
             }
@@ -985,6 +998,7 @@ mod tests {
             }
             table!(
                 cuCtxGetCurrent,
+                cuDevicePrimaryCtxRetain,
                 cuCtxGetDevice,
                 cuMemImportFromShareableHandle,
                 cuMemGetAllocationPropertiesFromHandle,
@@ -1130,6 +1144,57 @@ mod tests {
                 };
                 let records = records();
                 assert!(records.contains(&binding), "{records:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn an_unmapped_import_restores_when_its_creator_has_no_local_device() {
+        use crate::memory::checkpoint::{begin, execute};
+        use cuinterpose_protocol::{AllocationOwner, Operation};
+        use std::sync::atomic::Ordering::SeqCst;
+
+        with_driver(
+            "an_unmapped_import_restores_when_its_creator_has_no_local_device",
+            || {
+                fake::CURRENT_CONTEXT.store(0, SeqCst);
+                fake::IMPORT_DEVICE.store(-2, SeqCst);
+                let memory = import_handle(2);
+                let allocation = importer_reference(&handle(2));
+                begin(&[ImportKind {
+                    allocation,
+                    kind: FabricKind::Memory,
+                }])
+                .unwrap();
+                for operation in [
+                    Operation::PrepareMulticast,
+                    Operation::SaveAllocations {
+                        owners: vec![AllocationOwner {
+                            allocation,
+                            owner_pid: u32::MAX,
+                        }],
+                    },
+                    Operation::PrepareUnicast,
+                    Operation::LoadAllocations,
+                    Operation::RestoreUnicast {
+                        replacements: vec![replaced(2, 4)],
+                    },
+                    Operation::RestoreMulticastCreators,
+                    Operation::RestoreMulticastImporters {
+                        replacements: vec![],
+                    },
+                    Operation::RestoreMulticastDevices,
+                    Operation::RestoreMulticastBindings,
+                ] {
+                    execute(&operation).unwrap();
+                }
+                assert!(!fake::live(2));
+                assert!(fake::live(4));
+                fake::CURRENT_CONTEXT.store(0x77, SeqCst);
+                handlers::cuMemMap(0x20_0000, SIZE, 0, memory, 0).unwrap();
+                handlers::cuMemUnmap(0x20_0000, SIZE).unwrap();
+                release(memory);
+                assert!(!fake::live(4));
             },
         );
     }
