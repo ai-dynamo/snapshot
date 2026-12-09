@@ -227,11 +227,21 @@ The operator reports these fields in `status`.
 | `members[].message`     | string                         | Details about the phase, at most 1024 characters. |
 | `conditions`            | []Condition                    | See [Pod Group Conditions](#pod-group-conditions). |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:159663816950e1495d8a8c62b4b825e458d488b364c99897f2a92ff392001aef -->
+
 The member's `sourcePod`, `podSnapshot`, and `startedAt` are write-once.
 An unfinished member reaches `Checkpointed` when its bound
 `PodSnapshotContent` matches the recorded UID and is Ready. A failed
 `PodSnapshot` or a deleted pinned `PodSnapshot` takes precedence.
 `Checkpointed` and `Failed` are final.
+
+When you delete a group snapshot, the operator keeps its group content while
+an unfinished restore references the snapshot's name and UID. See the
+[snapshot deletion check](../../operator/internal/controller/podgroupsnapshot_reconciler.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### PodGroupSnapshotContent
 
@@ -323,16 +333,28 @@ Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
 Once admission starts, the reason is `Admitting` while the members admit,
 or the reason for the wait or failure.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ae4f75eeb2f384c6fc104e01155abb4637979e715dc1500745323efa525d7524 -->
+
+During formation, `Formed=False` reports the first blocker in the order below.
+See the [formation checks](../../operator/internal/controller/podgrouprestore_formation.go).
+
 | Reason                  | Meaning |
 |-------------------------|---------|
-| `MembersMissing`        | One or more declared restore members have no Pod. |
-| `DuplicateMember`       | More than one Pod names the same member ID. |
+| `SnapshotNotReady`      | The snapshot or its bound artifacts are not ready for restore. |
 | `MemberNotCaptured`     | A restore Pod names an ID absent from the snapshot. |
+| `DuplicateMember`       | More than one Pod names the same member ID. |
 | `PodContractInvalid`    | A recorded restore Pod fails the Pod contract. |
+| `MembersMissing`        | One or more declared members lack a claimed restore Pod, or the attempt has reached its Pod registration limit. |
 | `PodNotScheduled`       | A restore Pod has no assigned node. |
 | `NodeNotGroupCapable`   | The node lacks a Ready agent that supports groups. |
-| `DestinationNotRunning` | A destination container is not running. |
-| `SnapshotNotReady`      | The snapshot exists and is waiting to become Ready. |
+| `DestinationNotRunning` | A destination container is not running or the Pod has no IPv4 primary IP. |
+
+Other reasons describe admission, progress, or failure.
+
+| Reason                  | Meaning |
+|-------------------------|---------|
 | `SourcePodUnscheduled`  | A source Pod has no assigned node. |
 | `AgentNotReady`         | A source node lacks a Ready agent that supports groups. The message names the nodes and why. |
 | `PreviousGroupCleanup`  | Admission waits for an earlier group's member `PodSnapshot`s to be deleted. |
@@ -350,6 +372,8 @@ or the reason for the wait or failure.
 | `ArtifactUnavailable`  | A member's snapshot cannot be restored. |
 | `TargetPodDeleted`     | A restore Pod was lost or replaced after formation. |
 | `PodIPChanged`         | A restore Pod's IP or destination container changed after pinning. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Restore
 

@@ -155,10 +155,24 @@ Pod groups are alpha. See
 | `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
 | `podGroups.formationTimeout` | `30m`   | Time allowed to form the group after the operator first sees a recorded Pod on a node. A duration in whole seconds, from `1s` to `24h`. |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:128c4a4d4e2d25220031048aaa6b28ea078f62761ed945f0d76ec9f44d4753a6 -->
+
+See [Limitations and Known Issues](../overview/limitations.md#current-limitations)
+for node agent support.
+
+To set the bounds directly on the operator, use the
+[operator flags](../../operator/cmd/manager/pod_group_config.go)
+`--pod-group-restore-deadline` and `--pod-group-formation-timeout`.
+These flags use the same defaults and bounds as the Helm values.
+
 With `rbac.create: true`, enabling pod groups grants the operator access to
 `PodGroupRestore` objects and permission to patch Pods across namespaces to
 claim restore targets. Grant users or workload controllers read access to
 `podgrouprestores` in the workload namespace if they need to observe attempts.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Turn Pod Groups Off
 
