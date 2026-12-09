@@ -79,10 +79,11 @@ and `--coordinator-server-name`.
 
 The issuer identifies its resources with both
 `app.kubernetes.io/managed-by: snapshot-operator` and
-`app.kubernetes.io/component: coordinator-tls`. If a Secret or ConfigMap at a
-configured name has missing or different values, the issuer leaves it
-unchanged and logs a name collision. Set the flag shown in the error to an
-unused name, or ask the resource owner to free the configured name.
+`app.kubernetes.io/component: coordinator-tls`. It requires type `Opaque` for
+the CA Secret and `kubernetes.io/tls` for the serving Secret. If these labels
+or the Secret type differ, the issuer leaves the existing resource unchanged
+and logs a name collision. Set the flag shown in the error to an unused name,
+or ask the resource owner to free the configured name.
 
 The built-in issuer generates ECDSA P-256 keys. It creates a CA that is valid
 for 10 years and replaces it only when it is missing, invalid, or expired.

@@ -158,7 +158,6 @@ func TestIssuerRepairsResources(t *testing.T) {
 		{"bundle lost", removeResource(bundle), bundleOnly},
 		{"serving Secret lost", removeResource(serving), servingOnly},
 		{"CA key mismatched", damageResource(ca, func(r *issuerResources) {
-			r.ca.Type = "example.com/ca"
 			r.ca.Data[caKeyKey] = r.serving.Data[corev1.TLSPrivateKeyKey]
 		}), all},
 		{"CA certificate is malformed", damageResource(ca, func(r *issuerResources) {
@@ -186,7 +185,6 @@ func TestIssuerRepairsResources(t *testing.T) {
 			r.bundle.Data[bundleKey] += string(r.serving.Data[corev1.TLSCertKey])
 		}), bundleOnly},
 		{"serving key mismatched", damageResource(serving, func(r *issuerResources) {
-			r.serving.Type = corev1.SecretTypeOpaque
 			r.serving.Data[corev1.TLSPrivateKeyKey] = r.ca.Data[caKeyKey]
 		}), servingOnly},
 		{"serving certificate is malformed", damageResource(serving, func(r *issuerResources) {
@@ -237,42 +235,63 @@ func TestIssuerRepairsResources(t *testing.T) {
 	}
 }
 
-// TestIssuerRejectsNameCollisions covers unlabeled resources, resources
-// managed by another tool, and operator resources without the TLS component.
+// TestIssuerRejectsNameCollisions checks both the management labels and the
+// Secret type before the issuer uses or repairs an existing resource.
 func TestIssuerRejectsNameCollisions(t *testing.T) {
 	cfg := issuerConfig("snapshot")
+	seed := fake.NewClientBuilder().Build()
+	require.NoError(t, NewIssuer(cfg, seed, seed).Reconcile(t.Context(), issuedAt))
+
 	for _, tt := range []struct {
-		name, kind, flag string
-		change           func(*issuerResources) client.Object
+		name, kind, flag, reason string
+		change                   func(*issuerResources) client.Object
 	}{
-		{"unlabeled CA", "Secret", "--coordinator-ca-secret", func(r *issuerResources) client.Object {
+		{"unlabeled CA", "Secret", "--coordinator-ca-secret", "issuer labels", func(r *issuerResources) client.Object {
 			r.ca.Labels = nil
 			r.ca.Data = map[string][]byte{"foreign": []byte("another component's data")}
 			return &r.ca
 		}},
-		{"bundle managed by another tool", "ConfigMap", "--coordinator-ca-bundle", func(r *issuerResources) client.Object {
+		{"foreign bundle", "ConfigMap", "--coordinator-ca-bundle", "issuer labels", func(r *issuerResources) client.Object {
 			r.bundle.Labels[operatortypes.ManagedByLabel] = "storage-admin"
 			r.bundle.Data = map[string]string{"bundle.pem": "another component's bundle"}
 			r.bundle.BinaryData = map[string][]byte{"metadata": {1, 2, 3}}
 			return &r.bundle
 		}},
-		{"serving Secret with an issuer label removed", "Secret", "--coordinator-tls-secret", func(r *issuerResources) client.Object {
+		{"missing component label", "Secret", "--coordinator-tls-secret", "issuer labels", func(r *issuerResources) client.Object {
 			delete(r.serving.Labels, "app.kubernetes.io/component")
 			return &r.serving
 		}},
+		{"wrong CA Secret type", "Secret", "--coordinator-ca-secret", `has type "kubernetes.io/tls", expected "Opaque"`,
+			func(r *issuerResources) client.Object {
+				r.ca.Type = corev1.SecretTypeTLS
+				r.ca.Data[corev1.TLSCertKey] = r.ca.Data[caCertKey]
+				r.ca.Data[corev1.TLSPrivateKeyKey] = r.ca.Data[caKeyKey]
+				r.bundle.Data = nil // The CA collision must stop the later bundle repair.
+				return &r.ca
+			},
+		},
+		{"wrong serving Secret type", "Secret", "--coordinator-tls-secret", `has type "Opaque", expected "kubernetes.io/tls"`,
+			func(r *issuerResources) client.Object {
+				r.serving.Type = corev1.SecretTypeOpaque
+				return &r.serving
+			},
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			fixtures := readResources(t, seed, cfg)
+			obj := tt.change(fixtures)
 			c := fake.NewClientBuilder().Build()
-			issuer := NewIssuer(cfg, c, c)
-			require.NoError(t, issuer.Reconcile(t.Context(), issuedAt))
+			for _, fixture := range fixtures.objects() {
+				fixture.SetResourceVersion("")
+				require.NoError(t, c.Create(t.Context(), fixture))
+			}
 			before := readResources(t, c, cfg)
-			obj := tt.change(before)
-			require.NoError(t, c.Update(t.Context(), obj))
 
-			err := issuer.Reconcile(t.Context(), issuedAt)
-			assert.ErrorContains(t, err, "name collision")
+			err := NewIssuer(cfg, c, c).Reconcile(t.Context(), issuedAt)
+			require.ErrorContains(t, err, "name collision")
 			assert.ErrorContains(t, err, tt.kind+" "+client.ObjectKeyFromObject(obj).String())
 			assert.ErrorContains(t, err, tt.flag)
+			assert.ErrorContains(t, err, tt.reason)
 			assert.Equal(t, before, readResources(t, c, cfg))
 		})
 	}

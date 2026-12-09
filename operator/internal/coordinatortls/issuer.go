@@ -68,8 +68,8 @@ func (i *Issuer) Reconcile(ctx context.Context, now time.Time) error {
 }
 
 func (i *Issuer) ensureCA(ctx context.Context, now time.Time) (*authority, error) {
-	secret := &corev1.Secret{ObjectMeta: i.meta(i.cfg.CASecret)}
-	if err := i.readResource(ctx, secret, "Secret", "--coordinator-ca-secret"); err != nil {
+	secret, err := i.readSecret(ctx, i.cfg.CASecret, "--coordinator-ca-secret", corev1.SecretTypeOpaque)
+	if err != nil {
 		return nil, fmt.Errorf("read the coordinator's CA Secret: %w", err)
 	}
 	ca, invalid := validCA(secret.Data[caCertKey], secret.Data[caKeyKey], now)
@@ -79,9 +79,6 @@ func (i *Issuer) ensureCA(ctx context.Context, now time.Time) (*authority, error
 	certPEM, keyPEM, err := newCA(now)
 	if err != nil {
 		return nil, fmt.Errorf("create the coordinator's CA: %w", err)
-	}
-	if secret.ResourceVersion == "" {
-		secret.Type = corev1.SecretTypeOpaque
 	}
 	secret.Data = map[string][]byte{caCertKey: certPEM, caKeyKey: keyPEM}
 	if err := i.write(ctx, secret); err != nil {
@@ -114,8 +111,8 @@ func (i *Issuer) ensureBundle(ctx context.Context, ca *authority) error {
 }
 
 func (i *Issuer) ensureServing(ctx context.Context, ca *authority, now time.Time) error {
-	secret := &corev1.Secret{ObjectMeta: i.meta(i.cfg.TLSSecret)}
-	if err := i.readResource(ctx, secret, "Secret", "--coordinator-tls-secret"); err != nil {
+	secret, err := i.readSecret(ctx, i.cfg.TLSSecret, "--coordinator-tls-secret", corev1.SecretTypeTLS)
+	if err != nil {
 		return fmt.Errorf("read the coordinator's serving Secret: %w", err)
 	}
 	invalid := validServing(secret.Data[corev1.TLSCertKey], secret.Data[corev1.TLSPrivateKeyKey],
@@ -127,15 +124,28 @@ func (i *Issuer) ensureServing(ctx context.Context, ca *authority, now time.Time
 	if err != nil {
 		return fmt.Errorf("sign the coordinator's serving certificate: %w", err)
 	}
-	if secret.ResourceVersion == "" {
-		secret.Type = corev1.SecretTypeTLS
-	}
 	secret.Data = map[string][]byte{corev1.TLSCertKey: certPEM, corev1.TLSPrivateKeyKey: keyPEM}
 	if err := i.write(ctx, secret); err != nil {
 		return fmt.Errorf("write the coordinator's serving Secret: %w", err)
 	}
 	i.cfg.Log.Info("Issued the coordinator's serving certificate", "secret", secret.Name, "reason", invalid.Error())
 	return nil
+}
+
+// readSecret sets the type for a new Secret and checks it on an existing one.
+func (i *Issuer) readSecret(ctx context.Context, name, flag string, expectedType corev1.SecretType) (*corev1.Secret, error) {
+	secret := &corev1.Secret{ObjectMeta: i.meta(name)}
+	if err := i.readResource(ctx, secret, "Secret", flag); err != nil {
+		return nil, err
+	}
+	switch {
+	case secret.ResourceVersion == "":
+		secret.Type = expectedType
+	case secret.Type != expectedType:
+		return nil, fmt.Errorf("name collision: Secret %s selected by %s has type %q, expected %q",
+			client.ObjectKeyFromObject(secret), flag, secret.Type, expectedType)
+	}
+	return secret, nil
 }
 
 // readResource accepts an absent resource or one managed by this issuer.
