@@ -291,14 +291,22 @@ certificate: the CA Secret, the serving Secret, and the trust bundle ConfigMap.
 Uninstalling Snapshot, turning `podGroups.enabled` off, or switching to your own
 certificates leaves these resources, including the CA's private key.
 
-Once the operator is uninstalled, or runs without its coordinator TLS flags,
-delete the three resources by name. Use the namespace from
+After you uninstall the operator or disable its coordinator TLS flags, look up
+the three resources by name. Use the namespace from
 `--coordinator-tls-namespace` and the names from `--coordinator-ca-secret`,
 `--coordinator-tls-secret`, and `--coordinator-ca-bundle`. With the chart, they
 are in the release namespace, named as [Pod
 Groups](../reference/helm-values.md#pod-groups) lists.
 
 ```bash
-kubectl delete --namespace <tls-namespace> \
+kubectl get --namespace <tls-namespace> --show-labels \
   secret/<ca-secret-name> secret/<serving-secret-name> configmap/<trust-bundle-name>
+```
+
+Verify both issuer labels on each resource and the expected type on each
+Secret. See [Built-in Coordinator TLS](#built-in-coordinator-tls). Delete each
+matching resource by name. Leave other resources in place.
+
+```bash
+kubectl delete <kind>/<name> --namespace <tls-namespace>
 ```

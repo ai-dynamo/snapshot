@@ -53,7 +53,14 @@ agent needs.
 ### Pod Groups
 
 With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
-of the agent. Helm still waits for the coordinator when you use `--wait`.
+of the agent. Helm can finish before all coordinator Pods are ready, even with
+`--wait`. After the upgrade, check the rollout with your DaemonSet name and
+namespace.
+
+```bash
+kubectl rollout status daemonset/snapshot-coordinator --namespace snapshot
+```
+
 See [A Coordinator Pod Stays Unready](../troubleshooting/agent.md#a-coordinator-pod-stays-unready).
 
 Changing values used only by the coordinator, such as `coordinator.resources`,
