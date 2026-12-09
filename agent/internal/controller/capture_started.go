@@ -35,6 +35,11 @@ const startedMessage = "The checkpoint is about to change the source container"
 // checkpoint that recorded it was interrupted.
 var errCaptureAlreadyStarted = errors.New("a checkpoint that started is never run again")
 
+// errContentSettled is a work order that is already Ready, Failed or being
+// deleted when the agent records the start. Whatever settled it also wrote its
+// outcome, so the caller writes nothing.
+var errContentSettled = errors.New("the work order is already settled")
+
 // Why a checkpoint that started cannot continue.
 var (
 	errAgentRestarted = fmt.Errorf("the agent restarted after the checkpoint started, and %w", errCaptureAlreadyStarted)
@@ -56,21 +61,25 @@ func contentStarted(content *snapshotv1alpha1.PodSnapshotContent) bool {
 // recordStarted records Started and the source container on content in one
 // status write, right before the checkpoint changes the workload. It writes
 // through content so later status writes use the version that recorded the
-// start. A content that already records a start is read into content, and
-// errCaptureAlreadyStarted is returned. sent reports a write that reached the
-// API server without a conflict, which may have landed even when it returned
-// an error.
+// start. A content that is Ready, Failed or being deleted returns
+// errContentSettled, even when it records a start. Otherwise a content that
+// already records a start is read into content, and errCaptureAlreadyStarted is
+// returned. sent reports a write that reached the API server without a
+// conflict, which may have landed even when it returned an error.
 func recordStarted(
 	ctx context.Context, c client.Client, content *snapshotv1alpha1.PodSnapshotContent, containerID, message string,
 ) (sent bool, err error) {
 	current := content.DeepCopy()
 	for attempt := 0; ; attempt++ {
+		// Checked before Started. A content read again after a conflict may be
+		// one this agent process already failed, and its own start must not let
+		// the checkpoint run again.
+		if !current.DeletionTimestamp.IsZero() || isContentTerminal(current) {
+			return false, fmt.Errorf("%w: PodSnapshotContent %s", errContentSettled, current.Name)
+		}
 		if contentStarted(current) {
 			*content = *current
 			return false, errCaptureAlreadyStarted
-		}
-		if !current.DeletionTimestamp.IsZero() || isContentTerminal(current) {
-			return false, fmt.Errorf("PodSnapshotContent %s ended before the checkpoint started", current.Name)
 		}
 		if attempt == readyStatusConflictLimit {
 			break

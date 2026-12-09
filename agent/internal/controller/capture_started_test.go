@@ -354,6 +354,62 @@ func TestReconcileCapture_AgentRetriesACheckpointItStarted(t *testing.T) {
 	}
 }
 
+// A queued delivery can run before the cache shows that the work order
+// settled. The start's write then conflicts, and the content read again is
+// Failed or being deleted. That ends the reconcile without a dump, a status
+// write or an event, even when the content records a start.
+func TestReconcileCapture_AgentLeavesAWorkOrderThatSettledBehindItsCache(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name   string
+		settle func(t *testing.T, w *NodeController, name string)
+	}{
+		{name: "this agent process failed it after its dump failed", settle: func(t *testing.T, w *NodeController, name string) {
+			require.NoError(t, w.reconcileCapture(ctx, name))
+			got := getContent(t, w, name)
+			require.True(t, contentStarted(got))
+			require.True(t, isContentFailed(got))
+		}},
+		{name: "it failed after another agent process started it", settle: func(t *testing.T, w *NodeController, name string) {
+			live := getContent(t, w, name)
+			startedElsewhere(live, "containerd://abc123")
+			meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionFailed, Status: metav1.ConditionTrue, Reason: reasonCheckpointFailed,
+			})
+			require.NoError(t, w.client.Status().Update(ctx, live))
+		}},
+		{name: "it is being deleted", settle: func(t *testing.T, w *NodeController, name string) {
+			require.NoError(t, w.client.Delete(ctx, getContent(t, w, name)))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			content.Finalizers = []string{"test-finalizer"}
+			w := makeNodeController(t, &fakeCheckpointer{}, content, makeSourcePod())
+			stopped := recordStops(w)
+			dumps := 0
+			w.checkpointFn = startThenDump(func() error {
+				dumps++
+				return errors.New("dump failed")
+			})
+			tc.settle(t, w, content.Name)
+			settled := getContent(t, w, content.Name)
+			dumps = 0
+			events := w.clientset.(*fake.Clientset)
+			actions := len(events.Actions())
+
+			require.NoError(t, w.reconcileCapture(ctx, content.Name))
+
+			assert.Zero(t, dumps)
+			assert.Empty(t, *stopped)
+			assert.Len(t, events.Actions(), actions, "no event is sent")
+			got := getContent(t, w, content.Name)
+			assert.Equal(t, settled.ResourceVersion, got.ResourceVersion, "no status is written")
+			assert.False(t, isContentReady(got))
+		})
+	}
+}
+
 // A container that replaced the one the checkpoint started on was never
 // changed, and the record cannot name it. The agent that started the
 // checkpoint fails it instead of taking the replacement.

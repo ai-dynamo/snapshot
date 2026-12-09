@@ -326,6 +326,10 @@ func (w *NodeController) runCheckpoint(
 		if err == nil {
 			return w.markCheckpointReady(ctx, content, artifactPath, containerName, artifact)
 		}
+		// Settled while the cache lagged behind. Its outcome is already written.
+		if errors.Is(err, errContentSettled) {
+			return nil
+		}
 		if errors.Is(err, errCaptureAlreadyStarted) {
 			return w.failInterruptedCapture(ctx, content, pod, containerName, err)
 		}
