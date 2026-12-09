@@ -115,6 +115,10 @@ bucket instead, set `storage.type: s3`.
   }
   ```
 
+  The rule removes old versions for good. After one day, bucket versioning
+  cannot restore a deleted snapshot. One day is only an example. Choose the
+  retention period that your site needs.
+
 ### Required S3 Settings
 
 With `storage.type: s3`, set these values:
