@@ -890,6 +890,8 @@ func TestFinal(t *testing.T) {
 	})
 
 	t.Run("at its deadline", func(t *testing.T) {
+		names := nodes(t, 1)
+		h := startHost(t, names[0], coordinatortest.StartUnready(t))
 		g := createCapture(t, []member{{"a", names[0]}}, true, false)
 		h.awaitHeld(t, g.UID, true)
 		h.connect(t, g.UID, "a")
