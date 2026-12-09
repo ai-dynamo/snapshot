@@ -917,6 +917,51 @@ func TestSnapshotReconciler_EnsureFinalizerAddsThenProceeds(t *testing.T) {
 	assert.Equal(t, "podsnapshotcontent-snap-uid", *bound.Status.BoundPodSnapshotContentName)
 }
 
+// The PodSnapshot spec is immutable, and a typed Update drops an explicit empty snapshotStoreName
+// from the body, so the API server would refuse the write. The finalizer is written with a patch
+// that never carries the spec.
+func TestSnapshotReconciler_FinalizerIsWrittenWithoutTheSpec(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	now := metav1.Now()
+	var bodies []string
+	funcs := interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
+				return errors.New("a PodSnapshot must be patched, not updated")
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*snapshotv1alpha1.PodSnapshot); ok {
+				body, err := patch.Data(obj)
+				require.NoError(t, err)
+				bodies = append(bodies, string(body))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}
+
+	add := &snapshotv1alpha1.PodSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "podsnapshot-abc123", Namespace: "inference", UID: types.UID("snap-uid")},
+		Spec: snapshotv1alpha1.PodSnapshotSpec{
+			Source: snapshotv1alpha1.PodSnapshotSource{PodRef: snapshotv1alpha1.PodReference{Name: "worker-0"}},
+		},
+	}
+	r := makeSnapshotReconcilerWithInterceptor(s, funcs, add, scheduledPod())
+	reconcileSnapshot(t, r, add.Name)
+
+	drop := makeSnapshotForReconcile()
+	drop.DeletionTimestamp = &now
+	r = makeSnapshotReconcilerWithInterceptor(s, funcs, drop)
+	reconcileSnapshot(t, r, drop.Name)
+
+	require.Len(t, bodies, 2)
+	for _, body := range bodies {
+		assert.Contains(t, body, "finalizers")
+		assert.NotContains(t, body, "spec")
+	}
+}
+
 func TestSnapshotReconciler_DeleteWithNoFinalizerIsNoop(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	now := metav1.Now()

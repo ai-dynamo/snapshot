@@ -127,8 +127,9 @@ func (sr *PodSnapshotReconciler) ensureFinalizer(ctx context.Context, snap *snap
 	if controllerutil.ContainsFinalizer(snap, podSnapshotFinalizer) {
 		return false, nil
 	}
+	original := snap.DeepCopy()
 	controllerutil.AddFinalizer(snap, podSnapshotFinalizer)
-	if err := sr.Update(ctx, snap); err != nil {
+	if err := sr.Patch(ctx, snap, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return false, fmt.Errorf("add snapshot finalizer: %w", err)
 	}
 	return true, nil
@@ -563,8 +564,9 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 	// that downtime would leak. A future GC/cleanup policy will reclaim unbound content.
 	contentName := ptr.Deref(snap.Status.BoundPodSnapshotContentName, "")
 	if contentName == "" {
+		original := snap.DeepCopy()
 		controllerutil.RemoveFinalizer(snap, podSnapshotFinalizer)
-		if err := sr.Update(ctx, snap); err != nil {
+		if err := sr.Patch(ctx, snap, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 			return ctrl.Result{}, fmt.Errorf("remove snapshot finalizer: %w", err)
 		}
 		return ctrl.Result{}, nil
@@ -582,8 +584,9 @@ func (sr *PodSnapshotReconciler) handleDelete(ctx context.Context, snap *snapsho
 		return ctrl.Result{}, fmt.Errorf("confirm PodSnapshotContent %q deleted: %w", contentName, err)
 	}
 
+	original := snap.DeepCopy()
 	controllerutil.RemoveFinalizer(snap, podSnapshotFinalizer)
-	if err := sr.Update(ctx, snap); err != nil {
+	if err := sr.Patch(ctx, snap, client.MergeFromWithOptions(original, client.MergeFromWithOptimisticLock{})); err != nil {
 		return ctrl.Result{}, fmt.Errorf("remove snapshot finalizer: %w", err)
 	}
 	return ctrl.Result{}, nil
