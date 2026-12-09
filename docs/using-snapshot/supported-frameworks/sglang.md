@@ -35,35 +35,21 @@ probe waits for a `ready-for-snapshot` file, which SGLang does not write. See
 
 ### After the Restore
 
-In a restore container, Snapshot runs its restore proxy in place of the server
-command and restores the checkpointed server, which is still paused. After
-Snapshot writes `restore-complete`, the `resume` container of the restore pod
-sends `POST /checkpoint/restore`. The server then allocates the KV cache again
-and continues generation. `GET /ready` returns a 200 status only after the
-server resumes, and the restore pod is Ready when it does.
+After restore, the `resume` container of the restore pod sends
+`POST /checkpoint/restore` with the admin API key. The server then allocates
+the KV cache again and continues generation. `GET /ready` returns a 200 status
+only after the server resumes.
 To check that the restore worked, see
 [Verify the Restored Pod](../restore.md#verify-the-restored-pod).
 
-`resume` sends the request again until it gets a 200 status, and then stays
-idle. If SGLang reports that the restore failed, `resume` exits with an error.
-The request needs the admin API key, and a `postRestore` hook sends no
-credentials. For this reason, the recipe sets no `postRestore` hook.
-
 ### Image and Settings
 
-The capture manifests run the tested SGLang nightly development image
-(`nightly-dev-20261209-3517ced1`) unmodified. The capture and restore manifests
-read the admin API key from the `sglang-admin-api-key` Secret created in
+The capture manifests run the tested SGLang nightly image unmodified, and read
+the admin API key from the `sglang-admin-api-key` Secret created in
 [Create the Admin API Key Secret](#create-the-admin-api-key-secret). SGLang
 1.0.0 and earlier do not have the `/checkpoint` routes.
-
-`--checkpoint-prepare-on-startup` requires the admin API key, and the
-`/checkpoint` routes accept only requests that send it. The restored server
-keeps the key that it read when it started, so keep the same key in the Secret
-from the checkpoint to the restore.
-`SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` lets `/health` answer without
-a generation, which a paused server does not run. `--host 0.0.0.0` makes the
-server answer on the pod IP, where the probes send their requests.
+`SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` lets `/health` answer while the
+server is paused.
 
 ### Model Cache
 
@@ -96,7 +82,9 @@ kubectl create secret generic sglang-admin-api-key \
 ```
 
 `kubectl create secret` fails if the Secret already exists. All SGLang recipes
-in the namespace use the same Secret, so create it once.
+in the namespace use the same Secret. Keep the same key in it from the
+checkpoint to the restore, because the restored server keeps the key that it
+read when it started.
 
 ## Choose the Model
 
