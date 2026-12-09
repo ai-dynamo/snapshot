@@ -43,6 +43,16 @@ func validateContentBinding(storeID string, enabled bool) error {
 	return nil
 }
 
+// validateSnapshotNamespace refuses binding without the namespace of the pod,
+// because the SnapshotStore controller does not run without it and no store
+// becomes Ready.
+func validateSnapshotNamespace(namespace string, bindingEnabled bool) error {
+	if bindingEnabled && namespace == "" {
+		return fmt.Errorf("bind-new-contents requires POD_NAMESPACE")
+	}
+	return nil
+}
+
 // loadStorageConfig reads and decodes the chart-rendered storage.yaml.
 // configPath == "" is the legacy mode: older deployments supply only
 // snapshot-storage-base-path and no resolved backend configuration at all.

@@ -70,6 +70,10 @@ func main() {
 		ctrl.Log.Error(err, "invalid content binding configuration")
 		os.Exit(1)
 	}
+	if err := validateSnapshotNamespace(os.Getenv("POD_NAMESPACE"), *bindNewContents); err != nil {
+		ctrl.Log.Error(err, "invalid content binding configuration")
+		os.Exit(1)
+	}
 	if *pageBrokerS3ConfigNamespace == "" {
 		*pageBrokerS3ConfigNamespace = os.Getenv("POD_NAMESPACE")
 	}

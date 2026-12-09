@@ -514,8 +514,8 @@ var errStoreReplaced = errors.New("snapshot store was replaced by a store with a
 
 // confirmStoreStillUsable reads the store from the API server before the content
 // is bound. If the store is terminating or gone, or has another store ID than
-// the content, it deletes the content. It is called only for content created
-// in the same reconcile.
+// the content, it deletes the content, unless the content changed after it was
+// created. It is called only for content created in the same reconcile.
 // The store finalizer lists content live, so a store that is still there cannot
 // be released before the content goes.
 func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, storeName string, content *snapshotv1alpha1.PodSnapshotContent) error {
@@ -535,7 +535,13 @@ func (sr *PodSnapshotReconciler) confirmStoreStillUsable(ctx context.Context, st
 	default:
 		return nil
 	}
-	if err := sr.Delete(ctx, content); err != nil && !apierrors.IsNotFound(err) {
+	// A content that changed after it was created may hold a capture that the
+	// agent started or finished, so it is kept and bound.
+	err = sr.Delete(ctx, content, client.Preconditions{UID: &content.UID, ResourceVersion: &content.ResourceVersion})
+	switch {
+	case apierrors.IsConflict(err):
+		return nil
+	case err != nil && !apierrors.IsNotFound(err):
 		return fmt.Errorf("delete PodSnapshotContent %q of store %q: %w", content.Name, storeName, err)
 	}
 	return fmt.Errorf("%w: store %q", reason, storeName)

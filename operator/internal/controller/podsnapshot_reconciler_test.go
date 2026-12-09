@@ -400,6 +400,50 @@ func TestSnapshotReconciler_WaitsForAStoreThatCannotBeUsed(t *testing.T) {
 	}
 }
 
+func TestSnapshotReconciler_StoreCheckKeepsContentThatChangedAfterItWasCreated(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	terminating := readyStore("default")
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), terminating))
+	r.NonCacheReadClient = r.Client
+
+	created, _, err := r.ensurePodSnapshotContent(context.Background(), snap, podSnapshotContentName(snap), scheduledPod(), readyStore("default"))
+	require.NoError(t, err)
+
+	// The agent finishes the capture after the content was created.
+	stored := &snapshotv1alpha1.PodSnapshotContent{}
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: created.Name}, stored))
+	meta.SetStatusCondition(&stored.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue, Reason: "CheckpointReady",
+	})
+	require.NoError(t, r.Status().Update(context.Background(), stored))
+
+	require.NoError(t, r.confirmStoreStillUsable(context.Background(), "default", created))
+	require.NoError(t, r.Get(context.Background(), client.ObjectKey{Name: created.Name}, &snapshotv1alpha1.PodSnapshotContent{}),
+		"content with a result is kept")
+}
+
+func TestSnapshotReconciler_StoreCheckDeletesContentThatIsUnchanged(t *testing.T) {
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	terminating := readyStore("default")
+	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), terminating))
+	r.NonCacheReadClient = r.Client
+
+	created, _, err := r.ensurePodSnapshotContent(context.Background(), snap, podSnapshotContentName(snap), scheduledPod(), readyStore("default"))
+	require.NoError(t, err)
+
+	err = r.confirmStoreStillUsable(context.Background(), "default", created)
+	require.ErrorIs(t, err, errStoreTerminating)
+	stored := &snapshotv1alpha1.PodSnapshotContent{}
+	err = r.Get(context.Background(), client.ObjectKey{Name: created.Name}, stored)
+	assert.True(t, apierrors.IsNotFound(err) || !stored.DeletionTimestamp.IsZero(), "unchanged content is deleted")
+}
+
 func TestSnapshotReconciler_BindingOffKeepsTheLegacyFlowForTheDefaultStore(t *testing.T) {
 	s := snapshotReconcilerScheme()
 	snap := makeSnapshotForReconcile()

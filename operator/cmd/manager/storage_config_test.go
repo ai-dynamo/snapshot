@@ -39,6 +39,12 @@ func storeIDFromPath(configPath string) (string, error) {
 	return configuredStoreID(cfg, configPath)
 }
 
+func TestBindingRequiresThePodNamespace(t *testing.T) {
+	require.NoError(t, validateSnapshotNamespace("snapshot", true))
+	require.NoError(t, validateSnapshotNamespace("", false))
+	require.ErrorContains(t, validateSnapshotNamespace("", true), "requires POD_NAMESPACE")
+}
+
 func TestNewContentBindingIsAnExplicitRolloutStep(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "storage.yaml")
 	require.NoError(t, os.WriteFile(configPath, []byte(pvcStorageYAML), 0o600))
