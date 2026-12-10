@@ -205,6 +205,10 @@ The chart also deploys these resources:
   `get` on `PodGroupSnapshot` and `PodGroupSnapshotContent`, and
   `get`, `list`, and `watch` on `PodGroupRestore`.
 
+With `rbac.create`, the agent has `patch` on `PodSnapshotContent` for the
+source-cleanup finalizer. The grant stays when pod groups are off so the agent
+can finish recovery for a member that already started.
+
 With pod groups enabled and no external TLS settings, the operator issues the
 coordinator's certificate under a private CA. It writes three resources in
 the release namespace:

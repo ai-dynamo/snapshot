@@ -137,8 +137,9 @@ agent can resume this cleanup using the container ID in a verified
 ## A Released Group Member Stays at `RestoreInProgress`
 
 If the original attempt or snapshot content is gone, the agent leaves the
-released container running. The condition and a Warning event report that the
-post-restore settings are unavailable. A recorded `PostRestoreCleanupPending`
+released container running. Check the `nvidia.com/Restored` condition for the
+message about unavailable post-restore settings. The agent can also emit a
+Warning event when it records this condition. A recorded `PostRestoreCleanupPending`
 still resumes cleanup after a restart.
 
 When the original settings require a post-restore notification, the agent
