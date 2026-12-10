@@ -43,6 +43,14 @@ func (r *CRIORuntime) ContainerRunning(ctx context.Context, containerID string) 
 	return containerRunning(ctx, r.svc, containerID)
 }
 
+func (r *CRIORuntime) ContainerState(ctx context.Context, containerID string) (runtimeapi.ContainerState, error) {
+	id, err := containerIDForRuntime(containerID, "cri-o://", "crio://")
+	if err != nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, err
+	}
+	return readContainerState(ctx, r.svc, id)
+}
+
 func (r *CRIORuntime) TerminateContainer(ctx context.Context, containerID string) error {
 	id, err := containerIDForRuntime(containerID, "cri-o://", "crio://")
 	if err != nil {
@@ -68,7 +76,7 @@ func (r *CRIORuntime) ResolveContainer(ctx context.Context, id string) (int, *sp
 
 	resp, err := r.svc.ContainerStatus(ctx, id, true)
 	if err != nil {
-		return 0, nil, fmt.Errorf("failed to get container status for %s: %w", id, err)
+		return 0, nil, fmt.Errorf("failed to get container status for %s: %w", id, containerLookupError(err))
 	}
 	return parseCRIOStatus(id, resp.GetInfo())
 }
