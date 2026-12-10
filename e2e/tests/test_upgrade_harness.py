@@ -68,7 +68,12 @@ def test_settings_reject_invalid_environment(
 def test_basic_profile_selects_basic_scenarios(env: pytest.MonkeyPatch) -> None:
     selected = scenarios.selected(UpgradeSettings.from_env())
 
-    assert [scenario.name for scenario in selected] == ["restore-pre-upgrade-snapshot-gpu", "delete-pre-upgrade-snapshot"]
+    assert [scenario.name for scenario in selected] == [
+        "restore-pre-upgrade-snapshot-gpu",
+        "delete-pre-upgrade-snapshot",
+        "default-store-after-upgrade",
+        "pre-upgrade-snapshot-gets-origin",
+    ]
 
 
 def test_all_profile_includes_every_scenario(env: pytest.MonkeyPatch) -> None:
@@ -77,12 +82,16 @@ def test_all_profile_includes_every_scenario(env: pytest.MonkeyPatch) -> None:
     assert [scenario.name for scenario in scenarios.selected(UpgradeSettings.from_env())] == [
         "restore-pre-upgrade-snapshot-gpu",
         "delete-pre-upgrade-snapshot",
+        "default-store-after-upgrade",
+        "pre-upgrade-snapshot-gets-origin",
         "restore-pre-upgrade-snapshot-cpu",
         "restored-pod-survives-upgrade",
         "snapshotjob-in-flight",
         "snapshotjob-completed",
         "failed-restore-stays-failed",
         "compat-check-still-enforced",
+        "named-store-after-upgrade",
+        "old-agent-fails-closed-on-a-store",
     ]
 
 
@@ -90,6 +99,19 @@ def test_explicit_scenarios_override_the_profile(env: pytest.MonkeyPatch) -> Non
     env.setenv("SNAPSHOT_E2E_UPGRADE_SCENARIOS", "delete-pre-upgrade-snapshot")
 
     assert [s.name for s in scenarios.selected(UpgradeSettings.from_env())] == ["delete-pre-upgrade-snapshot"]
+
+
+def test_explicit_scenarios_run_in_the_scenario_order(env: pytest.MonkeyPatch) -> None:
+    env.setenv(
+        "SNAPSHOT_E2E_UPGRADE_SCENARIOS",
+        "named-store-after-upgrade,default-store-after-upgrade,delete-pre-upgrade-snapshot",
+    )
+
+    assert [s.name for s in scenarios.selected(UpgradeSettings.from_env())] == [
+        "delete-pre-upgrade-snapshot",
+        "default-store-after-upgrade",
+        "named-store-after-upgrade",
+    ]
 
 
 def test_unknown_scenario_is_rejected(env: pytest.MonkeyPatch) -> None:
@@ -427,3 +449,197 @@ def test_surviving_pod_requires_progress_after_the_upgrade(
     else:
         with pytest.raises(lifecycle.LifecycleTimeoutError, match="observations for source token"):
             scenario.post_upgrade(ctx, state)
+
+
+def settings_for(env: pytest.MonkeyPatch, config: str, from_tag: str = "v0.3.0") -> UpgradeContext:
+    env.setenv("SNAPSHOT_E2E_UPGRADE_CONFIG", config)
+    env.setenv("SNAPSHOT_E2E_UPGRADE_FROM_TAG", from_tag)
+    return UpgradeContext(
+        config=k8s.E2EConfig(namespace="n", release="r", pvc_name="p", kubeconfig=None),
+        settings=UpgradeSettings.from_env(),
+    )
+
+
+@pytest.mark.parametrize(
+    ("config", "default_store", "named_store", "old_agent"),
+    [
+        ("full", True, True, False),
+        ("reset-then-reuse-values", True, True, False),
+        ("operator-first", True, False, True),
+        ("agent-first", False, False, False),
+    ],
+)
+def test_store_scenarios_apply_to_the_configs_that_can_run_them(
+    env: pytest.MonkeyPatch, config: str, default_store: bool, named_store: bool, old_agent: bool
+) -> None:
+    ctx = settings_for(env, config)
+
+    assert scenarios.by_name("default-store-after-upgrade").applies_to(ctx) is default_store
+    assert scenarios.by_name("named-store-after-upgrade").applies_to(ctx) is named_store
+    assert scenarios.by_name("old-agent-fails-closed-on-a-store").applies_to(ctx) is old_agent
+
+
+@pytest.mark.parametrize(
+    ("from_tag", "applies"),
+    [("v0.1.0", False), ("v0.2.3", False), ("v0.3.0", True), ("v0.3.0-rc1", True), ("v0.0.0-gdeadbeef", True)],
+)
+def test_old_agent_scenario_needs_an_agent_that_checks_the_store(
+    env: pytest.MonkeyPatch, from_tag: str, applies: bool
+) -> None:
+    ctx = settings_for(env, "operator-first", from_tag)
+
+    assert scenarios.by_name("old-agent-fails-closed-on-a-store").applies_to(ctx) is applies
+
+
+def test_the_scenarios_that_turn_on_binding_run_after_all_others() -> None:
+    names = [scenario.name for scenario in scenarios.SCENARIOS]
+
+    assert names[-2:] == ["named-store-after-upgrade", "old-agent-fails-closed-on-a-store"]
+
+
+def default_store(claim: str = "p", sub_path: str = "", reclaim: str = "Delete") -> dict:
+    pvc = {"claimName": claim, **({"subPath": sub_path} if sub_path else {})}
+    return {"spec": {"pvc": pvc, "reclaimPolicy": reclaim}}
+
+
+def run_default_store_scenario(
+    env: pytest.MonkeyPatch, store: dict, args: list[str]
+) -> None:
+    ctx = settings_for(env, "full")
+    env.setattr(scenarios.stores, "wait_for_store_ready", lambda name, timeout=0: store)
+    env.setattr(checks, "operator_args", lambda ctx: args)
+    scenarios.by_name("default-store-after-upgrade").post_upgrade(
+        ctx, ScenarioState(run=workloads.TestRun.new("upg-default-store"))
+    )
+
+
+def test_default_store_matches_the_old_storage_values(env: pytest.MonkeyPatch) -> None:
+    run_default_store_scenario(env, default_store(), ["--default-snapshot-store=default"])
+
+
+@pytest.mark.parametrize(
+    ("store", "args", "message"),
+    [
+        (default_store(claim="other"), ["--default-snapshot-store=default"], "names claim other"),
+        (default_store(sub_path="below"), ["--default-snapshot-store=default"], "below"),
+        (default_store(), [], "does not set the default store"),
+        (default_store(), ["--default-snapshot-store=default", "--pvc-claim-names=x"], "pvc-claim-names"),
+        (default_store(), ["--default-snapshot-store=default", "--bind-new-contents=true"], "bind-new-contents"),
+    ],
+)
+def test_default_store_that_differs_from_the_old_values_fails(
+    env: pytest.MonkeyPatch, store: dict, args: list[str], message: str
+) -> None:
+    with pytest.raises(AssertionError, match=message):
+        run_default_store_scenario(env, store, args)
+
+
+def test_operator_args_are_the_manager_containers() -> None:
+    deployment = client.V1Deployment(
+        spec=client.V1DeploymentSpec(
+            selector=client.V1LabelSelector(),
+            template=client.V1PodTemplateSpec(
+                spec=client.V1PodSpec(
+                    containers=[
+                        client.V1Container(name="sidecar", args=["--x"]),
+                        client.V1Container(name="manager", args=["--default-snapshot-store=default"]),
+                    ]
+                )
+            ),
+        )
+    )
+    ctx = UpgradeContext(
+        config=k8s.E2EConfig(namespace="n", release="r", pvc_name="p", kubeconfig=None), settings=None
+    )
+    monkeypatch = pytest.MonkeyPatch()
+    try:
+        monkeypatch.setattr(checks, "operator_deployment", lambda ctx: deployment)
+        assert checks.operator_args(ctx) == ["--default-snapshot-store=default"]
+    finally:
+        monkeypatch.undo()
+
+
+def test_the_store_upgrades_use_the_chart_of_the_checkout(env: pytest.MonkeyPatch) -> None:
+    env.setenv("SNAPSHOT_E2E_CHART_REF", "oci://published/chart")
+    env.setenv("SNAPSHOT_E2E_CHART_VERSION", "0.1.0")
+    commands = []
+    env.setattr(scenarios.stores.setup, "run", lambda command, **kwargs: commands.append(command))
+
+    scenarios.set_store_values(settings_for(env, "full"))
+
+    assert commands[0][3] == str(configs.CHART_DIR)
+    assert "--version" not in commands[0]
+
+
+def refusal_context(env: pytest.MonkeyPatch, snapshots: list[dict]) -> UpgradeContext:
+    ctx = settings_for(env, "operator-first")
+    env.setattr(scenarios.client, "CustomObjectsApi", lambda: None)
+    env.setattr(scenarios.time, "sleep", lambda seconds: None)
+    clock = iter(range(0, 1000, 10))
+    env.setattr(scenarios.time, "monotonic", lambda: next(clock))
+    env.setattr(
+        scenarios.lifecycle,
+        "get_custom_object",
+        lambda *args: snapshots.pop(0) if len(snapshots) > 1 else snapshots[0],
+    )
+    return ctx
+
+
+def snapshot_with(*conditions: tuple[str, str, str], message: str = "") -> dict:
+    return {
+        "status": {
+            "conditions": [
+                {"type": t, "status": s, "reason": r, "message": message} for t, s, r in conditions
+            ]
+        }
+    }
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "PageBroker STORE_MISMATCH: target belongs to another store",
+        "PageBroker INVALID_REQUEST: transfer engine does not support artifacts",
+    ],
+)
+def test_the_old_agent_scenario_returns_the_refusal(env: pytest.MonkeyPatch, message: str) -> None:
+    ctx = refusal_context(
+        env, [snapshot_with(), snapshot_with(("Failed", "True", "BrokerRejected"), message=message)]
+    )
+
+    assert scenarios.wait_for_refusal(ctx, "snap", "store", seconds=100) == message
+
+
+@pytest.mark.parametrize(
+    ("reason", "message"),
+    [
+        ("CheckpointFailed", "PageBroker STORAGE_ERROR: disk error"),
+        ("BrokerRejected", "PageBroker ACCESS_DENIED: denied"),
+        ("CheckpointFailed", "PageBroker STORE_MISMATCH: wrong reason"),
+    ],
+)
+def test_the_old_agent_scenario_rejects_a_failure_of_another_cause(
+    env: pytest.MonkeyPatch, reason: str, message: str
+) -> None:
+    ctx = refusal_context(env, [snapshot_with(("Failed", "True", reason), message=message)])
+
+    with pytest.raises(AssertionError, match="another cause"):
+        scenarios.wait_for_refusal(ctx, "snap", "store", seconds=50)
+
+
+def test_the_old_agent_scenario_fails_when_the_request_stays_pending(
+    env: pytest.MonkeyPatch,
+) -> None:
+    ctx = refusal_context(env, [snapshot_with()])
+
+    with pytest.raises(AssertionError, match="did not refuse"):
+        scenarios.wait_for_refusal(ctx, "snap", "store", seconds=50)
+
+
+def test_the_old_agent_scenario_fails_when_the_checkpoint_succeeds(
+    env: pytest.MonkeyPatch,
+) -> None:
+    ctx = refusal_context(env, [snapshot_with(("Ready", "True", "Done"))])
+
+    with pytest.raises(AssertionError, match="took a checkpoint"):
+        scenarios.wait_for_refusal(ctx, "snap", "store", seconds=50)
