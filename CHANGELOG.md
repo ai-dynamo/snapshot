@@ -43,6 +43,24 @@ commit-level history for each release is on its
   Deployment, so each new pod restores from the same snapshot. See
   [Restore More Replicas](docs/using-snapshot/restore.md#restore-more-replicas).
 
+- The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
+  the checkpointed container has a liveness probe. A probe that fails during
+  the dump restarts the container and fails the checkpoint. See
+  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
+
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. A restore into a
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive.
+  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
+  it on a control volume that you write yourself: the agent emits a
+  `ControlVolumeOnDisk` warning event without it.
+  See
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.
@@ -112,6 +130,9 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- Triton Inference Server recipe: checkpoint and restore the stock Triton image,
+  with no entrypoint program, on one GPU or on eight B200 GPUs. See
+  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
 - `seccomp.applyToSourcePods=false` stops the operator from adding the
   block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
   `podTemplate` sets itself stays. The default, `true`, is unchanged. On
@@ -203,6 +224,12 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- A node agent that restarts during a checkpoint no longer takes it again,
+  which could publish a damaged snapshot. It fails the checkpoint with
+  `CheckpointInterrupted` and stops only the source container, which the new
+  `status.startedContainerID` records. CRD change: deploy the matching CRDs
+  and node agent together. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
 - PageBroker can reach an S3 store that runs in the cluster by its Service
   name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
   runs on the host network and resolved names through the node, which does not
@@ -235,6 +262,19 @@ commit-level history for each release is on its
   (#1002). An install with `rbac.create=false` must add this rule to its own
   operator ClusterRole. Before, the SnapshotJob kept an empty status and
   repeated a `SourceJobCreateFailed` event.
+- Checkpoint and restore work on SELinux nodes, such as OpenShift (#1221). The
+  node agent Pod runs at SELinux level `s0`, and CRIU now sees SELinux, so a
+  snapshot records each process's label. Snapshots taken on SELinux nodes by
+  earlier agent versions have no labels, and a restore refuses them under
+  `lsm-labels`: take them again.
+- On an SELinux node, a restored process can use its `/dev/shm` when the
+  restore Pod has other SELinux categories than the source Pod. Before, CRIU
+  made `/dev/shm` again with the source Pod's label. The restore succeeded, but
+  each read or write of `/dev/shm` failed with `Permission denied`. Plain
+  Kubernetes gives each Pod its own categories. On OpenShift, the Pods of a
+  namespace share them, unless an SCC or `seLinuxOptions.level` sets others
+  (#1221). The fix is in the restore, so it also applies to snapshots taken
+  before the upgrade.
 
 ### Deprecated
 

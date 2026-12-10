@@ -15,7 +15,7 @@ for the details, discussion, and progress.
 > This roadmap states intent, not commitment. Plans change with community
 > feedback, with the schedules of the projects Snapshot works with (inference
 > engines, NVIDIA drivers), and with what we learn from real deployments. Last
-> updated: 2026-11-25.
+> updated: 2026-12-08.
 
 ## How to Read This Roadmap
 
@@ -36,8 +36,9 @@ Three things help when you read the roadmap.
 
 ### Delivered
 
-Releases [v0.2.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.2.0) and
-[v0.3.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.0) shipped this
+Releases [v0.2.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.2.0),
+[v0.3.0](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.0), and
+[v0.3.1](https://github.com/ai-dynamo/snapshot/releases/tag/v0.3.1) shipped this
 quarter. They delivered the following items.
 
 - **Multi-GPU workloads on one node.** Checkpoint and restore a workload that
@@ -56,6 +57,9 @@ quarter. They delivered the following items.
   its own support, which will be available in vLLM v0.34
   ([#411](https://github.com/ai-dynamo/snapshot/issues/411),
   [vllm-project/vllm#62570](https://github.com/vllm-project/vllm/pull/62570)).
+- **S3 without static keys.** Use workload identity for S3 instead of stored
+  keys ([#987](https://github.com/ai-dynamo/snapshot/issues/987),
+  [#988](https://github.com/ai-dynamo/snapshot/issues/988)).
 
 ### In Progress
 
@@ -110,9 +114,6 @@ The following items are under way.
   S3-compatible bucket as its snapshot store instead of the cluster default
   ([#248](https://github.com/ai-dynamo/snapshot/issues/248), design proposal
   [#889](https://github.com/ai-dynamo/snapshot/pull/889)).
-- **S3 without static keys.** Use workload identity for S3 instead of stored
-  keys ([#987](https://github.com/ai-dynamo/snapshot/issues/987),
-  [#988](https://github.com/ai-dynamo/snapshot/issues/988)).
 
 ## Q1 2027 (January to March)
 
@@ -121,43 +122,68 @@ These items are planned. Scope and order may shift as Q4 work lands.
 - **Coordinated multi-Pod checkpoint and restore (beta).** Harden it using
   feedback from the alpha
   ([#984](https://github.com/ai-dynamo/snapshot/issues/984)).
-- **Multi-node on more networks.** Multi-node restore on InfiniBand and RoCE
-  networks, in addition to NVLink. It builds on coordinated multi-Pod checkpoint
-  and restore ([#324](https://github.com/ai-dynamo/snapshot/issues/324)).
 - **SGLang and TensorRT-LLM out of the box.** The same no-wrapper experience as
   vLLM ([#45](https://github.com/ai-dynamo/snapshot/issues/45),
   [#236](https://github.com/ai-dynamo/snapshot/issues/236); help wanted).
+- **ModelExpress for SGLang and TensorRT-LLM.** The same faster restore as vLLM:
+  a new replica restores from a smaller snapshot and gets its weights from a
+  running replica ([#1417](https://github.com/ai-dynamo/snapshot/issues/1417),
+  [#1418](https://github.com/ai-dynamo/snapshot/issues/1418)).
 - **Pre-warm nodes.** An administrator distributes a snapshot to selected nodes
   ahead of a scale-up, so even the first restore on those nodes is fast.
   Snapshot status shows which nodes hold a copy and whether each one succeeded,
   and a copy can be deleted on specific nodes
   ([#1048](https://github.com/ai-dynamo/snapshot/issues/1048)).
-- **Node-local store.** Keep snapshots on each node's own disk, with no shared
-  store ([#1007](https://github.com/ai-dynamo/snapshot/issues/1007)).
-- **Faster checkpoints.** Take checkpoints faster ([#576](https://github.com/ai-dynamo/snapshot/issues/576),
-  [#583](https://github.com/ai-dynamo/snapshot/issues/583),
-  [#521](https://github.com/ai-dynamo/snapshot/issues/521)).
+- **Labels for pre-warmed nodes.** Snapshot labels the nodes that hold a copy of
+  a snapshot, so schedulers and workloads can prefer them for restores
+  ([#1419](https://github.com/ai-dynamo/snapshot/issues/1419)).
+- **Choose the fastest restore path.** A tool that measures a cluster's storage
+  and network and recommends restoring from the snapshot, loading weights with
+  ModelExpress, or both ([#922](https://github.com/ai-dynamo/snapshot/issues/922)).
+- **NUMA-aware restore.** Restored workers get CPU affinity and NUMA placement
+  that match their GPUs, as they had before the checkpoint
+  ([#548](https://github.com/ai-dynamo/snapshot/issues/548)).
 - **Metrics.** Prometheus metrics for checkpoints and restores, so operators can
   see durations and failures
   ([#665](https://github.com/ai-dynamo/snapshot/issues/665),
   [#879](https://github.com/ai-dynamo/snapshot/issues/879)).
+- **Multi-node on more networks.** Multi-node restore over RDMA through UCX,
+  which covers InfiniBand, RoCE and AWS EFA, in addition to NVLink. It builds on
+  coordinated multi-Pod checkpoint and restore
+  ([#1426](https://github.com/ai-dynamo/snapshot/issues/1426),
+  [#324](https://github.com/ai-dynamo/snapshot/issues/324)).
+- **Faster checkpoints.** Take checkpoints faster ([#576](https://github.com/ai-dynamo/snapshot/issues/576),
+  [#583](https://github.com/ai-dynamo/snapshot/issues/583),
+  [#521](https://github.com/ai-dynamo/snapshot/issues/521)).
+- **Node-local store.** Keep snapshots on each node's own disk, with no shared
+  store ([#1007](https://github.com/ai-dynamo/snapshot/issues/1007)).
 - **More guides.** Walkthroughs for llm-d, Argo CD, vCluster, and DGX Spark
   ([#990](https://github.com/ai-dynamo/snapshot/issues/990),
   [#654](https://github.com/ai-dynamo/snapshot/issues/654),
   [#840](https://github.com/ai-dynamo/snapshot/issues/840),
   [#624](https://github.com/ai-dynamo/snapshot/issues/624); some are good first
   issues).
+- **Automatic checkpoint and restore with Grove.** Turn on Snapshot in a Grove
+  workload. Grove checkpoints the first replica once and restores new replicas
+  from it as the workload scales. Grove manages the Pods, and Snapshot does the
+  checkpoint and restore
+  ([ai-dynamo/grove#1020](https://github.com/ai-dynamo/grove/issues/1020),
+  design proposal [ai-dynamo/grove#1021](https://github.com/ai-dynamo/grove/pull/1021)).
+- **PyTorch training workers.** A training worker restores from a snapshot
+  taken after initialization and graph capture, then loads the latest weights,
+  so new and restarted workers join a job faster
+  ([#1314](https://github.com/ai-dynamo/snapshot/issues/1314)).
+- **Agent Sandbox.** Suspend an
+  [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) and resume
+  it later from a snapshot, or start new sandboxes from a prepared one, on the
+  standard container runtime
+  ([#1420](https://github.com/ai-dynamo/snapshot/issues/1420)).
 
 ## Q2 2027 (April to June)
 
 These items are the direction we expect to take. Expect this list to be refined
 as Q1 progresses.
 
-- **ModelExpress for SGLang and TensorRT-LLM.** The same faster restore as vLLM
-  ([#927](https://github.com/ai-dynamo/snapshot/issues/927)).
-- **Snapshot-aware placement.** Prefer nodes that can restore a snapshot and
-  already hold a cached copy of it when a restore is scheduled
-  ([#644](https://github.com/ai-dynamo/snapshot/issues/644)).
 - **Smaller, faster snapshots.** Optional compression of snapshots, with
   hardware-assisted decompression where available
   ([#573](https://github.com/ai-dynamo/snapshot/issues/573),
@@ -174,9 +200,10 @@ as Q1 progresses.
 These are directions we are exploring. They have no date, and most have no issue
 yet. An issue is opened when the work is scheduled.
 
-- **Automatic checkpoint and restore.** Snapshot decides when to checkpoint a
-  workload and restores new replicas on its own as a deployment scales, with no
-  wiring by the integrator.
+- **Automatic checkpoint and restore for more workload APIs.** The same
+  experience as Grove for LeaderWorkerSet, DisaggregatedSet, and KServe
+  ([#1321](https://github.com/ai-dynamo/snapshot/issues/1321),
+  [#1322](https://github.com/ai-dynamo/snapshot/issues/1322)).
 - **Recovery.** Come back quickly after an application failure, preemption, or
   eviction, and fail over to a restored replica (design proposal for application
   failures: [#884](https://github.com/ai-dynamo/snapshot/pull/884)).

@@ -96,6 +96,11 @@ type NodeController struct {
 	// checkpointGates holds a *checkpointGate per work order, while the agent waits for its
 	// source container to be ready for the checkpoint.
 	checkpointGates sync.Map
+
+	// startedCaptures maps a work order's name to a startedCapture once this agent process
+	// recorded that its checkpoint started. It is empty after a restart, which tells a checkpoint
+	// another process left interrupted from one this process is still retrying.
+	startedCaptures sync.Map
 	// hookExec runs a lifecycle hook's file action in its container, and
 	// hookHTTP sends its HTTP requests. Tests replace them.
 	hookExec lifecyclehooks.Execer
@@ -215,6 +220,7 @@ const (
 	restoreRequestedReason             = "RestoreRequested"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
+	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
 	restoreStatusFieldManager          = "snapshot-agent-restore"
 	restorePodFinalizer                = "snapshot/restore-protection"
 	snapshotEventComponent             = "snapshot"
@@ -385,12 +391,7 @@ func (w *NodeController) Run(ctx context.Context) error {
 	w.contentIndexer = contentInformer.GetIndexer()
 	// Handlers only enqueue: reconciling inline would block delivery for the length of a dump.
 	// The resync re-enqueues everything, which is the backstop for a not-yet-quiesced source.
-	if _, err := contentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: w.enqueueContent,
-		UpdateFunc: func(_, newObj interface{}) {
-			w.enqueueContent(newObj)
-		},
-	}); err != nil {
+	if _, err := contentInformer.AddEventHandler(w.contentEventHandler()); err != nil {
 		return fmt.Errorf("failed to add snapshot-content informer handler: %w", err)
 	}
 	go dynFactory.Start(w.stopCh)
@@ -942,6 +943,11 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return true
 	}
+	if !recovering && controlVolumeOnDisk(pod) {
+		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, controlVolumeOnDiskReason,
+			fmt.Sprintf("The %s volume is not in memory, so %s, which can hold Secret values, is stored on the node's disk. Set medium: Memory on the volume.",
+				podcontract.SnapshotControlVolumeName, podcontract.RefreshEnvironmentFile))
+	}
 
 	results := make([]restoreResult, len(plan.mappings))
 	var workers sync.WaitGroup
@@ -959,6 +965,17 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	workers.Wait()
 
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
+}
+
+// controlVolumeOnDisk reports a Pod whose control volume is not in memory, so
+// the refresh environment it receives is stored on the node's disk.
+func controlVolumeOnDisk(pod *corev1.Pod) bool {
+	for _, volume := range pod.Spec.Volumes {
+		if volume.Name == podcontract.SnapshotControlVolumeName {
+			return volume.EmptyDir != nil && volume.EmptyDir.Medium != corev1.StorageMediumMemory
+		}
+	}
+	return false
 }
 
 type restoreTally struct {
@@ -1571,9 +1588,20 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	return true
 }
 
+func (w *NodeController) contentEventHandler() cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: w.enqueueContent,
+		UpdateFunc: func(_, newObj interface{}) {
+			w.enqueueContent(newObj)
+		},
+		DeleteFunc: w.enqueueContent,
+	}
+}
+
 func (w *NodeController) enqueueContent(obj interface{}) {
-	if name, ok := contentNameFromInformerObj(obj); ok {
-		w.captureQueue.Add(name)
+	// PodSnapshotContent is cluster-scoped, so the informer key is its name.
+	if key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
+		w.captureQueue.Add(key)
 	}
 }
 
