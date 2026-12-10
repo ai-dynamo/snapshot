@@ -266,6 +266,9 @@ commit-level history for each release is on its
   namespace share them, unless an SCC or `seLinuxOptions.level` sets others
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
+- A restore into a privileged container no longer fails at
+  `failed to remount /proc/sys read-write for restore`. A privileged container
+  has no read-only `/proc/sys` mount for the restore to remount.
 
 ### Deprecated
 
