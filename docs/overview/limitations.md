@@ -52,7 +52,17 @@ Snapshot currently focuses on inference cold-start; further use cases are on the
   cleanup only. Restores cannot reach such a service. A credential endpoint
   set with `storage.s3.credentialEndpoint` is not affected.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:38acf1a445aef6a9d5a214e0dc2efb323bcf519782f28a9056ce41d8108eb36d -->
+
+- `snapshotStoreName` does not select a store for checkpoints. Store namespace
+  restrictions and reclaim policies are not enforced. See
+  [Snapshot Store Selection](../reference/api.md#snapshot-store-selection).
+
 ## GPU Device Selection and Restore Paths
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Explicit `NVIDIA_VISIBLE_DEVICES` index or full-UUID lists take precedence over
 allocation discovery. Indices refer to the host inventory, not CUDA ordinals.
