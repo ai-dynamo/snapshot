@@ -173,17 +173,20 @@ restore time into:
    GPU engine or `cuda-checkpoint` depending on how the snapshot was taken.
 4. **Wake / remap.** Temporary mounts are released, the PageBroker transaction
    is committed, and the restored process is validated. The agent then writes
-   `restore-complete` into the control volume, which is what the restored
-   workload is blocked on; it leaves quiescence and resumes serving. A workload
+   `restore-complete` into the container's `/tmp/snapshot-restore`, which is
+   what the restored workload is blocked on; it leaves quiescence and resumes
+   serving. A workload
    with a `lifecycle.postRestore` action waits for that action instead, which
    the agent runs next, and the restore succeeds only once it succeeds; see
    [Lifecycle hooks](../design/lifecycle-hooks/README.md).
    The agent sets `nvidia.com/Restored=True`, and the proxy follows the restored
    process from there, forwarding signals and exiting with its code.
 
-A pod gets exactly one restore. On failure the agent writes `restore-failed`,
-kills the destination container, and reports the reason on the pod condition;
-restoring again means creating a new pod.
+On failure the agent writes `restore-failed`, kills the destination container,
+and reports the reason on the pod condition. When the restore ends, the agent
+records each destination's container. A destination container that starts
+again is restored again in the same pod; see
+[Restoring Again](../reference/restore-pod-contract.md#restoring-again).
 
 ```mermaid
 sequenceDiagram

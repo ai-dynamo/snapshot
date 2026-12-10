@@ -432,7 +432,8 @@ The Pod's `nvidia.com/Restored` condition becomes `False` with reason
 `RestoreFailed`, and nothing is restored.
 
 Likely causes:
-- **The path is one of Snapshot's own files** in the snapshot-control volume.
+- **The path is one of Snapshot's own files** in the snapshot-control volume or
+  in `/tmp/snapshot-restore`.
 - **The port name is not one of the destination container's ports.**
 - **The HTTP path does not parse** as a URL path.
 

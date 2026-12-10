@@ -369,6 +369,17 @@ the node agent and not set by the caller:
 |-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `nvidia.com/Restored` | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
 
+When a destination container starts again after the restore ended, the node
+agent sets the condition back to `RestoreInProgress` and emits a
+`RestoreRepeated` event. See
+[Restoring Again](restore-pod-contract.md#restoring-again).
+
+The node agent also writes this annotation. Callers do not set or change it:
+
+| Annotation                         | Description                                                                                                                                                                                        |
+|------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `nvidia.com/restore-container-ids` | Comma-separated `destination=containerID` pairs, written when the restore ends: the container that each destination was restored in. Empty when the restore ended before it reached a destination. |
+
 ## Labels
 
 Snapshot sets and consumes these labels itself; callers do not set them. They are
@@ -398,9 +409,16 @@ Sentinel files inside the volume:
 | File                  | Written by | Meaning                                                                                     |
 |-----------------------|------------|---------------------------------------------------------------------------------------------|
 | `ready-for-snapshot`  | Workload   | The model is loaded and it is safe to checkpoint. The source readiness probe gates on this. |
-| `restore-complete`    | Node agent | The restore finished and the workload may resume.                                           |
 | `refresh-environment` | Node agent | [Refreshing the Environment](workload-contract.md#refreshing-the-environment).              |
 | `cuda-checkpoint-job` | Node agent | The persisted CUDA checkpoint job file.                                                     |
+
+The node agent writes the restore sentinel files outside the volume, in each
+destination container's own filesystem, so a container that starts again finds
+none:
+
+| File                                     | Written by | Meaning                                                                                                                                 |
+|------------------------------------------|------------|-----------------------------------------------------------------------------------------------------------------------------------------|
+| `/tmp/snapshot-restore/restore-complete` | Node agent | The restore finished and the workload may resume. Deprecated as a signal to the workload: use a `lifecycle.postRestore` action instead. |
 
 A checkpoint always terminates the source process, so there is no
 `snapshot-complete` sentinel. Checkpointing also requires a seccomp profile that
