@@ -118,9 +118,22 @@ From a ready pod to a stored artifact:
    (kernel, image digest, driver, GPU models), and the operator mirrors `Ready`
    onto the `PodSnapshot`.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7a6561e1ab023f77a400ceb94c8a86ccdbabea48566906314f25edd6574b9a4a -->
+
+Before checkpointing, the agent waits for the `PodSnapshot` to name the
+content in `status.boundSnapshotContentName`. For content with a store binding,
+the agent also checks that the
+[store matches the binding](../reference/api.md#podsnapshotcontent).
+See the
+[checkpoint controller](../../agent/internal/controller/podsnapshotcontent.go).
+
 A failure at any step writes `Failed` with a reason, and the agent kills the
 CUDA-locked source process rather than leaving it hung. The artifact is never
 half-published: a failed transaction is aborted.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```mermaid
 sequenceDiagram

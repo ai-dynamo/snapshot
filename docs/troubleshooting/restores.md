@@ -56,12 +56,26 @@ kubectl get snapshotstore
 kubectl get podsnapshotcontent <name> -o jsonpath='{.spec.storage}'
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:270745110a5c5d3e924d6a97512996de356fbc59b4751f91ca862d5452eb72dc -->
+
+At startup, the agent waits up to 10 seconds for the initial store list.
+See the [agent startup code](../../agent/internal/controller/controller.go).
+It can start without the CRD. If the agent logs show a permission error and you
+manage RBAC yourself, grant the agent `get`, `list`, and `watch` on
+`snapshotstores` in the `nvidia.com` API group. See the
+[agent ClusterRole](../../charts/snapshot/templates/role.yaml).
+
 The failure is final for that Pod. Recreate the restore Pod once the store is
-usable. A restore that is already in progress when the store becomes unusable
-is not failed at once: the agent retries it for 10 minutes, and fails it with
-`StoreUnavailable` when the store is still unusable after that. Some containers
-can already be restored when that happens, so check the restored state before
-you recreate the Pod.
+usable. If the restore is already in progress, the agent retries it for up to
+10 minutes while the store is unavailable. The wait ends when the agent can
+use the store again, even if the snapshot artifact is still pending. If the
+store remains unusable, the agent fails the restore with `StoreUnavailable`.
+Check which containers
+were restored before you recreate the Pod.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Restore Fails at a Step
 
