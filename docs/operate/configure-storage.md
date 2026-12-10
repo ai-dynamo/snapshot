@@ -766,8 +766,11 @@ results:
 
 Both rows were measured on x86-64 with `restorePreallocate: false`,
 `restoreBatchBytes: 400000000000` and `s3Reader.concurrency: 32`; see
-[Restore Without Preallocation](#restore-without-preallocation). The 2 MiB
-results come from a staging tmpfs mounted with `huge=always`. With
+[Restore Without Preallocation](#restore-without-preallocation). The two rows
+ran back to back. In later runs on a day when S3 delivered 6 to 10 GB/s,
+download speed did not follow the page size, so expect the gain in commit time
+rather than in download speed. The 2 MiB results come from a staging tmpfs
+mounted with `huge=always`. With
 the `shmem_enabled=force` setting below and a staging tmpfs without `huge=`,
 the same restore also staged on 2 MiB pages, and commit took 2 s to 5 s
 instead of 28 s. On a node with fragmented memory, some pages can stay at the
