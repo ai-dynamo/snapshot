@@ -8,11 +8,15 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "transfer/engine/transfer_engine.hpp"
 #include "gpu/storage_manifest.hpp"
@@ -20,6 +24,14 @@
 namespace snapshot::pagebroker::filesystem_storage {
 namespace fs = std::filesystem;
 namespace {
+constexpr std::size_t kMaxArtifactUidBytes = 256;
+constexpr std::size_t kMaxContainerNameBytes = 63;
+
+// Layout of a publication below the directory of its store:
+// artifacts/<artifact UID>/containers/<container name>.
+constexpr char kArtifactsDirectory[] = "artifacts";
+constexpr char kContainersDirectory[] = "containers";
+
 bool
 IsPathWithinStorageRoot(const Path& path, const Path& relative)
 {
@@ -124,6 +136,40 @@ ReplaceDirectory(const Path& from, const Path& to)
 }
 }  // namespace
 
+void
+ValidateArtifactIdentity(std::string_view uid, std::string_view container)
+{
+  if (uid.empty() || uid.size() > kMaxArtifactUidBytes || uid == "." || uid == ".." ||
+      uid.find_first_of("/\\") != uid.npos)
+    throw std::invalid_argument("invalid artifact UID");
+  try {
+    (void)nlohmann::json(std::string(uid)).dump(); // Validate UTF-8 before decoding below.
+  }
+  catch (const nlohmann::json::type_error&) {
+    throw std::invalid_argument("invalid artifact UID");
+  }
+  // Match the Go identity contract's Unicode whitespace and control exclusions.
+  for (std::size_t i = 0; i < uid.size();) {
+    auto code = static_cast<unsigned char>(uid[i++]);
+    unsigned point = code;
+    if (code >= 0xc0) {
+      const unsigned continuation = code < 0xe0 ? 1 : code < 0xf0 ? 2 : 3;
+      point = code & (0x7f >> (continuation + 1));
+      for (unsigned n = 0; n < continuation; ++n)
+        point = (point << 6) | (static_cast<unsigned char>(uid[i++]) & 0x3f);
+    }
+    if (point <= 0x20 || (point >= 0x7f && point <= 0xa0) || point == 0x1680 ||
+        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
+        point == 0x202f || point == 0x205f || point == 0x3000)
+      throw std::invalid_argument("invalid artifact UID");
+  }
+  auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
+  if (container.empty() || container.size() > kMaxContainerNameBytes ||
+      !alnum(container.front()) || !alnum(container.back()) ||
+      !std::all_of(container.begin(), container.end(), [&](char c) { return alnum(c) || c == '-'; }))
+    throw std::invalid_argument("invalid artifact container name");
+}
+
 bool
 IsWithinRoot(const StorageBackend& storage, const Path& root)
 {
@@ -140,6 +186,57 @@ SourcePath(const StorageBackend& source, const Path& storage_root)
   if (!fs::is_directory(path))
     throw std::invalid_argument("source must be a storage directory");
   return path;
+}
+
+PublishedArtifact
+ResolveArtifactTarget(const ArtifactTarget& target)
+{
+  const auto& identity = target.artifact();
+  if (target.store_id().empty())
+    throw std::invalid_argument("artifact target requires a store ID");
+  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
+  PublishedArtifact artifact;
+  artifact.set_store_id(target.store_id());
+  artifact.set_artifact_handle(std::string(kArtifactsDirectory) + "/" + identity.artifact_uid() + "/" +
+      kContainersDirectory + "/" + identity.container_name());
+  *artifact.mutable_storage() = target.storage();
+  return artifact;
+}
+
+StorageBackend
+ArtifactDirectory(const PublishedArtifact& artifact)
+{
+  if (artifact.store_id().empty())
+    throw std::invalid_argument("artifact requires a store ID and a handle");
+  const Path handle(artifact.artifact_handle());
+  std::vector<std::string> components;
+  for (const auto& component : handle)
+    components.push_back(component.string());
+  if (!IsSafeRelativePath(handle) || components.size() != 4 || components[0] != kArtifactsDirectory ||
+      components[2] != kContainersDirectory)
+    throw std::invalid_argument("artifact handle does not name a publication in a filesystem store");
+  ValidateArtifactIdentity(components[1], components[3]);
+  const Path store(artifact.storage().filesystem().directory());
+  if (!store.is_absolute())
+    throw std::invalid_argument("filesystem store requires an absolute directory");
+  StorageBackend directory;
+  directory.mutable_filesystem()->set_directory((store / handle).string());
+  return directory;
+}
+
+void
+RequirePublished(const StorageBackend& directory, const Path& storage_root)
+{
+  const Path path = StoragePath(directory, storage_root, "publication");
+  std::error_code error;
+  // The link itself is examined, so a dangling link is an entry and not absence.
+  const auto status = fs::symlink_status(path / kManifestName, error);
+  if (status.type() == fs::file_type::not_found)
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication not found");
+  if (error)
+    throw TransferError(Failure::STORAGE_ERROR, ("cannot read the manifest of the publication: " + error.message()).c_str());
+  if (!fs::is_regular_file(status))
+    throw TransferError(Failure::STORAGE_ERROR, "the manifest of the publication is not a regular file");
 }
 
 Path
@@ -257,6 +354,25 @@ BuildInventory(const Path& source, Cancellation cancellation, std::size_t limit,
 }
 }  // namespace
 
+namespace {
+// The inventory of a metadata read: the manifest alone, with no walk of the tree.
+CheckpointInventory
+BuildManifestInventory(const Path& source)
+{
+  ValidateSourceRoot(source);
+  const Path manifest = source / kManifestName;
+  const auto status = fs::symlink_status(manifest);
+  if (!fs::exists(status))
+    throw TransferError(Failure::ARTIFACT_NOT_FOUND, "publication has no manifest.yaml");
+  if (!fs::is_regular_file(status))
+    throw TransferError(Failure::STORAGE_ERROR, "the manifest of the publication is not a regular file");
+  CheckpointInventory inventory;
+  inventory.root_permissions = fs::symlink_status(source).permissions();
+  inventory.files.push_back(CheckpointFile{manifest.string(), kManifestName, fs::file_size(manifest), status.permissions()});
+  return inventory;
+}
+}  // namespace
+
 CheckpointInventory
 BuildCheckpointInventory(const Path& source, Cancellation cancellation, std::size_t limit)
 {
@@ -279,14 +395,17 @@ OpenDirectory(const Path& directory)
 }
 
 PreparedRestore
-PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation)
+PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferMode mode, Cancellation cancellation,
+    bool metadata_only)
 {
   cancellation.ThrowIfCancelled();
   PreparedRestore prepared;
   prepared.mode = mode;
   prepared.local_source = SourcePath(source, storage_root);
   prepared.source = OpenDirectory(prepared.local_source);
-  if (mode == TransferMode::Staged)
+  if (metadata_only)
+    prepared.inventory = BuildManifestInventory(prepared.local_source);
+  else if (mode == TransferMode::Staged)
     prepared.inventory = BuildCpuRestoreInventory(prepared.local_source, cancellation);
   return prepared;
 }

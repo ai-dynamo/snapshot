@@ -15,6 +15,9 @@
 namespace snapshot::pagebroker {
 using Path = std::filesystem::path;
 
+// The file whose presence at the root of a publication marks it as complete.
+inline constexpr char kManifestName[] = "manifest.yaml";
+
 // Checks a single path component, rejecting separators, NUL bytes and dot components.
 inline bool
 IsSafePathComponent(const std::string& value)

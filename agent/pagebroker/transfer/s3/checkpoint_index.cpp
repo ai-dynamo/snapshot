@@ -106,7 +106,7 @@ ValidateCheckpointInventory(const CheckpointInventory& inventory)
     if (file.size_bytes > kMaxCheckpointBytes - bytes)
       throw std::invalid_argument("checkpoint has invalid size");
     bytes += file.size_bytes;
-    if (file.relative_path == kCheckpointManifestName) {
+    if (file.relative_path == kManifestName) {
       if (file.size_bytes == 0 || file.size_bytes > kMaxManifestBytes)
         throw std::invalid_argument("invalid checkpoint manifest size");
       manifest = true;

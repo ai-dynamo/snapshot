@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <system_error>
 #include <utility>
 
@@ -52,6 +53,7 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   response.mutable_failure()->set_message(message);
   return response;
 }
+
 
 Response
 CommitSucceeded(const Request& request, const CheckpointPublication* publication = nullptr)
@@ -272,16 +274,17 @@ class GpuCompletion {
 
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
-    Path node_cache_root)
+    Path node_cache_root, Path filesystem_store_root)
     : lifetime_(config ? config->transaction_lifetime : lifetime), staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
 {
   if (config) {
     resources_ = std::make_shared<TransactionResources>(config->staging_bytes, config->active_transactions);
     io_engines_.push_back(std::make_unique<ModelStreamerTransferEngine>(std::move(*config), std::move(model_streamer)));
-    // An object store has no filesystem root, but a restore may still read a
-    // checkpoint copy from the node cache, which only the POSIX engine opens.
-    if (!node_cache_root.empty())
-      io_engines_.push_back(std::make_unique<PosixCopyEngine>(Path{}, std::move(node_cache_root)));
+    // An object store has no filesystem root of its own. The POSIX engine
+    // serves the filesystem stores below filesystem_store_root and the
+    // checkpoint copies in the node cache.
+    if (!filesystem_store_root.empty() || !node_cache_root.empty())
+      io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(filesystem_store_root), std::move(node_cache_root)));
   } else {
     io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(storage_root), std::move(node_cache_root)));
   }
@@ -534,6 +537,14 @@ Broker::HandleRequest(const Request& request)
 }
 
 const TransferEngine&
+Broker::FilesystemArtifactEngine(const IOEngine* selection) const
+{
+  if (selection && !selection->has_posix_copy())
+    throw std::invalid_argument("a filesystem store requires the POSIX copy engine");
+  return Engine(IoEngine::POSIX_COPY);
+}
+
+const TransferEngine&
 Broker::ArtifactEngine(const IOEngine* selection) const
 {
   if (selection && !selection->has_model_streamer())
@@ -545,6 +556,13 @@ Response
 Broker::Metadata(const Request& request)
 {
   const auto& operation = request.get_artifact_metadata();
+  const auto& storage = operation.has_target() ? operation.target().storage() : operation.artifact().storage();
+  if (storage.has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine();
+    const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
+    engine.ValidateArtifact(artifact);
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
+  }
   const auto& engine = ArtifactEngine();
   const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
   engine.ValidateArtifact(artifact);
@@ -563,6 +581,11 @@ Response
 Broker::Restore(const Request& request)
 {
   const auto& operation = request.staged_restore();
+  if (operation.has_artifact() && operation.artifact().storage().has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
+    engine.ValidateArtifact(operation.artifact());
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(operation.artifact()), engine, &operation.artifact());
+  }
   if (operation.has_artifact()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     engine.ValidateArtifact(operation.artifact());
@@ -655,6 +678,11 @@ Response
 Broker::PrepareCheckpoint(const Request& request)
 {
   const auto& operation = request.prepare_staged_checkpoint();
+  if (operation.has_target() && operation.target().storage().has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
+    const auto artifact = engine.ResolveArtifactTarget(operation.target());
+    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
+  }
   if (operation.has_target()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto artifact = engine.ResolveArtifactTarget(operation.target());

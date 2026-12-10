@@ -82,6 +82,21 @@ tests:
           content:
             name: claim-2224d7930a6646ab
             mountPath: /checkpoints/.claims/snapshot-pvc
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --filesystem-store-root
+      - contains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: /checkpoints/.claims
+
+  - it: passes no filesystem store root with a PVC default store or without listed claims
+    template: templates/daemonset.yaml
+    set:
+      storage.pvc.claimNames: [team-a]
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].args
+          content: --filesystem-store-root
 
   - it: writes the claim names into the agent configuration
     template: templates/configmap.yaml

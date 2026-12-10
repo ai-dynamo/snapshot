@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <string_view>
 
 #include "pagebroker_types.hpp"
 #include "transfer/checkpoint_inventory.hpp"
@@ -20,6 +21,24 @@ Path SourcePath(const StorageBackend& source, const Path& storage_root);
 // Reports whether a filesystem location is lexically beneath root. An empty root
 // contains nothing. Does not touch the filesystem; SourcePath still validates the path.
 bool IsWithinRoot(const StorageBackend& storage, const Path& root);
+
+// Checks the identity of an artifact, for every kind of store. The UID is one
+// path component of valid UTF-8 with no whitespace or control characters. The
+// container name is a DNS label. Throws std::invalid_argument.
+void ValidateArtifactIdentity(std::string_view uid, std::string_view container);
+
+// Resolves a logical target into the descriptor of its publication. The handle
+// is the path of the publication below the directory of the store.
+PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target);
+
+// Returns the directory of a publication in a filesystem store.
+StorageBackend ArtifactDirectory(const PublishedArtifact& artifact);
+
+// Throws unless a publication exists beneath storage_root: its directory holds
+// a manifest. A directory outside the root is refused before the lookup. Only
+// an absent manifest is ARTIFACT_NOT_FOUND; any other error is STORAGE_ERROR,
+// which the caller must not take for authoritative absence.
+void RequirePublished(const StorageBackend& directory, const Path& storage_root);
 
 // Returns a destination beneath storage_root, rejecting symlink components.
 Path DestinationPath(const StorageBackend& destination, const Path& storage_root);
@@ -45,8 +64,9 @@ CheckpointInventory BuildCpuRestoreInventory(const Path& source, Cancellation ca
 FileDescriptor OpenDirectory(const Path& directory);
 
 // Retains the source descriptor and scans files only when staging is requested.
+// A metadata read takes the manifest alone and does not scan.
 PreparedRestore PrepareRestore(const StorageBackend& source, const Path& storage_root,
-    TransferMode mode, Cancellation cancellation = {});
+    TransferMode mode, Cancellation cancellation = {}, bool metadata_only = false);
 
 // Returns local access, borrowing the original GPU source when one was prepared.
 RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destination);

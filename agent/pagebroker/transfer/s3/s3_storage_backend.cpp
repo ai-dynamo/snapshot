@@ -11,7 +11,6 @@
 
 #include "transfer/filesystem/filesystem_storage.hpp"
 #include "transfer/engine/transfer_engine.hpp"
-#include <nlohmann/json.hpp>
 #include <string_view>
 
 namespace snapshot::pagebroker {
@@ -23,42 +22,6 @@ const std::string kPayloadPrefix = std::string(kPayloadDirectory) + "/";
 
 constexpr char kArtifactsPrefix[] = "artifacts/";
 constexpr char kContainersComponent[] = "/containers/";
-constexpr std::size_t kMaxArtifactUidBytes = 256;
-constexpr std::size_t kMaxContainerNameBytes = 63;
-
-void
-ValidateArtifactIdentity(std::string_view uid, std::string_view container)
-{
-  if (uid.empty() || uid.size() > kMaxArtifactUidBytes || uid == "." || uid == ".." ||
-      uid.find_first_of("/\\") != uid.npos)
-    throw std::invalid_argument("invalid artifact UID");
-  try {
-    (void)nlohmann::json(std::string(uid)).dump(); // Validate UTF-8 before decoding below.
-  }
-  catch (const nlohmann::json::type_error&) {
-    throw std::invalid_argument("invalid artifact UID");
-  }
-  // Match the Go identity contract's Unicode whitespace and control exclusions.
-  for (std::size_t i = 0; i < uid.size();) {
-    auto code = static_cast<unsigned char>(uid[i++]);
-    unsigned point = code;
-    if (code >= 0xc0) {
-      const unsigned continuation = code < 0xe0 ? 1 : code < 0xf0 ? 2 : 3;
-      point = code & (0x7f >> (continuation + 1));
-      for (unsigned n = 0; n < continuation; ++n)
-        point = (point << 6) | (static_cast<unsigned char>(uid[i++]) & 0x3f);
-    }
-    if (point <= 0x20 || (point >= 0x7f && point <= 0xa0) || point == 0x1680 ||
-        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
-        point == 0x202f || point == 0x205f || point == 0x3000)
-      throw std::invalid_argument("invalid artifact UID");
-  }
-  auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
-  if (container.empty() || container.size() > kMaxContainerNameBytes ||
-      !alnum(container.front()) || !alnum(container.back()) ||
-      !std::all_of(container.begin(), container.end(), [&](char c) { return alnum(c) || c == '-'; }))
-    throw std::invalid_argument("invalid artifact container name");
-}
 
 void
 ValidateArtifactHandle(std::string_view handle)
@@ -69,7 +32,7 @@ ValidateArtifactHandle(std::string_view handle)
   const auto separator = handle.find(kContainersComponent);
   if (separator == handle.npos)
     throw std::invalid_argument("invalid S3 artifact handle");
-  ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
+  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
 }
 
 }  // namespace
@@ -119,7 +82,7 @@ S3StorageBackend::ResolveTarget(const ArtifactTarget& target) const
     throw std::invalid_argument("artifact target requires a store ID");
   if (target.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "target belongs to another store");
-  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
+  filesystem_storage::ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
   const auto handle = std::string(kArtifactsPrefix) + identity.artifact_uid() + kContainersComponent + identity.container_name();
   PublishedArtifact artifact;
   artifact.set_store_id(config_.store_id);
@@ -136,7 +99,7 @@ S3StorageBackend::ValidateArtifactDescriptor(const PublishedArtifact& storage) c
   if (storage.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "artifact belongs to another store");
   ValidateArtifactHandle(storage.artifact_handle());
-  Object(storage, std::string(kPayloadPrefix) + kCheckpointManifestName).Validate();
+  Object(storage, std::string(kPayloadPrefix) + kManifestName).Validate();
 }
 
 S3ObjectLocation
@@ -223,7 +186,7 @@ S3StorageBackend::LoadCheckpointInventory(const PublishedArtifact& storage, bool
     throw CheckpointError(Failure::ARTIFACT_NOT_FOUND, "checkpoint index not found");
   auto inventory = ParseCheckpointIndex(*text);
   if (metadata_only) {
-    std::erase_if(inventory.files, [](const auto& file) { return file.relative_path != kCheckpointManifestName; });
+    std::erase_if(inventory.files, [](const auto& file) { return file.relative_path != kManifestName; });
     inventory.directories.clear();
     inventory.root_permissions = fs::perms::owner_all;
     inventory.files.front().permissions = fs::perms::owner_read | fs::perms::owner_write;

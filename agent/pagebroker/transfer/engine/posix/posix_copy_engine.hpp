@@ -42,6 +42,12 @@ class PosixCopyEngine final : public TransferEngine {
       CheckpointPublication* publication = nullptr, Cancellation cancellation = {},
       TransferMode mode = TransferMode::Staged) const override;
 
+  PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const override;
+
+  // Also requires the publication to exist in the storage root. A copy in the
+  // node cache is not a publication.
+  void ValidateArtifact(const PublishedArtifact& artifact) const override;
+
  private:
   // Selects the root a restore source must lie beneath.
   const Path& RestoreRoot(const StorageBackend& source) const;
