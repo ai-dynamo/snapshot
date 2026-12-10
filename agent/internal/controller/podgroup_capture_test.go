@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -1695,6 +1697,53 @@ func TestGroupReadinessWaitRequeuesAtDeadline(t *testing.T) {
 		t.Fatal("the capture did not schedule its deadline")
 	}
 	assert.False(t, fc.wasCalled())
+}
+
+// TestGroupReadinessProbeIsBoundedByTheDeadline exercises a blocked probe
+// and a probe that reports ready after the attempt expired.
+func TestGroupReadinessProbeIsBoundedByTheDeadline(t *testing.T) {
+	for _, reportsReady := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ready=%t", reportsReady), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Log("Probe the source with one second left in the attempt")
+				g := newCaptureGroup()
+				g.group.Spec.DeadlineSeconds = 1
+				g.contents[0].Spec.Containers = []snapshotv1alpha1.ContainerSnapshotConfig{{
+					Name: "main",
+					CheckpointReadinessProbe: &snapshotv1alpha1.CheckpointReadinessProbe{
+						PeriodSeconds: 1, TimeoutSeconds: 60, SuccessThreshold: 1,
+						HTTPGet: &snapshotv1alpha1.HTTPGetAction{Path: "/status", Port: intstr.FromInt32(8000)},
+					},
+				}}
+				h := newCaptureHarness(t, g)
+				probes := 0
+				h.setup().hookHTTP = &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
+					probes++
+					if reportsReady {
+						time.Sleep(2 * time.Second)
+						return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+					}
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				})}
+				h.step()
+
+				t.Log("Expire the attempt before resolving a container for capture")
+				deadline := g.group.CreationTimestamp.Add(time.Second)
+				h.capture(g.contents[0].Name)
+				if !reportsReady {
+					assert.WithinDuration(t, deadline, time.Now(), 0)
+				}
+				require.Equal(t, 1, probes)
+				assert.Empty(t, h.runtime.resolvedContainerIDs)
+				live := h.liveContent(g.contents[0].Name)
+				failed := condition(live, snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, session.ReasonDeadlineExceeded, failed.Reason)
+				assert.False(t, contentStarted(live))
+			})
+		})
+	}
 }
 
 // TestCaptureDeleteAfterCacheEviction covers removing an original source's

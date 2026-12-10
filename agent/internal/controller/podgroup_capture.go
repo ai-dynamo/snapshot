@@ -970,9 +970,18 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 		w.leaveSourceAsFound(ctx, pod)
 		return err
 	}
-	now := w.now()
+	// Both the probe timeout and the attempt deadline bound the request.
+	probeCtx, cancel := context.WithDeadline(ctx, member.deadline)
 	source := containerStatus(pod, containerName)
-	ready, next := gate.runProbeIfDue(ctx, pod, source, now)
+	ready, next := gate.runProbeIfDue(probeCtx, pod, source, w.now())
+	cancel()
+
+	// Use the worker context for the terminal report, even if the probe
+	// delivered a success concurrently with expiry.
+	now := w.now()
+	if !now.Before(member.deadline) {
+		return w.failBeforeJoin(ctx, content, pod, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
+	}
 	if !ready {
 		// Pod events wake the work order more often than the period, so the
 		// gate paces the checks and says when the next one is due.
