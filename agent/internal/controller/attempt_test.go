@@ -905,6 +905,7 @@ func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
 	backend := &pagebroker.StorageBackend{}
 	capacityErr := errors.New("staging cannot hold the image")
 	pod := makeSourcePod()
+	pod.Spec.HostNetwork = true
 	req := checkpointRequest("node-a", nil, CheckpointParams{
 		Pod: pod, ContainerName: "main", StoreID: testStoreID,
 		Storage: backend, Origin: []byte("origin"),
@@ -912,6 +913,7 @@ func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
 	})
 
 	assert.Equal(t, string(pod.UID), req.PodUID)
+	assert.True(t, req.HostNetwork)
 	assert.Equal(t, testStoreID, req.StoreID)
 	assert.Same(t, backend, req.Storage)
 	assert.Equal(t, []byte("origin"), req.Origin)

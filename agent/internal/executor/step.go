@@ -54,7 +54,8 @@ const (
 	StepGroupBarrier Step = "waiting for the pod group's other members"
 
 	// A member of a pod group, at restore.
-	StepRecordGroupStart Step = "recording that the member started"
+	StepRecordGroupStart    Step = "recording that the member started"
+	StepKeepPeerConnections Step = "keeping the connections to the pod group's other members"
 )
 
 // StepError carries the step a failure came from. Unwrap keeps the cause

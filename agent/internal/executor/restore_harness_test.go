@@ -50,7 +50,7 @@ func stubNSRestore(t *testing.T, result *RestoreInNamespaceResult, err error) {
 	t.Helper()
 	original := execNSRestoreFunc
 	t.Cleanup(func() { execNSRestoreFunc = original })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return result, err
 	}
 }

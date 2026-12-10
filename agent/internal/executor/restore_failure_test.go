@@ -47,6 +47,20 @@ func TestRestoreFailureKeepsCauseAndCleanupApart(t *testing.T) {
 	}
 }
 
+func TestRestoreFailureKeepsTheHoldAndNSRestoreErrors(t *testing.T) {
+	holdErr := errors.New("hold failed")
+	criuErr := errors.New("CRIU failed")
+	attempt := errors.Join(failStep(StepKeepPeerConnections, holdErr), failStep(StepRestoreCRIU, criuErr))
+	failure := newRestoreFailure(&changedContainerError{err: attempt}, nil)
+
+	if failure.Step != StepKeepPeerConnections || !failure.ContainerChanged {
+		t.Fatalf("failure = %+v, want the hold step and a changed container", failure)
+	}
+	if !errors.Is(failure, holdErr) || !errors.Is(failure, criuErr) || failure.Error() != attempt.Error() {
+		t.Fatalf("failure = %q, want both step errors once", failure)
+	}
+}
+
 func TestNewRestoreFailureReadsTheMarks(t *testing.T) {
 	cause := errors.New("boom")
 	tests := []struct {
@@ -176,7 +190,7 @@ func TestRestoreFailureSaysWhatIsLeftForTheNextAttempt(t *testing.T) {
 			t.Cleanup(func() {
 				execNSRestoreFunc, validateRestoredProcessFunc, readInitCmdline = originalExec, originalValidate, originalInit
 			})
-			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+			execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 				if tt.nsErr != nil {
 					return nil, tt.nsErr
 				}

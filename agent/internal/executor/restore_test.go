@@ -1642,7 +1642,11 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				peerResult = make(chan error, 1)
 				go func() {
 					peerManifest := &types.CheckpointManifest{PodGroup: capturedAs("member-1", "member-0", "member-1")}
-					peerResult <- admitRestore(ctx, peer, "10.0.0.2", peerManifest, nil, func() error { return nil })
+					err := admitRestore(ctx, peer, "10.0.0.2", peerManifest, nil, func() error { return nil })
+					if err == nil {
+						publishConnections(ctx, peer, criu.MemberSockets{})
+					}
+					peerResult <- err
 				}()
 			}
 			directory := writeRestoreArtifact(t, base, manifest)
@@ -1661,7 +1665,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				}
 				originalExec := execNSRestoreFunc
 				t.Cleanup(func() { execNSRestoreFunc = originalExec })
-				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+				execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 					executed = true
 					if replacedDuringStaging || absentDuringStaging {
 						t.Error("nsrestore ran after the staged destination was replaced or removed")
@@ -1674,7 +1678,7 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 					if mode == "custom-storage-changed" {
 						return nil, &changedContainerError{err: errors.New("nsrestore was killed (signal: killed)")}
 					}
-					return nil, errors.New("while running nsrestore: original container disappeared")
+					return nil, failStep(StepRunNSRestore, errors.New("original container disappeared"))
 				}
 			}
 			exchanges := []pageBrokerExchange{stageExchange(directory), abortExchange().onRequest(func() { events <- "abort" })}
@@ -2241,7 +2245,7 @@ func stubRestoredProcess(t *testing.T, validateErr error) {
 	t.Helper()
 	originalExec, originalValidate := execNSRestoreFunc, validateRestoredProcessFunc
 	t.Cleanup(func() { execNSRestoreFunc, validateRestoredProcessFunc = originalExec, originalValidate })
-	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+	execNSRestoreFunc = func(context.Context, logr.Logger, RestoreRequest, *types.RestoreContainerSnapshot, nsmount.MountPoint, string, *pagebroker.CustomStorageExecution, *keptConnections) (*RestoreInNamespaceResult, error) {
 		return &RestoreInNamespaceResult{RestoredPID: 4242}, nil
 	}
 	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return validateErr }
