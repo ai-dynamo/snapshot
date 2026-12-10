@@ -380,6 +380,7 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 	t.Run("the pod annotation turns it off", func(t *testing.T) {
 		r := newGatedRestore(t, mismatch)
 		r.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+		r.seedPod(t)
 		stopEarly(r)
 
 		r.reconcile(t)
@@ -427,6 +428,7 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				r := newGatedRestore(t)
 				tc.set(r)
+				r.seedPod(t)
 				var requested executor.RestoreRequest
 				r.controller.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 					requested = req
@@ -456,6 +458,7 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 			Message: mismatch.Reason(),
 		})
 		r.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+		r.seedPod(t)
 		r.comparison.calls = nil
 
 		r.reconcile(t)
@@ -611,6 +614,7 @@ func TestRestoreWarnsAboutAControlVolumeOnDisk(t *testing.T) {
 					r.pod.Spec.Volumes[i].EmptyDir.Medium = tc.medium
 				}
 			}
+			r.seedPod(t)
 			r.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 				return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
 			}

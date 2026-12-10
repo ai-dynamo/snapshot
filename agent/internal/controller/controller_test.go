@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -713,7 +714,9 @@ func TestReconcileRestorePodReportsPartialSuccess(t *testing.T) {
 	assert.Contains(t, payload, `"status":"False"`)
 	assert.Contains(t, payload, `"reason":"RestorePartiallySucceeded"`)
 	assert.Contains(t, payload, "not restored: engine-1: restore failed")
-	assert.True(t, isRestoreTerminal(pod))
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, isRestoreTerminal(live))
 }
 
 func TestReconcileRestorePodReportsAllDestinationsFailed(t *testing.T) {
@@ -1666,35 +1669,151 @@ func TestRestoreFinalizerIsNotAddedWhilePreflightIsPending(t *testing.T) {
 	}
 }
 
+// TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess checks that a
+// restore starts only after both writes land on the Pod that was planned.
 func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T) {
-	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-	snapshot, content := readySnapshotObjects()
-	w := makeTestController(t, pod, snapshot, content)
-	w.config.PageBroker = types.PageBrokerSpec{ControlSocketPath: "/pagebroker/control/pagebroker.sock"}
-	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
-	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(path, 0o700))
-	restoreCalls := 0
-	var request executor.RestoreRequest
-	w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, got executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
-		restoreCalls++
-		request = got
-		live, getErr := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
-		require.NoError(t, getErr)
-		assert.True(t, hasFinalizer(live, restorePodFinalizer))
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+	for _, tc := range []struct {
+		name, stage, change string
+	}{
+		{name: "continues from the finalizer response"},
+		{name: "replaced before finalizer", stage: "before finalizer", change: "replace"},
+		{name: "replaced before progress", stage: "before progress", change: "replace"},
+		{name: "group route before progress", stage: "before progress", change: "group"},
+		{name: "kubelet update before progress", stage: "before progress", change: "kubelet"},
+		{name: "admission changes the finalizer response", stage: "finalizer admission"},
+		{name: "admission changes the progress response", stage: "progress admission"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Prepare a ready standalone restore and a versioned Pod")
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.ResourceVersion = "10"
+			current := pod.DeepCopy()
+			if tc.stage == "before finalizer" {
+				current.UID, current.ResourceVersion = "replacement-pod", "11"
+			}
+			snapshot, content := readySnapshotObjects()
+			w := makeTestController(t, current, snapshot, content)
+			w.config.PageBroker = types.PageBrokerSpec{ControlSocketPath: "/pagebroker/control/pagebroker.sock"}
+			path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+			require.NoError(t, err)
+			require.NoError(t, os.MkdirAll(path, 0o700))
+
+			clientset := w.clientset.(*fake.Clientset)
+			tracker := clientset.Tracker()
+			applyPatch := clientgotesting.ObjectReaction(tracker)
+			var startWrites []string
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				patch := action.(clientgotesting.PatchAction)
+				submitted, _, err := observePodPatch(tracker, patch)
+				if err != nil {
+					return true, nil, err
+				}
+				condition := restoredPodCondition(submitted)
+				adding := patch.GetSubresource() == "" && hasFinalizer(submitted, restorePodFinalizer)
+				progress := condition != nil && condition.Reason == podcontract.RestoreReasonInProgress
+				if adding || progress {
+					startWrites = append(startWrites, string(submitted.UID)+"/"+submitted.ResourceVersion)
+				}
+				_, obj, err := applyPatch(action)
+				if err != nil {
+					return true, nil, err
+				}
+				written := obj.(*corev1.Pod)
+				version, err := strconv.Atoi(written.ResourceVersion)
+				if err != nil {
+					return true, nil, err
+				}
+				written.ResourceVersion = strconv.Itoa(version + 1)
+				if adding && tc.stage == "finalizer admission" || progress && tc.stage == "progress admission" {
+					written.Annotations[podcontract.RestoreFromAnnotation] = "snapshot-b"
+				}
+
+				// A write from another client lands before the next status apply.
+				live := written.DeepCopy()
+				if adding && tc.stage == "before progress" {
+					live.ResourceVersion = strconv.Itoa(version + 2)
+					switch tc.change {
+					case "replace":
+						live.UID, live.Finalizers = "replacement-pod", nil
+					case "group":
+						live.Annotations[podcontract.RestoreFromGroupAnnotation] = "captured-pair"
+					case "kubelet":
+						live.Status.PodIP = "10.0.0.2"
+					}
+				}
+				return true, written, tracker.Update(patch.GetResource(), live, patch.GetNamespace())
+			})
+
+			restoreCalls := 0
+			var request executor.RestoreRequest
+			pods := clientset.CoreV1().Pods(pod.Namespace)
+			w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, got executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+				restoreCalls++
+				request = got
+				live, getErr := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+				if assert.NoError(t, getErr) {
+					assert.True(t, hasFinalizer(live, restorePodFinalizer))
+				}
+				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+			}
+
+			t.Log("Dispatch the original plan and check the effect of the writes")
+			requeue := w.reconcileRestorePod(t.Context(), pod)
+			live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.stage != "" {
+				assert.True(t, requeue)
+				assert.Zero(t, restoreCalls)
+				assert.False(t, sawEventReason(clientset, restoreFinalizerUpdateFailedReason))
+				assert.False(t, sawEventReason(clientset, restoreStatusUpdateFailedReason))
+				if tc.stage != "progress admission" {
+					assert.Nil(t, restoredPodCondition(live))
+				}
+				if tc.change == "replace" {
+					assert.False(t, hasFinalizer(live, restorePodFinalizer))
+				}
+				if tc.stage == "finalizer admission" {
+					assert.False(t, hasPodStatusApply(w))
+				}
+				if tc.change != "kubelet" {
+					return
+				}
+
+				t.Log("Dispatch again from the Pod updated by the kubelet")
+				processQueuedRestorePod(t, w, live)
+			} else {
+				assert.False(t, requeue)
+				assert.Equal(t, []string{string(pod.UID) + "/10", string(pod.UID) + "/11"}, startWrites)
+			}
+
+			assert.Equal(t, 1, restoreCalls)
+			assert.Equal(t, "main", request.ArtifactContainerName)
+			assert.Equal(t, "main", request.DestinationContainerName)
+			assert.Equal(t, "/pagebroker/control/pagebroker.sock", request.PageBrokerControlSocketPath)
+			live, err = pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.False(t, hasFinalizer(live, restorePodFinalizer))
+			assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreSucceeded"`)
+		})
 	}
+}
 
-	processQueuedRestorePod(t, w, pod)
-
-	assert.Equal(t, 1, restoreCalls)
-	assert.Equal(t, "main", request.ArtifactContainerName)
-	assert.Equal(t, "main", request.DestinationContainerName)
-	assert.Equal(t, "/pagebroker/control/pagebroker.sock", request.PageBrokerControlSocketPath)
-	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.False(t, hasFinalizer(live, restorePodFinalizer))
-	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreSucceeded"`)
+// observePodPatch checks any preconditions the fake tracker would ignore.
+func observePodPatch(tracker clientgotesting.ObjectTracker, patch clientgotesting.PatchAction) (*corev1.Pod, *corev1.Pod, error) {
+	var submitted corev1.Pod
+	if err := json.Unmarshal(patch.GetPatch(), &submitted); err != nil {
+		return &submitted, nil, err
+	}
+	object, err := tracker.Get(patch.GetResource(), patch.GetNamespace(), patch.GetName())
+	if err != nil {
+		return &submitted, nil, err
+	}
+	live := object.(*corev1.Pod)
+	if submitted.UID != "" && submitted.UID != live.UID ||
+		submitted.ResourceVersion != "" && submitted.ResourceVersion != live.ResourceVersion {
+		return &submitted, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), patch.GetName(), errors.New("stale Pod"))
+	}
+	return &submitted, live, nil
 }
 
 func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *testing.T) {
@@ -2403,19 +2522,14 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 			var versions []string
 			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
 				patch := action.(clientgotesting.PatchAction)
-				var submitted corev1.Pod
-				if err := json.Unmarshal(patch.GetPatch(), &submitted); err != nil {
-					return true, nil, err
+				submitted, live, err := observePodPatch(clientset.Tracker(), patch)
+				if patch.GetSubresource() == "" {
+					versions = append(versions, submitted.ResourceVersion)
 				}
-				object, err := clientset.Tracker().Get(patch.GetResource(), pod.Namespace, pod.Name)
 				if err != nil {
 					return true, nil, err
 				}
-				live := object.(*corev1.Pod).DeepCopy()
 				if patch.GetSubresource() == "status" {
-					if submitted.UID != "" && (submitted.UID != live.UID || submitted.ResourceVersion != live.ResourceVersion) {
-						return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("stale Pod"))
-					}
 					live.Status.Conditions = submitted.Status.Conditions
 					live.ResourceVersion = "11"
 					written := live.DeepCopy()
@@ -2429,10 +2543,6 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 					}
 					err := clientset.Tracker().Update(patch.GetResource(), live, pod.Namespace)
 					return true, written, err
-				}
-				versions = append(versions, submitted.ResourceVersion)
-				if submitted.ResourceVersion != "" && (submitted.UID != live.UID || submitted.ResourceVersion != live.ResourceVersion) {
-					return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("stale Pod"))
 				}
 				return false, nil, nil
 			})
@@ -2469,6 +2579,17 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 				assert.True(t, hasFinalizer(live, restorePodFinalizer))
 				assert.Empty(t, versions)
 				return
+			}
+			if tc.change == "" {
+				condition := restoredPodCondition(live)
+				require.NotNil(t, condition)
+				status := tc.status
+				if tc.before == "kubelet" {
+					status = corev1.ConditionTrue
+				}
+				assert.Equal(t, status, condition.Status)
+				assert.Equal(t, "TestFinished", condition.Reason)
+				assert.Equal(t, "finished", condition.Message)
 			}
 			if tc.change == "add" {
 				assert.True(t, hasFinalizer(live, restorePodFinalizer))

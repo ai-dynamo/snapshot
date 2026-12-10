@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -101,6 +102,13 @@ func writeTestArtifact(t *testing.T, basePath, contentUID string, manifest *type
 		require.NoError(t, types.WriteManifest(path, manifest))
 	}
 	return path
+}
+
+// seedPod stores fixture edits so a write response carries the same Pod.
+func (r *gatedRestore) seedPod(t *testing.T) {
+	t.Helper()
+	_, err := r.clientset(t).CoreV1().Pods(r.pod.Namespace).Update(t.Context(), r.pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
 }
 
 // reconcile drives the restore the way the queue worker does.

@@ -762,12 +762,25 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 		return w.handleRestorePreflightError(ctx, pod, err)
 	}
 	w.restoresWithoutStore.Delete(string(pod.UID))
-	if err := w.addRestoreFinalizer(ctx, pod); err != nil {
+
+	// Protect the Pod version used for preflight before publishing progress.
+	protected, err := w.addRestoreFinalizer(ctx, pod)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false
+	case isRestoreStartConflict(err):
+		return true
+	case err != nil:
 		w.log.Error(err, "Failed to protect restore Pod", "pod", podKey)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
 		return true
 	}
-	return w.restorePodContainers(ctx, pod, plan, podKey)
+
+	// Admission may change the request in the successful write itself.
+	if !restoreRequestOf(pod).matches(protected) {
+		return true
+	}
+	return w.restorePodContainers(ctx, protected, plan, podKey)
 }
 
 // preflightRestore validates the restore Pod, its referenced PodSnapshot and
@@ -986,19 +999,22 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	// considering a CRIU replay.
 	recovering := restoreInProgress(pod)
 	message := fmt.Sprintf("Restoring %d destination container(s) from PodSnapshot %s", len(plan.mappings), plan.artifact.SnapshotName)
-	written, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
-	if err != nil {
+	written, err := w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false
+	case isRestoreStartConflict(err):
+		return true
+	case err != nil:
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return true
 	}
 
-	// Keep using the Pod that was evaluated to build the restore plan.
-	if written.UID != pod.UID {
-		return false
+	// Dispatch workers only for the request this plan was built from.
+	if !restoreRequestOf(pod).matches(written) {
+		return true
 	}
-	if restoreRequestOf(pod).matches(written) {
-		pod.ResourceVersion = written.ResourceVersion
-	}
+	pod = written
 	if !recovering {
 		warnControlVolumeOnDisk(ctx, w.clientset, w.log, pod)
 	}
@@ -1530,16 +1546,40 @@ func restoredConditionApply(pod *corev1.Pod, status corev1.ConditionStatus, reas
 		WithStatus(corev1apply.PodStatus().WithConditions(condition))
 }
 
-func (w *NodeController) addRestoreFinalizer(ctx context.Context, pod *corev1.Pod) error {
+// isRestoreStartConflict reports that the request needs to be planned again.
+func isRestoreStartConflict(err error) bool {
+	if apierrors.IsConflict(err) {
+		return true
+	}
+
+	// An old UID may be reported as an immutable-field validation failure.
+	var status apierrors.APIStatus
+	if !apierrors.IsInvalid(err) || !errors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	if details == nil {
+		return false
+	}
+	for _, cause := range details.Causes {
+		if cause.Field == "metadata.uid" && cause.Type == metav1.CauseTypeFieldValueInvalid {
+			return true
+		}
+	}
+	return false
+}
+
+// addRestoreFinalizer returns the protected Pod without mutating the observed one.
+func (w *NodeController) addRestoreFinalizer(ctx context.Context, pod *corev1.Pod) (*corev1.Pod, error) {
 	if hasFinalizer(pod, restorePodFinalizer) {
-		return nil
+		return pod, nil
 	}
 	finalizers := append(append([]string{}, pod.Finalizers...), restorePodFinalizer)
-	if err := w.patchRestoreFinalizers(ctx, pod, map[string]any{"finalizers": finalizers}); err != nil {
-		return fmt.Errorf("add restore protection finalizer: %w", err)
+	written, err := w.patchRestoreFinalizers(ctx, pod, finalizers)
+	if err != nil {
+		return nil, fmt.Errorf("add restore protection finalizer: %w", err)
 	}
-	pod.Finalizers = finalizers
-	return nil
+	return written, nil
 }
 
 func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1.Pod) error {
@@ -1552,9 +1592,7 @@ func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1
 			finalizers = append(finalizers, finalizer)
 		}
 	}
-	if err := w.patchRestoreFinalizers(ctx, pod, map[string]any{
-		"uid": pod.UID, "resourceVersion": pod.ResourceVersion, "finalizers": finalizers,
-	}); err != nil {
+	if _, err := w.patchRestoreFinalizers(ctx, pod, finalizers); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -1564,13 +1602,15 @@ func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1
 	return nil
 }
 
-func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, metadata map[string]any) error {
-	patch, err := json.Marshal(map[string]any{"metadata": metadata})
+// patchRestoreFinalizers fences the full list on the observed Pod version.
+func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, finalizers []string) (*corev1.Pod, error) {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"uid": pod.UID, "resourceVersion": pod.ResourceVersion, "finalizers": finalizers,
+	}})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = w.clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, ktypes.MergePatchType, patch, metav1.PatchOptions{})
-	return err
+	return w.clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, ktypes.MergePatchType, patch, metav1.PatchOptions{})
 }
 
 func (w *NodeController) restoreHandled(pod *corev1.Pod) bool {
