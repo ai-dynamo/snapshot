@@ -317,7 +317,7 @@ restarts the agent pod on each node.
 | `extUnixSk`         | `true`                                 | External Unix sockets.                                                                   |
 | `linkRemap`         | `true`                                 | Support deleted-but-open files (e.g. `/dev/shm` semaphores).                             |
 | `extMasters`        | `true`                                 | External bind-mount masters.                                                             |
-| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode: `ignore` / `soft` / `full` / `strict`.                                 |
+| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode. See [Cgroup modes](#cgroup-modes) below.                             |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
 | `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode, applied during restore.                              |
@@ -328,3 +328,20 @@ restarts the agent pod on each node.
 | `libDir`            | `/usr/local/lib/snapshot/criu-plugins` | CRIU plugin directory used by the chart.                                                 |
 | `allowUprobes`      | `true`                                 | Kernel/userspace probe compatibility.                                                    |
 | `skipInFlight`      | `true`                                 | Skip in-flight TCP connections.                                                          |
+
+### Cgroup modes
+
+The agent checks `config.criu.manageCgroupsMode` at startup. An empty value
+defaults to `soft`. Restore uses the mode saved in the snapshot, so changing
+the Helm value affects future checkpoints only.
+
+On cgroup v1, v2, and hybrid nodes, the agent maps processes to the destination
+container's cgroups in every mode except `ignore`.
+
+| Mode | Restore behavior |
+|------|------------------|
+| `soft` (default) | Keep existing settings. Create missing groups and restore their saved properties. |
+| `none` | Keep existing settings. Fail if a required group is missing. |
+| `ignore` | Skip destination cgroup lookup and remapping. The caller is responsible for process placement. |
+| `full` | Create missing groups and apply saved properties even to existing groups. This can overwrite destination limits. |
+| `strict` | Create groups and restore saved properties. Fail if a required group already exists. |

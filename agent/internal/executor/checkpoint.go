@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -449,8 +448,10 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	}
 
 	var hostCgroupPath string
-	if cgPath, err := snapshotruntime.ResolveCgroupRootFromHostPID(pid); err == nil && cgPath != "" {
-		hostCgroupPath = filepath.Join(snapshotruntime.HostCgroupPath, cgPath)
+	if cgPath, err := snapshotruntime.ResolveFreezeCgroupFromHostPID(pid); err == nil && cgPath != "" {
+		hostCgroupPath = cgPath
+	} else if err != nil {
+		log.V(1).Info("Failed to resolve cgroup freezer path; proceeding without --freeze-cgroup", "pid", pid, "error", err)
 	}
 
 	rootFS, err := snapshotruntime.GetRootFS(pid)

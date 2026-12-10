@@ -66,6 +66,16 @@ func TestAgentConfigValidateRequiresPageBrokerControlSocket(t *testing.T) {
 	}
 }
 
+func TestAgentConfigCgroupMode(t *testing.T) {
+	cfg := validAgentConfig()
+	for _, mode := range []string{"", "soft", "none", "ignore", "full", "strict"} {
+		cfg.CRIU.ManageCgroupsMode = mode
+		require.NoError(t, cfg.Validate(), mode)
+	}
+	cfg.CRIU.ManageCgroupsMode = "invalid"
+	require.ErrorContains(t, cfg.Validate(), "criu.manageCgroupsMode")
+}
+
 func TestPageBrokerRestoreMode(t *testing.T) {
 	for _, tc := range []struct {
 		input string

@@ -37,7 +37,7 @@ func main() {
 	flag.StringVar(&customStorage.pageBrokerTransactionID, "pagebroker-transaction", "", "PageBroker storage transaction")
 	cudaDeviceMap := flag.String("cuda-device-map", "", "CUDA device map for cuda-checkpoint-helper restore")
 	gpuMountAliases := flag.String("gpu-mount-aliases", "{}", "Checkpoint path to destination GPU path JSON")
-	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
+	cgroupRootsJSON := flag.String("cgroup-roots", "[]", "CRIU cgroup root remap entries JSON")
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
 	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
@@ -55,7 +55,6 @@ func main() {
 	opts := executor.RestoreOptions{
 		CheckpointPath:  *checkpointPath,
 		CUDADeviceMap:   *cudaDeviceMap,
-		CgroupRoot:      *cgroupRoot,
 		LSMProfile:      *lsmProfile,
 		LSMMountContext: *lsmMountContext,
 		TargetPodIP:     *targetPodIP,
@@ -63,6 +62,9 @@ func main() {
 	}
 
 	var err error
+	if err := json.Unmarshal([]byte(*cgroupRootsJSON), &opts.CgroupRoots); err != nil {
+		fatal(log, err, "invalid cgroup roots")
+	}
 	opts.CustomStorageExecution, opts.HostProc, err = parseCustomStorageOptions(flag.CommandLine, customStorage)
 	if err != nil {
 		fatal(log, err, "invalid CustomStorage options")

@@ -12,6 +12,8 @@ import (
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
@@ -81,44 +83,50 @@ func TestGPUDeviceMountsRejectInvalidPaths(t *testing.T) {
 	}
 }
 
-func TestParseManageCgroupsMode(t *testing.T) {
-	tests := []struct {
-		raw      string
-		wantMode criurpc.CriuCgMode
-		wantErr  bool
-	}{
-		{raw: "ignore", wantMode: criurpc.CriuCgMode_IGNORE},
-		{raw: "soft", wantMode: criurpc.CriuCgMode_SOFT},
-		{raw: "full", wantMode: criurpc.CriuCgMode_FULL},
-		{raw: "strict", wantMode: criurpc.CriuCgMode_STRICT},
-		// Case insensitive + whitespace trimming
-		{raw: "IGNORE", wantMode: criurpc.CriuCgMode_IGNORE},
-		{raw: " Soft ", wantMode: criurpc.CriuCgMode_SOFT},
-		{raw: "  FULL  ", wantMode: criurpc.CriuCgMode_FULL},
-		// Empty string defaults to SOFT (matches Helm default)
-		{raw: "", wantMode: criurpc.CriuCgMode_SOFT},
-		// Invalid
-		{raw: "bogus", wantErr: true},
+func TestCheckpointCgroupModeRoundTrip(t *testing.T) {
+	state := &types.CheckpointContainerSnapshot{
+		PID: 1, RootFS: "/", Mounts: []types.MountInfo{{MountPoint: "/"}},
 	}
+	for _, tc := range []struct {
+		mode string
+		want criurpc.CriuCgMode
+	}{
+		{"", criurpc.CriuCgMode_SOFT},
+		{" Soft ", criurpc.CriuCgMode_SOFT},
+		{" NONE ", criurpc.CriuCgMode_CG_NONE},
+		{"ignore", criurpc.CriuCgMode_IGNORE},
+		{"full", criurpc.CriuCgMode_FULL},
+		{"strict", criurpc.CriuCgMode_STRICT},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			settings := types.CRIUSettings{ManageCgroupsMode: tc.mode}
+			dump, err := BuildDumpOptions(state, &settings, dir, logr.Discard())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, dump.GetManageCgroupsMode())
+			require.NoError(t, types.WriteManifest(dir, &types.CheckpointManifest{
+				Artifact: types.ArtifactManifest{ContentUID: "test", ContainerName: "main"},
+				CRIUDump: types.NewCRIUDumpManifest(dump, settings),
+			}))
+			saved, err := types.ReadManifest(dir)
+			require.NoError(t, err)
 
-	for _, tc := range tests {
-		t.Run(tc.raw, func(t *testing.T) {
-			mode, _, err := parseManageCgroupsMode(tc.raw)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("expected error for %q, got mode=%v", tc.raw, mode)
+			v1 := &criurpc.CgroupRoot{Ctrl: proto.String("cpu,cpuacct"), Path: proto.String("/pod")}
+			v2 := &criurpc.CgroupRoot{Ctrl: proto.String(""), Path: proto.String("/unified")}
+			for _, roots := range [][]*criurpc.CgroupRoot{{v1}, {v2}, {v1, v2}} {
+				restore, err := BuildRestoreOpts(saved, roots, "", "", logr.Discard())
+				require.NoError(t, err)
+				require.Equal(t, tc.want, restore.GetManageCgroupsMode())
+				if tc.want == criurpc.CriuCgMode_IGNORE {
+					require.Empty(t, restore.CgRoot)
+				} else {
+					require.Equal(t, roots, restore.CgRoot)
 				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error for %q: %v", tc.raw, err)
-			}
-			if mode != tc.wantMode {
-				t.Errorf("mode = %v, want %v", mode, tc.wantMode)
 			}
 		})
 	}
 }
+
 func TestReadLogTail(t *testing.T) {
 	t.Run("returns whole small log", func(t *testing.T) {
 		path := t.TempDir() + "/dump.log"
@@ -232,14 +240,6 @@ func TestApplyCommonSettings(t *testing.T) {
 		settings := &types.CRIUSettings{ImageIoMode: "bogus"}
 		if err := applyCommonSettings(opts, settings); err == nil {
 			t.Error("expected error for invalid ImageIoMode")
-		}
-	})
-
-	t.Run("invalid mode returns error", func(t *testing.T) {
-		opts := &criurpc.CriuOpts{}
-		settings := &types.CRIUSettings{ManageCgroupsMode: "invalid"}
-		if err := applyCommonSettings(opts, settings); err == nil {
-			t.Error("expected error for invalid ManageCgroupsMode")
 		}
 	})
 
@@ -373,7 +373,7 @@ func TestRestorePreservesManifestImageIoMode(t *testing.T) {
 				CRIU:   types.CRIUSettings{ImageIoMode: tc.mode},
 				ExtMnt: map[string]string{"root": "/"},
 			}}
-			opts, err := BuildRestoreOpts(manifest, "", "", "", logr.Discard())
+			opts, err := BuildRestoreOpts(manifest, nil, "", "", logr.Discard())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -390,7 +390,7 @@ func TestBuildRestoreOptsLSMProfile(t *testing.T) {
 			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
 				ExtMnt: map[string]string{"root": "/"},
 			}}
-			opts, err := BuildRestoreOpts(manifest, "", profile, "", logr.Discard())
+			opts, err := BuildRestoreOpts(manifest, nil, profile, "", logr.Discard())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -410,7 +410,7 @@ func TestBuildRestoreOptsLSMMountContext(t *testing.T) {
 			manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
 				ExtMnt: map[string]string{"root": "/"},
 			}}
-			opts, err := BuildRestoreOpts(manifest, "", "", label, logr.Discard())
+			opts, err := BuildRestoreOpts(manifest, nil, "", label, logr.Discard())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -421,6 +421,32 @@ func TestBuildRestoreOptsLSMMountContext(t *testing.T) {
 				t.Fatal("lsm_mount_context is set without a mount label")
 			}
 		})
+	}
+}
+
+func TestInvalidCgroupMode(t *testing.T) {
+	settings := types.CRIUSettings{ManageCgroupsMode: "invalid"}
+	_, err := BuildDumpOptions(&types.CheckpointContainerSnapshot{}, &settings, t.TempDir(), logr.Discard())
+	require.ErrorContains(t, err, "manageCgroupsMode")
+
+	manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+		CRIU: settings, ExtMnt: map[string]string{"/": "/"},
+	}}
+	_, err = BuildRestoreOpts(manifest, nil, "", "", logr.Discard())
+	require.ErrorContains(t, err, "manageCgroupsMode")
+}
+
+func TestBuildRestoreOptsCgroupRoots(t *testing.T) {
+	manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+		ExtMnt: map[string]string{"/": "/"},
+	}}
+	for _, invalid := range []*criurpc.CgroupRoot{
+		nil,
+		{Path: proto.String("/pod")},
+		{Ctrl: proto.String("devices"), Path: proto.String("")},
+	} {
+		_, err := BuildRestoreOpts(manifest, []*criurpc.CgroupRoot{invalid}, "", "", logr.Discard())
+		require.Error(t, err)
 	}
 }
 

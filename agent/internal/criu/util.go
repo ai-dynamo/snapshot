@@ -15,26 +15,6 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
-// parseManageCgroupsMode normalizes and validates the CRIU cgroup mode setting.
-func parseManageCgroupsMode(raw string) (criurpc.CriuCgMode, string, error) {
-	mode := strings.ToLower(strings.TrimSpace(raw))
-	switch mode {
-	case "":
-		// Default to SOFT when unset (matches Helm default of "soft")
-		return criurpc.CriuCgMode_SOFT, "soft", nil
-	case "ignore":
-		return criurpc.CriuCgMode_IGNORE, "ignore", nil
-	case "soft":
-		return criurpc.CriuCgMode_SOFT, mode, nil
-	case "full":
-		return criurpc.CriuCgMode_FULL, mode, nil
-	case "strict":
-		return criurpc.CriuCgMode_STRICT, mode, nil
-	default:
-		return criurpc.CriuCgMode_IGNORE, "", fmt.Errorf("invalid manageCgroupsMode %q", raw)
-	}
-}
-
 // parseImageIoMode normalizes and validates the CRIU image I/O mode setting.
 // Empty defaults to DIRECT (O_DIRECT), matching the Helm default.
 func parseImageIoMode(raw string) (criurpc.CriuImageIoMode, error) {
@@ -45,15 +25,6 @@ func parseImageIoMode(raw string) (criurpc.CriuImageIoMode, error) {
 		return criurpc.CriuImageIoMode_IMAGE_IO_WRITEBACK, nil
 	default:
 		return criurpc.CriuImageIoMode_IMAGE_IO_WRITEBACK, fmt.Errorf("invalid imageIoMode %q", raw)
-	}
-}
-
-func shouldSetCgroupRoot(cgMode criurpc.CriuCgMode) bool {
-	switch cgMode {
-	case criurpc.CriuCgMode_SOFT, criurpc.CriuCgMode_FULL, criurpc.CriuCgMode_STRICT:
-		return true
-	default:
-		return false
 	}
 }
 
@@ -72,9 +43,9 @@ func applyCommonSettings(opts *criurpc.CriuOpts, settings *types.CRIUSettings) e
 	opts.LinkRemap = proto.Bool(settings.LinkRemap)
 
 	opts.ManageCgroups = proto.Bool(true)
-	cgMode, _, err := parseManageCgroupsMode(settings.ManageCgroupsMode)
+	cgMode, err := settings.CgroupMode()
 	if err != nil {
-		return fmt.Errorf("invalid cgroup mode: %w", err)
+		return err
 	}
 	opts.ManageCgroupsMode = &cgMode
 

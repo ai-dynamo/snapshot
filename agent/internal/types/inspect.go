@@ -4,6 +4,7 @@
 package types
 
 import (
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -48,7 +49,7 @@ type RestoreContainerSnapshot struct {
 	TargetGPUUUIDs []string
 	PlaceholderPID int
 	TargetRoot     string
-	CgroupRoot     string
+	CgroupRoots    []*criurpc.CgroupRoot
 	// LSMProfile is the placeholder container's AppArmor profile or SELinux
 	// label, as CRIU's lsm_profile takes it ("apparmor:<name>" or
 	// "selinux:<label>"), or criu.LSMProfileNone ("none:") when it has none.

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -52,6 +53,10 @@ var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 
 // Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
+
+// resolveCgroupRoots is overridden in tests because /host/proc exists
+// only on a real node.
+var resolveCgroupRoots = snapshotruntime.ResolveCgroupRootsFromProc
 
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
@@ -730,10 +735,16 @@ func inspectRestore(
 		}
 	}
 
-	cgroupRoot, err := snapshotruntime.ResolveCgroupRootFromHostPID(placeholderPID)
+	mode, err := manifest.CRIUDump.CRIU.CgroupMode()
 	if err != nil {
-		log.Error(err, "Failed to resolve placeholder cgroup root; proceeding without explicit cgroup remap")
-		cgroupRoot = ""
+		return nil, 0, fmt.Errorf("CRIU settings in the snapshot manifest: %w", err)
+	}
+	var cgroupRoots []*criurpc.CgroupRoot
+	if mode != criurpc.CriuCgMode_IGNORE {
+		cgroupRoots, err = resolveCgroupRoots(hostProcPath, placeholderPID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to resolve placeholder cgroup roots: %w", err)
+		}
 	}
 
 	targetRoot := fmt.Sprintf("%s/%d/root", snapshotruntime.HostProcPath, placeholderPID)
@@ -801,7 +812,7 @@ func inspectRestore(
 		TargetGPUUUIDs:  targetGPUUUIDs,
 		PlaceholderPID:  placeholderPID,
 		TargetRoot:      targetRoot,
-		CgroupRoot:      cgroupRoot,
+		CgroupRoots:     cgroupRoots,
 		LSMProfile:      lsmProfile,
 		LSMMountContext: mountLabelFromSpec(ociSpec),
 		CUDADeviceMap:   cudaDeviceMap,
@@ -874,8 +885,12 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 		}
 		args = append(args, "--gpu-mount-aliases", string(paths))
 	}
-	if snap.CgroupRoot != "" {
-		args = append(args, "--cgroup-root", snap.CgroupRoot)
+	if len(snap.CgroupRoots) > 0 {
+		roots, err := json.Marshal(snap.CgroupRoots)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--cgroup-roots", string(roots))
 	}
 	if snap.LSMProfile != "" {
 		args = append(args, "--lsm-profile", snap.LSMProfile)

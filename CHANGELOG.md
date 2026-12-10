@@ -34,6 +34,12 @@ commit-level history for each release is on its
 
 ### Added
 
+- The node agent can now checkpoint and restore on cgroup v1 and hybrid
+  nodes. Restore maps each hierarchy to the destination container unless
+  the snapshot uses `ignore`. The new `none` mode requires all destination
+  groups to exist and preserves their settings. The default remains `soft`.
+  See [cgroup modes](docs/reference/helm-values.md#cgroup-modes).
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See
