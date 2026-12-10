@@ -558,3 +558,35 @@ func TestGroupCaptureClaimWaitExpires(t *testing.T) {
 	assert.Equal(t, "true", h.live(pod).Labels[snapshotv1alpha1.CaptureEligibleLabel])
 	assert.Empty(t, h.stops.list())
 }
+
+// TestUnstartedDeletionWakesCapture uses only the old work order's delete event.
+func TestUnstartedDeletionWakesCapture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		t.Log("Observe a successor waiting for the unstarted owner of its source")
+		g := newCaptureGroup()
+		owner, pod := g.contents[0], g.pods[0]
+		pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+		successor := makeWorkOrder("successor", "node-a", "successor")
+		successor.Spec.Source.PodRef = owner.Spec.Source.PodRef
+		successor.CreationTimestamp = metav1.NewTime(owner.CreationTimestamp.Add(time.Second))
+		h := newCaptureHarness(t, g)
+		h.apply(successor)
+		h.captureEnqueues = &queueAdds[string]{}
+		fc := &fakeCheckpointer{}
+		h.setup().checkpoint = fc.fn
+		h.step()
+		synctest.Wait()
+		h.capture(successor.Name)
+		require.False(t, fc.wasCalled())
+
+		t.Log("Delete the owner and observe the wakeup before any resync")
+		adds := h.captureEnqueues.count(successor.Name)
+		require.NoError(t, h.snapshots.Delete(t.Context(), owner))
+		synctest.Wait()
+		assert.Greater(t, h.captureEnqueues.count(successor.Name), adds)
+		h.capture(owner.Name)
+		assert.Equal(t, "true", h.live(pod).Labels[snapshotv1alpha1.CaptureEligibleLabel])
+		h.capture(successor.Name)
+		assert.True(t, fc.wasCalled())
+	})
+}

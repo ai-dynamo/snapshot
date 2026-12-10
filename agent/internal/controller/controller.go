@@ -1670,10 +1670,8 @@ func (w *NodeController) forgetContent(obj any) {
 	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil {
 		w.checkpointGates.Delete(content.Name)
 		w.memberCapture.enqueueDeleted(content)
-		if contentStarted(content) {
-			// Removing the last finalizer can deliver only a delete event.
-			w.enqueueCaptureForPod(content.Spec.PodSnapshotRef.Namespace, content.Spec.Source.PodRef.Name)
-		}
+		// Deletion may be the only event that wakes the next capture.
+		w.enqueueCaptureForPod(content.Spec.PodSnapshotRef.Namespace, content.Spec.Source.PodRef.Name)
 		return
 	}
 	w.enqueueContent(obj)
