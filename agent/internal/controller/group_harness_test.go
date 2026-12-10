@@ -810,3 +810,13 @@ func (h *groupHarness) crash() *groupHarness {
 	restarted.step()
 	return &restarted
 }
+
+func podActionVerbs(pods *fake.Clientset) []string {
+	var verbs []string
+	for _, action := range pods.Actions() {
+		if action.GetResource().Resource == "pods" && action.GetVerb() != "list" && action.GetVerb() != "watch" {
+			verbs = append(verbs, action.GetVerb())
+		}
+	}
+	return verbs
+}
