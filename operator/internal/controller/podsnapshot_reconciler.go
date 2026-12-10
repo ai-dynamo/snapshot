@@ -293,7 +293,7 @@ func pendingCaptureSourceFailure(snap *snapshotv1alpha1.PodSnapshot, content *sn
 // creates the PodSnapshotContent and records the binding.
 func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap *snapshotv1alpha1.PodSnapshot) (ctrl.Result, error) {
 	ready := meta.FindStatusCondition(snap.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady)
-	wasUnscheduled := ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled
+	wasUnscheduled := ready != nil && ready.Status == metav1.ConditionFalse && ready.Reason == snapshotv1alpha1.ReasonSourcePodUnscheduled
 	pod, err := sr.getSourcePod(ctx, snap)
 	if apierrors.IsNotFound(err) {
 		// A missing Pod fails the capture permanently, so confirm the cache miss.
@@ -312,7 +312,7 @@ func (sr *PodSnapshotReconciler) captureFromSourcePod(ctx context.Context, snap 
 	if err = validateSourcePod(snap.Spec.Source.PodRef, pod); err != nil {
 		if errors.Is(err, errPodSnapshotPodUnscheduled) {
 			// The Pod watch re-enqueues this snapshot when the source is scheduled.
-			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled,
+			return ctrl.Result{}, sr.recordPendingReason(ctx, snap, snapshotv1alpha1.ReasonSourcePodUnscheduled,
 				fmt.Sprintf("waiting for source pod %q to be scheduled to a node", pod.Name))
 		}
 		if errors.Is(err, errPodSnapshotStalePodRef) {
