@@ -1,12 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from snapshot_benchmarks.engines.common import GuideEngine
+from snapshot_benchmarks.engines.common import ROOT, GuideEngine
 
 
 class SGLangEngine(GuideEngine):
     name = "sglang"
     guide = "sglang"
+    # The e2e copy of the SGLang workload, which the guide does not use.
+    guide_dir = ROOT / "e2e/framework-workloads/sglang"
     version_probe_command = "python3 -c 'from importlib.metadata import version; print(version(\"sglang\"))'"
 
     def benchmark_env(self):
