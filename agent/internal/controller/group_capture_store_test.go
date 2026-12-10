@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -160,6 +162,57 @@ func TestGroupCaptureWaitsForStoreUntilDeadline(t *testing.T) {
 				assert.Equal(t, 1, lookups, "an expired retry skips the store lookup")
 			} else {
 				assert.Equal(t, 2, lookups)
+			}
+		})
+	}
+}
+
+// TestGroupCheckpointStagingRunsInExecutor covers the worker-to-executor
+// wiring. The executor's own tests cover when it calls the staging check.
+func TestGroupCheckpointStagingRunsInExecutor(t *testing.T) {
+	for _, staged := range []bool{false, true} {
+		name := "direct PVC capture"
+		if staged {
+			name = "staged capture"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Log("Run a member on a node whose staging volume cannot hold the image")
+			g := newCaptureGroup()
+			content := g.contents[0]
+			content.Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID}
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			access := groupStoreTestAccess("pvc")
+			h.setup().storage = &access
+			h.configureAgent().PageBroker.StagingPath = "/staging"
+			h.setup().stagingCapacity = func(string) (int64, error) { return 1 << 20, nil }
+			h.setup().stagingImageSize = func(string, []int) (int64, error) { return 2 << 20, nil }
+			var req executor.CheckpointRequest
+			h.setup().checkpointMember = func(_ context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+				req = checkpointRequest("node-a", nil, params)
+				if staged {
+					if req.CheckStagingCapacity == nil {
+						return executor.CheckpointResult{}, errors.New("missing staging callback")
+					}
+					return executor.CheckpointResult{}, &executor.StagingCapacityError{Err: req.CheckStagingCapacity()}
+				}
+				return executor.CheckpointResult{Artifact: &pagebroker.PublishedArtifact{StoreId: testStoreID, ArtifactHandle: "direct"}}, nil
+			}
+			h.step()
+			h.capture(content.Name)
+
+			t.Log("Confirm the worker joined and left the staging decision to the executor")
+			assert.EqualValues(t, 1, h.joins.Load())
+			require.NotNil(t, req.CheckStagingCapacity)
+			require.NotNil(t, req.Storage.GetFilesystem())
+			live := h.liveContent(content.Name)
+			assert.Nil(t, condition(live, snapshotv1alpha1.PodSnapshotConditionStarted))
+			assert.Empty(t, h.stops.list())
+			if staged {
+				failed := condition(live, snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, reasonImageTooLarge, failed.Reason)
+			} else {
+				assert.NotNil(t, condition(live, snapshotv1alpha1.PodSnapshotConditionReady))
 			}
 		})
 	}

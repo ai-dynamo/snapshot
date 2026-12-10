@@ -442,6 +442,8 @@ func (w *memberCapture) runGroupCheckpoint(
 	params.StoreID = target.store.id
 	params.Storage = target.store.backend
 	params.Origin = target.store.origin
+	// The executor checks capacity before admission if the capture needs staging.
+	params.CheckStagingCapacity = func() error { return w.staging.checkStagingCapacity(captureCtx, target.container.pid) }
 	params.DumpRetriesRemaining = budget
 	params.DumpWorthRepeating = w.staging.dumpWorthRepeating(ctx, params.ContainerPID)
 	params.OnDumpRepeat = func(repeat int, dumpErr error) {
@@ -1041,11 +1043,6 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	container, err := resolveCaptureContainer(ctx, w.runtime, pod, containerName)
 	if err != nil {
 		return w.failBeforeJoin(ctx, content, pod, "ContainerNotResolved", err)
-	}
-	// Refused before the suspend, so the workload is never disturbed for a
-	// capture the node cannot stage.
-	if err := w.staging.checkStagingCapacity(ctx, container.pid); err != nil {
-		return w.failBeforeJoin(ctx, content, pod, reasonImageTooLarge, err)
 	}
 	// A member waits for its store before joining and leaves the source alone.
 	storeCtx, cancelStore := context.WithDeadline(ctx, member.deadline)
