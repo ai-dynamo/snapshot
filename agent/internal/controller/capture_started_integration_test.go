@@ -6,21 +6,27 @@
 package controller
 
 import (
+	"encoding/json"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"sigs.k8s.io/yaml"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+	"github.com/ai-dynamo/snapshot/api/v1alpha1/crds"
 )
 
 // TestMemberStartAgainstAnOlderCRD verifies the API server's field validation.
 func TestMemberStartAgainstAnOlderCRD(t *testing.T) {
-	t.Log("Install a group-capable CRD from before the source container ID")
-	env := &envtest.Environment{CRDDirectoryPaths: []string{"testdata/legacy-podsnapshotcontent.yaml"}}
+	t.Log("Install the current PodSnapshotContent CRD with startedContainerID removed")
+	env := &envtest.Environment{CRDs: []*apiextensionsv1.CustomResourceDefinition{contentCRDWithoutStartedContainerID(t)}}
 	config, err := env.Start()
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, env.Stop()) })
@@ -64,4 +70,32 @@ func TestMemberStartAgainstAnOlderCRD(t *testing.T) {
 			t.Logf("stored Started=%v, startedContainerID=%q", contentStarted(stored), stored.Status.StartedContainerID)
 		})
 	}
+}
+
+// contentCRDWithoutStartedContainerID derives the schema so the other fields stay current.
+func contentCRDWithoutStartedContainerID(t *testing.T) *apiextensionsv1.CustomResourceDefinition {
+	t.Helper()
+
+	const field = "startedContainerID"
+	var crd apiextensionsv1.CustomResourceDefinition
+	require.NoError(t, yaml.Unmarshal([]byte(crds.PodSnapshotContentCRD()), &crd))
+	for _, version := range crd.Spec.Versions {
+		if !version.Served {
+			continue
+		}
+		require.NotNil(t, version.Schema)
+		schema := version.Schema.OpenAPIV3Schema
+		require.NotNil(t, schema)
+		status := schema.Properties["status"]
+		require.Contains(t, status.Properties, field)
+		delete(status.Properties, field)
+		schema.XValidations = slices.DeleteFunc(schema.XValidations, func(rule apiextensionsv1.ValidationRule) bool {
+			return strings.Contains(rule.Rule, field) || strings.Contains(rule.MessageExpression, field)
+		})
+	}
+
+	encoded, err := json.Marshal(&crd)
+	require.NoError(t, err)
+	require.NotContains(t, string(encoded), field)
+	return &crd
 }
