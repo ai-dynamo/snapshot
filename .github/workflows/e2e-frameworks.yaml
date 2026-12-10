@@ -4,7 +4,7 @@
 name: E2E Framework Tests
 
 # Checkpoint/restore of the inference framework guide workloads (vLLM, SGLang,
-# TensorRT-LLM), one vCluster per framework. The cluster setup mirrors
+# TensorRT-LLM, Triton), one vCluster per framework. The cluster setup mirrors
 # e2e.yaml; the differences are the 64Gi checkpoint PVC (framework artifacts
 # are multi-GB), the framework image resolution, and the diagnostics upload.
 # A fourth job runs vLLM with Snapshot installed against an S3-compatible
@@ -39,11 +39,11 @@ on:
   workflow_dispatch:
     inputs:
       framework:
-        description: Framework to test (all, vllm, vllm-s3, sglang, tensorrt-llm)
+        description: Framework to test (all, vllm, vllm-s3, sglang, tensorrt-llm, triton)
         required: false
         default: all
         type: choice
-        options: [all, vllm, vllm-s3, sglang, tensorrt-llm]
+        options: [all, vllm, vllm-s3, sglang, tensorrt-llm, triton]
       snapshot_tag:
         description: >-
           Operator/agent image tag to install. pull-request/<number> mirror
@@ -107,6 +107,7 @@ jobs:
           - {framework: vllm, storage: pvc, case: vllm}
           - {framework: sglang, storage: pvc, case: sglang}
           - {framework: tensorrt-llm, storage: pvc, case: tensorrt-llm}
+          - {framework: triton, storage: pvc, case: triton}
           - {framework: vllm, storage: s3, case: vllm-s3}
     concurrency:
       # PR mirror branches get one group per branch, so a new push cancels
@@ -544,7 +545,7 @@ jobs:
           set -euo pipefail
           cases=()
           if [[ "${SELECTED_FRAMEWORK}" == "all" ]]; then
-            cases=(vllm sglang tensorrt-llm vllm-s3)
+            cases=(vllm sglang tensorrt-llm triton vllm-s3)
           else
             cases=("${SELECTED_FRAMEWORK}")
           fi

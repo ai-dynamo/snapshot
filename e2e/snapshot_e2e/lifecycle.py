@@ -443,8 +443,8 @@ def wait_for_restore_traffic_ready(
     namespace: str,
     pod_name: str,
     *,
-    ready_file: str,
-    error_file: str,
+    ready_file: str | None,
+    error_file: str | None,
     timeout: int,
     on_restore_succeeded: Callable[[], None] | None = None,
     on_traffic_ready: Callable[[], None] | None = None,
@@ -462,6 +462,9 @@ def wait_for_restore_traffic_ready(
     into the placeholder's PID namespace with its original PIDs, and an exec
     session in that namespace during the restore could occupy one of them.
     The poll interval bounds the delay this adds to the traffic boundary.
+
+    Without a ready_file, the restored Pod's readiness is the traffic signal
+    and the returned text is empty.
     """
     marker = "__snapshot_e2e_outcome__"
     restored_pod: client.V1Pod | None = None
@@ -493,7 +496,12 @@ def wait_for_restore_traffic_ready(
                     f"{namespace}/{pod_name}: {restored.reason}: {restored.message}"
                 )
 
-        if restored_pod is not None and ready_text is None:
+        if restored_pod is not None and ready_text is None and ready_file is None:
+            if k8s.pod_containers_ready(pod):
+                ready_text = ""
+                if on_traffic_ready is not None:
+                    on_traffic_ready()
+        elif restored_pod is not None and ready_text is None:
             try:
                 output = k8s.exec_command(
                     namespace,
