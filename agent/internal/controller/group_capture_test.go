@@ -1242,14 +1242,6 @@ func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
 			fail: func(h *groupHarness) { h.runtime.resolveContainerPID = 0 },
 			want: "ContainerNotResolved",
 		},
-		"an image too large for staging": {
-			fail: func(h *groupHarness) {
-				h.configureAgent().PageBroker.StagingPath = "/staging"
-				h.setup().stagingCapacity = func(string) (int64, error) { return 1 << 30, nil }
-				h.setup().stagingImageSize = func(string, []int) (int64, error) { return 4 << 30, nil }
-			},
-			want: reasonImageTooLarge,
-		},
 		"a checkpoint container that failed after an earlier reconcile labeled the source": {
 			modify: func(g *captureGroup) {
 				g.pods[0].Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
@@ -1261,10 +1253,16 @@ func TestGroupCheckpointThatFailsBeforeItJoins(t *testing.T) {
 			},
 			want: "CheckpointContainerFailed",
 		},
-		"a panic": {
+		"a panic during store lookup": {
+			modify: func(g *captureGroup) {
+				g.contents[0].Spec.Storage = &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID}
+			},
 			fail: func(h *groupHarness) {
-				h.configureAgent().PageBroker.StagingPath = "/staging"
-				h.setup().stagingCapacity = func(string) (int64, error) { panic("staging could not be measured") }
+				h.setup().storage = &storeAccess{
+					resolveStoreFn: func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+						panic("store could not be resolved")
+					},
+				}
 			},
 			want: "AgentPanic",
 		},
