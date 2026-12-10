@@ -712,7 +712,8 @@ skips the reservation and the download allocates pages as it writes them.
 > from other causes, check the `pagebroker` container in the agent Pod: it
 > restarts, and its last state is `terminated` with reason `Error` and
 > exit code 135 (128 + `SIGBUS`). Its previous logs
-> (`kubectl logs -c pagebroker --previous`) show no error before the exit.
+> (`kubectl logs <agent-pod> -n <snapshot-ns> -c pagebroker --previous`) end
+> without a message about the failure.
 
 Before you set it to `false`, check that:
 
