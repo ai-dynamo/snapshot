@@ -85,7 +85,7 @@ Reuse `ArtifactTarget`, `PublishedArtifact`, and the staged RPCs. A publish targ
 | `PrepareStagedCheckpoint` | Allocate private transaction staging for the bound target. |
 | Checkpoint `Commit` | Publish and verify the OCI artifact. Return the store binding and digest in the existing result. |
 | `GetArtifactMetadata` by artifact | Read the OCI manifest and config by digest. Verify and return the checkpoint's `manifest.yaml` in private metadata staging with the original artifact descriptor. |
-| `GetArtifactMetadata` by target | Resolve the deterministic target tag and verify its identity. Return the same metadata with the resolved artifact descriptor. |
+| `GetArtifactMetadata` by target | Discover the publication at the deterministic target tag. Verify its target identity and return its metadata and descriptor. |
 | `StagedRestore` | Fetch and validate the artifact into private staging. Return the existing staging result after validation. |
 | Restore `Commit` or `Abort` | Complete or cancel the transaction and release staging. Registry data and any shared Dragonfly cache follow their own lifecycles. |
 
@@ -100,21 +100,25 @@ The image manifest and blob descriptors follow OCI conventions. The Snapshot con
 
 #### Checkpoint and Publication
 
-1. The Agent captures the checkpoint in the transaction staging directory and calls `Commit`. The engine fixes the inventory and expected manifest digest before publication and checks that the input remains stable during transfer.
+1. The Agent captures the checkpoint in the transaction staging directory and calls `Commit`. The engine fixes the inventory and checks that the input remains stable during transfer. Before publishing the manifest, save its expected digest in the transaction's publication state. Preserve that digest across Commit retries.
 2. The engine reuses available blobs by digest, uploads missing blobs and the config, then publishes the manifest under a deterministic tag derived from the target UID and container name.
-3. The engine reads the published manifest and confirms that its bytes match the expected digest and that its config identifies the intended target. PageBroker returns `CommitComplete` with the bound handle only after confirmation.
-4. Replay the result of a completed commit while PageBroker retains the transaction. A publication with a conflicting digest fails. For an ambiguous registry response, read back before returning success. If the outcome remains uncertain, return `OUTCOME_UNKNOWN` and keep staging under the existing transaction cleanup rules.
+3. The engine reads the manifest at the target tag. It checks the manifest bytes against the transaction's expected digest and verifies the target identity in the config. PageBroker returns `CommitComplete` with the bound handle only after both checks pass.
+4. If the Agent loses the reply, it retries `Commit` with the original transaction ID. PageBroker replays a retained `CommitComplete`. If the registry's result is uncertain, PageBroker repeats the tag read with the original expected digest. A validated publication for the same target with a different digest returns `TRANSACTION_CONFLICT`. If PageBroker cannot establish the result, it returns `OUTCOME_UNKNOWN` and keeps staging under the existing transaction cleanup rules.
 
 The Distribution API defines manifest publication by tag and digest. It provides no portable create-only tag operation. The initial proposal requires the registry to enforce write-once protection for the logical tag namespace. Validate this policy in deployment and test concurrent writers. The manifest digest pins restores even if an operator changes a tag. [OCI Manifest Publication](https://github.com/opencontainers/distribution-spec/blob/v1.1.1/spec.md#pushing-manifests)
 
-An authenticated target lookup can recover a published handle when the original caller lost the commit response. Use `ARTIFACT_NOT_FOUND` for authoritative absence, `ACCESS_DENIED` for denied access, and `STORAGE_UNAVAILABLE` for transient transport failure after bounded retries. Route `OUTCOME_UNKNOWN` to publication reconciliation before any capture retry. Automatic recovery of a lost status write for a bound store requires Agent integration and remains tracked separately. [#1013](https://github.com/ai-dynamo/snapshot/issues/1013)
+Write-once protection selects one publication for the tag. Competing captures can share the same target identity and produce different digests. When the original transaction and its expected digest are lost, target lookup can identify the candidate artifact. Its identity alone cannot establish which capture produced it. The Agent treats the original attempt as `OUTCOME_UNKNOWN`. Mark the attempt Ready only after confirming its publication. Repeat a capture only after confirming that the original publication failed and has no pending write.
+
+For target lookup, use `ARTIFACT_NOT_FOUND` for authoritative absence, `ACCESS_DENIED` for denied access, and `STORAGE_UNAVAILABLE` for transient transport failure after bounded retries. A missing tag after an ambiguous manifest request can still have a pending write. Keep the publication outcome uncertain in that case. Recovery across transaction loss requires durable evidence that binds the attempt to the publication. Recovery of a known publication after a lost Ready write is tracked separately. [PageBroker Crash Recovery #720](https://github.com/ai-dynamo/snapshot/issues/720) · [Bound Snapshot Recovery #1013](https://github.com/ai-dynamo/snapshot/issues/1013)
 
 #### Restore
 
-1. Resolve the bound store and pinned manifest digest. Read and verify the OCI manifest and config through the authenticated registry client. For metadata preflight, fetch and verify only the Snapshot `manifest.yaml` blob. The Agent reads it to check restore compatibility and then releases metadata staging.
+1. Resolve the bound store and pinned manifest digest. Read and verify the OCI manifest and config through the authenticated registry client. For metadata preflight, reserve space for the Snapshot `manifest.yaml` blob and fetch it with the same size and digest checks as data blobs. The Agent reads it to check restore compatibility and then releases metadata staging.
 2. On `StagedRestore`, validate the pinned inventory and reserve space before fetching data blobs. Return `INSUFFICIENT_STORAGE` if the reservation fails. Direct OCI transfer uses ordinary blob GET requests. An optional transport can fetch individual blobs through `dfget`.
-3. Materialize the files in transaction staging under validated relative paths. Check each blob's length and SHA-256 digest, then check the complete staged inventory. Return `ARTIFACT_CORRUPT` for integrity violations and `UNSUPPORTED_ARTIFACT` for an unsupported format. Release incomplete output on failure.
+3. Write up to the pinned descriptor's declared size for each file. Compute SHA-256 as bytes are written. At the size limit, read at most one more byte to check for end of input. Keep that probe out of staging. Reject short or oversized blobs and digest mismatches as `ARTIFACT_CORRUPT`. Return `UNSUPPORTED_ARTIFACT` for an unsupported format. Check the complete staged inventory and release incomplete output on failure.
 4. Return staging to the Agent after verification. The Agent invokes the existing restore path. It uses `Commit` after successful restore cleanup and `Abort` to release a failed transaction.
+
+Apply the write limit to metadata and data from either transport. If an accelerator writes its own output, that output must stay within a separate budget outside transaction staging. Use direct OCI transfer if the accelerator cannot meet these limits.
 
 ```mermaid
 sequenceDiagram
@@ -139,7 +143,7 @@ sequenceDiagram
     else Optional acceleration
         Broker->>DF: Fetch blobs by digest
     end
-    Note over Broker: Validate and materialize staging
+    Note over Broker: Enforce size limits and verify digests
     Broker-->>Agent: Verified staging
     Note over Agent: Restore with CRIU and CUDA as applicable
     Agent->>Broker: Commit after restore or Abort on failure
@@ -151,7 +155,9 @@ Propose a retain-only lifecycle for the initial OCI backend. The Operator recogn
 
 #### Rollout and Rollback
 
-Enable OCI in a test or opted-in installation with a compatible Operator and all checkpointing agents upgraded. The current configuration resolves one store per installation. A deployment that needs to serve several bound stores at once depends on multi-store support. Preserve existing bindings and handles. A rollback must leave an OCI-capable reader and the original repository access available for earlier OCI checkpoints.
+Enable single-store OCI first in a fresh or isolated installation with a compatible Operator and upgraded agents. Keep existing installations on their current store while they depend on snapshots that use it.
+
+An in-place OCI rollout requires concurrent read routing to the original stores and OCI. Before changing the write default, verify that PageBroker can map each recorded store ID to its original reader and access configuration. Keep the filesystem mount and reader for legacy path-addressed checkpoints. Test a restore through each existing path and preserve its access configuration. For rollback, switch the write default while keeping OCI read routing and repository access for content already bound to OCI.
 
 ### Security
 
@@ -183,17 +189,17 @@ Track publish and restore latency, bytes transferred, reused blobs, staging byte
 
 | Area | Pass Criteria |
 | --- | --- |
-| Format and integrity | Two paths can reference one digest. Empty files and supported modes survive restore. Unsafe paths, invalid inventory, wrong sizes, and corrupted bytes fail before staging is exposed. |
+| Format and integrity | Two paths can reference one digest. Empty files and supported modes survive restore. Unsafe paths, invalid inventory, and corrupted bytes fail before staging is exposed. An oversized blob or `manifest.yaml` fails before any excess byte is written. Incomplete staging and its reservation are released. |
 | Registry interoperability | ACR and a second independent registry publish and restore the same artifact through direct OCI APIs. Authentication and private CA handling pass. |
-| Publication and recovery | Missing blobs upload before manifest publication. A lost reply can be resolved by readback. A competing publication cannot overwrite a protected target. A wrong store ID yields `STORE_MISMATCH`. |
+| Publication and recovery | Missing blobs upload before manifest publication. A lost reply replays a retained result or confirms the original expected digest. When a competing writer claims the tag with a different digest, the original transaction returns `TRANSACTION_CONFLICT`. After loss of the original evidence, target lookup does not promote the attempt to Ready. An ambiguous PUT followed by a missing tag remains uncertain. A wrong store ID yields `STORE_MISMATCH`. |
 | Snapshot integration | Complete an existing CPU checkpoint/restore and a representative CUDA checkpoint/restore. Verify application output and check sibling operations under stage pressure. |
-| Compatibility and cleanup | Existing filesystem and S3 round trips continue to pass. OCI cleanup honors retain behavior. An OCI write-default rollback preserves access to earlier OCI checkpoints. |
+| Compatibility and cleanup | Single-store deployments with existing snapshots keep their original store. Before in-place rollout, restore legacy path-addressed and store-bound PVC and S3 snapshots with OCI as the write default. After rollback, restore an OCI snapshot using its recorded store binding. OCI cleanup honors retain behavior. |
 | Optional Dragonfly | Verify local hits, peer hits, cold origin fallback, and authorization failures against a private registry. All successful paths return the same bytes. |
 
 ### Graduation Criteria
 
-- Initial rollout requires direct OCI tests, end-to-end restoration, protected publication, and documented retention. Scope the rollout to opted-in installations and validated registry configurations.
-- Broader rollout requires interoperability on a second registry and representative GPU checkpoint measurements for staging capacity and end-to-end latency.
+- Initial rollout requires direct OCI tests, end-to-end restoration, protected publication, and documented retention. Scope the rollout to fresh or isolated installations and validated registry configurations.
+- Broader rollout requires interoperability on a second registry and representative GPU checkpoint measurements for staging capacity and end-to-end latency. In-place rollout also requires tested multi-store restore routing.
 - Enable Dragonfly separately after its private-registry and peer transfer tests pass.
 
 ## Implementation History
@@ -209,11 +215,11 @@ In the initial PoC, ORAS 1.4.0 pushed raw per-file blobs directly to ACR and ver
 | Persistent local OCI layout | Provides a local OCI representation for inspection and replay. Requires additional staging storage. |
 | Runtime-compatible image | Uses container runtime tooling. Requires root filesystem layers and unpacking semantics that restore staging does not need. |
 | Required Dragonfly transport | Enables peer-assisted transfers by default. Adds deployment and registry authentication dependencies to the basic storage path. |
-| Durable target-to-digest mapping | Supports registry deployments without tag protection. Requires a separate durable coordination and recovery mechanism. |
+| Durable target-to-digest mapping | A conditional durable mapping can arbitrate between writers and retain evidence across restarts. It adds persistence and recovery logic. |
 
 ## Review Questions
 
-1. Is protected logical-tag publication acceptable for the initial backend, or should the proposal include a durable target-to-digest mapping?
+1. Is protected logical-tag publication with recovery limited to retained transactions acceptable for the first version? If recovery must survive transaction loss, where should Snapshot persist attempt-specific publication evidence?
 2. Which file metadata does the artifact config need for workloads in the supported restore matrix, and should the implementation use ORAS through a CLI or a library?
 3. How should OCI store configuration and retain-only cleanup fit the upstream store-binding and retention work?
 4. Should the optional Dragonfly transport and cache warming have a separate SNEP or implementation PR?
