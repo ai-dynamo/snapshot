@@ -24,10 +24,6 @@ metadata:
     {{- include "snapshot.labels" . | nindent 4 }}
     app.kubernetes.io/component: snapshot-agent
 spec:
-  updateStrategy:
-    type: RollingUpdate
-    rollingUpdate:
-      maxSurge: 0
   selector:
     matchLabels:
       {{- include "snapshot.selectorLabels" . | nindent 6 }}

@@ -56,16 +56,12 @@ tests:
 
   # On.
 
-  - it: rolls the agent without overlapping agents on a node
+  - it: leaves the agent update strategy to Kubernetes
     set:
       podGroups.enabled: true
     asserts:
-      - equal:
-          path: spec.updateStrategy.type
-          value: RollingUpdate
-      - equal:
-          path: spec.updateStrategy.rollingUpdate.maxSurge
-          value: 0
+      - notExists:
+          path: spec.updateStrategy
 
   - it: advertises pod group protocol v1
     set:
