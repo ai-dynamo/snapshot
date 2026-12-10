@@ -162,24 +162,6 @@ def wait_for_store_reason(name: str, reason: str, timeout: int = 120) -> dict[st
     )
 
 
-def wait_for_store_not_reason(name: str, reason: str, timeout: int = 120) -> dict[str, Any]:
-    """Waits for a Ready condition on the store whose reason is not the given one."""
-
-    def check() -> dict[str, Any] | None:
-        store = get_store(name)
-        ready = ready_condition(store) if store else None
-        if ready and ready.get("reason") != reason:
-            return store
-        return None
-
-    return lifecycle.wait_for(
-        f"SnapshotStore {name} Ready with a reason other than {reason}",
-        check,
-        timeout,
-        detail=lambda: f"conditions={(get_store(name) or {}).get('status', {}).get('conditions')}",
-    )
-
-
 def wait_for_store_gone(name: str, timeout: int = 180) -> None:
     lifecycle.wait_for(
         f"SnapshotStore {name} deleted",

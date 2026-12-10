@@ -629,8 +629,8 @@ def test_an_s3_store_with_the_ca_bundle_of_a_pvc_install_is_not_refused_for_it(
         stores.create_store(body)
         scope.created.append(body["metadata"]["name"])
 
-        store = stores.wait_for_store_not_reason(body["metadata"]["name"], "RestoreSettingsMismatch")
-        assert stores.ready_condition(store)["reason"] != "RestoreSettingsMismatch"
+        # The settings check passes, so the store is judged by the connection, which is refused.
+        stores.wait_for_store_reason(body["metadata"]["name"], "StoreUnreachable")
     except Exception:
         snap.debug_dump(config, run)
         raise
