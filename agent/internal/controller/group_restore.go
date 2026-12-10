@@ -704,7 +704,8 @@ func (w *groupRestorer) outcomeFor(target destination, groupReason string, cause
 		groupReason = snapshotv1alpha1.PodGroupReasonPodIPChanged
 	}
 	outcome := failedOutcome(target, groupReason, cause)
-	if unavailable, ok := errors.AsType[*snapshotstore.UnavailableError](cause); ok {
+	var unavailable *snapshotstore.UnavailableError
+	if errors.As(cause, &unavailable) {
 		outcome.reason = podcontract.RestoreReasonStoreUnavailable
 		outcome.message = unavailable.Message
 	}
