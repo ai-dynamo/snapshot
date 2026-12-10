@@ -60,8 +60,19 @@ results, and both watch what the other wrote.
 
 ## Resources
 
-The custom resources use the `nvidia.com/v1alpha1` API. Each `spec` is immutable
-after creation.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:499c94f07dd52e5032b820986ed2e09cedcc7b7edfaa3e7da04045c3ef5b1f43 -->
+
+The custom resources use the `nvidia.com/v1alpha1` API. Their specs are immutable
+after creation, except for editable [SnapshotStore](../reference/api.md#snapshotstore)
+fields.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fcc80437afecd392dfa95c1048f14169d4aecf27c6dbcb7c02fbfd5d8f200aec -->
 
 | Resource | Scope | Created by | Role |
 |---|---|---|---|
@@ -71,6 +82,9 @@ after creation.
 | `PodGroupSnapshot` | Namespaced | Caller | Requests a coordinated checkpoint of a group of Pods. |
 | `PodGroupSnapshotContent` | Cluster | Operator | Records the member artifacts of a group checkpoint. |
 | `PodGroupRestore` | Namespaced | Operator | Tracks the member Pods, claims, and progress of a group restore attempt. |
+| `SnapshotStore` | Cluster | Administrator | Describes a storage location. See [SnapshotStore](../reference/api.md#snapshotstore) for its current scope. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `PodSnapshotContent` is cluster-scoped because the artifact outlives the
 namespace that requested it, and because its `nvidia.com/snapshot-node` label is

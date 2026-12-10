@@ -10,6 +10,10 @@ To use them in a checkpoint and restore, follow
 
 ## Custom Resources
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:36639dfb3eadaf7ca24fdf869186d8604d6557f99c258bbe4d7e67c3640c6cf4 -->
+
 | Kind                 | Scope      | Short name        | Created by                                   |
 |----------------------|------------|-------------------|----------------------------------------------|
 | `PodSnapshot`        | Namespaced | `podsnap`         | The caller (or a controller / `SnapshotJob`) |
@@ -18,14 +22,28 @@ To use them in a checkpoint and restore, follow
 | `PodGroupSnapshot`   | Namespaced | `podgroupsnap`    | The caller                                   |
 | `PodGroupSnapshotContent` | Cluster | `podgroupsnapcontent` | The operator only |
 | `PodGroupRestore`    | Namespaced | `podgrouprestore` | The operator only |
+| `SnapshotStore` | Cluster | — | Administrator |
 
-Each resource's `spec` is immutable after creation.
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:813f19330d31e4890ba237e920405249047e62c3b860a5c431d9d05298fad805 -->
+
+Each resource's `spec` is immutable after creation, except for the editable
+fields of a [`SnapshotStore`](#snapshotstore).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### PodSnapshot
 
 The namespaced binding for one container's snapshot; consumed by restore.
 
 `spec`:
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fc3cd6cfe394f7465a2038729f32211cdbe0bff3dcc2e18aaea5601e5930340b -->
 
 | Field                      | Type     | Required | Description                                                                                                         |
 |----------------------------|----------|----------|---------------------------------------------------------------------------------------------------------------------|
@@ -35,6 +53,9 @@ The namespaced binding for one container's snapshot; consumed by restore.
 | `checkpointRetryLimit`     | int32    | no       | Maximum retries for a failed standalone checkpoint, up to 10. An unset value uses `config.checkpoint.defaultRetryLimit`. Set `0` to disable retries. |
 | `containers`               | []ContainerSnapshotConfig | no       | Settings for a checkpointed container, by `name`. At most one entry. See [Container settings](#container-settings). |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
+| `snapshotStoreName` | string | no | Optional store name. See [Snapshot Store Selection](#snapshot-store-selection). |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `status`:
 
@@ -50,6 +71,10 @@ when it binds a `PodSnapshot`; callers never create it.
 
 `spec`:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b7ee41fac477283507176226445c3abb5857a6d76d3e6b7e78472816c9670554 -->
+
 | Field                   | Type         | Required | Description                                                                                                                                                                                                      |
 |-------------------------|--------------|----------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `snapshotRef.namespace` | string       | yes      | Namespace of the bound `PodSnapshot`.                                                                                                                                                                            |
@@ -61,6 +86,10 @@ when it binds a `PodSnapshot`; callers never create it.
 | `checkpointRetryLimit`  | int32                     | no       | The retry limit copied from the `PodSnapshot`. For standalone checkpoints, an unset value uses `config.checkpoint.defaultRetryLimit`.                                                          |
 | `containers`            | []ContainerSnapshotConfig | no       | The `PodSnapshot`'s [container settings](#container-settings), with defaults filled in. Every restore of this checkpoint uses them, even after the `PodSnapshot` or `SnapshotJob` changes or is gone.            |
 | `podGroup` | PodGroupSnapshotMembership | no | Coordinated checkpoint membership. Omitted means standalone. See [Pod Group Membership](#pod-group-membership). |
+| `storage.snapshotStoreName` | string | no | Store name in the binding. See [Snapshot Store Selection](#snapshot-store-selection). |
+| `storage.reclaimPolicy` | string | no | `Delete` or `Retain`; required when `storage.snapshotStoreName` is set. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `status`:
 
@@ -90,6 +119,10 @@ one declarative object.
 
 `spec`:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4294a6d44c684b00dc0b58ce0327bc00af80fc8c1056284da7cac805e6f3e121 -->
+
 | Field                                  | Type            | Required | Default    | Description                                                                                                                                                                             |
 |----------------------------------------|-----------------|----------|------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `podTemplate`                          | PodTemplateSpec | yes      | —          | The workload to run and checkpoint. The controller injects the snapshot contract (control volume, readiness probe, and the block-iouring seccomp profile unless `seccomp.applyToSourcePods` is `false`); image, command, GPU resources, and sidecars are the caller's. |
@@ -99,6 +132,9 @@ one declarative object.
 | `activeDeadlineSeconds`                | int64           | no       | `3600`     | Total time allowed for scheduling, quiesce, and dump; applied to the batch/v1 Job.                                                                                                      |
 | `nonTargetArtifacts.containers`        | []string        | no       | —          | Non-target containers that write artifacts to the snapshot volume. Must be nonempty if `nonTargetArtifacts` is set.                                                               |
 | `nonTargetArtifacts.onFailure`         | string          | no       | `Retain`   | `Retain` keeps a failed attempt's artifacts. `Cleanup` lets the operator delete them once all writers have stopped.                                                                     |
+| `podSnapshotTemplate.snapshotStoreName` | string | no | empty | Optional store name. See [Snapshot Store Selection](#snapshot-store-selection). |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `podSnapshotTemplate` itself is required; its fields are optional. The object's
 `metadata.name` must be at most 63 characters (it is used as a label value).
@@ -123,7 +159,82 @@ one declarative object.
 | `Completed` | The snapshot is durable and the source Job has finished.                      |
 | `Failed`    | A terminal failure occurred.                                                    |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:31704d3c3333e9ba0b3d01ff1aca502a3677cbd5977820ab240650a8ac69850d -->
+
+### Snapshot Store Selection
+
+The API accepts `snapshotStoreName` on `PodSnapshot` and the `SnapshotJob`
+`podSnapshotTemplate`. A nonempty name must be a DNS subdomain name of at most
+63 characters. The API reserves an empty value for the default store.
+
+The current controllers do not select a store from these fields. The
+`SnapshotJob` controller also does not copy its template's field to the
+`PodSnapshot`. Checkpoints use the deployment's configured store. See the
+[PodSnapshot template builder](../../operator/internal/controller/podsnapshot_template.go)
+and [content binding](../../operator/internal/controller/podsnapshot_reconciler.go).
+
+`PodSnapshotContent.spec.storage` accepts a store name and a reclaim policy in
+addition to `storeID`. A store name must be a nonempty DNS subdomain of at most
+63 characters. The whole content spec is immutable. The API describes the
+policy as copied from the store at binding, unaffected by later store changes.
+Existing bindings can omit both fields. When the controller creates a storage binding, it writes
+only `storeID`; it does not copy the store name or reclaim policy. The policy
+values do not control cleanup yet. See the [binding schema](../../api/v1alpha1/storage_types.go).
+
+### SnapshotStore
+
+A cluster-scoped `SnapshotStore` describes a PVC or S3 location. Its name is a
+DNS subdomain of at most 63 characters. Set exactly one of `spec.pvc` and
+`spec.s3`. The backend and location fields cannot be changed after creation.
+The reclaim policy, namespace list, credentials, CA bundle, addressing, and
+HTTP option remain editable. The
+[SnapshotStore API types](../../api/v1alpha1/snapshotstore_types.go) define the
+schema.
+
+The `spec` fields are:
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `reclaimPolicy` | string | no | `Delete` | `Delete` or `Retain`. Intended to delete or retain data when content is deleted; not enforced yet. |
+| `allowedNamespaces.from` | string | with `allowedNamespaces` | — | `All` admits all namespaces; `List` admits only the names in the list. Absent `allowedNamespaces` admits all namespaces in the API model. |
+| `allowedNamespaces.names` | []string | no | empty | At most 64 unique DNS labels of up to 63 characters. Allowed only with `from: List`; an empty or absent list admits none. |
+| `pvc.claimName` | string | with `pvc` | — | Claim in the Snapshot namespace, 1 to 253 characters. Immutable. |
+| `pvc.subPath` | string | no | empty | Directory relative to the claim root; empty means the root. Immutable. |
+| `s3.endpoint` | string | with `s3` | — | Absolute `http` or `https` URL, up to 2048 characters, with a hostname, IPv4, or bracketed IPv6 address and an optional numeric port. No path, query, fragment, or userinfo. Immutable. |
+| `s3.region` | string | with `s3` | — | Region, 1 to 255 visible ASCII characters. Immutable. |
+| `s3.bucket` | string | with `s3` | — | Bucket name, 3 to 63 characters, using lowercase letters, digits, dots, or hyphens and starting and ending with a letter or digit. Immutable. |
+| `s3.prefix` | string | no | empty | Relative bucket key prefix; empty means the bucket root. Immutable. |
+| `s3.addressing` | string | no | `virtual` | Bucket addressing: `virtual` or `path`. |
+| `s3.allowHTTP` | bool | no | `false` | Required for an `http://` endpoint. For local testing only. |
+| `s3.credentialsSecretRef.name` | string | with `credentialsSecretRef` | — | Secret in the Snapshot namespace containing a shared-credentials file. Without a reference, use workload identity. |
+| `s3.credentialsSecretRef.key` | string | no | `credentials` | Key in the Secret. |
+| `s3.caBundleConfigMapRef.name` | string | with `caBundleConfigMapRef` | — | ConfigMap in the Snapshot namespace containing the CA bundle. |
+| `s3.caBundleConfigMapRef.key` | string | no | `ca.crt` | Key in the ConfigMap. |
+
+The `pvc.subPath` is at most 4096 bytes. Its path parts use only letters,
+digits, `_`, `-`, and `.`. It cannot contain a `.claims` segment. The
+`s3.prefix` is at most 384 bytes and uses visible ASCII without backslashes.
+Both fields reject leading or trailing slashes, `//`, and `.` or `..` segments.
+An `artifacts` segment is accepted. These namespace and reclaim settings are
+accepted by the API but are not enforced for checkpoint binding or cleanup.
+
+The `status` fields are:
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `storeID` | string | Store identity derived from the location fields, in `store-v1-` form followed by 64 lowercase hexadecimal characters. |
+| `conditions` | []Condition | `Ready` reports the store's observed state. |
+
+The [SnapshotStore controller](../../operator/internal/controller/snapshotstore_reconciler.go)
+sets status for stores it reconciles. A `Ready` store does not make request
+store selection available. See [Configure Storage](../operate/configure-storage.md)
+for the store used by checkpoints.
+
 ### Container settings
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 An entry in `PodSnapshot.spec.containers`,
 `SnapshotJob.spec.podSnapshotTemplate.containers`, or
