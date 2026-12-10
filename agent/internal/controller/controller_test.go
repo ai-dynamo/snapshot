@@ -1802,7 +1802,7 @@ func TestRestoreFinalizerRemovalRetriesWithoutReplayingRestore(t *testing.T) {
 func TestApplyRestoredConditionUsesServerSideApply(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	w := makeTestController(t, pod)
-	err := w.applyRestoredCondition(context.Background(), pod, corev1.ConditionFalse, "SnapshotPending", "waiting")
+	_, err := w.applyRestoredCondition(context.Background(), pod, corev1.ConditionFalse, "SnapshotPending", "waiting")
 	require.NoError(t, err)
 
 	patch := lastPodStatusApply(t, w)
@@ -1822,7 +1822,7 @@ func TestApplyRestoredConditionPreservesTransitionTimeForSameStatus(t *testing.T
 		Type: corev1.PodConditionType(podcontract.RestoredCondition), Status: corev1.ConditionFalse, LastTransitionTime: transition,
 	})
 	w := makeTestController(t, pod)
-	err := w.applyRestoredCondition(context.Background(), pod, corev1.ConditionFalse, "ArtifactPending", "waiting")
+	_, err := w.applyRestoredCondition(context.Background(), pod, corev1.ConditionFalse, "ArtifactPending", "waiting")
 	require.NoError(t, err)
 
 	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), transition.UTC().Format(time.RFC3339))
@@ -2304,3 +2304,91 @@ func TestRestoreArtifactReady(t *testing.T) {
 }
 
 const wantContainerOperationAttempts = 4
+
+// TestRestoreFinalizerRemovalUsesTheObservedPod covers the handoff from the
+// status response to the metadata patch and the dispatch retry on conflict.
+func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status corev1.ConditionStatus
+		change string
+	}{
+		{name: "standalone succeeds", status: corev1.ConditionTrue},
+		{name: "standalone fails", status: corev1.ConditionFalse},
+		{name: "another finalizer added", change: "add"},
+		{name: "same-name replacement", change: "replace"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Start with a protected restore Pod and an API that enforces preconditions")
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.UID, pod.ResourceVersion = "original-pod", "10"
+			pod.Finalizers = []string{restorePodFinalizer}
+			snapshot, _ := readySnapshotObjects()
+			snapshot.Spec.PodGroup = &snapshotv1alpha1.PodGroupSnapshotMembership{
+				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
+				MemberID:       "leader",
+			}
+			w := makeTestController(t, pod, snapshot)
+			clientset := w.clientset.(*fake.Clientset)
+			var versions []string
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				patch := action.(clientgotesting.PatchAction)
+				var submitted corev1.Pod
+				if err := json.Unmarshal(patch.GetPatch(), &submitted); err != nil {
+					return true, nil, err
+				}
+				object, err := clientset.Tracker().Get(patch.GetResource(), pod.Namespace, pod.Name)
+				if err != nil {
+					return true, nil, err
+				}
+				live := object.(*corev1.Pod).DeepCopy()
+				if patch.GetSubresource() == "status" {
+					live.Status.Conditions = submitted.Status.Conditions
+					live.ResourceVersion = "11"
+					written := live.DeepCopy()
+					switch tc.change {
+					case "add":
+						live.Finalizers = append(live.Finalizers, "example.test/keep")
+						live.ResourceVersion = "12"
+					case "replace":
+						live.UID = "replacement-pod"
+						live.ResourceVersion = "12"
+					}
+					err := clientset.Tracker().Update(patch.GetResource(), live, pod.Namespace)
+					return true, written, err
+				}
+				versions = append(versions, submitted.ResourceVersion)
+				if submitted.ResourceVersion != "" && (submitted.UID != live.UID || submitted.ResourceVersion != live.ResourceVersion) {
+					return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("stale Pod"))
+				}
+				return false, nil, nil
+			})
+
+			t.Log("Finish using the written status or retry the refusal after another write")
+			if tc.change == "" {
+				clientset.ClearActions()
+				require.NoError(t, w.finishRestore(t.Context(), pod, tc.status, "TestFinished", "finished"))
+				for _, action := range clientset.Actions() {
+					assert.NotEqual(t, "get", action.GetVerb())
+				}
+			} else {
+				assert.True(t, w.reconcileRestorePod(t.Context(), pod))
+			}
+			pods := clientset.CoreV1().Pods(pod.Namespace)
+			live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.change == "add" {
+				assert.True(t, hasFinalizer(live, restorePodFinalizer))
+				processQueuedRestorePod(t, w, live)
+				live, err = pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, []string{"example.test/keep"}, live.Finalizers)
+				assert.Equal(t, []string{"11", "12"}, versions)
+			} else {
+				assert.Equal(t, []string{"11"}, versions)
+				assert.Equal(t, tc.change == "replace", hasFinalizer(live, restorePodFinalizer))
+			}
+			assert.Empty(t, eventsForReason(clientset, restoreFinalizerUpdateFailedReason))
+		})
+	}
+}

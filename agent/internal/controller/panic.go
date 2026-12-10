@@ -107,7 +107,7 @@ func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.O
 	// eligible for redelivery into the same panic.
 	w.markRestoreHandled(pod)
 	for attempt := range panicStatusRetries {
-		err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
+		_, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
 		if err == nil {
 			return
 		}

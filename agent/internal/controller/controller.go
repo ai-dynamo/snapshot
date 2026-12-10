@@ -972,7 +972,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	// considering a CRIU replay.
 	recovering := restoreInProgress(pod)
 	message := fmt.Sprintf("Restoring %d destination container(s) from PodSnapshot %s", len(plan.mappings), plan.artifact.SnapshotName)
-	if err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message); err != nil {
+	if _, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message); err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return true
 	}
@@ -1042,7 +1042,7 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 	if len(tally.pending) != 0 {
 		// The pass is not over, so a write that fails is reported and dropped
 		// rather than retried: the next pass publishes again.
-		if err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
+		if _, err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
 			emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		}
 		return true
@@ -1481,13 +1481,12 @@ func (op *restoreOperation) killPlaceholder(placeholderHostPID int, reason strin
 // applyRestoredCondition uses server-side apply against the status subresource.
 // Pod conditions are an associative list keyed by type, so this field manager
 // owns only nvidia.com/Restored and does not replace kubelet-owned conditions.
-func (w *NodeController) applyRestoredCondition(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) error {
+func (w *NodeController) applyRestoredCondition(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (*corev1.Pod, error) {
 	configuration := restoredConditionApply(pod, status, reason, message)
-	_, err := w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, configuration, metav1.ApplyOptions{
+	return w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, configuration, metav1.ApplyOptions{
 		FieldManager: restoreStatusFieldManager,
 		Force:        true,
 	})
-	return err
 }
 
 func restoredConditionApply(pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) *corev1apply.PodApplyConfiguration {
@@ -1513,7 +1512,7 @@ func (w *NodeController) addRestoreFinalizer(ctx context.Context, pod *corev1.Po
 		return nil
 	}
 	finalizers := append(append([]string{}, pod.Finalizers...), restorePodFinalizer)
-	if err := w.patchRestoreFinalizers(ctx, pod, finalizers); err != nil {
+	if err := w.patchRestoreFinalizers(ctx, pod, map[string]any{"finalizers": finalizers}); err != nil {
 		return fmt.Errorf("add restore protection finalizer: %w", err)
 	}
 	pod.Finalizers = finalizers
@@ -1530,7 +1529,9 @@ func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1
 			finalizers = append(finalizers, finalizer)
 		}
 	}
-	if err := w.patchRestoreFinalizers(ctx, pod, finalizers); err != nil {
+	if err := w.patchRestoreFinalizers(ctx, pod, map[string]any{
+		"uid": pod.UID, "resourceVersion": pod.ResourceVersion, "finalizers": finalizers,
+	}); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil
 		}
@@ -1540,8 +1541,8 @@ func (w *NodeController) removeRestoreFinalizer(ctx context.Context, pod *corev1
 	return nil
 }
 
-func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, finalizers []string) error {
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{"finalizers": finalizers}})
+func (w *NodeController) patchRestoreFinalizers(ctx context.Context, pod *corev1.Pod, metadata map[string]any) error {
+	patch, err := json.Marshal(map[string]any{"metadata": metadata})
 	if err != nil {
 		return err
 	}
@@ -1560,6 +1561,9 @@ func (w *NodeController) markRestoreHandled(pod *corev1.Pod) {
 
 func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, pod *corev1.Pod) bool {
 	if err := w.removeRestoreFinalizer(ctx, pod); err != nil {
+		if apierrors.IsConflict(err) {
+			return true
+		}
 		w.log.Error(err, "Failed to remove restore protection finalizer", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
 		return true
@@ -1573,8 +1577,11 @@ func (w *NodeController) finishRestore(
 	status corev1.ConditionStatus,
 	reason, message string,
 ) error {
-	err := w.applyRestoredCondition(ctx, pod, status, reason, message)
-	return w.finishRestoreReport(ctx, pod, status, reason, message, err)
+	written, err := w.applyRestoredCondition(ctx, pod, status, reason, message)
+	if err != nil {
+		return w.finishRestoreReport(ctx, pod, status, reason, message, err)
+	}
+	return w.finishRestoreReport(ctx, written, status, reason, message, nil)
 }
 
 func (w *NodeController) finishRestoreReport(
@@ -1595,7 +1602,7 @@ func (w *NodeController) finishRestoreReport(
 	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
 	finalizerErr := w.removeRestoreFinalizer(ctx, pod)
-	if finalizerErr != nil {
+	if finalizerErr != nil && !apierrors.IsConflict(finalizerErr) {
 		w.log.Error(finalizerErr, "Failed to remove restore protection finalizer", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, finalizerErr.Error())
 	}
@@ -1713,7 +1720,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, pending.reason, pending.message)
 		return true
 	}
-	err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, pending.reason, pending.message)
+	_, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, pending.reason, pending.message)
 	if err != nil {
 		w.log.Error(err, "Failed to apply pending restore condition", "pod", podKey)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record pending restore status: %v", err))
