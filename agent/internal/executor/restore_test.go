@@ -2037,7 +2037,8 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 				manifest.PodGroup = capturedAs("member-0", "member-0", "member-1")
 				peerResult = make(chan error, 1)
 				go func() {
-					peerResult <- admitRestore(ctx, peer, "10.0.0.2", capturedAs("member-1", "member-0", "member-1"), func() error { return nil })
+					peerManifest := &types.CheckpointManifest{PodGroup: capturedAs("member-1", "member-0", "member-1")}
+					peerResult <- admitRestore(ctx, peer, "10.0.0.2", peerManifest, nil, func() error { return nil })
 				}()
 			}
 			if err := types.WriteManifest(directory, manifest); err != nil {

@@ -12,10 +12,12 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 	"github.com/nats-io/nats.go/jetstream"
+	"golang.org/x/sync/semaphore"
 )
 
 // Store is one namespace of a session. The agent hands the relay the
@@ -44,6 +46,14 @@ type Store interface {
 	// most consumers waits for one to free, within the wait.
 	Get(ctx context.Context, key string, wait time.Duration) ([]byte, error)
 
+	// GetTo has the same lookup and wait as Get. On success, it calls consume
+	// once, synchronously, with the value. It never calls consume on error.
+	// Each Store allows at most session.MaxConcurrentGets values to be read
+	// or consumed by GetTo at once. Waiting for an absent key holds no slot.
+	// consume must return to release the slot. If it blocks, the caller must
+	// arrange to unblock it on cancellation.
+	GetTo(ctx context.Context, key string, wait time.Duration, consume func([]byte)) error
+
 	// Delete removes the value key holds, if any. It reads key's revision and
 	// deletes that revision only, so a value inserted after the read stays,
 	// even when Delete is sent again after a lost reply. A later Insert of key
@@ -69,7 +79,8 @@ func (s *client) Library() Store { return s.stores[session.NamespaceLibrary] }
 // bound as b. Meta carries the library bucket's largest value apart from the
 // Snapshot bucket's.
 func (s *client) newStore(ns session.Namespace, name string, b bucket) *store {
-	st := &store{s: s, b: b, ns: ns, maxValue: s.meta.MaxValue}
+	st := &store{s: s, b: b, ns: ns, maxValue: s.meta.MaxValue,
+		deliveries: semaphore.NewWeighted(session.MaxConcurrentGets)}
 	if name == session.LibraryBucket(s.attempt) {
 		st.maxValue = s.meta.MaxLibraryValue
 	}
@@ -89,6 +100,21 @@ type store struct {
 	maxValue int
 	// cost is what each read takes of the connection's budget.
 	cost readCost
+	// deliveries bounds values held for consumers independently of the connection.
+	deliveries *semaphore.Weighted
+}
+
+// A delivery holds one Store slot for a GetTo caller and any read that can
+// outlive it. The last of them to finish returns the slot.
+type delivery struct {
+	slots *semaphore.Weighted
+	holds atomic.Int32
+}
+
+func (d *delivery) release() {
+	if d != nil && d.holds.Add(-1) == 0 {
+		d.slots.Release(1)
+	}
 }
 
 // key returns the bucket key of a caller's key.
@@ -164,7 +190,7 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 	if errors.Is(err, session.ErrInsertOutcomeUnknown) {
 		// Read back the original write if it is still present. Retrying
 		// with the new revision could overwrite its delete marker.
-		found, readErr := st.lookup(ctx, k)
+		found, readErr := st.lookup(ctx, k, nil)
 		if readErr == nil && found.messageID == id {
 			return nil
 		}
@@ -185,32 +211,61 @@ func (st *store) Insert(ctx context.Context, key string, value []byte) error {
 
 // Get implements Store.
 func (st *store) Get(ctx context.Context, key string, wait time.Duration) ([]byte, error) {
+	return st.get(ctx, key, wait, nil)
+}
+
+// GetTo implements Store.
+func (st *store) GetTo(ctx context.Context, key string, wait time.Duration, consume func([]byte)) error {
+	if consume == nil {
+		return fmt.Errorf("GetTo requires a consumer: %w", session.ErrInvalid)
+	}
+	_, err := st.get(ctx, key, wait, consume)
+	return err
+}
+
+func (st *store) get(ctx context.Context, key string, wait time.Duration, consume func([]byte)) ([]byte, error) {
 	k, err := st.key(key)
 	if err != nil {
 		return nil, err
 	}
-	value, err := st.read(ctx, k)
+	value, err := st.read(ctx, k, consume)
 	if errors.Is(err, session.ErrNotFound) && wait > 0 {
-		value, err = st.readWhenPresent(ctx, k, wait)
+		value, err = st.readWhenPresent(ctx, k, wait, consume)
 	}
 	return value, err
 }
 
-// read reads the value of k, or reports session.ErrNotFound, within the
-// connection's budget.
-func (st *store) read(ctx context.Context, k string) ([]byte, error) {
-	r, err := st.lookup(ctx, k)
+// read makes room for a consumer before fetching its value and holds that
+// room until the consumer returns. An absent key gives the room back before
+// the caller starts its metadata-only watch.
+func (st *store) read(ctx context.Context, k string, consume func([]byte)) ([]byte, error) {
+	var slot *delivery
+	if consume != nil {
+		if err := st.s.acquire(ctx, st.deliveries, 1); err != nil {
+			return nil, err
+		}
+		slot = &delivery{slots: st.deliveries}
+		slot.holds.Store(1)
+		defer slot.release()
+	}
+	r, err := st.lookup(ctx, k, slot)
+	if err == nil && consume != nil {
+		consume(r.value)
+		return nil, nil
+	}
 	return r.value, err
 }
 
 // lookup reads the latest record of k, or reports session.ErrNotFound if k is
 // absent, within the connection's budget.
-func (st *store) lookup(ctx context.Context, k string) (record, error) {
+func (st *store) lookup(ctx context.Context, k string, slot *delivery) (record, error) {
 	if err := st.s.alive(); err != nil {
 		return record{}, err
 	}
 	var r record
-	if err := st.s.read(ctx, st.cost, latest(st.b, k, &r)); err != nil {
+	cost := st.cost
+	cost.delivery = slot
+	if err := st.s.read(ctx, cost, latest(st.b, k, &r)); err != nil {
 		return record{}, err
 	}
 	if r.deleted {
@@ -223,7 +278,8 @@ func (st *store) lookup(ctx context.Context, k string) (record, error) {
 // reports session.ErrNotYet. The wait watches no values, so a value is only
 // ever sent to answer a read, which keeps the reads of the connection within
 // its limit.
-func (st *store) readWhenPresent(ctx context.Context, k string, wait time.Duration) ([]byte, error) {
+func (st *store) readWhenPresent(ctx context.Context, k string, wait time.Duration,
+	consume func([]byte)) ([]byte, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	for {
@@ -233,7 +289,7 @@ func (st *store) readWhenPresent(ctx context.Context, k string, wait time.Durati
 			// Read within the caller's context: the key is there, whatever
 			// the wait that remains. A key deleted since is waited for again.
 			var value []byte
-			if value, err = st.read(ctx, k); !errors.Is(err, session.ErrNotFound) {
+			if value, err = st.read(ctx, k, consume); !errors.Is(err, session.ErrNotFound) {
 				return value, err
 			}
 			continue
@@ -254,7 +310,7 @@ func (st *store) Delete(ctx context.Context, key string) error {
 	if err != nil {
 		return err
 	}
-	found, err := st.lookup(ctx, k)
+	found, err := st.lookup(ctx, k, nil)
 	if errors.Is(err, session.ErrNotFound) {
 		return nil
 	}

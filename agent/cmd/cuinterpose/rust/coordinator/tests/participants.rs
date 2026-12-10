@@ -8,7 +8,6 @@ mod fake_agent;
 #[path = "../src/test_records.rs"]
 mod test_records;
 
-use cudarc::driver::sys::CUmemAllocationHandleType;
 use cuinterpose_protocol::{
     self as protocol, AllocationOwner, AllocationReference, FABRIC_HANDLE_BYTES, FabricHandle,
     FabricKind, FabricReplacement, ImportKind, Manifest, NamespacePid, Operation, Record, Reply,
@@ -25,7 +24,8 @@ use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 use test_records::{
-    A, A2, M, allocation, binding, mapping, multicast, multicast_mapping, shared, with,
+    A, A2, FABRIC, IMPORT, M, allocation, binding, fabric_sharing, mapping, multicast,
+    multicast_mapping, shared, with,
 };
 
 const BINARY: &str = env!("CARGO_BIN_EXE_cuinterpose-coordinator");
@@ -1011,49 +1011,11 @@ fn unexported_allocation_with_peer_access_is_saved_to_host_carrier() {
 
 // FABRIC sharing within one Pod.
 
-const FABRIC: u32 = CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_FABRIC.0;
-
-/// How participant 2 names its import of `A`: a fabric import names no creator.
-const IMPORT: AllocationReference = AllocationReference {
-    id: [9; 16],
-    creator_pid: 0,
-};
-
-/// Participant 1 creates `A` and exports it as `handle`, and participant 2 imports it as
-/// memory whose size it does not know.
-fn fabric_sharing(handle: FabricHandle) -> [Vec<Record>; 2] {
-    [
-        vec![
-            with!(shared(), Allocation.handle_types = FABRIC),
-            mapping(),
-            Record::FabricExport {
-                allocation: A,
-                handle,
-                kind: FabricKind::Memory,
-            },
-        ],
-        vec![
-            with!(
-                shared(),
-                Allocation.allocation = IMPORT,
-                Allocation.handle_types = FABRIC,
-                Allocation.size = 0
-            ),
-            with!(mapping(), Mapping.allocation = IMPORT),
-            Record::FabricImport {
-                allocation: IMPORT,
-                handle,
-                kind: Some(FabricKind::Memory),
-            },
-        ],
-    ]
-}
-
 #[test]
 fn fabric_importer_imports_the_handle_that_its_creator_exported_at_restore() {
     let harness = Harness::new();
     let [old, new] = [1, 2].map(|byte| FabricHandle([byte; FABRIC_HANDLE_BYTES]));
-    let records = fabric_sharing;
+    let records = |handle| fabric_sharing(1, handle);
     let owners = [vec![owner(1, A)], vec![owner(1, IMPORT)]];
     harness.prepare(&records(old), &owners, [4096, 0]);
     let replacement = FabricReplacement { old, new };
@@ -1085,7 +1047,7 @@ fn fabric_importer_imports_the_handle_that_its_creator_exported_at_restore() {
 fn begin_checkpoint_names_the_creators_kind_of_an_import_of_unknown_kind() {
     let harness = Harness::new();
     let handle = FabricHandle([1; FABRIC_HANDLE_BYTES]);
-    let [creator, importer] = fabric_sharing(handle);
+    let [creator, importer] = fabric_sharing(1, handle);
     // The importer has made no call that only one kind accepts, so it records only that.
     let unknown = vec![Record::FabricImport {
         allocation: IMPORT,
@@ -1197,7 +1159,7 @@ fn begin_checkpoint_classifies_a_multicast_import_that_its_process_only_maps() {
 fn import_whose_kind_differs_from_its_creators_is_refused_before_begin_checkpoint() {
     let harness = Harness::new();
     let handle = FabricHandle([1; FABRIC_HANDLE_BYTES]);
-    let [creator, mut importer] = fabric_sharing(handle);
+    let [creator, mut importer] = fabric_sharing(1, handle);
     importer[2] = Record::FabricImport {
         allocation: IMPORT,
         handle,

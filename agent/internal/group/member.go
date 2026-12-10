@@ -3,8 +3,8 @@
 
 // Package group is the agent's part in a pod group's capture or restore, as
 // SNEP-324 defines it. A member joins its attempt's coordination session,
-// exchanges admissions with the other members, and passes the group's
-// barriers.
+// exchanges admissions with the other members, passes the group's barriers,
+// and carries its Pod's cuInterpose relay to the session.
 package group
 
 import (
@@ -52,6 +52,26 @@ type Admission struct {
 	// member's artifact was captured in. Every member must restore the same
 	// capture.
 	CaptureID string `json:"captureID,omitempty"`
+	// RunsRelay reports that the member's Pod runs a cuInterpose coordinator,
+	// which takes part in the group as its relay.
+	RunsRelay bool `json:"runsRelay,omitempty"`
+	// Fabric is set at restore by a member whose Pod shared GPU memory over
+	// NVLink with other members' at capture.
+	Fabric *FabricAdmission `json:"fabric,omitempty"`
+}
+
+// FabricAdmission is what a member contributes to the restore's check that
+// the members that shared GPU memory over NVLink at capture can share it
+// again.
+type FabricAdmission struct {
+	// Peers are the ranks of the members whose Pods shared GPU memory with
+	// this member's, from its artifact.
+	Peers []int `json:"peers"`
+	// Multicast are those of Peers whose Pods shared a multicast object with
+	// this member's, from its artifact.
+	Multicast []int `json:"multicast,omitempty"`
+	// GPUs are where the restore container's GPUs are in their NVLink fabric.
+	GPUs []types.GPUFabric `json:"gpus"`
 }
 
 // Member is one member's part in one attempt. The caller joins, hands the
@@ -62,7 +82,8 @@ type Member struct {
 	agent   coordinator.Store
 	attempt string
 	id      string
-	// admissions holds every member's admission, by rank, once Admit returns.
+	// admissions holds every member's admission, by rank, once Admit has
+	// returned nil, and is nil until then.
 	admissions []Admission
 	// enteredAdmitted is set once the member calls the Admitted barrier, after
 	// which the attempt may have committed: an arrival that was recorded stays
@@ -157,7 +178,10 @@ func (m *Member) Admit(ctx context.Context, own Admission) error {
 	return nil
 }
 
-// Admissions returns every member's admission, by rank, once Admit returned.
+// Admissions returns every member's admission, by rank, once Admit has
+// returned nil. A member whose Admit failed has none, even one that published
+// its own: the attempt may end, when another member refuses, before it has
+// read the others'.
 func (m *Member) Admissions() []Admission { return m.admissions }
 
 // PeerIPs maps the IP each other member had at capture to its IP now, from
@@ -212,6 +236,12 @@ func (m *Member) FailAttempt(ctx context.Context, log logr.Logger) {
 // clock, which may run behind this member's, so a reason of the member's own
 // would replace the deadline's only because of how the clocks differ.
 func (m *Member) Fail(ctx context.Context) error {
+	return errors.Join(m.failAttempt(ctx), m.session.Close())
+}
+
+// failAttempt reports the failure without closing the owner's connection. If
+// the relay stops waiting, its owner can still report the failure on cleanup.
+func (m *Member) failAttempt(ctx context.Context) error {
 	reason := session.ReasonRefused
 	if m.enteredAdmitted.Load() {
 		reason = session.ReasonMemberFailed
@@ -225,9 +255,9 @@ func (m *Member) Fail(ctx context.Context) error {
 	var abort *session.AbortError
 	if errors.As(err, &abort) || errors.Is(err, session.ErrClosed) {
 		// The attempt had ended already.
-		err = nil
+		return nil
 	}
-	return errors.Join(err, m.session.Close())
+	return err
 }
 
 // awaitEnd returns how the session ended. The member learns that at the latest

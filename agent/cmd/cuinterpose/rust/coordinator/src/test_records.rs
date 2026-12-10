@@ -6,8 +6,8 @@
 
 use cudarc::driver::sys::{CUmemAllocationHandleType, CUmemAllocationType, CUmemLocationType};
 use cuinterpose_protocol::{
-    AllocationReference, BindingSource, BindingVersion, MemberRange, MemoryLocation,
-    MulticastProperties, Record,
+    AllocationReference, BindingSource, BindingVersion, FabricHandle, FabricKind, MemberRange,
+    MemoryLocation, MulticastProperties, Record,
 };
 
 /// Replace record fields, e.g. `with!(mapping(), Mapping.size = 0, Mapping.offset = 4096)`.
@@ -25,6 +25,10 @@ macro_rules! with {
         record
     }};
 }
+#[allow(
+    unused_imports,
+    reason = "only tests that change record fields import this macro"
+)]
 pub(crate) use with;
 
 const FD: u32 = CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR.0;
@@ -131,4 +135,47 @@ pub fn multicast_mapping() -> Record {
         flags: 0,
         access: Vec::new(),
     }
+}
+
+pub const FABRIC: u32 = CUmemAllocationHandleType::CU_MEM_HANDLE_TYPE_FABRIC.0;
+
+/// How participant 2 names its import of `A`: a fabric import names no creator.
+pub const IMPORT: AllocationReference = AllocationReference {
+    id: [9; 16],
+    creator_pid: 0,
+};
+
+/// The creator exports `handle` and a second participant imports it as
+/// memory whose size it does not know.
+pub fn fabric_sharing(creator_pid: u32, handle: FabricHandle) -> [Vec<Record>; 2] {
+    let allocation = AllocationReference { creator_pid, ..A };
+    [
+        vec![
+            with!(
+                shared(),
+                Allocation.allocation = allocation,
+                Allocation.handle_types = FABRIC
+            ),
+            with!(mapping(), Mapping.allocation = allocation),
+            Record::FabricExport {
+                allocation,
+                handle,
+                kind: FabricKind::Memory,
+            },
+        ],
+        vec![
+            with!(
+                shared(),
+                Allocation.allocation = IMPORT,
+                Allocation.handle_types = FABRIC,
+                Allocation.size = 0
+            ),
+            with!(mapping(), Mapping.allocation = IMPORT),
+            Record::FabricImport {
+                allocation: IMPORT,
+                handle,
+                kind: Some(FabricKind::Memory),
+            },
+        ],
+    ]
 }

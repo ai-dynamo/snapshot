@@ -4,7 +4,9 @@
 package group
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -78,6 +81,59 @@ func TestAdmissionRefusesAPodIPThatIsNotIPv4(t *testing.T) {
 
 	_, err = members[0].agent.Get(within(t), admitKey(0), 0)
 	require.ErrorIs(t, err, session.ErrNotFound, "a refused admission is not published")
+}
+
+// A restore's admission carries a GPU's cliques by type only when nvidia-smi
+// reported them, so a member that reads it can tell a GPU whose cliques are
+// not known from one that is in no multicast clique.
+func TestAdmissionCarriesAGPUsCliquesByTypeOnlyWhenTheyWereReported(t *testing.T) {
+	gpu := func(uuid string, cliques ...types.FabricClique) types.GPUFabric {
+		return types.GPUFabric{
+			UUID: uuid, ClusterUUID: "cluster-a", CliqueID: "1", State: "Completed", Status: "Success", Cliques: cliques,
+		}
+	}
+	unicast := types.FabricClique{Type: "Unicast Pointer", ID: 1}
+	own := Admission{
+		PodIP: netip.MustParseAddr("10.1.0.1"), CaptureID: "capture-1", RunsRelay: true,
+		Fabric: &FabricAdmission{
+			Peers: []int{1, 2}, Multicast: []int{2},
+			GPUs: []types.GPUFabric{
+				gpu("GPU-a", unicast, types.FabricClique{Type: types.FabricCliqueMulticastPointer, ID: 4}),
+				gpu("GPU-b", unicast),
+				gpu("GPU-c"),
+			},
+		},
+	}
+	value, err := json.Marshal(own)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"podIP": "10.1.0.1", "captureID": "capture-1", "runsRelay": true,
+		"fabric": {
+			"peers": [1, 2], "multicast": [2],
+			"gpus": [
+				{"uuid": "GPU-a", "clusterUUID": "cluster-a", "cliqueID": "1", "state": "Completed", "status": "Success",
+				 "cliques": [{"type": "Unicast Pointer", "id": 1}, {"type": "Multicast Pointer", "id": 4}]},
+				{"uuid": "GPU-b", "clusterUUID": "cluster-a", "cliqueID": "1", "state": "Completed", "status": "Success",
+				 "cliques": [{"type": "Unicast Pointer", "id": 1}]},
+				{"uuid": "GPU-c", "clusterUUID": "cluster-a", "cliqueID": "1", "state": "Completed", "status": "Success"}
+			]
+		}
+	}`, string(value))
+
+	// As Admit decodes another member's.
+	var read Admission
+	decoder := json.NewDecoder(bytes.NewReader(value))
+	decoder.DisallowUnknownFields()
+	require.NoError(t, decoder.Decode(&read))
+	assert.Equal(t, own, read)
+	for i, want := range []struct {
+		multicast []uint32
+		reported  bool
+	}{{[]uint32{4}, true}, {nil, true}, {nil, false}} {
+		multicast, reported := read.Fabric.GPUs[i].MulticastCliques()
+		assert.Equal(t, want.multicast, multicast, "GPU %d", i)
+		assert.Equal(t, want.reported, reported, "GPU %d", i)
+	}
 }
 
 // A session of the coordinator cannot show how many reads a member has in
@@ -172,8 +228,15 @@ func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 // and joins each of them.
 func joinAll(t *testing.T, n int) []*Member {
 	t.Helper()
-	srv := coordinatortest.Start(t)
-	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: time.Now().Add(time.Hour)}
+	return joinUntil(t, n, time.Now().Add(time.Hour), 0)
+}
+
+// joinUntil is joinAll for an attempt with deadline, whose coordinator's clock
+// runs lag behind the members'.
+func joinUntil(t *testing.T, n int, deadline time.Time, lag time.Duration) []*Member {
+	t.Helper()
+	srv := coordinatortest.Start(t, func(cfg *server.Config) { cfg.Clock = laggingClock{lag: lag} })
+	spec := server.Spec{UID: k8stypes.UID("attempt-1"), Deadline: deadline}
 	// Listed out of rank order: a member takes its rank from the session.
 	for rank := n - 1; rank >= 0; rank-- {
 		spec.Members = append(spec.Members, session.Member{ID: fmt.Sprintf("member-%d", rank), Rank: rank})
@@ -225,6 +288,15 @@ func (s *deadlineSession) Close() error {
 	s.closed = true
 	return nil
 }
+
+// laggingClock runs lag behind the real clock, as a coordinator's clock may run
+// behind a member's.
+type laggingClock struct {
+	clock.RealClock
+	lag time.Duration
+}
+
+func (c laggingClock) Now() time.Time { return time.Now().Add(-c.lag) }
 
 // metaSession is a member's session of rank 0 that has only its Meta.
 type metaSession struct {

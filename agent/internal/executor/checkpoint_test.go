@@ -149,7 +149,7 @@ func TestConfigureCheckpointRecordsRuntimeImageID(t *testing.T) {
 func TestGPUCheckpointCannotFallBackWhenExecutionIsMissing(t *testing.T) {
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{}, &types.CheckpointManifest{CUDA: types.CUDAManifest{CustomStorage: true}},
 		&types.CheckpointContainerSnapshot{CUDAHostPIDs: []int{12}, CUDANSPIDs: []int{12}},
-		t.TempDir(), "", logr.Discard(), nil, 0, nil, nil, nil)
+		t.TempDir(), "", logr.Discard(), nil, CheckpointRequest{}, nil)
 	require.ErrorContains(t, err, "missing PageBroker CustomStorage execution context")
 }
 
@@ -386,7 +386,7 @@ func TestCapturePreparesOnlyCoordinatorParticipants(t *testing.T) {
 			_, err := captureCheckpoint(ctx, nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{CuInterpose: identity},
 				&types.CheckpointContainerSnapshot{PID: -1, CUDAHostPIDs: []int{1}, CUDANSPIDs: []int{1}},
-				t.TempDir(), "", logr.Discard(), nil, 0, nil, nil, nil)
+				t.TempDir(), "", logr.Discard(), nil, CheckpointRequest{}, nil)
 			require.ErrorContains(t, err, tc.wantError)
 		})
 	}
@@ -479,7 +479,7 @@ func TestCheckpointRecoversTheSourceOnlyIfPreparationMayHaveBegun(t *testing.T) 
 			captureCheckpointFunc = func(ctx context.Context, criuOpts *criurpc.CriuOpts, criuSettings *types.CRIUSettings,
 				data *types.CheckpointManifest, state *types.CheckpointContainerSnapshot, checkpointDir, cudaJobFile string,
 				log logr.Logger, gpu *pagebroker.CustomStorageExecution,
-				retriesRemaining int, worthRepeating func(error) (bool, string), onRepeat func(int, error), beforeGroupDump func() error,
+				req CheckpointRequest, beforeGroupDump func() error,
 			) (*checkpointPhaseTimings, error) {
 				// The stubbed inspection found no CUDA process. The capture runs for
 				// real on a tree whose one process, this test, uses the coordinator.
@@ -490,7 +490,7 @@ func TestCheckpointRecoversTheSourceOnlyIfPreparationMayHaveBegun(t *testing.T) 
 				state.CUDAHostPIDs = []int{os.Getpid()}
 				state.CUDANSPIDs = []int{1}
 				return captureCheckpoint(ctx, criuOpts, criuSettings, data, state, checkpointDir, cudaJobFile,
-					log, gpu, retriesRemaining, worthRepeating, onRepeat, beforeGroupDump)
+					log, gpu, req, beforeGroupDump)
 			}
 
 			_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
@@ -767,7 +767,7 @@ func TestCheckpointCommitFailureReleasesOnlySettledFailures(t *testing.T) {
 			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
 				*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution,
-				int, func(error) (bool, string), func(int, error), func() error,
+				CheckpointRequest, func() error,
 			) (*checkpointPhaseTimings, error) {
 				return &checkpointPhaseTimings{}, nil
 			}
@@ -853,7 +853,7 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 	originalCapture := captureCheckpointFunc
 	t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 	captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
-		*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution, int, func(error) (bool, string), func(int, error), func() error,
+		*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution, CheckpointRequest, func() error,
 	) (*checkpointPhaseTimings, error) {
 		// The dump completes just as the capture's context dies, so the commit
 		// that follows cannot dial.
@@ -920,7 +920,7 @@ func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
 			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
 				*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution,
-				int, func(error) (bool, string), func(int, error), func() error,
+				CheckpointRequest, func() error,
 			) (*checkpointPhaseTimings, error) {
 				order = append(order, "capture")
 				return nil, dumpFailed
@@ -989,7 +989,7 @@ func TestCaptureCheckpointRepeatsTheDump(t *testing.T) {
 
 			timings, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-				logr.Discard(), nil, tc.limit, nil, nil, nil)
+				logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: tc.limit}, nil)
 
 			assert.Equal(t, tc.wantDumps, dumps, "number of dumps")
 			assert.Equal(t, tc.wantDumps-1, timings.DumpRetries, "repeats counted, whatever the outcome")
@@ -1027,7 +1027,7 @@ func TestCaptureCheckpointStopsWhenTheTreeIsNoLongerDumpable(t *testing.T) {
 
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 5, nil, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5}, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, 1, dumps, "a tree CRIU cannot seize must not be dumped again")
@@ -1053,7 +1053,7 @@ func TestCaptureCheckpointDoesNotRepeatWithoutTheRecordedTree(t *testing.T) {
 
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 5, nil, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5}, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, 1, dumps, "without the recorded tree there is nothing to repeat against")
@@ -1098,7 +1098,7 @@ func TestCaptureCheckpointStopsWhenTheContextIsDone(t *testing.T) {
 
 			_, err := captureCheckpoint(ctx, nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-				logr.Discard(), nil, 5, nil, nil, nil)
+				logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5}, nil)
 
 			require.Error(t, err)
 			assert.Equal(t, 1, dumps, "a capture whose context is done must not dump again")
@@ -1126,7 +1126,7 @@ func TestCaptureCheckpointSkipsTheTreeWhenNoRetriesRemain(t *testing.T) {
 
 	_, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 0, nil, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{}, nil)
 
 	require.Error(t, err)
 	assert.Zero(t, snapshots, "a capture that cannot repeat must not walk the tree")
@@ -1166,7 +1166,7 @@ func TestCaptureCheckpointStopsWhenRepeatingCannotHelp(t *testing.T) {
 
 	timings, err := captureCheckpoint(context.Background(), nil, &types.CRIUSettings{},
 		&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-		logr.Discard(), nil, 5, func(error) (bool, string) { return false, "it can never fit" }, nil, nil)
+		logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 5, DumpWorthRepeating: func(error) (bool, string) { return false, "it can never fit" }}, nil)
 
 	require.Error(t, err)
 	assert.Equal(t, 1, dumps, "a dump nothing could make fit must not be repeated")
@@ -1233,7 +1233,7 @@ func TestCaptureCheckpointReportsEachRepeat(t *testing.T) {
 			var got []report
 			_, err := captureCheckpoint(ctx, nil, &types.CRIUSettings{},
 				&types.CheckpointManifest{}, &types.CheckpointContainerSnapshot{PID: 1}, t.TempDir(), "",
-				logr.Discard(), nil, 2, nil, func(repeat int, dumpErr error) { got = append(got, report{repeat, dumpErr.Error()}) }, nil)
+				logr.Discard(), nil, CheckpointRequest{DumpRetriesRemaining: 2, OnDumpRepeat: func(repeat int, dumpErr error) { got = append(got, report{repeat, dumpErr.Error()}) }}, nil)
 
 			require.Error(t, err)
 			assert.Equal(t, tc.wantReports, got)

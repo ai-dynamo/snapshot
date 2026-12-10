@@ -327,6 +327,56 @@ func (b *heldGet) GetLastMsgForSubject(ctx context.Context, subject string) (*je
 	return msg, err
 }
 
+// A canceled GetTo can leave its lookup running. That lookup and a consumer
+// together occupy both delivery slots until one of them finishes.
+func TestCanceledGetToKeepsItsSlotUntilTheReplyArrives(t *testing.T) {
+	ctx := testclock.Within(t)
+	s := transportClient(t, ctx).client
+	st := s.CuInterpose().(*store)
+	reply := &heldGet{Stream: st.b.stream, reply: make(chan struct{}), deliver: make(chan struct{})}
+	st.b.stream = reply
+	s.start()
+	require.NoError(t, st.Insert(ctx, "key", []byte("value")))
+
+	deliver := sync.OnceFunc(func() { close(reply.deliver) })
+	defer deliver()
+	abandoned, cancel := context.WithCancel(ctx)
+	defer cancel()
+	first := make(chan error, 1)
+	go func() {
+		first <- st.GetTo(abandoned, "key", 0, func([]byte) { t.Error("delivered the abandoned reply") })
+	}()
+	receive(t, ctx, reply.reply)
+	cancel()
+	require.ErrorIs(t, receive(t, ctx, first), context.Canceled)
+
+	holding := make(chan struct{})
+	hold, release := context.WithCancel(ctx)
+	defer release()
+	second := make(chan error, 1)
+	go func() {
+		second <- st.GetTo(ctx, "key", 0, func([]byte) {
+			close(holding)
+			<-hold.Done()
+		})
+	}()
+	receive(t, ctx, holding)
+
+	probe, stop := context.WithTimeout(ctx, pending)
+	defer stop()
+	err := st.GetTo(probe, "key", 0, func([]byte) { t.Error("delivered a third value") })
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.EqualValues(t, 2, reply.reads.Load(), "the third lookup must wait before fetching")
+
+	// Releasing just the abandoned reply must make room for the next lookup.
+	deliver()
+	var got []byte
+	require.NoError(t, st.GetTo(ctx, "key", 0, func(value []byte) { got = value }))
+	require.Equal(t, []byte("value"), got)
+	release()
+	require.NoError(t, receive(t, ctx, second))
+}
+
 // TestGetDiscardsReplyAcrossReconnect holds a successful reply from the old
 // connection until the new connection has replayed, then checks Get retries.
 func TestGetDiscardsReplyAcrossReconnect(t *testing.T) {
