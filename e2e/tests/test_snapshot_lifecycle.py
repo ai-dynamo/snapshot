@@ -746,6 +746,24 @@ def test_pod_deletion_stops_the_restored_workload_gracefully(
         raise
 
 
+@pytest.mark.snapshot_success
+@pytest.mark.gpu
+def test_restored_container_that_starts_again_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_again_after_the_restored_process_dies(config, run, gpu=True)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
+def test_restored_cpu_container_that_starts_again_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_again_after_the_restored_process_dies(config, run, gpu=False)
+
+
 @pytest.mark.cpu
 @pytest.mark.snapshot_success
 def test_restored_workload_keeps_its_own_mount_at_the_securityfs_path(
@@ -1558,6 +1576,98 @@ def with_empty_dir(pod: dict[str, Any], path: str, name: str = "own-mount") -> d
     pod["spec"]["volumes"].append({"name": name, "emptyDir": {}})
     pod["spec"]["containers"][0]["volumeMounts"].append({"name": name, "mountPath": path})
     return pod
+
+
+def restore_again_after_the_restored_process_dies(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    *,
+    gpu: bool,
+) -> None:
+    """Kill the restored process, and check the container kubelet starts next.
+
+    The restore Pod restarts its container, as the Pods of a Deployment do, so
+    the agent restores the new container from the same PodSnapshot. Shared by
+    the CPU and GPU tests rather than copied into each.
+    """
+    if not snap.restore_proxy():
+        pytest.skip("the container ends with the restored workload only with the restore proxy")
+    try:
+        _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=gpu)
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        restore = snap.restore_pod(config=config, run=run, gpu=gpu, source_node=source_node)
+        restore["spec"]["restartPolicy"] = "Always"
+        k8s.create_pod(restore)
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        first = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
+        assert first is not None
+
+        # In the background, so the exec ends before the container does.
+        k8s.exec_command(
+            config.namespace,
+            run.restore_pod,
+            f"""set -euo pipefail
+            restored_pid="$(sed -n 's/^pid=//p' {snap.RESTORE_DONE})"
+            test -n "$restored_pid"
+            (sleep 1; kill -KILL "$restored_pid") >/dev/null 2>&1 &
+            """,
+        )
+
+        def started_again() -> str | None:
+            container_id = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
+            return container_id if container_id not in (None, first) else None
+
+        second = snap.wait_for(
+            f"container {snap.CONTAINER} of {run.restore_pod} to start again",
+            started_again,
+            timeout=300,
+            poll_interval=2,
+        )
+
+        # The agent records the restored container just before it ends the
+        # restore, so the condition read after it is the new restore's.
+        def recorded_again() -> bool | None:
+            annotations = snapshot_annotations(k8s.read_pod(config.namespace, run.restore_pod))
+            recorded = annotations.get("nvidia.com/restore-container-ids")
+            return True if recorded == f"{snap.CONTAINER}={second}" else None
+
+        snap.wait_for(
+            f"the restore of {run.restore_pod} to record container {second}",
+            recorded_again,
+            timeout=600,
+            poll_interval=2,
+        )
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        assert_restore_events(config.namespace, run.restore_pod, {"RestoreRepeated"})
+        snap.assert_restored_state(
+            config.namespace,
+            run.restore_pod,
+            source_token=run.source_token,
+            restore_token=run.restore_token,
+            checkpoint_observations=checkpoint_observations,
+            gpu=gpu,
+        )
+        pod = k8s.read_pod(config.namespace, run.restore_pod)
+        assert pod.status.container_statuses[0].restart_count == 1
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+def running_container_id(pod: object) -> str | None:
+    """The ID of the running workload container, without its runtime scheme."""
+    for status in pod.status.container_statuses or []:
+        if status.name == snap.CONTAINER and status.container_id and status.state.running:
+            return status.container_id.split("://", 1)[-1]
+    return None
 
 
 def snapshot_annotations(pod: object) -> dict[str, str]:
