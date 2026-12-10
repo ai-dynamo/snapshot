@@ -594,3 +594,48 @@ def test_an_s3_store_whose_ca_bundle_differs_from_the_startup_bundle_is_refused(
 
     message = stores.ready_condition(store)["message"]
     assert "CA bundle" in message and "PageBroker" in message, message
+
+
+@pytest.mark.cpu
+@pytest.mark.serial  # restarts the operator and the agent with a CA bundle
+@pytest.mark.snapshot_failure
+def test_an_s3_store_with_the_ca_bundle_of_a_pvc_install_is_not_refused_for_it(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+    scope: StoreScope,
+) -> None:
+    # The default store is a PVC, and the install names a CA bundle. A store
+    # with that same bundle matches what PageBroker started with, so the
+    # settings check passes and the store is judged by the connection instead.
+    # The endpoint is a port that nothing serves, and the bundle is a placeholder.
+    bundle = scope.config_map("ca", {"ca.crt": "placeholder, not a certificate"})
+    applied = False
+    try:
+        applied = True
+        stores.helm_set_values(
+            config,
+            [f"storage.s3.caBundleConfigMapRef={bundle}", "storage.s3.caBundleConfigMapKey=ca.crt"],
+        )
+        stores.wait_for_operator_rollout(config)
+        stores.wait_for_agent_rollout(config)
+
+        body = stores.s3_store(
+            f"{run.suffix}-ca-match",
+            endpoint="http://127.0.0.1:1",
+            region="us-east-1",
+            bucket="e2e-ca-bundle",
+            ca_bundle_config_map=bundle,
+        )
+        stores.create_store(body)
+        scope.created.append(body["metadata"]["name"])
+
+        store = stores.wait_for_store_not_reason(body["metadata"]["name"], "RestoreSettingsMismatch")
+        assert stores.ready_condition(store)["reason"] != "RestoreSettingsMismatch"
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+    finally:
+        if applied:
+            stores.helm_set_values(config, ["storage.s3.caBundleConfigMapRef="])
+            stores.wait_for_operator_rollout(config)
+            stores.wait_for_agent_rollout(config)
