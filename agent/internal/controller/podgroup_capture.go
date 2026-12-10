@@ -915,7 +915,13 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	}
 	if chosen != content.Name {
 		logger.V(1).Info("Another work order owns this source pod", "pod", pod.Name, "owner", chosen)
-		return nil
+		// The predecessor can release its hold through a watch. The member's
+		// own deadline still expires without touching that source.
+		if remaining := member.deadline.Sub(w.now()); remaining > 0 {
+			w.captureQueue.AddAfter(name, remaining)
+			return nil
+		}
+		return w.captureStatus.setSnapshotContentFailed(ctx, content, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
 	}
 	// The choice above can change while a dump runs, and two dumps of one container fail both.
 	claim := captureContainerKey(pod.UID, containerName)

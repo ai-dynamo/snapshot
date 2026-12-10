@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -1648,15 +1649,18 @@ func (w *NodeController) enqueueContent(obj interface{}) {
 	}
 }
 
-// enqueueContentUpdate also wakes successors once a failed group owner has
-// left the cache's active set. Waking before this observation can lose the handoff.
+// enqueueContentUpdate also wakes successors when a group owner fails or
+// its source cleanup finalizer is removed.
 func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 	w.enqueueContent(newObj)
 	old, oldOK := contentFromInformerObj(oldObj)
 	current, currentOK := contentFromInformerObj(newObj)
-	if oldOK && currentOK && old.UID == current.UID && current.Spec.PodGroup != nil &&
-		!isContentTerminal(old) && isContentFailed(current) {
-		w.enqueueCaptureForPod(current.Spec.PodSnapshotRef.Namespace, current.Spec.Source.PodRef.Name)
+	if oldOK && currentOK && old.UID == current.UID && current.Spec.PodGroup != nil {
+		settled := slices.Contains(old.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) &&
+			!slices.Contains(current.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+		if settled || !isContentTerminal(old) && isContentFailed(current) {
+			w.enqueueCaptureForPod(current.Spec.PodSnapshotRef.Namespace, current.Spec.Source.PodRef.Name)
+		}
 	}
 }
 
@@ -1665,8 +1669,12 @@ func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 func (w *NodeController) forgetContent(obj any) {
 	if content, ok := contentFromInformerObj(obj); ok && content.Spec.PodGroup != nil {
 		w.checkpointGates.Delete(content.Name)
-		w.memberCapture.enqueueDeleted(content)
-		return
+		if !contentStarted(content) {
+			w.memberCapture.enqueueDeleted(content)
+			return
+		}
+		// Removing the last finalizer can deliver only a delete event.
+		w.enqueueCaptureForPod(content.Spec.PodSnapshotRef.Namespace, content.Spec.Source.PodRef.Name)
 	}
 	w.enqueueContent(obj)
 }

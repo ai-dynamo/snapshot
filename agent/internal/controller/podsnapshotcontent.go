@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"maps"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -332,6 +333,24 @@ func captureOwnerForPod(index cache.Indexer, pod *corev1.Pod) (string, error) {
 	objs, err := index.ByIndex(podRefIndex, pod.Namespace+"/"+pod.Name)
 	if err != nil {
 		return "", fmt.Errorf("look up PodSnapshotContent by source pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	// A started group member retains the work order until its source is
+	// settled. Consult that record even when the predecessor is deleting.
+	for _, obj := range objs {
+		content, ok := contentFromInformerObj(obj)
+		if !ok || content.Spec.PodGroup == nil || content.Spec.Source.PodRef.UID != pod.UID ||
+			!slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) ||
+			!contentStarted(content) || content.Status.StartedContainerID == "" {
+			continue
+		}
+		containerName, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+		if err != nil {
+			return "", err
+		}
+		observed := containerStatus(pod, containerName)
+		if observed == nil || observed.ContainerID == "" || observed.ContainerID == content.Status.StartedContainerID {
+			return content.Name, nil
+		}
 	}
 	return chooseActiveContent(objs), nil
 }

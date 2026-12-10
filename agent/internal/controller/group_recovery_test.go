@@ -40,6 +40,7 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
 const firstDestination = "target-0-engine"
@@ -917,6 +918,114 @@ func TestDeletingMemberWithNoPodWaitsForExactContainerProof(t *testing.T) {
 	err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(content), &snapshotv1alpha1.PodSnapshotContent{})
 	assert.True(t, apierrors.IsNotFound(err), "cleanup released the finalizer: %v", err)
 	assert.Empty(t, h.stops.list())
+}
+
+// TestCaptureSuccessorsWaitForTheSourceFinalizer exercises both capture
+// paths after deletion arrived while the agent was stopped.
+func TestCaptureSuccessorsWaitForTheSourceFinalizer(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		t.Run(fmt.Sprintf("grouped=%t", grouped), func(t *testing.T) {
+			t.Log("Restart with a deleting member which still holds the source")
+			g := newCaptureGroup()
+			successor, pod := g.contents[0], g.pods[0]
+			if !grouped {
+				successor.Spec.PodGroup = nil
+			}
+			predecessor := g.contents[1].DeepCopy()
+			predecessor.Spec.Source.PodRef = successor.Spec.Source.PodRef
+			predecessor.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+			predecessor.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+			meta.SetStatusCondition(&predecessor.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+			})
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			h.apply(predecessor)
+			require.NoError(t, h.snapshots.Delete(t.Context(), predecessor))
+			checkpointer := &fakeCheckpointer{}
+			h.setup().checkpoint = checkpointer.fn
+			h.setup().checkpointMember = checkpointer.fnMember
+			h.captureEnqueues = &queueAdds[string]{}
+			h.step()
+
+			t.Log("Drive the successor first while the retained predecessor is visible")
+			h.capture(successor.Name)
+			require.False(t, checkpointer.wasCalled())
+			require.Empty(t, h.stops.list())
+			enqueues := h.captureEnqueues.count(successor.Name)
+
+			t.Log("The predecessor settles the source and a content event wakes the successor")
+			h.capture(predecessor.Name)
+			require.Equal(t, []string{"worker-0"}, h.stops.list())
+			err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(predecessor), &snapshotv1alpha1.PodSnapshotContent{})
+			require.True(t, apierrors.IsNotFound(err), "cleanup released the deleting holder: %v", err)
+			require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > enqueues }, time.Second, time.Millisecond)
+			h.capture(successor.Name)
+			assert.True(t, checkpointer.wasCalled())
+		})
+	}
+}
+
+// TestGroupCaptureWaitForFinalizerIsWokenByReplacementOrDeadline checks
+// that a watched replacement and a timer each end the wait.
+func TestGroupCaptureWaitForFinalizerIsWokenByReplacementOrDeadline(t *testing.T) {
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replace=%t", replace), func(t *testing.T) {
+			t.Log("Block a group successor while kubelet has no source container ID")
+			g := newCaptureGroup()
+			successor, pod := g.contents[0], g.pods[0]
+			predecessor := g.contents[1].DeepCopy()
+			predecessor.Spec.Source.PodRef = successor.Spec.Source.PodRef
+			predecessor.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+			predecessor.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+			meta.SetStatusCondition(&predecessor.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+			})
+			pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+			pod.Status.ContainerStatuses[0].ContainerID = ""
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			h.apply(predecessor)
+			require.NoError(t, h.snapshots.Delete(t.Context(), predecessor))
+			checkpointer := &fakeCheckpointer{}
+			h.setup().checkpointMember = checkpointer.fnMember
+			h.captureEnqueues = &queueAdds[string]{}
+			h.captureSchedules = make(chan captureSchedule, 2)
+			h.step()
+			h.capture(successor.Name)
+			require.False(t, checkpointer.wasCalled())
+			select {
+			case retry := <-h.captureSchedules:
+				assert.Equal(t, successor.Name, retry.name)
+				assert.Positive(t, retry.delay)
+			default:
+				t.Fatal("the successor did not schedule its deadline")
+			}
+
+			if replace {
+				t.Log("Observe a replacement and wake the successor through the Pod watch")
+				enqueues := h.captureEnqueues.count(successor.Name)
+				live := h.live(pod)
+				live.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+				h.apply(live)
+				h.observed(pod, func(current *corev1.Pod) bool {
+					return current.Status.ContainerStatuses[0].ContainerID == "containerd://replacement"
+				})
+				require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > enqueues }, time.Second, time.Millisecond)
+				h.capture(successor.Name)
+				assert.True(t, checkpointer.wasCalled())
+				assert.Empty(t, h.stops.list())
+				return
+			}
+
+			t.Log("Expire only the successor and leave the predecessor's label")
+			h.at(g.group.CreationTimestamp.Add(time.Hour))
+			h.capture(successor.Name)
+			failed := condition(h.liveContent(successor.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, session.ReasonDeadlineExceeded, failed.Reason)
+			assert.Contains(t, h.live(pod).Labels, snapshotv1alpha1.CaptureEligibleLabel)
+			assert.Contains(t, h.liveContent(predecessor.Name).Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+		})
+	}
 }
 
 // TestCaptureSuccessorWakesWhenTheFailedOwnerReachesTheCache covers the
