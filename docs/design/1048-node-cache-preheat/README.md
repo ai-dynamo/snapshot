@@ -520,6 +520,7 @@ status:
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
 | `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
+| `spec.snapshots[].unlistedPolicyCount` | integer | Policies that select this copy beyond the 4 names. |
 | `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
 | `spec.snapshots[].source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
