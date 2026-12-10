@@ -525,6 +525,39 @@ tests:
             name: AWS_CONTAINER_CREDENTIALS_FULL_URI
           any: true
 
+  - it: renders an S3 install when storage.s3.credentialEndpoint is null
+    templates:
+      - templates/configmap.yaml
+      - templates/daemonset.yaml
+      - templates/operator-deployment.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+      storage.s3.credentialsSecretRef: s3-creds
+      storage.s3.credentialEndpoint: null
+      operator.bindNewContents: true
+    asserts:
+      - notFailedTemplate: {}
+
+  - it: adds no projected token when storage.s3.credentialEndpoint is null
+    template: templates/daemonset.yaml
+    set:
+      storage.type: s3
+      storage.s3.endpoint: https://s3.example.com
+      storage.s3.region: us-east-1
+      storage.s3.bucket: snapshot-bucket
+      storage.s3.credentialsSecretRef: s3-creds
+      storage.s3.credentialEndpoint: null
+      operator.bindNewContents: true
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content:
+            name: s3-identity-token
+          any: true
+
   - it: rejects a credential endpoint together with a credentials secret
     template: templates/configmap.yaml
     set:
