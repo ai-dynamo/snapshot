@@ -5,13 +5,17 @@
 #
 # The cluster is k3d, so the Kubernetes node is a Docker container and CRIU
 # dumps a workload nested inside it. That works: see the proof run linked from
-# issue 241. Images are built in this job and pushed to its disposable local
-# registry, from which the cluster pulls them.
+# issue 241.
 #
 # Pull requests reach this through e2e-pr.yaml on their copy-pr-bot mirror
 # branch, which runs the GPU suite in e2e.yaml only once this job has passed.
 # The two share the chart installer and differ only in the cluster they
-# install into.
+# install into. e2e-pr.yaml gives this job the images it built, so the job
+# builds none: the node pulls the agent and PageBroker images from GHCR, and
+# the operator with the test hooks comes as an artifact.
+#
+# A manual run has no such images. It builds all three and pushes them to its
+# disposable local registry, from which the cluster pulls them.
 
 name: E2E CPU (k3d)
 
@@ -21,6 +25,27 @@ on:
   # as the GPU suite that depends on it.
   workflow_call:
     inputs:
+      snapshot_tag:
+        description: >-
+          Agent and PageBroker image tag to install from GHCR. When set, the
+          job builds no image and needs operator_artifact.
+        required: false
+        type: string
+        default: ""
+      image_digests:
+        description: >-
+          JSON object of the digest each image must have, keyed operator,
+          agent, and pagebroker. The operator entry is not used.
+        required: false
+        type: string
+        default: ""
+      operator_artifact:
+        description: >-
+          Artifact of this run that holds operator-test-hooks.tar, the operator
+          image with the test hooks, tagged localhost:5000/operator:cpu-e2e.
+        required: false
+        type: string
+        default: ""
       cache_scope_suffix:
         description: See the workflow_dispatch input of the same name.
         required: false
@@ -102,10 +127,13 @@ jobs:
       # cluster is the one it points at.
       KUBECONFIG: ${{ github.workspace }}/.kubeconfig-cpu-e2e
       SNAPSHOT_E2E_KUBECONFIG: ${{ github.workspace }}/.kubeconfig-cpu-e2e
-      SNAPSHOT_E2E_SNAPSHOT_TAG: cpu-e2e
+      # Empty for a manual run, which builds its images.
+      CANDIDATE_TAG: ${{ inputs.snapshot_tag }}
+      CANDIDATE_DIGESTS: ${{ inputs.image_digests }}
+      SNAPSHOT_E2E_SNAPSHOT_TAG: ${{ inputs.snapshot_tag || 'cpu-e2e' }}
       # Not ${IMAGE_REGISTRY}: a job-level env cannot read another job-level
       # env. Keep in step with IMAGE_REGISTRY and IMAGE_TAG above.
-      SNAPSHOT_E2E_WORKLOAD_IMAGE: localhost:5000/agent:cpu-e2e
+      SNAPSHOT_E2E_WORKLOAD_IMAGE: ${{ inputs.snapshot_tag && format('ghcr.io/ai-dynamo/snapshot/agent:{0}', inputs.snapshot_tag) || 'localhost:5000/agent:cpu-e2e' }}
       SNAPSHOT_E2E_REQUIRE_TEST_HOOKS: "true"
     steps:
       - name: Checkout repository
@@ -128,6 +156,7 @@ jobs:
       # The old route moved every image twice, which for a CUDA-based agent
       # image cost more than compiling it.
       - name: Create the image registry
+        if: ${{ !inputs.snapshot_tag }}
         timeout-minutes: 5
         run: hack/k3d-cpu-e2e.sh registry-up
 
@@ -137,6 +166,7 @@ jobs:
       # would be unreachable; host networking is what lets one tag mean the
       # same thing to the builder, the runner, and the cluster.
       - name: Set up Docker Buildx
+        if: ${{ !inputs.snapshot_tag }}
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: network=host
@@ -145,6 +175,7 @@ jobs:
       # cache-from treats that as a miss and builds cold, which is what every
       # run did before this change, so there is nothing to fall back from.
       - name: Log in to GHCR
+        if: ${{ !inputs.snapshot_tag }}
         continue-on-error: true
         uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -173,6 +204,7 @@ jobs:
 
       # Build the three images while k3d starts, then wait for all four tasks.
       - name: Build images and create k3d cluster
+        if: ${{ !inputs.snapshot_tag }}
         timeout-minutes: 60
         env:
           REGISTRY: ${{ env.IMAGE_REGISTRY }}
@@ -182,12 +214,33 @@ jobs:
           CACHE_MODE: read
         run: exec bash hack/ci-prepare-cpu-e2e.sh
 
+      - name: Download the operator image with test hooks
+        if: ${{ inputs.snapshot_tag }}
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ inputs.operator_artifact }}
+          path: ${{ runner.temp }}/operator-test-hooks
+
+      # No registry: the node pulls the agent and PageBroker images from GHCR.
+      - name: Create k3d cluster and import the operator image
+        if: ${{ inputs.snapshot_tag }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          hack/k3d-cpu-e2e.sh cluster-up
+          k3d image import "${RUNNER_TEMP}/operator-test-hooks/operator-test-hooks.tar" \
+            --cluster "${SNAPSHOT_E2E_K3D_CLUSTER}"
+          hack/ci-phase.sh "Create k3d cluster" "${start}"
+
       # The restore path extracts the rootfs diff with the bundled tar, run
       # under the bundled loader so the placeholder's glibc never has to
       # satisfy it. This cluster's placeholder is the agent image itself, so
       # the suite below would not notice that breaking; check it against an
       # older userspace, here, where the agent build's cache is still warm.
+      # e2e-pr.yaml runs the same check in a job of its own.
       - name: Verify the bundled tar on an older placeholder
+        if: ${{ !inputs.snapshot_tag }}
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -206,6 +259,7 @@ jobs:
       # it returns are the ones these steps produced. Last of the build steps,
       # so every image it names has been built.
       - name: Record image provenance
+        if: ${{ !inputs.snapshot_tag }}
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           BASE_REF: ${{ github.base_ref }}
@@ -244,21 +298,38 @@ jobs:
         run: |
           set -euo pipefail
           # The cluster contributes the values that describe itself; this job
-          # adds only the images it just built, which must be used from the
-          # node rather than pulled.
+          # adds only the images under test. An image this job built or
+          # imported must be used from the node rather than pulled.
           #
           # The helper is alone in its substitution, and assigned rather than
           # exported, so that `set -e` sees it fail. A substitution reports the
           # status of its *last* command, so appending the image lines inside it
           # would hide a failure here, and `export` would hide it again.
           cluster_values="$(hack/k3d-cpu-e2e.sh helm-set)"
-          export SNAPSHOT_E2E_HELM_SET="${cluster_values}
-          image.operator.repository=${IMAGE_REGISTRY}/operator
+          if [ -n "${CANDIDATE_TAG}" ]; then
+            # The operator is the imported image. The chart defaults name the
+            # agent and PageBroker images in GHCR.
+            images="image.operator.repository=${IMAGE_REGISTRY}/operator
+          image.operator.tag=${IMAGE_TAG}
+          image.operator.pullPolicy=IfNotPresent"
+            if [ -n "${CANDIDATE_DIGESTS}" ]; then
+              # The operator that runs is not the candidate one.
+              digests="$(jq -c 'del(.operator)' <<<"${CANDIDATE_DIGESTS}")"
+              export SNAPSHOT_E2E_IMAGE_DIGESTS="${digests}"
+              # For the readiness check, and for the install without the
+              # restore proxy.
+              echo "SNAPSHOT_E2E_IMAGE_DIGESTS=${digests}" >>"${GITHUB_ENV}"
+            fi
+          else
+            images="image.operator.repository=${IMAGE_REGISTRY}/operator
           image.agent.repository=${IMAGE_REGISTRY}/agent
           image.pageBroker.repository=${IMAGE_REGISTRY}/pagebroker
           image.operator.pullPolicy=IfNotPresent
           image.agent.pullPolicy=IfNotPresent
-          image.pageBroker.pullPolicy=IfNotPresent
+          image.pageBroker.pullPolicy=IfNotPresent"
+          fi
+          export SNAPSHOT_E2E_HELM_SET="${cluster_values}
+          ${images}
           operator.testFailCaptureSourceAnnotation=snapshot-e2e.nvidia.com/fail-capture"
           # For the install without the restore proxy, below.
           printf 'SNAPSHOT_E2E_HELM_SET<<EOF\n%s\nEOF\n' "${SNAPSHOT_E2E_HELM_SET}" >>"${GITHUB_ENV}"
@@ -336,6 +407,10 @@ jobs:
           set -euo pipefail
           hack/k3d-cpu-e2e.sh cluster-down-keep-registry
           hack/k3d-cpu-e2e.sh cluster-up
+          if [ -n "${CANDIDATE_TAG}" ]; then
+            k3d image import "${RUNNER_TEMP}/operator-test-hooks/operator-test-hooks.tar" \
+              --cluster "${SNAPSHOT_E2E_K3D_CLUSTER}"
+          fi
           for phase in snapshot-install snapshot-ready; do
             uv run --locked --project e2e python -m snapshot_e2e.infra.setup \
               --phase "${phase}" --skip-host-preflight
@@ -352,6 +427,9 @@ jobs:
           state="registry cache requested (\`${CACHE_BRANCH}\`)"
           if [ -n "${CACHE_TAG_SUFFIX}" ]; then
             state="isolated cache namespace (tag suffix \`${CACHE_TAG_SUFFIX}\`)"
+          fi
+          if [ -n "${CANDIDATE_TAG}" ]; then
+            state="not used: this job installed the images \`${CANDIDATE_TAG}\`"
           fi
           hack/ci-phase-summary.sh "${state}" >>"${GITHUB_STEP_SUMMARY}"
           # This job used to delete ~25 GB of preinstalled SDKs before it

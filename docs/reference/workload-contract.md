@@ -225,6 +225,14 @@ fields are:
   is safe to checkpoint. With one, the probe decides when to checkpoint, and the
   pod keeps its own readiness probe; see [Lifecycle Hooks](#lifecycle-hooks).
 
+A liveness probe on the checkpointed container must not fail during the dump,
+when the workload does not answer. If it fails `failureThreshold` times, the
+kubelet restarts the container and the checkpoint fails. Keep
+(`failureThreshold` - 1) times `periodSeconds` above the longest checkpoint, or
+remove the probe. A `SnapshotJob` removes it from the container it checkpoints.
+If another source pod has one, the agent emits a
+`LivenessProbeDuringCheckpoint` Warning event.
+
 Restore pods carry different requirements: the `nvidia.com/restore-from`
 annotation, the source's command (Snapshot replaces it with its restore proxy),
 and the optional startup gate.

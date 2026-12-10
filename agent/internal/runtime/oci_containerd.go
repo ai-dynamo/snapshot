@@ -13,6 +13,7 @@ import (
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	internalapi "k8s.io/cri-api/pkg/apis"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 )
 
 // k8sNamespace is containerd's conventional namespace for kubelet-managed
@@ -45,6 +46,14 @@ func (r *ContainerdRuntime) ResolveContainerImageID(ctx context.Context, contain
 	return resolveContainerImageID(ctx, r.cri, containerID)
 }
 
+func (r *ContainerdRuntime) ContainerState(ctx context.Context, containerID string) (runtimeapi.ContainerState, error) {
+	id, err := containerIDForRuntime(containerID, "containerd://")
+	if err != nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, err
+	}
+	return readContainerState(ctx, r.cri, id)
+}
+
 func (r *ContainerdRuntime) TerminateContainer(ctx context.Context, containerID string) error {
 	id, err := containerIDForRuntime(containerID, "containerd://")
 	if err != nil {
@@ -69,17 +78,17 @@ func (r *ContainerdRuntime) ResolveContainer(ctx context.Context, containerID st
 
 	container, err := r.client.LoadContainer(ctx, containerID)
 	if err != nil {
-		return 0, nil, fmt.Errorf("failed to load container %s: %w", containerID, err)
+		return 0, nil, fmt.Errorf("failed to load container %s: %w", containerID, containerLookupError(err))
 	}
 
 	task, err := container.Task(ctx, nil)
 	if err != nil {
-		return 0, nil, fmt.Errorf("failed to get task for container %s: %w", containerID, err)
+		return 0, nil, fmt.Errorf("failed to get task for container %s: %w", containerID, containerLookupError(err))
 	}
 
 	spec, err := container.Spec(ctx)
 	if err != nil {
-		return 0, nil, fmt.Errorf("failed to get spec for container %s: %w", containerID, err)
+		return 0, nil, fmt.Errorf("failed to get spec for container %s: %w", containerID, containerLookupError(err))
 	}
 
 	return int(task.Pid()), spec, nil
