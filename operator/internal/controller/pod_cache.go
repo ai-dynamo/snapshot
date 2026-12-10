@@ -5,12 +5,16 @@ package controller
 
 import (
 	corev1 "k8s.io/api/core/v1"
+
+	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// TrimPodForCache keeps only the Pod fields the controllers read from the
-// cache. The operator watches every Pod in the cluster but never writes one.
-// Of the Pod's conditions it keeps only Ready, which PodGroupSnapshot
-// admission reads from the snapshot agent Pods.
+// TrimPodForCache keeps the fields the controllers read when they watch Pods.
+// Restore Pods retain their full spec for contract validation. Other Pods
+// retain the node name. All Pods retain phase, primary IP, container statuses,
+// agent readiness, and restore conditions. The operator claims a cached Pod
+// with an optimistic MergeFrom patch between copies of the same object.
+// Cached Pods are never sent to Update or Apply.
 func TrimPodForCache(obj any) (any, error) {
 	pod, ok := obj.(*corev1.Pod)
 	if !ok {
@@ -18,15 +22,22 @@ func TrimPodForCache(obj any) (any, error) {
 	}
 	var conditions []corev1.PodCondition
 	for _, c := range pod.Status.Conditions {
-		if c.Type == corev1.PodReady {
+		switch c.Type {
+		case corev1.PodReady,
+			podcontract.RestoreStartedCondition,
+			podcontract.RestoredCondition,
+			podcontract.GroupRestoreFailedCondition:
 			conditions = append(conditions, c)
 		}
 	}
 	pod.ManagedFields = nil
-	pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	if _, restore := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; !restore {
+		pod.Spec = corev1.PodSpec{NodeName: pod.Spec.NodeName}
+	}
 	pod.Status = corev1.PodStatus{
 		Phase:                 pod.Status.Phase,
 		Conditions:            conditions,
+		PodIP:                 pod.Status.PodIP,
 		ContainerStatuses:     pod.Status.ContainerStatuses,
 		InitContainerStatuses: pod.Status.InitContainerStatuses,
 	}
