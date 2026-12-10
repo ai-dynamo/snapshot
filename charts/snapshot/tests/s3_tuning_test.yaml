@@ -4,6 +4,7 @@
 suite: PageBroker S3 settings
 templates:
   - templates/configmap.yaml
+  - templates/coordinator-daemonset.yaml
   - templates/daemonset.yaml
   - templates/operator-deployment.yaml
 release:
@@ -17,6 +18,46 @@ set:
   storage.s3.credentialsSecretRef: s3-creds
   operator.bindNewContents: true
 tests:
+  - it: refuses the issued coordinator trust bundle as the S3 CA bundle
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.caBundleConfigMapRef: snapshot-coordinator-ca-bundle
+    asserts:
+      - failedTemplate:
+          errorMessage: 'storage.s3.caBundleConfigMapRef "snapshot-coordinator-ca-bundle" is the ConfigMap the operator issues: name your own ConfigMap'
+
+  - it: refuses the issued coordinator CA Secret as S3 credentials
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.credentialsSecretRef: snapshot-coordinator-ca
+    asserts:
+      - failedTemplate:
+          errorMessage: 'storage.s3.credentialsSecretRef "snapshot-coordinator-ca" is a Secret the operator issues: name your own Secret'
+
+  - it: refuses the issued coordinator serving Secret as S3 credentials
+    template: templates/coordinator-daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.credentialsSecretRef: snapshot-coordinator-tls
+    asserts:
+      - failedTemplate:
+          errorMessage: 'storage.s3.credentialsSecretRef "snapshot-coordinator-tls" is a Secret the operator issues: name your own Secret'
+
+  - it: mounts separate S3 resources with the built-in coordinator issuer
+    template: templates/daemonset.yaml
+    set:
+      podGroups.enabled: true
+      storage.s3.caBundleConfigMapRef: s3-ca
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "s3-ca-bundle")].configMap.name
+          value: s3-ca
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "s3-credentials")].secret.secretName
+          value: s3-creds
+
   - it: renders only the staging cap as a limit when nothing else is set
     template: templates/configmap.yaml
     asserts:
