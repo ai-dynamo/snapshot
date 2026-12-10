@@ -57,7 +57,7 @@ func packetTuples(connections []criu.TCPConnection) []cgrouphold.Connection {
 // maxConnectionsValue is the size of the largest value that a member's restore
 // publishes of its TCP sockets, encoded: half of the memory that a member
 // reserves in the session, which its admission and its relay's records share.
-// A connection takes about 32 bytes, so this is over 30,000 of them.
+// The number of tuples that fit depends on address and port lengths.
 const maxConnectionsValue = session.DefaultMemberBytes / 2
 
 // keptConnections is the agent's side of a group member's restore, which keeps
@@ -300,14 +300,16 @@ func (k *keptConnections) install(manifest *types.CheckpointManifest, cgroupRoot
 	if k.cgroup, err = heldCgroup(manifest, cgroupRoot); err != nil {
 		return err
 	}
+	var hold connectionHold
 	if k.localCount > 0 {
-		k.hold, err = cgrouphold.Prepare(k.cgroup, packetTuples(k.connections), k.localCount)
+		hold, err = cgrouphold.Prepare(k.cgroup, packetTuples(k.connections), k.localCount)
 	} else {
-		k.hold, err = installHoldFunc(k.cgroup, k.connections)
+		hold, err = installHoldFunc(k.cgroup, k.connections)
 	}
 	if err != nil {
 		return err
 	}
+	k.hold = hold
 	k.log.Info("Holding the connections kept for the group's other members",
 		"attempt", k.attempt, "cgroup", k.cgroup, "connections", len(k.connections))
 	for _, c := range k.connections {
@@ -377,6 +379,9 @@ func checkPodNetwork(pod string, hostNetwork, keepsConnections bool) error {
 // Pod's own IP. It refuses an IP that is not IPv4, since neither the INET
 // remap nor the hold handles another.
 func groupIPMaps(g *group.Member, manifest *types.CheckpointManifest, targetPodIP string) (peers, ipMap criu.IPMap, err error) {
+	if !manifest.CRIUDump.CRIU.TcpEstablished {
+		return nil, nil, nil
+	}
 	peers, err = g.PeerIPs(manifest.PodGroup.Members)
 	if err != nil {
 		return nil, nil, err
@@ -477,11 +482,19 @@ func (k *keptConnections) serve(ctx context.Context) (err error) {
 		return fmt.Errorf("wait for the other members to restore their sockets: %w", err)
 	}
 	k.waited = time.Since(start)
+	// A coordinator barrier can return a previously recorded release even
+	// when this restore was cancelled while it waited.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := k.lift(); err != nil {
 		return err
 	}
-	if err := tcphold.RestoreKeepalive(k.cgroup, k.connections); err != nil {
+	if err := tcphold.RestoreKeepalive(ctx, k.cgroup, k.connections); err != nil {
 		return fmt.Errorf("turn keepalive back on: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if _, err := k.agent.Write([]byte{0}); err != nil {
 		return fmt.Errorf("let nsrestore continue: %w", err)

@@ -1950,10 +1950,20 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	ctx := groupTestContext(t)
 	peerEnded := make(chan error, 1)
 	go func() {
-		err := peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"})
-		// The peer's image has the other end of the member's connection.
-		publishConnections(ctx, peer, criu.MemberSockets{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.2:6001", "10.0.0.1:40000")}})
-		for _, barrier := range []string{group.Admitted, group.SocketsRestored, group.Release} {
+		err := peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.1"), CaptureID: "capture-1"})
+		if err == nil {
+			err = peer.Barrier(ctx, group.Admitted)
+		}
+		if err == nil {
+			// The peer must see an explicit empty record. An absent record
+			// would leave a real peer waiting until the session deadline.
+			var inventories [][]byte
+			inventories, err = peer.ExchangeConnections(ctx, []byte(`{"candidates":["10.0.0.2:6001>10.0.0.1:40000"]}`))
+			if err == nil {
+				assert.JSONEq(t, "{}", string(inventories[member.Rank()]))
+			}
+		}
+		for _, barrier := range []string{group.SocketsRestored, group.Release} {
 			if err == nil {
 				err = peer.Barrier(ctx, barrier)
 			}
@@ -2006,7 +2016,7 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
-		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		TargetPodIP: "10.0.0.1", HostNetwork: true, WithoutProxy: true, SkipCompatCheck: true, Group: member,
 		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
 	}
 	_, err = Restore(ctx, &restoreFakeRuntime{}, testr.New(t), req, &cleanupMounter{events: make(chan string, 8)})
@@ -2014,7 +2024,7 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	// A hold could not be installed here, so a restore that tried fails.
 	require.NoError(t, err)
 	assert.Empty(t, held, "the connections the agent holds")
-	assert.Equal(t, []string{"--peer-ips", "10.0.0.2=10.0.0.2", "--peer-sync-fd", "3", "--keep-plan-fd", "4"}, passed,
+	assert.Equal(t, []string{"--peer-ips", "", "--peer-sync-fd", "3", "--keep-plan-fd", "4"}, passed,
 		"what the agent passes nsrestore")
 	assert.Empty(t, plan.Connections, "the connections the plan keeps")
 	require.NoError(t, member.Leave(ctx))

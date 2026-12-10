@@ -187,6 +187,49 @@ func TestKeptConnectionsStopWhenTheirContextEnds(t *testing.T) {
 	}
 }
 
+func TestCancelledRestoreDoesNotLiftAfterAReleasedBarrier(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	k := newTestKept(t, func(context.Context) error {
+		cancel()
+		return nil // A stored barrier release can arrive after cancellation.
+	})
+	hold := &fakeHold{}
+	k.hold = hold
+	k.start(ctx)
+	peer := nsrestoreSide(k)
+	if err := await(t, k.served); !errors.Is(err, context.Canceled) {
+		t.Fatalf("serve = %v, want cancellation", err)
+	}
+	if err := await(t, peer); err == nil || hold.lifts != 0 {
+		t.Fatalf("cancelled barrier: helper error %v, lifted %d times", err, hold.lifts)
+	}
+}
+
+func TestFailedRealHoldInstallationCanBeCleanedUp(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		localCount int
+	}{{"cross member", 0}, {"same image", 2}} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := newTestKept(t, nil)
+			k.connections = []criu.TCPConnection{keptConnection("10.0.0.1:31000", "10.0.0.2:6000")}
+			k.localCount = tc.localCount
+			manifest := &types.CheckpointManifest{}
+			manifest.CRIUDump.CRIU.ManageCgroupsMode = "soft"
+			if err := k.install(manifest, "snapshot-missing-cgroup-for-test"); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("install = %v, want missing cgroup", err)
+			}
+			k.close()
+			for _, f := range []*os.File{k.agent, k.nsrestore, k.plan} {
+				if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+					t.Fatalf("stat %s after cleanup = %v", f.Name(), err)
+				}
+			}
+		})
+	}
+}
+
 // fakeHold stands in for a cgrouphold.Hold, which only a privileged process can
 // install.
 type fakeHold struct {

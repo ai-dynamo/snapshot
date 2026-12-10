@@ -4,6 +4,7 @@
 package tcphold
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -60,7 +61,7 @@ func TestRestoreKeepaliveSetsTheOptionOnTheMatchingSocket(t *testing.T) {
 	local := netip.MustParseAddrPort(client.LocalAddr().String())
 	remote := netip.MustParseAddrPort(client.RemoteAddr().String())
 
-	err = RestoreKeepalive(cgroupOf(t, os.Getpid()), []criu.TCPConnection{
+	err = RestoreKeepalive(t.Context(), cgroupOf(t, os.Getpid()), []criu.TCPConnection{
 		{Local: local, Remote: remote, KeepAlive: true},
 		{Local: remote, Remote: local, KeepAlive: false},
 	})
@@ -110,7 +111,7 @@ func TestRestoreKeepaliveStopsOnceEveryConnectionHasItsKeepalive(t *testing.T) {
 	if err := client.(*net.TCPConn).SetKeepAlive(false); err != nil {
 		t.Fatal(err)
 	}
-	copyErr, err := restoreProcessKeepalive(os.Getpid(), keepaliveConnections([]criu.TCPConnection{had}), map[string]bool{})
+	copyErr, err := restoreProcessKeepalive(t.Context(), os.Getpid(), keepaliveConnections([]criu.TCPConnection{had}), map[string]bool{})
 	if errors.Is(copyErr, unix.EPERM) {
 		t.Skipf("pidfd_getfd is not permitted here: %v", copyErr)
 	}
@@ -119,7 +120,7 @@ func TestRestoreKeepaliveStopsOnceEveryConnectionHasItsKeepalive(t *testing.T) {
 	}
 
 	// While a connection is missing, the scan goes on to the thread and fails.
-	err = restoreKeepalive(pids, keepaliveConnections([]criu.TCPConnection{had, elsewhere}))
+	err = restoreKeepalive(t.Context(), pids, keepaliveConnections([]criu.TCPConnection{had, elsewhere}))
 	if err == nil || !strings.Contains(err.Error(), failsAtThread) {
 		t.Fatalf("restoreKeepalive with a connection missing = %v, want %q", err, failsAtThread)
 	}
@@ -128,14 +129,14 @@ func TestRestoreKeepaliveStopsOnceEveryConnectionHasItsKeepalive(t *testing.T) {
 	if err := client.(*net.TCPConn).SetKeepAlive(false); err != nil {
 		t.Fatal(err)
 	}
-	if err := restoreKeepalive(pids, keepaliveConnections([]criu.TCPConnection{had})); err != nil {
+	if err := restoreKeepalive(t.Context(), pids, keepaliveConnections([]criu.TCPConnection{had})); err != nil {
 		t.Fatalf("restoreKeepalive = %v, want it to stop before the thread", err)
 	}
 	if got := keepalive(t, client); got != 1 {
 		t.Fatalf("client SO_KEEPALIVE = %d, want 1", got)
 	}
 	// Nor does a process's own scan open it with nothing left to find.
-	if copyErr, err := restoreProcessKeepalive(thread, keepaliveSet{}, map[string]bool{}); copyErr != nil || err != nil {
+	if copyErr, err := restoreProcessKeepalive(t.Context(), thread, keepaliveSet{}, map[string]bool{}); copyErr != nil || err != nil {
 		t.Fatalf("restoreProcessKeepalive with no connection missing = %v, %v, want it to open nothing", copyErr, err)
 	}
 }
@@ -179,7 +180,7 @@ func TestRestoreKeepaliveLeavesAUDPSocketWithTheSameAddresses(t *testing.T) {
 	}})
 
 	done := make(map[string]bool)
-	copyErr, err := restoreProcessKeepalive(os.Getpid(), want, done)
+	copyErr, err := restoreProcessKeepalive(t.Context(), os.Getpid(), want, done)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -288,7 +289,7 @@ func TestRestoreKeepaliveVisitsTheProcessesOfTheCgroupAlone(t *testing.T) {
 	}}
 
 	// This process has the connection's socket, and the cgroup has no process.
-	err = RestoreKeepalive(cgroupOf(t), had)
+	err = RestoreKeepalive(t.Context(), cgroupOf(t), had)
 	if err == nil || !strings.HasPrefix(err.Error(), "found 0 of the 1 connections that had SO_KEEPALIVE") {
 		t.Fatalf("RestoreKeepalive in a cgroup without this process = %v, want it not to find the connection", err)
 	}
@@ -296,7 +297,7 @@ func TestRestoreKeepaliveVisitsTheProcessesOfTheCgroupAlone(t *testing.T) {
 		t.Fatalf("SO_KEEPALIVE of a socket outside the cgroup = %d, want 0", got)
 	}
 
-	if err := RestoreKeepalive(filepath.Join(t.TempDir(), "removed"), had); err == nil {
+	if err := RestoreKeepalive(t.Context(), filepath.Join(t.TempDir(), "removed"), had); err == nil {
 		t.Fatal("RestoreKeepalive succeeded in a cgroup that is not there")
 	}
 }
@@ -333,7 +334,7 @@ func TestCgroupProcessesListsTheCgroupAndTheCgroupsBelowIt(t *testing.T) {
 	write(filepath.Join(cgroup, "child", "grandchild", "cgroup.procs"), "")
 	write(filepath.Join(cgroup, "memory.max"), "max\n")
 
-	pids, err := cgroupProcesses(cgroup)
+	pids, err := cgroupProcesses(t.Context(), cgroup)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -341,11 +342,26 @@ func TestCgroupProcessesListsTheCgroupAndTheCgroupsBelowIt(t *testing.T) {
 	if !slices.Equal(pids, []int{101, 102, 201}) {
 		t.Errorf("the cgroup's processes are %v, want 101, 102 and 201", pids)
 	}
-	if _, err := cgroupProcesses(filepath.Join(cgroup, "removed")); err == nil {
+	if _, err := cgroupProcesses(t.Context(), filepath.Join(cgroup, "removed")); err == nil {
 		t.Error("listed the processes of a cgroup that is not there")
 	}
 }
 
 func connection(local, remote string) criu.TCPConnection {
 	return criu.TCPConnection{Local: netip.MustParseAddrPort(local), Remote: netip.MustParseAddrPort(remote)}
+}
+
+func TestCancelledKeepaliveScanStopsAtEachLevel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	pending := keepaliveConnections([]criu.TCPConnection{connection("10.0.0.1:30000", "10.0.0.2:9000")})
+	if _, err := cgroupProcesses(ctx, t.TempDir()); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cgroup walk = %v, want cancellation", err)
+	}
+	if err := restoreKeepalive(ctx, []int{0}, pending); !errors.Is(err, context.Canceled) {
+		t.Fatalf("process scan = %v, want cancellation", err)
+	}
+	if _, err := restoreProcessKeepalive(ctx, os.Getpid(), pending, map[string]bool{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("FD scan = %v, want cancellation", err)
+	}
 }
