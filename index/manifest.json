@@ -2,10 +2,10 @@
   "chunks": [
     {
       "firstStartedAt": "2026-12-01T09:10:32.759Z",
-      "lastStartedAt": "2026-12-09T10:01:53.249Z",
+      "lastStartedAt": "2026-12-10T10:27:51.080Z",
       "month": "2026-12",
       "path": "index/v1/2026-12.ndjson",
-      "recordCount": 36,
+      "recordCount": 40,
       "suites": [
         "framework-checkpoint-restore"
       ]
@@ -43,8 +43,8 @@
   ],
   "historyFormatVersion": 1,
   "manifestVersion": 1,
-  "newestResultAt": "2026-12-09T10:06:18.689Z",
-  "recordCount": 295,
+  "newestResultAt": "2026-12-10T10:31:45.204Z",
+  "recordCount": 299,
   "supportedSchemaVersions": [
     1
   ]
