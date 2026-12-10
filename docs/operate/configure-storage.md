@@ -706,13 +706,20 @@ skips the reservation and the download allocates pages as it writes them.
 > With `restorePreallocate: false`, a full staging volume crashes PageBroker
 > with `SIGBUS`. Every checkpoint and restore in flight on the node fails with
 > it, including other tenants'. The agent only reports that the PageBroker
-> connection closed (`read PageBroker response: EOF`).
+> connection closed (`read PageBroker response: EOF`). To tell it from other
+> causes, check the `pagebroker` container in the agent Pod: it restarts, and
+> its last state is `terminated` with reason `Error` and exit code 135
+> (128 + `SIGBUS`). Its previous logs (`kubectl logs -c pagebroker --previous`)
+> show no error before the exit.
 
 Before you set it to `false`, check that:
 
 - The staging volume has room for every restore and checkpoint that can run on
-  the node at the same time. Admission does not count all of it: each file
-  takes whole pages, and a capture reserves one byte until Commit.
+  the node at the same time. PageBroker admits a restore by checking its files'
+  total logical size against `stagingBytes` and the volume's free space, but the
+  filesystem allocates each file in whole pages. A checkpoint reserves one byte
+  until Commit, when the agent has PageBroker upload it to the snapshot store,
+  so its files are not counted while they are written.
   [Restore batching](../../agent/pagebroker/MODEL_STREAMER.md#restore-batching)
   lists what to add up.
 - The node has that much RAM available. The staging volume is memory, and its

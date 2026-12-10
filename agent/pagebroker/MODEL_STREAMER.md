@@ -137,21 +137,34 @@ can hold all of these at once:
 
 - `stagingBytes`, the budget every staged restore draws from.
 - One page per non-empty file in every checkpoint staged at the same time.
-  Admission counts each file's logical size, but the filesystem allocates whole
-  pages. Use the huge-page size in
+  Admission, where PageBroker checks a restore's size against `stagingBytes`
+  and the volume's free space before staging it, counts each file's logical
+  size, but the filesystem allocates whole pages. Use the huge-page size in
   `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` when the tmpfs can get
   huge pages: it is mounted with `huge=always`, `within_size` or `advise`, or
   `/sys/kernel/mm/transparent_hugepage/shmem_enabled` is `force`. Otherwise use
   `getconf PAGESIZE`.
 - Every checkpoint capture that can run on the node at the same time. A capture
-  reserves one byte until Commit counts its size, so its CRIU and GPU files are
-  outside the budget while they are written.
+  reserves one byte at admission and its full size only at Commit, when the
+  agent tells PageBroker to upload the finished capture to the store, so its
+  CRIU and GPU files are outside the budget while they are written.
 
 Without that headroom, keep `true`.
 
+`false` shortens restores whose staging files are large. On a tmpfs mounted
+with `huge=always`, a restore of a 338 GB checkpoint with two 158.5 GB files
+took 1m16s with `true` and 49s with `false` at the default batching. With
+`restoreBatchBytes: 400000000000` and `s3Reader.concurrency: 32`, it took 1m25s
+and 38s; repeated tuned restores took 38–48s, the slowest on the first read
+after upload. Those numbers come from one setup, two B200s reading about
+20 GB/s from an S3-compatible store, and the two settings were not compared on
+tmpfs without huge pages.
+
 Configure these under `pageBroker.transferEngine.modelStreamer` in Helm values
 or through the tuning JSON above. Changes require a PageBroker restart.
-The staging volume must hold the entire snapshot regardless of these settings.
+With any of these settings, the staging volume must hold the entire snapshot.
+With `restorePreallocate: false`, it must hold everything listed above, which
+includes the snapshot.
 
 ## Native behavior
 
