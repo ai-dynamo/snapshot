@@ -1,0 +1,50 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"context"
+	"os"
+
+	corev1 "k8s.io/api/core/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
+
+	"github.com/ai-dynamo/snapshot/operator/internal/controller"
+)
+
+// managerCacheOptions trims the cached Pods and limits the cached Secrets and
+// ConfigMaps to the given namespace.
+func managerCacheOptions(namespace string) cache.Options {
+	options := operatorCacheOptions()
+	if namespace != "" {
+		namespaced := map[string]cache.Config{namespace: {}}
+		options.ByObject[&corev1.Secret{}] = cache.ByObject{Namespaces: namespaced}
+		options.ByObject[&corev1.ConfigMap{}] = cache.ByObject{Namespaces: namespaced}
+	}
+	return options
+}
+
+// mustSetupSnapshotStoreController adds the SnapshotStore controller to the
+// manager and exits on an error. It fills the clients, the recorder and the
+// cluster ID of the reconciler. Without a namespace the controller is off.
+func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.SnapshotStoreReconciler) {
+	if reconciler.Namespace == "" {
+		ctrl.Log.Info("SnapshotStore controller is disabled: POD_NAMESPACE is not set")
+		return
+	}
+	clusterID, err := kubeSystemUID(context.Background(), mgr.GetAPIReader())
+	if err != nil {
+		ctrl.Log.Error(err, "unable to identify the cluster")
+		os.Exit(1)
+	}
+	reconciler.Client = mgr.GetClient()
+	reconciler.APIReader = mgr.GetAPIReader()
+	reconciler.Recorder = mgr.GetEventRecorderFor("snapshotstore-controller")
+	reconciler.ClusterID = clusterID
+	if err := reconciler.SetupWithManager(mgr); err != nil {
+		ctrl.Log.Error(err, "unable to set up SnapshotStore controller")
+		os.Exit(1)
+	}
+}

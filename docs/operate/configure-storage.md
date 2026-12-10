@@ -95,6 +95,32 @@ bucket instead, set `storage.type: s3`.
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
   legacy local-path checkpoint mode. The chart fails the render without it. See
   [Enable Artifact Addressing](#enable-artifact-addressing) for the rollout order
+- A bucket with versioning keeps an old version and a delete marker for every
+  object that Snapshot deletes. That covers each deleted snapshot and the test
+  object of the store access check, which the operator writes and deletes every
+  ten minutes. Add a lifecycle rule under the `artifacts/` directory of the
+  store: `<prefix>/artifacts/`, or `artifacts/` when the prefix is empty. This
+  example is for the prefix `team-a`:
+
+  ```json
+  {
+    "Rules": [
+      {
+        "ID": "snapshot-expire-old-versions",
+        "Status": "Enabled",
+        "Filter": { "Prefix": "team-a/artifacts/" },
+        "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+        "Expiration": { "ExpiredObjectDeleteMarker": true }
+      }
+    ]
+  }
+  ```
+
+  The rule removes old versions for good. Old versions become eligible for
+  removal after one day. They can stay longer, for example until the next
+  midnight UTC. After they are removed, bucket versioning cannot restore a
+  deleted snapshot. One day is only an example. Choose the retention period
+  that your site needs.
 
 ### Required S3 Settings
 
@@ -142,12 +168,12 @@ credentials file, which PageBroker reads once at startup, these credentials are
 renewed by the chain itself in both components, without a restart.
 
 Two identities need access to the bucket, because uploads and restores run in
-PageBroker and cleanup runs in the operator:
+PageBroker, and cleanup and the store access check run in the operator:
 
 | Component | Service account | Annotations value | Access under the store's prefix |
 |-----------|-----------------|-------------------|---------------------------------|
 | PageBroker, in the agent pod | The agent's: the release's full name, for example `snapshot`, unless `serviceAccount.name` sets another. With `serviceAccount.create: false` and no name, it is `default` | `serviceAccount.annotations` | Read, write and list |
-| Operator | The operator's, the agent's default name with `-operator` appended | `operator.serviceAccount.annotations` | List and delete |
+| Operator | The operator's, the agent's default name with `-operator` appended | `operator.serviceAccount.annotations` | Read, write, list and delete |
 
 Bind each to an identity with that access. How the pods get that identity
 depends on the platform:
