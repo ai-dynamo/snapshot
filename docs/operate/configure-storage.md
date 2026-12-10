@@ -299,9 +299,14 @@ After changing the endpoint, bucket, region or prefix, restart the agent
 DaemonSet once the operator pod is Ready, so PageBroker reads the operator's
 current configuration. PageBroker does not re-read it while running.
 
-Such a change does not move the default store, and new snapshots wait with
-`StoreNotReady` until a `Ready` store at the new location is the default. See
-[Default Store](#default-store).
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6a9ec7772677ce9ab5add40cffc14bc394cfb87d1cba5286e23f42afb4e3dc90 -->
+
+Such a change does not move the default store. To send new snapshots to the
+new location, follow [Default Store](#default-store).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Node Cache
 
@@ -726,16 +731,19 @@ unbound while upgrading agents: an older agent cannot record a bound publication
 descriptor. Use two Helm upgrades when enabling this contract on an existing
 installation:
 
-1. Select matching agent/operator/PageBroker images that implement the artifact
-   contract, including the PageBroker PVC backend. Set
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1208dcbca1c44ccf3a27f61005407f5c984ae4445bdff7430ec305ddee2d1bb9 -->
+
+1. Deploy compatible agent, operator, and PageBroker images. Set
    `pageBroker.artifactAddressing=true` and keep
-   `operator.bindNewContents=false`. This rolls out compatible brokers while
-   allowing legacy snapshots throughout the rollout. Wait for the agent DaemonSet
-   rollout to complete on every node before continuing.
-2. Set `operator.bindNewContents=true`, keeping
-   `pageBroker.artifactAddressing=true`. This changes only what the operator
-   binds; it does not roll the agents again. New contents now record the
-   configured store and require publication descriptors.
+   `operator.bindNewContents=false`. Wait for the agent DaemonSet rollout to
+   finish on every node.
+2. Set `operator.bindNewContents=true` and keep
+   `pageBroker.artifactAddressing=true`. This does not roll the agents again.
+   New content records the selected store and requires publication descriptors.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Both settings default to `false`. Agent and PageBroker images must still
 match. A fresh installation with compatible images may enable both settings
@@ -768,29 +776,37 @@ For S3, the store ID hashes the backend, endpoint, region, bucket and prefix.
 Credentials, bucket addressing and the CA bundle are not part of it, so changing
 them does not change the ID.
 
-The operator validates this resolved identity at startup and uses it to check
-artifact cleanup against each content's recorded store. New snapshots use the legacy filesystem flow by default. Artifact addressing requires a compatible
-PageBroker image and the separate activation steps in
-[Enable Artifact Addressing](#enable-artifact-addressing); see
-[Other Backends](#other-backends) for `storage.type: s3`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a1cd04376927870fa07d2545131766a3ca7d4ce60d8c717def25e797bab76d16 -->
+
+The operator validates the configured store identity at startup. For cleanup
+of bound content, it uses the identity recorded on that content. New snapshots
+use the legacy filesystem flow by default. To bind them to a store, follow
+[Enable Artifact Addressing](#enable-artifact-addressing).
 
 ### Default Store
 
 With `operator.bindNewContents` on, a request that names no store uses the
 `SnapshotStore` named by `storage.defaultStoreName`. With it off, such a request
 does not read the store. When the cluster has no store, the operator creates
-that store at start from the `storage.*` values. The operator never changes a
-store that exists.
+the default store from the `storage.*` values at startup. The operator does not
+update an existing store from those values.
 
-A request binds only through a store at the location of the `storage.*` values,
-and one location has one `Ready` store.
+With binding enabled, a request can use a `Ready` store that admits its
+namespace and is not terminating. This includes stores with
+`spec.reclaimPolicy: Retain` and stores at a different location from the
+configured store. See the
+[store resolution rules](../../operator/internal/controller/snapshotstore_resolution.go).
 
-- **Changed credentials, CA bundle, addressing or `allowHttp`:** the store keeps
-  its old settings. Edit the `SnapshotStore` too
-- **Changed endpoint, bucket, region or prefix:** the default store stays at the
-  old location, and new snapshots wait with `StoreNotReady`. Create a store at
-  the new location, set `storage.defaultStoreName` to its name, and run
-  `helm upgrade`:
+- **Changed credentials, CA bundle, addressing, or `allowHttp`:** Update the
+  `SnapshotStore` that bound requests use. Cleanup picks up store edits when it
+  next uses the store. For changes to a referenced Secret or CA ConfigMap,
+  allow up to five minutes for the cached configuration to expire. See the
+  [cleanup backend cache](../../operator/internal/maintenance/stores.go).
+- **Changed location:** Create a store at the new location and wait for it to
+  become `Ready`. Set `storage.defaultStoreName` to its name and run
+  `helm upgrade`. Existing snapshots keep their original store. For example:
 
   ```yaml
   apiVersion: nvidia.com/v1alpha1
@@ -805,28 +821,17 @@ and one location has one `Ready` store.
       prefix: snapshots
   ```
 
-  The endpoint, region, bucket and prefix must equal the `storage.s3` values.
-  Write the endpoint with a lowercase scheme. Write the prefix in its cleaned
-  form: no leading or trailing `/`, no `//`, and no `.` segment. Leave `prefix`
-  out when the cleaned prefix is empty. Give the store the credentials Secret,
-  CA bundle and addressing of `storage.s3` too, and leave `addressing` out when
-  `storage.s3.addressing` is empty. Set `allowHTTP` to the value of
-  `storage.s3.allowHttp`. Set `credentialsSecretRef.key` to
-  `storage.s3.credentialsSecretKey` and
-  `caBundleConfigMapRef.key` to `storage.s3.caBundleConfigMapKey`. A store that
-  omits a key uses the default key, and the check fails when the object has no
-  such key.
+  Set any addressing, credentials Secret, and CA ConfigMap that the new store
+  requires in its `spec.s3`.
+- **Another name at the same location:** Only one store at a location can be
+  `Ready`. Stop creating snapshots there and delete the snapshots that use the
+  old store when you no longer need them. Delete the old store, create the new
+  store, set `storage.defaultStoreName` to the new name, and run
+  `helm upgrade`. If the operator
+  recreates the old default store during the change, delete it so the new store
+  can become `Ready`. See [Snapshot Deletion and Retention](#snapshot-deletion-and-retention).
 
-- **Another name at the same location:** stop creating snapshots, delete the
-  snapshots that use the old store, delete the old store, create the new store
-  at the same location, change `storage.defaultStoreName`, and run
-  `helm upgrade`. The old store is
-  removed only when no snapshot uses it, and the new store becomes `Ready` only
-  after that. Deleting a snapshot removes its data, so do this only when the
-  snapshots are no longer needed. If the operator restarts after you delete the
-  old store and before the new store exists, it creates a store with the old
-  name at the same location again. The new store is then `DuplicateStore`.
-  Delete the store that has the old name, and the new store becomes `Ready`
+<!-- /coderabbit-ai-generated:v1 -->
 
 A change of only `storage.defaultStoreName` restarts the operator and not the
 agents.
@@ -889,6 +894,55 @@ outlives PageBroker's fixed 2h5m lifetime fails Commit with
 or a filesystem cleanup error can defer removal until a later sweep. Legacy
 path-addressed requests are unchanged, and content without a store binding
 keeps using them.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:fa1eb090645fa205dced69861dae5d34c7ecee74a80d850d9439910184152c35 -->
+
+## Snapshot Deletion and Retention
+
+The operator cleans up bound content in the store named in
+`spec.storage.snapshotStoreName`. If the binding has no name, it uses
+`spec.storage.storeID`. Unbound content uses the configured store.
+
+The recorded reclaim policy determines what happens when you delete content:
+
+- **`Delete` (the default):** Deleting a snapshot removes only the artifacts
+  whose handles its `PodSnapshotContent` records in
+  `status.storage.artifacts`. Cleanup ignores handles outside that content's
+  directory and handles that name cleanup markers. On a PVC, cleanup also
+  refuses to follow a symlink to a directory on the handle's path. If the
+  content records no handles, deletion removes no artifact data.
+- **`Retain`:** Deleting the content keeps its data and writes
+  `artifacts/<contentUID>/.retained`. To protect a directory manually, create
+  an empty `.retained` file or S3 object at that path before deleting the
+  content. Deletion and sweeping both honor the marker. The reclaim policy
+  is copied at binding, so changing the store policy affects only new bindings.
+
+The operator writes `.origin` when it reconciles new or existing content if
+the marker is missing and the cluster ID is known. The marker identifies the
+cluster by the UID of its `kube-system` namespace.
+
+The sweep checks Ready and terminating stores with a store ID separately. It
+also checks the configured store if no other sweep target covers it. A sweep
+removes the rest of a directory, including its markers, only when all these
+conditions hold:
+
+- The directory name has the UUID format of a content UID, and no content
+  with that UID exists.
+- The `.origin` marker identifies this cluster.
+- There is no `.retained` marker.
+
+The sweep removes nothing if the cluster ID is unknown.
+
+For scan timing, see [Artifact Cleanup Settings](../reference/helm-values.md#artifact-cleanup-settings).
+For held finalizers or data that stays in the store, see
+[Snapshot Cleanup Events](../troubleshooting/checkpoints.md#snapshot-cleanup-events).
+The store must support
+[Cleanup Markers in a Snapshot Store](../get-started/prerequisites.md#cleanup-markers-in-a-snapshot-store).
+See the [cleanup and sweep rules](../../operator/internal/maintenance/process.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Diagnose Slow GPU Restores
 

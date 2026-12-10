@@ -137,6 +137,23 @@ payload checksums.
 | `operator.tolerations` | `[]` | Tolerations for the operator pod. |
 | `operator.serviceAccount.annotations` | `{}` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create: true`, and a change does not restart the operator; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:26e94aeb55f8167ff4075c1d4e77362147678cba9c225574b4cc2449fc74161f -->
+
+### Artifact Cleanup Settings
+
+These settings control the operator's
+[snapshot cleanup](../operate/configure-storage.md#snapshot-deletion-and-retention).
+See the [chart defaults](../../charts/snapshot/values.yaml).
+
+| Value | Default | Description |
+|-------|---------|-------------|
+| `operator.artifactCleanup.scanInterval` | `10m` | Time between scans for orphan directories and retries of pending cleanup. |
+| `operator.artifactCleanup.batchSize` | `10` | Maximum orphan directories deleted per store in one scan. Directories the sweep keeps do not count. |
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Agent DaemonSet and Access
 
 | Value                          | Default                                 | Description                                                                                                                               |
