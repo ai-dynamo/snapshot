@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"syscall"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
@@ -508,6 +510,64 @@ func TestRunCheckpointSharesOneBudgetAcrossAttempts(t *testing.T) {
 	assert.Equal(t, reasonRetriesExhausted,
 		meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions,
 			snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
+}
+
+// A cuInterpose preparation that asked no process to begin a checkpoint left the
+// source as Snapshot found it, so the capture fails and the source runs on. One that
+// may have begun removed mappings that nothing restores, so the source is ended. The
+// errors have the shape that the executor returns for each.
+func TestRunCheckpointEndsACuInterposeSourceOnlyIfPreparationMayHaveBegun(t *testing.T) {
+	prepare := func(cause error) error {
+		return &executor.StepError{Step: executor.StepCheckpointGPU, Err: fmt.Errorf("prepare cuinterpose: %w", cause)}
+	}
+	for _, tc := range []struct {
+		name      string
+		err       error
+		wantEnded bool
+	}{
+		{
+			name: "preparation asked no process to begin a checkpoint",
+			err:  prepare(fmt.Errorf("cuinterpose coordinator: exit status 3: %w", cuda.ErrSourceUnchanged)),
+		},
+		{
+			name: "preparation may have begun",
+			err: executor.SuspendedSourceFailure(prepare(errors.New("cuinterpose coordinator: exit status 1")),
+				executor.SuspendedSource{GPUPIDs: []int{os.Getpid()}, CuInterposePrepared: true}),
+			wantEnded: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			content := makeWorkOrder("content-a", "node-a", "a")
+			w := makeNodeController(t, &fakeCheckpointer{}, content)
+			w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
+			signalled := 0
+			w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+				signalled++
+				return nil
+			}
+			attempts := 0
+			w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+				attempts++
+				return nil, fmt.Errorf("checkpoint: %w", tc.err)
+			}
+
+			require.NoError(t, w.runCheckpoint(context.Background(), content, makeSourcePod(),
+				"main", "cid", os.Getpid(), true, string(content.UID), t.TempDir()))
+
+			assert.Equal(t, 1, attempts)
+			ended := sawEventReason(w.clientset.(*fake.Clientset), reasonSourcePodTerminated)
+			assert.Equal(t, tc.wantEnded, ended, "whether the owner is told the source was ended")
+			if tc.wantEnded {
+				assert.Equal(t, 1, signalled)
+			} else {
+				assert.Zero(t, signalled, "a source that preparation left unchanged must not be signalled")
+			}
+			got := getContent(t, w, content.Name)
+			require.True(t, isContentFailed(got))
+			assert.Equal(t, reasonCheckpointFailed,
+				meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
+		})
+	}
 }
 
 // The attempt that ends the capture fails like any other, and its cause is the

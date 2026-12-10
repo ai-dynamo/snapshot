@@ -9,6 +9,7 @@ use cuinterpose_gpu_tests::sys::{
     self, CUdevice_attribute, CUmemAllocationHandleType, CUmemAllocationType, CUresult,
 };
 use cuinterpose_gpu_tests::{cu, shim};
+use cuinterpose_protocol::FABRIC_HANDLE_BYTES;
 
 #[test]
 fn mapped_backing_outlives_released_handles_and_can_be_retained_and_reimported() {
@@ -129,8 +130,10 @@ fn rejected_create_or_export_leaves_output_and_records_unchanged() {
         let granule = cuda::granularity(&valid);
         let mut invalid_type = valid;
         invalid_type.type_ = CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_INVALID;
-        let mut fabric_create = valid;
-        fabric_create.requestedHandleTypes = fabric;
+        // The shim tracks one exportable handle type per allocation.
+        let mut two_handle_types = valid;
+        two_handle_types.requestedHandleTypes =
+            sys::CUmemAllocationHandleType_enum(POSIX_FD.0 | fabric.0);
         for (case, properties, size, expected) in [
             ("zero size", valid, 0, CUresult::CUDA_ERROR_INVALID_VALUE),
             (
@@ -140,8 +143,8 @@ fn rejected_create_or_export_leaves_output_and_records_unchanged() {
                 CUresult::CUDA_ERROR_NOT_SUPPORTED,
             ),
             (
-                "fabric create",
-                fabric_create,
+                "two handle types",
+                two_handle_types,
                 granule,
                 CUresult::CUDA_ERROR_NOT_SUPPORTED,
             ),
@@ -160,13 +163,14 @@ fn rejected_create_or_export_leaves_output_and_records_unchanged() {
         cu!(cuMemCreate(&mut handle, granule, &valid, 0));
         for (case, kind, flags) in [("fabric export", fabric, 0), ("nonzero flags", POSIX_FD, 1)] {
             let before = shim::records(pid());
-            let mut output: i32 = -99;
+            // A FABRIC export writes a 64-byte handle, and a POSIX export an FD.
+            let mut output = [0x99u8; FABRIC_HANDLE_BYTES];
             let status = unsafe {
-                sys::cuMemExportToShareableHandle((&raw mut output).cast(), handle, kind, flags)
+                sys::cuMemExportToShareableHandle(output.as_mut_ptr().cast(), handle, kind, flags)
             };
             assert_eq!(status, CUresult::CUDA_ERROR_INVALID_VALUE, "{case}");
             assert_eq!(
-                output, -99,
+                output, [0x99; FABRIC_HANDLE_BYTES],
                 "{case}: failed export changed the caller's output"
             );
             // A rejected export must not mark the allocation shared.
