@@ -140,18 +140,18 @@ func (c Client) PrepareGPUArtifactCheckpoint(ctx context.Context, transactionID 
 func gpuArtifactCheckpoint(target *ArtifactTarget, engine *IOEngine) (isRequest_Command, func(*Response) string) {
 	if IsFilesystemStore(target.GetStorage()) {
 		return &Request_PrepareDirectCheckpoint{PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
-				Selector: &PrepareDirectCheckpointRequest_Target{Target: target},
-				IoEngine: engine,
-			}}, func(response *Response) string {
-				return response.GetDirectCheckpointDirectory().GetImageDirectory()
-			}
-	}
-	return &Request_PrepareStagedCheckpoint{PrepareStagedCheckpoint: &PrepareStagedCheckpointRequest{
-			Selector: &PrepareStagedCheckpointRequest_Target{Target: target},
+			Selector: &PrepareDirectCheckpointRequest_Target{Target: target},
 			IoEngine: engine,
 		}}, func(response *Response) string {
-			return response.GetStagedCheckpointDirectory().GetImageDirectory()
+			return response.GetDirectCheckpointDirectory().GetImageDirectory()
 		}
+	}
+	return &Request_PrepareStagedCheckpoint{PrepareStagedCheckpoint: &PrepareStagedCheckpointRequest{
+		Selector: &PrepareStagedCheckpointRequest_Target{Target: target},
+		IoEngine: engine,
+	}}, func(response *Response) string {
+		return response.GetStagedCheckpointDirectory().GetImageDirectory()
+	}
 }
 
 // PrepareGPUStagedArtifactRestore is StagedArtifactRestore with the broker pidfd
