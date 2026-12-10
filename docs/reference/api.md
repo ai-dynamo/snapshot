@@ -83,6 +83,16 @@ when it binds a `PodSnapshot`; callers never create it.
 | `storage.artifacts[].containerName`             | string                       | Required container name; entries must be unique.                                                                                                                                                                                           |
 | `storage.artifacts[].artifactHandle`            | string                       | Required opaque publication locator within the bound store, up to 4096 characters. Callers must not interpret it as a filesystem path.                                                                                                     |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:eb7e60ae25a2315c41cc79963f8cabf77de8c737f7188d92c406ed8e51bbbfff -->
+
+For artifact handles and the effect of the recorded store and reclaim policy
+on deletion, see
+[Snapshot Deletion and Retention](../operate/configure-storage.md#snapshot-deletion-and-retention).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### SnapshotJob
 
 Runs a checkpoint-ready workload pod and checkpoints it into a `PodSnapshot` in

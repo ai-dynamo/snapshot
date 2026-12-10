@@ -153,6 +153,33 @@ when it could not be stopped.
 kubectl get events -n <ns> --field-selector involvedObject.name=<source-pod>
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3ba70c405379a47118ac0c5906ac27fed5248ce5aaad8e302c943b1673050611 -->
+
+## Snapshot Cleanup Events
+
+If a snapshot's data remains or its content stays in deletion, check the
+events for the cluster-scoped `PodSnapshotContent`. Events can still be listed
+after the object is gone, until the cluster expires them:
+
+```bash
+kubectl get events --all-namespaces \
+  --field-selector involvedObject.kind=PodSnapshotContent,involvedObject.name=<content-name>
+```
+
+The [operator's cleanup code](../../operator/internal/maintenance/process.go)
+reports these events:
+
+| Event | Meaning and Action |
+|-------|--------------------|
+| `StoreInactive` (Warning) | The named store is missing or its ID does not match the content. If the content has recorded handles, cleanup keeps the finalizer. Check `spec.storage.snapshotStoreName` and `spec.storage.storeID` on the content. Restore a store with that name and ID at the original location. |
+| `OtherClusterSnapshotsSkipped` (Warning) | The directory has an `.origin` that does not identify this cluster. Verify ownership before taking any action on the data. |
+| `SnapshotsRetained` (Normal) | The reclaim policy or a `.retained` marker keeps the directory. The content can finish deletion. See [Snapshot Deletion and Retention](../operate/configure-storage.md#snapshot-deletion-and-retention). |
+| `ArtifactCleanupBlocked` (Warning) | Cleanup keeps the finalizer because it found an unsafe path or could not create a marker safely. Read the event message. For an unsafe path, check the directory and any symlinks before removing anything. For a marker error, check [Cleanup Markers in a Snapshot Store](../get-started/prerequisites.md#cleanup-markers-in-a-snapshot-store). |
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ## Checkpoint Fails at a Step
 
 ### resolving checkpoint artifact path

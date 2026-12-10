@@ -252,10 +252,16 @@ success. With a PVC, restore reads the artifact directly
 artifact from the bucket first. Staging is RAM, so its cap and the agent's memory
 limit have to be sized together. See [Configure Storage](../operate/configure-storage.md).
 
-Artifact lifetime follows the API object. Deleting a `PodSnapshot` cascades to
-its `PodSnapshotContent`, whose cleanup finalizer hands the artifact to the
-operator's maintenance queue; a periodic scan catches anything the event path
-missed.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:2e0d7461fd89d4644a59a33122221d7f0a4c66bbe7db5dfd35ef0dd3b3c432e4 -->
+
+Deleting a `PodSnapshot` cascades to its `PodSnapshotContent`. The operator
+uses the content's store binding and reclaim policy for cleanup and sweeps
+stores separately. See
+[Snapshot Deletion and Retention](../operate/configure-storage.md#snapshot-deletion-and-retention).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Failures and Retries
 
