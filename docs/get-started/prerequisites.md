@@ -11,31 +11,31 @@ listed per feature. If a feature is not listed, the baseline is all it needs.
 
 ## Baseline Prerequisites
 
-- A Kubernetes cluster with NVIDIA GPU nodes on x86_64 or arm64, running Linux
-  kernel 5.13 or newer.
-- containerd or CRI-O as the container runtime. The chart defaults to
-  containerd. For CRI-O and OpenShift, see [Installation](installation.md).
-- [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer,
-  with MIG disabled.
-- NVIDIA kernel-mode driver 580 or newer. A restore on a node with an older
-  kernel-mode driver is refused with the `driver-minimum` check.
-- A `ReadWriteMany` storage class, or an existing `ReadWriteMany` claim, for the
-  snapshot volume. See
-  [Configure Storage](../operate/configure-storage.md).
-- A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and
-  `hostNetwork` for the node agent. See
-  [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent).
-- The [Helm](https://helm.sh/docs/intro/install) CLI.
+Every Snapshot installation needs these.
+
+| Component | Requirement | Notes |
+| --- | --- | --- |
+| Kubernetes | 1.32 or newer | |
+| Linux kernel | 5.13 or newer | |
+| CPU architecture | x86_64 or arm64 | |
+| Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
+| NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
+| NVIDIA kernel-mode driver | 580 or newer | A restore on a node with an older driver is refused with the `driver-minimum` check |
+| Snapshot store | A `ReadWriteMany` storage class or claim, or an S3-compatible bucket | See [Configure Storage](../operate/configure-storage.md) |
+| Node agent permissions | A cluster that allows a privileged DaemonSet with `hostPID`, `hostIPC`, and `hostNetwork` | See [Allow the Privileged Node Agent](installation.md#allow-the-privileged-node-agent) |
+| Helm | The Helm CLI | |
 
 ## Prerequisites by Feature
 
-### S3 Snapshot Store
+Some features need more than the baseline. A feature that is not listed needs
+only the baseline.
 
-Requires a Snapshot release newer than v0.2.0, with the chart, agent, and
-PageBroker images from the same release. The v0.2.0 images do not include the
-S3 backend. The chart ships the agent and PageBroker as a pair, so
-`image.agent.tag` selects both. With S3, you do not need a `ReadWriteMany`
-storage class. See [Other Backends](../operate/configure-storage.md#other-backends).
+| Feature | Requirement | Details |
+| --- | --- | --- |
+| GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
+| Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
+| Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
+| Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
 
 ### GPU CustomStorage
 
@@ -72,3 +72,17 @@ On a node without NRI, or with an older runtime, the agent restores without the
 proxy. Restore pods then need an inert command, and the container does not
 follow the restored workload. See
 [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+
+### Pod Groups
+
+Pod groups are alpha and off by default. See
+[Pod Groups](../reference/helm-values.md#pod-groups). They require:
+
+- An API server whose `--service-account-issuer` is an `https` URL. Only then
+  does the API server serve its ServiceAccount issuer discovery endpoints,
+  which the coordinator reads to verify tokens. Otherwise the coordinator exits
+  at startup, and its log says why.
+- Every agent node reaching the coordinator Pods on TCP `coordinator.port`,
+  `4224` by default. An agent connects to the coordinator Pod on its group's
+  rank-0 node. If a NetworkPolicy selects coordinator Pods, allow ingress from
+  the host-network agents. The health probes check local Pod readiness.

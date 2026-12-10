@@ -72,21 +72,27 @@ Name of the operator service account.
 {{- end }}
 
 {{/*
-Use the same agent image for the DaemonSet and cuinterpose installer.
+Name of the coordinator and its ServiceAccount and RBAC.
+*/}}
+{{- define "snapshot.coordinatorName" -}}
+{{- printf "%s-coordinator" (include "snapshot.fullname" .) -}}
+{{- end }}
+
+{{/*
+Use the same agent image for the agent, coordinator, and cuinterpose installer.
 */}}
 {{- define "snapshot.agentImage" -}}
 {{- printf "%s:%s" .Values.image.agent.repository (.Values.image.agent.tag | default .Chart.AppVersion) -}}
 {{- end }}
 
 {{/*
-The agent's affinity: daemonset.affinity with the agent's supported
-architectures added to every required node selector term. Terms are ORed, so
-the architecture has to be in each one to hold for the whole requirement. An
-empty or null term matches no nodes and stays empty.
+Node affinity for the agent and coordinator. Each non-empty required node
+selector term includes the supported architectures, since terms are ORed.
+An empty or null term matches no nodes and stays empty.
 */}}
-{{- define "snapshot.agentAffinity" -}}
-{{- $affinity := deepCopy (.Values.daemonset.affinity | default dict) -}}
-{{- $nodeAffinity := $affinity.nodeAffinity | default dict -}}
+{{- define "snapshot.agentNodeAffinity" -}}
+{{- $affinity := .Values.daemonset.affinity | default dict -}}
+{{- $nodeAffinity := deepCopy ($affinity.nodeAffinity | default dict) -}}
 {{- $required := $nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution | default dict -}}
 {{- $architecture := dict "key" "kubernetes.io/arch" "operator" "In" "values" (list "amd64" "arm64") -}}
 {{- $terms := list -}}
@@ -99,7 +105,13 @@ empty or null term matches no nodes and stays empty.
 {{- end -}}
 {{- $_ := set $required "nodeSelectorTerms" ($terms | default (list (dict "matchExpressions" (list $architecture)))) -}}
 {{- $_ = set $nodeAffinity "requiredDuringSchedulingIgnoredDuringExecution" $required -}}
-{{- $_ = set $affinity "nodeAffinity" $nodeAffinity -}}
+{{- toYaml $nodeAffinity -}}
+{{- end }}
+
+{{/* The agent also keeps its Pod affinity and anti-affinity. */}}
+{{- define "snapshot.agentAffinity" -}}
+{{- $affinity := deepCopy (.Values.daemonset.affinity | default dict) -}}
+{{- $_ := set $affinity "nodeAffinity" (include "snapshot.agentNodeAffinity" . | fromYaml) -}}
 {{- toYaml $affinity -}}
 {{- end }}
 
@@ -235,6 +247,17 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
+{{/* Rolls the agent when the values behind its config.yaml change. The agent
+     reads that file once at startup, so without this a helm upgrade that only
+     changes one of them updates the ConfigMap and leaves every running agent
+     on the old setting. Hashes the raw values for the reason given above, and
+     stays apart from operatorConfigChecksum so that an agent-only setting does
+     not restart the operator. storage.nodeCache.enabled, the one other value
+     config.yaml renders, already changes the pod template. */}}
+{{- define "snapshot.agentConfigChecksum" -}}
+{{- toYaml (dict "config" .Values.config "restoreMode" .Values.pageBroker.restoreMode) | sha256sum -}}
+{{- end -}}
+
 {{/* PageBroker's S3 limits object: the configured limits, with the staging
      volume cap as stagingBytes unless one was given. Values pass through
      int64 so floats never reach the rendered YAML. */}}
@@ -257,10 +280,66 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- toYaml $limits -}}
 {{- end -}}
 
+{{/* Non-empty when S3 credentials come from storage.s3.credentialEndpoint. */}}
+{{- define "snapshot.s3CredentialEndpointEnabled" -}}
+{{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialEndpoint.url -}}true{{- end -}}
+{{- end -}}
+
+{{/* The certificate file PageBroker's image trusts by default. The reader used
+     on restore applies storage.s3.caBundleConfigMapRef to its S3 requests only
+     and takes the trust for its credential request from this file, so the
+     bundle is also mounted here when a credential endpoint is set. */}}
+{{- define "snapshot.pageBrokerSystemCABundlePath" -}}/etc/ssl/certs/ca-certificates.crt{{- end -}}
+
+{{/* Directory the projected service-account token for
+     storage.s3.credentialEndpoint is mounted at, in PageBroker and the operator. */}}
+{{- define "snapshot.s3IdentityTokenMountDir" -}}/var/run/secrets/snapshot/s3-identity{{- end -}}
+
+{{/* Variables the S3 clients' default credential chain reads to present the
+     projected token to the credential endpoint. */}}
+{{- define "snapshot.s3CredentialEndpointEnv" -}}
+- name: AWS_CONTAINER_CREDENTIALS_FULL_URI
+  value: {{ .Values.storage.s3.credentialEndpoint.url | quote }}
+- name: AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE
+  value: {{ printf "%s/token" (include "snapshot.s3IdentityTokenMountDir" .) | quote }}
+{{- end -}}
+
+{{- define "snapshot.s3IdentityTokenVolumeMount" -}}
+- name: s3-identity-token
+  mountPath: {{ include "snapshot.s3IdentityTokenMountDir" . }}
+  readOnly: true
+{{- end -}}
+
+{{/* kubelet rotates the projected token before it expires, and the clients
+     read the file again on every credential refresh. */}}
+{{- define "snapshot.s3IdentityTokenVolume" -}}
+- name: s3-identity-token
+  projected:
+    sources:
+      - serviceAccountToken:
+          path: token
+          expirationSeconds: {{ .Values.storage.s3.credentialEndpoint.tokenExpirationSeconds | int }}
+          audience: {{ .Values.storage.s3.credentialEndpoint.tokenAudience | quote }}
+{{- end -}}
+
 {{/* Fails the render on S3 settings PageBroker would refuse at startup. */}}
 {{- define "snapshot.validateS3Settings" -}}
 {{- if eq .Values.storage.type "s3" -}}
 {{- $s3 := .Values.storage.s3 -}}
+{{- if $s3.credentialEndpoint.url -}}
+{{- if $s3.credentialsSecretRef -}}
+{{- fail "storage.s3.credentialEndpoint.url and storage.s3.credentialsSecretRef are two credential sources; set one" -}}
+{{- end -}}
+{{- if not (hasPrefix "https://" ($s3.credentialEndpoint.url | lower)) -}}
+{{- fail "storage.s3.credentialEndpoint.url must be an https URL" -}}
+{{- end -}}
+{{- if not $s3.credentialEndpoint.tokenAudience -}}
+{{- fail "storage.s3.credentialEndpoint.tokenAudience is required with storage.s3.credentialEndpoint.url: a token without an audience is also valid for the Kubernetes API" -}}
+{{- end -}}
+{{- if lt ($s3.credentialEndpoint.tokenExpirationSeconds | int) 600 -}}
+{{- fail "storage.s3.credentialEndpoint.tokenExpirationSeconds must be at least 600" -}}
+{{- end -}}
+{{- end -}}
 {{- $addressing := $s3.addressing | default "" -}}
 {{- if not (has $addressing (list "" "path" "virtual")) -}}
 {{- fail (printf "storage.s3.addressing must be \"path\" or \"virtual\", got %q" $addressing) -}}
@@ -291,6 +370,147 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
   value: all
 - name: NVIDIA_DRIVER_CAPABILITIES
   value: compute,utility
+{{- end -}}
+
+{{/* The coordinator of pod groups (podGroups.enabled), a DaemonSet on the
+     Pod network.
+
+     The TLS contract is the mounted files, the same in every mode, so neither
+     the coordinator nor the agent knows who made them:
+       - the coordinator serves tls.crt and tls.key from the serving Secret,
+         mounted at snapshot.coordinatorTLSDir;
+       - the agent trusts ca.crt, the trust bundle's key, for the server name.
+     By default the operator issues all three (snapshot.coordinatorBuiltInIssuer):
+     the CA Secret that only it reads, the serving Secret and the trust bundle
+     ConfigMap, in the release's namespace. Setting any coordinator.tls value
+     but trust.key brings your own instead, and gives the operator neither the
+     issuer's flags nor its RBAC.
+
+     How an agent reaches the coordinator of a group, for the agent's side:
+       - Address: tls://<coordinator Pod IP on the rank-0 member's node>:<coordinator.port>.
+       - Server name: snapshot.coordinatorServerName, passed to the agent as a
+         flag.
+       - CA: the selected trust bundle's key, the built-in ConfigMap's ca.crt
+         or coordinator.tls.trust's key, mounted at
+         /etc/snapshot-coordinator/ca/ca.crt.
+       - Token: a projected ServiceAccount token for
+         snapshot.coordinatorTokenAudience, with expirationSeconds: 3600, at
+         /var/run/secrets/snapshot-coordinator/token. For a held session,
+         the coordinator checks that the member runs on the agent's node.
+         An agent reconnecting to a missing session gets read-only access. */}}
+
+{{/* The name the coordinators' serving certificate carries, which agents
+     verify. It is never resolved. */}}
+{{- define "snapshot.coordinatorServerName" -}}
+{{- .Values.coordinator.tls.serverName | default (printf "%s-coordinator.%s" (include "snapshot.fullname" .) .Release.Namespace) | lower -}}
+{{- end -}}
+
+{{/* The audience of the agents' tokens, which the coordinator admits. Its own
+     name, so it does not change with coordinator.tls.serverName. */}}
+{{- define "snapshot.coordinatorTokenAudience" -}}
+{{- printf "%s-coordinator.%s" (include "snapshot.fullname" .) .Release.Namespace -}}
+{{- end -}}
+
+{{/* The resources the operator's built-in issuer writes. Referenced from the
+     operator's flags, its RBAC Role's resourceNames, and the volumes. */}}
+{{- define "snapshot.coordinatorCASecretName" -}}
+{{- printf "%s-coordinator-ca" (include "snapshot.fullname" .) -}}
+{{- end -}}
+{{- define "snapshot.coordinatorTLSSecretName" -}}
+{{- printf "%s-coordinator-tls" (include "snapshot.fullname" .) -}}
+{{- end -}}
+{{- define "snapshot.coordinatorCABundleName" -}}
+{{- printf "%s-coordinator-ca-bundle" (include "snapshot.fullname" .) -}}
+{{- end -}}
+
+{{/* "true" when the operator issues the coordinator's certificate, empty when
+     you bring your own. */}}
+{{- define "snapshot.coordinatorBuiltInIssuer" -}}
+{{- $tls := .Values.coordinator.tls -}}
+{{- if not (or $tls.serving.secretName $tls.trust.configMapName $tls.trust.secretName $tls.serverName) -}}
+true
+{{- end -}}
+{{- end -}}
+
+{{/* The Secret whose tls.crt and tls.key the coordinator serves. */}}
+{{- define "snapshot.coordinatorServingSecretName" -}}
+{{- .Values.coordinator.tls.serving.secretName | default (include "snapshot.coordinatorTLSSecretName" .) -}}
+{{- end -}}
+
+{{/* Where the coordinator reads tls.crt and tls.key. */}}
+{{- define "snapshot.coordinatorTLSDir" -}}/etc/snapshot-coordinator/tls{{- end -}}
+
+{{/* The sizeLimit in bytes of the coordinator's /tmp tmpfs. It holds the
+     control buckets' file store and a 64 MiB margin for JetStream's own files.
+     Writes past the sizeLimit fail. */}}
+{{- define "snapshot.coordinatorTmpSizeLimit" -}}
+{{- $jetStreamMargin := 67108864 -}}
+{{- add (int64 .Values.coordinator.maxMemoryBytes) $jetStreamMargin -}}
+{{- end -}}
+
+{{/* The coordinator Pod's health probe port. */}}
+{{- define "snapshot.coordinatorHealthPort" -}}4225{{- end -}}
+
+{{/* Fails the render on a coordinator setting that is mixed or ambiguous.
+     Called once from coordinator-daemonset.yaml, with podGroups.enabled. */}}
+{{- define "snapshot.validateCoordinator" -}}
+{{- $name := include "snapshot.coordinatorName" . -}}
+{{- if eq (include "snapshot.serviceAccountName" .) $name -}}
+{{- fail (printf "serviceAccount.name %q is reserved for the coordinator: name a different agent ServiceAccount" $name) -}}
+{{- end -}}
+{{- $c := .Values.coordinator -}}
+{{- $tls := $c.tls -}}
+{{- $healthPort := include "snapshot.coordinatorHealthPort" . | int64 -}}
+{{- if eq (int64 $c.port) $healthPort -}}
+{{- fail (printf "coordinator.port %d is reserved for health probes" $healthPort) -}}
+{{- end -}}
+{{- if and $tls.trust.configMapName $tls.trust.secretName -}}
+{{- fail "coordinator.tls.trust: set configMapName or secretName, not both" -}}
+{{- end -}}
+{{- $trust := or $tls.trust.configMapName $tls.trust.secretName -}}
+{{- if and $tls.serving.secretName (not $trust) -}}
+{{- fail "coordinator.tls.serving.secretName needs the CA bundle agents trust: set coordinator.tls.trust.configMapName or coordinator.tls.trust.secretName" -}}
+{{- end -}}
+{{- if and $trust (not $tls.serving.secretName) -}}
+{{- fail "coordinator.tls.trust needs the Secret the coordinator serves: set coordinator.tls.serving.secretName" -}}
+{{- end -}}
+{{- if and $tls.serverName (not $tls.serving.secretName) -}}
+{{- fail "coordinator.tls.serverName names your own serving certificate: set it with coordinator.tls.serving.secretName and coordinator.tls.trust" -}}
+{{- end -}}
+{{- if and (include "snapshot.coordinatorBuiltInIssuer" .) (ne $tls.trust.key "ca.crt") -}}
+{{- fail "coordinator.tls.trust.key names the key of your own trust bundle: set it with coordinator.tls.trust.configMapName or coordinator.tls.trust.secretName" -}}
+{{- end -}}
+{{- /* One writer per resource: your own resources must not be the ones the
+       operator's issuer writes, which an issuer still running, or enabled
+       again later, would overwrite. */ -}}
+{{- $builtInSecrets := list (include "snapshot.coordinatorCASecretName" .) (include "snapshot.coordinatorTLSSecretName" .) -}}
+{{- $builtInBundle := include "snapshot.coordinatorCABundleName" . -}}
+{{- range $path, $name := dict "coordinator.tls.serving.secretName" $tls.serving.secretName "coordinator.tls.trust.secretName" $tls.trust.secretName -}}
+{{- if has $name $builtInSecrets -}}
+{{- fail (printf "%s %q is a Secret the operator issues: name your own Secret" $path $name) -}}
+{{- end -}}
+{{- end -}}
+{{- if eq $tls.trust.configMapName $builtInBundle -}}
+{{- fail (printf "coordinator.tls.trust.configMapName %q is the ConfigMap the operator issues: name your own ConfigMap" $tls.trust.configMapName) -}}
+{{- end -}}
+{{- if and (eq .Values.storage.type "s3") (include "snapshot.coordinatorBuiltInIssuer" .) -}}
+{{- $s3 := .Values.storage.s3 -}}
+{{- if eq $s3.caBundleConfigMapRef $builtInBundle -}}
+{{- fail (printf "storage.s3.caBundleConfigMapRef %q is the ConfigMap the operator issues: name your own ConfigMap" $s3.caBundleConfigMapRef) -}}
+{{- end -}}
+{{- if has $s3.credentialsSecretRef $builtInSecrets -}}
+{{- fail (printf "storage.s3.credentialsSecretRef %q is a Secret the operator issues: name your own Secret" $s3.credentialsSecretRef) -}}
+{{- end -}}
+{{- end -}}
+{{- if $tls.serverName -}}
+{{- $serverName := include "snapshot.coordinatorServerName" . -}}
+{{- if regexMatch "^[0-9]+(\\.[0-9]+){3}$" $serverName -}}
+{{- fail (printf "coordinator.tls.serverName %q is an IP address: agents verify a DNS name" $tls.serverName) -}}
+{{- end -}}
+{{- if or (gt (len $serverName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $serverName)) -}}
+{{- fail (printf "coordinator.tls.serverName %q is not a DNS name" $tls.serverName) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 
 {{/*
