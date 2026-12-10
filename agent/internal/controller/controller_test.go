@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -209,6 +210,11 @@ func lastPodStatusApply(t *testing.T, w *NodeController) clientgotesting.PatchAc
 	return nil
 }
 
+func isFinalizerPatch(action clientgotesting.Action) bool {
+	patch, ok := action.(clientgotesting.PatchAction)
+	return ok && patch.GetSubresource() == "" && strings.Contains(string(patch.GetPatch()), `"finalizers"`)
+}
+
 func hasPodStatusApply(w *NodeController) bool {
 	for _, action := range w.clientset.(*fake.Clientset).Actions() {
 		if patch, ok := action.(clientgotesting.PatchAction); ok && patch.GetSubresource() == "status" {
@@ -366,6 +372,34 @@ func restoredPodCondition(pod *corev1.Pod) *corev1.PodCondition {
 		}
 	}
 	return nil
+}
+
+// succeedingRestore returns a controller whose restore of the returned Pod's
+// main container succeeds.
+func succeedingRestore(t *testing.T) (*NodeController, *corev1.Pod) {
+	t.Helper()
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	snapshot, content := readySnapshotObjects()
+	w := makeTestController(t, pod, snapshot, content)
+	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(path, 0o700))
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+	}
+	return w, pod
+}
+
+func assertNoContainerRecorded(t *testing.T, w *NodeController, pod *corev1.Pod) {
+	t.Helper()
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	recorded, ok := live.Annotations[podcontract.RestoreContainerIDsAnnotation]
+	assert.True(t, ok, "an early end must still be recorded")
+	assert.Empty(t, recorded)
+	record, handled := w.restoreRecord(pod)
+	assert.True(t, handled)
+	assert.Empty(t, record)
 }
 
 func readySnapshotObjects() (*snapshotv1alpha1.PodSnapshot, *snapshotv1alpha1.PodSnapshotContent) {
@@ -810,7 +844,7 @@ func TestPreflightRestoreRejectsInvalidMappingBeforeExecution(t *testing.T) {
 	assert.Zero(t, restoreCalls)
 	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreFailed"`)
 	for _, action := range w.clientset.(*fake.Clientset).Actions() {
-		if patch, ok := action.(clientgotesting.PatchAction); ok && patch.GetSubresource() == "" {
+		if isFinalizerPatch(action) {
 			t.Fatal("invalid mapping must not add a restore finalizer")
 		}
 	}
@@ -1335,6 +1369,45 @@ func TestProcessRestoreQueueItemReportsATerminalRestoreOnce(t *testing.T) {
 	assert.Len(t, eventsForReason(w.clientset.(*fake.Clientset), "RestoreAlreadyFailed"), 1)
 }
 
+func TestTerminalRestorePodKeepsItsRecordAfterAnAgentRestart(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        map[string]string
+	}{
+		{
+			name:        "recorded by this agent",
+			annotations: map[string]string{podcontract.RestoreContainerIDsAnnotation: "main=abc"},
+			want:        map[string]string{"main": "abc"},
+		},
+		{
+			name: "restored by an older agent",
+			want: map[string]string{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			for key, value := range test.annotations {
+				pod.Annotations[key] = value
+			}
+			pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+				Type:   corev1.PodConditionType(podcontract.RestoredCondition),
+				Status: corev1.ConditionTrue,
+				Reason: podcontract.RestoreReasonSucceeded,
+			})
+			w := makeTestController(t, pod)
+
+			processQueuedRestorePod(t, w, pod)
+
+			record, handled := w.restoreRecord(pod)
+			assert.True(t, handled)
+			assert.Equal(t, test.want, record)
+		})
+	}
+}
+
 func TestProcessRestoreQueueItemIgnoresFailedRestoreDuringPreflight(t *testing.T) {
 	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
 	pod.Finalizers = []string{restorePodFinalizer}
@@ -1404,6 +1477,64 @@ func TestReconcileRestorePodEmitsEventWhenStatusUpdateFails(t *testing.T) {
 
 	assert.True(t, requeue)
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), "RestoreStatusUpdateFailed"))
+}
+
+func TestRestoreRecordsTheContainerBeforeTheCondition(t *testing.T) {
+	w, pod := succeedingRestore(t)
+
+	processQueuedRestorePod(t, w, pod)
+
+	recordAt, conditionAt := -1, -1
+	for i, action := range w.clientset.(*fake.Clientset).Actions() {
+		patch, ok := action.(clientgotesting.PatchAction)
+		switch {
+		case !ok:
+		case strings.Contains(string(patch.GetPatch()), podcontract.RestoreContainerIDsAnnotation):
+			recordAt = i
+		case strings.Contains(string(patch.GetPatch()), `"reason":"RestoreSucceeded"`):
+			conditionAt = i
+		}
+	}
+	require.NotEqual(t, -1, recordAt, "the restored container must be recorded")
+	require.NotEqual(t, -1, conditionAt, "the restore must end")
+	assert.Less(t, recordAt, conditionAt)
+
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, "main="+testContainerID, live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+	record, handled := w.restoreRecord(pod)
+	assert.True(t, handled)
+	assert.Equal(t, map[string]string{"main": testContainerID}, record)
+}
+
+func TestRestoreDoesNotEndWhenTheRecordFails(t *testing.T) {
+	w, pod := succeedingRestore(t)
+	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		patch := action.(clientgotesting.PatchAction)
+		if strings.Contains(string(patch.GetPatch()), podcontract.RestoreContainerIDsAnnotation) {
+			return true, nil, errors.New("annotation update failed")
+		}
+		return false, nil, nil
+	})
+
+	processQueuedRestorePod(t, w, pod)
+
+	assert.False(t, w.restoreHandled(pod))
+	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreStatusUpdateFailedReason))
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	condition := restoredPodCondition(live)
+	require.NotNil(t, condition)
+	assert.Equal(t, podcontract.RestoreReasonInProgress, condition.Reason)
+}
+
+func TestFailRestorePodRecordsNoContainer(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+
+	w.failRestorePod(context.Background(), pod, errors.New("PodSnapshot snapshot-a not found"))
+
+	assertNoContainerRecorded(t, w, pod)
 }
 
 func TestPreflightRestoreAllowsUnrelatedAnnotations(t *testing.T) {
@@ -1580,14 +1711,13 @@ func TestRestoreFinalizerRemovalRetriesWithoutReplayingRestore(t *testing.T) {
 		restoreCalls++
 		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
 	}
-	metadataPatches := 0
+	finalizerPatches := 0
 	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		patch := action.(clientgotesting.PatchAction)
-		if patch.GetSubresource() != "" {
+		if !isFinalizerPatch(action) {
 			return false, nil, nil
 		}
-		metadataPatches++
-		if metadataPatches == 2 {
+		finalizerPatches++
+		if finalizerPatches == 2 {
 			return true, nil, errors.New("finalizer update failed")
 		}
 		return false, nil, nil

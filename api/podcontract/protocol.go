@@ -5,6 +5,7 @@ package podcontract
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -46,6 +47,13 @@ const (
 	// on the Pod's resourceVersion. A Pod is claimed once and never rebound.
 	// The claim names the only attempt that may act or report on the Pod.
 	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
+
+	// RestoreContainerIDsAnnotation records, when a Pod's restore ends, the
+	// container each destination was restored in. Its value is a
+	// comma-separated list of destination=container-ID pairs, and is empty
+	// when the restore ended before it reached any destination. Only the
+	// Snapshot agent writes it.
+	RestoreContainerIDsAnnotation = "nvidia.com/restore-container-ids"
 
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
@@ -376,6 +384,36 @@ func validateRestoreContainerName(role, name string) error {
 		return fmt.Errorf("invalid restore %s container %q: %s", role, name, strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+// FormatRestoreContainerIDs renders ids, destination to container ID, as the
+// value of RestoreContainerIDsAnnotation.
+func FormatRestoreContainerIDs(ids map[string]string) string {
+	pairs := make([]string, 0, len(ids))
+	for destination, containerID := range ids {
+		pairs = append(pairs, destination+"="+containerID)
+	}
+	sort.Strings(pairs)
+	return strings.Join(pairs, ",")
+}
+
+// RestoreContainerIDsFromAnnotations reads RestoreContainerIDsAnnotation and
+// reports whether the Pod has it. Anyone who can update the Pod can rewrite
+// it, so an entry that does not parse is skipped rather than failing the Pod.
+func RestoreContainerIDsFromAnnotations(annotations map[string]string) (map[string]string, bool) {
+	raw, ok := annotations[RestoreContainerIDsAnnotation]
+	if !ok {
+		return nil, false
+	}
+	ids := map[string]string{}
+	for _, pair := range strings.Split(raw, ",") {
+		destination, containerID, found := strings.Cut(strings.TrimSpace(pair), "=")
+		if !found || destination == "" || containerID == "" {
+			continue
+		}
+		ids[destination] = containerID
+	}
+	return ids, true
 }
 
 // SkipCompatCheckFromAnnotations reports whether compatibility checks are disabled.

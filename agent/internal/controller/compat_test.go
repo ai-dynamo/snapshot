@@ -325,6 +325,17 @@ func TestRefusalPublishesTheRestoredConditionAtBothGates(t *testing.T) {
 	})
 }
 
+func TestRefusalRecordsNoContainer(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+
+	w.refuseRestore(context.Background(), pod, &compat.IncompatibleError{
+		Mismatches: []compat.Mismatch{{Check: "cpu-arch", Source: "amd64", Target: "arm64"}},
+	})
+
+	assertNoContainerRecorded(t, w, pod)
+}
+
 func TestRecordRestoreResultsReportsEveryIncompatibleDestination(t *testing.T) {
 	r := newGatedRestore(t)
 	requeue := r.controller.recordRestoreResults(

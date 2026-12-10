@@ -25,6 +25,7 @@ func (w *NodeController) refuseRestore(ctx context.Context, pod *corev1.Pod, inc
 	return w.finishRestore(
 		ctx,
 		pod,
+		nil,
 		corev1.ConditionFalse,
 		podcontract.RestoreReasonIncompatible,
 		refusalMessage(reason),
