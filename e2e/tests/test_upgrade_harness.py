@@ -246,7 +246,9 @@ def test_every_generated_crd_has_a_schema_to_compare() -> None:
         "nvidia.com_podgroupsnapshots.yaml",
         "nvidia.com_podsnapshotcontents.yaml",
         "nvidia.com_podsnapshots.yaml",
+        "nvidia.com_snapshotcachepolicies.yaml",
         "nvidia.com_snapshotjobs.yaml",
+        "nvidia.com_snapshotnodecaches.yaml",
         "nvidia.com_snapshotstores.yaml",
     ]
     for path in files:

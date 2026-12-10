@@ -114,6 +114,8 @@ rules:
       - podgroupsnapshotcontents.nvidia.com
       - podgrouprestores.nvidia.com
       - snapshotstores.nvidia.com
+      - snapshotcachepolicies.nvidia.com
+      - snapshotnodecaches.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}
 ---

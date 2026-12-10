@@ -37,6 +37,8 @@ func AddToScheme(s *runtime.Scheme) error {
 		&PodGroupSnapshotContent{}, &PodGroupSnapshotContentList{},
 		&PodGroupRestore{}, &PodGroupRestoreList{},
 		&SnapshotStore{}, &SnapshotStoreList{},
+		&SnapshotCachePolicy{}, &SnapshotCachePolicyList{},
+		&SnapshotNodeCache{}, &SnapshotNodeCacheList{},
 	)
 	metav1.AddToGroupVersion(s, SchemeGroupVersion)
 	return nil

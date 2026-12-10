@@ -1,0 +1,213 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package v1alpha1
+
+import (
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// The bounds below keep a SnapshotNodeCache under the size limit of an API
+// object. Names beyond them are counted, not listed.
+const (
+	// NodeCacheMaxSnapshots is the most copies one SnapshotNodeCache lists.
+	NodeCacheMaxSnapshots = 500
+	// NodeCacheMaxPolicies is the most policy names one listed copy carries.
+	NodeCacheMaxPolicies = 4
+	// NodeCacheMaxAttempts is the number of fill attempts for one copy.
+	NodeCacheMaxAttempts = 3
+	// NodeCacheMaxMessageLength is the longest failure message of one copy.
+	NodeCacheMaxMessageLength = 256
+)
+
+// NodeCacheSourceFrom says where a node fills a copy from.
+// +kubebuilder:validation:Enum=Store
+type NodeCacheSourceFrom string
+
+// NodeCacheSourceFromStore fills the copy from the snapshot store.
+const NodeCacheSourceFromStore NodeCacheSourceFrom = "Store"
+
+// NodeCacheCopyState is the state of one copy on a node.
+// +kubebuilder:validation:Enum=Pending;Ready;Failed
+type NodeCacheCopyState string
+
+const (
+	// NodeCacheCopyPending means the copy is not on the node yet.
+	NodeCacheCopyPending NodeCacheCopyState = "Pending"
+	// NodeCacheCopyReady means the copy is on the node and a restore can read it.
+	NodeCacheCopyReady NodeCacheCopyState = "Ready"
+	// NodeCacheCopyFailed means the node does not try to fill the copy.
+	NodeCacheCopyFailed NodeCacheCopyState = "Failed"
+)
+
+// NodeCacheCopyReason says why a copy is Failed.
+// +kubebuilder:validation:Enum=SizeLimit;RetriesExhausted;Missing
+type NodeCacheCopyReason string
+
+const (
+	// NodeCacheCopySizeLimit means the copy does not fit within the size limit.
+	NodeCacheCopySizeLimit NodeCacheCopyReason = "SizeLimit"
+	// NodeCacheCopyRetriesExhausted means every fill attempt failed.
+	NodeCacheCopyRetriesExhausted NodeCacheCopyReason = "RetriesExhausted"
+	// NodeCacheCopyMissing means a restore did not find a copy reported as Ready.
+	NodeCacheCopyMissing NodeCacheCopyReason = "Missing"
+)
+
+// SnapshotNodeCacheSpec lists the copies that one node should hold.
+type SnapshotNodeCacheSpec struct {
+	// Snapshots lists the copies that the node should hold.
+	// +kubebuilder:validation:MaxItems=500
+	// +kubebuilder:validation:XValidation:rule="self.filter(s, has(s.source)).size() <= 1",message="at most one entry can have a source"
+	// +listType=map
+	// +listMapKey=contentUID
+	// +optional
+	Snapshots []NodeCacheSnapshot `json:"snapshots,omitempty"`
+
+	// UnlistedSnapshotCount counts the selected snapshots beyond the listed
+	// entries. They are not filled.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	UnlistedSnapshotCount int32 `json:"unlistedSnapshotCount,omitempty"`
+}
+
+// NodeCacheSnapshot is one copy that a node should hold.
+type NodeCacheSnapshot struct {
+	// Namespace is the namespace of the PodSnapshot that the copy is listed under.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Namespace string `json:"namespace"`
+
+	// Name is the name of the PodSnapshot that the copy is listed under.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Name string `json:"name"`
+
+	// ContentUID is the UID of the PodSnapshotContent.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ContentUID string `json:"contentUID"`
+
+	// ContentName is the name of the PodSnapshotContent.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	ContentName string `json:"contentName"`
+
+	// Policies names the policies that select this copy for the node, in
+	// name order. When more policies select it, these are the first.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:items:MaxLength=253
+	// +listType=set
+	Policies []string `json:"policies"`
+
+	// UnlistedPolicyCount counts the policies that select this copy beyond
+	// the listed names.
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	UnlistedPolicyCount int32 `json:"unlistedPolicyCount,omitempty"`
+
+	// Source is set while the node may fill this copy.
+	// +optional
+	Source *NodeCacheSource `json:"source,omitempty"`
+}
+
+// NodeCacheSource says where a node fills a copy from.
+type NodeCacheSource struct {
+	// From is where the copy comes from.
+	From NodeCacheSourceFrom `json:"from"`
+}
+
+// SnapshotNodeCacheStatus reports the copies of one node.
+type SnapshotNodeCacheStatus struct {
+	// UpdatedAt is when the node last wrote the status.
+	// +optional
+	UpdatedAt *metav1.Time `json:"updatedAt,omitempty"`
+
+	// Used is the total size of the Ready copies.
+	// +optional
+	Used *resource.Quantity `json:"used,omitempty"`
+
+	// MaxSize is the configured size limit of the copies on the node.
+	// +optional
+	MaxSize *resource.Quantity `json:"maxSize,omitempty"`
+
+	// Snapshots has one entry for each copy that the node tried to fill.
+	// +kubebuilder:validation:MaxItems=500
+	// +listType=map
+	// +listMapKey=contentUID
+	// +optional
+	Snapshots []NodeCacheSnapshotStatus `json:"snapshots,omitempty"`
+}
+
+// NodeCacheSnapshotStatus reports one copy on a node.
+// +kubebuilder:validation:XValidation:rule="!has(self.reason) || self.state == 'Failed'",message="reason is allowed only with state Failed"
+type NodeCacheSnapshotStatus struct {
+	// Namespace is the namespace of the PodSnapshot that the copy is listed under.
+	// +kubebuilder:validation:MaxLength=63
+	// +optional
+	Namespace string `json:"namespace,omitempty"`
+
+	// Name is the name of the PodSnapshot that the copy is listed under.
+	// +kubebuilder:validation:MaxLength=253
+	// +optional
+	Name string `json:"name,omitempty"`
+
+	// ContentUID is the UID of the PodSnapshotContent.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ContentUID string `json:"contentUID"`
+
+	// State is the state of the copy.
+	State NodeCacheCopyState `json:"state"`
+
+	// Reason says why the copy is Failed.
+	// +optional
+	Reason NodeCacheCopyReason `json:"reason,omitempty"`
+
+	// Message describes the last failure.
+	// +kubebuilder:validation:MaxLength=256
+	// +optional
+	Message string `json:"message,omitempty"`
+
+	// Attempts counts the failed fill attempts.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3
+	// +optional
+	Attempts int32 `json:"attempts,omitempty"`
+
+	// LastFailureTime is when the last attempt failed.
+	// +optional
+	LastFailureTime *metav1.Time `json:"lastFailureTime,omitempty"`
+
+	// Size is the size of the copy, recorded when its fill ends.
+	// +optional
+	Size *resource.Quantity `json:"size,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:scope=Cluster
+// +kubebuilder:printcolumn:name="Used",type="string",JSONPath=".status.used",description="Size in use"
+// +kubebuilder:printcolumn:name="Age",type="date",JSONPath=".metadata.creationTimestamp"
+
+// SnapshotNodeCache lists the local copies of snapshots that one node should
+// hold, and reports the ones it holds. It has the name of its Node.
+type SnapshotNodeCache struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	// +optional
+	Spec SnapshotNodeCacheSpec `json:"spec,omitempty"`
+	// +optional
+	Status SnapshotNodeCacheStatus `json:"status,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+
+// SnapshotNodeCacheList contains a list of SnapshotNodeCache.
+type SnapshotNodeCacheList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []SnapshotNodeCache `json:"items"`
+}
