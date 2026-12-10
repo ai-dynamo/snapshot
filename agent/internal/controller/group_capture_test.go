@@ -342,6 +342,71 @@ func TestGroupCheckpointThatCannotRecordItsStartFailsTheAttempt(t *testing.T) {
 	}
 }
 
+// TestMemberRequiresTheStoredStart checks that neither a rejected write nor a
+// mismatched response can authorize a checkpoint.
+func TestMemberRequiresTheStoredStart(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		reject   bool
+		storedID string
+	}{
+		{name: "strict rejection", reject: true},
+		{name: "missing ID"},
+		{name: "another ID", storedID: "containerd://another"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Set up a member whose API cannot confirm the selected source ID")
+			g := newCaptureGroup()
+			content, pod := g.contents[0], g.pods[0]
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			var dumped, strict bool
+			h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					current := obj.(*snapshotv1alpha1.PodSnapshotContent)
+					if sub == "status" && contentStarted(current) && !isContentTerminal(current) {
+						options := (&client.SubResourcePatchOptions{}).ApplyOptions(opts).AsPatchOptions()
+						strict = options.FieldValidation == metav1.FieldValidationStrict
+						if tc.reject {
+							return apierrors.NewBadRequest("unknown field status.startedContainerID")
+						}
+						if err := c.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
+							return err
+						}
+						current.Status.StartedContainerID = tc.storedID
+						return c.Status().Update(ctx, current)
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+			}))
+			h.setup().checkpointMember = func(ctx context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+				err := params.RecordStarted(ctx)
+				dumped = err == nil
+				return executor.CheckpointResult{}, err
+			}
+			h.step()
+
+			t.Log("Abort before the dump and settle the unchanged source")
+			h.capture(content.Name)
+			assert.True(t, strict)
+			assert.False(t, dumped)
+			assert.Empty(t, h.stops.list())
+			live := h.liveContent(content.Name)
+			h.observedContent(live, func(c *snapshotv1alpha1.PodSnapshotContent) bool { return c.ResourceVersion == live.ResourceVersion })
+			h.capture(content.Name)
+			live = h.liveContent(content.Name)
+			failed := condition(live, snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Empty(t, h.stops.list())
+			assert.NotContains(t, h.live(pod).Labels, snapshotv1alpha1.CaptureEligibleLabel)
+			if tc.reject {
+				assert.Contains(t, failed.Message, "unknown field status.startedContainerID")
+				assert.False(t, contentStarted(live))
+				assert.NotContains(t, live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+			}
+		})
+	}
+}
+
 // TestGroupCheckpointVerifiesAnUncertainStart uses a stale cache for the
 // next member pass after a lost write response or a failed live reread.
 func TestGroupCheckpointVerifiesAnUncertainStart(t *testing.T) {

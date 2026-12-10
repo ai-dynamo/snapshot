@@ -42,7 +42,7 @@ test-go:
 # also runs on a Mac.
 test-integration: $(SETUP_ENVTEST)
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" \
-	  go test -tags=integration ./internal/targetstatus/...
+	  go test -tags=integration ./internal/targetstatus/... ./internal/controller/...
 
 # Run the PageBroker CPU tests with the PageBroker image's build dependencies.
 test-pagebroker:

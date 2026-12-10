@@ -45,6 +45,7 @@ import (
 type memberCapture struct {
 	config              *types.AgentConfig
 	client              client.Client
+	startClient         client.Client
 	clientset           kubernetes.Interface
 	contentIndexer      cache.Indexer
 	checkpointGates     *sync.Map
@@ -68,6 +69,7 @@ type memberCapture struct {
 func (w *NodeController) newMemberCapture() *memberCapture {
 	return &memberCapture{
 		config: w.config, client: w.client, clientset: w.clientset, contentIndexer: w.contentIndexer,
+		startClient:     client.WithFieldValidation(w.client, client.FieldValidation(metav1.FieldValidationStrict)),
 		checkpointGates: &w.checkpointGates, hookExec: w.hookExec, hookHTTP: w.hookHTTP,
 		captureStatus: w.captureStatus, readiness: w.readiness, staging: w.staging, storage: &w.storage, podGroups: w.podGroups, now: w.nowFn,
 		runtime: w.runtime, checkpoint: w.checkpointMemberFn, captureQueue: w.captureQueue,
@@ -803,9 +805,22 @@ func (s *memberCaptureStart) record(ctx context.Context) error {
 	}
 
 	const message = "Every member of the pod group passed admission; checkpointing this member"
-	sent, err := recordStarted(ctx, s.worker.client, s.content, s.containerID, message)
+	sent, err := recordStarted(ctx, s.worker.startClient, s.content, s.containerID, message)
+	if apierrors.IsBadRequest(err) || apierrors.IsInvalid(err) {
+		// The API rejected the whole write. The existing aborted-start path
+		// settles the work order without stopping the source.
+		s.failed = true
+		return err
+	}
 	if sent {
-		s.worker.startedCaptures.Store(s.content.Name, startedCapture{uid: s.content.UID, containerID: s.containerID})
+		// A successful response is the stored object. If it differs, the
+		// callback still aborts before the executor changes the source.
+		recordedID := s.containerID
+		if err == nil && s.content.Status.StartedContainerID != s.containerID {
+			recordedID = s.content.Status.StartedContainerID
+			err = fmt.Errorf("the API stored source container ID %q, expected %q", recordedID, s.containerID)
+		}
+		s.worker.startedCaptures.Store(s.content.Name, startedCapture{uid: s.content.UID, containerID: recordedID})
 	}
 	s.failed = errors.Is(err, errReadCaptureState) || sent && err != nil
 	return err

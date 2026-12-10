@@ -309,12 +309,15 @@ source. For a pod group member, this happens after all members accept. If the
 write fails, the capture stops before CUDA or CRIU starts. A member reports
 `MemberFailed` to the group before the attempt deadline. If the deadline has
 passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
-If the agent loses the start write's response, it reads the work order again
-before it acts on the source. A recorded start goes through interruption recovery.
+If the agent loses the response to the start write, it fails the work order and
+leaves the source running. If the agent restarts before it records the failure,
+the new agent can find `Started` and stop the exact container recorded there.
 
 **Likely causes:**
 
 - The API server was unreachable or refused the status write
+- The `PodSnapshotContent` CRD is older than the agent and rejects `status.startedContainerID`.
+  [Apply the chart's CRDs](../operate/upgrade.md#manage-the-crds-yourself).
 - The `PodSnapshotContent` was deleted or already failed
 
 ```bash
