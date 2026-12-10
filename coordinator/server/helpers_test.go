@@ -1,0 +1,320 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"fmt"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testcert"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testclock"
+	"github.com/ai-dynamo/snapshot/coordinator/internal/testlog"
+	"github.com/ai-dynamo/snapshot/coordinator/session"
+	natsserver "github.com/nats-io/nats-server/v2/server"
+	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nats.go/jetstream"
+	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
+	"k8s.io/apimachinery/pkg/types"
+)
+
+// agentToken is the token the test Authorizer admits.
+const agentToken = "agent-token"
+
+// harness is a coordinator under test, with a fake clock, an Authorizer the
+// test controls, and the log of what it does.
+type harness struct {
+	t     *testing.T
+	srv   *Server
+	clock *testclock.Clock
+	auth  *testAuthorizer
+	logs  *testlog.Recorder
+	ca    *x509.CertPool
+	cfg   Config
+}
+
+// newHarness starts a coordinator, marks it ready, and checks that the test
+// leaves no goroutine behind.
+func newHarness(t *testing.T, modify ...func(*Config)) *harness {
+	t.Helper()
+	ignore := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, ignore) })
+	h := startHarness(t, modify...)
+	h.srv.MarkReady()
+	return h
+}
+
+// startHarness starts a coordinator that is not ready yet.
+func startHarness(t *testing.T, modify ...func(*Config)) *harness {
+	t.Helper()
+	ca, cert := testcert.New(t)
+	h := &harness{
+		t:     t,
+		clock: testclock.New(time.Date(2026, 10, 30, 12, 0, 0, 0, time.UTC)),
+		auth:  &testAuthorizer{},
+		logs:  &testlog.Recorder{},
+		ca:    ca,
+	}
+	t.Cleanup(func() { h.logs.DumpIfFailed(t, "coordinator") })
+	h.cfg = Config{
+		Host:       "127.0.0.1",
+		Port:       natsserver.RANDOM_PORT,
+		TLS:        &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12},
+		Authorizer: h.auth,
+		Clock:      h.clock,
+		Log:        h.logs.Logger(2),
+	}
+	for _, m := range modify {
+		m(&h.cfg)
+	}
+	srv, err := New(h.cfg)
+	require.NoError(t, err)
+	h.srv = srv
+	t.Cleanup(func() { require.NoError(t, srv.Shutdown(context.Background())) })
+	return h
+}
+
+// sub returns the harness for a subtest, which reports to t.
+func (h *harness) sub(t *testing.T) *harness {
+	c := *h
+	c.t = t
+	return &c
+}
+
+// spec returns the spec of a new attempt with n members, named member-0 to
+// member-<n-1>, whose deadline is an hour away.
+func (h *harness) spec(n int) Spec {
+	spec := Spec{UID: types.UID(fmt.Sprintf("uid-%d", time.Now().UnixNano())), Deadline: h.clock.Now().Add(time.Hour)}
+	for i := range n {
+		spec.Members = append(spec.Members, session.Member{ID: fmt.Sprintf("member-%d", i), Rank: i})
+	}
+	return spec
+}
+
+// requireNoBuckets checks that none of the attempt's buckets remains.
+func (h *harness) requireNoBuckets(ctx context.Context, spec Spec) {
+	h.t.Helper()
+	for _, bucket := range session.Buckets(string(spec.UID)) {
+		_, err := h.srv.js.KeyValue(ctx, bucket)
+		require.ErrorIs(h.t, err, jetstream.ErrBucketNotFound, bucket)
+	}
+}
+
+// ensure ensures a new attempt with n members.
+func (h *harness) ensure(n int) Spec {
+	h.t.Helper()
+	spec := h.spec(n)
+	require.NoError(h.t, h.srv.Ensure(testclock.Within(h.t), spec))
+	return spec
+}
+
+// dial opens a plain NATS connection as member of spec, the way package session
+// defines it: under the member's user name, with token and its epoch on
+// reconnect, and with the member's own inbox. It never
+// reconnects, so a test reconnects a member by dialing again.
+func (h *harness) dial(spec Spec, member, token string, joined bool, opts ...nats.Option) (*nats.Conn, error) {
+	password := ""
+	if joined {
+		epoch := uint64(1)
+		if a := h.srv.lookup(spec.UID); a != nil {
+			epoch = a.epoch
+		}
+		password = strconv.FormatUint(epoch, 10)
+	}
+	uid := string(spec.UID)
+	return nats.Connect("tls://"+h.srv.Addr().String(), append([]nats.Option{
+		nats.Secure(&tls.Config{RootCAs: h.ca, ServerName: "localhost", MinVersion: tls.VersionTLS12}),
+		nats.TLSHandshakeFirst(),
+		nats.UserInfo(session.UserName(uid, member), password),
+		nats.Token(token),
+		nats.CustomInboxPrefix(session.InboxPrefix(uid, member)),
+		nats.NoReconnect(),
+	}, opts...)...)
+}
+
+// wireMember uses the raw JetStream API to exercise server wire permissions
+// and limits. The sessiontest package exercises the production client.
+type wireMember struct {
+	id                         string
+	nc                         *nats.Conn
+	control, snapshot, library jetstream.KeyValue
+}
+
+func (h *harness) wireMember(spec Spec, i int) wireMember {
+	h.t.Helper()
+	nc, _ := h.raw(spec, i)
+	js, err := jetstream.New(nc)
+	require.NoError(h.t, err)
+	ctx := testclock.Within(h.t)
+	uid := string(spec.UID)
+	control, err := js.KeyValue(ctx, session.ControlBucket(uid))
+	require.NoError(h.t, err)
+	snapshot, err := js.KeyValue(ctx, session.SnapshotBucket(uid))
+	require.NoError(h.t, err)
+	library, err := js.KeyValue(ctx, session.LibraryBucket(uid))
+	require.NoError(h.t, err)
+	return wireMember{id: spec.Members[i].ID, nc: nc, control: control, snapshot: snapshot, library: library}
+}
+
+func (m wireMember) bucket(ns session.Namespace) jetstream.KeyValue {
+	if ns == session.NamespaceLibrary {
+		return m.library
+	}
+	return m.snapshot
+}
+
+func (m wireMember) insert(ctx context.Context, ns session.Namespace, key string, value []byte) error {
+	_, err := m.bucket(ns).Create(ctx, string(ns)+"."+key, value)
+	return err
+}
+
+func (m wireMember) arrive(ctx context.Context, barrier string) error {
+	_, err := m.control.Put(ctx, session.BarrierKey(barrier, m.id), nil)
+	return err
+}
+
+// raw opens a member's connection that reports every error the server sends
+// it, such as a permission violation, and closes it when the test ends.
+func (h *harness) raw(spec Spec, member int) (*nats.Conn, <-chan error) {
+	h.t.Helper()
+	violations := make(chan error, 64)
+	nc, err := h.dial(spec, spec.Members[member].ID, agentToken, false,
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			select {
+			case violations <- err:
+			default:
+			}
+		}))
+	require.NoError(h.t, err)
+	h.t.Cleanup(nc.Close)
+	return nc, violations
+}
+
+// kick closes every connection of a member from the server's side, as a broken
+// network would.
+func (h *harness) kick(spec Spec, member int) {
+	h.t.Helper()
+	connz, err := h.srv.ns.Connz(&natsserver.ConnzOptions{
+		User: session.UserName(string(spec.UID), spec.Members[member].ID),
+	})
+	require.NoError(h.t, err)
+	require.NotEmpty(h.t, connz.Conns, "the member has no connection to kick")
+	for _, c := range connz.Conns {
+		require.NoError(h.t, h.srv.ns.DisconnectClientByID(c.Cid))
+	}
+}
+
+// ended returns the ended key of an attempt, and false if it is absent.
+func (h *harness) ended(spec Spec) (string, bool) {
+	h.t.Helper()
+	a := h.srv.lookup(spec.UID)
+	require.NotNil(h.t, a)
+	entry, err := a.control.Get(testclock.Within(h.t), session.KeyEnded)
+	if err != nil {
+		return "", false
+	}
+	return string(entry.Value()), true
+}
+
+// watchUntil watches key of kv, which may hold wildcards, the way a client's
+// waits do, until done reports true of the keys seen so far, each true while
+// present. It fails the test if that takes too long.
+func watchUntil(t *testing.T, kv jetstream.KeyValue, key string, done func(present map[string]bool) bool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	w, err := kv.Watch(ctx, key)
+	if err != nil {
+		cancel()
+		require.NoError(t, err)
+	}
+	defer func() {
+		cancel()
+		for range w.Updates() {
+		}
+	}()
+	present := make(map[string]bool)
+	for {
+		select {
+		case e, ok := <-w.Updates():
+			require.True(t, ok, "the watch of %s stopped", key)
+			if e != nil {
+				present[e.Key()] = e.Operation() == jetstream.KeyValuePut
+			}
+			if done(present) {
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("the watch of %s did not see what it waited for", key)
+		}
+	}
+}
+
+// testAuthorizer admits agentToken, and returns err for any other, or for
+// every token while err is set. Like an Authorizer that checks a member's
+// placement, it refuses an attempt's member with session.ErrNotFound while
+// the attempt is unplaced, unless the coordinator does not hold the attempt.
+type testAuthorizer struct {
+	mu       sync.Mutex
+	err      error
+	unplaced bool
+	calls    atomic.Int64
+	// held is what the last call was told of whether the coordinator holds the
+	// attempt.
+	held atomic.Bool
+}
+
+func (a *testAuthorizer) AuthorizeMember(_ context.Context, _ types.UID, _, token string) error {
+	return a.authorize(token, true)
+}
+
+func (a *testAuthorizer) AuthorizeLostSessionReconnect(_ context.Context, token string) error {
+	return a.authorize(token, false)
+}
+
+func (a *testAuthorizer) authorize(token string, held bool) error {
+	a.calls.Add(1)
+	a.held.Store(held)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	switch {
+	case a.err != nil:
+		return a.err
+	case token != agentToken:
+		return ErrUnauthenticated
+	case held && a.unplaced:
+		return session.ErrNotFound
+	}
+	return nil
+}
+
+// unplace makes the Authorizer refuse the members of every attempt the
+// coordinator holds with session.ErrNotFound, as one that checks their
+// placement does once their group resource is gone, or admit them again.
+func (a *testAuthorizer) unplace(unplaced bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.unplaced = unplaced
+}
+
+// fail makes the Authorizer return err for every token, or admit agentToken
+// again when err is nil.
+func (a *testAuthorizer) fail(err error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.err = err
+}
+
+// events returns what the coordinator logged of the life of spec's session.
+func (h *harness) events(spec Spec) []string { return testlog.SessionEvents(h.logs.All(), spec.UID) }
+
+func (h *harness) Locate(context.Context) (string, error) {
+	return h.srv.Addr().String(), nil
+}
