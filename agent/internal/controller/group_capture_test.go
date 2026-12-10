@@ -102,6 +102,7 @@ func newCaptureGroup() *captureGroup {
 		content.Spec.PodSnapshotRef = snapshotv1alpha1.PodSnapshotReference{Namespace: "inference", Name: snap.Name, UID: snap.UID}
 		content.Spec.Source.PodRef = snapshotv1alpha1.PodReference{Name: podName, UID: podUID, Containers: []string{"main"}}
 		content.Spec.PodGroup = snap.Spec.PodGroup.DeepCopy()
+		snap.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
 		g.contents = append(g.contents, content)
 		pod := makeSourcePod()
 		pod.Name, pod.UID = podName, podUID
@@ -2009,4 +2010,60 @@ func (a *captureDuringLabelPatch) patch(ctx context.Context, c client.WithWatch,
 		require.Eventually(a.h.t, func() bool { return a.h.captureEnqueues.count(a.next.Name) == 1 }, 5*time.Second, time.Millisecond)
 	}
 	return c.Patch(ctx, obj, patch, opts...)
+}
+
+// TestGroupCaptureWaitsForBinding covers the pre-admission binding fence.
+func TestGroupCaptureWaitsForBinding(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		bound  *string
+		expire bool
+	}{
+		{name: "unset, then bound"},
+		{name: "bound to another content", bound: ptr.To("other")},
+		{name: "unset at deadline", expire: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Observe a pinned member whose child does not name its content")
+			g := newCaptureGroup()
+			child, content, pod := g.snaps[0], g.contents[0], g.pods[0]
+			child.Status.BoundPodSnapshotContentName = tc.bound
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			fc := &fakeCheckpointer{}
+			h.setup().checkpointMember = fc.fnMember
+			h.captureSchedules = make(chan captureSchedule, 2)
+			if tc.expire {
+				h.at(g.group.CreationTimestamp.Add(time.Duration(g.group.Spec.DeadlineSeconds) * time.Second))
+			}
+			h.step()
+			h.capture(content.Name)
+
+			t.Log("Check that the member left the source alone before admission")
+			live := h.liveContent(content.Name)
+			assert.Zero(t, h.joins.Load())
+			assert.False(t, fc.wasCalled())
+			assert.Nil(t, condition(live, snapshotv1alpha1.PodSnapshotConditionStarted))
+			assert.NotContains(t, h.live(pod).Labels, snapshotv1alpha1.CaptureEligibleLabel)
+			assert.Empty(t, h.stops.list())
+			if tc.expire {
+				failed := condition(live, snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, session.ReasonDeadlineExceeded, failed.Reason)
+				assert.Empty(t, h.captureSchedules)
+				return
+			}
+
+			require.Len(t, h.captureSchedules, 1)
+			assert.Equal(t, captureSchedule{name: content.Name, delay: captureMemberRetryInterval}, <-h.captureSchedules)
+			assert.Nil(t, condition(live, snapshotv1alpha1.PodSnapshotConditionFailed))
+
+			t.Log("Bind the child to the work order and observe the next pass")
+			require.NoError(t, h.snapshots.Get(t.Context(), client.ObjectKeyFromObject(child), child))
+			child.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
+			require.NoError(t, h.snapshots.Update(t.Context(), child))
+			h.capture(content.Name)
+			assert.EqualValues(t, 1, h.joins.Load())
+			assert.True(t, fc.wasCalled())
+		})
+	}
 }

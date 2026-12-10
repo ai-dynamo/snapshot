@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
+	"k8s.io/utils/ptr"
 
 	"context"
 	"errors"
@@ -80,8 +81,8 @@ type captureMember struct {
 	attempt ktypes.UID
 	// id is the member's ID.
 	id string
-	// pinned means the group's status names this content's PodSnapshot.
-	pinned bool
+	// pinnedAndBound means the group pins the child snapshot and the child is bound to this content.
+	pinnedAndBound bool
 	// deadline is the PodGroupSnapshot's creation plus spec.deadlineSeconds.
 	deadline time.Time
 }
@@ -100,8 +101,8 @@ func invalidMember(format string, args ...any) error {
 const captureMemberRetryInterval = time.Second
 
 // captureMemberOf resolves content's immutable membership and reports absence for
-// standalone content. An unpinned member waits for its status pin, bounded by
-// the member's deadline.
+// standalone content. A member waits for its status pin and child binding,
+// bounded by the member's deadline.
 func (w *memberCapture) captureMemberOf(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (*captureMember, bool, error) {
 	ref := content.Spec.PodGroup
 	if ref == nil {
@@ -186,7 +187,8 @@ func (w *memberCapture) captureMemberOf(ctx context.Context, content *snapshotv1
 	) {
 		return nil, false, invalidMember("member %q of PodGroupSnapshot %s does not match the recorded source Pod", ref.MemberID, key)
 	}
-	member.pinned = true
+	// The operator can still reject and delete content before binding the child.
+	member.pinnedAndBound = ptr.Deref(child.Status.BoundPodSnapshotContentName, "") == content.Name
 	return member, true, nil
 }
 
@@ -936,7 +938,7 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 		return fmt.Errorf("content %s is not a group member", name)
 	}
 
-	if !member.pinned {
+	if !member.pinnedAndBound {
 		now := w.now()
 		if !now.Before(member.deadline) {
 			return w.captureStatus.setSnapshotContentFailed(ctx, content, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
