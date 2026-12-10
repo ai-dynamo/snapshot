@@ -60,6 +60,7 @@ type fakeRuntime struct {
 	resolvedContainerIDs []string
 	resolveContainerPID  int
 	resolveContainerPIDs map[string]int
+	resolveContainerFn   func(context.Context, string) (int, *specs.Spec, error)
 	terminateContainerFn func(context.Context, string) error
 	containerStateFn     func(context.Context, string) (runtimeapi.ContainerState, error)
 	// podUID is the Pod's UID on the node, as the runtime reports it.
@@ -69,7 +70,10 @@ type fakeRuntime struct {
 
 var _ snapshotruntime.Runtime = (*fakeRuntime)(nil)
 
-func (r *fakeRuntime) ResolveContainer(_ context.Context, id string) (int, *specs.Spec, error) {
+func (r *fakeRuntime) ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error) {
+	if r.resolveContainerFn != nil {
+		return r.resolveContainerFn(ctx, id)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.resolvedContainerIDs = append(r.resolvedContainerIDs, id)

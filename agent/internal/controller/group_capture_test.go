@@ -19,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/opencontainers/runtime-spec/specs-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -2130,6 +2131,41 @@ func TestGroupCaptureWaitsForBinding(t *testing.T) {
 			h.capture(content.Name)
 			assert.EqualValues(t, 1, h.joins.Load())
 			assert.True(t, fc.wasCalled())
+		})
+	}
+}
+
+// TestGroupCaptureContainerLookupDeadline checks that an expired lookup never
+// joins the group or reports the lookup result as the checkpoint outcome.
+func TestGroupCaptureContainerLookupDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		lookupErr error
+	}{
+		{name: "lookup failed", lookupErr: errors.New("runtime unavailable")},
+		{name: "lookup succeeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Let the lookup cross the member deadline")
+			g := newCaptureGroup()
+			content := g.contents[0]
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			deadline := g.group.CreationTimestamp.Time.Truncate(time.Second).Add(time.Duration(g.group.Spec.DeadlineSeconds) * time.Second)
+			var observed time.Time
+			h.runtime.resolveContainerFn = func(ctx context.Context, _ string) (int, *specs.Spec, error) {
+				observed, _ = ctx.Deadline()
+				h.at(deadline)
+				return 1, &specs.Spec{}, tc.lookupErr
+			}
+			h.step()
+			h.capture(content.Name)
+
+			t.Log("Verify the member reported expiry without joining")
+			assert.True(t, deadline.Equal(observed), "expected %v, got %v", deadline, observed)
+			failed := condition(h.liveContent(content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+			require.NotNil(t, failed)
+			assert.Equal(t, session.ReasonDeadlineExceeded, failed.Reason)
+			assert.Zero(t, h.joins.Load())
 		})
 	}
 }

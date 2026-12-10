@@ -1095,16 +1095,21 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	w.checkpointGates.Delete(name)
 	logger.Info("Source container is ready for checkpoint", "pod", pod.Name, "container", containerName)
 
-	container, err := resolveCaptureContainer(ctx, w.runtime, pod, containerName)
+	// Both lookups precede Join and leave the source as found on expiry.
+	lookupCtx, cancelLookups := context.WithDeadline(ctx, member.deadline)
+	defer cancelLookups()
+	container, err := resolveCaptureContainer(lookupCtx, w.runtime, pod, containerName)
+	if expired, reportErr := w.failExpiredBeforeJoin(ctx, content, pod, member.deadline); expired {
+		return reportErr
+	}
 	if err != nil {
 		return w.failBeforeJoin(ctx, content, pod, "ContainerNotResolved", err)
 	}
-	// A member waits for its store before joining and leaves the source alone.
-	storeCtx, cancelStore := context.WithDeadline(ctx, member.deadline)
-	store, err := w.storage.forCapture(storeCtx, content)
-	cancelStore()
-	if !w.now().Before(member.deadline) {
-		return w.failBeforeJoin(ctx, content, pod, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
+
+	store, err := w.storage.forCapture(lookupCtx, content)
+	cancelLookups()
+	if expired, reportErr := w.failExpiredBeforeJoin(ctx, content, pod, member.deadline); expired {
+		return reportErr
 	}
 	if err != nil {
 		return fmt.Errorf("resolve the member's capture store: %w", err)
@@ -1112,6 +1117,15 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	return w.runGroupCheckpoint(ctx, content, member, memberCaptureTarget{
 		store: store, pod: pod, artifact: artifact, container: container, cuInterposeRequested: cuInterposeRequested,
 	})
+}
+
+// failExpiredBeforeJoin records the deadline with the worker context, even
+// when a lookup returns at the deadline before its timer fires.
+func (w *memberCapture) failExpiredBeforeJoin(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod, deadline time.Time) (bool, error) {
+	if w.now().Before(deadline) {
+		return false, nil
+	}
+	return true, w.failBeforeJoin(ctx, content, pod, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
 }
 
 // waitForSource lets the predecessor's wakeup unblock work before expiry.
