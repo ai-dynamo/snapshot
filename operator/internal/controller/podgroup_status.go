@@ -101,45 +101,6 @@ type podGroupMemberView struct {
 	reason, message string
 }
 
-// isIrreversiblePodGroupChange reports whether recording a derived status over
-// the persisted one would make a decision that can never be undone, so that
-// the controller observes again through the API server before it records
-// anything:
-//
-//   - a member's phase becomes final;
-//   - the group's Failed or Ready condition turns True;
-//   - or, for a group being deleted, the reconcile would release the
-//     finalizer, which releases says.
-//
-// It does not tell an outcome the operator imposes from one a member
-// reported: confirming a reported one costs a few reads and is harmless.
-// Members are matched by ID, so a member the persisted status lacks counts as
-// unfinished.
-func isIrreversiblePodGroupChange(
-	persistedMembers, derivedMembers []podGroupMemberView,
-	persistedConditions, derivedConditions []metav1.Condition,
-	releases bool,
-) bool {
-	if releases {
-		return true
-	}
-	for _, condType := range []string{snapshotv1alpha1.PodGroupConditionFailed, snapshotv1alpha1.PodGroupConditionReady} {
-		if !meta.IsStatusConditionTrue(persistedConditions, condType) && meta.IsStatusConditionTrue(derivedConditions, condType) {
-			return true
-		}
-	}
-	final := make(map[string]bool, len(persistedMembers))
-	for _, m := range persistedMembers {
-		final[m.id] = m.done || m.failed
-	}
-	for _, m := range derivedMembers {
-		if (m.done || m.failed) && !final[m.id] {
-			return true
-		}
-	}
-	return false
-}
-
 // podGroupAttempt is what the shared rules read of one group in one reconcile.
 // newPodGroupAttempt takes the members' views once, before the operator's own
 // causes fail the unfinished members, so every rule reads what the members
@@ -400,6 +361,7 @@ func (a *podGroupAttempt) deadlineMessage(conditions []metav1.Condition) string 
 func isPodGroupAdmissionWaitReason(reason string) bool {
 	switch reason {
 	case snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup,
+		snapshotv1alpha1.ReasonPodSnapshotNameConflict,
 		snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled,
 		snapshotv1alpha1.PodGroupReasonAgentNotReady:
 		return true
@@ -439,6 +401,12 @@ func podGroupTransitions(previous, next []metav1.Condition) []podGroupEvent {
 			events = append(events, podGroupEvent{t.eventType, cond.Reason, cond.Message})
 		case was && cond.Status != metav1.ConditionTrue && t.condType == snapshotv1alpha1.PodGroupConditionReady:
 			events = append(events, podGroupEvent{corev1.EventTypeWarning, cond.Reason, cond.Message})
+		case t.condType == snapshotv1alpha1.PodGroupConditionAdmitted && cond.Status == metav1.ConditionFalse &&
+			cond.Reason == snapshotv1alpha1.ReasonPodSnapshotNameConflict:
+			before := meta.FindStatusCondition(previous, t.condType)
+			if before == nil || before.Reason != cond.Reason {
+				events = append(events, podGroupEvent{corev1.EventTypeWarning, cond.Reason, cond.Message})
+			}
 		}
 	}
 	return events
