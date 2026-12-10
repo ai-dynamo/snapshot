@@ -36,7 +36,8 @@ application does not start from scratch. The proxy waits for the restore, then
 follows the restored process. The container ends when the restored process does.
 
 The restored pod also becomes Ready differently from the source pod. The source pod
-is Ready when the workload writes the `ready-for-snapshot` file. The restored pod is
+is Ready when the workload writes the `ready-for-snapshot` file, or, for SGLang and
+Triton, when the health endpoint of the server answers. The restored pod is
 Ready when the framework writes its post-restore file, such as `vllm-restore-ready`
 for vLLM. Each framework page lists its own under After the Restore:
 [vLLM](supported-frameworks/vllm.md#after-the-restore),
