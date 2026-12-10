@@ -163,6 +163,9 @@ type CheckpointRequest struct {
 	// CuInterposeRequested is the workload's explicit opt-in. Capture then fails unless
 	// every CUDA process loaded the shim. Without it, a loaded shim is still captured.
 	CuInterposeRequested bool
+	// PostRestoreFile is the path of the snapshot's file-form postRestore action,
+	// or empty. It is left out of the rootfs diff.
+	PostRestoreFile string
 
 	// Group, for a member of a pod group, runs the capture as the member's part
 	// in the group's capture. Nil for a Pod captured on its own. The caller joins
@@ -613,6 +616,12 @@ func configureCheckpoint(
 	// GNU tar already skips sockets. The pattern keeps coordinator endpoints out of
 	// the rootfs diff regardless.
 	overlay.Exclusions = append(slices.Clone(overlay.Exclusions), cuda.CuInterposeSocketPattern)
+	// A restored source holds its restore sentinels and its postRestore file.
+	// A restore of this checkpoint would take either as its own.
+	overlay.Exclusions = append(overlay.Exclusions, podcontract.RestoreSentinelDirPath)
+	if req.PostRestoreFile != "" {
+		overlay.Exclusions = append(overlay.Exclusions, req.PostRestoreFile)
+	}
 
 	m := types.NewCheckpointManifest(
 		req.ContentUID,

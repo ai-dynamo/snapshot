@@ -48,6 +48,9 @@ type CheckpointParams struct {
 	StartedAt time.Time
 	// CuInterposeRequested is the source Pod's explicit opt-in, already preflighted.
 	CuInterposeRequested bool
+	// PostRestoreFile is the path of the snapshot's file-form postRestore
+	// action, or empty.
+	PostRestoreFile string
 	// DumpRetriesRemaining is what is left of the capture's retry budget; a repeat of
 	// the dump spends it like any other retry.
 	DumpRetriesRemaining int
@@ -553,6 +556,10 @@ func (w *NodeController) attemptCheckpoint(
 	if content.Spec.Storage != nil {
 		storeID = content.Spec.Storage.StoreID
 	}
+	postRestoreFile := ""
+	if action := postRestoreAction(content, containerName); action != nil && action.File != nil {
+		postRestoreFile = action.File.Path
+	}
 	params := CheckpointParams{
 		Pod:                  pod,
 		ContainerName:        containerName,
@@ -562,6 +569,7 @@ func (w *NodeController) attemptCheckpoint(
 		HostPath:             artifactPath,
 		StartedAt:            time.Now(),
 		CuInterposeRequested: cuInterposeRequested,
+		PostRestoreFile:      postRestoreFile,
 		StoreID:              storeID,
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
@@ -890,6 +898,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		Pod:                  podEnvironment(params.Pod, params.ContainerName),
 		Clientset:            w.clientset,
 		CuInterposeRequested: params.CuInterposeRequested,
+		PostRestoreFile:      params.PostRestoreFile,
 		StoreID:              params.StoreID,
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,

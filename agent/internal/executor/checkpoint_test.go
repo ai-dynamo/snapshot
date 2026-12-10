@@ -387,12 +387,31 @@ func TestCapturePreparesOnlyCoordinatorParticipants(t *testing.T) {
 	}
 }
 
-func TestConfigureCheckpointRecordsCuInterposeSocketExclusion(t *testing.T) {
-	cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
-	_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
-		CheckpointRequest{ContentUID: "content", ContainerName: "main"}, cfg, t.TempDir(), false)
-	require.NoError(t, err)
-	require.Equal(t, []string{"/var/cache", cuda.CuInterposeSocketPattern}, data.Overlay.Exclusions.Exclusions)
+func TestConfigureCheckpointRecordsRootfsExclusions(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		postRestoreFile string
+		want            []string
+	}{
+		{
+			name: "no postRestore file",
+			want: []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.RestoreSentinelDirPath},
+		},
+		{
+			name:            "postRestore file",
+			postRestoreFile: "/run/app/resume",
+			want:            []string{"/var/cache", cuda.CuInterposeSocketPattern, podcontract.RestoreSentinelDirPath, "/run/app/resume"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &types.AgentConfig{Overlay: types.OverlaySettings{Exclusions: []string{"/var/cache"}}}
+			_, data, err := configureCheckpoint(logr.Discard(), &types.CheckpointContainerSnapshot{PID: 42, RootFS: "/", NetNSInode: 7},
+				CheckpointRequest{ContentUID: "content", ContainerName: "main", PostRestoreFile: tc.postRestoreFile}, cfg, t.TempDir(), false)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, data.Overlay.Exclusions.Exclusions)
+			require.Equal(t, []string{"/var/cache"}, cfg.Overlay.Exclusions, "the agent's configured exclusions changed")
+		})
+	}
 }
 
 func TestCheckCuInterposeMountReadOnly(t *testing.T) {
