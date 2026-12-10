@@ -86,8 +86,9 @@ const (
 	// coordinator holding it goes away.
 	ReasonCoordinatorLost = "CoordinatorLost"
 
-	// ReasonCancelled is the reason the coordinator fails a session still open
-	// when it removes it, which means the group resource was deleted.
+	// ReasonCancelled is recorded when the coordinator, before the deadline,
+	// removes a still-open session or fails a deleting group's session while
+	// its BarrierAdmitted barrier is incomplete.
 	ReasonCancelled = "Cancelled"
 
 	// ReasonRefused is the reason a session fails with before it commits,

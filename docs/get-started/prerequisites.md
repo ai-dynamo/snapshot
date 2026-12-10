@@ -18,6 +18,7 @@ Every Snapshot installation needs these.
 | Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
 | CPU architecture | x86_64 or arm64 | |
+| cgroup | v2 on restore destination nodes | When the agent detects a v1-only destination, it rejects restore before restoring CPU or GPU state. |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
 | NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
 | NVIDIA kernel-mode driver | 580 or newer | A restore on a node with an older driver is refused with the `driver-minimum` check |
@@ -36,6 +37,25 @@ only the baseline.
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
 | Multicast placement check for grouped FABRIC restore | Node `nvidia-smi` 615 or newer | [Grouped FABRIC Restore](../overview/limitations.md#grouped-fabric-restore) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
+| Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
+
+### Cleanup Markers in a Snapshot Store
+
+The operator writes the files `.origin` and `.retained` in the directory of a
+snapshot. PageBroker also writes `.origin`, before the first file of a
+checkpoint. Each creates a file only when the file is absent. The store must
+support this:
+
+- **S3:** The service must support a conditional write, `If-None-Match: *` on
+  `PutObject`. When the service answers `NotImplemented`, a deleted
+  `PodSnapshotContent` keeps its finalizer. The content shows the Warning event
+  `ArtifactCleanupBlocked`.
+- **PVC:** The file system must support hard links, or the Linux call
+  `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
+  shows the same event.
+
+On an S3 service without this support, a checkpoint in which PageBroker writes
+`.origin` fails.
 
 ### GPU CustomStorage
 
@@ -72,3 +92,17 @@ On a node without NRI, or with an older runtime, the agent restores without the
 proxy. Restore pods then need an inert command, and the container does not
 follow the restored workload. See
 [Nodes Without the Restore Proxy](../reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+
+### Pod Groups
+
+Pod groups are alpha and off by default. See
+[Pod Groups](../reference/helm-values.md#pod-groups). They require:
+
+- An API server whose `--service-account-issuer` is an `https` URL. Only then
+  does the API server serve its ServiceAccount issuer discovery endpoints,
+  which the coordinator reads to verify tokens. Otherwise the coordinator exits
+  at startup, and its log says why.
+- Every agent node reaching the coordinator Pods on TCP `coordinator.port`,
+  `4224` by default. An agent connects to the coordinator Pod on its group's
+  rank-0 node. If a NetworkPolicy selects coordinator Pods, allow ingress from
+  the host-network agents. The health probes check local Pod readiness.

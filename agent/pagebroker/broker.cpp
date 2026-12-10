@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include <system_error>
 #include <utility>
 
@@ -53,13 +54,25 @@ Fail(const Request& request, Failure::Code code, const std::string& message)
   return response;
 }
 
+// Builds the descriptor of a reply, without the S3 store and its credentials.
+PublishedArtifact
+ReplyDescriptor(const PublishedArtifact& artifact)
+{
+  PublishedArtifact descriptor;
+  descriptor.set_store_id(artifact.store_id());
+  descriptor.set_artifact_handle(artifact.artifact_handle());
+  if (artifact.storage().has_filesystem())
+    *descriptor.mutable_storage()->mutable_filesystem() = artifact.storage().filesystem();
+  return descriptor;
+}
+
 Response
 CommitSucceeded(const Request& request, const CheckpointPublication* publication = nullptr)
 {
   auto response = Reply(request);
   auto* complete = response.mutable_commit_complete();
   if (publication && publication->published)
-    *complete->mutable_published_artifact() = publication->artifact;
+    *complete->mutable_published_artifact() = ReplyDescriptor(publication->artifact);
   return response;
 }
 
@@ -71,12 +84,29 @@ AbortSucceeded(const Request& request)
   return response;
 }
 
+// A request that names its storage directly, with no artifact, is served only
+// from a filesystem. An S3 store is reached through an artifact.
 const StorageBackend&
-ValidateStagedRestore(const StagedRestoreRequest& request)
+RequireFilesystemStorage(const StorageBackend& storage, const char* missing, const char* unsupported)
 {
-  if (!request.has_source() || request.source().kind_case() == StorageBackend::KIND_NOT_SET)
-    throw std::invalid_argument("restore source is required");
-  return request.source();
+  if (storage.kind_case() == StorageBackend::KIND_NOT_SET)
+    throw std::invalid_argument(missing);
+  if (!storage.has_filesystem())
+    throw std::invalid_argument(unsupported);
+  return storage;
+}
+
+const StorageBackend&
+RequireFilesystemSource(const StorageBackend& source)
+{
+  return RequireFilesystemStorage(source, "restore source is required", "restore source must be filesystem storage");
+}
+
+const StorageBackend&
+RequireFilesystemDestination(const StorageBackend& destination)
+{
+  return RequireFilesystemStorage(
+      destination, "checkpoint destination is required", "checkpoint destination must be filesystem storage");
 }
 
 void
@@ -84,14 +114,6 @@ ValidateArtifactMetadata(const GetArtifactMetadataRequest& request)
 {
   if (request.selector_case() == GetArtifactMetadataRequest::SELECTOR_NOT_SET)
     throw std::invalid_argument("metadata subject is required");
-}
-
-const StorageBackend&
-ValidateStagedCheckpoint(const PrepareStagedCheckpointRequest& request)
-{
-  if (!request.has_destination() || request.destination().kind_case() == StorageBackend::KIND_NOT_SET)
-    throw std::invalid_argument("checkpoint destination is required");
-  return request.destination();
 }
 
 bool
@@ -272,18 +294,26 @@ class GpuCompletion {
 
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
-    Path node_cache_root)
-    : lifetime_(config ? config->transaction_lifetime : lifetime), staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
+    Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
+    : staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
 {
-  if (config) {
+  // A configuration with no store ID holds only the limits of the stores that requests name.
+  startup_store_ = config && !config->store_id.empty();
+  lifetime_ = startup_store_ ? config->transaction_lifetime : lifetime;
+  if (startup_store_) {
     resources_ = std::make_shared<TransactionResources>(config->staging_bytes, config->active_transactions);
     io_engines_.push_back(std::make_unique<ModelStreamerTransferEngine>(std::move(*config), std::move(model_streamer)));
-    // An object store has no filesystem root, but a restore may still read a
-    // checkpoint copy from the node cache, which only the POSIX engine opens.
-    if (!node_cache_root.empty())
-      io_engines_.push_back(std::make_unique<PosixCopyEngine>(Path{}, std::move(node_cache_root)));
+    // An object store has no filesystem root of its own. The POSIX engine
+    // serves the filesystem stores below filesystem_store_root and the
+    // checkpoint copies in the node cache.
+    if (!filesystem_store_root.empty() || !node_cache_root.empty())
+      io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(filesystem_store_root), std::move(node_cache_root)));
   } else {
     io_engines_.push_back(std::make_unique<PosixCopyEngine>(std::move(storage_root), std::move(node_cache_root)));
+    // Requests that name their S3 storage share one admission limit. A limit of zero refuses them.
+    const S3Config limits = config.value_or(S3Config{});
+    request_store_resources_ = std::make_shared<TransactionResources>(limits.staging_bytes, request_store_transactions);
+    io_engines_.push_back(std::make_unique<ModelStreamerTransferEngine>(limits.transfer, std::move(model_streamer)));
   }
   // A new daemon starts with no transactions; discard staging from the previous
   // instance without changing published artifacts.
@@ -475,8 +505,11 @@ Broker::Engine(const IOEngine& engine) const
 {
   if (engine.has_posix_copy())
     return Engine(IoEngine::POSIX_COPY);
-  if (engine.has_model_streamer())
+  // A request without an artifact names no S3 storage and so needs the startup store.
+  if (engine.has_model_streamer() && startup_store_)
     return Engine(IoEngine::MODEL_STREAMER);
+  if (engine.has_model_streamer())
+    throw std::invalid_argument("configured I/O engine not found");
   throw std::invalid_argument("unsupported I/O engine");
 }
 
@@ -534,6 +567,14 @@ Broker::HandleRequest(const Request& request)
 }
 
 const TransferEngine&
+Broker::FilesystemArtifactEngine(const IOEngine* selection) const
+{
+  if (selection && !selection->has_posix_copy())
+    throw std::invalid_argument("a filesystem store requires the POSIX copy engine");
+  return Engine(IoEngine::POSIX_COPY);
+}
+
+const TransferEngine&
 Broker::ArtifactEngine(const IOEngine* selection) const
 {
   if (selection && !selection->has_model_streamer())
@@ -545,30 +586,60 @@ Response
 Broker::Metadata(const Request& request)
 {
   const auto& operation = request.get_artifact_metadata();
+  const auto& storage = operation.has_target() ? operation.target().storage() : operation.artifact().storage();
+  if (storage.has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine();
+    const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
+    engine.ValidateArtifact(artifact);
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact);
+  }
   const auto& engine = ArtifactEngine();
   const auto artifact = operation.has_target() ? engine.ResolveArtifactTarget(operation.target()) : operation.artifact();
-  engine.ValidateArtifact(artifact);
-  return StageRestore(request, {}, engine, &artifact);
+  engine.ValidateArtifact(artifact, storage);
+  return StageRestore(request, storage, engine, &artifact);
 }
 
 Response
 Broker::DirectRestore(const Request& request)
 {
   const auto& input = request.direct_restore();
+  if (input.has_artifact()) {
+    if (!input.artifact().storage().has_filesystem())
+      throw std::invalid_argument("direct restore requires a publication in a filesystem store");
+    const auto& engine = FilesystemArtifactEngine(input.has_io_engine() ? &input.io_engine() : nullptr);
+    engine.ValidateArtifact(input.artifact());
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(input.artifact()), engine, &input.artifact());
+  }
+  const auto& source = RequireFilesystemSource(input.source());
   const auto& engine = Engine(input.io_engine());
-  return StageRestore(request, input.source(), engine);
+  return StageRestore(request, source, engine);
+}
+
+std::shared_ptr<TransactionResources>
+Broker::ResourcesFor(const StorageBackend& storage, bool direct) const
+{
+  if (direct)
+    return nullptr;
+  if (resources_)
+    return resources_;
+  return storage.has_s3() ? request_store_resources_ : nullptr;
 }
 
 Response
 Broker::Restore(const Request& request)
 {
   const auto& operation = request.staged_restore();
+  if (operation.has_artifact() && operation.artifact().storage().has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
+    engine.ValidateArtifact(operation.artifact());
+    return StageRestore(request, filesystem_storage::ArtifactDirectory(operation.artifact()), engine, &operation.artifact());
+  }
   if (operation.has_artifact()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
-    engine.ValidateArtifact(operation.artifact());
-    return StageRestore(request, {}, engine, &operation.artifact());
+    engine.ValidateArtifact(operation.artifact(), operation.artifact().storage());
+    return StageRestore(request, operation.artifact().storage(), engine, &operation.artifact());
   }
-  const auto& source = ValidateStagedRestore(operation);
+  const auto& source = RequireFilesystemSource(operation.source());
   const auto& engine = Engine(operation.io_engine());
   return StageRestore(request, source, engine);
 }
@@ -594,7 +665,7 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
     if (fs::exists(staging_directory) || (artifact && fs::is_symlink(staging_directory)))
       throw TransferError(Failure::TRANSACTION_CONFLICT, "restore transaction conflicts");
     const bool metadata_only = request.has_get_artifact_metadata();
-    transaction->PrepareTransfer(direct ? nullptr : resources_, 0, nullptr, lifetime_);
+    transaction->PrepareTransfer(ResourcesFor(source, direct), 0, nullptr, lifetime_);
     transaction->set_state(Transaction::State::PREPARING);
     // Preparation can scan storage; it shares the transfer's deadline and cancellation.
     auto prepared = engine.PrepareRestore(source, transaction->cancellation(), artifact, metadata_only, mode);
@@ -645,7 +716,7 @@ Broker::StageRestore(const Request& request, const StorageBackend& source, const
   else if (request.has_get_artifact_metadata()) {
     auto* complete = response.mutable_get_artifact_metadata_complete();
     complete->set_manifest_directory(access.image_directory.string());
-    *complete->mutable_artifact() = *artifact;
+    *complete->mutable_artifact() = ReplyDescriptor(*artifact);
   } else
     response.mutable_staged_restore_directory()->set_image_directory(access.image_directory.string());
   return response;
@@ -655,19 +726,26 @@ Response
 Broker::PrepareCheckpoint(const Request& request)
 {
   const auto& operation = request.prepare_staged_checkpoint();
+  if (operation.target().origin().size() > kMaxOriginBytes)
+    throw std::invalid_argument("origin record is too large");
+  if (operation.has_target() && operation.target().storage().has_filesystem()) {
+    const auto& engine = FilesystemArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
+    const auto artifact = engine.ResolveArtifactTarget(operation.target());
+    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact, operation.target().origin());
+  }
   if (operation.has_target()) {
     const auto& engine = ArtifactEngine(operation.has_io_engine() ? &operation.io_engine() : nullptr);
     const auto artifact = engine.ResolveArtifactTarget(operation.target());
-    return StageCheckpoint(request, {}, engine, &artifact);
+    return StageCheckpoint(request, operation.target().storage(), engine, &artifact, operation.target().origin());
   }
-  const auto& destination = ValidateStagedCheckpoint(operation);
+  const auto& destination = RequireFilesystemDestination(operation.destination());
   const auto& engine = Engine(operation.io_engine());
   return StageCheckpoint(request, destination, engine);
 }
 
 Response
 Broker::StageCheckpoint(const Request& request, const StorageBackend& destination, const TransferEngine& engine,
-      const PublishedArtifact* artifact)
+      const PublishedArtifact* artifact, std::string origin)
 {
   const bool direct = request.has_prepare_direct_checkpoint();
   const auto mode = direct ? TransferMode::Direct : TransferMode::Staged;
@@ -691,7 +769,8 @@ Broker::StageCheckpoint(const Request& request, const StorageBackend& destinatio
     bool owned = false;
     try {
       // Admission precedes backend I/O; cleanup ownership starts only after mkdir succeeds.
-      transaction->PrepareTransfer(direct ? nullptr : resources_, kCheckpointAdmissionBytes, artifact, lifetime_);
+      transaction->PrepareTransfer(
+          ResourcesFor(destination, direct), kCheckpointAdmissionBytes, artifact, lifetime_, std::move(origin));
       transaction->set_state(Transaction::State::PREPARING);
       transaction->cancellation().ThrowIfCancelled();
       output = engine.PrepareCheckpoint(destination, staging_directory, request.transaction_id(), mode,
@@ -803,7 +882,8 @@ Broker::PublishCheckpoint(
     auto* publication = transaction.publication();
     CheckpointInventory inventory;
     if (!publication || publication->pending_index.empty()) {
-      inventory = engine.InspectCheckpoint(staging_directory, publication ? &publication->artifact : nullptr, transaction.cancellation());
+      inventory = engine.InspectCheckpoint(staging_directory, descriptor.destination_storage(),
+          publication ? &publication->artifact : nullptr, transaction.cancellation());
       transaction.Reserve(inventory.size_bytes());
     }
     engine.PublishCheckpoint(staging_directory, descriptor.destination_storage(), std::move(inventory), publication,
@@ -855,8 +935,19 @@ Response
 Broker::PrepareDirectCheckpoint(const Request& request)
 {
   const auto& input = request.prepare_direct_checkpoint();
+  if (input.has_target()) {
+    if (input.target().origin().size() > kMaxOriginBytes)
+      throw std::invalid_argument("origin record is too large");
+    // Only a filesystem store has a directory beside the publication to capture into.
+    if (!input.target().storage().has_filesystem())
+      throw std::invalid_argument("direct checkpoint requires a target in a filesystem store");
+    const auto& engine = FilesystemArtifactEngine(input.has_io_engine() ? &input.io_engine() : nullptr);
+    const auto artifact = engine.ResolveArtifactTarget(input.target());
+    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact, input.target().origin());
+  }
+  const auto& destination = RequireFilesystemDestination(input.destination());
   const auto& engine = Engine(input.io_engine());
-  return StageCheckpoint(request, input.destination(), engine);
+  return StageCheckpoint(request, destination, engine);
 }
 
 Response

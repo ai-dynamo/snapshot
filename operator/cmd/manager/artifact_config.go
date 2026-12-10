@@ -15,7 +15,7 @@ func bindArtifactCleanupFlags(flags *flag.FlagSet) *operatortypes.ArtifactCleanu
 	flags.DurationVar(&cfg.ScanInterval, "artifact-cleanup-scan-interval", operatortypes.DefaultArtifactScanInterval,
 		"Interval between pending finalizer recovery and orphan artifact scans")
 	flags.IntVar(&cfg.BatchSize, "artifact-cleanup-batch-size", operatortypes.DefaultArtifactBatchSize,
-		"Maximum orphan artifact roots removed per scan")
+		"Maximum orphan artifact roots removed per store and scan. A directory that a scan keeps does not count")
 	flags.IntVar(&cfg.ListAttempts, "artifact-cleanup-list-attempts", operatortypes.DefaultArtifactListAttempts,
 		"Maximum complete metadata-list attempts per scan")
 	flags.IntVar(&cfg.Workers, "artifact-cleanup-workers", operatortypes.DefaultArtifactWorkers,
@@ -25,15 +25,4 @@ func bindArtifactCleanupFlags(flags *flag.FlagSet) *operatortypes.ArtifactCleanu
 	flags.StringVar(&cfg.BackendType, "artifact-cleanup-backend-type", operatortypes.DefaultArtifactBackendType,
 		"Configured storage backend maintenance routes work items to, matching storage.type")
 	return cfg
-}
-
-// bindArtifactCleanupS3Flags binds the S3 maintenance backend's own
-// credential settings, which the shared storage.yaml identity fields do not
-// cover: the maintenance client authenticates independently of PageBroker.
-func bindArtifactCleanupS3Flags(flags *flag.FlagSet) (credentialsPath, caBundlePath *string) {
-	credentialsPath = flags.String("artifact-cleanup-s3-credentials-path", "",
-		"Path to a shared credentials file for the S3 maintenance backend")
-	caBundlePath = flags.String("artifact-cleanup-s3-ca-bundle-path", "",
-		"Optional path to a CA bundle for the S3 maintenance backend's endpoint")
-	return credentialsPath, caBundlePath
 }

@@ -33,6 +33,40 @@ kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=
 Add the volume to the restore Pod at the same `mountPath`. The volume's
 backing store can differ; only the path inside the container has to match.
 
+## A Restore Fails with `StoreUnavailable`
+
+The snapshot is bound to a `SnapshotStore`, and the agent on the restore Pod's
+node cannot use that store. For a restore that has not started, the agent fails
+it before it reads anything, so nothing was restored. A restore that finds a
+usable copy in the node cache does not need the store, so it does not fail with
+this reason. A restore that is already in progress is handled at the end of this
+section. The message names the cause:
+
+| Message | Cause | What to do |
+| --- | --- | --- |
+| `the SnapshotStore objects are not read from the cluster` | The agent has not listed the stores, for example right after it started or because the `SnapshotStore` CRD is not installed | Check the agent log for the store watch, and install the CRDs of this release |
+| `SnapshotStore "<name>" does not exist`, `no SnapshotStore has store ID <id>` | The store of the snapshot was deleted, or the snapshot comes from another cluster | Create a store at the location of the snapshot. When the content names a store in `spec.storage.snapshotStoreName`, the new store must have that name |
+| `SnapshotStore "<name>" has store ID <a>, and the content is bound to <b>` | The store the content names is at another location | That store cannot serve the snapshot, and no second store can have its name. Take the snapshot again |
+| `claim "<claim>" is not mounted by the agent on this node` | The store is on a claim that is not in `storage.pvc.claimNames` | Add the claim to `storage.pvc.claimNames` and wait for the agent rollout |
+| `claim "<claim>" is not mounted at <path> on this node` | The store is on the snapshot volume or on a listed claim, and the agent pod on this node has no mount at that path | Check the volumes and mounts of the agent pod on the node, and restart the pod when the volume of the claim is missing |
+| `SnapshotStore "<name>" has no store ID` | The operator has not checked the store | Wait until the store has a `status.storeID` |
+| `the agent may not read Secret "<name>"`, `the agent may not read ConfigMap "<name>"` | The Role of the agent has no rule for an object that the S3 store names | Check that the operator runs: it adds the rule. With `rbac.create: false`, add the rule yourself; see [Install with `rbac.create: false`](../operate/configure-storage.md#install-with-rbaccreate-false) |
+| `Secret "<name>" does not exist`, `ConfigMap "<name>" does not exist` | The S3 store names an object that is not in the Snapshot namespace | Create the object in the Snapshot namespace, or correct the name in the `SnapshotStore` |
+| `Secret "<name>" has no value under key "<key>"`, `ConfigMap "<name>" has no value under key "<key>"` | The object has no such key, or the value is empty | Add the key to the object, or set `key` in `credentialsSecretRef` or `caBundleConfigMapRef` of the store |
+| `the credentials and the CA bundle of the store are <n> bytes, and the limit is <m> bytes` | The Secret value and the CA bundle of the S3 store are too large together | Remove the certificates that the endpoint does not need from the CA bundle |
+
+```bash
+kubectl get snapshotstore
+kubectl get podsnapshotcontent <name> -o jsonpath='{.spec.storage}'
+```
+
+The failure is final for that Pod. Recreate the restore Pod once the store is
+usable. A restore that is already in progress when the store becomes unusable
+is not failed at once: the agent retries it for five minutes, and fails it with
+`StoreUnavailable` when the store is still unusable after that. Some containers
+can already be restored when that happens, so check the restored state before
+you recreate the Pod.
+
 ## Restore Fails at a Step
 
 ### resolving checkpoint artifact

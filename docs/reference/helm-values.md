@@ -35,11 +35,13 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 |-------------------------------------------|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `pageBroker.restoreMode`                  | `direct`                  | PageBroker restore source: `staged` copies CPU images into staging, `direct` reads the original artifact. A copy in the node cache is always read in place.                                               |
 | `storage.type`                            | `pvc`                     | Snapshot store backend: `pvc` or `s3`.                                                                                                                                                                  |
+| `storage.defaultStoreName`                | `default`                 | Name of the `SnapshotStore` that a request without a store name uses; the operator creates it from the `storage.*` values when the cluster has no store. See [Default Store](../operate/configure-storage.md#default-store). |
 | `storage.pvc.create`                      | `true`                    | Create the PVC; set `false` to use an existing one.                                                                                                                                                       |
 | `storage.pvc.name`                        | `snapshot-pvc`            | Shared PVC name.                                                                                                                                                                                          |
 | `storage.pvc.size`                        | `1Ti`                     | Requested size.                                                                                                                                                                                           |
 | `storage.pvc.storageClass`                | `""`                      | Storage class; empty uses the cluster default. Must support `ReadWriteMany`.                                                                                                                              |
 | `storage.pvc.basePath`                    | `/checkpoints`            | Fixed agent mount path; cannot be changed.                                                                                                                                                                |
+| `storage.pvc.claimNames`                  | `[]`                      | Claims that PVC `SnapshotStore` objects may name, besides `storage.pvc.name`. See [Add Claims for PVC Stores](../operate/configure-storage.md#add-claims-for-pvc-stores). |
 | `storage.nodeCache.enabled`               | `false`                   | Restore from a checkpoint copy on the node's local disk when one is there. See [Node Cache](../operate/configure-storage.md#node-cache).                                                                  |
 | `storage.nodeCache.path`                  | `/var/lib/snapshot/cache` | Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent.                                                                  |
 | `storage.nodeCache.createIfMissing`       | `true`                    | Create the directory, empty, on a node that does not have it. With `false`, the agent Pod does not start on such a node.                                                                                  |
@@ -56,12 +58,12 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
 | `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
 | `storage.s3.caBundleConfigMapKey`         | `ca.crt`                  | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
-| `pageBroker.artifactAddressing`           | `false`                   | Pass store configuration to a compatible PageBroker artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                             |
+| `pageBroker.artifactAddressing`           | `false`                   | Confirm that the PageBroker image implements the PVC artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                            |
 | `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
 | `pageBroker.s3.limits`                    | `{}`                      | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
 | `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
-| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch and shared admission budget in bytes; an oversized file runs alone. Does not cap total staging memory. |
-| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Retained batches per S3 restore, including preparation in progress; 1–20. Does not increase native download admission limits. |
+| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch size in bytes, and the bytes one S3 connection downloads at once; an oversized file runs alone. Does not cap total staging memory. |
+| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Batches that PageBroker holds at once for all S3 restores together, prepared or being downloaded; 1–20. Does not increase native download admission limits. |
 
 ## S3 Transfer Limits
 
@@ -69,6 +71,15 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 rejects a key PageBroker does not know, an `activeTransactions` at or above
 `pageBroker.maxConcurrentRequests`, and an `addressing` other than `path` or
 `virtual`; PageBroker enforces the remaining bounds at startup.
+
+The limits and `pageBroker.transferEngine.modelStreamer` apply with every
+`storage.type`. With `storage.type: pvc` they apply to the S3 stores that
+requests name. In that installation:
+
+- PageBroker lowers `activeTransactions` to
+  `pageBroker.maxConcurrentRequests - 1` when it is higher, and the chart does
+  not reject it.
+- `transactionSeconds` limits only the wait for one native restore submission.
 
 | Key | Default | Bounds |
 |-----|---------|--------|
@@ -133,14 +144,14 @@ payload checksums.
 | `daemonset.snapshotLogLevel`   | `info`                                  | Agent log level (`trace`/`debug`/`info`/`warn`/`error`).                                                                                  |
 | `daemonset.resources` | 2 CPU / 1Gi request, 4 CPU / 64Gi limit | Agent resource requests and limits. The memory limit also bounds the largest CRIU image, which CRIU writes into PageBroker staging. A GPU CustomStorage checkpoint writes directly to the PVC instead and is not bound by this. |
 | `pageBroker.staging.sizeLimit` | `56Gi` | Cap on the memory-backed staging volume shared by the agent and PageBroker, used for a checkpoint (except GPU CustomStorage) and a staged restore. |
-| `daemonset.nodeSelector`       | `nvidia.com/gpu.present: "true"`        | Targets GPU nodes.                                                                                                                        |
-| `daemonset.tolerations`        | GPU + `dedicated`                       | Node tolerations.                                                                                                                         |
-| `daemonset.affinity` | `{}` | Affinity for the agent pod. The chart adds `kubernetes.io/arch In (amd64, arm64)` to every non-empty required node selector term, so a term with `example.com/pool DoesNotExist` keeps the agent off those nodes on supported architectures. Empty and null terms still match no nodes. |
+| `daemonset.nodeSelector`       | `nvidia.com/gpu.present: "true"`        | Node selector for the agent and coordinator Pods. |
+| `daemonset.tolerations` | `nvidia.com/gpu` and `dedicated` | Node tolerations for the agent and coordinator. The chart also gives both a toleration for all taints. |
+| `daemonset.affinity` | `{}` | The agent and coordinator share node affinity, including the supported architectures (amd64 and arm64) in each non-empty required term. Pod affinity and anti-affinity rules apply to the agent. To select only agent Pods, match `app.kubernetes.io/component: snapshot-agent`. Empty and null node selector terms match no nodes. |
 | `daemonset.runtimeClassName`   | `nvidia`                                | RuntimeClass for the agent pod; `""` omits it, for nodes where the NVIDIA runtime is containerd's default.                                |
-| `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the agent image; empty for the public GHCR image.                                                                        |
+| `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the image the agent and coordinator share. |
 | `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; on RHCOS 9.6+, set `false` and `seccomp.applyToSourcePods=false`).          |
 | `seccomp.applyToSourcePods`    | `true`                                  | Set the block-iouring seccomp profile on SnapshotJob source Pods; `false` sets none and keeps any profile the `podTemplate` sets itself. On OpenShift, see [Install on OpenShift](../get-started/installation.md#install-on-openshift). |
-| `rbac.create`                  | `true`                                  | Create agent and operator RBAC.                                                                                                           |
+| `rbac.create`                  | `true`                                  | Create RBAC for the agent, operator, and any enabled coordinator. |
 | `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
@@ -149,16 +160,114 @@ payload checksums.
 Pod groups are alpha. See
 [SNEP-324: Coordinated multi-Pod snapshot and restore](https://github.com/ai-dynamo/snapshot/pull/325).
 
-| Value                        | Default | Description |
-|------------------------------|---------|-------------|
-| `podGroups.enabled`          | `false` | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
+With `podGroups.enabled`, the chart runs the coordinator in the
+`<fullname>-coordinator` DaemonSet on the Pod network. The agent and
+coordinator DaemonSets report readiness independently. See
+[Prerequisites](../get-started/prerequisites.md#pod-groups).
+
+Before you create group resources, verify that both DaemonSets are ready and
+that the operator and agents support pod groups. See
+[Group Restore Targets](restore-pod-contract.md#group-restore-targets).
+
+| Value                                 | Default                                     | Description                                                                                                                        |
+|---------------------------------------|---------------------------------------------|------------------------------------------------------------------------------------------------------------------------------------|
+| `podGroups.enabled`                   | `false`                                     | Turn pod groups on. The chart installs their CRDs at either setting. Checkpointing and restoring a group also need an operator and agents that support pod groups. |
 | `podGroups.restoreDeadline`  | `1h`    | Time a group restore has to finish, from when its group forms. A duration in whole seconds, from `1s` to `24h`. |
 | `podGroups.formationTimeout` | `30m`   | Time allowed to form the group after the operator first sees a recorded Pod on a node. A duration in whole seconds, from `1s` to `24h`. |
+| `coordinator.port`                    | `4224`                                      | TLS port for agent connections on the coordinator Pod's IP. 1024 to 65535, except 4225, which is reserved for health probes. |
+| `coordinator.maxMemoryBytes`          | `1073741824`                                | Caps total data and control reservations separately. See [Coordinator Tuning](#coordinator-tuning). |
+| `coordinator.resources`               | 100m CPU / 128Mi request, 1 CPU / 2Gi limit | Coordinator resources. Go's soft limit is 90% of the memory limit, when set; see sizing below.             |
+| `coordinator.tls.serving.secretName`  | `""`                                        | Your own `kubernetes.io/tls` Secret with `tls.crt` and `tls.key`, in the release namespace. Empty: the operator issues one.        |
+| `coordinator.tls.trust.configMapName` | `""`                                        | Your own ConfigMap holding the CA bundle agents trust, in the release namespace.                                                   |
+| `coordinator.tls.trust.secretName`    | `""`                                        | Your own Secret holding that CA bundle, in the release namespace.                                                                  |
+| `coordinator.tls.trust.key`           | `ca.crt`                                    | Key holding the CA bundle in your ConfigMap or Secret.                                                                             |
+| `coordinator.tls.serverName`          | `""`                                        | DNS name your serving certificate carries, which agents verify. It is never resolved. Empty: `<fullname>-coordinator.<namespace>`. |
+
+The chart rejects unknown top-level `coordinator` keys and unknown keys in its
+TLS settings, even when pod groups are disabled.
+
+With `podGroups.enabled`, the coordinator uses its own ServiceAccount,
+`<fullname>-coordinator`. The `serviceAccount.*` values configure the agents'
+account. Choose an agent account name distinct from the coordinator's.
+
+The chart also deploys these resources:
+
+- With `rbac.create`, the coordinator's ClusterRole and ClusterRoleBinding,
+  both named `<fullname>-coordinator`.
+- The operator's issuer of the coordinator's TLS certificate, unless you bring
+  your own. With `rbac.create`, its Role and RoleBinding,
+  `<fullname>-operator-coordinator-tls`, for the operator's ServiceAccount.
+
+With pod groups enabled and no external TLS settings, the operator issues the
+coordinator's certificate under a private CA. It writes three resources in
+the release namespace:
+`<fullname>-coordinator-ca`, `<fullname>-coordinator-tls`, and
+`<fullname>-coordinator-ca-bundle`. To bring your own instead, for example from
+cert-manager and trust-manager, set `coordinator.tls.serving.secretName` and
+exactly one of `coordinator.tls.trust.configMapName` and
+`coordinator.tls.trust.secretName`. The operator then issues nothing. The chart
+refuses one without the other, `coordinator.tls.serverName` or
+`coordinator.tls.trust.key` without your own resources, and a name the operator
+writes. See
+[Security Boundaries](../overview/architecture-overview.md#security-boundaries).
+
+See [Built-in Coordinator TLS](../get-started/installation.md#built-in-coordinator-tls)
+for certificate lifetimes and renewal.
 
 With `rbac.create: true`, enabling pod groups grants the operator access to
 `PodGroupRestore` objects and permission to patch Pods across namespaces to
 claim restore targets. Grant users or workload controllers read access to
 `podgrouprestores` in the workload namespace if they need to observe attempts.
+
+### Coordinator Tuning
+
+Unset tuning values use the coordinator's defaults.
+
+| Value | Default | Description |
+| --- | --- | --- |
+| `coordinator.memberBytes` | Unset | Bytes reserved for data per member. |
+| `coordinator.maxValueBytes` | Unset | Largest value an agent can write, in bytes, up to 33488896. |
+| `coordinator.maxLibraryValueBytes` | Unset (4 KiB) | Largest value a communication library can write to a session, in bytes. Must be at most `coordinator.maxValueBytes`. |
+| `coordinator.maxLibraryKeys` | Unset | Maximum number of keys communication libraries can write per session, including deleted keys. |
+
+The coordinator's `/tmp` is an `emptyDir` in memory, sized to
+`coordinator.maxMemoryBytes` plus 64 MiB. It holds the state used to coordinate
+sessions.
+
+Size `coordinator.resources.limits.memory` for all of these:
+
+- The data cap, `coordinator.maxMemoryBytes`.
+- The control state in memory, also capped by `coordinator.maxMemoryBytes`,
+  with the volume's 64 MiB margin.
+- Reply buffers for concurrent reads. These scale with `coordinator.maxValueBytes`.
+- Runtime and ingest-queue overhead, with headroom for garbage collection.
+
+The default 2 GiB limit is not a worst-case guarantee. Go's 90% soft limit helps
+with garbage collection but cannot prevent an out-of-memory kill.
+
+Each session reserves separate data and control space when it opens.
+The data reservation is the larger of `memberBytes` times the member count
+and the largest record an agent can write, plus `maxLibraryKeys` times the
+largest library record. A record includes its subject, headers, and framing.
+The control reservation is based on the member count and is counted against a
+separate limit of `coordinator.maxMemoryBytes`.
+
+The coordinator checks that `coordinator.maxMemoryBytes` can cover the data
+reservation of a one-member session and the separate control reservation of a
+256-member session. It refuses to start if either reservation cannot fit.
+
+While capacity is full, members wait to join. The coordinator becomes ready
+while sessions wait and rechecks each attempt every five seconds. If there is
+room for an attempt's control state at a check, the coordinator reports
+`DeadlineExceeded` for an expired attempt. For an attempt still within its
+deadline, the coordinator reports `Refused` if its data reservation can never
+fit.
+
+To fit more sessions, raise `coordinator.maxMemoryBytes`. If data capacity
+limits the number of sessions, you can also reduce `coordinator.memberBytes`,
+`coordinator.maxValueBytes`, or the library limits.
+When lowering `coordinator.maxValueBytes` below 4 KiB, also lower
+`coordinator.maxLibraryValueBytes` to at most that limit.
 
 ### Turn Pod Groups Off
 

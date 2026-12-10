@@ -85,6 +85,13 @@ const (
 // either matches every barrier or every member.
 func BarrierKey(name, member string) string { return barrierPrefix + name + "." + member }
 
+// BarrierAdmitted is the barrier each member's agent arrives at once its
+// member has passed admission. The attempt commits when it completes: before
+// that, no member has crossed its point of no return, so the coordinator fails
+// the session of a group resource whose deletion starts, or one of whose
+// members fails; after that, the attempt runs to its end.
+const BarrierAdmitted = "admitted"
+
 // ParseBarrierKey reads the name and member from a barrier arrival key.
 func ParseBarrierKey(key string) (name, member string, ok bool) {
 	rest, ok := strings.CutPrefix(key, barrierPrefix)

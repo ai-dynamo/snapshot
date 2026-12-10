@@ -73,6 +73,9 @@ const (
 	RestoreReasonPartiallySucceeded = "RestorePartiallySucceeded"
 	// RestoreReasonIncompatible marks a restore refused before CRIU.
 	RestoreReasonIncompatible = "RestoreIncompatible"
+	// RestoreReasonStoreUnavailable marks a restore refused before any I/O
+	// because the SnapshotStore of the snapshot cannot be used on the node.
+	RestoreReasonStoreUnavailable = "StoreUnavailable"
 )
 
 // ClassifyRestoreOutcome returns the public restore outcome represented by Pod
@@ -90,7 +93,7 @@ func ClassifyRestoreOutcome(conditions []corev1.PodCondition) RestoreOutcome {
 			return RestoreOutcomeUnknown
 		}
 		switch condition.Reason {
-		case RestoreReasonFailed, RestoreReasonIncompatible:
+		case RestoreReasonFailed, RestoreReasonIncompatible, RestoreReasonStoreUnavailable:
 			return RestoreOutcomeFailed
 		case RestoreReasonPartiallySucceeded:
 			return RestoreOutcomePartiallySucceeded

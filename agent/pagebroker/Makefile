@@ -20,6 +20,7 @@ ENGINE_SOURCES = $(COMMON_SOURCES) $(STREAMER_SOURCES) $(S3_SOURCES) transfer/en
 TRANSFER_TEST_SOURCES := tests/model_streamer_config_test.cpp tests/daemon_options_test.cpp tests/transaction_test.cpp transfer/s3/tests/checkpoint_index_test.cpp transfer/s3/tests/s3_storage_backend_test.cpp tests/s3_config_test.cpp transfer/engine/model_streamer/tests/model_streamer_restore_test.cpp transfer/s3/tests/s3_client_test.cpp tests/temporary_directory_test.cpp
 MODEL_STREAMER_RECOVERY_TEST_SOURCES = $(ENGINE_SOURCES) transfer/engine/model_streamer/tests/model_streamer_transfer_engine_test.cpp
 MODEL_STREAMER_SESSION_TEST_SOURCES := $(RESTORE_SOURCES) transfer/engine/model_streamer/tests/model_streamer_session_test.cpp
+MODEL_STREAMER_SESSION_GATE_TEST_SOURCES := $(RESTORE_SOURCES) transfer/engine/model_streamer/tests/model_streamer_session_gate_test.cpp
 # Inject filesystem/queue failures and hold producer progress in the session tests.
 MODEL_STREAMER_SESSION_TEST_WRAP_FLAGS := -Wl,--wrap=posix_fallocate,--wrap=mmap,--wrap=_Znwm \
 	-Wl,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv \
@@ -30,7 +31,7 @@ CPPFLAGS += -I$(MODEL_STREAMER_INCLUDE_DIR)
 
 BROKER_SOURCES := broker.cpp checkpoint_transaction_descriptor.cpp transfer/engine/posix/posix_copy_engine.cpp restore_transaction_descriptor.cpp transaction.cpp transfer/engine/transfer_engine.cpp
 FILESYSTEM_SOURCES := transfer/filesystem/filesystem_storage.cpp
-BROKER_TEST_SOURCES := tests/broker_transfer_test.cpp tests/broker_checkpoint_test.cpp tests/broker_cleanup_test.cpp tests/broker_transfer_fixture.cpp tests/broker_gpu_test.cpp
+BROKER_TEST_SOURCES := tests/broker_transfer_test.cpp tests/broker_checkpoint_test.cpp tests/broker_filesystem_artifact_test.cpp tests/broker_cleanup_test.cpp tests/broker_transfer_fixture.cpp tests/broker_gpu_test.cpp
 # Wrap mkdir and GPU calls to inject failures without requiring CUDA.
 BROKER_TEST_WRAP_FLAGS := -Wl,--wrap=mkdir \
 	-Wl,--wrap=_ZN8snapshot10pagebroker3gpu9GpuEngine10CheckpointERNS1_8ArtifactERKSt6vectorINS1_11ParticipantESaIS6_EERNS0_12CancellationE \
@@ -58,11 +59,12 @@ RCLONE_TEST_SOURCES := transfer/s3/s3_client.cpp file_descriptor.cpp transfer/s3
 RCLONE_TEST_OBJECTS := $(patsubst build/%,build/rclone/%,$(call objects,$(RCLONE_TEST_SOURCES)))
 GTEST_SOURCES := $(BROKER_TEST_SOURCES) $(TRANSFER_TEST_SOURCES) tests/daemon_test.cpp tests/filesystem_storage_test.cpp tests/storage_contract_test.cpp \
     transfer/engine/model_streamer/tests/model_streamer_transfer_engine_test.cpp transfer/engine/model_streamer/tests/model_streamer_session_test.cpp \
+    transfer/engine/model_streamer/tests/model_streamer_session_gate_test.cpp \
     tests/cancellation_test.cpp gpu/engine_test.cpp io_engine_test.cpp gpu/checkpoint_test.cpp transfer/engine/posix/tests/gpu_transfer_test.cpp transfer/s3/tests/s3_restore_inventory_test.cpp
-OBJECTS := $(sort $(call objects,$(DAEMON_SOURCES) $(PAGEBROKER_TEST_SOURCES) $(GPU_ENGINE_TEST_SOURCES) $(IO_ENGINE_TEST_SOURCES) $(GPU_TRANSFER_TEST_SOURCES) $(S3_INVENTORY_TEST_SOURCES) $(MODEL_STREAMER_RECOVERY_TEST_SOURCES) $(MODEL_STREAMER_SESSION_TEST_SOURCES) $(GTEST_SOURCES) gpu/storage_manifest_test.cpp) \
+OBJECTS := $(sort $(call objects,$(DAEMON_SOURCES) $(PAGEBROKER_TEST_SOURCES) $(GPU_ENGINE_TEST_SOURCES) $(IO_ENGINE_TEST_SOURCES) $(GPU_TRANSFER_TEST_SOURCES) $(S3_INVENTORY_TEST_SOURCES) $(MODEL_STREAMER_RECOVERY_TEST_SOURCES) $(MODEL_STREAMER_SESSION_TEST_SOURCES) $(MODEL_STREAMER_SESSION_GATE_TEST_SOURCES) $(GTEST_SOURCES) gpu/storage_manifest_test.cpp) \
     $(PROTO_OBJECT) $(RCLONE_TEST_OBJECTS))
 TEST_BINARIES := build/s3-restore-inventory-test build/rclone-process-test build/cancellation-test build/gpu-engine-test \
-    build/pagebroker-test build/model-streamer-recovery-test build/model-streamer-session-test build/gpu-storage-test build/io-engine-test
+    build/pagebroker-test build/model-streamer-recovery-test build/model-streamer-session-test build/model-streamer-session-gate-test build/gpu-storage-test build/io-engine-test
 
 .DEFAULT_GOAL := daemon
 .DELETE_ON_ERROR:
@@ -108,17 +110,23 @@ test: $(TEST_BINARIES)
 	./build/pagebroker-test
 	./build/model-streamer-recovery-test
 	./build/model-streamer-session-test
+	./build/model-streamer-session-gate-test
 	./build/gpu-storage-test
 	./build/io-engine-test
 
 build/pagebroker-test: $(call objects,$(PAGEBROKER_TEST_SOURCES)) $(PROTO_OBJECT)
 	$(CXX) $(CXXFLAGS) $^ $(BROKER_TEST_WRAP_FLAGS) -lprotobuf $(GTEST_FLAGS) $(NIXL_FLAGS) $(TRANSFER_FLAGS) -ldl -o $@
 
+# The test supplies the checkpoint index; no other test of this binary reads an object.
 build/model-streamer-recovery-test: $(call objects,$(MODEL_STREAMER_RECOVERY_TEST_SOURCES)) $(PROTO_OBJECT)
-	$(CXX) $(CXXFLAGS) $^ -lprotobuf $(GTEST_FLAGS) -o $@
+	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
+		-lprotobuf $(GTEST_FLAGS) -o $@
 
 build/model-streamer-session-test: $(call objects,$(MODEL_STREAMER_SESSION_TEST_SOURCES))
 	$(CXX) $(CXXFLAGS) $^ $(GTEST_FLAGS) $(MODEL_STREAMER_SESSION_TEST_WRAP_FLAGS) -o $@
+
+build/model-streamer-session-gate-test: $(call objects,$(MODEL_STREAMER_SESSION_GATE_TEST_SOURCES))
+	$(CXX) $(CXXFLAGS) $^ $(GTEST_FLAGS) -o $@
 
 build/gpu-storage-test: build/gpu/storage_manifest.o build/gpu/storage_manifest_test.o
 	$(CXX) $(CXXFLAGS) $^ -o $@
@@ -160,9 +168,13 @@ rclone-process-test: build/rclone-process-test
 
 .PHONY: rclone-process-test
 
-# Intercept only metadata GET; payload probes must not be part of preparation.
+# Intercept every S3Client call: preparation must read only the index, and
+# publication must write the origin record before the payload.
 build/s3-restore-inventory-test: $(call objects,$(S3_INVENTORY_TEST_SOURCES)) $(PROTO_OBJECT)
 	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
+		-Wl,--wrap=_ZN8snapshot10pagebroker8S3Client4HeadERKNS0_16S3ObjectLocationENS0_12CancellationE \
+		-Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3PutERKNS0_16S3ObjectLocationERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEmNS0_12CancellationE \
+		-Wl,--wrap=_ZN8snapshot10pagebroker8S3Client11UploadFilesERKNSt10filesystem7__cxx114pathERKNS0_16S3ObjectLocationERKSt6vectorINS0_12S3UploadFileESaISB_EENS0_12CancellationE \
 		-lprotobuf $(GTEST_FLAGS) $(TRANSFER_FLAGS) -o $@
 
 s3-restore-inventory-test: build/s3-restore-inventory-test

@@ -51,7 +51,7 @@ operator:
   artifactCleanup:
     # Frequency of pending finalizer recovery and authoritative orphan artifact scans.
     scanInterval: 10m
-    # Maximum orphan roots removed serially in one scan.
+    # Maximum orphan roots removed serially per store in one scan. A directory that the scan keeps does not count.
     batchSize: 10
     # Total metadata-list attempts before a scan fails closed.
     listAttempts: 3
@@ -102,6 +102,11 @@ storage:
   # pvc and s3 are implemented today.
   type: pvc
 
+  # The SnapshotStore used by requests that name none. The operator creates it
+  # from the values below when the cluster has no store. See "Default Store"
+  # in docs/operate/configure-storage.md.
+  defaultStoreName: default
+
   # PVC configuration (when type=pvc)
   pvc:
     # Create a new PVC (set to false if using existing PVC)
@@ -116,6 +121,10 @@ storage:
     # Fixed container-local PVC mount path, not a store identity input. Artifacts
     # use the claim root (/); the privileged helper enforces this local mount.
     basePath: /checkpoints
+    # Claims that PVC SnapshotStore objects may name, besides `name`. Each
+    # must be bound and support ReadWriteMany. See "Add Claims for PVC Stores"
+    # in docs/operate/configure-storage.md.
+    claimNames: []
 
   # S3-compatible object storage (when type=s3). Endpoint, region, bucket and
   # prefix are identity inputs: see api/storage.S3.StoreID.
@@ -213,13 +222,14 @@ pageBroker:
   # uploadBufferBytes, uploadActiveFiles, requestSeconds, uploadRequestRetries,
   # uploadConnectSeconds. stagingBytes defaults to the
   # staging volume cap (staging.sizeLimit), so PageBroker refuses a restore the
-  # volume cannot hold instead of filling it. Used with storage.type=s3 only.
+  # volume cannot hold instead of filling it. With storage.type=pvc the limits
+  # apply to the S3 stores that requests name.
   s3:
     limits: {}
   transferEngine:
     # S3 restore batching and reader tuning, written as given to the JSON
     # file PageBroker reads with --model-streamer-config. Empty passes no file.
-    # Used with storage.type=s3 only.
+    # Applies with every storage.type.
     # restoreBatchBytes defaults to 10000000000 (10 GB); an oversized file
     # runs alone. This is not a limit on total checkpoint staging memory.
     modelStreamer: {}
@@ -233,6 +243,57 @@ pageBroker:
     limits:
       cpu: 32
       memory: 256Gi
+
+# The coordinator is a DaemonSet on the Pod network with its own
+# ServiceAccount. It serves groups whose rank-0 member runs on its node.
+# Deployed only with podGroups.enabled.
+coordinator:
+  # The port on the Pod's IP that agents connect to over TLS.
+  port: 4224
+  # Caps data and control reservations separately. The coordinator uses this
+  # value plus 64 MiB to size its memory-backed /tmp for control state.
+  # See Coordinator Tuning in helm-values.md for memory sizing.
+  maxMemoryBytes: 1073741824
+  # Session tuning. Unset values use the coordinator's defaults.
+  # Bytes reserved for data per member.
+  memberBytes: null
+  # Largest value an agent may write, in bytes.
+  maxValueBytes: null
+  # Largest value a communication library may write, in bytes.
+  maxLibraryValueBytes: null
+  # Number of library keys per session, including deleted keys.
+  maxLibraryKeys: null
+  # The coordinator gives Go 90% of limits.memory as a soft limit. This leaves
+  # headroom but cannot prevent an OOM. Without a limit it leaves Go unchanged.
+  # Budget data, the memory-backed control store, concurrent reply buffers,
+  # and runtime overhead; twice maxMemoryBytes is not a worst-case guarantee.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1
+      memory: 2Gi
+  # The coordinator serves tls.crt and tls.key, and agents trust the CA bundle
+  # ca.crt for serverName. By default the operator issues all three under a
+  # private CA, in the release's namespace. To bring your own, for example from
+  # cert-manager and trust-manager, set serving.secretName and one trust
+  # source; that turns the operator's issuer off.
+  tls:
+    serving:
+      # A kubernetes.io/tls Secret in the release's namespace, with tls.crt and
+      # tls.key. Its certificate must name serverName as a DNS name.
+      secretName: ""
+    # The CA bundle agents trust: exactly one of a ConfigMap and a Secret in the
+    # release's namespace, and the key that holds the bundle.
+    trust:
+      configMapName: ""
+      secretName: ""
+      key: ca.crt
+    # The name agents verify the serving certificate against, never resolved.
+    # Set it only with your own serving Secret. Empty is
+    # <release fullname>-coordinator.<namespace>.
+    serverName: ""
 
 # DaemonSet configuration for the checkpoint/restore agent
 daemonset:

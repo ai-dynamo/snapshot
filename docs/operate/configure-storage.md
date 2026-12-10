@@ -67,6 +67,40 @@ The named claim must support `ReadWriteMany`. Access modes are immutable, so a
 `ReadWriteOnce` claim cannot be converted in place. Create a new RWX claim and, if
 the existing checkpoints are needed, copy them over once.
 
+### Add Claims for PVC Stores
+
+A PVC `SnapshotStore` can name the snapshot volume or a claim listed in
+`storage.pvc.claimNames`. The operator, the agent and PageBroker mount each
+listed claim at `/checkpoints/.claims/<claimName>`.
+
+With `operator.bindNewContents` on, a store on a listed claim can become `Ready`
+after its checks pass. For example, the store directory must be writable, and
+no other store can have the same location. With it off, the operator checks
+only the default store. Turn it on after the agent rollout finishes; see
+[Enable Artifact Addressing](#enable-artifact-addressing). New snapshots still
+bind only through the store at the location of the `storage.*` values; see
+[Default Store](#default-store).
+
+To add a claim:
+
+1. Create the claim in the release namespace. It must support `ReadWriteMany`
+2. Make sure the claim is `Bound`. A claim of a storage class with
+   `volumeBindingMode: WaitForFirstConsumer` stays `Pending` until a pod uses
+   it, so bind it first, for example with a temporary pod
+3. Add the claim to `storage.pvc.claimNames` and run `helm upgrade`. The
+   operator and every agent pod restart
+
+The list is the whole set, so an upgrade repeats the claims it keeps. Keep the
+other values of the release too, for example `storage.pvc.create` and
+`storage.pvc.name`: add `--reset-then-reuse-values` to the command, or pass them
+again. Without that, Helm resets them to the chart defaults and the agents mount
+the default claim. See [Upgrade](upgrade.md). The chart fails the render when a
+listed claim does not exist or is not bound. `helm template` and a client-side
+dry run cannot read the cluster, so they skip that check. When `storage.type`
+is `pvc`, the chart also refuses `storage.pvc.name` in the list, because that
+claim is already mounted. With listed claims, `storage.pvc.basePath` must stay
+`/checkpoints`.
+
 ### Retention
 
 When the chart creates the PVC, `helm uninstall` does not delete it, so the
@@ -95,6 +129,32 @@ bucket instead, set `storage.type: s3`.
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
   legacy local-path checkpoint mode. The chart fails the render without it. See
   [Enable Artifact Addressing](#enable-artifact-addressing) for the rollout order
+- A bucket with versioning keeps an old version and a delete marker for every
+  object that Snapshot deletes. That covers each deleted snapshot and the test
+  object of the store access check, which the operator writes and deletes every
+  ten minutes. Add a lifecycle rule under the `artifacts/` directory of the
+  store: `<prefix>/artifacts/`, or `artifacts/` when the prefix is empty. This
+  example is for the prefix `team-a`:
+
+  ```json
+  {
+    "Rules": [
+      {
+        "ID": "snapshot-expire-old-versions",
+        "Status": "Enabled",
+        "Filter": { "Prefix": "team-a/artifacts/" },
+        "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+        "Expiration": { "ExpiredObjectDeleteMarker": true }
+      }
+    ]
+  }
+  ```
+
+  The rule removes old versions for good. Old versions become eligible for
+  removal after one day. They can stay longer, for example until the next
+  midnight UTC. After they are removed, bucket versioning cannot restore a
+  deleted snapshot. One day is only an example. Choose the retention period
+  that your site needs.
 
 ### Required S3 Settings
 
@@ -104,10 +164,11 @@ With `storage.type: s3`, set these values:
 - `storage.s3.region` - Bucket region
 - `storage.s3.bucket` - Bucket that holds the snapshots
 
-Credentials come from one of two places:
+Credentials of the default store come from one of two places:
 
 - `storage.s3.credentialsSecretRef` - Secret that holds a credentials file with
-  static keys
+  static keys. The chart names it in the default `SnapshotStore`. The agent and
+  the operator read it through the API, and no container mounts it
 - No Secret - the workload identity of the Snapshot pods; see
   [Use Workload Identity for S3](#use-workload-identity-for-s3)
 
@@ -116,9 +177,12 @@ including the key prefix and the credentials key.
 
 ### Optional S3 Settings
 
-These settings apply only to `storage.type: s3`. PageBroker, the node agent
-container that reads and writes the snapshot store, uses them to connect to the
-bucket and tune transfers.
+PageBroker, the node agent container that reads and writes the snapshot store,
+uses these settings to connect to the buckets and tune transfers.
+`storage.s3.caBundleConfigMapRef` applies to every S3 store, also when the
+default store is a PVC. `storage.s3.addressing` applies to the default store
+only; set `spec.s3.addressing` on every other S3 store. The other settings apply
+only to `storage.type: s3`.
 
 | Value | Effect | Default |
 |-------|--------|---------|
@@ -136,18 +200,17 @@ the volume.
 ### Use Workload Identity for S3
 
 Leave `storage.s3.credentialsSecretRef` empty to reach the bucket without static
-keys. No Secret is mounted. PageBroker and the operator then resolve credentials
-through the default credential chain of their S3 clients. Unlike a mounted
-credentials file, which PageBroker reads once at startup, these credentials are
-renewed by the chain itself in both components, without a restart.
+keys. PageBroker and the operator then resolve credentials through the default
+credential chain of their S3 clients. The chain renews these credentials itself
+in both components, without a restart.
 
 Two identities need access to the bucket, because uploads and restores run in
-PageBroker and cleanup runs in the operator:
+PageBroker, and cleanup and the store access check run in the operator:
 
 | Component | Service account | Annotations value | Access under the store's prefix |
 |-----------|-----------------|-------------------|---------------------------------|
 | PageBroker, in the agent pod | The agent's: the release's full name, for example `snapshot`, unless `serviceAccount.name` sets another. With `serviceAccount.create: false` and no name, it is `default` | `serviceAccount.annotations` | Read, write and list |
-| Operator | The operator's, the agent's default name with `-operator` appended | `operator.serviceAccount.annotations` | List and delete |
+| Operator | The operator's, the agent's default name with `-operator` appended | `operator.serviceAccount.annotations` | Read, write, list and delete |
 
 Bind each to an identity with that access. How the pods get that identity
 depends on the platform:
@@ -168,6 +231,10 @@ depends on the platform:
 
 Use one of the two. If the platform also injects an identity into these pods,
 PageBroker and the operator use it and ignore the credential endpoint.
+
+The chart sets up the credential endpoint only when `storage.type` is `s3`.
+When the default store is a PVC, an S3 store that names no Secret gets its
+identity from the platform, so use the first way, or name a Secret in the store.
 
 The endpoint must implement the container-credentials protocol of the S3
 clients: a `GET` request that carries the token as the `Authorization` header,
@@ -223,8 +290,13 @@ the first checkpoint fails with:
 PageBroker STORAGE_UNAVAILABLE: S3 checkpoint operation failed: S3 credentials did not resolve
 ```
 
-Check the PageBroker container's variables with the command above: no
-`AWS_SHARED_CREDENTIALS_FILE` means no Secret is mounted.
+Check the default store: an empty `spec.s3.credentialsSecretRef` means that it
+uses workload identity. Replace `<default-store>` with the value of
+`storage.defaultStoreName`, which is `default` unless you changed it.
+
+```bash
+kubectl get snapshotstore <default-store> -o jsonpath='{.spec.s3.credentialsSecretRef}'
+```
 
 ### Change S3 Settings
 
@@ -236,6 +308,10 @@ rewritten its configuration. See
 After changing the endpoint, bucket, region or prefix, restart the agent
 DaemonSet once the operator pod is Ready, so PageBroker reads the operator's
 current configuration. PageBroker does not re-read it while running.
+
+Such a change does not move the default store, and new snapshots wait with
+`StoreNotReady` until a `Ready` store at the new location is the default. See
+[Default Store](#default-store).
 
 ## Node Cache
 
@@ -496,7 +572,15 @@ the sidecar:
   that volume. When the dump succeeds, PageBroker publishes it to the PVC: it
   renames any previous artifact for the same snapshot aside, then renames
   the new one into place. The destination path is briefly absent between those
-  two renames. A failed dump is aborted and never touches the PVC. A GPU CustomStorage checkpoint instead writes directly to a temporary directory beside the destination on the PVC; a failed one removes that temporary directory without promoting it, so it still never publishes a completed snapshot, but it does touch the PVC along the way.
+  two renames. A failed dump is aborted and never touches the PVC.
+  A checkpoint to a PVC with
+  [GPU CustomStorage](../get-started/prerequisites.md#gpu-customstorage) does
+  not use staging. PageBroker writes it directly to a temporary directory
+  beside the destination on the PVC. This is also true for a PVC store that a
+  `SnapshotStore` names. A failed checkpoint removes the temporary directory
+  and never publishes a snapshot, but it does write to the PVC. A GPU
+  checkpoint in the driver-managed format and a checkpoint to an S3 store use
+  staging.
 - **Restore.** By default (`pageBroker.restoreMode: direct`), CRIU restores
   directly from the artifact already on the PVC; nothing is copied into
   staging. Setting `pageBroker.restoreMode: staged` has PageBroker copy the
@@ -545,6 +629,27 @@ only if your node has more GPUs or a larger `pageBroker.stagingBytesPerGPU`.
 Each agent pod requests 10 CPU and 33Gi of memory in total by default, including
 the GPU engine transfer buffers. Nodes must have that allocatable capacity.
 Limits are not checked at scheduling time.
+
+#### Nodes Where CPU and GPU Share Memory
+
+On a node whose CPU and GPU share one memory pool, such as NVIDIA GB10
+(DGX Spark, 128 GB), the staging volume, PageBroker's GPU transfer buffers and
+the workload's own GPU memory all come out of the same RAM:
+
+- A checkpoint needs room in that pool for its staged CPU image while the
+  workload is still running. With GPU CustomStorage, the GPU state is written
+  to the snapshot volume directly and does not pass through staging.
+- Size the requests and limits for the node rather than keeping the defaults,
+  which assume a large multi-GPU node. On a dedicated DGX Spark serving one
+  model of about 30 GB, a 1Gi request and a 48Gi limit for the agent, 8Gi and
+  64Gi for PageBroker, and `pageBroker.staging.sizeLimit=40Gi` checkpoint the
+  Nemotron 3.5 Lightning NIM (about 27 GiB) in about 6 seconds and restore it
+  in 6 to 7 seconds.
+- The small requests do not reserve that memory. While checkpoints run, keep
+  other workloads' memory off the node, or raise the requests.
+- Keep `pageBroker.restoreMode` at `direct` (the default): a restore then
+  reads the CPU images from the snapshot volume instead of copying them into
+  staging.
 
 ### Why the Staging Volume Needs a Cap
 
@@ -642,7 +747,7 @@ installation:
 1. Select matching agent/operator/PageBroker images that implement the artifact
    contract, including the PageBroker PVC backend. Set
    `pageBroker.artifactAddressing=true` and keep
-   `operator.bindNewContents=false`. This configures compatible brokers while
+   `operator.bindNewContents=false`. This rolls out compatible brokers while
    allowing legacy snapshots throughout the rollout. Wait for the agent DaemonSet
    rollout to complete on every node before continuing.
 2. Set `operator.bindNewContents=true`, keeping
@@ -650,8 +755,7 @@ installation:
    binds; it does not roll the agents again. New contents now record the
    configured store and require publication descriptors.
 
-Both settings default to `false`, so the chart adds no artifact-backend
-arguments until explicitly enabled. Agent and PageBroker images must still
+Both settings default to `false`. Agent and PageBroker images must still
 match. A fresh installation with compatible images may enable both settings
 together, provided no checkpoints are submitted until all agents are ready.
 Existing unbound contents remain readable through the legacy path.
@@ -688,11 +792,254 @@ PageBroker image and the separate activation steps in
 [Enable Artifact Addressing](#enable-artifact-addressing); see
 [Other Backends](#other-backends) for `storage.type: s3`.
 
+### Default Store
+
+With `operator.bindNewContents` on, a request that names no store uses the
+`SnapshotStore` named by `storage.defaultStoreName`. With it off, such a request
+does not read the store. When the cluster has no store, the operator creates
+that store at start from the `storage.*` values. The operator never changes a
+store that exists.
+
+A request binds only through a store at the location of the `storage.*` values,
+and one location has one `Ready` store.
+
+- **Changed credentials, CA bundle, addressing or `allowHttp`:** the store keeps
+  its old settings. Edit the `SnapshotStore` too
+- **Changed endpoint, bucket, region or prefix:** the default store stays at the
+  old location, and new snapshots wait with `StoreNotReady`. Create a store at
+  the new location, set `storage.defaultStoreName` to its name, and run
+  `helm upgrade`:
+
+  ```yaml
+  apiVersion: nvidia.com/v1alpha1
+  kind: SnapshotStore
+  metadata:
+    name: default-2
+  spec:
+    s3:
+      endpoint: https://s3.example.com
+      region: us-east-1
+      bucket: new-bucket
+      prefix: snapshots
+  ```
+
+  The endpoint, region, bucket and prefix must equal the `storage.s3` values.
+  Write the endpoint with a lowercase scheme. Write the prefix in its cleaned
+  form: no leading or trailing `/`, no `//`, and no `.` segment. Leave `prefix`
+  out when the cleaned prefix is empty. Give the store the credentials Secret,
+  CA bundle and addressing of `storage.s3` too, and leave `addressing` out when
+  `storage.s3.addressing` is empty. Set `allowHTTP` to the value of
+  `storage.s3.allowHttp`. Set `credentialsSecretRef.key` to
+  `storage.s3.credentialsSecretKey` and
+  `caBundleConfigMapRef.key` to `storage.s3.caBundleConfigMapKey`. A store that
+  omits a key uses the default key, and the check fails when the object has no
+  such key.
+
+- **Another name at the same location:** stop creating snapshots, delete the
+  snapshots that use the old store, delete the old store, create the new store
+  at the same location, change `storage.defaultStoreName`, and run
+  `helm upgrade`. The old store is
+  removed only when no snapshot uses it, and the new store becomes `Ready` only
+  after that. Deleting a snapshot removes its data, so do this only when the
+  snapshots are no longer needed. If the operator restarts after you delete the
+  old store and before the new store exists, it creates a store with the old
+  name at the same location again. The new store is then `DuplicateStore`.
+  Delete the store that has the old name, and the new store becomes `Ready`
+
+A change of only `storage.defaultStoreName` restarts the operator and not the
+agents.
+
+### Create a Store
+
+A `SnapshotStore` is a cluster object that describes one place for snapshots.
+Set exactly one of `pvc` or `s3`. The location fields cannot change after you
+create the store.
+
+With `operator.bindNewContents` off, the operator checks only the default store.
+A request that names another store fails with `StoreNotReady`. Turn binding on
+after the agent rollout finishes; see
+[Enable Artifact Addressing](#enable-artifact-addressing).
+
+A PVC store uses a claim that the operator and every agent mount. With a PVC
+default store, the snapshot volume is mounted already, and the chart does not
+accept it in the list. Add any other claim to `storage.pvc.claimNames` first; see
+[Add Claims for PVC Stores](#add-claims-for-pvc-stores).
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotStore
+metadata:
+  name: team-a
+spec:
+  reclaimPolicy: Delete
+  pvc:
+    claimName: team-a-snapshots
+    subPath: prod
+```
+
+An S3 store names the bucket and, if it needs them, a Secret and a CA bundle in
+the Snapshot namespace. Without `credentialsSecretRef`, the store uses workload
+identity; see [Use Workload Identity for S3](#use-workload-identity-for-s3).
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotStore
+metadata:
+  name: fast-s3
+spec:
+  s3:
+    endpoint: https://s3.example.com
+    region: us-east-1
+    bucket: team-a
+    prefix: snapshots
+    credentialsSecretRef:
+      name: team-a-s3
+      key: credentials
+```
+
+With `operator.bindNewContents` on, the operator checks each store. It writes,
+reads, lists and deletes a test object, then sets the `Ready` condition. A store
+that is not `Ready` takes no new snapshots. The reason says why:
+
+| Reason | Cause |
+| --- | --- |
+| `ClaimNotMounted` | The operator does not mount the claim |
+| `CredentialsUnavailable` | The Secret or its key is missing or empty |
+| `DuplicateStore` | An older store has the same location. The message names it |
+| `InvalidLocation` | The location is not valid, or lies inside the `artifacts` directory of an older store |
+| `RestoreSettingsMismatch` | The CA bundle of the store differs from the CA bundle that PageBroker started with. Such a store could save snapshots, but could not restore them |
+| `StoreUnreachable` | The test object failed. The message names the step |
+| `StoreTerminating` | You deleted the store while content uses it |
+
+The operator keeps a store while content is bound to it. Two metrics show the
+state of each store: `snapshot_store_ready{store}` is 1 when the store is
+`Ready`, and `snapshot_store_bound_contents{store}` counts the content bound to
+it.
+
+The operator limits the Role of the agent to the Secrets and ConfigMaps that
+stores name, and every agent can read each of them. The chart does not mount
+the Secret of a store in a container. Each S3 store sets its own addressing
+mode in `spec.s3.addressing`, and a store that omits it uses `virtual`. Two S3
+stores can differ in endpoint, region, addressing mode and credentials. The CA
+bundle of each S3 store must equal the bundle of
+`storage.s3.caBundleConfigMapRef`; see
+[Optional S3 Settings](#optional-s3-settings).
+
+### Keep Snapshots with Retain
+
+`reclaimPolicy` says what happens to the data of a snapshot when its content is
+deleted. The store copies the value to the content when it binds, and the value
+cannot change after that. A new value applies to content bound later.
+
+- **`Delete`:** the operator removes the data with the content. This is the
+  default
+- **`Retain`:** the operator keeps the data. It writes
+  `artifacts/<content UID>/.retained` in the store and emits the event
+  `SnapshotsRetained`
+
+The operator also keeps every directory that has a `.retained` file, whatever
+the policy. To keep a snapshot that was bound before the upgrade, create the
+file yourself, and do not remove it before the content is deleted.
+
+With `Delete`, a deletion removes the artifacts that the content records, and a
+later sweep removes the rest of the directory. Sweeps run every
+`operator.artifactCleanup.scanInterval`, 10 minutes by default. A sweep removes
+at most `operator.artifactCleanup.batchSize` directories per store, 10 by
+default, so the removal can take several sweeps. A directory that no content
+used at the upgrade is never swept and needs a manual cleanup. When data stays
+after a deletion, see
+[The Data of a Deleted Snapshot Stays in the Store](../troubleshooting/checkpoints.md#the-data-of-a-deleted-snapshot-stays-in-the-store).
+
+### Share a Store Between Clusters
+
+Several clusters can use one location. Every snapshot directory has a file
+`.origin` with the ID of the cluster that wrote it. Each cluster deletes and
+sweeps only its own directories. The credentials of each cluster can still read
+and delete the snapshots of the others, so share a store only between clusters
+that trust each other. The directories of a cluster that you destroyed stay
+until you remove them.
+
+A store can lie inside another store, for example `team-a` and `team-a/prod`.
+Each store keeps its snapshots in its own `artifacts` directory. The operator
+refuses a store whose location is inside the `artifacts` directory of an older
+store.
+
+### Install with `rbac.create: false`
+
+With `rbac.create: false`, the chart creates no role for stores. Without these
+rules, the stores fail after the upgrade. Create them yourself:
+
+- **Operator, cluster-wide:** `snapshotstores` with `create`, `get`, `list`,
+  `watch`, `update` and `patch`; `snapshotstores/status` with `get`, `update`
+  and `patch`; `snapshotstores/finalizers` with `update`; `get` and `patch` on
+  the CRD `snapshotstores.nvidia.com`; and `get` on the namespace
+  `kube-system`, whose UID is the cluster ID.
+- **Operator, in the Snapshot namespace:** `get`, `list` and `watch` on Secrets
+  and ConfigMaps.
+- **Agent, cluster-wide:** `get`, `list` and `watch` on `snapshotstores`, and
+  `get` on the namespace `kube-system`.
+- **Agent, in the Snapshot namespace:** a Role bound to the service account of
+  the agent. With `rbac.create: false` the operator does not change this Role.
+  Add a rule with `get` on each Secret and ConfigMap that a store names, with
+  `resourceNames`, and change the rules when the stores change. Without a rule,
+  the agent gets `Forbidden`, and a checkpoint or restore fails with
+  `StoreUnavailable`.
+
+### One Installation per Cluster
+
+A cluster supports one Snapshot installation. The store, its status and its
+finalizer are cluster-wide, so two installations would change the same objects.
+
+A non-target artifact writer mounts the snapshot volume itself, and the
+operator cleans its artifacts below the default store. This needs a PVC default
+store. When the default store is S3, no snapshot volume is mounted for the
+operator. Non-target artifacts are therefore not supported in that installation,
+even when the job names a PVC store.
+
+### Limit a Store to Namespaces
+
+By default, a snapshot in any namespace can use a store. To reserve a store,
+list the namespaces in `allowedNamespaces`. The list is checked when
+`operator.bindNewContents` is on; with it off, a request for the default store
+does not read the store. When you create a store, set the list in its manifest:
+
+```yaml
+apiVersion: nvidia.com/v1alpha1
+kind: SnapshotStore
+metadata:
+  name: default
+spec:
+  allowedNamespaces:
+    from: List
+    names:
+      - team-a
+  s3:
+    endpoint: https://s3.example.com
+    region: us-east-1
+    bucket: snapshots
+```
+
+- **`from: List`:** only the namespaces in `names` can use the store. An empty
+  or absent `names` admits no namespace
+- **`from: All`, or no `allowedNamespaces`:** every namespace can use the store
+
+For a store that exists, change only the list:
+
+```bash
+kubectl patch snapshotstore default --type merge \
+  --patch '{"spec":{"allowedNamespaces":{"from":"List","names":["team-a"]}}}'
+```
+
+A `PodSnapshot` or a `SnapshotJob` in another namespace waits with
+`NamespaceNotAllowed` and continues when its namespace is added. The list can
+be edited. A snapshot that is already taken is not affected by an edit: its
+restore and its deletion do not read the list. The list applies to new content.
+A `PodSnapshot` that already has content continues with it when its namespace
+is removed from the list.
+
 ### How PageBroker Addresses Artifacts
 
-With `pageBroker.artifactAddressing=true`, the sidecar receives the resolved
-store configuration (`--storage-config /etc/snapshot/storage.yaml`) and derives
-the store identity from it at startup. Checkpoints bound to that store are addressed by
+Checkpoints bound to a store are addressed by
 identity rather than by path: the agent names the store, the content UID and
 the container, and PageBroker publishes the image at
 `artifacts/<contentUID>/containers/<name>/`, the same layout as before, with a
@@ -707,6 +1054,14 @@ outlives PageBroker's fixed 2h5m lifetime fails Commit with
 or a filesystem cleanup error can defer removal until a later sweep. Legacy
 path-addressed requests are unchanged, and content without a store binding
 keeps using them.
+
+Before the first file of such a checkpoint, PageBroker writes
+`artifacts/<contentUID>/.origin`. The file names the cluster that created the
+directory. Cleanup in one cluster then keeps the snapshots of another cluster
+that shares the store. PageBroker writes the file only when it is absent. Every
+writer of one snapshot writes the same content, so the content never changes.
+For what the store must support, see
+[Prerequisites](../get-started/prerequisites.md#cleanup-markers-in-a-snapshot-store).
 
 ## Diagnose Slow GPU Restores
 

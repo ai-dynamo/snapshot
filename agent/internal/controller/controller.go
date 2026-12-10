@@ -49,6 +49,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -96,6 +97,11 @@ type NodeController struct {
 	// checkpointGates holds a *checkpointGate per work order, while the agent waits for its
 	// source container to be ready for the checkpoint.
 	checkpointGates sync.Map
+
+	// startedCaptures maps a work order's name to a startedCapture once this agent process
+	// recorded that its checkpoint started. It is empty after a restart, which tells a checkpoint
+	// another process left interrupted from one this process is still retrying.
+	startedCaptures sync.Map
 	// hookExec runs a lifecycle hook's file action in its container, and
 	// hookHTTP sends its HTTP requests. Tests replace them.
 	hookExec lifecyclehooks.Execer
@@ -105,16 +111,36 @@ type NodeController struct {
 	nowFn            func() time.Time
 	requeueCaptureFn func(name string, after time.Duration)
 
+	// snapshotBoundFn reports whether the PodSnapshot of a content is bound
+	// to it: snapshotBoundToContent. Tests replace it.
+	snapshotBoundFn func(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (bool, error)
+
 	// postRestoreWaitFn waits between post-restore attempts: waitOrDone.
 	// Tests replace it.
 	postRestoreWaitFn func(ctx context.Context, d time.Duration) error
 
 	handledRestores sync.Map
 
+	// restoresWithoutStore holds a restoreStoreWait per UID of a pod whose
+	// restore is in progress and cannot use its store.
+	restoresWithoutStore sync.Map
+
 	// startedRestoreContainers holds, per restoreContainerKey, the ID of a
 	// restore destination container the NRI plugin saw start, so a restore
 	// begins before kubelet publishes the container in the Pod status.
 	startedRestoreContainers sync.Map
+
+	// stores reads the SnapshotStore objects. resolveStoreFn finds the store of
+	// bound content; nil skips the lookup. claims maps the claim of a PVC store
+	// to its mount path.
+	stores         snapshotstore.Source
+	resolveStoreFn func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
+	// clusterIDFn returns the cluster ID for the `.origin` record of a bound
+	// capture. Nil sends no record.
+	clusterIDFn func(context.Context) (string, error)
+	// readS3Fn reads the Secret and the CA bundle of an S3 store.
+	readS3Fn func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error)
+	claims   snapshotstore.Claims
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
 	// (podRefIndex). The source-pod informer uses it to map a pod event back to its work order.
@@ -220,10 +246,15 @@ const (
 	restorePodFinalizer                = "snapshot/restore-protection"
 	snapshotEventComponent             = "snapshot"
 	restoreSafetyRequeueInterval       = 30 * time.Second
+	// restoreStoreWaitTimeout is how long a restore in progress is retried
+	// while its store cannot be used.
+	restoreStoreWaitTimeout = 5 * time.Minute
 
 	// snapshotContentResyncInterval re-drives every PodSnapshotContent work order so a
 	// not-yet-Ready source pod is re-checked for quiesce without a busy loop.
 	snapshotContentResyncInterval = 10 * time.Second
+	// storeSyncTimeout is how long the start waits for the SnapshotStore objects.
+	storeSyncTimeout = 10 * time.Second
 
 	// waitingForCheckpointReadinessReason is the Event on the source Pod when
 	// the agent starts waiting for its checkpoint readiness probe.
@@ -316,7 +347,22 @@ func newDefaultController(
 		w.nodeCacheBasePath = types.NodeCacheBasePath
 	}
 	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.snapshotBoundFn = w.snapshotBoundToContent
 	w.checkpointFn = w.executorCheckpoint
+	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+		return snapshotstore.Resolve(w.stores, binding)
+	}
+	w.clusterIDFn = (&snapshotstore.ClusterIDReader{Clientset: clientset}).Get
+	w.readS3Fn = snapshotstore.S3Reader{Clientset: clientset, Namespace: os.Getenv("POD_NAMESPACE")}.Read
+	w.claims = snapshotstore.Claims{
+		BasePath:        cfg.Storage.BasePath,
+		ListedDirectory: types.ListedClaimsDirectory,
+		DefaultClaim:    cfg.Storage.ClaimName,
+		Listed:          cfg.Storage.ClaimNames,
+		MountPoints: func() (map[string]bool, error) {
+			return snapshotstore.ReadMountPoints("/proc/self/mountinfo")
+		},
+	}
 	w.fetchManifestFn = func(ctx context.Context, artifact *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		return executor.FetchArtifactManifest(ctx, cfg.PageBroker.ControlSocketPath, artifact)
 	}
@@ -386,16 +432,17 @@ func (w *NodeController) Run(ctx context.Context) error {
 	w.contentIndexer = contentInformer.GetIndexer()
 	// Handlers only enqueue: reconciling inline would block delivery for the length of a dump.
 	// The resync re-enqueues everything, which is the backstop for a not-yet-quiesced source.
-	if _, err := contentInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: w.enqueueContent,
-		UpdateFunc: func(_, newObj interface{}) {
-			w.enqueueContent(newObj)
-		},
-	}); err != nil {
+	if _, err := contentInformer.AddEventHandler(w.contentEventHandler()); err != nil {
 		return fmt.Errorf("failed to add snapshot-content informer handler: %w", err)
 	}
 	go dynFactory.Start(w.stopCh)
 	syncFuncs = append(syncFuncs, contentInformer.HasSynced)
+
+	// The stores are not in syncFuncs: during an upgrade the agent can start
+	// before the SnapshotStore CRD exists. The wait for them is bounded.
+	storeFactory := dynamicinformer.NewDynamicSharedInformerFactory(w.dynClient, snapshotContentResyncInterval)
+	w.stores = snapshotstore.InformerSource{Informer: storeFactory.ForResource(snapshotstore.GVR).Informer()}
+	go storeFactory.Start(w.stopCh)
 
 	// Source-pod informer: keyed on CaptureEligibleLabel, the promotion label reconcileCapture adds
 	// only after a source pod passes validation, so only validated pods feed the queue.
@@ -435,6 +482,10 @@ func (w *NodeController) Run(ctx context.Context) error {
 	if !cache.WaitForCacheSync(w.stopCh, syncFuncs...) {
 		return fmt.Errorf("failed to sync informer caches")
 	}
+	if !snapshotstore.WaitSynced(ctx, w.stores, storeSyncTimeout) {
+		w.log.Info("SnapshotStore objects are not read; bound content fails with StoreUnavailable until they are",
+			"waited", storeSyncTimeout)
+	}
 
 	go w.runRestoreQueue(ctx)
 	go w.runCaptureQueue(ctx)
@@ -471,6 +522,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		return
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	w.restoresWithoutStore.Delete(string(pod.UID))
 	prefix := string(pod.UID) + "/"
 	w.startedRestoreContainers.Range(func(key, _ any) bool {
 		if strings.HasPrefix(key.(string), prefix) {
@@ -613,6 +665,7 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 	if err != nil {
 		return w.handleRestorePreflightError(ctx, pod, err)
 	}
+	w.restoresWithoutStore.Delete(string(pod.UID))
 	if err := w.addRestoreFinalizer(ctx, pod); err != nil {
 		w.log.Error(err, "Failed to protect restore Pod", "pod", podKey)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreFinalizerUpdateFailedReason, err.Error())
@@ -643,7 +696,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	if err != nil {
 		return nil, err
 	}
-	artifact, err := w.resolveRestoreArtifact(fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), target, content)
+	artifact, err := w.resolveRestoreArtifact(ctx, fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), target, content)
 	if err != nil {
 		return nil, err
 	}
@@ -802,6 +855,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 // resolveRestoreArtifact returns the checkpoint a restore reads: a usable copy
 // in the node cache, otherwise the one in the snapshot store.
 func (w *NodeController) resolveRestoreArtifact(
+	ctx context.Context,
 	podKey string,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
@@ -810,7 +864,7 @@ func (w *NodeController) resolveRestoreArtifact(
 	if cached != nil {
 		return cached, nil
 	}
-	artifact, err := w.resolveStoreArtifact(podKey, target, content)
+	artifact, err := w.resolveStoreArtifact(ctx, podKey, target, content)
 	if err != nil {
 		return nil, err
 	}
@@ -874,12 +928,13 @@ func restoreSourceMessage(artifact *restoreArtifact) string {
 // resolveStoreArtifact resolves the checkpoint in the snapshot store: legacy
 // content by its directory, bound content by its published container.
 func (w *NodeController) resolveStoreArtifact(
+	ctx context.Context,
 	podKey string,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
 	if content.Spec.Storage != nil {
-		return w.resolveBoundRestoreArtifact(target, content)
+		return w.resolveBoundRestoreArtifact(ctx, target, content)
 	}
 	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, target.ContentUID, target.SourceContainerName)
 	if err != nil {
@@ -890,7 +945,7 @@ func (w *NodeController) resolveStoreArtifact(
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) {
 			w.log.Error(err, "Unable to inspect restore artifact", "pod", podKey, "artifact_path", path)
-			return nil, newRestorePendingError("ArtifactPending", fmt.Sprintf("Unable to inspect artifact %s; retrying", path))
+			return nil, newRestorePendingError(artifactPendingReason, fmt.Sprintf("Unable to inspect artifact %s; retrying", path))
 		}
 		return nil, err
 	}
@@ -907,9 +962,14 @@ func (w *NodeController) resolveStoreArtifact(
 }
 
 func (w *NodeController) resolveBoundRestoreArtifact(
+	ctx context.Context,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
+	storage, err := w.resolveStorage(ctx, content.Spec.Storage)
+	if err != nil {
+		return nil, err
+	}
 	if content.Status.Storage != nil {
 		for _, published := range content.Status.Storage.Artifacts {
 			if published.ContainerName != target.SourceContainerName {
@@ -922,12 +982,63 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 				PublishedArtifact: &pagebroker.PublishedArtifact{
 					StoreId:        content.Spec.Storage.StoreID,
 					ArtifactHandle: published.ArtifactHandle,
+					Storage:        storage,
 				},
 			}, nil
 		}
 	}
-	return nil, newRestorePendingError("ArtifactPending",
+	return nil, newRestorePendingError(artifactPendingReason,
 		fmt.Sprintf("Waiting for a published artifact for container %s", target.SourceContainerName))
+}
+
+// resolveStorage returns the store of a binding as PageBroker addresses it. It
+// fails with a StoreUnavailable error when the store cannot be used on this
+// node. A PVC store is the directory of the store on its claim. An S3 store is
+// its location with the contents of its Secret and CA bundle, read now.
+func (w *NodeController) resolveStorage(ctx context.Context, binding *snapshotv1alpha1.CheckpointStorageBinding) (*pagebroker.StorageBackend, error) {
+	if w.resolveStoreFn == nil {
+		return nil, nil
+	}
+	store, err := w.resolveStoreFn(binding)
+	if err != nil {
+		return nil, err
+	}
+	if s3Spec := store.Spec.S3; s3Spec != nil {
+		return w.s3Storage(ctx, s3Spec)
+	}
+	if store.Spec.PVC == nil {
+		return nil, nil
+	}
+	directory, err := w.claims.StoreDirectory(store.Spec.PVC)
+	if err != nil {
+		return nil, err
+	}
+	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_Filesystem{
+		Filesystem: &pagebroker.FilesystemStorage{Directory: &directory},
+	}}, nil
+}
+
+// s3Storage returns an S3 store as PageBroker addresses it. The credentials
+// and the CA bundle go in every request, because PageBroker keeps neither.
+func (w *NodeController) s3Storage(ctx context.Context, spec *snapshotv1alpha1.S3StoreSpec) (*pagebroker.StorageBackend, error) {
+	var access snapshotstore.S3Access
+	if w.readS3Fn != nil {
+		var err error
+		if access, err = w.readS3Fn(ctx, spec); err != nil {
+			return nil, err
+		}
+	}
+	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_S3{S3: &pagebroker.S3Storage{
+		Endpoint:       spec.Endpoint,
+		Region:         spec.Region,
+		Bucket:         spec.Bucket,
+		Prefix:         spec.Prefix,
+		Credentials:    access.Credentials,
+		Addressing:     spec.Addressing,
+		AllowHttp:      spec.AllowHTTP,
+		CaBundle:       access.CABundle,
+		SettingsDigest: access.SettingsDigest(),
+	}}}, nil
 }
 
 // restorePodContainers owns one restore pass for the Pod. Workers never write
@@ -1561,15 +1672,59 @@ func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, ca
 	return err != nil
 }
 
+// restoreWithoutStore records that a restore in progress cannot use its store.
+// It returns the time of the first record for the pod, and whether the message
+// is the one of the previous record.
+func (w *NodeController) restoreWithoutStore(pod *corev1.Pod, message string) (time.Time, bool) {
+	wait := restoreStoreWait{since: w.nowFn(), message: message}
+	previous, loaded := w.restoresWithoutStore.Load(string(pod.UID))
+	if loaded {
+		wait.since = previous.(restoreStoreWait).since
+	}
+	w.restoresWithoutStore.Store(string(pod.UID), wait)
+	return wait.since, loaded && previous.(restoreStoreWait).message == message
+}
+
 func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	var incompatible *compat.IncompatibleError
 	if errors.As(cause, &incompatible) {
 		return w.refuseRestore(ctx, pod, incompatible)
 	}
 
+	var unavailable *snapshotstore.UnavailableError
+	if errors.As(cause, &unavailable) {
+		message := unavailable.Message
+		// This restore has started: its store lookup passed then, so the
+		// failure is likely temporary. The restore is not failed at once,
+		// because it can be complete with only the post-restore action left.
+		// It is retried for restoreStoreWaitTimeout.
+		if restoreInProgress(pod) {
+			since, reported := w.restoreWithoutStore(pod, message)
+			if w.nowFn().Sub(since) < restoreStoreWaitTimeout {
+				if !reported {
+					w.log.Info("Restore remains in progress while its store cannot be used", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "message", message)
+					emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, snapshotstore.ReasonStoreUnavailable, message)
+				}
+				return true
+			}
+			message = fmt.Sprintf("%s for %s while the restore was in progress", message, restoreStoreWaitTimeout)
+		}
+		w.log.Error(cause, "Restore request failed", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
+		err := w.finishRestore(ctx, pod, corev1.ConditionFalse, snapshotstore.ReasonStoreUnavailable, message)
+		if err == nil {
+			w.restoresWithoutStore.Delete(string(pod.UID))
+		}
+		return err != nil
+	}
+
 	var pending *restorePendingError
 	if !errors.As(cause, &pending) {
 		return w.failRestorePod(ctx, pod, cause)
+	}
+	if pending.reason == artifactPendingReason {
+		// The store lookup passed before the artifact was missing, so the wait for the store ends here
+		// and a later outage starts a new one.
+		w.restoresWithoutStore.Delete(string(pod.UID))
 	}
 
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
@@ -1588,9 +1743,20 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	return true
 }
 
+func (w *NodeController) contentEventHandler() cache.ResourceEventHandlerFuncs {
+	return cache.ResourceEventHandlerFuncs{
+		AddFunc: w.enqueueContent,
+		UpdateFunc: func(_, newObj interface{}) {
+			w.enqueueContent(newObj)
+		},
+		DeleteFunc: w.enqueueContent,
+	}
+}
+
 func (w *NodeController) enqueueContent(obj interface{}) {
-	if name, ok := contentNameFromInformerObj(obj); ok {
-		w.captureQueue.Add(name)
+	// PodSnapshotContent is cluster-scoped, so the informer key is its name.
+	if key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(obj); err == nil {
+		w.captureQueue.Add(key)
 	}
 }
 
@@ -1749,6 +1915,13 @@ func findRestoredCondition(pod *corev1.Pod) *corev1.PodCondition {
 	return nil
 }
 
+// restoreStoreWait is since when a restore has been without its store, and
+// the message of the last event about it.
+type restoreStoreWait struct {
+	since   time.Time
+	message string
+}
+
 func restoreInProgress(pod *corev1.Pod) bool {
 	condition := findRestoredCondition(pod)
 	return condition != nil && condition.Status == corev1.ConditionFalse && condition.Reason == podcontract.RestoreReasonInProgress
@@ -1779,6 +1952,10 @@ func hasFinalizer(pod *corev1.Pod, finalizer string) bool {
 	}
 	return false
 }
+
+// artifactPendingReason is the reason of a restore that waits for its artifact. The store lookup
+// comes first, so a restore that reaches it has found its store.
+const artifactPendingReason = "ArtifactPending"
 
 func newRestorePendingError(reason, message string) error {
 	return &restorePendingError{reason: reason, message: message}

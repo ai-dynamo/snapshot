@@ -285,7 +285,8 @@ jobs:
           echo "::add-mask::${access_key}"
           echo "::add-mask::${secret_key}"
           # The store is on the node's network, so each run takes its own pair of
-          # ports, above the Kubernetes node ports.
+          # ports, from 20000 to 29998, below the Kubernetes node ports (30000 to
+          # 32767) and above the range of the S3 store job (10000 to 19998).
           port=$((20000 + (GITHUB_RUN_ID % 5000) * 2))
           export SNAPSHOT_E2E_S3_PORT="${port}"
           export SNAPSHOT_E2E_S3_CONSOLE_PORT="$((port + 1))"

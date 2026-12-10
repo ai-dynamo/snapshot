@@ -38,7 +38,9 @@ For the defaults a new chart version can change, see
 
 During the upgrade:
 
-- The node agent restarts on each GPU node.
+- The node agent restarts on each GPU node. Let running checkpoints finish
+  before you upgrade. A checkpoint that the restart interrupts fails with
+  `CheckpointInterrupted`.
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
 - Snapshots taken with an older version still restore. If one cannot, the
@@ -47,6 +49,31 @@ During the upgrade:
 If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
 agent needs.
+
+### Pod Groups
+
+With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
+of the agent. Helm can finish before all coordinator Pods are ready, even with
+`--wait`. After the upgrade, check the rollout with your DaemonSet name and
+namespace.
+
+```bash
+kubectl rollout status daemonset/snapshot-coordinator --namespace snapshot
+```
+
+See [A Coordinator Pod Stays Unready](../troubleshooting/agent.md#a-coordinator-pod-stays-unready).
+
+Changing values used only by the coordinator, such as `coordinator.resources`,
+rolls the coordinator Pods. Switching between
+built-in and external TLS also rolls the operator. Agents with pod group
+support use `coordinator.port` and the trust settings to connect.
+
+When a coordinator shuts down, its open sessions fail with `CoordinatorLost`.
+Let group work finish before you upgrade or change values that roll the
+coordinator Pods.
+
+The coordinator listens on its Pod's IP, so other services on the node can
+use the same port numbers.
 
 ## Supported Upgrades
 
@@ -59,7 +86,9 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
   three minor versions.
 - The order in which the parts finish does not matter. The new operator works
   with the old node agents, and the new node agents work with the old operator
-  and CRDs, while the rollout completes.
+  and CRDs, while the rollout completes. Until the CRDs are updated, an agent
+  that fails an interrupted checkpoint cannot stop its source container. If
+  that container stays stopped, delete the source Pod.
 
 ## How the CRDs Are Updated
 
@@ -81,7 +110,8 @@ Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 6}
+Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
+CRDs already up to date, no changes applied  {"count": 7}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`

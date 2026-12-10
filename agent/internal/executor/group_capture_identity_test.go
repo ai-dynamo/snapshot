@@ -261,7 +261,7 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 			recorded := false
 			req := CheckpointRequest{
 				ContentUID: "content", ContainerName: "main", ContainerID: "source", PodIP: "10.0.0.1", Group: member,
-				RecordMemberStarted: func(context.Context) error {
+				RecordStarted: func(context.Context) error {
 					recorded = true
 					if tc.exitPhase == "record" {
 						reap()

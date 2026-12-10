@@ -594,6 +594,7 @@ func TestCheckpointBoundSendsArtifactTarget(t *testing.T) {
 	target := &pagebroker.ArtifactTarget{
 		StoreId:  storeID,
 		Artifact: &pagebroker.ArtifactIdentity{ArtifactUid: "content-uid", ContainerName: "main"},
+		Origin:   []byte(`{"version":1}`),
 	}
 	listener := listenPageBroker(t)
 	server := make(chan error, 1)
@@ -643,7 +644,7 @@ func TestCheckpointBoundSendsArtifactTarget(t *testing.T) {
 	defer cancel()
 	// Inspection precedes preparation; stop at the broker before CUDA or CRIU executes.
 	_, err := checkpoint(ctx, nil, logr.Discard(), CheckpointRequest{
-		ContentUID: "content-uid", ContainerName: "main", StoreID: storeID,
+		ContentUID: "content-uid", ContainerName: "main", StoreID: storeID, Origin: []byte(`{"version":1}`),
 	}, cfg, func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 		return &types.CheckpointContainerSnapshot{}, 0, nil
 	})
@@ -873,6 +874,76 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 		phases = append(phases, phase)
 	}
 	assert.Equal(t, []string{"prepare"}, phases, "a dump the broker never heard about must not be released")
+}
+
+// The start is recorded before the first step that changes the workload. A
+// record that cannot be written, or a source that changed while it was
+// written, stops the capture there, with no source to recover.
+func TestCheckpointRecordsTheStartBeforeItChangesTheWorkload(t *testing.T) {
+	recordFailed := errors.New("apiserver unavailable")
+	dumpFailed := errors.New("dump failed")
+	for _, tc := range []struct {
+		name         string
+		recordErr    error
+		changeSource bool
+		want         []string
+		wantErr      error
+		wantStep     Step
+	}{
+		{name: "the record lands", want: []string{"record", "capture"}, wantErr: dumpFailed},
+		{name: "the record cannot be written", recordErr: recordFailed, want: []string{"record"},
+			wantErr: recordFailed, wantStep: StepRecordStart},
+		{name: "the source changes while the record is written", changeSource: true, want: []string{"record"},
+			wantErr: ErrPinnedContainerChanged, wantStep: StepInspectSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workingDirectory := t.TempDir()
+			t.Chdir(workingDirectory)
+			requests := make(chan string, 4)
+			cfg := &types.AgentConfig{
+				Storage:    types.StorageSpec{BasePath: t.TempDir()},
+				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
+			}
+
+			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
+			var order []string
+			req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main", ContainerID: "source",
+				RecordStarted: func(context.Context) error {
+					order = append(order, "record")
+					if tc.changeSource {
+						rt.pid = 2
+					}
+					return tc.recordErr
+				}}
+			originalCapture := captureCheckpointFunc
+			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+			captureCheckpointFunc = func(context.Context, *criurpc.CriuOpts, *types.CRIUSettings, *types.CheckpointManifest,
+				*types.CheckpointContainerSnapshot, string, string, logr.Logger, *pagebroker.CustomStorageExecution,
+				CheckpointRequest, func() error,
+			) (*checkpointPhaseTimings, error) {
+				order = append(order, "capture")
+				return nil, dumpFailed
+			}
+
+			_, err := checkpoint(context.Background(), rt, logr.Discard(), req, cfg,
+				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+					return &types.CheckpointContainerSnapshot{PID: 1, RootFS: workingDirectory}, 0, nil
+				})
+
+			assert.Equal(t, tc.want, order)
+			// The staging is prepared before the record, so a failed record
+			// must release it too.
+			assert.Equal(t, []string{"prepare", "abort"}, received(requests))
+			require.ErrorIs(t, err, tc.wantErr)
+			_, suspended := SuspendedSourceOf(err)
+			if tc.wantErr == dumpFailed {
+				assert.True(t, suspended)
+				return
+			}
+			assert.Equal(t, tc.wantStep, StepOf(err))
+			assert.False(t, suspended, "a capture that never started left no source to recover")
+		})
+	}
 }
 
 // The suspend is already paid for, so a dump that fails against a tree CRIU can

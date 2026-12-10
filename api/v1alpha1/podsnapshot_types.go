@@ -31,10 +31,12 @@ const (
 	PodSnapshotConditionReady = "Ready"
 	// PodSnapshotConditionFailed is True when the checkpoint or binding failed terminally.
 	PodSnapshotConditionFailed = "Failed"
-	// PodSnapshotConditionStarted is True on a group member's PodSnapshotContent
-	// once the node agent is about to take the member's first irreversible
-	// step. The agent sets it once and never removes it; its
-	// lastTransitionTime is the member's startedAt in its PodGroupSnapshot.
+	// PodSnapshotConditionStarted is True on a PodSnapshotContent once the node
+	// agent is about to take the checkpoint's first irreversible step, for a
+	// Pod checkpointed on its own and for a group member. The agent sets it
+	// once and never removes it. A checkpoint that started is never run again
+	// by an agent that restarted. On a group member its lastTransitionTime is
+	// the member's startedAt in its PodGroupSnapshot.
 	PodSnapshotConditionStarted = "Started"
 )
 
@@ -89,6 +91,13 @@ type PodSnapshotSpec struct {
 	// it creates.
 	// +optional
 	PodGroup *PodGroupSnapshotMembership `json:"podGroup,omitempty"`
+
+	// SnapshotStoreName is the SnapshotStore that holds the snapshot.
+	// Empty means the default store.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	// +optional
+	SnapshotStoreName string `json:"snapshotStoreName,omitempty"`
 }
 
 // PodSnapshotSource identifies the workload a PodSnapshot was taken from.

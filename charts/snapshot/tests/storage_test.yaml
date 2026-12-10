@@ -27,7 +27,7 @@ tests:
           pattern: 'storage:\s+type: "pvc"\s+basePath: "/checkpoints"'
       - notMatchRegex:
           path: data["config.yaml"]
-          pattern: 'pvc:|claimName:|namespace:|storeID:'
+          pattern: 'pvc:|namespace:|storeID:'
 
   - it: uses a custom existing claim for the resolved identity and both mounts
     set:
@@ -61,7 +61,7 @@ tests:
     asserts:
       - notContains:
           path: spec.template.spec.containers[1].args
-          content: --storage-config
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
       - notContains:
           path: spec.template.spec.containers[1].args
           content: /etc/snapshot/storage.yaml
@@ -100,6 +100,8 @@ tests:
               items:
                 - key: storage.yaml
                   path: storage.yaml
+                - key: pagebroker-s3-limits.json
+                  path: pagebroker-s3-limits.json
 
   - it: gives the manager the same resolved backend configuration as PageBroker
     template: templates/operator-deployment.yaml
@@ -125,14 +127,16 @@ tests:
               items:
                 - key: storage.yaml
                   path: storage.yaml
+                - key: pagebroker-s3.yaml
+                  path: pagebroker-s3.yaml
 
   - it: prepares compatible brokers while keeping new content unbound
     set:
       pageBroker.artifactAddressing: true
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[1].args
-          content: --storage-config
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
         template: templates/daemonset.yaml
       - notContains:
           path: spec.template.spec.containers[0].args
@@ -144,9 +148,9 @@ tests:
       pageBroker.artifactAddressing: true
       operator.bindNewContents: true
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[1].args
-          content: --storage-config
+          content: /etc/snapshot-s3/pagebroker-s3-config.json
         template: templates/daemonset.yaml
       - contains:
           path: spec.template.spec.containers[0].args
@@ -270,7 +274,7 @@ tests:
             persistentVolumeClaim:
               claimName: snapshot-pvc
 
-  - it: mounts the shared S3 credentials file into the operator
+  - it: gives the operator no credentials file even with a credentials secret
     template: templates/operator-deployment.yaml
     set:
       storage.type: s3
@@ -280,24 +284,19 @@ tests:
       storage.s3.credentialsSecretRef: s3-creds
       operator.bindNewContents: true
     asserts:
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].args
           content: --artifact-cleanup-s3-credentials-path=/etc/snapshot-s3-credentials/credentials
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[0].volumeMounts
           content:
             name: s3-credentials
-            mountPath: /etc/snapshot-s3-credentials
-            readOnly: true
-      - contains:
+          any: true
+      - notContains:
           path: spec.template.spec.volumes
           content:
             name: s3-credentials
-            secret:
-              secretName: s3-creds
-              items:
-                - key: credentials
-                  path: credentials
+          any: true
 
   - it: renders an S3 install without a credentials secret
     template: templates/configmap.yaml
@@ -584,27 +583,3 @@ tests:
     asserts:
       - failedTemplate:
           errorMessage: storage.s3.credentialEndpoint.tokenExpirationSeconds must be at least 600
-
-  - it: honours a custom shared credentials secret key
-    template: templates/operator-deployment.yaml
-    set:
-      storage.type: s3
-      storage.s3.endpoint: https://s3.example.com
-      storage.s3.region: us-east-1
-      storage.s3.bucket: snapshot-bucket
-      storage.s3.credentialsSecretRef: s3-creds
-      storage.s3.credentialsSecretKey: aws-credentials
-      operator.bindNewContents: true
-    asserts:
-      - contains:
-          path: spec.template.spec.containers[0].args
-          content: --artifact-cleanup-s3-credentials-path=/etc/snapshot-s3-credentials/aws-credentials
-      - contains:
-          path: spec.template.spec.volumes
-          content:
-            name: s3-credentials
-            secret:
-              secretName: s3-creds
-              items:
-                - key: aws-credentials
-                  path: aws-credentials

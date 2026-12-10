@@ -54,6 +54,7 @@ type fakeRuntime struct {
 	containerIDByPod     string
 	resolvedContainerIDs []string
 	resolveContainerPID  int
+	terminateContainerFn func(context.Context, string) error
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID string
 }
@@ -100,7 +101,10 @@ func (r *fakeRuntime) ContainerState(context.Context, string) (runtimeapi.Contai
 	return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("not implemented")
 }
 
-func (r *fakeRuntime) TerminateContainer(_ context.Context, _ string) error {
+func (r *fakeRuntime) TerminateContainer(ctx context.Context, id string) error {
+	if r.terminateContainerFn != nil {
+		return r.terminateContainerFn(ctx, id)
+	}
 	return errors.New("not implemented")
 }
 
@@ -200,6 +204,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	// Set the clock and requeue as newDefaultController does.
 	w.nowFn = time.Now
 	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.snapshotBoundFn = snapshotAlwaysBound
 	t.Cleanup(w.restoreQueue.ShutDown)
 	return w
 }
@@ -638,6 +643,7 @@ func TestIsRestoreTerminalRequiresKnownTerminalOutcome(t *testing.T) {
 		{name: "partially succeeded", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonPartiallySucceeded, want: true},
 		{name: "in progress", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonInProgress},
 		{name: "incompatible", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonIncompatible, want: true},
+		{name: "store unavailable", status: corev1.ConditionFalse, reason: podcontract.RestoreReasonStoreUnavailable, want: true},
 		{name: "unknown status", status: corev1.ConditionUnknown, reason: podcontract.RestoreReasonSucceeded},
 	}
 

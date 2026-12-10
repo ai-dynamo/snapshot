@@ -227,7 +227,7 @@ func TestGroupCheckpointThatCuInterposeRefusesNeverCommits(t *testing.T) {
 	recorded := false
 	req := CheckpointRequest{
 		ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
-		RecordMemberStarted: func(context.Context) error {
+		RecordStarted: func(context.Context) error {
 			recorded = true
 			return nil
 		},
@@ -689,7 +689,7 @@ func TestGroupCheckpointRecordsThatTheMemberStartedBeforeItsFirstIrreversibleSte
 			name:      "the record cannot be written",
 			recordErr: errors.New("the API server refused the write"),
 			wantSteps: []string{"record"},
-			wantStep:  StepRecordGroupStart,
+			wantStep:  StepRecordStart,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -708,7 +708,7 @@ func TestGroupCheckpointRecordsThatTheMemberStartedBeforeItsFirstIrreversibleSte
 			}
 			req := CheckpointRequest{
 				ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
-				RecordMemberStarted: func(context.Context) error {
+				RecordStarted: func(context.Context) error {
 					steps = append(steps, "record")
 					return tc.recordErr
 				},
@@ -830,7 +830,7 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 			started := make(chan struct{})
 			req := CheckpointRequest{
 				ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
-				RecordMemberStarted: func(context.Context) error {
+				RecordStarted: func(context.Context) error {
 					steps <- "record"
 					close(started)
 					return nil
@@ -896,7 +896,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 		ContentUID: "content-uid", ContainerID: "source", ContainerName: "main", PodIP: "10.0.0.1", Group: member,
 		DumpRetriesRemaining: 3,
 		DumpWorthRepeating:   func(error) (bool, string) { return true, "" },
-		RecordMemberStarted: func(context.Context) error {
+		RecordStarted: func(context.Context) error {
 			steps <- "record"
 			close(started)
 			return nil

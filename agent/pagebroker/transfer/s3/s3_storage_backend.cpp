@@ -11,7 +11,6 @@
 
 #include "transfer/filesystem/filesystem_storage.hpp"
 #include "transfer/engine/transfer_engine.hpp"
-#include <nlohmann/json.hpp>
 #include <string_view>
 
 namespace snapshot::pagebroker {
@@ -21,60 +20,25 @@ constexpr char kS3UriPrefix[] = "s3://";
 constexpr char kPayloadDirectory[] = "data";
 const std::string kPayloadPrefix = std::string(kPayloadDirectory) + "/";
 
-constexpr char kArtifactsPrefix[] = "artifacts/";
-constexpr char kContainersComponent[] = "/containers/";
-constexpr std::size_t kMaxArtifactUidBytes = 256;
-constexpr std::size_t kMaxContainerNameBytes = 63;
-
-void
-ValidateArtifactIdentity(std::string_view uid, std::string_view container)
-{
-  if (uid.empty() || uid.size() > kMaxArtifactUidBytes || uid == "." || uid == ".." ||
-      uid.find_first_of("/\\") != uid.npos)
-    throw std::invalid_argument("invalid artifact UID");
-  try {
-    (void)nlohmann::json(std::string(uid)).dump(); // Validate UTF-8 before decoding below.
-  }
-  catch (const nlohmann::json::type_error&) {
-    throw std::invalid_argument("invalid artifact UID");
-  }
-  // Match the Go identity contract's Unicode whitespace and control exclusions.
-  for (std::size_t i = 0; i < uid.size();) {
-    auto code = static_cast<unsigned char>(uid[i++]);
-    unsigned point = code;
-    if (code >= 0xc0) {
-      const unsigned continuation = code < 0xe0 ? 1 : code < 0xf0 ? 2 : 3;
-      point = code & (0x7f >> (continuation + 1));
-      for (unsigned n = 0; n < continuation; ++n)
-        point = (point << 6) | (static_cast<unsigned char>(uid[i++]) & 0x3f);
-    }
-    if (point <= 0x20 || (point >= 0x7f && point <= 0xa0) || point == 0x1680 ||
-        (point >= 0x2000 && point <= 0x200a) || point == 0x2028 || point == 0x2029 ||
-        point == 0x202f || point == 0x205f || point == 0x3000)
-      throw std::invalid_argument("invalid artifact UID");
-  }
-  auto alnum = [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'); };
-  if (container.empty() || container.size() > kMaxContainerNameBytes ||
-      !alnum(container.front()) || !alnum(container.back()) ||
-      !std::all_of(container.begin(), container.end(), [&](char c) { return alnum(c) || c == '-'; }))
-    throw std::invalid_argument("invalid artifact container name");
-}
+const std::string kArtifactsPrefix = std::string(kArtifactsDirectory) + "/";
+const std::string kContainersComponent = "/" + std::string(kContainersDirectory) + "/";
 
 void
 ValidateArtifactHandle(std::string_view handle)
 {
   if (!handle.starts_with(kArtifactsPrefix))
     throw std::invalid_argument("invalid S3 artifact handle");
-  handle.remove_prefix(sizeof(kArtifactsPrefix) - 1);
+  handle.remove_prefix(kArtifactsPrefix.size());
   const auto separator = handle.find(kContainersComponent);
   if (separator == handle.npos)
     throw std::invalid_argument("invalid S3 artifact handle");
-  ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
+  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + kContainersComponent.size()));
 }
 
 }  // namespace
 
-S3StorageBackend::S3StorageBackend(S3Config config) : config_(std::move(config))
+S3StorageBackend::S3StorageBackend(S3Config config, std::shared_ptr<S3OperationPermits> operation_permits)
+    : config_(std::move(config)), operation_permits_(std::move(operation_permits))
 {
   if (config_.bucket.empty() || config_.store_id.empty())
     throw std::invalid_argument("S3 checkpoint storage is not configured");
@@ -92,7 +56,7 @@ S3Client&
 S3StorageBackend::Client() const
 {
   std::call_once(client_once_, [this] {
-    client_ = std::make_unique<S3Client>(config_.transfer.connection, config_.transfer.upload_limits);
+    client_ = std::make_unique<S3Client>(config_.transfer.connection, config_.transfer.upload_limits, operation_permits_);
   });
   return *client_;
 }
@@ -119,8 +83,8 @@ S3StorageBackend::ResolveTarget(const ArtifactTarget& target) const
     throw std::invalid_argument("artifact target requires a store ID");
   if (target.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "target belongs to another store");
-  ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
-  const auto handle = std::string(kArtifactsPrefix) + identity.artifact_uid() + kContainersComponent + identity.container_name();
+  filesystem_storage::ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
+  const auto handle = kArtifactsPrefix + identity.artifact_uid() + kContainersComponent + identity.container_name();
   PublishedArtifact artifact;
   artifact.set_store_id(config_.store_id);
   artifact.set_artifact_handle(handle);
@@ -136,14 +100,19 @@ S3StorageBackend::ValidateArtifactDescriptor(const PublishedArtifact& storage) c
   if (storage.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "artifact belongs to another store");
   ValidateArtifactHandle(storage.artifact_handle());
-  Object(storage, std::string(kPayloadPrefix) + kCheckpointManifestName).Validate();
+  Object(storage, std::string(kPayloadPrefix) + kManifestName).Validate();
 }
 
 S3ObjectLocation
 S3StorageBackend::Object(const PublishedArtifact& storage, const std::string& key) const
 {
-  const auto prefix = config_.prefix.empty() ? "" : config_.prefix + "/";
-  return {config_.bucket, prefix + storage.artifact_handle() + "/" + key};
+  return {config_.bucket, KeyPrefix() + storage.artifact_handle() + "/" + key};
+}
+
+std::string
+S3StorageBackend::KeyPrefix() const
+{
+  return config_.prefix.empty() ? "" : config_.prefix + "/";
 }
 
 void
@@ -160,8 +129,7 @@ S3StorageBackend::BuildCheckpointInventory(const Path& source, const PublishedAr
   auto inventory = filesystem_storage::BuildCheckpointInventory(source, cancellation, kMaxCheckpointEntries);
   (void)SerializeCheckpointIndex(inventory);
   for (const auto& file : inventory.files) {
-    const auto object = Object(storage, kPayloadPrefix + file.relative_path.generic_string());
-    object.Validate();
+    Object(storage, kPayloadPrefix + file.relative_path.generic_string()).Validate();
     config_.transfer.upload_limits.ValidateFileSize(file.size_bytes);
   }
   return inventory;
@@ -223,7 +191,7 @@ S3StorageBackend::LoadCheckpointInventory(const PublishedArtifact& storage, bool
     throw CheckpointError(Failure::ARTIFACT_NOT_FOUND, "checkpoint index not found");
   auto inventory = ParseCheckpointIndex(*text);
   if (metadata_only) {
-    std::erase_if(inventory.files, [](const auto& file) { return file.relative_path != kCheckpointManifestName; });
+    std::erase_if(inventory.files, [](const auto& file) { return file.relative_path != kManifestName; });
     inventory.directories.clear();
     inventory.root_permissions = fs::perms::owner_all;
     inventory.files.front().permissions = fs::perms::owner_read | fs::perms::owner_write;
@@ -249,13 +217,49 @@ S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, bool metadata
   return prepared;
 }
 
+S3ObjectLocation
+S3StorageBackend::OriginObject(const PublishedArtifact& storage) const
+{
+  ValidateArtifactHandle(storage.artifact_handle());
+  const auto& handle = storage.artifact_handle();
+  // The content UID starts after the prefix, so a UID that equals the name of
+  // the containers directory is not taken for the separator.
+  const auto directory = handle.substr(0, handle.find(kContainersComponent, kArtifactsPrefix.size()));
+  return {config_.bucket, KeyPrefix() + directory + "/" + kOriginName};
+}
+
+void
+S3StorageBackend::WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const
+{
+  if (origin.empty())
+    return;
+  const auto object = OriginObject(storage);
+  auto& client = Client();
+  if (client.Head(object, cancellation).has_value())
+    return;
+  try {
+    client.Put(object, origin, kMaxOriginBytes, cancellation);
+  }
+  catch (const S3Error&) {
+    // A concurrent writer may have created the object between the check and the write.
+    if (client.Head(object, cancellation).has_value())
+      return;
+    throw;
+  }
+}
+
 void
 S3StorageBackend::PublishCheckpoint(const Path& source, CheckpointInventory inventory, CheckpointPublication& publication,
     Cancellation cancellation) const
 {
   if (publication.pending_index.empty()) {
     CheckCheckpointDestination(publication.artifact, cancellation);
+    WriteOrigin(publication.artifact, publication.origin, cancellation);
     publication.pending_index = UploadCheckpointPayloads(source, inventory, publication.artifact, cancellation);
+  }
+  else if (!publication.origin.empty() && !Client().Head(OriginObject(publication.artifact), cancellation)) {
+    // Cleanup removed the artifact after the upload, so the index would name missing payload.
+    throw CheckpointError(Failure::STORAGE_ERROR, "the artifact was removed before its index was published");
   }
   // Retry the saved index verbatim when the preceding publication outcome was uncertain.
   PublishIndex(publication.artifact, publication.pending_index, cancellation);

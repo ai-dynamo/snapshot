@@ -3,9 +3,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <iterator>
+#include <string>
 #include <system_error>
+#include <vector>
 
 #include "tests/temporary_directory.hpp"
 #include "transfer/engine/transfer_engine.hpp"
@@ -101,5 +107,118 @@ TEST(FilesystemStorageTest, AppliesOnlyKnownRestorePermissions)
     EXPECT_EQ(fs::status(destination / "nested/image").permissions(), known ? fs::perms::owner_read : file_mode);
     EXPECT_EQ(fs::file_size(destination / "nested/image"), 5u);
   }
+}
+
+namespace {
+StorageBackend
+Publication(const Path& store, const std::string& uid = "content-1", const std::string& container = "main")
+{
+  StorageBackend destination;
+  destination.mutable_filesystem()->set_directory((store / "artifacts" / uid / "containers" / container).string());
+  return destination;
+}
+
+std::string
+Contents(const Path& path)
+{
+  std::ifstream input(path, std::ios::binary);
+  return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+}
+}  // namespace
+
+TEST(FilesystemStorageTest, WritesTheOriginRecordBesideTheContainers)
+{
+  test::TemporaryDirectory root;
+  const auto store = root.path() / "claim";
+  fs::create_directories(store);
+  filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "{\"version\":1}");
+  const auto origin = store / "artifacts/content-1/.origin";
+  EXPECT_EQ(Contents(origin), "{\"version\":1}");
+  EXPECT_TRUE(fs::is_regular_file(origin));
+  EXPECT_EQ(fs::status(origin).permissions() & (fs::perms::others_write | fs::perms::group_write | fs::perms::owner_exec),
+            fs::perms::none);
+  // No private name stays behind, and the publication directory is not created.
+  EXPECT_EQ(std::distance(fs::directory_iterator(store / "artifacts/content-1"), fs::directory_iterator()), 1);
+  EXPECT_FALSE(fs::exists(store / "artifacts/content-1/containers"));
+}
+
+TEST(FilesystemStorageTest, NeverChangesAnExistingOriginRecord)
+{
+  test::TemporaryDirectory root;
+  const auto store = root.path() / "claim";
+  filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "first");
+  filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "second");
+  filesystem_storage::WriteOriginIfAbsent(Publication(store, "content-1", "sidecar"), root.path(), "third");
+  EXPECT_EQ(Contents(store / "artifacts/content-1/.origin"), "first");
+}
+
+// Writers of one artifact directory may overlap. The record must be whole, and
+// no private name may stay behind.
+TEST(FilesystemStorageTest, ConcurrentWritersLeaveOneWholeOriginRecord)
+{
+  constexpr int kWriters = 8;
+  test::TemporaryDirectory root;
+  const auto store = root.path() / "claim";
+  std::vector<std::string> records;
+  for (int writer = 0; writer < kWriters; ++writer)
+    records.push_back(std::string(4096 + writer, static_cast<char>('a' + writer)));
+  std::atomic<bool> go{false};
+  std::vector<std::future<void>> writers;
+  for (int writer = 0; writer < kWriters; ++writer) {
+    writers.push_back(std::async(std::launch::async, [&, writer] {
+      while (!go.load()) {
+      }
+      filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), records[writer]);
+    }));
+  }
+  go = true;
+  // Every writer is joined, and a failure is reported from this thread.
+  for (int writer = 0; writer < kWriters; ++writer)
+    EXPECT_NO_THROW(writers[writer].get()) << "writer " << writer;
+  const auto origin = store / "artifacts/content-1/.origin";
+  EXPECT_NE(std::find(records.begin(), records.end(), Contents(origin)), records.end());
+  EXPECT_EQ(std::distance(fs::directory_iterator(origin.parent_path()), fs::directory_iterator()), 1);
+}
+
+// Cleanup reads only a regular file, so a checkpoint must not publish beside another entry.
+TEST(FilesystemStorageTest, FailsWhenTheExistingOriginIsNotARegularFile)
+{
+  test::TemporaryDirectory root;
+  const auto store = root.path() / "claim";
+  const auto origin = store / "artifacts/content-1/.origin";
+  fs::create_directories(origin.parent_path());
+  fs::create_symlink(root.path() / "elsewhere", origin);
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), TransferError);
+  EXPECT_TRUE(fs::is_symlink(origin));
+  EXPECT_FALSE(fs::exists(root.path() / "elsewhere"));
+
+  fs::remove(origin);
+  fs::create_directory(origin);
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), TransferError);
+  EXPECT_TRUE(fs::is_directory(origin));
+}
+
+TEST(FilesystemStorageTest, WritesNothingForAnEmptyOriginRecord)
+{
+  test::TemporaryDirectory root;
+  const auto store = root.path() / "claim";
+  filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "");
+  EXPECT_FALSE(fs::exists(store));
+}
+
+TEST(FilesystemStorageTest, RefusesAnOriginOutsideTheArtifactLayoutOrBehindALink)
+{
+  test::TemporaryDirectory root;
+  const auto store = root.path() / "claim";
+  fs::create_directories(store);
+  StorageBackend elsewhere;
+  elsewhere.mutable_filesystem()->set_directory((store / "other/content-1/containers/main").string());
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(elsewhere, root.path(), "record"), std::invalid_argument);
+  elsewhere.mutable_filesystem()->set_directory((root.path().parent_path() / "outside/artifacts/u/containers/main").string());
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(elsewhere, root.path(), "record"), std::invalid_argument);
+  fs::create_directories(root.path() / "target");
+  fs::create_directory_symlink(root.path() / "target", store / "artifacts");
+  EXPECT_THROW(filesystem_storage::WriteOriginIfAbsent(Publication(store), root.path(), "record"), std::invalid_argument);
+  EXPECT_TRUE(fs::is_empty(root.path() / "target"));
 }
 }  // namespace snapshot::pagebroker

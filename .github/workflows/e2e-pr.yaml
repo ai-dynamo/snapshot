@@ -77,6 +77,7 @@ jobs:
               - ".github/actions/**"
               - ".github/workflows/e2e-pr.yaml"
               - ".github/workflows/e2e-cpu.yaml"
+              - ".github/workflows/e2e-cpu-stores.yaml"
               - ".github/workflows/e2e.yaml"
               - ".github/workflows/e2e-frameworks.yaml"
               # The framework workloads' programs and manifests.
@@ -387,9 +388,21 @@ jobs:
       contents: read
       packages: read
 
+  # Runs next to the CPU job above and shows as "CPU / Snapshot stores". It
+  # installs the candidate images, so it builds nothing.
+  cpu_stores:
+    name: CPU
+    needs: candidate
+    uses: ./.github/workflows/e2e-cpu-stores.yaml
+    with:
+      snapshot_tag: ${{ needs.candidate.outputs.tag }}
+      image_digests: ${{ needs.candidate.outputs.digests }}
+    permissions:
+      contents: read
+
   gpu:
     name: GPU
-    needs: [check, cpu, images, agent_bundle, candidate]
+    needs: [check, cpu, cpu_stores, images, agent_bundle, candidate]
     uses: ./.github/workflows/e2e.yaml
     with:
       snapshot_tag: ${{ needs.candidate.outputs.tag }}
@@ -400,7 +413,7 @@ jobs:
 
   frameworks:
     name: Frameworks
-    needs: [check, cpu, images, agent_bundle, candidate]
+    needs: [check, cpu, cpu_stores, images, agent_bundle, candidate]
     uses: ./.github/workflows/e2e-frameworks.yaml
     with:
       snapshot_tag: ${{ needs.candidate.outputs.tag }}
@@ -416,7 +429,7 @@ jobs:
   # cancelled or a job it depends on did not succeed.
   pr-e2e:
     name: PR E2E
-    needs: [changes, check, cpu, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
+    needs: [changes, check, cpu, cpu_stores, images, agent_bundle, operator_test_hooks, candidate, gpu, frameworks]
     if: ${{ always() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -431,7 +444,7 @@ jobs:
           set -euo pipefail
           jq -e --arg e2e "${E2E}" '
             .changes.result == "success" and
-            ([.check, .cpu, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
+            ([.check, .cpu, .cpu_stores, .images, .agent_bundle, .operator_test_hooks, .candidate, .gpu, .frameworks] | if $e2e == "true"
                then all(.result == "success")
                else all(.result == "skipped") end)
           ' <<< "${RESULTS}"

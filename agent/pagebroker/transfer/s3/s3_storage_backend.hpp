@@ -21,7 +21,8 @@ struct CheckpointPublication;
 class S3StorageBackend {
  public:
   // Validates and retains startup settings; the rclone client is created on demand.
-  explicit S3StorageBackend(S3Config config);
+  // Backends given the same permits share one S3 operation limit.
+  explicit S3StorageBackend(S3Config config, std::shared_ptr<S3OperationPermits> operation_permits = nullptr);
   // Keeps the lazy client and its shared resource limits owned by this backend.
   S3StorageBackend(const S3StorageBackend&) = delete;
   S3StorageBackend& operator=(const S3StorageBackend&) = delete;
@@ -63,10 +64,17 @@ class S3StorageBackend {
   // OUTCOME_UNKNOWN so callers can retry with the exact saved index.
   void PublishIndex(const PublishedArtifact& storage, const std::string& index, Cancellation cancellation) const;
 
+  // Location of the origin record of the artifact.
+  S3ObjectLocation OriginObject(const PublishedArtifact& storage) const;
+  // Writes the origin record unless the object exists. An empty record writes nothing.
+  void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
+
   // Initializes one shared rclone client safely on the first operation that needs it.
   S3Client& Client() const;
   // Places a key beneath the validated artifact's prefix.
   S3ObjectLocation Object(const PublishedArtifact& storage, const std::string& key) const;
+  // The configured prefix with its separator, or empty.
+  std::string KeyPrefix() const;
   // Uploads the planned files in one batch; overlapping writers are unsupported.
   void UploadFiles(const Path& source, const CheckpointInventory& inventory,
       const PublishedArtifact& storage, Cancellation cancellation) const;
@@ -74,6 +82,7 @@ class S3StorageBackend {
   bool ConfirmIndex(const S3ObjectLocation& object, const std::string& index, Cancellation cancellation) const;
 
   const S3Config config_;
+  const std::shared_ptr<S3OperationPermits> operation_permits_;
   mutable std::once_flag client_once_;
   mutable std::unique_ptr<S3Client> client_;
 };

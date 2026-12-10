@@ -90,6 +90,29 @@ them.
 Whether the workload is still running is reported separately. See
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
 
+## A Checkpoint Fails with `CheckpointInterrupted`
+
+The checkpoint started to change the workload and could not finish. Usually
+the `snapshot-agent` restarted during the checkpoint. The restarted agent does
+not take the checkpoint again. It stops the container in
+`status.startedContainerID`, which can still be suspended, and fails the
+checkpoint. A container or Pod that replaced it is left alone. The same failure
+occurs when the kubelet replaced the source container between two attempts.
+The source Pod gets a `CheckpointInterrupted` event, and a
+`SourcePodTerminated` event when the agent stopped the container.
+
+If the `PodSnapshotContent` is gone before the agent stops the container, for
+example because the agent was down, the container can stay suspended. Delete
+the source Pod in that case.
+
+To find the cause, read the condition's message and the previous agent log.
+Then create a new `PodSnapshot` or `SnapshotJob`:
+
+```bash
+kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Failed")].message}'
+kubectl logs $agent -n <snapshot-ns> --all-containers --previous
+```
+
 ## A Checkpoint Fails with `ImageTooLarge`, `StagingUnavailable`, or `StoreExhausted`
 
 Three different shortages, which need different fixes:
@@ -97,7 +120,7 @@ Three different shortages, which need different fixes:
 | Reason | What ran out | What to do |
 | --- | --- | --- |
 | `StagingUnavailable` | The node's staging volume was occupied when the checkpoint needed it. An image the size check could not prove too large lands here too, since that check reads a floor rather than the final size. Retried only when the retry limit allows one, which by default it does not | Take the checkpoint again once staging frees. If it keeps happening, stagger the checkpoints sharing that node, or raise the retry limit so the agent waits for them: `spec.checkpointRetryLimit` on the `PodSnapshot` or `SnapshotJob`'s `podSnapshotTemplate`, or `config.checkpoint.defaultRetryLimit` for requests that set none. If it keeps happening against an empty volume, treat it as `ImageTooLarge`: the image does not fit after all |
-| `ImageTooLarge` | The image cannot fit the node's staging volume, however empty it is. The message gives the shortfall in bytes | Raise `pageBroker.staging.sizeLimit`. The chart lowers a cap its writers have no room under, to the smaller of `daemonset.resources.limits.memory` and `pageBroker.resources.limits.memory` less a reserve, so raise both of those with it. See [How the Cap Is Chosen](../operate/configure-storage.md#how-the-cap-is-chosen) |
+| `ImageTooLarge` | The image of a checkpoint that uses staging cannot fit the node's staging volume, however empty it is. The message gives the shortfall in bytes | Raise `pageBroker.staging.sizeLimit`. The chart lowers a cap its writers have no room under, to the smaller of `daemonset.resources.limits.memory` and `pageBroker.resources.limits.memory` less a reserve, so raise both of those with it. See [How the Cap Is Chosen](../operate/configure-storage.md#how-the-cap-is-chosen) |
 | `StoreExhausted` | The destination store is full. No retry on this node frees room there | Free space in the store, or point the checkpoint at one with room |
 
 `ImageTooLarge` is reported two ways: refused before the dump starts, from a
@@ -106,6 +129,42 @@ part-written. Both name the same shortfall.
 
 Whether the workload is still running after any of these: see
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
+
+## A Checkpoint Fails with `StoreUnavailable`
+
+The content is bound to a `SnapshotStore`, and the agent on the source Pod's
+node cannot use that store. The agent stops the attempt before it writes
+anything, and tries again until the retries of the `PodSnapshot` are used or the
+checkpoint deadline passes. The causes and fixes are the ones of a restore: see
+[A Restore Fails with `StoreUnavailable`](restores.md#a-restore-fails-with-storeunavailable).
+When the retries are used, the checkpoint fails with `RetriesExhausted`; see
+[A Checkpoint Fails with `RetriesExhausted`](#a-checkpoint-fails-with-retriesexhausted).
+With the default retry limit of `0`, the checkpoint fails at once with
+`StoreUnavailable`. Take the snapshot again once the store is usable. If an
+earlier attempt of the same checkpoint had suspended the source Pod, this failure
+can end it. Check the Pod events for `SourcePodTerminated`, and recreate the
+source Pod before you take the snapshot again.
+
+## The Data of a Deleted Snapshot Stays in the Store
+
+After you delete a `PodSnapshot`, its `PodSnapshotContent` can leave the data in
+the store. Three Events on the content say why:
+
+| Event | What it means | What to do |
+| --- | --- | --- |
+| `SnapshotsRetained` | The store has `reclaimPolicy: Retain`, or the directory has a `.retained` file. The operator keeps the directory | Nothing, when you want to keep the snapshot. To free the space, check that no content uses `artifacts/<content UID>/` in the store, then remove it by hand |
+| `OtherClusterSnapshotsSkipped` (Warning) | The `.origin` file of the directory names another cluster, so this cluster does not delete it | Check whether the other cluster still exists. If it does not, remove the directory by hand |
+| `StoreInactive` (Warning) | No `SnapshotStore` serves the content, so the cleanup waits and the finalizer stays | Run `kubectl get snapshotstore`, and fix or recreate the store of the content. Use the name that the content records and the same location. Cleanup goes on when that store is `Ready`. Content that records no store name goes on when any `Ready` store has its location |
+
+A content that records no artifact does not wait for a store that no
+`SnapshotStore` serves. A store that exists but cannot be used, for example
+because its claim is not mounted, still blocks the deletion. A sweep removes
+the directory of such a content. Sweeps run every
+`operator.artifactCleanup.scanInterval`, which is 10 minutes by default, and
+each sweep removes a limited number of directories. The removal needs an
+accessible store, a `.origin` file that names this cluster, and no `.retained`
+file, so it can take several sweeps. See
+[Keep Snapshots with Retain](../operate/configure-storage.md#keep-snapshots-with-retain).
 
 ## After a Failed Checkpoint, Is the Workload Still Running?
 
@@ -140,6 +199,7 @@ discovers its CUDA processes and GPUs.
 **Likely causes:**
 
 - The container exited before the agent reached it
+- The container exited or was replaced after the agent inspected it
 - The runtime uses a snapshotter without an overlay upper directory
 - CUDA processes sit in nested PID namespaces
 - GPU discovery failed inside the container
@@ -200,14 +260,13 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 
-### recording that the member started
+### recording that the checkpoint started
 
-This step applies when the node agent's group controller records member status.
-After all members accept, it sets `Started` on the member's
-`PodSnapshotContent` before capture changes the source. If the write fails,
-this member stops before CUDA or CRIU starts. It reports `MemberFailed` to
-the group before the attempt deadline. If the deadline has passed, the
-coordinator determines the outcome, which can be `DeadlineExceeded`.
+The agent sets `Started` on the `PodSnapshotContent` before capture changes the
+source. For a pod group member, this happens after all members accept. If the
+write fails, the capture stops before CUDA or CRIU starts. A member reports
+`MemberFailed` to the group before the attempt deadline. If the deadline has
+passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
 
 **Likely causes:**
 
@@ -215,7 +274,7 @@ coordinator determines the outcome, which can be `DeadlineExceeded`.
 - The `PodSnapshotContent` was deleted or already failed
 
 ```bash
-kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the member started'
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the checkpoint started'
 ```
 
 ### staging CUDA job file
@@ -279,6 +338,7 @@ CRIU logged.
 - A file descriptor CRIU cannot dump, such as an io_uring instance when the seccomp profile from the supported frameworks is missing, a socket to a peer outside the container, or an open file on a volume the checkpoint did not record
 - A handle on `/dev/nvidiactl` that stays open after the GPU state is checkpointed. CRIU reports it as `Can't dump file <n> of that type [20666] (chr 195:255)`. The GPU metrics of Triton Inference Server, which are on by default, cause this. Start Triton with `--allow-gpu-metrics=false`, as [Prepare a Triton Inference Server Workload](../using-snapshot/supported-frameworks/triton.md#image-and-settings) does
 - Missing ptrace permission
+- The kubelet restarted the container because its liveness probe failed during the dump. See [Pod Requirements](../reference/workload-contract.md#pod-requirements)
 
 The agent log carries the CRIU error. Check the source pod against the
 [supported frameworks](../using-snapshot/README.md).

@@ -56,6 +56,13 @@ def helm_release(ctx: UpgradeContext) -> tuple[int, str]:
     return int(status["version"]), status["info"]["status"]
 
 
+def operator_args(ctx: UpgradeContext) -> list[str]:
+    for container in operator_deployment(ctx).spec.template.spec.containers:
+        if container.name == OPERATOR_CONTAINER:
+            return list(container.args or [])
+    raise AssertionError(f"the operator Deployment has no {OPERATOR_CONTAINER} container")
+
+
 def image_tag(image: str) -> str:
     return image.rsplit("@", 1)[0].rsplit(":", 1)[-1]
 

@@ -53,6 +53,9 @@ var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 // Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
 
+// Tests replace the cgroup lookup because /host/proc exists only on a node.
+var resolveCgroupRootFromHostPID = snapshotruntime.ResolveCgroupRootFromHostPID
+
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
 type RestoreMounter interface {
@@ -394,8 +397,11 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	var pageBrokerStageDuration, pageBrokerMountDuration, pageBrokerCommitDuration time.Duration
 	transactionID = uuid.NewString()
 	stageStart := time.Now()
-	// Bound restore has no direct mode at the protocol level.
-	direct := !bound && req.PageBrokerRestoreMode != "staged"
+	direct := req.PageBrokerRestoreMode != "staged"
+	if bound {
+		artifactPath = publicationDirectory(req.PublishedArtifact)
+		direct = direct && artifactPath != ""
+	}
 	var staged string
 	preparationAttempted = true
 	staged, gpu, err = prepareRestoreSource(ctx, broker, transactionID, bound, usePageBrokerGPU, direct, req.PublishedArtifact, artifactPath, gpuContext)
@@ -541,11 +547,28 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	return RestoreResult{PlaceholderHostPID: snap.PlaceholderPID, RestoredPID: result.RestoredPID}, nil
 }
 
-// prepareRestoreSource starts the PageBroker transaction that stages (or, for legacy
-// direct restores, opens in place) the checkpoint this restore reads from. Bound
-// restore always stages, since artifact-addressed restore has no direct mode at the
-// protocol level; legacy restore keeps its existing direct/staged choice.
+// publicationDirectory returns the directory of a publication in a filesystem
+// store, or "" for a publication in an object store, which has no direct read.
+func publicationDirectory(artifact *pagebroker.PublishedArtifact) string {
+	store := artifact.GetStorage().GetFilesystem().GetDirectory()
+	if store == "" {
+		return ""
+	}
+	return filepath.Join(store, artifact.GetArtifactHandle())
+}
+
+// prepareRestoreSource starts the PageBroker transaction that stages, or for a
+// direct restore opens in place, the checkpoint this restore reads from. A
+// bound restore is direct only from a filesystem store.
 func prepareRestoreSource(ctx context.Context, broker pagebroker.Client, transactionID string, bound, usePageBrokerGPU, direct bool, publishedArtifact *pagebroker.PublishedArtifact, artifactPath string, gpuContext *pagebroker.GpuContext) (staged string, gpu *pagebroker.CustomStorageExecution, err error) {
+	if bound && direct {
+		if usePageBrokerGPU {
+			gpu, err = broker.PrepareGPUDirectArtifactRestore(ctx, transactionID, publishedArtifact, gpuContext)
+			return "", gpu, err
+		}
+		err = broker.DirectArtifactRestore(ctx, transactionID, publishedArtifact)
+		return "", nil, err
+	}
 	if bound {
 		if usePageBrokerGPU {
 			// Bound GPU restore.
@@ -735,7 +758,10 @@ func inspectRestore(
 		}
 	}
 
-	cgroupRoot, err := snapshotruntime.ResolveCgroupRootFromHostPID(placeholderPID)
+	cgroupRoot, err := resolveCgroupRootFromHostPID(placeholderPID)
+	if errors.Is(err, snapshotruntime.ErrCgroupV1Unsupported) {
+		return nil, 0, fmt.Errorf("cannot restore into the destination container: %w", err)
+	}
 	if err != nil {
 		log.Error(err, "Failed to resolve placeholder cgroup root; proceeding without explicit cgroup remap")
 		cgroupRoot = ""
