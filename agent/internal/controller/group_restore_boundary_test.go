@@ -176,6 +176,60 @@ func TestGroupRestoreWaitsForVerifiedControlVolume(t *testing.T) {
 }
 
 // See SNEP-411, Restore and release.
+// TestUnreleasedRestoreAfterVClusterVolumeDisappears requires proof that the
+// exact pin is gone before finishing without a control volume.
+func TestUnreleasedRestoreAfterVClusterVolumeDisappears(t *testing.T) {
+	for _, scenario := range []string{"absent", "unknown", "replacement", "malformed marker"} {
+		t.Run(scenario, func(t *testing.T) {
+			t.Log("Reconcile a failed restore whose original runtime container is absent")
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			failRestoreAttempt(rg)
+			pod.Finalizers = []string{restorePodFinalizer}
+			if scenario == "replacement" {
+				pod.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+			}
+			h := newRestoreHarness(t, rg)
+			if scenario == "malformed marker" {
+				require.NoError(t, h.volumes.Write(t.Context(), string(pod.UID), "engine",
+					podcontract.RestoreCompleteFile, []byte("invalid release marker")))
+			} else if scenario != "replacement" {
+				require.NoError(t, os.RemoveAll(filepath.Join(h.volumes.PodsDir, string(pod.UID))))
+				h.runtime.podUIDFn = func(context.Context, string) (string, error) {
+					return "", status.Error(codes.NotFound, "container gone")
+				}
+			}
+			h.runtime.containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+				assert.Equal(t, firstDestination, id)
+				if scenario == "unknown" {
+					return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("runtime unavailable")
+				}
+				return runtimeapi.ContainerState_CONTAINER_UNKNOWN, status.Error(codes.NotFound, "container gone")
+			}
+			h.step()
+			pending := scenario == "unknown" || scenario == "malformed marker"
+			assert.Equal(t, pending, h.reconcile(pod))
+			live := h.live(pod)
+			assert.Empty(t, h.stops.list())
+			if pending {
+				assert.False(t, isRestoreTerminal(live))
+				assert.Contains(t, live.Finalizers, restorePodFinalizer)
+				return
+			}
+			if restored := findRestoredCondition(live); assert.NotNil(t, restored) {
+				assert.Equal(t, podcontract.RestoreReasonFailed, restored.Reason)
+			}
+			assert.NotContains(t, live.Finalizers, restorePodFinalizer)
+			if scenario == "replacement" {
+				marker, err := h.marker(pod, podcontract.RestoreFailedFile)
+				require.NoError(t, err)
+				assert.NotEmpty(t, marker)
+			}
+		})
+	}
+}
+
 func TestGroupPostRestoreCleanupResumesWithoutNotifyingAgain(t *testing.T) {
 	for _, scenario := range []string{"retry stop", "lost pending write response", "agent restarts after stop", "rejected intent then attempt deleted", "failed stop then attempt deleted", "agent restarts before stop, then attempt deleted", "terminal success wins"} {
 		t.Run(scenario, func(t *testing.T) {

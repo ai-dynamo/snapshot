@@ -28,8 +28,9 @@ import (
 )
 
 var (
-	errDestinationChanged  = errors.New("the claimed restore destination changed")
-	errDestinationReleased = errors.New("the restore destination has already been released")
+	errDestinationChanged       = errors.New("the claimed restore destination changed")
+	errDestinationReleased      = errors.New("the restore destination has already been released")
+	errDestinationVolumeMissing = errors.New("the restore destination control volume is missing")
 )
 
 type podControlVolumes interface {
@@ -219,6 +220,9 @@ func (d destination) inspectVolume(ctx context.Context, pod *corev1.Pod, id stri
 		volumeID = snapshotruntime.StripCRIScheme(c.ContainerID)
 	}
 	uid, err := d.volume(ctx, pod, volumeID)
+	if errors.Is(err, fs.ErrNotExist) {
+		return ownedDestination{}, fmt.Errorf("%w: %w", errDestinationVolumeMissing, err)
+	}
 	if err != nil {
 		return ownedDestination{}, err
 	}
@@ -387,6 +391,9 @@ func (d destination) EndUnreleased(ctx context.Context, cause error) error {
 	if classifyDestinationError(err) == destinationChanged {
 		return d.endChangedDestination(ctx, err)
 	}
+	if errors.Is(err, errDestinationVolumeMissing) && d.id != "" {
+		return d.finishUnreleasedWithoutVolume(ctx, err)
+	}
 	if err != nil {
 		return err
 	}
@@ -409,6 +416,34 @@ func (d destination) EndUnreleased(ctx context.Context, cause error) error {
 		return err
 	}
 	return snapshotruntime.StopContainer(ctx, d.host.runtime, owned.id)
+}
+
+// finishUnreleasedWithoutVolume settles a failed restore whose original
+// container is gone. Its release cannot be checked, and its workload no
+// longer runs. A replacement still needs the normal marker check.
+func (d destination) finishUnreleasedWithoutVolume(ctx context.Context, volumeErr error) error {
+	state, err := d.host.runtime.ContainerState(ctx, d.id)
+	switch {
+	case status.Code(err) == codes.NotFound, err == nil && state == runtimeapi.ContainerState_CONTAINER_EXITED:
+	case err != nil:
+		return fmt.Errorf("check the pinned restore container: %w", err)
+	default:
+		return volumeErr
+	}
+
+	// Confirm the claim again after the runtime call. With no current ID we
+	// cannot rule out a replacement that still needs the failure marker.
+	pod, _, err := d.live(ctx, d.id)
+	if classifyDestinationError(err) == destinationChanged {
+		return d.endChangedDestination(ctx, err)
+	}
+	if err != nil {
+		return err
+	}
+	if current := containerStatus(pod, d.name); current == nil || snapshotruntime.StripCRIScheme(current.ContainerID) != d.id {
+		return volumeErr
+	}
+	return nil
 }
 
 // endChangedDestination keeps the container replacement error even if
