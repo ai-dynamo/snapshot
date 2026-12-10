@@ -806,6 +806,34 @@ def create_vcluster(
             "hostPathMapper": {
                 "enabled": True,
             },
+            # The chart requests 256Mi but allows 4Gi, so with its defaults the
+            # scheduler packs every suite's control plane onto one node.
+            "statefulSet": {
+                "resources": {
+                    "requests": {
+                        "cpu": "500m",
+                        "memory": "1Gi",
+                    },
+                },
+                "scheduling": {
+                    "affinity": {
+                        "podAntiAffinity": {
+                            "preferredDuringSchedulingIgnoredDuringExecution": [
+                                {
+                                    "weight": 100,
+                                    "podAffinityTerm": {
+                                        "labelSelector": {"matchLabels": {"app": "vcluster"}},
+                                        "namespaceSelector": {
+                                            "matchLabels": {"snapshot-e2e": "true"}
+                                        },
+                                        "topologyKey": "kubernetes.io/hostname",
+                                    },
+                                },
+                            ],
+                        },
+                    },
+                },
+            },
         },
         "sync": {
             "fromHost": {
@@ -861,18 +889,23 @@ def vcluster_node_sync_selector_labels() -> dict[str, str]:
     except ApiException as exc:
         raise SetupError(f"failed to list nodes for vCluster node sync: {exc}") from exc
 
+    selector = node_sync_selector(nodes)
+    if selector:
+        log(
+            "Using AKS user-node selector for vCluster node sync: "
+            f"{AKS_USER_NODE_LABEL}={AKS_USER_NODE_VALUE}"
+        )
+    else:
+        log("No AKS user-node label found; vCluster will sync all host nodes")
+    return selector
+
+
+def node_sync_selector(nodes: Sequence[client.V1Node]) -> dict[str, str]:
     for node in nodes:
-        labels = node.metadata.labels or {}
-        if labels.get(AKS_USER_NODE_LABEL) == AKS_USER_NODE_VALUE:
+        if (node.metadata.labels or {}).get(AKS_USER_NODE_LABEL) == AKS_USER_NODE_VALUE:
             # Matches the current AKS CI runner layout. If that cluster layout
             # changes, revisit which host nodes the vCluster should sync.
-            log(
-                "Using AKS user-node selector for vCluster node sync: "
-                f"{AKS_USER_NODE_LABEL}={AKS_USER_NODE_VALUE}"
-            )
             return {AKS_USER_NODE_LABEL: AKS_USER_NODE_VALUE}
-
-    log("No AKS user-node label found; vCluster will sync all host nodes")
     return {}
 
 

@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"strings"
@@ -18,7 +19,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
@@ -57,6 +57,9 @@ type CheckpointParams struct {
 	OnDumpRepeat func(repeat int, err error)
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
+	// RecordStarted records that the capture started. The dump calls it right
+	// before its first step that changes the workload.
+	RecordStarted func(context.Context) error
 }
 
 // singleTargetContainer returns the one capture-target container a source podRef names, from a
@@ -100,9 +103,18 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if err != nil {
 		return err
 	}
-	if content == nil || content.Spec.Source.NodeName != w.config.NodeName ||
-		!content.DeletionTimestamp.IsZero() || isContentTerminal(content) {
+	if content == nil || content.Spec.Source.NodeName != w.config.NodeName || isContentTerminal(content) {
 		w.checkpointGates.Delete(name)
+		w.startedCaptures.Delete(name)
+		return nil
+	}
+	if !content.DeletionTimestamp.IsZero() {
+		w.checkpointGates.Delete(name)
+		// A start this process recorded stays remembered until the content is
+		// gone, so every delivery of the deletion leaves its source alone.
+		if contentStarted(content) && !w.startedHere(content) {
+			return w.endDeletedCapture(ctx, content)
+		}
 		return nil
 	}
 
@@ -174,6 +186,21 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		logger.V(1).Info("Another work order owns this source pod", "pod", pod.Name, "owner", chosen)
 		return nil
 	}
+	// The choice above can change while a dump runs, and two dumps of one container fail both.
+	claim := string(pod.UID) + "/" + containerName
+	if holder, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
+		logger.V(1).Info("Another work order is checkpointing this target container",
+			"pod", pod.Name, "container", containerName, "owner", holder)
+		return nil
+	}
+	defer w.capturingContainers.Delete(claim)
+
+	// A checkpoint that started is never run again by an agent that does not
+	// remember starting it. That agent restarted, so it cannot know how far
+	// the checkpoint got.
+	if contentStarted(content) && !w.startedHere(content) {
+		return w.failInterruptedCapture(ctx, content, pod, containerName, errAgentRestarted)
+	}
 
 	if handled, err := w.failCheckpointOnContainerExit(ctx, content, pod); handled {
 		return err
@@ -241,8 +268,13 @@ func (w *NodeController) recoverCommittedArtifact(
 	content *snapshotv1alpha1.PodSnapshotContent,
 	contentUID, containerName, artifactPath string,
 ) (bool, error) {
-	if content.Spec.Storage != nil || !artifactPresent(artifactPath, contentUID, containerName) {
+	if content.Spec.Storage != nil {
 		return false, nil
+	}
+	// A lookup that failed is retried. Taken for an absence, it would stop the source and fail a
+	// checkpoint that may have committed.
+	if present, err := artifactPresent(artifactPath, contentUID, containerName); !present || err != nil {
+		return false, err
 	}
 	return true, w.markCheckpointReady(ctx, content, artifactPath, "", nil)
 }
@@ -307,6 +339,7 @@ func (w *NodeController) runCheckpoint(
 	// attempt that suspended one, so nothing else would end a revived source.
 	sourceLive := false
 	logger.V(1).Info("Resolved the capture's retry budget", "retries", budget)
+	w.warnLivenessProbe(ctx, logger, pod, containerName)
 	for {
 		onDumpRepeat := func(repeat int, dumpErr error) {
 			// Refined like the outer loop's, so one cause does not read as two
@@ -318,6 +351,16 @@ func (w *NodeController) runCheckpoint(
 			cuInterposeRequested, contentUID, artifactPath, budget-spent, w.dumpWorthRepeating(ctx, containerPID), onDumpRepeat)
 		if err == nil {
 			return w.markCheckpointReady(ctx, content, artifactPath, containerName, artifact)
+		}
+		// Settled while the cache lagged behind. Its outcome is already written.
+		if errors.Is(err, errContentSettled) {
+			return nil
+		}
+		if errors.Is(err, errReadCaptureState) {
+			return err
+		}
+		if errors.Is(err, errCaptureAlreadyStarted) {
+			return w.failInterruptedCapture(ctx, content, pod, containerName, err)
 		}
 
 		// Measured while the source is still suspended, so the tree the dump was
@@ -437,6 +480,31 @@ func (w *NodeController) reportAttemptFailed(
 			reason, spent, budget, err))
 }
 
+// reasonLivenessProbeDuringCheckpoint warns the source Pod's owner that the
+// kubelet keeps probing a container the checkpoint has stopped.
+const reasonLivenessProbeDuringCheckpoint = "LivenessProbeDuringCheckpoint"
+
+// warnLivenessProbe tells the source Pod's owner that the target container has
+// a liveness probe. The workload is stopped for the whole dump, so a probe
+// whose budget is shorter than the checkpoint has the kubelet restart the
+// container under it. The checkpoint is still taken.
+func (w *NodeController) warnLivenessProbe(ctx context.Context, logger logr.Logger, pod *corev1.Pod, containerName string) {
+	for i := range pod.Spec.Containers {
+		probe := pod.Spec.Containers[i].LivenessProbe
+		if pod.Spec.Containers[i].Name != containerName || probe == nil {
+			continue
+		}
+		// The first failure can come right as the dump starts.
+		budget := time.Duration(probe.PeriodSeconds*(probe.FailureThreshold-1)) * time.Second
+		emitPodEvent(ctx, w.clientset, logger, pod, snapshotEventComponent, corev1.EventTypeWarning,
+			reasonLivenessProbeDuringCheckpoint,
+			fmt.Sprintf("Container %q has a liveness probe. The workload is stopped for the whole dump, so the probe can fail "+
+				"and the kubelet can restart the container during the checkpoint. The probe's budget, about %s "+
+				"((failureThreshold - 1) x periodSeconds, less if the probe was already failing), must exceed the "+
+				"checkpoint time", containerName, budget))
+	}
+}
+
 // terminalReason separates a checkpoint that used up its retries from one that
 // failed on its first try, which read the same before. Retries spent repeating
 // the dump count: the caller asked for that many tries and got them.
@@ -519,6 +587,9 @@ func (w *NodeController) attemptCheckpoint(
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,
+		RecordStarted: func(ctx context.Context) error {
+			return w.recordCaptureStarted(ctx, content, reportedContainerID(pod, containerName))
+		},
 	}
 	// Success is success even past the deadline: executorCheckpoint returns nil only after it has
 	// stat'd the committed artifact, and the dump has already killed the source. Failing it here
@@ -835,6 +906,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		NodeName:             w.config.NodeName,
 		PodName:              params.Pod.Name,
 		PodNamespace:         params.Pod.Namespace,
+		PodUID:               string(params.Pod.UID),
 		PodIP:                params.Pod.Status.PodIP,
 		Pod:                  podEnvironment(params.Pod, params.ContainerName),
 		Clientset:            w.clientset,
@@ -843,6 +915,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,
+		RecordStarted:        params.RecordStarted,
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.
@@ -895,6 +968,14 @@ func containerIDForName(pod *corev1.Pod, containerName string) string {
 	return ""
 }
 
+// reportedContainerID returns the container's runtime ID as the Pod status reports it, or "" if absent.
+func reportedContainerID(pod *corev1.Pod, containerName string) string {
+	if status := containerStatus(pod, containerName); status != nil {
+		return status.ContainerID
+	}
+	return ""
+}
+
 // isContentTerminal reports whether the work order already has a terminal condition.
 func isContentTerminal(content *snapshotv1alpha1.PodSnapshotContent) bool {
 	return isContentReady(content) || isContentFailed(content)
@@ -908,31 +989,30 @@ func isContentFailed(content *snapshotv1alpha1.PodSnapshotContent) bool {
 	return meta.IsStatusConditionTrue(content.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 }
 
-// artifactPresent reports whether a completed checkpoint directory already exists on disk.
-func artifactPresent(destination, contentUID, containerName string) bool {
+// artifactPresent reports whether a completed checkpoint directory already exists on disk. An
+// error means the file system could not tell, so the caller must not act on an absence.
+func artifactPresent(destination, contentUID, containerName string) (bool, error) {
 	info, err := os.Stat(destination)
-	if err != nil || !info.IsDir() {
-		return false
+	if err != nil {
+		return false, artifactLookupError(err)
+	}
+	if !info.IsDir() {
+		return false, nil
 	}
 	manifest, err := types.ReadManifest(destination)
-	return err == nil &&
-		manifest.Artifact.ContentUID == contentUID &&
-		manifest.Artifact.ContainerName == containerName
+	if err != nil {
+		return false, artifactLookupError(err)
+	}
+	return manifest.Artifact.ContentUID == contentUID && manifest.Artifact.ContainerName == containerName, nil
 }
 
-// contentNameFromInformerObj extracts the object name from a dynamic informer object,
-// handling the DeletedFinalStateUnknown tombstone.
-func contentNameFromInformerObj(obj interface{}) (string, bool) {
-	if accessor, err := meta.Accessor(obj); err == nil {
-		return accessor.GetName(), true
+// artifactLookupError keeps an error from the file system, such as a read that a network file
+// system refused. A file that does not exist, or a manifest that was read but is not valid, is no
+// artifact and returns nil.
+func artifactLookupError(err error) error {
+	var pathErr *fs.PathError
+	if errors.Is(err, fs.ErrNotExist) || !errors.As(err, &pathErr) {
+		return nil
 	}
-	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
-	if !ok {
-		return "", false
-	}
-	accessor, err := meta.Accessor(tombstone.Obj)
-	if err != nil {
-		return "", false
-	}
-	return accessor.GetName(), true
+	return fmt.Errorf("look up the committed artifact: %w", err)
 }

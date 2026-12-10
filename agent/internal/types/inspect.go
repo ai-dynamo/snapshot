@@ -52,7 +52,14 @@ type RestoreContainerSnapshot struct {
 	// LSMProfile is the placeholder container's AppArmor profile or SELinux
 	// label, as CRIU's lsm_profile takes it ("apparmor:<name>" or
 	// "selinux:<label>"), or criu.LSMProfileNone ("none:") when it has none.
-	LSMProfile      string
+	LSMProfile string
+	// LSMMountContext is the SELinux label the runtime gives the placeholder
+	// container's mounts, empty when it gives none.
+	LSMMountContext string
 	CUDADeviceMap   string
 	GPUMountAliases map[string]string
+	// Process is the placeholder container's process in its runtime spec: the
+	// environment and user the runtime starts it with. Nil when the runtime
+	// gave no process.
+	Process *specs.Process
 }
