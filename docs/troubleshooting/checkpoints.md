@@ -259,6 +259,8 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
+- The agent cannot hold the source container's traffic on its cgroup (`can hold connections`): the node does not use cgroup v2, or the agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities
+- The agent cannot freeze the source container's cgroup (`cannot be frozen`): the node does not use cgroup v2, or its kernel is older than 5.2
 
 ### recording that the checkpoint started
 
@@ -313,10 +315,11 @@ it.
 
 ### waiting for the pod group's other members
 
-Once its GPU state is checkpointed, a member of a pod group waits at the
-`net-freeze` barrier until every other member arrives, so no member's network
-freezes while another member still needs it. The step fails when the attempt
-ends first. The source has stopped by then.
+After GPU capture, group members meet at the `net-freeze` barrier. Each
+member that preserves TCP freezes its container and lists its established
+sockets. The members compare their lists and hold traffic on the selected
+streams. The `net-held` barrier ensures that every hold is active before any
+member starts its CRIU dump. A failure on one member ends the group attempt.
 
 **Likely causes:**
 
@@ -326,6 +329,56 @@ ends first. The source has stopped by then.
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'pod group'
+```
+
+### freezing the source container
+
+The agent waits up to 10 seconds for all tasks in the source container's
+cgroup to freeze. This keeps socket ownership stable while members compare
+their inventories. If the freeze fails, the agent thaws the cgroup and fails
+the attempt. A Pod captured on its own uses CRIU's normal freeze.
+
+**Likely causes:**
+
+- A task of the container is in an uninterruptible sleep, for example in I/O on
+  a network file system that does not answer
+- The source container ended before the freeze
+- The node does not use cgroup v2, or its kernel is older than 5.2
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'freez'
+```
+
+### holding the source container's traffic
+
+Grouped TCP capture requires distinct IPv4 Pod addresses. The agent refuses
+a `hostNetwork` member that requests TCP preservation. An eBPF program on
+ingress and another on egress hold a stream only when the frozen inventories
+contain both socket endpoints. The same rule covers connections inside a
+member and connections between members. For example, a socket connected to a
+sidecar that shares a member's Pod IP has no matching peer in the inventory.
+
+The agent disables keepalive on those streams until the source ends. It checks
+that each selected socket is still established in the CRIU image and records
+its original keepalive setting. It also checks for new eligible sockets. For
+example, the kernel can complete a TCP handshake after tasks freeze. If a
+member's dump or an image check fails, the group needs a fresh attempt. A member cannot retry its dump independently.
+
+The agent inventories the process tree CRIU will dump. Other processes in the
+same container cgroup, such as an exec probe, do not supply peer sockets.
+The cgroup filter applies to sockets created in the source container's cgroup
+or its descendants. Passing an already-open socket into the container from
+another cgroup is outside this mode's supported workload contract.
+
+**Likely causes:**
+
+- The node lacks the kernel features in [Prerequisites](../get-started/prerequisites.md#prerequisites-by-feature)
+- The agent lacks the `CAP_BPF` and `CAP_NET_ADMIN` capabilities, which a privileged agent has
+- The source container ended before the hold was installed
+- The node restricts `pidfd_getfd`, so the agent cannot inspect a source socket or change its keepalive setting
+
+```bash
+kubectl logs $agent -n <snapshot-ns> -c agent | grep -i 'hold'
 ```
 
 ### dumping with CRIU

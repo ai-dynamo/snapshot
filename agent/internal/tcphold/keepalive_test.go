@@ -111,7 +111,7 @@ func TestRestoreKeepaliveStopsOnceEveryConnectionHasItsKeepalive(t *testing.T) {
 	if err := client.(*net.TCPConn).SetKeepAlive(false); err != nil {
 		t.Fatal(err)
 	}
-	copyErr, err := restoreProcessKeepalive(t.Context(), os.Getpid(), keepaliveConnections([]criu.TCPConnection{had}), map[string]bool{})
+	copyErr, err := restoreProcessKeepalive(t.Context(), os.Getpid(), keepaliveConnections([]criu.TCPConnection{had}), map[uint64]bool{})
 	if errors.Is(copyErr, unix.EPERM) {
 		t.Skipf("pidfd_getfd is not permitted here: %v", copyErr)
 	}
@@ -136,7 +136,7 @@ func TestRestoreKeepaliveStopsOnceEveryConnectionHasItsKeepalive(t *testing.T) {
 		t.Fatalf("client SO_KEEPALIVE = %d, want 1", got)
 	}
 	// Nor does a process's own scan open it with nothing left to find.
-	if copyErr, err := restoreProcessKeepalive(t.Context(), thread, keepaliveSet{}, map[string]bool{}); copyErr != nil || err != nil {
+	if copyErr, err := restoreProcessKeepalive(t.Context(), thread, keepaliveSet{}, map[uint64]bool{}); copyErr != nil || err != nil {
 		t.Fatalf("restoreProcessKeepalive with no connection missing = %v, %v, want it to open nothing", copyErr, err)
 	}
 }
@@ -179,7 +179,7 @@ func TestRestoreKeepaliveLeavesAUDPSocketWithTheSameAddresses(t *testing.T) {
 		KeepAlive: true,
 	}})
 
-	done := make(map[string]bool)
+	done := make(map[uint64]bool)
 	copyErr, err := restoreProcessKeepalive(t.Context(), os.Getpid(), want, done)
 	if err != nil {
 		t.Fatal(err)
@@ -361,7 +361,7 @@ func TestCancelledKeepaliveScanStopsAtEachLevel(t *testing.T) {
 	if err := restoreKeepalive(ctx, []int{0}, pending); !errors.Is(err, context.Canceled) {
 		t.Fatalf("process scan = %v, want cancellation", err)
 	}
-	if _, err := restoreProcessKeepalive(ctx, os.Getpid(), pending, map[string]bool{}); !errors.Is(err, context.Canceled) {
+	if _, err := restoreProcessKeepalive(ctx, os.Getpid(), pending, map[uint64]bool{}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("FD scan = %v, want cancellation", err)
 	}
 }

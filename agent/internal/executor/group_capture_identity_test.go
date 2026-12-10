@@ -97,6 +97,7 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 		{name: "exited during the admitted barrier", phase: group.Admitted, exited: true, wantStep: StepInspectSource},
 		{name: "replacement during the admitted barrier", phase: group.Admitted, wantStep: StepInspectSource},
 		{name: "replacement during net-freeze", phase: group.NetFreeze, wantStep: StepInspectSource},
+		{name: "replacement during net-held", phase: group.NetHeld, wantStep: StepInspectSource},
 		{name: "CRI unavailable after net-freeze", phase: group.NetFreeze, stateErr: unavailable, wantStep: StepInspectSource},
 		{name: "replacement as net-freeze releases to a canceled capture", phase: group.NetFreeze, cancel: true, wantStep: StepInspectSource},
 	} {
@@ -119,14 +120,14 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 					}
 				})
 			})
-			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
 			requests := make(chan string, 4)
 			cfg := &types.AgentConfig{
 				Storage:    types.StorageSpec{BasePath: t.TempDir()},
 				PageBroker: types.PageBrokerSpec{ControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests)},
 			}
 			req := CheckpointRequest{ContentUID: "content", ContainerName: "main", ContainerID: "source", PodIP: "10.0.0.1", Group: member}
-			if tc.phase != group.NetFreeze {
+			if tc.phase != group.NetFreeze && tc.phase != group.NetHeld {
 				stubCapture(t, func(*types.CheckpointManifest) (*checkpointPhaseTimings, error) {
 					t.Error("the GPU checkpoint started")
 					return nil, errors.New("unexpected capture")
@@ -218,7 +219,7 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 				return s
 			})
 			relay := tc.exitPhase == "relay inspect"
-			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), RunsRelay: relay}, group.NetFreeze)
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), RunsRelay: relay}, group.NetFreeze, group.NetHeld)
 			if relay {
 				stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
 					reap()

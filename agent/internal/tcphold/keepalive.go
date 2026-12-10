@@ -1,15 +1,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-// Package tcphold gives the TCP connections that a group restore held their
-// keepalive back.
+// Package tcphold turns the keepalive of TCP connections off for the time
+// that a hold drops their packets, and back on after it.
+//
+// A hold drops a keepalive probe like any other packet, so a probe goes
+// unanswered, and a connection that is held for longer than its keepalive
+// allows would end.
 //
 // The members of a group finish their restores seconds apart, and each keeps its
 // connections to the others exactly as dumped. Until every member has restored
-// its sockets, a hold drops every packet of those connections, so a keepalive
-// probe would go unanswered and could abort a connection. The restore
+// its sockets, a hold drops every packet of those connections. The restore
 // therefore restores them without SO_KEEPALIVE, and the agent turns it back on
-// once the hold is lifted.
+// once the hold is lifted: see RestoreKeepalive.
+//
+// A capture that holds its source's traffic turns SO_KEEPALIVE off on the
+// source's sockets for the time of the hold: see SuspendSelectedKeepalive.
 package tcphold
 
 import (
@@ -96,7 +102,7 @@ func cgroupProcesses(ctx context.Context, cgroupPath string) ([]int, error) {
 func restoreKeepalive(ctx context.Context, pids []int, missing keepaliveSet) error {
 	expected := len(missing)
 	// The processes of one Pod share sockets, so each socket is set once.
-	done := make(map[string]bool)
+	done := make(map[uint64]bool)
 	var copyErrs []error
 	for _, pid := range pids {
 		if err := ctx.Err(); err != nil {
@@ -136,12 +142,32 @@ func keepaliveNotFound(expected int, missing keepaliveSet, copyErrs []error) err
 // and records each socket in done. It looks at no further socket once missing
 // is empty. It returns the first socket it could not copy separately, since
 // another process may hold the same socket.
-func restoreProcessKeepalive(ctx context.Context, pid int, missing keepaliveSet, done map[string]bool) (copyErr, err error) {
+func restoreProcessKeepalive(ctx context.Context, pid int, missing keepaliveSet, done map[uint64]bool) (copyErr, err error) {
+	more := func() bool { return len(missing) > 0 }
+	return visitSockets(ctx, pid, done, more, func(_ uint64, fd int) (bool, error) {
+		local, remote, ok := missing.match(fd)
+		if !ok {
+			return false, nil
+		}
+		if err := unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1); err != nil {
+			return false, fmt.Errorf("set SO_KEEPALIVE on %s to %s: %w", local, remote, err)
+		}
+		delete(missing, [2]netip.AddrPort{local, remote})
+		return true, nil
+	})
+}
+
+// visitSockets identifies each socket by fstat on the copied descriptor. A
+// concurrent close cannot associate a reused descriptor with the previous
+// socket. Callbacks return true to skip aliases of a socket from then on.
+func visitSockets(ctx context.Context, pid int, done map[uint64]bool, more func() bool, visit func(inode uint64, fd int) (bool, error)) (copyErr, err error) {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	fds, err := os.ReadDir(dir)
-	if err != nil {
-		// The process exited.
+	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read descriptors of process %d: %w", pid, err)
 	}
 	pidfd := -1
 	defer func() {
@@ -153,11 +179,17 @@ func restoreProcessKeepalive(ctx context.Context, pid int, missing keepaliveSet,
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if len(missing) == 0 {
+		if more != nil && !more() {
 			break
 		}
 		target, err := os.Readlink(dir + "/" + f.Name())
-		if err != nil || !strings.HasPrefix(target, "socket:[") || done[target] {
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read descriptor %s of process %d: %w", f.Name(), pid, err)
+		}
+		if !strings.HasPrefix(target, "socket:[") {
 			continue
 		}
 		fd, err := strconv.Atoi(f.Name())
@@ -173,22 +205,31 @@ func restoreProcessKeepalive(ctx context.Context, pid int, missing keepaliveSet,
 			}
 		}
 		copied, err := unix.PidfdGetfd(pidfd, fd, 0)
+		if errors.Is(err, unix.EBADF) || errors.Is(err, unix.ESRCH) {
+			continue
+		}
 		if err != nil {
 			if copyErr == nil {
 				copyErr = fmt.Errorf("copy fd %d of %d: %w", fd, pid, err)
 			}
 			continue
 		}
-		if local, remote, ok := missing.match(copied); ok {
-			err = unix.SetsockoptInt(copied, unix.SOL_SOCKET, unix.SO_KEEPALIVE, 1)
-			if err != nil {
-				_ = unix.Close(copied)
-				return nil, fmt.Errorf("set SO_KEEPALIVE on %s to %s: %w", local, remote, err)
+		var stat unix.Stat_t
+		if err := unix.Fstat(copied, &stat); err != nil {
+			_ = unix.Close(copied)
+			return nil, fmt.Errorf("stat fd %d of %d: %w", fd, pid, err)
+		}
+		if stat.Mode&unix.S_IFMT == unix.S_IFSOCK && !done[stat.Ino] {
+			var visited bool
+			visited, err = visit(stat.Ino, copied)
+			if visited {
+				done[stat.Ino] = true
 			}
-			delete(missing, [2]netip.AddrPort{local, remote})
-			done[target] = true
 		}
 		_ = unix.Close(copied)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return copyErr, nil
 }
