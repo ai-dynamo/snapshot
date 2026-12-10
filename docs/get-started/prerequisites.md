@@ -40,21 +40,26 @@ only the baseline.
 
 ### Cleanup Markers in a Snapshot Store
 
-The operator writes the files `.origin` and `.retained` in the directory of a
-snapshot. PageBroker also writes `.origin`, before the first file of a
-checkpoint. Each creates a file only when the file is absent. The store must
-support this:
+<!-- coderabbit-ai-generated:v1 -->
 
-- **S3:** The service must support a conditional write, `If-None-Match: *` on
-  `PutObject`. When the service answers `NotImplemented`, a deleted
-  `PodSnapshotContent` keeps its finalizer. The content shows the Warning event
-  `ArtifactCleanupBlocked`.
-- **PVC:** The file system must support hard links, or the Linux call
+<!-- coderabbit-ai-generated-section:v1:54f2b3dfee435d47818326b191fa279d3f701a5f9e84f88516e2496c17fd5fb5 -->
+
+The operator creates `.origin` and `.retained` in the snapshot directory only
+when each marker is absent. The store must support these writes:
+
+- **S3:** The service must honor `If-None-Match: *` on `PutObject`. When the
+  service answers `NotImplemented`, a deleted `PodSnapshotContent` keeps its
+  finalizer. The content shows the Warning event `ArtifactCleanupBlocked`.
+- **PVC:** The file system must support hard links or the Linux call
   `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
   shows the same event.
 
-On an S3 service without this support, a checkpoint in which PageBroker writes
-`.origin` fails.
+PageBroker also uses the S3 condition when it writes `.origin`. If the service
+rejects the write and the record is still absent, the checkpoint fails.
+PageBroker cannot detect a service that accepts the write but ignores the
+condition.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### GPU CustomStorage
 
