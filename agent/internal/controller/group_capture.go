@@ -519,12 +519,12 @@ func (w *memberCapture) endRecordedSource(
 		return false, fmt.Errorf("work order %s is using the source container", holder)
 	}
 	stopped, err := source.End(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, errSourceStatusUnknown) {
 		return false, err
 	}
 
 	// A successful exact-ID stop settles the container. A skipped stop
-	// needs runtime evidence: a Pod GET alone cannot prove termination.
+	// needs runtime evidence, including when kubelet has no status for the ID.
 	if !stopped {
 		if err := w.confirmRecordedSourceExited(ctx, source.id); err != nil {
 			return false, err

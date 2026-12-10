@@ -261,6 +261,9 @@ type captureSource struct {
 
 const sourceCleanupReadTimeout = 5 * time.Second
 
+// errSourceStatusUnknown means kubelet has not identified the container.
+var errSourceStatusUnknown = errors.New("waiting for kubelet to report the recorded source container")
+
 // End stops only the recorded container, and reports whether it did. A
 // replaced Pod or a new container with no record of the old one does not
 // authorize a stop.
@@ -281,12 +284,12 @@ func (s captureSource) End(ctx context.Context) (bool, error) {
 	}
 	target := containerStatus(&live, s.name)
 	if target == nil {
-		return false, errors.New("waiting for kubelet to report the recorded source container")
+		return false, errSourceStatusUnknown
 	}
 	last := target.LastTerminationState.Terminated
 	if s.id != target.ContainerID && (last == nil || s.id != last.ContainerID) {
 		if target.ContainerID == "" {
-			return false, errors.New("waiting for kubelet to report the recorded source container ID")
+			return false, fmt.Errorf("%w ID", errSourceStatusUnknown)
 		}
 		return false, nil
 	}

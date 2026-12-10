@@ -590,3 +590,57 @@ func TestUnstartedDeletionWakesCapture(t *testing.T) {
 		assert.True(t, fc.wasCalled())
 	})
 }
+
+// TestMemberCleanupWithoutContainerStatus observes the recorded runtime ID without stopping it.
+func TestMemberCleanupWithoutContainerStatus(t *testing.T) {
+	for _, row := range []struct {
+		name      string
+		state     runtimeapi.ContainerState
+		err       error
+		missingID bool
+		settled   bool
+	}{
+		{name: "exited", state: runtimeapi.ContainerState_CONTAINER_EXITED, settled: true},
+		{name: "absent", err: status.Error(codes.NotFound, "container gone"), missingID: true, settled: true},
+		{name: "running", state: runtimeapi.ContainerState_CONTAINER_RUNNING},
+		{name: "runtime unavailable", err: errors.New("runtime unavailable"), missingID: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			t.Log("Remove the Pod's observation of the recorded source, but keep the work order")
+			g := newCaptureGroup()
+			content, pod := g.contents[0], g.pods[0]
+			content.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+			content.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+			meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+			})
+			if row.missingID {
+				pod.Status.ContainerStatuses[0].ContainerID = ""
+			} else {
+				pod.Status.ContainerStatuses = nil
+			}
+			h := newCaptureHarness(t, g)
+			var reads []string
+			h.runtime.containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+				reads = append(reads, id)
+				return row.state, row.err
+			}
+			require.NoError(t, h.snapshots.Delete(t.Context(), content))
+			h.step()
+
+			t.Log("Use an exact-ID runtime observation to settle the deleting member")
+			h.capture(content.Name)
+			assert.Equal(t, []string{content.Status.StartedContainerID}, reads)
+			assert.Empty(t, h.stops.list())
+			live := &snapshotv1alpha1.PodSnapshotContent{}
+			err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(content), live)
+			if row.settled {
+				assert.True(t, apierrors.IsNotFound(err), "cleanup released the finalizer: %v", err)
+			} else {
+				require.NoError(t, err)
+				assert.Contains(t, live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+				assert.Positive(t, h.captureRetryCount(content.Name))
+			}
+		})
+	}
+}
