@@ -31,6 +31,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
@@ -702,7 +703,12 @@ func (w *groupRestorer) outcomeFor(target destination, groupReason string, cause
 	if errors.Is(cause, errGroupPinChanged) || classifyDestinationError(cause) == destinationIPChanged {
 		groupReason = snapshotv1alpha1.PodGroupReasonPodIPChanged
 	}
-	return failedOutcome(target, groupReason, cause)
+	outcome := failedOutcome(target, groupReason, cause)
+	if unavailable, ok := errors.AsType[*snapshotstore.UnavailableError](cause); ok {
+		outcome.reason = podcontract.RestoreReasonStoreUnavailable
+		outcome.message = unavailable.Message
+	}
+	return outcome
 }
 
 // runGroupRestore joins, reconstructs, and publishes one pinned destination.

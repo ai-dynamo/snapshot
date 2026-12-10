@@ -67,6 +67,10 @@ is not failed at once: the agent retries it for five minutes, and fails it with
 can already be restored when that happens, so check the restored state before
 you recreate the Pod.
 
+For a pod group restore, a member that cannot use its store fails before it
+joins the attempt. Its Pod reports `StoreUnavailable`. A member that has
+already released can finish its post-restore action without the store.
+
 ## A Group Restore Pod Stays at `GroupPending`
 
 Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
