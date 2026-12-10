@@ -1248,11 +1248,16 @@ func TestDumpCheckpointReportsMetadataErrors(t *testing.T) {
 	// any real process. The images in each row then exercise metadata reads.
 	resp, err := (&criurpc.CriuResp{Type: criurpc.CriuReqType_DUMP.Enum(), Success: proto.Bool(true)}).MarshalVT()
 	require.NoError(t, err)
-	fixture := t.TempDir()
+	fixture := filepath.Join(t.TempDir(), "$reply-fixture")
+	require.NoError(t, os.Mkdir(fixture, 0o700))
 	reply := filepath.Join(fixture, "reply")
 	require.NoError(t, os.WriteFile(reply, resp, 0o600))
 	binary := filepath.Join(fixture, "criu")
-	script := fmt.Sprintf("#!/bin/sh\nset -e\ndd bs=65536 count=1 <&\"$2\" >/dev/null 2>/dev/null\ncat %q >&\"$2\"\n", reply)
+	script := `#!/bin/sh
+set -e
+dd bs=65536 count=1 <&"$2" >/dev/null 2>/dev/null
+cat "${0%/*}/reply" >&"$2"
+`
 	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
 
 	for _, test := range []struct {
