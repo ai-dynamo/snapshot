@@ -758,6 +758,29 @@ func TestRestoreMemberClearsUnknownReport(t *testing.T) {
 	assert.Empty(t, member.Message)
 }
 
+// TestRestoreMemberCleanupWithGroupReasonRemainsPending checks both parts of
+// the report before and after the agent finishes stopping the container.
+func TestRestoreMemberCleanupWithGroupReasonRemainsPending(t *testing.T) {
+	member := snapshotv1alpha1.PodGroupRestoreMemberStatus{Phase: snapshotv1alpha1.RestorePhaseRestoring}
+	started := &corev1.PodCondition{Type: podcontract.RestoreStartedCondition, Status: corev1.ConditionTrue, LastTransitionTime: metav1.Now()}
+	restored := corev1.PodCondition{Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse,
+		Reason: podcontract.RestoreReasonPostRestoreCleanupPending}
+	group := corev1.PodCondition{Type: podcontract.GroupRestoreFailedCondition, Status: corev1.ConditionTrue,
+		Reason: snapshotv1alpha1.PodGroupReasonPodIPChanged}
+	observed := podGroupRestoreMemberObservation{report: podGroupRestoreReport{started: started, restored: &restored, groupFailed: &group}}
+
+	t.Log("The published reason does not end the member while cleanup is pending")
+	derivePodGroupRestoreMemberStatus(&member, observed)
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseRestoring, member.Phase)
+	assert.Empty(t, member.Reason)
+
+	t.Log("The agent finishes cleanup and the operator records the group reason")
+	restored.Reason = podcontract.RestoreReasonFailed
+	derivePodGroupRestoreMemberStatus(&member, observed)
+	assert.Equal(t, snapshotv1alpha1.RestorePhaseFailed, member.Phase)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonPodIPChanged, member.Reason)
+}
+
 // TestRestoreMemberReportFitsCRD verifies a disallowed agent reason falls
 // back to the public reason and a long message is bounded.
 func TestRestoreMemberReportFitsCRD(t *testing.T) {

@@ -416,7 +416,7 @@ func (w *groupRestorer) reconcile(ctx context.Context, cached *corev1.Pod, claim
 		}
 		outcome := w.pendingRestoreStop(pod)
 		if outcome == nil {
-			outcome = failedOutcome(target, "", errors.New(findRestoredCondition(pod).Message))
+			outcome = failedOutcome(target, postRestoreGroupReason(pod), errors.New(findRestoredCondition(pod).Message))
 		}
 		return w.endAndReport(ctx, pod, outcome, target.EndReleased(ctx))
 	}
@@ -1034,8 +1034,18 @@ func (w *groupRestorer) reportNotificationResult(ctx context.Context, d destinat
 	return w.settleRestoreOutcome(ctx, d.pod, outcome)
 }
 
+// postRestoreGroupReason recovers the reason recorded with the cleanup intent.
+func postRestoreGroupReason(pod *corev1.Pod) string {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == podcontract.GroupRestoreFailedCondition && condition.Status == corev1.ConditionTrue {
+			return condition.Reason
+		}
+	}
+	return ""
+}
+
 func (w *groupRestorer) recordPostRestoreCleanup(ctx context.Context, d destination, cause error) error {
-	outcome := w.outcomeFor(d, "", cause)
+	outcome := w.outcomeFor(d, postRestoreGroupReason(d.pod), cause)
 	outcome.cleanup = &d
 	w.rememberRestore(d.pod, outcome, &w.pending.reports)
 	return w.settlePostRestoreCleanup(ctx, outcome)
@@ -1053,7 +1063,7 @@ func (w *groupRestorer) settlePostRestoreCleanup(ctx context.Context, outcome *r
 	}
 
 	if !hasPostRestoreCleanup(live) {
-		written, applied, err := w.status.RecordPostRestoreCleanup(ctx, live, d.pinnedFence(), outcome.message)
+		written, applied, err := w.status.RecordPostRestoreCleanup(ctx, live, d.pinnedFence(), outcome.message, outcome.groupReason)
 		if err != nil {
 			return fmt.Errorf("record pending post-restore cleanup: %w", err)
 		}

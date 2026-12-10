@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
@@ -39,6 +40,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/targetstatus"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -342,6 +344,48 @@ func TestGroupPostRestoreCleanupResumesWithoutNotifyingAgain(t *testing.T) {
 				}
 				assert.Nil(t, marker)
 			})
+		})
+	}
+}
+
+// TestGroupPostRestoreCleanupPreservesTheGroupReason restarts between the
+// intent write and the stop, with and without the original attempt.
+func TestGroupPostRestoreCleanupPreservesTheGroupReason(t *testing.T) {
+	for _, attemptGone := range []bool{false, true} {
+		t.Run(fmt.Sprintf("attempt gone=%t", attemptGone), func(t *testing.T) {
+			t.Log("Persist cleanup for a released destination whose IP changed")
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			markStarted(pod)
+			pod.Finalizers = []string{restorePodFinalizer}
+			h := newRestoreHarness(t, rg)
+			h.release(pod, firstDestination)
+			h.runtime.terminateContainerFn = func(context.Context, string) error {
+				return errors.New("runtime temporarily unavailable")
+			}
+			h.step()
+			w := h.controller.groupRestore
+			target := w.targets.forMember(h.live(pod), rg.restore, restoreMemberOf(rg.restore, pod.UID))
+			require.Error(t, w.recordPostRestoreCleanup(h.ctx, target, targetstatus.ErrPodIPChanged))
+			live := h.live(pod)
+			require.True(t, hasPostRestoreCleanup(live))
+			if reason := restorePodCondition(live, podcontract.GroupRestoreFailedCondition); assert.NotNil(t, reason) {
+				assert.Equal(t, snapshotv1alpha1.PodGroupReasonPodIPChanged, reason.Reason)
+			}
+
+			t.Log("Restart before the stop and report the same group reason")
+			if attemptGone {
+				require.NoError(t, h.snapshots.Delete(h.ctx, rg.restore))
+			}
+			h.runtime.terminateContainerFn = h.stops.stop
+			h = h.crash()
+			assert.False(t, h.reconcile(pod))
+			live = h.live(pod)
+			require.Equal(t, podcontract.RestoreReasonFailed, findRestoredCondition(live).Reason)
+			reason := restorePodCondition(live, podcontract.GroupRestoreFailedCondition)
+			require.NotNil(t, reason)
+			assert.Equal(t, snapshotv1alpha1.PodGroupReasonPodIPChanged, reason.Reason)
+			assert.Equal(t, []string{firstDestination}, h.stops.list())
 		})
 	}
 }

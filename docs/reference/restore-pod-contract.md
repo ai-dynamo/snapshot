@@ -336,7 +336,9 @@ their existing behavior.
 
 If the agent reports a group-level failure, it writes
 `nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
-Pod status update. The operator uses the group reason if it meets the member
+Pod status update. The group reason can appear with `PostRestoreCleanupPending`
+while the agent stops the destination. Only `Restored` reports the terminal
+outcome. The operator uses the group reason if it meets the member
 reason format and length limits. Otherwise, it uses the `Restored` reason
 and includes the group failure details in the member message.
 See [Pod Group Conditions](api.md#pod-group-conditions).

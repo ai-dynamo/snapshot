@@ -374,7 +374,7 @@ the node agent and not set by the caller:
 |---------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `nvidia.com/Restored`           | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
 | `nvidia.com/RestoreStarted`     | Group restore targets only. `True` once the group's restore commits, before the node agent changes the pod. Never removed.                                         |
-| `nvidia.com/GroupRestoreFailed` | Group restore targets only. `True` when the member failed for a reason of the group, which is its reason. Set with `nvidia.com/Restored` `False`, `RestoreFailed`. |
+| `nvidia.com/GroupRestoreFailed` | Group restore targets only. `True` with the group reason. Set by the time `Restored` reports `RestoreFailed`. It can also appear with `PostRestoreCleanupPending`. Only `Restored` reports the terminal outcome. |
 
 ## Labels
 

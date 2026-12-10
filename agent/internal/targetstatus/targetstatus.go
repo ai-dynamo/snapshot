@@ -145,10 +145,10 @@ func (w Writer) ReportProgress(ctx context.Context, pod *corev1.Pod, fence Fence
 }
 
 // RecordPostRestoreCleanup authorizes ending this released container.
-func (w Writer) RecordPostRestoreCleanup(ctx context.Context, pod *corev1.Pod, fence Fence, message string) (*corev1.Pod, bool, error) {
+func (w Writer) RecordPostRestoreCleanup(ctx context.Context, pod *corev1.Pod, fence Fence, message, groupReason string) (*corev1.Pod, bool, error) {
 	return w.Report(ctx, pod, fence, corev1.PodCondition{
 		Status: corev1.ConditionFalse, Reason: podcontract.RestoreReasonPostRestoreCleanupPending, Message: message,
-	}, "")
+	}, groupReason)
 }
 
 func reportConditions(pod *corev1.Pod, result corev1.PodCondition, groupReason string) []corev1.PodCondition {
