@@ -349,8 +349,10 @@ attempt's claim. The same cleanup applies to a claimed Pod outside the formed
 membership. The agent leaves a destination with a matching release marker
 alone during attempt cleanup. If the member's own post-restore action fails,
 the agent records `PostRestoreCleanupPending`, stops only the pinned container,
-then reports `RestoreFailed`. An agent that restarts during cleanup resumes the
-stop. The workload controller retires the replica and creates new Pods to retry.
+then reports `RestoreFailed`. After a restart, the agent resumes the stop if it
+can confirm the original container from the attempt pin or a verified
+completion marker. Otherwise, cleanup stays pending. The workload controller
+retires the replica and creates new Pods to retry.
 
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
