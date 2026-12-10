@@ -160,7 +160,13 @@ COPY --from=cuda-headers /usr/local/cuda/lib64/stubs/ /opt/cuda/lib64/stubs/
 WORKDIR /workspace
 COPY cmd/cuda-checkpoint-helper/ cmd/cuda-checkpoint-helper/
 COPY cmd/ns-bind-mount/main.c cmd/ns-bind-mount/main.c
+COPY cmd/cuinterpose/check-glibc.sh /usr/local/bin/check-glibc.sh
+# nsrestore runs the helper inside the workload's namespaces, against the
+# workload's glibc, so it must need no GLIBC_ symbol newer than 2.34: the
+# floor the workload contract documents, and the one the cuinterpose
+# libraries are held to.
 RUN make -C cmd/cuda-checkpoint-helper helper CUDA_ROOT=/opt/cuda \
+    && sh /usr/local/bin/check-glibc.sh cmd/cuda-checkpoint-helper/bin/cuda-checkpoint-helper \
     && cp cmd/cuda-checkpoint-helper/bin/cuda-checkpoint-helper /cuda-checkpoint-helper
 
 # The mount helper needs no CUDA headers, only mount_setattr (Linux 5.12+).
