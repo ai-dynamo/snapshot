@@ -697,20 +697,22 @@ chart's `56Gi` default, not the node's allocatable memory.
 
 ### Restore Without Preallocation
 
-By default, an S3 restore reserves each staging file before it downloads, so a
-full staging volume fails that restore with `ENOSPC`. With
+By default, an S3 restore reserves each staging file before it downloads. A
+restore that does not fit is rejected at admission with `INSUFFICIENT_STORAGE`
+with either setting; if the volume fills after admission, the reservation fails
+that restore with `ENOSPC`. With
 `pageBroker.transferEngine.modelStreamer.restorePreallocate: false`, PageBroker
 skips the reservation and the download allocates pages as it writes them.
 
 > [!WARNING]
-> With `restorePreallocate: false`, a full staging volume crashes PageBroker
-> with `SIGBUS`. Every checkpoint and restore in flight on the node fails with
-> it, including other tenants'. The agent only reports that the PageBroker
-> connection closed (`read PageBroker response: EOF`). To tell it from other
-> causes, check the `pagebroker` container in the agent Pod: it restarts, and
-> its last state is `terminated` with reason `Error` and exit code 135
-> (128 + `SIGBUS`). Its previous logs (`kubectl logs -c pagebroker --previous`)
-> show no error before the exit.
+> With `restorePreallocate: false`, a staging volume that fills after admission
+> crashes PageBroker with `SIGBUS`. Every checkpoint and restore in flight on
+> the node fails with it, including other tenants'. The agent only reports that
+> the PageBroker connection closed (`read PageBroker response: EOF`). To tell it
+> from other causes, check the `pagebroker` container in the agent Pod: it
+> restarts, and its last state is `terminated` with reason `Error` and
+> exit code 135 (128 + `SIGBUS`). Its previous logs
+> (`kubectl logs -c pagebroker --previous`) show no error before the exit.
 
 Before you set it to `false`, check that:
 
