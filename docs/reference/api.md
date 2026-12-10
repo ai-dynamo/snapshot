@@ -45,8 +45,22 @@ The namespaced binding for one container's snapshot; consumed by restore.
 
 ### PodSnapshotContent
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b3531eead9e2e9cf196ca4391dee5fb3469a7cbd1f8964f7e10292687b74f087 -->
+
 The cluster-scoped record of one container's snapshot. The operator creates it
 when it binds a `PodSnapshot`; callers never create it.
+
+If `spec.storage.snapshotStoreName` is set, the agent looks up that
+`SnapshotStore` by name. Its `status.storeID` must match `spec.storage.storeID`.
+Without a store name, the agent selects the oldest store with that ID. It skips
+stores with the `DuplicateStore` reason and uses name order to break ties.
+A matching store can still serve existing content while it is terminating.
+Content without `spec.storage` does not require a store lookup.
+See the [store lookup rules](../../agent/internal/snapshotstore/resolve.go).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `spec`:
 
@@ -362,12 +376,22 @@ The caller sets these annotations on the new pod to trigger a restore:
 | `nvidia.com/restore-container-map`      | Optional. Comma-separated `source=destination` pairs mapping the single checkpointed container to one or more restore containers. When absent, the checkpointed container name is the destination.                                                                                                                                                                                                                                                                                                                                                                       |
 | `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Adding it to a pod whose restore was already refused reopens that restore in place, so this is the one case that needs no new pod. A restore that was attempted and failed still does. |
 
-Snapshot then reports restore progress with a pod status condition, written by
-the node agent and not set by the caller:
+<!-- coderabbit-ai-generated:v1 -->
 
-| Pod condition         | Description                                                                                                                                                         |
-|-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `nvidia.com/Restored` | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
+<!-- coderabbit-ai-generated-section:v1:3a5ec9b3bfc890a01c453be44a186207283fa8f6ee381e70fa451ad823631bc9 -->
+
+The node agent reports restore status with a Pod condition. The agent can
+record `nvidia.com/Restored=False` with reason `StoreUnavailable` even before
+the restore starts. When it records that reason, the restore has failed for
+this Pod. [`ClassifyRestoreOutcome`](../../api/podcontract/restore_status.go)
+returns `RestoreOutcomeFailed`. See
+[A Restore Fails with `StoreUnavailable`](../troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
+
+| Pod condition         | Description |
+| --------------------- | ----------- |
+| `nvidia.com/Restored`  | Reports progress or the outcome. It becomes `True` when the restore completes. Check this condition and Pod readiness to confirm a restore. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Labels
 
