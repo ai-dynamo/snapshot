@@ -26,12 +26,13 @@ import (
 )
 
 // The barriers of an attempt, in the order its members pass them. A capture
-// passes Admitted and NetFreeze, a restore every other one. SNEP-324's resume
-// barrier, which comes before CUDA Checkpoint's resume phase, joins them once
-// the agent runs that phase.
+// passes Admitted, NetFreeze and NetHeld, a restore Admitted, SocketsRestored
+// and Release. SNEP-324's resume barrier, which comes before CUDA Checkpoint's
+// resume phase, joins them once the agent runs that phase.
 const (
 	Admitted        = "admitted"
 	NetFreeze       = "net-freeze"
+	NetHeld         = "net-held"
 	SocketsRestored = "sockets-restored"
 	Release         = "release"
 )

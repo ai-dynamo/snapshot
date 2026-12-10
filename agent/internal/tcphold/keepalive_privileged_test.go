@@ -65,6 +65,7 @@ func holdConnection(address string) int {
 // and 5 probes, to a socket of the test process, which is in another cgroup
 // and in the same network namespace.
 type holder struct {
+	pid    int
 	cgroup string
 	// connection is the holder's connection, as its end has it.
 	connection criu.TCPConnection
@@ -144,6 +145,7 @@ func startHolder(t *testing.T, keepalive bool) *holder {
 		t.Fatal(err)
 	}
 	h := &holder{
+		pid:        process.Process.Pid,
 		cgroup:     cgroup,
 		connection: criu.TCPConnection{Local: holderAddr, Remote: netip.MustParseAddrPort(listener.Addr().String()), KeepAlive: true},
 		server:     server.(*net.TCPConn),
