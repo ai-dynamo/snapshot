@@ -577,6 +577,34 @@ func TestRunCheckpointDoesNotSpendARetryTheDeadlineCancels(t *testing.T) {
 		"the last attempt's own reason would point at the wrong cause")
 }
 
+// The work order can end while the loop waits for the next attempt. The attempt
+// that followed would dump and stop a source for a request that is gone.
+func TestRunCheckpointDoesNotStartAnAttemptForAWorkOrderThatEndedDuringTheWait(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	w := makeNodeController(t, &fakeCheckpointer{}, content)
+	w.config.Checkpoint.DefaultRetryLimit = ptr.To(3)
+	waited := false
+	waitForRetryOriginal := waitForRetry
+	t.Cleanup(func() { waitForRetry = waitForRetryOriginal })
+	// The work order is deleted while the loop waits for the next attempt, after the loop checked
+	// it for the first time.
+	waitForRetry = func(context.Context, time.Duration) {
+		waited = true
+		assert.NoError(t, w.contentIndexer.Delete(content))
+	}
+	attempts := 0
+	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+		attempts++
+		return nil, pagebroker.NewFailureError(pagebroker.Failure_UNAVAILABLE, "broker restarting")
+	}
+
+	require.NoError(t, w.runCheckpoint(context.Background(), content, makeSourcePod(),
+		"main", "cid", os.Getpid(), false, string(content.UID), t.TempDir()))
+
+	assert.True(t, waited, "the loop waited for a retry")
+	assert.Equal(t, 1, attempts, "no attempt dumps a source for a work order that is gone")
+}
+
 // A settled failure ended the checkpoint on its own terms. Reporting that the
 // retries ran out would bury the thing an operator has to act on.
 func TestTerminalReasonKeepsASettledReason(t *testing.T) {

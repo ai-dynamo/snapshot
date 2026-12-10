@@ -56,10 +56,11 @@ func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.S
 // SnapshotStore to the manager and exits on an error.
 func mustAddDefaultSnapshotStoreCreator(mgr ctrl.Manager, name string, cfg storage.Config) {
 	if err := mgr.Add(&controller.DefaultSnapshotStoreCreator{
-		Client: mgr.GetClient(),
-		Reader: mgr.GetAPIReader(),
-		Name:   name,
-		Config: cfg,
+		Client:   mgr.GetClient(),
+		Reader:   mgr.GetAPIReader(),
+		Name:     name,
+		Config:   cfg,
+		Recorder: mgr.GetEventRecorderFor("default-snapshotstore"),
 	}); err != nil {
 		ctrl.Log.Error(err, "unable to set up the default SnapshotStore")
 		os.Exit(1)

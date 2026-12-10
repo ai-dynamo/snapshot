@@ -333,6 +333,14 @@ const attemptRetryDelayCeiling = 60 * time.Second
 // Overridden in tests so a retry does not wait out a real backoff.
 var attemptRetryInitialDelay = 5 * time.Second
 
+// waitForRetry returns when the delay ends or the context is done. Tests replace it.
+var waitForRetry = func(ctx context.Context, delay time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
+}
+
 // runCheckpoint executes the dump, then writes the terminal status. It runs inline on the queue
 // item rather than a goroutine of its own, which is what keeps the key claimed for the whole dump.
 // The dump terminates the target, so there is no release step.
@@ -411,10 +419,7 @@ func (w *NodeController) runCheckpoint(
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
 
-		select {
-		case <-captureCtx.Done():
-		case <-time.After(attemptRetryDelay(spent + 1)):
-		}
+		waitForRetry(captureCtx, attemptRetryDelay(spent+1))
 		// Count the retry only after the wait. If the deadline passes first, the
 		// attempt never runs. Checked after the select, not inside it: when both
 		// cases are ready, select picks at random. Time ran out, so that is the
@@ -424,6 +429,13 @@ func (w *NodeController) runCheckpoint(
 			return w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointTimeout,
 				fmt.Errorf("deadline passed before retry %d of %d could start; last attempt: %w",
 					spent+1, budget, err))
+		}
+		// The work order can end during the wait, and an attempt for it would dump and
+		// stop a source that nobody asks to checkpoint any more.
+		if !w.workOrderStillCapturable(ctx, content) {
+			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			return w.failCheckpoint(ctx, logger, content, pod,
+				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
 		spent++
 		w.reportAttemptFailed(ctx, logger, pod, attempt.failure.reason, spent, budget, err)

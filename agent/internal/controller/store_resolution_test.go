@@ -98,7 +98,7 @@ func TestClassifyCaptureFailureNamesAnUnavailableStore(t *testing.T) {
 	got := classifyCaptureFailure(err)
 
 	assert.Equal(t, snapshotstore.ReasonStoreUnavailable, got.reason)
-	assert.False(t, got.retryable)
+	assert.True(t, got.retryable, "the store can appear without a new request")
 }
 
 func restorePodInProgress() *corev1.Pod {
@@ -156,7 +156,7 @@ func TestStoreUnavailableFailsRestoreInProgressAfterTheWait(t *testing.T) {
 	condition := restoredPodCondition(pod)
 	require.NotNil(t, condition)
 	assert.Equal(t, podcontract.RestoreReasonStoreUnavailable, condition.Reason)
-	assert.Contains(t, condition.Message, `SnapshotStore "gold" does not exist for 10m0s`)
+	assert.Contains(t, condition.Message, `SnapshotStore "gold" does not exist for 5m0s`)
 	assert.True(t, isRestoreTerminal(pod))
 }
 

@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -205,4 +206,115 @@ func TestDefaultStoreCreateIsRetriedAfterAnotherError(t *testing.T) {
 	creator, _ := defaultStoreCreatorWithCreateError(t, errors.New("the API server is unavailable"))
 
 	require.ErrorContains(t, creator.Ensure(t.Context()), "create SnapshotStore")
+}
+
+func TestDefaultStoreThatDiffersFromTheStorageValuesIsReported(t *testing.T) {
+	existing := &snapshotv1alpha1.SnapshotStore{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec: snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{
+			Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "old", Prefix: "team-a",
+		}},
+	}
+	cfg := storage.Config{S3: &storage.S3{Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "new", Prefix: "team-a"}}
+	creator, c := newDefaultStoreCreator(t, cfg, existing)
+	recorder := record.NewFakeRecorder(4)
+	creator.Recorder = recorder
+
+	require.NoError(t, creator.Ensure(t.Context()))
+
+	event := <-recorder.Events
+	assert.Contains(t, event, ReasonStoreValuesDiffer)
+	assert.Contains(t, event, "spec.s3.bucket")
+	assert.Contains(t, event, "storage.defaultStoreName")
+	store := &snapshotv1alpha1.SnapshotStore{}
+	require.NoError(t, c.Get(t.Context(), types.NamespacedName{Name: "default"}, store))
+	assert.Equal(t, "old", store.Spec.S3.Bucket, "the store is not changed")
+}
+
+func TestDefaultStoreThatDiffersInAnAccessSettingIsToBeEdited(t *testing.T) {
+	existing := &snapshotv1alpha1.SnapshotStore{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec: snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{
+			Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "b",
+			CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "old"},
+		}},
+	}
+	cfg := storage.Config{S3: &storage.S3{
+		Endpoint: "https://s3.example.com", Region: "region-1", Bucket: "b",
+		CredentialsSecretRef: &storage.KeyRef{Name: "new"},
+	}}
+	creator, _ := newDefaultStoreCreator(t, cfg, existing)
+	recorder := record.NewFakeRecorder(4)
+	creator.Recorder = recorder
+
+	require.NoError(t, creator.Ensure(t.Context()))
+
+	event := <-recorder.Events
+	assert.Contains(t, event, "spec.s3.credentialsSecretRef")
+	assert.Contains(t, event, "Edit the store")
+	assert.NotContains(t, event, "create a store", "a new store at the same location is refused as a duplicate")
+}
+
+func TestStoreSpecDifferenceTreatsEquivalentEndpointsAsEqual(t *testing.T) {
+	configured := &snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{
+		Endpoint: "https://s3.example.com", Region: "r", Bucket: "b",
+	}}
+	stored := &snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{
+		Endpoint: "https://S3.EXAMPLE.com:443", Region: "r", Bucket: "b",
+	}}
+
+	assert.Empty(t, storeSpecDifference(configured, stored))
+
+	stored.S3.Endpoint = "https://other.example.com"
+	assert.Equal(t, "spec.s3.endpoint", storeSpecDifference(configured, stored))
+}
+
+func TestDefaultStoreThatMatchesTheStorageValuesIsNotReported(t *testing.T) {
+	cfg := storage.Config{PVC: &storage.PVC{ClaimName: "snapshot-pvc"}}
+	existing := &snapshotv1alpha1.SnapshotStore{
+		ObjectMeta: metav1.ObjectMeta{Name: "default"},
+		Spec: snapshotv1alpha1.SnapshotStoreSpec{
+			ReclaimPolicy: snapshotv1alpha1.ReclaimPolicyRetain,
+			PVC:           &snapshotv1alpha1.PVCStoreSpec{ClaimName: "snapshot-pvc", SubPath: "prod"},
+		},
+	}
+	creator, _ := newDefaultStoreCreator(t, cfg, existing)
+	recorder := record.NewFakeRecorder(4)
+	creator.Recorder = recorder
+
+	require.NoError(t, creator.Ensure(t.Context()))
+
+	assert.Empty(t, recorder.Events, "the reclaim policy and the subPath are edited on the store")
+}
+
+func TestStoreSpecDifferenceNamesTheFirstChangedField(t *testing.T) {
+	pvc := func(claim string) *snapshotv1alpha1.SnapshotStoreSpec {
+		return &snapshotv1alpha1.SnapshotStoreSpec{PVC: &snapshotv1alpha1.PVCStoreSpec{ClaimName: claim}}
+	}
+	assert.Equal(t, "spec.pvc.claimName", storeSpecDifference(pvc("a"), pvc("b")))
+	assert.Equal(t, "spec.pvc or spec.s3", storeSpecDifference(pvc("a"), &snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{}}))
+	assert.Empty(t, storeSpecDifference(pvc("a"), pvc("a")))
+}
+
+// The API server fills in the addressing and the keys of the references, so a
+// configured value that leaves them empty matches the stored one.
+func TestStoreSpecDifferenceIgnoresTheDefaultsThatTheAPIServerFillsIn(t *testing.T) {
+	configured := &snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{
+		Endpoint: "https://s3.example.com", Region: "r", Bucket: "b",
+		CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds"},
+		CABundleConfigMapRef: &snapshotv1alpha1.ConfigMapKeyReference{Name: "ca"},
+	}}
+	stored := &snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{
+		Endpoint: "https://s3.example.com", Region: "r", Bucket: "b", Addressing: "virtual",
+		CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds", Key: "credentials"},
+		CABundleConfigMapRef: &snapshotv1alpha1.ConfigMapKeyReference{Name: "ca", Key: "ca.crt"},
+	}}
+
+	assert.Empty(t, storeSpecDifference(configured, stored))
+
+	configured.S3.Addressing = "path"
+	assert.Equal(t, "spec.s3.addressing", storeSpecDifference(configured, stored), "an explicit other mode still differs")
+	configured.S3.Addressing = ""
+	configured.S3.CredentialsSecretRef.Key = "keys"
+	assert.Equal(t, "spec.s3.credentialsSecretRef", storeSpecDifference(configured, stored), "a key other than the default still differs")
 }
