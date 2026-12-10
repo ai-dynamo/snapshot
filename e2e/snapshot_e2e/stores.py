@@ -162,6 +162,24 @@ def wait_for_store_reason(name: str, reason: str, timeout: int = 120) -> dict[st
     )
 
 
+def wait_for_store_not_reason(name: str, reason: str, timeout: int = 120) -> dict[str, Any]:
+    """Waits for a Ready condition on the store whose reason is not the given one."""
+
+    def check() -> dict[str, Any] | None:
+        store = get_store(name)
+        ready = ready_condition(store) if store else None
+        if ready and ready.get("reason") != reason:
+            return store
+        return None
+
+    return lifecycle.wait_for(
+        f"SnapshotStore {name} Ready with a reason other than {reason}",
+        check,
+        timeout,
+        detail=lambda: f"conditions={(get_store(name) or {}).get('status', {}).get('conditions')}",
+    )
+
+
 def wait_for_store_gone(name: str, timeout: int = 180) -> None:
     lifecycle.wait_for(
         f"SnapshotStore {name} deleted",
@@ -419,6 +437,16 @@ def wait_for_operator_rollout(config: k8s.E2EConfig, timeout: int = 180) -> None
         return None
 
     lifecycle.wait_for("the operator rollout", rolled_out, timeout)
+
+
+def wait_for_agent_rollout(config: k8s.E2EConfig, timeout: int = 300) -> None:
+    def rolled_out() -> bool | None:
+        daemonsets = k8s.list_snapshot_daemonsets(config.namespace, config.release, "snapshot-agent")
+        if daemonsets and all(k8s.daemonset_ready(daemonset) for daemonset in daemonsets):
+            return True
+        return None
+
+    lifecycle.wait_for("the agent rollout", rolled_out, timeout)
 
 
 S3_STORE_LABEL = "app.kubernetes.io/name=snapshot-s3"
