@@ -641,9 +641,19 @@ func (w *memberCapture) retireSourceClaim(ctx context.Context, content *snapshot
 	}
 }
 
+// sourceCleanupRequired reports that the work order still protects a started source.
+func sourceCleanupRequired(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	return content.Spec.PodGroup != nil && contentStarted(content) &&
+		slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+}
+
+func sourceRecoveryUnknown(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	return sourceCleanupRequired(content) && content.Status.StartedContainerID == ""
+}
+
 // removeSourceFinalizer releases the work order after the source is settled.
 func (w *memberCapture) removeSourceFinalizer(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
-	if !slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+	if sourceRecoveryUnknown(content) || !slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
 		return nil
 	}
 	current := content.DeepCopy()
@@ -656,6 +666,10 @@ func (w *memberCapture) removeSourceFinalizer(ctx context.Context, content *snap
 
 // finalizeDeletingMember settles the source while its work order is visible.
 func (w *memberCapture) finalizeDeletingMember(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if sourceRecoveryUnknown(content) {
+		logr.FromContextOrDiscard(ctx).V(1).Info("Source cleanup needs the missing startedContainerID")
+		return nil
+	}
 	if !contentStarted(content) {
 		// A pre-start finalizer protects no source. An unrelated finalizer
 		// can still hold the terminating work order, so release its label here.
@@ -671,9 +685,6 @@ func (w *memberCapture) finalizeDeletingMember(ctx context.Context, content *sna
 		source, found, err := w.recordedSource(content, pinnedMemberSourcePod(content))
 		if err != nil {
 			return err
-		}
-		if !found && slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
-			return errors.New("cannot finalize a started member without its recorded source container ID")
 		}
 		if found {
 			if _, err := w.endRecordedSource(ctx, content, source); err != nil {
@@ -1086,6 +1097,10 @@ func (w *memberCapture) waitForSource(ctx context.Context, content *snapshotv1al
 
 // recoverStartedMember settles the original capture without joining a session.
 func (w *memberCapture) recoverStartedMember(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if sourceRecoveryUnknown(content) {
+		return w.captureStatus.setSnapshotContentFailed(ctx, content, reasonCheckpointInterrupted,
+			errors.New("the work order has no startedContainerID; verify that the source container stopped before removing the nvidia.com/snapshot-source-cleanup finalizer"))
+	}
 	_, pod, err := w.resolveMemberSource(ctx, content)
 	if pod == nil || err != nil {
 		return err

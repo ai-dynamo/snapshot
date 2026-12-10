@@ -97,6 +97,11 @@ node for pending cleanup.
 If the source node cannot return, remove the finalizer manually only after you
 verify that the recorded container stopped or permanently fence the node.
 
+If the work order shows `Started` without `startedContainerID`, the agent
+keeps the finalizer and later checkpoints of the same Pod wait. Identify the
+original container and verify that it stopped before you remove the finalizer
+manually.
+
 ## A Checkpoint Fails with `RetriesExhausted`
 
 The checkpoint was retried as often as its retry limit allows and failed every

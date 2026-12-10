@@ -644,3 +644,60 @@ func TestMemberCleanupWithoutContainerStatus(t *testing.T) {
 		})
 	}
 }
+
+// TestGroupCaptureKeepsAnUnknownSource covers recovery and deletion when the
+// work order recorded Started without a container ID.
+func TestGroupCaptureKeepsAnUnknownSource(t *testing.T) {
+	for _, deleting := range []bool{false, true} {
+		name := "restart"
+		if deleting {
+			name = "deletion"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Log("Observe a started predecessor with a cleanup finalizer but no container ID")
+			g := newCaptureGroup()
+			content, pod := g.contents[0], g.pods[0]
+			content.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+			meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+				Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+			})
+			successor := makeWorkOrder("successor", "node-a", "successor")
+			successor.Spec.Source.PodRef = content.Spec.Source.PodRef
+			h := newCaptureHarness(t, g)
+			h.apply(successor)
+			if deleting {
+				require.NoError(t, h.snapshots.Delete(t.Context(), content))
+			}
+			h.step()
+			h.observedContent(content, func(c *snapshotv1alpha1.PodSnapshotContent) bool { return (c.DeletionTimestamp != nil) == deleting })
+			h.observedContent(successor, func(*snapshotv1alpha1.PodSnapshotContent) bool { return true })
+
+			t.Log("Reconcile the predecessor twice and verify that its hold remains")
+			h.capture(content.Name)
+			live := h.liveContent(content.Name)
+			if !deleting {
+				failed := condition(live, snapshotv1alpha1.PodSnapshotConditionFailed)
+				require.NotNil(t, failed)
+				assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+				assert.Contains(t, failed.Message, "no startedContainerID")
+				h.observedContent(content, isContentFailed)
+			}
+			h.capture(content.Name)
+			assert.Zero(t, h.captureRetryCount(content.Name))
+			assert.Empty(t, h.stops.list())
+			live = h.liveContent(content.Name)
+			assert.Contains(t, live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+			owner, err := captureOwnerForPod(h.controller.contentIndexer, pod)
+			require.NoError(t, err)
+			assert.Equal(t, content.Name, owner)
+
+			t.Log("Remove the finalizer manually and allow the successor to own the source")
+			live.Finalizers = nil
+			require.NoError(t, h.snapshots.Update(t.Context(), live))
+			require.Eventually(t, func() bool {
+				owner, err := captureOwnerForPod(h.controller.contentIndexer, pod)
+				return err == nil && owner == successor.Name
+			}, 5*time.Second, time.Millisecond)
+		})
+	}
+}
