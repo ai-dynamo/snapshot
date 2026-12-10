@@ -739,6 +739,7 @@ type ArtifactTarget struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	StoreId       string                 `protobuf:"bytes,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"` // Must match the configured store before I/O.
 	Artifact      *ArtifactIdentity      `protobuf:"bytes,2,opt,name=artifact,proto3" json:"artifact,omitempty"`              // Logical destination within that store.
+	Storage       *StorageBackend        `protobuf:"bytes,3,opt,name=storage,proto3" json:"storage,omitempty"`                // Store that holds the artifact, resolved by the caller.
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -787,12 +788,20 @@ func (x *ArtifactTarget) GetArtifact() *ArtifactIdentity {
 	return nil
 }
 
+func (x *ArtifactTarget) GetStorage() *StorageBackend {
+	if x != nil {
+		return x.Storage
+	}
+	return nil
+}
+
 // Immutable publication descriptor, persisted by Snapshot after checkpoint Commit.
 // Handles are opaque to callers; the configured backend selects the reader.
 type PublishedArtifact struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	StoreId        string                 `protobuf:"bytes,1,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`                      // Bind subsequent reads to the original store.
 	ArtifactHandle string                 `protobuf:"bytes,2,opt,name=artifact_handle,json=artifactHandle,proto3" json:"artifact_handle,omitempty"` // Backend locator; callers persist it unchanged.
+	Storage        *StorageBackend        `protobuf:"bytes,3,opt,name=storage,proto3" json:"storage,omitempty"`                                     // Store that holds the artifact, resolved by the caller; not persisted.
 	unknownFields  protoimpl.UnknownFields
 	sizeCache      protoimpl.SizeCache
 }
@@ -839,6 +848,13 @@ func (x *PublishedArtifact) GetArtifactHandle() string {
 		return x.ArtifactHandle
 	}
 	return ""
+}
+
+func (x *PublishedArtifact) GetStorage() *StorageBackend {
+	if x != nil {
+		return x.Storage
+	}
+	return nil
 }
 
 type StagedRestoreRequest struct {
@@ -2419,13 +2435,15 @@ const file_v1_pagebroker_proto_rawDesc = "" +
 	"\x13CapabilitiesRequest\"\\\n" +
 	"\x10ArtifactIdentity\x12!\n" +
 	"\fartifact_uid\x18\x01 \x01(\tR\vartifactUid\x12%\n" +
-	"\x0econtainer_name\x18\x02 \x01(\tR\rcontainerName\"q\n" +
+	"\x0econtainer_name\x18\x02 \x01(\tR\rcontainerName\"\xb3\x01\n" +
 	"\x0eArtifactTarget\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\tR\astoreId\x12D\n" +
-	"\bartifact\x18\x02 \x01(\v2(.snapshot.pagebroker.v1.ArtifactIdentityR\bartifact\"W\n" +
+	"\bartifact\x18\x02 \x01(\v2(.snapshot.pagebroker.v1.ArtifactIdentityR\bartifact\x12@\n" +
+	"\astorage\x18\x03 \x01(\v2&.snapshot.pagebroker.v1.StorageBackendR\astorage\"\x99\x01\n" +
 	"\x11PublishedArtifact\x12\x19\n" +
 	"\bstore_id\x18\x01 \x01(\tR\astoreId\x12'\n" +
-	"\x0fartifact_handle\x18\x02 \x01(\tR\x0eartifactHandle\"\xec\x01\n" +
+	"\x0fartifact_handle\x18\x02 \x01(\tR\x0eartifactHandle\x12@\n" +
+	"\astorage\x18\x03 \x01(\v2&.snapshot.pagebroker.v1.StorageBackendR\astorage\"\xec\x01\n" +
 	"\x14StagedRestoreRequest\x12@\n" +
 	"\x06source\x18\x01 \x01(\v2&.snapshot.pagebroker.v1.StorageBackendH\x00R\x06source\x12G\n" +
 	"\bartifact\x18\x03 \x01(\v2).snapshot.pagebroker.v1.PublishedArtifactH\x00R\bartifact\x12=\n" +
@@ -2602,48 +2620,50 @@ var file_v1_pagebroker_proto_depIdxs = []int32{
 	7,  // 7: snapshot.pagebroker.v1.RestoreGpuRequest.targets:type_name -> snapshot.pagebroker.v1.GpuTarget
 	6,  // 8: snapshot.pagebroker.v1.RestoreGpuRequest.context:type_name -> snapshot.pagebroker.v1.GpuContext
 	11, // 9: snapshot.pagebroker.v1.ArtifactTarget.artifact:type_name -> snapshot.pagebroker.v1.ArtifactIdentity
-	2,  // 10: snapshot.pagebroker.v1.StagedRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
-	13, // 11: snapshot.pagebroker.v1.StagedRestoreRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	4,  // 12: snapshot.pagebroker.v1.StagedRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	2,  // 13: snapshot.pagebroker.v1.DirectRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
-	4,  // 14: snapshot.pagebroker.v1.DirectRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	2,  // 15: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
-	12, // 16: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
-	4,  // 17: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	13, // 18: snapshot.pagebroker.v1.GetArtifactMetadataRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	12, // 19: snapshot.pagebroker.v1.GetArtifactMetadataRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
-	2,  // 20: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
-	4,  // 21: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
-	14, // 22: snapshot.pagebroker.v1.Request.staged_restore:type_name -> snapshot.pagebroker.v1.StagedRestoreRequest
-	16, // 23: snapshot.pagebroker.v1.Request.prepare_staged_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareStagedCheckpointRequest
-	19, // 24: snapshot.pagebroker.v1.Request.commit:type_name -> snapshot.pagebroker.v1.CommitRequest
-	20, // 25: snapshot.pagebroker.v1.Request.abort:type_name -> snapshot.pagebroker.v1.AbortRequest
-	15, // 26: snapshot.pagebroker.v1.Request.direct_restore:type_name -> snapshot.pagebroker.v1.DirectRestoreRequest
-	18, // 27: snapshot.pagebroker.v1.Request.prepare_direct_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
-	8,  // 28: snapshot.pagebroker.v1.Request.checkpoint_gpu:type_name -> snapshot.pagebroker.v1.CheckpointGpuRequest
-	9,  // 29: snapshot.pagebroker.v1.Request.restore_gpu:type_name -> snapshot.pagebroker.v1.RestoreGpuRequest
-	10, // 30: snapshot.pagebroker.v1.Request.capabilities:type_name -> snapshot.pagebroker.v1.CapabilitiesRequest
-	17, // 31: snapshot.pagebroker.v1.Request.get_artifact_metadata:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataRequest
-	26, // 32: snapshot.pagebroker.v1.GpuComplete.participants:type_name -> snapshot.pagebroker.v1.GpuParticipantResult
-	13, // 33: snapshot.pagebroker.v1.CommitComplete.published_artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	13, // 34: snapshot.pagebroker.v1.GetArtifactMetadataComplete.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
-	0,  // 35: snapshot.pagebroker.v1.Failure.code:type_name -> snapshot.pagebroker.v1.Failure.Code
-	22, // 36: snapshot.pagebroker.v1.Response.staged_restore_directory:type_name -> snapshot.pagebroker.v1.StagedRestoreDirectory
-	28, // 37: snapshot.pagebroker.v1.Response.staged_checkpoint_directory:type_name -> snapshot.pagebroker.v1.StagedCheckpointDirectory
-	29, // 38: snapshot.pagebroker.v1.Response.commit_complete:type_name -> snapshot.pagebroker.v1.CommitComplete
-	31, // 39: snapshot.pagebroker.v1.Response.abort_complete:type_name -> snapshot.pagebroker.v1.AbortComplete
-	32, // 40: snapshot.pagebroker.v1.Response.failure:type_name -> snapshot.pagebroker.v1.Failure
-	23, // 41: snapshot.pagebroker.v1.Response.direct_restore_ready:type_name -> snapshot.pagebroker.v1.DirectRestoreReady
-	24, // 42: snapshot.pagebroker.v1.Response.direct_checkpoint_directory:type_name -> snapshot.pagebroker.v1.DirectCheckpointDirectory
-	27, // 43: snapshot.pagebroker.v1.Response.gpu_checkpoint_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
-	27, // 44: snapshot.pagebroker.v1.Response.gpu_restore_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
-	25, // 45: snapshot.pagebroker.v1.Response.capabilities:type_name -> snapshot.pagebroker.v1.Capabilities
-	30, // 46: snapshot.pagebroker.v1.Response.get_artifact_metadata_complete:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataComplete
-	47, // [47:47] is the sub-list for method output_type
-	47, // [47:47] is the sub-list for method input_type
-	47, // [47:47] is the sub-list for extension type_name
-	47, // [47:47] is the sub-list for extension extendee
-	0,  // [0:47] is the sub-list for field type_name
+	2,  // 10: snapshot.pagebroker.v1.ArtifactTarget.storage:type_name -> snapshot.pagebroker.v1.StorageBackend
+	2,  // 11: snapshot.pagebroker.v1.PublishedArtifact.storage:type_name -> snapshot.pagebroker.v1.StorageBackend
+	2,  // 12: snapshot.pagebroker.v1.StagedRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
+	13, // 13: snapshot.pagebroker.v1.StagedRestoreRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	4,  // 14: snapshot.pagebroker.v1.StagedRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	2,  // 15: snapshot.pagebroker.v1.DirectRestoreRequest.source:type_name -> snapshot.pagebroker.v1.StorageBackend
+	4,  // 16: snapshot.pagebroker.v1.DirectRestoreRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	2,  // 17: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
+	12, // 18: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
+	4,  // 19: snapshot.pagebroker.v1.PrepareStagedCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	13, // 20: snapshot.pagebroker.v1.GetArtifactMetadataRequest.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	12, // 21: snapshot.pagebroker.v1.GetArtifactMetadataRequest.target:type_name -> snapshot.pagebroker.v1.ArtifactTarget
+	2,  // 22: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.destination:type_name -> snapshot.pagebroker.v1.StorageBackend
+	4,  // 23: snapshot.pagebroker.v1.PrepareDirectCheckpointRequest.io_engine:type_name -> snapshot.pagebroker.v1.IOEngine
+	14, // 24: snapshot.pagebroker.v1.Request.staged_restore:type_name -> snapshot.pagebroker.v1.StagedRestoreRequest
+	16, // 25: snapshot.pagebroker.v1.Request.prepare_staged_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareStagedCheckpointRequest
+	19, // 26: snapshot.pagebroker.v1.Request.commit:type_name -> snapshot.pagebroker.v1.CommitRequest
+	20, // 27: snapshot.pagebroker.v1.Request.abort:type_name -> snapshot.pagebroker.v1.AbortRequest
+	15, // 28: snapshot.pagebroker.v1.Request.direct_restore:type_name -> snapshot.pagebroker.v1.DirectRestoreRequest
+	18, // 29: snapshot.pagebroker.v1.Request.prepare_direct_checkpoint:type_name -> snapshot.pagebroker.v1.PrepareDirectCheckpointRequest
+	8,  // 30: snapshot.pagebroker.v1.Request.checkpoint_gpu:type_name -> snapshot.pagebroker.v1.CheckpointGpuRequest
+	9,  // 31: snapshot.pagebroker.v1.Request.restore_gpu:type_name -> snapshot.pagebroker.v1.RestoreGpuRequest
+	10, // 32: snapshot.pagebroker.v1.Request.capabilities:type_name -> snapshot.pagebroker.v1.CapabilitiesRequest
+	17, // 33: snapshot.pagebroker.v1.Request.get_artifact_metadata:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataRequest
+	26, // 34: snapshot.pagebroker.v1.GpuComplete.participants:type_name -> snapshot.pagebroker.v1.GpuParticipantResult
+	13, // 35: snapshot.pagebroker.v1.CommitComplete.published_artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	13, // 36: snapshot.pagebroker.v1.GetArtifactMetadataComplete.artifact:type_name -> snapshot.pagebroker.v1.PublishedArtifact
+	0,  // 37: snapshot.pagebroker.v1.Failure.code:type_name -> snapshot.pagebroker.v1.Failure.Code
+	22, // 38: snapshot.pagebroker.v1.Response.staged_restore_directory:type_name -> snapshot.pagebroker.v1.StagedRestoreDirectory
+	28, // 39: snapshot.pagebroker.v1.Response.staged_checkpoint_directory:type_name -> snapshot.pagebroker.v1.StagedCheckpointDirectory
+	29, // 40: snapshot.pagebroker.v1.Response.commit_complete:type_name -> snapshot.pagebroker.v1.CommitComplete
+	31, // 41: snapshot.pagebroker.v1.Response.abort_complete:type_name -> snapshot.pagebroker.v1.AbortComplete
+	32, // 42: snapshot.pagebroker.v1.Response.failure:type_name -> snapshot.pagebroker.v1.Failure
+	23, // 43: snapshot.pagebroker.v1.Response.direct_restore_ready:type_name -> snapshot.pagebroker.v1.DirectRestoreReady
+	24, // 44: snapshot.pagebroker.v1.Response.direct_checkpoint_directory:type_name -> snapshot.pagebroker.v1.DirectCheckpointDirectory
+	27, // 45: snapshot.pagebroker.v1.Response.gpu_checkpoint_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
+	27, // 46: snapshot.pagebroker.v1.Response.gpu_restore_complete:type_name -> snapshot.pagebroker.v1.GpuComplete
+	25, // 47: snapshot.pagebroker.v1.Response.capabilities:type_name -> snapshot.pagebroker.v1.Capabilities
+	30, // 48: snapshot.pagebroker.v1.Response.get_artifact_metadata_complete:type_name -> snapshot.pagebroker.v1.GetArtifactMetadataComplete
+	49, // [49:49] is the sub-list for method output_type
+	49, // [49:49] is the sub-list for method input_type
+	49, // [49:49] is the sub-list for extension type_name
+	49, // [49:49] is the sub-list for extension extendee
+	0,  // [0:49] is the sub-list for field type_name
 }
 
 func init() { file_v1_pagebroker_proto_init() }
