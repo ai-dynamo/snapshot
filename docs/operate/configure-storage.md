@@ -699,10 +699,12 @@ chart's `56Gi` default, not the node's allocatable memory.
 
 By default, an S3 restore reserves each staging file before it downloads. A
 restore that does not fit is rejected at admission with `INSUFFICIENT_STORAGE`
-with either setting; if the volume fills after admission, the reservation fails
-that restore with `ENOSPC`. With
-`pageBroker.transferEngine.modelStreamer.restorePreallocate: false`, PageBroker
-skips the reservation and the download allocates pages as it writes them.
+with either setting. If the volume fills after admission, the restore fails
+when it next reserves a file, and PageBroker returns `STORAGE_ERROR` with
+`checkpoint storage operation failed`; the response does not name `ENOSPC`.
+With `pageBroker.transferEngine.modelStreamer.restorePreallocate: false`,
+PageBroker skips the reservation and the download allocates pages as it writes
+them.
 
 > [!WARNING]
 > With `restorePreallocate: false`, a staging volume that fills after admission

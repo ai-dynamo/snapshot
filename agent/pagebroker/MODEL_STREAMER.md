@@ -126,14 +126,15 @@ Neither limit is per restore:
 
 `restorePreallocate` controls how a restore creates each staging file. With
 `true` (default), PageBroker reserves the whole file with `posix_fallocate`
-before the reader writes it, so a staging volume that fills after admission
-fails the restore with `ENOSPC` instead of `SIGBUS`. Reservation runs in the one
-thread that prepares batches; on tmpfs it zeroes every page, so a large
-checkpoint waits for it before its files download. With `false`, PageBroker only
-sizes each file, and the reader threads allocate pages as they write. A write
-past the volume's capacity then raises `SIGBUS`, which stops PageBroker and
-every transfer on the node instead of failing the restore, so set `false` only
-when the staging volume can hold all of these at once:
+before the reader writes it. If the staging volume fills after admission, the
+next reservation gets `ENOSPC` and the restore fails with `STORAGE_ERROR`,
+instead of crashing PageBroker with `SIGBUS`; files already reserved finish.
+Reservation runs in the thread that prepares batches; on tmpfs it zeroes every
+page, so a large checkpoint waits for it before its files download. With
+`false`, PageBroker only sizes each file, and the reader threads allocate pages
+as they write. A write past the volume's capacity then raises `SIGBUS`, which
+stops PageBroker and every transfer on the node instead of failing the restore,
+so set `false` only when the staging volume can hold all of these at once:
 
 - `stagingBytes`, the budget every staged restore draws from.
 - One page per non-empty file in every checkpoint staged at the same time.
