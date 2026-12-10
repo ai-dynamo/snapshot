@@ -35,8 +35,6 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-const failedRestoreTerminationTimeout = 30 * time.Second
-
 // execNSRestoreFunc is overridden in tests: execNSRestore execs the real
 // nsrestore binary inside the placeholder's namespaces, which needs a live
 // placeholder process and is not something a unit test can satisfy.
@@ -52,6 +50,10 @@ var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 
 // Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
+
+// cuInterposeBundlePath is overridden in tests: the library bundle only exists
+// in the agent image.
+var cuInterposeBundlePath = nsmount.CuInterposeBundlePath
 
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
@@ -98,29 +100,6 @@ func NewRestoreCleanupError(err error) *RestoreCleanupError {
 
 func (e *RestoreCleanupError) Error() string { return e.Err.Error() }
 func (e *RestoreCleanupError) Unwrap() error { return e.Err }
-
-type restoreMount struct {
-	action        string
-	point         nsmount.MountPoint
-	keepOnSuccess bool
-}
-
-func cleanupRestoreMounts(ctx context.Context, mounts []restoreMount, restored bool) error {
-	var cleanupErr error
-	cleanupCtx := context.WithoutCancel(ctx)
-	for i := len(mounts) - 1; i >= 0; i-- {
-		if restored && mounts[i].keepOnSuccess {
-			if err := mounts[i].point.Release(); err != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release retained mount namespace: %w", err))
-			}
-			continue
-		}
-		if err := mounts[i].point.Unmount(cleanupCtx); err != nil {
-			cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%s: %w", mounts[i].action, err))
-		}
-	}
-	return cleanupErr
-}
 
 // RestoreRequest holds the parameters for a restore operation.
 type RestoreRequest struct {
@@ -204,57 +183,10 @@ func fetchArtifactMetadata(ctx context.Context, broker pagebroker.Client, artifa
 func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req RestoreRequest, mounts RestoreMounter) (restored RestoreResult, retErr error) {
 	ctx = logr.NewContext(ctx, log)
 
-	transactionID := ""
 	broker := pagebroker.Client{ControlSocketPath: req.PageBrokerControlSocketPath}
-	var gpu *pagebroker.CustomStorageExecution
-	committed := false
-	preparationAttempted := false
-	gpuRestoreComplete := false
-	usePageBrokerGPU := false
-	var terminateFailedRestore func(context.Context) error
-
-	var cleanupErr error
-	var activeMounts []restoreMount
-	restoreComplete := false
-	cleanup := func() {
-		cleanupErr = errors.Join(cleanupErr, cleanupRestoreMounts(ctx, activeMounts, restoreComplete))
-		activeMounts = nil
-	}
-	defer func() {
-		if gpu != nil {
-			defer gpu.Close()
-		}
-		if usePageBrokerGPU && transactionID != "" && !committed && preparationAttempted {
-			var err error
-			if gpu != nil && !gpuRestoreComplete {
-				err = abortRestoreTransaction(ctx, gpu, terminateFailedRestore)
-			} else {
-				err = abortPageBrokerTransaction(broker, transactionID)
-			}
-			if err != nil {
-				if retErr != nil {
-					retErr = errors.Join(retErr, fmt.Errorf("abort PageBroker restore: %w", err))
-				} else {
-					cleanupErr = errors.Join(cleanupErr, fmt.Errorf("release PageBroker restore: %w", err))
-				}
-			}
-		}
-		cleanup()
-		if !usePageBrokerGPU && transactionID != "" && !committed && preparationAttempted {
-			if err := abortPageBrokerTransaction(broker, transactionID); err != nil {
-				cleanupErr = errors.Join(cleanupErr, fmt.Errorf("abort PageBroker restore %q: %w", transactionID, err))
-			}
-		}
-		if cleanupErr == nil {
-			return
-		}
-		log.Error(cleanupErr, "restore cleanup failed")
-		if retErr == nil {
-			retErr = NewRestoreCleanupError(cleanupErr)
-			return
-		}
-		retErr = errors.Join(retErr, cleanupErr)
-	}()
+	txn := restoreTransaction{broker: broker}
+	var cleanup restoreCleanup
+	defer func() { retErr = cleanupRestore(ctx, log, &txn, &cleanup, retErr) }()
 	// Deferred after the cleanup, so it runs first: the other members learn of
 	// the failure without waiting for this member's cleanup, whose PageBroker
 	// abort alone can take pageBrokerAbortTimeout. A restore that only fails
@@ -299,12 +231,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if manifest.CuInterpose != nil {
 		// These libraries belong to the checkpointed process. The agent supplies their
 		// files, but an upgraded bundle may differ from the bytes loaded at capture.
-		if err := cuda.VerifyCuInterposeLibraryIdentity(nsmount.CuInterposeBundlePath, manifest.CuInterpose); err != nil {
+		if err := cuda.VerifyCuInterposeLibraryIdentity(cuInterposeBundlePath, manifest.CuInterpose); err != nil {
 			return RestoreResult{}, failStep(StepVerifyCuInterpose, err)
 		}
 	}
 
-	usePageBrokerGPU = manifest.CUDA.CustomStorage
+	txn.customStorage = manifest.CUDA.CustomStorage
 	if err := validateCustomStorageRestore(req, manifest); err != nil {
 		return RestoreResult{}, failStep(StepValidateManifest, err)
 	}
@@ -321,7 +253,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	}
 
 	var gpuContext *pagebroker.GpuContext
-	if usePageBrokerGPU {
+	if txn.customStorage {
 		gpuContext, err = pagebroker.NewGPUContext(manifest.CUDA.PIDs, snap.TargetGPUUUIDs, snap.CUDADeviceMap)
 		if err != nil {
 			return RestoreResult{}, failStep(StepBuildGPUContext, err)
@@ -369,7 +301,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if err != nil {
 		return RestoreResult{}, failStep(StepMountBundle, err)
 	}
-	activeMounts = append(activeMounts, restoreMount{
+	cleanup.track(restoreMount{
 		action: "unmount agent bundle from placeholder",
 		point:  bundleMount,
 	})
@@ -379,7 +311,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		if err != nil {
 			return RestoreResult{}, failStep(StepMountCuInterpose, err)
 		}
-		activeMounts = append(activeMounts, restoreMount{
+		cleanup.track(restoreMount{
 			action:        "unmount cuinterpose from placeholder",
 			point:         shimMount,
 			keepOnSuccess: true,
@@ -387,16 +319,16 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	}
 
 	var pageBrokerStageDuration, pageBrokerMountDuration, pageBrokerCommitDuration time.Duration
-	transactionID = uuid.NewString()
+	txn.id = uuid.NewString()
 	stageStart := time.Now()
 	// Bound restore has no direct mode at the protocol level.
 	direct := !bound && req.PageBrokerRestoreMode != "staged"
 	var staged string
-	preparationAttempted = true
-	staged, gpu, err = prepareRestoreSource(ctx, broker, transactionID, bound, usePageBrokerGPU, direct, req.PublishedArtifact, artifactPath, gpuContext)
+	txn.attempted = true
+	staged, txn.gpu, err = prepareRestoreSource(ctx, broker, txn.id, bound, txn.customStorage, direct, req.PublishedArtifact, artifactPath, gpuContext)
 	pageBrokerStageDuration = time.Since(stageStart)
 	if err != nil {
-		preparationAttempted = !pagebroker.IsDialError(err)
+		txn.attempted = !pagebroker.IsDialError(err)
 		return RestoreResult{}, failStep(StepPrepareRestore, err)
 	}
 	mountStart := time.Now()
@@ -405,7 +337,8 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	if err != nil {
 		return RestoreResult{}, failStep(StepMountRestoreSource, err)
 	}
-	activeMounts = append(activeMounts, restoreMount{
+	// Tracked last: unmountSource takes the last tracked mount as the source.
+	cleanup.track(restoreMount{
 		action: "unmount PageBroker restore source from placeholder",
 		point:  sourceMount,
 	})
@@ -416,49 +349,24 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			return RestoreResult{}, failStep(StepRunNSRestore, err)
 		}
 	}
-	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
+	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, txn.gpu)
 	if err != nil {
-		if usePageBrokerGPU {
+		if txn.customStorage {
 			// Abort may stop the placeholder before the controller can write its
 			// failure marker. Preserve the one-restore-per-pod contract first.
 			if markerErr := snapshotruntime.WriteControlSentinel(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
 				log.Error(markerErr, "Failed to write restore-failed sentinel")
 			}
-			terminateFailedRestore = func(stopCtx context.Context) error {
+			txn.terminate = func(stopCtx context.Context) error {
 				return rt.TerminateContainer(stopCtx, req.ContainerID)
 			}
 		}
 		return RestoreResult{}, failStepUnlessNamed(StepRunNSRestore, err)
 	}
-	gpuRestoreComplete = usePageBrokerGPU
-	lastMount := activeMounts[len(activeMounts)-1]
-	unmountFailed := false
-	if err := lastMount.point.Unmount(ctx); err != nil {
-		cleanupErr = errors.Join(cleanupErr, fmt.Errorf("%s: %w", lastMount.action, err))
-		unmountFailed = true
-	} else {
-		// Only drop it once unmounted: the deferred cleanup below retries
-		// whatever is still in activeMounts, so a failed unmount must stay
-		// tracked or it leaks until the restored container exits on its own.
-		activeMounts = activeMounts[:len(activeMounts)-1]
-	}
-	if unmountFailed {
-		// Staging may still be in use; don't Commit or Abort. Leave the
-		// transaction for expiry to reclaim.
-		log.Info("skipping PageBroker commit after a failed staging unmount; the transaction will expire", "transaction", transactionID)
-		transactionID = ""
-	} else {
-		commitStart := time.Now()
-		if err := broker.Commit(ctx, transactionID); err != nil {
-			log.Error(err, "failed to commit PageBroker restore")
-			cleanupErr = errors.Join(cleanupErr, failStep(StepCommitRestore, err))
-		} else {
-			committed = true
-		}
-		pageBrokerCommitDuration = time.Since(commitStart)
-	}
+	txn.gpuRestored = txn.customStorage
+	pageBrokerCommitDuration = releaseRestoreSource(ctx, log, &txn, &cleanup)
 	if result.CleanupError != nil {
-		cleanupErr = errors.Join(cleanupErr, result.CleanupError)
+		cleanup.fail(result.CleanupError)
 	}
 	validateRestored := func() error {
 		// The namespace PID is only meaningful inside the original placeholder.
@@ -489,10 +397,10 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	// LD_PRELOAD in later child processes. Only temporary restore mounts go away.
 	// Release closes the agent's fd. The retained bind belongs to the workload
 	// mount namespace and disappears when that namespace is destroyed.
-	restoreComplete = true
+	cleanup.restored = true
 	// CustomStorage restores clean up in the deferred PageBroker release path.
-	if !usePageBrokerGPU {
-		cleanup()
+	if !txn.customStorage {
+		cleanup.unmountAll(ctx)
 	}
 	wall := time.Since(restoreStart)
 	unaccounted := remainingDuration(wall,
@@ -956,18 +864,4 @@ func addCustomStorageFiles(ctx context.Context, cmd *exec.Cmd, execution *pagebr
 		cancelRead.Close()
 		cancelWrite.Close()
 	}, nil
-}
-
-// abortRestoreTransaction keeps failed targets alive until the broker confirms
-// that all imported CUDA mappings and storage transfers have been drained.
-func abortRestoreTransaction(ctx context.Context, gpu *pagebroker.CustomStorageExecution, terminate func(context.Context) error) error {
-	abortErr := gpu.Abort(ctx)
-	if terminate != nil {
-		stopCtx, stop := context.WithTimeout(context.Background(), failedRestoreTerminationTimeout)
-		defer stop()
-		if err := terminate(stopCtx); err != nil {
-			return errors.Join(abortErr, fmt.Errorf("terminate failed restore after GPU drain: %w", err))
-		}
-	}
-	return abortErr
 }
