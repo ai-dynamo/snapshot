@@ -53,6 +53,9 @@ var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 // Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
 
+// Tests replace the cgroup lookup because /host/proc exists only on a node.
+var resolveCgroupRootFromHostPID = snapshotruntime.ResolveCgroupRootFromHostPID
+
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
 type RestoreMounter interface {
@@ -750,7 +753,10 @@ func inspectRestore(
 		}
 	}
 
-	cgroupRoot, err := snapshotruntime.ResolveCgroupRootFromHostPID(placeholderPID)
+	cgroupRoot, err := resolveCgroupRootFromHostPID(placeholderPID)
+	if errors.Is(err, snapshotruntime.ErrCgroupV1Unsupported) {
+		return nil, 0, fmt.Errorf("cannot restore into the destination container: %w", err)
+	}
 	if err != nil {
 		log.Error(err, "Failed to resolve placeholder cgroup root; proceeding without explicit cgroup remap")
 		cgroupRoot = ""

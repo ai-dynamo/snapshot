@@ -149,6 +149,9 @@ commit-level history for each release is on its
   the S3 restore batches of PageBroker as a whole, not of each restore. Restores
   that run at the same time share the slots, so raise the value if they slow
   each other down.
+- Restore now fails early with a clear error when the agent detects a
+  cgroup v1-only destination. See
+  [Prerequisites](docs/get-started/prerequisites.md#baseline-prerequisites).
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`

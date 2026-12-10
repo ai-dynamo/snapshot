@@ -96,6 +96,7 @@ Snapshot can be installed:
 Before installing Snapshot, make sure the following are in place:
 
 - Kubernetes 1.32 or newer, with NVIDIA GPU nodes running Linux kernel 5.13 or newer
+- cgroup v2 on restore destination nodes
 - containerd or CRI-O as the container runtime
 - [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer, with MIG disabled
 - NVIDIA kernel-mode driver 580 or newer
