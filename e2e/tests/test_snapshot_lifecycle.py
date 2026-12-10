@@ -614,6 +614,25 @@ def test_one_cpu_snapshot_restores_into_two_containers(
             snap.assert_restored_workload_mounts(
                 config.namespace, run.restore_pod, container=destination
             )
+            # Each destination gets its own container's environment, with this
+            # restore Pod's values.
+            environment = k8s.exec_command(
+                config.namespace,
+                run.restore_pod,
+                f"tr '\\000' '\\n' < {snap.CONTROL_DIR}/refresh-environment",
+                container=destination,
+            ).splitlines()
+            assert (
+                f"{snap.RESTORE_TOKEN_ENV}={restore_tokens[destination]}" in environment
+            ), environment
+            # The file is in memory: this Pod's control volume is a tmpfs.
+            control_mount = k8s.exec_command(
+                config.namespace,
+                run.restore_pod,
+                f"grep ' {snap.CONTROL_DIR} tmpfs ' /proc/mounts",
+                container=destination,
+            )
+            assert control_mount.strip(), "the control volume is not a tmpfs"
 
         assert_restore_events(
             config.namespace,
@@ -1514,6 +1533,7 @@ def create_ready_source(
     handle_sigterm: bool = False,
     hooks_server: bool = False,
     release_dir: bool = False,
+    extra_memory_mb: int | None = None,
 ) -> tuple[object, str]:
     pod = snap.source_pod(
         config=config,
@@ -1523,6 +1543,7 @@ def create_ready_source(
         memory_limit=memory_limit,
         handle_sigterm=handle_sigterm,
         hooks_server=hooks_server,
+        extra_memory_mb=extra_memory_mb,
     )
     k8s.create_pod(snap.add_release_dir(pod) if release_dir else pod)
     pod = snap.wait_for_pod_ready(config.namespace, run.source_pod)

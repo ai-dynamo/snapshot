@@ -284,6 +284,40 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              podGroup:
+                description: |-
+                  PodGroup identifies the member in its PodGroupSnapshotContent. A member
+                  is checkpointed and restored only with its group.
+                  The PodSnapshot controller copies this field unchanged from the bound
+                  PodSnapshot.
+                properties:
+                  memberID:
+                    description: |-
+                      MemberID identifies the member in the PodGroupSnapshotContent's spec.members.
+                      Its rank is that member's position in the list.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  name:
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - memberID
+                - name
+                - uid
+                type: object
               snapshotRef:
                 description: |-
                   PodSnapshotRef is the back-pointer to the bound PodSnapshot. It may span
@@ -518,6 +552,15 @@ spec:
                         type: string
                     type: object
                 type: object
+              startedContainerID:
+                description: |-
+                  StartedContainerID is the runtime ID of the container the checkpoint
+                  started on, as reported in the source Pod status. The agent writes it
+                  with Started, and it never changes afterwards. An agent that restarted
+                  stops only this container.
+                maxLength: 1024
+                minLength: 1
+                type: string
               storage:
                 description: |-
                   Storage records confirmed per-container publications. Existing filesystem
@@ -565,6 +608,10 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
+        - message: status.startedContainerID is write-once
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.startedContainerID) ||
+            (has(self.status) && has(self.status.startedContainerID) && self.status.startedContainerID
+            == oldSelf.status.startedContainerID)'
         - message: publication descriptors require a storage binding
           rule: '!has(self.status) || !has(self.status.storage) || has(self.spec.storage)'
         - message: publication descriptors must name checkpointed containers
