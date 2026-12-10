@@ -367,6 +367,8 @@ Read the condition's `reason` and `message` for detail.
 Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
 Once admission starts, the reason is `Admitting` while the members admit,
 or the reason for the wait or failure.
+A group snapshot reports `Refused` before creating members if another
+unfinished group snapshot holds one of its source Pod UIDs.
 
 | Reason                  | Meaning |
 |-------------------------|---------|

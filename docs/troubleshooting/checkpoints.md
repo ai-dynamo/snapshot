@@ -291,6 +291,11 @@ answer before the checkpoint becomes destructive.
 
 ### admitting the pod group
 
+A group reports `Refused` if an unfinished `PodGroupSnapshot` already
+holds one of its source Pods. Check the condition's message for the group
+and Pod names. Wait for that group to finish or delete it before you retry.
+
+
 For a member of a pod group, the agent publishes the Pod's IP, then waits for
 every other member's and for every member to accept. The cuInterpose coordinator
 of every Pod that runs one inspects as its Pod's relay in the group, and the

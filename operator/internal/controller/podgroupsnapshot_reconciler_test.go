@@ -2981,3 +2981,82 @@ func TestCheckpointReadyPublicationConfirmsEveryArtifact(t *testing.T) {
 	assert.True(t, meta.IsStatusConditionTrue(getGroupContent(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
 	assert.True(t, meta.IsStatusConditionTrue(getGroup(t, r).Status.Conditions, snapshotv1alpha1.PodGroupConditionReady))
 }
+
+// TestPodGroupSnapshotReconciler_RefusesOverlappingSources checks that a group
+// binds all of its source Pods before a competitor can create member work.
+func TestPodGroupSnapshotReconciler_RefusesOverlappingSources(t *testing.T) {
+	t.Log("Prepare two groups with the same Pods on different nodes and opposite member order")
+	winner, loser := checkpointRequest("a", "b"), checkpointRequest("b", "a")
+	winner.Name, winner.UID = "winner", "winner-uid"
+	f := newCheckpointFixture(winner, withReadyCheckpointSources)
+	f.sources[1].Spec.NodeName = "node-2"
+	r, _ := checkpointReconciler(sharedCheckpointClients(append(f.objects(), loser, testNodeAgent("node-2", true, ptr.To("v1")))...))
+
+	t.Log("Bind the first group and then reconcile both contenders")
+	for _, group := range []*snapshotv1alpha1.PodGroupSnapshot{winner, loser, winner} {
+		_, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(group)})
+		require.NoError(t, err)
+	}
+
+	t.Log("Verify only the winner bound sources and dispatched members")
+	bound := &snapshotv1alpha1.PodGroupSnapshot{}
+	require.NoError(t, r.Get(t.Context(), client.ObjectKeyFromObject(winner), bound))
+	require.NotNil(t, bound.Status.BoundGroupContentRef)
+	failed := getGroup(t, r)
+	assert.Nil(t, failed.Status.BoundGroupContentRef)
+	condition := meta.FindStatusCondition(failed.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
+	require.NotNil(t, condition)
+	assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, condition.Reason)
+	assert.Contains(t, condition.Message, `source Pod "pod-a" is held by unfinished PodGroupSnapshot "winner"`)
+	children := listMemberPodSnapshots(t, r)
+	require.Len(t, children, 2)
+	for i := range children {
+		assert.True(t, metav1.IsControlledBy(&children[i], bound))
+	}
+	assert.True(t, apierrors.IsNotFound(r.Get(t.Context(), client.ObjectKey{Name: groupContentName(loser)}, &snapshotv1alpha1.PodGroupSnapshotContent{})))
+}
+
+// TestPodGroupSnapshotReconciler_ChecksLiveSourceOwnership exercises the live
+// binding read while the competing group's state is still absent from the cache.
+func TestPodGroupSnapshotReconciler_ChecksLiveSourceOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		finished  string
+		recreated bool
+		refused   bool
+	}{
+		{name: "live unfinished holder", refused: true},
+		{name: "ready holder", finished: snapshotv1alpha1.PodGroupConditionReady},
+		{name: "failed holder", finished: snapshotv1alpha1.PodGroupConditionFailed},
+		{name: "Pod recreated", recreated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Place an existing binding in the live API only")
+			holder := checkpointRequest("a")
+			holder.Name, holder.UID = "holder", "holder-uid"
+			first := newCheckpointFixture(holder, withCheckpointBinding)
+			if tc.finished != "" {
+				meta.SetStatusCondition(&first.group.Status.Conditions, metav1.Condition{
+					Type: tc.finished, Status: metav1.ConditionTrue, Reason: "TestFinished",
+				})
+			}
+			candidate := newCheckpointFixture(checkpointRequest("a", "b"), withReadyCheckpointSources)
+			if tc.recreated {
+				candidate.sources[0].UID = "recreated"
+				candidate.group.Spec.Members[0].Source.PodRef.UID = candidate.sources[0].UID
+			}
+			cached := candidate.objects()
+			cache, api := checkpointClients(cached, append(slices.Clone(cached), first.objects()...))
+			r, _ := checkpointReconciler(cache, api)
+
+			t.Log("Use the live group status and the source UID to decide the binding")
+			reconcileGroup(t, r)
+			current := getGroup(t, r)
+			assert.Equal(t, !tc.refused, current.Status.BoundGroupContentRef != nil)
+			assert.Equal(t, tc.refused, meta.IsStatusConditionTrue(current.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed))
+			if tc.refused {
+				assert.Empty(t, listMemberPodSnapshots(t, r))
+			}
+		})
+	}
+}
