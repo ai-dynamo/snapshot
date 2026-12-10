@@ -34,6 +34,24 @@ commit-level history for each release is on its
 
 ### Added
 
+- The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
+  the checkpointed container has a liveness probe. A probe that fails during
+  the dump restarts the container and fails the checkpoint. See
+  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
+
+- Refresh environment: before it restores into a container, the node agent
+  writes the container's environment to `refresh-environment` in the control
+  directory, readable only by the user the container's process starts as. A
+  restored process keeps the source Pod's environment, and reads this file for
+  values that must follow the restore Pod, such as its name. A restore into a
+  container with `hostUsers: false` is now refused under the new
+  `user-namespace` check, which the compatibility bypass does not waive.
+  `podcontract.Build` now creates the control volume with `medium: Memory`. Set
+  it on a control volume that you write yourself: the agent emits a
+  `ControlVolumeOnDisk` warning event without it.
+  See
+  [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.
@@ -54,8 +72,10 @@ commit-level history for each release is on its
   empty, PageBroker and the operator use the workload identity of their service
   accounts, and credentials refresh without a restart. Instance metadata is
   excluded, so the node's role is never used.
-  `operator.serviceAccount.annotations` is new. Nothing changes when a Secret is
-  set. See
+  `operator.serviceAccount.annotations` is new, and
+  `storage.s3.credentialEndpoint` covers platforms that issue credentials from an
+  endpoint in exchange for a service-account token. Nothing changes when a
+  Secret is set. See
   [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
 
 - S3 restore tuning accepts
@@ -101,6 +121,18 @@ commit-level history for each release is on its
   `example.com/pool DoesNotExist` keeps the agent off those nodes. An install
   that sets none is unchanged. See
   [Agent DaemonSet and Access](docs/reference/helm-values.md#agent-daemonset-and-access).
+- Triton Inference Server recipe: checkpoint and restore the stock Triton image,
+  with no entrypoint program, on one GPU or on eight B200 GPUs. See
+  [Prepare a Triton Inference Server Workload](docs/using-snapshot/supported-frameworks/triton.md).
+- `seccomp.applyToSourcePods=false` stops the operator from adding the
+  block-iouring seccomp profile to a SnapshotJob source Pod. A profile that the
+  `podTemplate` sets itself stays. The default, `true`, is unchanged. On
+  OpenShift the profile needs an SCC that allows it (#1002). See
+  [Install on OpenShift](docs/get-started/installation.md#install-on-openshift).
+- `snapshotctl checkpoint --apply-seccomp-profile=false` and
+  `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
+  seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
+  [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
 
 ### Changed
 
@@ -183,9 +215,57 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- A node agent that restarts during a checkpoint no longer takes it again,
+  which could publish a damaged snapshot. It fails the checkpoint with
+  `CheckpointInterrupted` and stops only the source container, which the new
+  `status.startedContainerID` records. CRD change: deploy the matching CRDs
+  and node agent together. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
+- PageBroker can reach an S3 store that runs in the cluster by its Service
+  name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
+  runs on the host network and resolved names through the node, which does not
+  know Service names, while the operator did resolve them. The agent pod now
+  uses cluster DNS, which forwards every other name.
 - GPU discovery no longer rejects marker-directory `NVIDIA_VISIBLE_DEVICES`
   values used by the NVIDIA device plugin's `volume-mounts` strategy. See
   [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#inspecting-source-container).
+- A `SnapshotJob` whose `spec.podTemplate` the API server rejects as invalid,
+  such as a `volumeMounts` entry that names no volume, now fails with
+  `Failed=True` and reason `InvalidSpec`, and the condition message carries the
+  rejected field. It used to keep an empty status and retry without end. Create
+  a new `SnapshotJob` with the template fixed.
+- A `helm upgrade` that changes only an agent setting, a `config.*` value or
+  `pageBroker.restoreMode`, now restarts the agent pod on each node. The agent
+  reads these settings at startup, so the change used to reach the ConfigMap
+  and no running agent. See
+  [Helm Chart Values](docs/reference/helm-values.md#agent-config-config).
+
+- A checkpoint no longer starts on a target container while another checkpoint
+  of that container runs. The node agent could start a second checkpoint of the
+  container when two `PodSnapshot` objects that name it were created in the same
+  second. It could also do so when a `PodSnapshot` was deleted during its
+  checkpoint and another one for that container was pending. Both checkpoints
+  could then fail with `CheckpointFailed`, and no snapshot was stored.
+- The operator can now create a SnapshotJob's source Job on OpenShift, and on
+  any cluster that enables the `OwnerReferencesPermissionEnforcement` admission
+  plugin. The operator ClusterRole grants `update` on `snapshotjobs/finalizers`,
+  which the plugin requires before the operator can create the source Job
+  (#1002). An install with `rbac.create=false` must add this rule to its own
+  operator ClusterRole. Before, the SnapshotJob kept an empty status and
+  repeated a `SourceJobCreateFailed` event.
+- Checkpoint and restore work on SELinux nodes, such as OpenShift (#1221). The
+  node agent Pod runs at SELinux level `s0`, and CRIU now sees SELinux, so a
+  snapshot records each process's label. Snapshots taken on SELinux nodes by
+  earlier agent versions have no labels, and a restore refuses them under
+  `lsm-labels`: take them again.
+- On an SELinux node, a restored process can use its `/dev/shm` when the
+  restore Pod has other SELinux categories than the source Pod. Before, CRIU
+  made `/dev/shm` again with the source Pod's label. The restore succeeded, but
+  each read or write of `/dev/shm` failed with `Permission denied`. Plain
+  Kubernetes gives each Pod its own categories. On OpenShift, the Pods of a
+  namespace share them, unless an SCC or `seLinuxOptions.level` sets others
+  (#1221). The fix is in the restore, so it also applies to snapshots taken
+  before the upgrade.
 - A `PodSnapshot` that writes an optional field as an empty value, such as
   `source.podRef.uid: ""`, `containers: []`, or an `httpGet` `path: ""`, no
   longer keeps an empty status forever. The operator sent the whole object

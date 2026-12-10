@@ -32,6 +32,7 @@ import (
 
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotjobs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=nvidia.com,resources=snapshotjobs/status,verbs=patch
+// +kubebuilder:rbac:groups=nvidia.com,resources=snapshotjobs/finalizers,verbs=update
 // +kubebuilder:rbac:groups=nvidia.com,resources=podsnapshots,verbs=create;get;list;watch
 // +kubebuilder:rbac:groups=batch,resources=jobs,verbs=create;get;list;watch;delete
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=list
@@ -60,6 +61,8 @@ type SnapshotJobReconciler struct {
 	NonCacheReadClient   client.Reader
 	Recorder             record.EventRecorder
 	CuInterposeContainer operatortypes.CuInterposeContainerConfiguration
+	// Empty leaves the Pod template's seccomp settings unchanged.
+	SourcePodSeccompProfile string
 }
 
 type snapshotJobFailure struct {
@@ -78,13 +81,11 @@ type snapshotJobObservation struct {
 	failure           *snapshotJobFailure
 }
 
-// PodSnapshot failure reasons consumed by SnapshotJob. These values are part
-// of the downstream condition contract; keep their classification in one place
-// until PodSnapshot exposes shared reason constants.
+// PodSnapshot failure reasons consumed by SnapshotJob that do not yet have
+// shared constants in the API.
 const (
 	podSnapshotReasonContentConflict   = "ContentConflict"
 	podSnapshotReasonSourcePodNotFound = "SourcePodNotFound"
-	podSnapshotReasonStalePodReference = "StalePodReference"
 )
 
 // Reconcile first drives child resources toward the desired state, then derives
@@ -165,7 +166,7 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 		if err != nil {
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, err), ctrl.Result{}, nil
 		}
-		desiredJob, buildErr := buildSourceJob(sj)
+		desiredJob, buildErr := buildSourceJob(sj, r.SourcePodSeccompProfile)
 		if buildErr != nil {
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, buildErr), ctrl.Result{}, nil
 		}
@@ -610,7 +611,7 @@ func captureFailureReason(snap *snapshotv1alpha1.PodSnapshot) (reason, message s
 	switch condition.Reason {
 	case podSnapshotReasonContentConflict,
 		podSnapshotReasonSourcePodNotFound,
-		podSnapshotReasonStalePodReference:
+		snapshotv1alpha1.ReasonStalePodReference:
 		return snapshotv1alpha1.ReasonPodSnapshotFailed, condition.Message
 	case snapshotv1alpha1.ReasonSourceCompletedWithoutCapture:
 		return snapshotv1alpha1.ReasonSourceCompletedWithoutCapture, condition.Message
