@@ -32,7 +32,7 @@ func TestBoundRestoreFailsWhenItsStoreIsUnavailable(t *testing.T) {
 	}
 	w := &NodeController{resolveStoreFn: storeUnavailable}
 
-	_, err := w.resolveBoundRestoreArtifact(&restoreTarget{SourceContainerName: "main"}, content)
+	_, err := w.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
 
 	var unavailable *snapshotstore.UnavailableError
 	require.ErrorAs(t, err, &unavailable)
@@ -50,7 +50,7 @@ func TestBoundRestoreResolvesTheStoreOfTheBinding(t *testing.T) {
 		return &snapshotv1alpha1.SnapshotStore{}, nil
 	}}
 
-	_, err := w.resolveBoundRestoreArtifact(&restoreTarget{SourceContainerName: "main"}, content)
+	_, err := w.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
 
 	require.NoError(t, err)
 	require.NotNil(t, resolved)
@@ -279,19 +279,90 @@ func TestBoundRestoreSendsTheDirectoryOfItsPVCStore(t *testing.T) {
 	}
 	w := &NodeController{resolveStoreFn: pvcStoreOn("snapshot-pvc", ""), claims: mountedClaims("/checkpoints")}
 
-	artifact, err := w.resolveBoundRestoreArtifact(&restoreTarget{SourceContainerName: "main"}, content)
+	artifact, err := w.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
 
 	require.NoError(t, err)
 	assert.Equal(t, "/checkpoints", artifact.PublishedArtifact.GetStorage().GetFilesystem().GetDirectory())
 }
 
-func TestBoundContentOnAnS3StoreSendsNoStore(t *testing.T) {
-	w := &NodeController{resolveStoreFn: func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
-		return &snapshotv1alpha1.SnapshotStore{Spec: snapshotv1alpha1.SnapshotStoreSpec{S3: &snapshotv1alpha1.S3StoreSpec{}}}, nil
-	}}
+func s3StoreWith(spec snapshotv1alpha1.S3StoreSpec) func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+	return func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+		return &snapshotv1alpha1.SnapshotStore{Spec: snapshotv1alpha1.SnapshotStoreSpec{S3: &spec}}, nil
+	}
+}
 
-	storage, err := w.resolveStorage(&snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
+func TestBoundContentOnAnS3StoreSendsItsLocationAndWhatItsSecretHolds(t *testing.T) {
+	w := &NodeController{
+		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
+			Endpoint: "https://s3.example.com", Region: "us-east-1", Bucket: "team-a", Prefix: "snap",
+			Addressing: "path", AllowHTTP: true,
+			CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds", Key: "credentials"},
+		}),
+		readS3Fn: func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
+			return snapshotstore.S3Access{Credentials: []byte("[default]"), CABundle: []byte("PEM")}, nil
+		},
+	}
+
+	storage, err := w.resolveStorage(t.Context(), &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
 
 	require.NoError(t, err)
-	assert.Nil(t, storage)
+	s3 := storage.GetS3()
+	require.NotNil(t, s3)
+	assert.Equal(t, "https://s3.example.com", s3.GetEndpoint())
+	assert.Equal(t, "us-east-1", s3.GetRegion())
+	assert.Equal(t, "team-a", s3.GetBucket())
+	assert.Equal(t, "snap", s3.GetPrefix())
+	assert.Equal(t, "path", s3.GetAddressing())
+	assert.True(t, s3.GetAllowHttp())
+	assert.Equal(t, []byte("[default]"), s3.GetCredentials())
+	assert.Equal(t, []byte("PEM"), s3.GetCaBundle())
+	assert.Equal(t, snapshotstore.S3Access{Credentials: []byte("[default]"), CABundle: []byte("PEM")}.SettingsDigest(),
+		s3.GetSettingsDigest())
+}
+
+func TestBoundContentOnAnS3StoreWithNoSecretSendsEmptyCredentials(t *testing.T) {
+	w := &NodeController{
+		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{Endpoint: "e", Region: "r", Bucket: "b"}),
+		readS3Fn: func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
+			return snapshotstore.S3Access{}, nil
+		},
+	}
+
+	storage, err := w.resolveStorage(t.Context(), &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
+
+	require.NoError(t, err)
+	assert.Empty(t, storage.GetS3().GetCredentials(), "empty credentials select workload identity")
+}
+
+func TestBoundContentOnAnS3StoreFailsWhenItsSecretCannotBeRead(t *testing.T) {
+	w := &NodeController{
+		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
+			CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds"},
+		}),
+		readS3Fn: func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
+			return snapshotstore.S3Access{}, &snapshotstore.UnavailableError{Message: `the agent may not read Secret "creds"`}
+		},
+	}
+
+	_, err := w.resolveStorage(t.Context(), &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
+
+	var unavailable *snapshotstore.UnavailableError
+	require.ErrorAs(t, err, &unavailable)
+}
+
+func TestTheSecretOfAnS3StoreIsReadWithTheOperationContext(t *testing.T) {
+	w := &NodeController{
+		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
+			CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds"},
+		}),
+		readS3Fn: func(ctx context.Context, _ *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
+			return snapshotstore.S3Access{}, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	_, err := w.resolveStorage(ctx, &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
+
+	require.ErrorIs(t, err, context.Canceled)
 }

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -21,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -45,6 +47,9 @@ const (
 	defaultStoreCheckTimeout  = 2 * time.Minute
 	storeRetryBase            = 10 * time.Second
 	storeRetryMax             = 5 * time.Minute
+	// agentRoleRetryInterval is the wait after a failed Role update on a store
+	// that is Ready.
+	agentRoleRetryInterval = 30 * time.Second
 	// storeTerminatingRecheck is a backstop; a deleted content wakes the
 	// store at once.
 	storeTerminatingRecheck = 5 * time.Minute
@@ -75,6 +80,9 @@ type SnapshotStoreReconciler struct {
 	BindingEnabled   bool
 	// MountPath returns the mount path of a claim.
 	MountPath func(claimName string) (string, bool)
+	// AgentAccess keeps the Role that lets the agent read the Secret of a store.
+	// Nil leaves the Role alone.
+	AgentAccess *AgentStoreAccess
 
 	CheckInterval time.Duration
 	CheckTimeout  time.Duration
@@ -123,16 +131,27 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	store := &snapshotv1alpha1.SnapshotStore{}
 	if err := r.Get(ctx, req.NamespacedName, store); err != nil {
 		r.forget(req.Name)
-		return ctrl.Result{}, client.IgnoreNotFound(err)
+		if apierrors.IsNotFound(err) {
+			// A deleted store no longer needs its Secret to be readable.
+			return ctrl.Result{}, r.AgentAccess.Ensure(ctx)
+		}
+		return ctrl.Result{}, err
 	}
 	if !store.DeletionTimestamp.IsZero() {
 		return r.reconcileDeletion(ctx, store)
 	}
 	if !r.reconciled(store.Name) {
-		return ctrl.Result{}, nil
+		// A store that is not reconciled still names a Secret and a CA bundle that the agent reads.
+		return ctrl.Result{}, r.AgentAccess.Ensure(ctx)
 	}
 	if err := r.addFinalizer(ctx, store); err != nil {
 		return ctrl.Result{}, err
+	}
+	// The Role follows the references that stores declare. It is refreshed before any exit, so a
+	// store that changed its Secret and then fails a check no longer keeps the grant of the old one.
+	roleErr := r.AgentAccess.Ensure(ctx)
+	if roleErr != nil {
+		log.FromContext(ctx).Error(roleErr, "Unable to refresh the agent Role", "store", store.Name)
 	}
 
 	storeID, err := storeIDOf(store, r.Namespace)
@@ -161,12 +180,25 @@ func (r *SnapshotStoreReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	if reason != "" {
 		return r.fail(ctx, store, storeID, reason, message, true)
 	}
+	// The agent must read the Secret and the CA bundle that the store names before any binding uses
+	// the store. A store that names neither needs no grant, so a failed Role update leaves it Ready.
+	// The failure count stays until the Role works, so a persistent failure backs off.
+	if roleErr != nil && namesObjectForTheAgent(store) {
+		return r.fail(ctx, store, storeID, ReasonCredentialsUnavailable,
+			"the agent Role could not be updated, so the agent cannot read the Secret or the CA bundle of the store", true)
+	}
 	r.forget(store.Name)
 	if err := r.setReady(ctx, store, storeID, metav1.ConditionTrue, ReasonStoreReachable,
 		"a test object was written, read, listed and deleted in the store"); err != nil {
 		return ctrl.Result{}, err
 	}
-	return ctrl.Result{RequeueAfter: r.checkInterval()}, nil
+	// A failed Role update can leave a grant that no store needs, so the next
+	// refresh does not wait for a full check interval.
+	requeue := r.checkInterval()
+	if roleErr != nil {
+		requeue = min(requeue, agentRoleRetryInterval)
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 func (r *SnapshotStoreReconciler) reconciled(name string) bool {

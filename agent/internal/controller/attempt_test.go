@@ -18,6 +18,7 @@ import (
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -86,6 +88,82 @@ func TestAttemptCheckpointPassesTheResolvedTarget(t *testing.T) {
 	if got.StartedAt.IsZero() {
 		t.Error("StartedAt not set")
 	}
+}
+
+func TestAttemptCheckpointSendsTheOriginRecordOfABoundContent(t *testing.T) {
+	var got CheckpointParams
+	w := &NodeController{
+		config: &types.AgentConfig{},
+		clusterIDFn: func(context.Context) (string, error) {
+			return "cluster-1", nil
+		},
+		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			got = p
+			return nil, nil
+		},
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{CreationTimestamp: metav1.NewTime(time.Date(2026, 12, 6, 9, 30, 0, 0, time.UTC))},
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			PodSnapshotRef: snapshotv1alpha1.PodSnapshotReference{Namespace: "team-a", Name: "snapshot-1"},
+			Storage:        &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-a"},
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
+		"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	require.NoError(t, err)
+	want, err := snapshotstore.BuildOrigin("cluster-1", content.CreationTimestamp.Time, "team-a", "snapshot-1")
+	require.NoError(t, err)
+	assert.Equal(t, want, got.Origin)
+}
+
+func TestAttemptCheckpointFailsWhenTheClusterIDCannotBeRead(t *testing.T) {
+	called := false
+	w := &NodeController{
+		config: &types.AgentConfig{},
+		clusterIDFn: func(context.Context) (string, error) {
+			return "", &snapshotstore.UnavailableError{Message: "the cluster ID cannot be read"}
+		},
+		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			called = true
+			return nil, nil
+		},
+	}
+	content := &snapshotv1alpha1.PodSnapshotContent{
+		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
+			Storage: &snapshotv1alpha1.CheckpointStorageBinding{StoreID: "store-a"},
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
+		"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	var unavailable *snapshotstore.UnavailableError
+	require.ErrorAs(t, err, &unavailable)
+	assert.False(t, called, "no data is written to a directory that cannot be marked")
+}
+
+func TestAttemptCheckpointSendsNoOriginForAContentWithNoStore(t *testing.T) {
+	var got CheckpointParams
+	w := &NodeController{
+		config: &types.AgentConfig{},
+		clusterIDFn: func(context.Context) (string, error) {
+			t.Fatal("the cluster ID is not needed without a store")
+			return "", nil
+		},
+		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
+			got = p
+			return nil, nil
+		},
+	}
+
+	_, err := w.attemptCheckpoint(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, &corev1.Pod{},
+		"main", "cid", 42, false, "uid", "/artifacts/uid", 0, nil, nil)
+
+	require.NoError(t, err)
+	assert.Empty(t, got.Origin)
 }
 
 // A retry loop applies one budget around its attempts. An attempt that started

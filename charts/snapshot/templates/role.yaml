@@ -29,6 +29,11 @@ rules:
   - apiGroups: ["nvidia.com"]
     resources: ["snapshotstores"]
     verbs: ["get", "list", "watch"]
+  # The UID of kube-system is the cluster ID that the agent writes in the origin record.
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "patch", "update"]

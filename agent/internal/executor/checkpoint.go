@@ -145,6 +145,9 @@ type CheckpointRequest struct {
 	// Storage is the resolved store of a bound capture. Nil leaves the store
 	// to PageBroker.
 	Storage *pagebroker.StorageBackend
+	// Origin is the `.origin` record of the artifact directory. Empty sends no
+	// record.
+	Origin []byte
 
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
 	// the dump while the workload is still suspended and still dumpable. A member of a pod
@@ -256,6 +259,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 				ContainerName: req.ContainerName,
 			},
 			Storage: req.Storage,
+			Origin:  req.Origin,
 		}
 	} else {
 		var err error

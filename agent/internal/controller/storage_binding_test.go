@@ -34,7 +34,7 @@ func TestResolveBoundRestoreArtifactFindsPublishedContainer(t *testing.T) {
 	w := &NodeController{}
 	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
-	artifact, err := w.resolveBoundRestoreArtifact(target, content)
+	artifact, err := w.resolveBoundRestoreArtifact(t.Context(), target, content)
 	require.NoError(t, err)
 	require.NotNil(t, artifact.PublishedArtifact)
 	assert.Equal(t, testStoreID, artifact.PublishedArtifact.StoreId)
@@ -62,7 +62,7 @@ func TestResolveBoundRestoreArtifactPendingWhenNotYetPublished(t *testing.T) {
 			w := &NodeController{}
 			target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
-			_, err := w.resolveBoundRestoreArtifact(target, tc.content)
+			_, err := w.resolveBoundRestoreArtifact(t.Context(), target, tc.content)
 			var pending *restorePendingError
 			require.ErrorAs(t, err, &pending)
 			assert.Equal(t, "ArtifactPending", pending.reason)
@@ -80,7 +80,7 @@ func TestResolveRestoreArtifactRoutesBoundContentToStatusLookup(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
-	artifact, err := w.resolveRestoreArtifact("pod-key", target, content)
+	artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", target, content)
 	require.NoError(t, err)
 	require.NotNil(t, artifact.PublishedArtifact)
 	assert.Empty(t, artifact.Path, "bound content must not resolve a legacy filesystem path")

@@ -49,6 +49,8 @@ func main() {
 	podGroups := bindPodGroupFlags(flag.CommandLine)
 	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
 		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
+	agentStoreAccessRole := flag.String("agent-store-access-role", "",
+		"Role in the Snapshot namespace that lets the agent read the Secrets and ConfigMaps that stores name. The operator keeps its rules. Empty leaves the Role alone.")
 	pvcClaimNames := flag.String("pvc-claim-names", "",
 		"Comma-separated claims mounted below the storage base path, each in a directory of its name")
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
@@ -195,6 +197,12 @@ func main() {
 		DefaultStoreName: *defaultSnapshotStore,
 		BindingEnabled:   *bindNewContents,
 		MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath, mustClaimNames(*pvcClaimNames)),
+		AgentAccess: &controller.AgentStoreAccess{
+			Client:    mgr.GetClient(),
+			Reader:    mgr.GetAPIReader(),
+			Namespace: snapshotNamespace,
+			RoleName:  *agentStoreAccessRole,
+		},
 	})
 
 	artifactCleanupConfig.ClusterID = clusterID

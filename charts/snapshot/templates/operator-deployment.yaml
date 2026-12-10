@@ -96,6 +96,9 @@ spec:
             - {{ printf "--source-pod-seccomp-profile=%s" (ternary "profiles/block-iouring.json" "" .Values.seccomp.applyToSourcePods) | quote }}
             - --snapshot-storage-config=/etc/snapshot/storage.yaml
             - {{ printf "--default-snapshot-store=%s" .Values.storage.defaultStoreName | quote }}
+            {{- if .Values.rbac.create }}
+            - {{ printf "--agent-store-access-role=%s" (include "snapshot.agentStoreAccessRoleName" .) | quote }}
+            {{- end }}
             {{- with .Values.storage.pvc.claimNames }}
             - {{ printf "--pvc-claim-names=%s" (join "," .) | quote }}
             {{- end }}

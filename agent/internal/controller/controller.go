@@ -135,7 +135,12 @@ type NodeController struct {
 	// to its mount path.
 	stores         snapshotstore.Source
 	resolveStoreFn func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
-	claims         snapshotstore.Claims
+	// clusterIDFn returns the cluster ID for the `.origin` record of a bound
+	// capture. Nil sends no record.
+	clusterIDFn func(context.Context) (string, error)
+	// readS3Fn reads the Secret and the CA bundle of an S3 store.
+	readS3Fn func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error)
+	claims   snapshotstore.Claims
 
 	// contentIndexer is the PodSnapshotContent informer's indexer, indexed by source pod
 	// (podRefIndex). The source-pod informer uses it to map a pod event back to its work order.
@@ -347,6 +352,8 @@ func newDefaultController(
 	w.resolveStoreFn = func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 		return snapshotstore.Resolve(w.stores, binding)
 	}
+	w.clusterIDFn = (&snapshotstore.ClusterIDReader{Clientset: clientset}).Get
+	w.readS3Fn = snapshotstore.S3Reader{Clientset: clientset, Namespace: os.Getenv("POD_NAMESPACE")}.Read
 	w.claims = snapshotstore.Claims{
 		BasePath:        cfg.Storage.BasePath,
 		ListedDirectory: types.ListedClaimsDirectory,
@@ -689,7 +696,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	if err != nil {
 		return nil, err
 	}
-	artifact, err := w.resolveRestoreArtifact(fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), target, content)
+	artifact, err := w.resolveRestoreArtifact(ctx, fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), target, content)
 	if err != nil {
 		return nil, err
 	}
@@ -848,6 +855,7 @@ func validateRestoreTarget(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodSnapsh
 // resolveRestoreArtifact returns the checkpoint a restore reads: a usable copy
 // in the node cache, otherwise the one in the snapshot store.
 func (w *NodeController) resolveRestoreArtifact(
+	ctx context.Context,
 	podKey string,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
@@ -856,7 +864,7 @@ func (w *NodeController) resolveRestoreArtifact(
 	if cached != nil {
 		return cached, nil
 	}
-	artifact, err := w.resolveStoreArtifact(podKey, target, content)
+	artifact, err := w.resolveStoreArtifact(ctx, podKey, target, content)
 	if err != nil {
 		return nil, err
 	}
@@ -920,12 +928,13 @@ func restoreSourceMessage(artifact *restoreArtifact) string {
 // resolveStoreArtifact resolves the checkpoint in the snapshot store: legacy
 // content by its directory, bound content by its published container.
 func (w *NodeController) resolveStoreArtifact(
+	ctx context.Context,
 	podKey string,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
 	if content.Spec.Storage != nil {
-		return w.resolveBoundRestoreArtifact(target, content)
+		return w.resolveBoundRestoreArtifact(ctx, target, content)
 	}
 	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, target.ContentUID, target.SourceContainerName)
 	if err != nil {
@@ -953,10 +962,11 @@ func (w *NodeController) resolveStoreArtifact(
 }
 
 func (w *NodeController) resolveBoundRestoreArtifact(
+	ctx context.Context,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
-	storage, err := w.resolveStorage(content.Spec.Storage)
+	storage, err := w.resolveStorage(ctx, content.Spec.Storage)
 	if err != nil {
 		return nil, err
 	}
@@ -983,15 +993,18 @@ func (w *NodeController) resolveBoundRestoreArtifact(
 
 // resolveStorage returns the store of a binding as PageBroker addresses it. It
 // fails with a StoreUnavailable error when the store cannot be used on this
-// node. A PVC store is the directory of the store on its claim. An S3 store
-// has no backend here: PageBroker uses the store it started with.
-func (w *NodeController) resolveStorage(binding *snapshotv1alpha1.CheckpointStorageBinding) (*pagebroker.StorageBackend, error) {
+// node. A PVC store is the directory of the store on its claim. An S3 store is
+// its location with the contents of its Secret and CA bundle, read now.
+func (w *NodeController) resolveStorage(ctx context.Context, binding *snapshotv1alpha1.CheckpointStorageBinding) (*pagebroker.StorageBackend, error) {
 	if w.resolveStoreFn == nil {
 		return nil, nil
 	}
 	store, err := w.resolveStoreFn(binding)
 	if err != nil {
 		return nil, err
+	}
+	if s3Spec := store.Spec.S3; s3Spec != nil {
+		return w.s3Storage(ctx, s3Spec)
 	}
 	if store.Spec.PVC == nil {
 		return nil, nil
@@ -1003,6 +1016,29 @@ func (w *NodeController) resolveStorage(binding *snapshotv1alpha1.CheckpointStor
 	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_Filesystem{
 		Filesystem: &pagebroker.FilesystemStorage{Directory: &directory},
 	}}, nil
+}
+
+// s3Storage returns an S3 store as PageBroker addresses it. The credentials
+// and the CA bundle go in every request, because PageBroker keeps neither.
+func (w *NodeController) s3Storage(ctx context.Context, spec *snapshotv1alpha1.S3StoreSpec) (*pagebroker.StorageBackend, error) {
+	var access snapshotstore.S3Access
+	if w.readS3Fn != nil {
+		var err error
+		if access, err = w.readS3Fn(ctx, spec); err != nil {
+			return nil, err
+		}
+	}
+	return &pagebroker.StorageBackend{Kind: &pagebroker.StorageBackend_S3{S3: &pagebroker.S3Storage{
+		Endpoint:       spec.Endpoint,
+		Region:         spec.Region,
+		Bucket:         spec.Bucket,
+		Prefix:         spec.Prefix,
+		Credentials:    access.Credentials,
+		Addressing:     spec.Addressing,
+		AllowHttp:      spec.AllowHTTP,
+		CaBundle:       access.CABundle,
+		SettingsDigest: access.SettingsDigest(),
+	}}}, nil
 }
 
 // restorePodContainers owns one restore pass for the Pod. Workers never write

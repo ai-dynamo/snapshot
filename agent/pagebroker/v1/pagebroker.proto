@@ -9,12 +9,28 @@ message FilesystemStorage
 {
   optional string directory = 1;
 }
+message S3Storage
+{
+  string endpoint = 1;
+  string region = 2;
+  string bucket = 3;
+  string prefix = 4;
+  bytes credentials = 5;  // The shared-credentials content of the store's Secret. Empty: workload identity.
+  string addressing = 6;  // "path" or "virtual"; empty means virtual.
+  bool allow_http = 7;
+  bytes ca_bundle = 8;    // PEM from the store's ConfigMap. Empty: system roots.
+  // Identifies the credentials and the CA bundle of this request. The caller
+  // computes it, so PageBroker can tell clients apart without hashing. Empty
+  // when the caller sends none; PageBroker then reuses no client.
+  string settings_digest = 9;
+}
 message StorageBackend
 {
   // Requests require exactly one storage kind.
   oneof kind
   {
     FilesystemStorage filesystem = 1;
+    S3Storage s3 = 2;
   }
 }
 message PosixCopyIOEngine {}
@@ -69,6 +85,10 @@ message ArtifactTarget
   // is always named here and is served without the store check. Absent selects
   // the configured S3 store.
   StorageBackend storage = 3;
+  // The `.origin` record of the artifact directory, built by the caller.
+  // PageBroker writes it before the first object of a publication when the
+  // file is absent, and never changes it. Empty: PageBroker writes nothing.
+  bytes origin = 4;
 }
 // Immutable publication descriptor, persisted by Snapshot after checkpoint Commit.
 // Handles are opaque to callers; the configured backend selects the reader.

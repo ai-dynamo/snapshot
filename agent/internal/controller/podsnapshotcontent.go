@@ -26,6 +26,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -69,6 +70,9 @@ type CheckpointParams struct {
 	// Storage is the resolved store of a bound capture. Nil leaves the store
 	// to PageBroker.
 	Storage *pagebroker.StorageBackend
+	// Origin is the `.origin` record of the artifact directory. Empty sends no
+	// record.
+	Origin []byte
 }
 
 // singleTargetContainer returns the one capture-target container a source podRef names, from a
@@ -592,9 +596,13 @@ func (w *NodeController) attemptCheckpoint(
 ) (*pagebroker.PublishedArtifact, error) {
 	storeID := ""
 	var storage *pagebroker.StorageBackend
+	var origin []byte
 	if content.Spec.Storage != nil {
 		var err error
-		if storage, err = w.resolveStorage(content.Spec.Storage); err != nil {
+		if storage, err = w.resolveStorage(ctx, content.Spec.Storage); err != nil {
+			return nil, err
+		}
+		if origin, err = w.originRecord(ctx, content); err != nil {
 			return nil, err
 		}
 		storeID = content.Spec.Storage.StoreID
@@ -610,6 +618,7 @@ func (w *NodeController) attemptCheckpoint(
 		CuInterposeRequested: cuInterposeRequested,
 		StoreID:              storeID,
 		Storage:              storage,
+		Origin:               origin,
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,
@@ -621,6 +630,20 @@ func (w *NodeController) attemptCheckpoint(
 	// stat'd the committed artifact, and the dump has already killed the source. Failing it here
 	// would discard a usable checkpoint and, being terminal, block recovery from ever promoting it.
 	return w.checkpointFn(ctx, params)
+}
+
+// originRecord returns the `.origin` record of the directory of a content, or
+// nil when the agent has no cluster ID source.
+func (w *NodeController) originRecord(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) ([]byte, error) {
+	if w.clusterIDFn == nil {
+		return nil, nil
+	}
+	clusterID, err := w.clusterIDFn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return snapshotstore.BuildOrigin(clusterID, content.CreationTimestamp.Time,
+		content.Spec.PodSnapshotRef.Namespace, content.Spec.PodSnapshotRef.Name)
 }
 
 // markCheckpointFailed makes a failed attempt terminal.
@@ -939,6 +962,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		CuInterposeRequested: params.CuInterposeRequested,
 		StoreID:              params.StoreID,
 		Storage:              params.Storage,
+		Origin:               params.Origin,
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,

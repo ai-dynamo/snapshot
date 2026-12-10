@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	// PageBroker control requests and responses are limited to 64 KiB.
-	maxMessageSize        = 64 << 10
+	// PageBroker control requests and responses are limited to 1 MiB. A request carries the
+	// credentials and the CA bundle of an S3 store.
+	maxMessageSize        = 1 << 20
 	maxFailureMessageSize = 1024
 	messageHeaderSize     = 4
 	commitRetryDelay      = 100 * time.Millisecond
