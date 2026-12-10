@@ -55,8 +55,6 @@ type fakeRuntime struct {
 	resolvedContainerIDs []string
 	resolveContainerPID  int
 	terminateContainerFn func(context.Context, string) error
-	// podUID is the Pod's UID on the node, as the runtime reports it.
-	podUID string
 }
 
 var _ snapshotruntime.Runtime = (*fakeRuntime)(nil)
@@ -85,15 +83,6 @@ func (r *fakeRuntime) ResolveContainerByPod(_ context.Context, _, _, _ string) (
 }
 
 func (r *fakeRuntime) ResolveContainerImageID(_ context.Context, _ string) (string, error) {
-	return "", errors.New("not implemented")
-}
-
-func (r *fakeRuntime) ResolveContainerPodUID(_ context.Context, _ string) (string, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.podUID != "" {
-		return r.podUID, nil
-	}
 	return "", errors.New("not implemented")
 }
 
@@ -151,7 +140,7 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		testr.New(t),
 	)
 	t.Cleanup(w.restoreQueue.ShutDown)
-	if w.checkpointFn == nil || w.restoreFn == nil || w.writeRestoreSentinelFn == nil || w.writePodControlSentinelFn == nil || w.restoreSentinelExistsFn == nil || w.sendSignalFn == nil || w.restoreQueue == nil {
+	if w.checkpointFn == nil || w.restoreFn == nil || w.writeRestoreSentinelFn == nil || w.restoreSentinelExistsFn == nil || w.sendSignalFn == nil || w.restoreQueue == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
 	if w.compareFn == nil {
@@ -186,20 +175,19 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 			NodeName: testNodeName,
 			Storage:  types.StorageSpec{Type: "pvc", BasePath: t.TempDir()},
 		},
-		clientset:                 fake.NewClientset(coreObjects...),
-		client:                    clientBuilder.Build(),
-		runtime:                   &fakeRuntime{},
-		injector:                  noopInjector{},
-		restoreFn:                 executor.Restore,
-		writeRestoreSentinelFn:    func(int, string, []byte) error { return nil },
-		writePodControlSentinelFn: func(string, string, string, []byte) error { return nil },
-		restoreSentinelExistsFn:   func(int, string) (bool, error) { return false, nil },
-		sendSignalFn:              func(logr.Logger, int, syscall.Signal, string) error { return nil },
-		restoreQueue:              workqueue.NewTypedDelayingQueue[client.ObjectKey](),
-		compareFn:                 compat.Compare,
-		log:                       testr.New(t),
-		captureQueue:              newTestCaptureQueue(t),
-		stopCh:                    make(chan struct{}),
+		clientset:               fake.NewClientset(coreObjects...),
+		client:                  clientBuilder.Build(),
+		runtime:                 &fakeRuntime{},
+		injector:                noopInjector{},
+		restoreFn:               executor.Restore,
+		writeRestoreSentinelFn:  func(int, string, []byte) error { return nil },
+		restoreSentinelExistsFn: func(int, string) (bool, error) { return false, nil },
+		sendSignalFn:            func(logr.Logger, int, syscall.Signal, string) error { return nil },
+		restoreQueue:            workqueue.NewTypedDelayingQueue[client.ObjectKey](),
+		compareFn:               compat.Compare,
+		log:                     testr.New(t),
+		captureQueue:            newTestCaptureQueue(t),
+		stopCh:                  make(chan struct{}),
 	}
 	// Set the clock and requeue as newDefaultController does.
 	w.nowFn = time.Now
@@ -1932,46 +1920,27 @@ func TestRunRestoreIgnoresPlaceholderThatAlreadyExited(t *testing.T) {
 	}
 }
 
-// When the container cannot be resolved, nothing can be killed, so the
-// restore-failed marker goes through the host path of the control volume.
-// kubelet names that path after the Pod's UID on the node, which in a vCluster
-// differs from the UID of the Pod the agent sees.
-func TestRunRestoreFailureMarksUnresolvedContainerThroughHostPath(t *testing.T) {
-	for name, tc := range map[string]struct {
-		runtimePodUID string
-		want          string
-	}{
-		"the runtime knows the Pod's UID on the node": {runtimePodUID: "host-uid", want: "host-uid"},
-		"the runtime cannot tell":                     {want: "restore-pod-uid"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-			w := makeTestController(t, pod)
-			w.runtime = &fakeRuntime{podUID: tc.runtimePodUID} // ResolveContainer fails
-			artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
-			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-				return executor.RestoreResult{}, errors.New("criu restore failed")
-			}
-			var written []string
-			w.writePodControlSentinelFn = func(podUID, container, name string, _ []byte) error {
-				written = append(written, podUID+"/"+container+"/"+name)
-				return nil
-			}
-			w.writeRestoreSentinelFn = func(int, string, []byte) error {
-				t.Error("no PID was resolved, so nothing may write through /host/proc")
-				return nil
-			}
-			w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
-				t.Error("no PID was resolved, so nothing may be killed")
-				return nil
-			}
-
-			err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
-
-			require.Error(t, err)
-			assert.Equal(t, []string{tc.want + "/main/" + podcontract.RestoreFailedFile}, written)
-		})
+func TestRunRestoreFailureWritesNothingForUnresolvedContainer(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{} // ResolveContainer fails
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		return executor.RestoreResult{}, errors.New("criu restore failed")
 	}
+	w.writeRestoreSentinelFn = func(int, string, []byte) error {
+		t.Error("no PID was resolved, so there is no container root to write through")
+		return nil
+	}
+	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+		t.Error("no PID was resolved, so nothing may be killed")
+		return nil
+	}
+
+	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
+
+	require.ErrorContains(t, err, "criu restore failed")
+	require.ErrorContains(t, err, "placeholder PID could not be resolved after restore failure")
 }
 
 func TestRestoreDestinations(t *testing.T) {

@@ -183,39 +183,3 @@ func writeRefreshEnvironment(procRoot string, hostPID int, process *specs.Proces
 			return err
 		})
 }
-
-// WritePodControlSentinel writes a sentinel into OpenPodControlDir.
-func WritePodControlSentinel(podUID, containerName, name string, contents []byte) error {
-	dir, err := OpenPodControlDir(podUID, containerName)
-	if err != nil {
-		return err
-	}
-	defer dir.Close()
-	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
-		_, err := w.Write(contents)
-		return err
-	})
-}
-
-// RemoveControlSentinel removes a sentinel from the snapshot-control mount at
-// dir. The directory must exist: a missing file is already removed, but a
-// missing mount is an error so callers do not confuse "cannot see the volume"
-// with "volume is clean".
-func RemoveControlSentinel(dir, name string) error {
-	return removeSentinelInDir(dir, name)
-}
-
-func removeSentinelInDir(dir, name string) error {
-	info, err := os.Stat(dir)
-	if err != nil {
-		return fmt.Errorf("control sentinel dir %s: %w", dir, err)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("control sentinel dir %s: not a directory", dir)
-	}
-	path := filepath.Join(dir, name)
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("remove control sentinel %s: %w", path, err)
-	}
-	return nil
-}

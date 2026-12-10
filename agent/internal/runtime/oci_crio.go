@@ -35,10 +35,6 @@ func (r *CRIORuntime) ResolveContainerImageID(ctx context.Context, containerID s
 	return resolveContainerImageID(ctx, r.svc, containerID)
 }
 
-func (r *CRIORuntime) ResolveContainerPodUID(ctx context.Context, containerID string) (string, error) {
-	return resolveContainerPodUID(ctx, r.svc, containerID)
-}
-
 func (r *CRIORuntime) ContainerState(ctx context.Context, containerID string) (runtimeapi.ContainerState, error) {
 	id, err := containerIDForRuntime(containerID, "cri-o://", "crio://")
 	if err != nil {

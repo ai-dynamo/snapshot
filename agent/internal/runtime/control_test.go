@@ -181,33 +181,6 @@ func TestWriteRefreshEnvironmentWithoutProcess(t *testing.T) {
 	}
 }
 
-func TestRemoveControlSentinel_MissingFile(t *testing.T) {
-	dir := t.TempDir()
-	if err := RemoveControlSentinel(dir, "restore-complete"); err != nil {
-		t.Fatalf("missing sentinel should be already removed: %v", err)
-	}
-}
-
-func TestRemoveControlSentinel_RemovesExisting(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "restore-complete"), nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := RemoveControlSentinel(dir, "restore-complete"); err != nil {
-		t.Fatalf("RemoveControlSentinel: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "restore-complete")); !os.IsNotExist(err) {
-		t.Fatalf("sentinel should be gone, stat error: %v", err)
-	}
-}
-
-func TestRemoveControlSentinel_MissingDir(t *testing.T) {
-	missing := filepath.Join(t.TempDir(), "does-not-exist")
-	if err := RemoveControlSentinel(missing, "restore-complete"); err == nil {
-		t.Fatal("expected error for missing control mount")
-	}
-}
-
 func TestPodControlVolumeDir(t *testing.T) {
 	dir, err := podControlVolumeDir(KubeletPodsDir, "0f6c2c1e-uid", "engine-0")
 	if err != nil {
