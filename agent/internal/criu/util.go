@@ -24,6 +24,8 @@ func parseManageCgroupsMode(raw string) (criurpc.CriuCgMode, string, error) {
 		return criurpc.CriuCgMode_SOFT, "soft", nil
 	case "ignore":
 		return criurpc.CriuCgMode_IGNORE, "ignore", nil
+	case "none":
+		return criurpc.CriuCgMode_CG_NONE, mode, nil
 	case "soft":
 		return criurpc.CriuCgMode_SOFT, mode, nil
 	case "full":
@@ -50,10 +52,45 @@ func parseImageIoMode(raw string) (criurpc.CriuImageIoMode, error) {
 
 func shouldSetCgroupRoot(cgMode criurpc.CriuCgMode) bool {
 	switch cgMode {
-	case criurpc.CriuCgMode_SOFT, criurpc.CriuCgMode_FULL, criurpc.CriuCgMode_STRICT:
+	case criurpc.CriuCgMode_CG_NONE, criurpc.CriuCgMode_SOFT, criurpc.CriuCgMode_FULL, criurpc.CriuCgMode_STRICT:
 		return true
 	default:
 		return false
+	}
+}
+
+// ValidateRestoreManageCgroupsMode validates that the manifest's CRIU cgroup
+// mode is safe for destination remapping across both cgroup v1 and cgroup v2.
+func ValidateRestoreManageCgroupsMode(raw string, cgroupRoots []types.CgroupRoot) error {
+	if len(cgroupRoots) == 0 {
+		return nil
+	}
+	cgMode, _, err := parseManageCgroupsMode(raw)
+	if err != nil {
+		return fmt.Errorf("invalid cgroup mode: %w", err)
+	}
+	return validateRestoreManageCgroupsMode(cgMode, cgroupRoots)
+}
+
+// validateRestoreManageCgroupsMode enforces property-preserving cgroup modes
+// ("soft" or "none") whenever destination cgroup remapping is requested,
+// guaranteeing consistent destination resource and device policy preservation
+// across both cgroup v1 and cgroup v2.
+func validateRestoreManageCgroupsMode(cgMode criurpc.CriuCgMode, cgroupRoots []types.CgroupRoot) error {
+	if len(cgroupRoots) == 0 {
+		return nil
+	}
+	switch cgMode {
+	case criurpc.CriuCgMode_SOFT, criurpc.CriuCgMode_CG_NONE:
+		return nil
+	case criurpc.CriuCgMode_FULL:
+		return fmt.Errorf("manageCgroupsMode %q is unsafe for restore: CRIU would overwrite destination container cgroup properties; use \"soft\" or \"none\"", "full")
+	case criurpc.CriuCgMode_STRICT:
+		return fmt.Errorf("manageCgroupsMode %q is unsupported for restore into pre-created destination cgroups; use \"soft\" or \"none\"", "strict")
+	case criurpc.CriuCgMode_IGNORE:
+		return fmt.Errorf("manageCgroupsMode %q cannot remap restored processes into destination cgroups; use \"soft\" or \"none\"", "ignore")
+	default:
+		return fmt.Errorf("unsupported manageCgroupsMode %v for restore with cgroup remapping", cgMode)
 	}
 }
 

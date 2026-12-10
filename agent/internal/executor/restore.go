@@ -53,6 +53,14 @@ var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 // Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
 
+// resolveCgroupRootsFromHostPID is overridden in tests because /host/proc exists
+// only on a real node.
+var resolveCgroupRootsFromHostPID = snapshotruntime.ResolveCgroupRootsFromHostPID
+
+// checkDestinationCgroupHierarchyFunc validates checkpoint cgroup.img against the
+// destination container's cgroup roots (and full directory hierarchy in "none" mode).
+var checkDestinationCgroupHierarchyFunc = criu.CheckDestinationCgroupHierarchy
+
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
 type RestoreMounter interface {
@@ -399,6 +407,13 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		preparationAttempted = !pagebroker.IsDialError(err)
 		return RestoreResult{}, failStep(StepPrepareRestore, err)
 	}
+	hostCheckpointDir := staged
+	if direct {
+		hostCheckpointDir = artifactPath
+	}
+	if err := checkDestinationCgroupHierarchyFunc(hostCheckpointDir, manifest.CRIUDump.CRIU.ManageCgroupsMode, snap.CgroupRoots); err != nil {
+		return RestoreResult{}, failStep(StepPrepareRestore, err)
+	}
 	mountStart := time.Now()
 	sourceMount, containerCheckpointPath, err := mountRestoreSource(ctx, mounts, bundleMount, direct, artifactPath, staged)
 	pageBrokerMountDuration = time.Since(mountStart)
@@ -730,10 +745,15 @@ func inspectRestore(
 		}
 	}
 
-	cgroupRoot, err := snapshotruntime.ResolveCgroupRootFromHostPID(placeholderPID)
+	cgroupRoots, err := resolveCgroupRootsFromHostPID(placeholderPID)
 	if err != nil {
-		log.Error(err, "Failed to resolve placeholder cgroup root; proceeding without explicit cgroup remap")
-		cgroupRoot = ""
+		return nil, 0, fmt.Errorf("failed to resolve placeholder cgroup roots: %w", err)
+	}
+	if len(cgroupRoots) == 0 {
+		return nil, 0, fmt.Errorf("placeholder container %d has no cgroup roots", placeholderPID)
+	}
+	if err := criu.ValidateRestoreManageCgroupsMode(manifest.CRIUDump.CRIU.ManageCgroupsMode, cgroupRoots); err != nil {
+		return nil, 0, err
 	}
 
 	targetRoot := fmt.Sprintf("%s/%d/root", snapshotruntime.HostProcPath, placeholderPID)
@@ -801,7 +821,7 @@ func inspectRestore(
 		TargetGPUUUIDs:  targetGPUUUIDs,
 		PlaceholderPID:  placeholderPID,
 		TargetRoot:      targetRoot,
-		CgroupRoot:      cgroupRoot,
+		CgroupRoots:     cgroupRoots,
 		LSMProfile:      lsmProfile,
 		LSMMountContext: mountLabelFromSpec(ociSpec),
 		CUDADeviceMap:   cudaDeviceMap,
@@ -874,8 +894,12 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 		}
 		args = append(args, "--gpu-mount-aliases", string(paths))
 	}
-	if snap.CgroupRoot != "" {
-		args = append(args, "--cgroup-root", snap.CgroupRoot)
+	if len(snap.CgroupRoots) > 0 {
+		roots, err := json.Marshal(snap.CgroupRoots)
+		if err != nil {
+			return nil, err
+		}
+		args = append(args, "--cgroup-roots", string(roots))
 	}
 	if snap.LSMProfile != "" {
 		args = append(args, "--lsm-profile", snap.LSMProfile)

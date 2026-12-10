@@ -19,6 +19,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
 func main() {
@@ -37,7 +38,8 @@ func main() {
 	flag.StringVar(&customStorage.pageBrokerTransactionID, "pagebroker-transaction", "", "PageBroker storage transaction")
 	cudaDeviceMap := flag.String("cuda-device-map", "", "CUDA device map for cuda-checkpoint-helper restore")
 	gpuMountAliases := flag.String("gpu-mount-aliases", "{}", "Checkpoint path to destination GPU path JSON")
-	cgroupRoot := flag.String("cgroup-root", "", "CRIU cgroup root remap path")
+	cgroupRoot := flag.String("cgroup-root", "", "Legacy single CRIU cgroup root remap path")
+	cgroupRootsJSON := flag.String("cgroup-roots", "", "CRIU cgroup root remap entries JSON")
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
 	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
@@ -55,7 +57,6 @@ func main() {
 	opts := executor.RestoreOptions{
 		CheckpointPath:  *checkpointPath,
 		CUDADeviceMap:   *cudaDeviceMap,
-		CgroupRoot:      *cgroupRoot,
 		LSMProfile:      *lsmProfile,
 		LSMMountContext: *lsmMountContext,
 		TargetPodIP:     *targetPodIP,
@@ -63,6 +64,10 @@ func main() {
 	}
 
 	var err error
+	opts.CgroupRoots, err = parseCgroupRootsFlag(*cgroupRootsJSON, *cgroupRoot)
+	if err != nil {
+		fatal(log, err, "invalid cgroup roots")
+	}
 	opts.CustomStorageExecution, opts.HostProc, err = parseCustomStorageOptions(flag.CommandLine, customStorage)
 	if err != nil {
 		fatal(log, err, "invalid CustomStorage options")
@@ -88,6 +93,25 @@ func main() {
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
 		fatal(log, err, "Failed to write restore result")
 	}
+}
+
+func parseCgroupRootsFlag(rootsJSON, legacyRoot string) ([]types.CgroupRoot, error) {
+	if rootsJSON != "" {
+		var roots []types.CgroupRoot
+		if err := json.Unmarshal([]byte(rootsJSON), &roots); err != nil {
+			return nil, fmt.Errorf("decode --cgroup-roots: %w", err)
+		}
+		for i, r := range roots {
+			if r.Path == "" {
+				return nil, fmt.Errorf("cgroup root entry %d has empty path", i)
+			}
+		}
+		return roots, nil
+	}
+	if legacyRoot != "" {
+		return []types.CgroupRoot{{Path: legacyRoot}}, nil
+	}
+	return nil, nil
 }
 
 func cancellationContext(ctx context.Context, file *os.File) (context.Context, context.CancelFunc) {

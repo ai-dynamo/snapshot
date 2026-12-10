@@ -17,6 +17,7 @@ Every Snapshot installation needs these.
 | --- | --- | --- |
 | Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
+| cgroups | v1 or v2 | Restores remap each hierarchy to the destination container. See [CRIU options](../reference/helm-values.md#agent-config-config) for the supported modes |
 | CPU architecture | x86_64 or arm64 | |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
 | NVIDIA GPU Operator | 26.3 or newer | MIG disabled |

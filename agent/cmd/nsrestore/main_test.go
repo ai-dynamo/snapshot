@@ -232,3 +232,44 @@ func TestCustomStorageOptionsValidateDescriptors(t *testing.T) {
 		})
 	}
 }
+
+func TestParseCgroupRootsFlag(t *testing.T) {
+	t.Run("parses v1 and hybrid JSON entries", func(t *testing.T) {
+		raw := `[{"controller":"devices","path":"/kubepods/target"},{"controller":"net_cls,net_prio","path":"/qos"},{"controller":"","path":"/kubepods/unified"}]`
+		roots, err := parseCgroupRootsFlag(raw, "")
+		if err != nil {
+			t.Fatalf("parseCgroupRootsFlag: %v", err)
+		}
+		if len(roots) != 3 {
+			t.Fatalf("got %d roots, want 3", len(roots))
+		}
+		if roots[0].Controller == nil || *roots[0].Controller != "devices" || roots[0].Path != "/kubepods/target" {
+			t.Fatalf("roots[0] = %+v", roots[0])
+		}
+		if roots[1].Controller == nil || *roots[1].Controller != "net_cls,net_prio" || roots[1].Path != "/qos" {
+			t.Fatalf("roots[1] = %+v", roots[1])
+		}
+		if roots[2].Controller == nil || *roots[2].Controller != "" || roots[2].Path != "/kubepods/unified" {
+			t.Fatalf("roots[2] = %+v", roots[2])
+		}
+	})
+
+	t.Run("falls back to legacy --cgroup-root", func(t *testing.T) {
+		roots, err := parseCgroupRootsFlag("", "/kubepods/v2")
+		if err != nil {
+			t.Fatalf("parseCgroupRootsFlag: %v", err)
+		}
+		if len(roots) != 1 || roots[0].Controller != nil || roots[0].Path != "/kubepods/v2" {
+			t.Fatalf("roots = %+v", roots)
+		}
+	})
+
+	t.Run("rejects malformed JSON and empty paths", func(t *testing.T) {
+		if _, err := parseCgroupRootsFlag("{", ""); err == nil {
+			t.Fatal("expected error for malformed JSON")
+		}
+		if _, err := parseCgroupRootsFlag(`[{"controller":"devices","path":""}]`, ""); err == nil {
+			t.Fatal("expected error for empty path")
+		}
+	})
+}

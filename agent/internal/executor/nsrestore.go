@@ -30,7 +30,7 @@ type RestoreOptions struct {
 	CheckpointPath         string
 	CUDADeviceMap          string
 	GPUMountAliases        map[string]string
-	CgroupRoot             string
+	CgroupRoots            []types.CgroupRoot
 	LSMProfile             string
 	LSMMountContext        string
 	TargetPodIP            string
@@ -67,7 +67,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 	log.Info("Starting nsrestore workflow",
 		"checkpoint_path", opts.CheckpointPath,
 		"has_cuda_map", opts.CUDADeviceMap != "",
-		"cgroup_root", opts.CgroupRoot,
+		"cgroup_roots_count", len(opts.CgroupRoots),
 		"lsm_profile", opts.LSMProfile,
 		"lsm_mount_context", opts.LSMMountContext,
 		"target_pod_ip_present", opts.TargetPodIP != "",
@@ -107,7 +107,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 	if err := criu.ConfigureInetRemap(m, opts.TargetPodIP, log); err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
-	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoot, opts.LSMProfile, opts.LSMMountContext, log)
+	criuOpts, err := criu.BuildRestoreOpts(m, opts.CgroupRoots, opts.LSMProfile, opts.LSMMountContext, log)
 	if err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
@@ -283,6 +283,11 @@ func executeRestore(
 			"namespace_pids", process.NamespacePIDs,
 			"cmdline", process.Cmdline,
 		)
+	}
+	if len(criuOpts.CgRoot) > 0 {
+		if err := snapshotruntime.VerifyProcessTreeCgroups("/proc", processes, restoredPID, opts.CgroupRoots); err != nil {
+			return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("verify restored cgroup memberships: %w", err))
+		}
 	}
 
 	// CUDA restore — remap checkpoint-time innermost namespace PIDs onto the

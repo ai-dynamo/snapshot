@@ -34,6 +34,18 @@ commit-level history for each release is on its
 
 ### Added
 
+- cgroup v1 checkpoint freezer discovery and per-controller destination mappings
+  during restore, including co-mounted controllers, named hierarchies and hybrid
+  hosts. Restore checks the checkpoint's controller coverage before CRIU runs
+  and verifies restored process and thread memberships before restoring CUDA.
+
+- **Action required:** restore now accepts only `soft` (the default) and `none`
+  cgroup modes on both v1 and v2. `full`, `strict`, and `ignore` are refused to
+  preserve destination container limits and device policy. The mode is saved in
+  the checkpoint manifest: checkpoints made with a refused mode must be
+  recreated with `config.criu.manageCgroupsMode: soft` or `none`. See
+  [CRIU options](docs/reference/helm-values.md#agent-config-config).
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See

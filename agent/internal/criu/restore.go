@@ -148,7 +148,7 @@ func ExecuteRestore(
 
 // BuildRestoreOpts assembles CriuOpts for a CRIU restore from the checkpoint manifest.
 // ImagesDirFd and WorkDirFd are left unset — ExecuteRestore opens them at restore time.
-func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile, lsmMountContext string, log logr.Logger) (*criurpc.CriuOpts, error) {
+func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoots []types.CgroupRoot, lsmProfile, lsmMountContext string, log logr.Logger) (*criurpc.CriuOpts, error) {
 	extMounts, err := buildRestoreExtMounts(m)
 	if err != nil {
 		return nil, err
@@ -183,10 +183,24 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile, lsmMo
 	// actually protects the C/R window for tcpEstablished connections.
 	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
 
-	if cgroupRoot != "" && shouldSetCgroupRoot(criuOpts.GetManageCgroupsMode()) {
-		criuOpts.CgRoot = []*criurpc.CgroupRoot{
-			{Path: proto.String(cgroupRoot)},
+	if err := validateRestoreManageCgroupsMode(criuOpts.GetManageCgroupsMode(), cgroupRoots); err != nil {
+		return nil, err
+	}
+	if len(cgroupRoots) > 0 && shouldSetCgroupRoot(criuOpts.GetManageCgroupsMode()) {
+		cgRoots := make([]*criurpc.CgroupRoot, 0, len(cgroupRoots))
+		for _, root := range cgroupRoots {
+			if root.Path == "" {
+				return nil, fmt.Errorf("destination cgroup root path is empty")
+			}
+			cgRoot := &criurpc.CgroupRoot{
+				Path: proto.String(root.Path),
+			}
+			if !root.IsGlobal() {
+				cgRoot.Ctrl = proto.String(*root.Controller)
+			}
+			cgRoots = append(cgRoots, cgRoot)
 		}
+		criuOpts.CgRoot = cgRoots
 	}
 
 	// The restore target's own security label, for every restored process.
