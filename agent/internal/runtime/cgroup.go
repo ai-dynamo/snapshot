@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,6 +14,9 @@ import (
 
 const HostCgroupPath = "/sys/fs/cgroup"
 
+// ErrCgroupV1Unsupported identifies a destination without a unified v2 hierarchy.
+var ErrCgroupV1Unsupported = errors.New("cgroup v1 is not supported; Snapshot restore requires cgroup v2")
+
 // ResolveCgroupRootFromHostPID reads the unified cgroup v2 path for a PID via /host/proc.
 func ResolveCgroupRootFromHostPID(pid int) (string, error) {
 	cgroupFile := filepath.Join(HostProcPath, strconv.Itoa(pid), "cgroup")
@@ -21,9 +25,23 @@ func ResolveCgroupRootFromHostPID(pid int) (string, error) {
 		return "", fmt.Errorf("failed reading %s: %w", cgroupFile, err)
 	}
 
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	root, err := parseCgroupRoot(string(data))
+	if err != nil {
+		return "", fmt.Errorf("resolve cgroup root from %s: %w", cgroupFile, err)
+	}
+	return root, nil
+}
+
+func parseCgroupRoot(data string) (string, error) {
+	hasV1 := false
+	for _, line := range strings.Split(strings.TrimSpace(data), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" || !strings.HasPrefix(line, "0::") {
+			fields := strings.SplitN(line, ":", 3)
+			if len(fields) == 3 && fields[1] != "" {
+				id, err := strconv.Atoi(fields[0])
+				hasV1 = hasV1 || (err == nil && id > 0)
+			}
 			continue
 		}
 		path := strings.TrimPrefix(line, "0::")
@@ -36,5 +54,8 @@ func ResolveCgroupRootFromHostPID(pid int) (string, error) {
 		return filepath.Clean(path), nil
 	}
 
-	return "", fmt.Errorf("unified cgroup entry not found in %s", cgroupFile)
+	if hasV1 {
+		return "", ErrCgroupV1Unsupported
+	}
+	return "", errors.New("unified cgroup entry not found")
 }
