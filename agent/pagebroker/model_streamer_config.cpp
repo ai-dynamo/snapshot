@@ -357,8 +357,12 @@ ConfigureEnvironment(const Options& options, const S3Config* storage)
   environment[kAwsEc2MetadataDisabledEnv] = kDisableEc2Metadata;
   environment[kAwsConfigFileEnv] = kNoFile;
   environment[kAwsSharedCredentialsFileEnv] = kNoFile;
-  if (storage)
+  if (storage) {
     environment[kAwsCaBundleEnv] = storage->transfer.connection.ca_file;
+  } else if (const auto* bundle = std::getenv(kAwsCaBundleEnv); bundle && *bundle) {
+    // With no startup store, the chart's CA bundle still applies to every store that a request names.
+    environment[kAwsCaBundleEnv] = bundle;
+  }
   // The native chain takes the token exchange region only from AWS_DEFAULT_REGION.
   // The configured region is kept in every mode, for a request with no credentials.
   // Only a startup store on the default chain falls back to its own region.

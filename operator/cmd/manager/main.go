@@ -80,16 +80,16 @@ func main() {
 	if *pageBrokerS3ConfigNamespace == "" {
 		*pageBrokerS3ConfigNamespace = os.Getenv("POD_NAMESPACE")
 	}
-	var pageBrokerS3 pageBrokerS3Settings
-	var startupCABundle func() ([]byte, error)
 	if err := validatePodNamespace(storageCfg.S3 != nil, os.Getenv("POD_NAMESPACE")); err != nil {
 		ctrl.Log.Error(err, "invalid operator environment")
 		os.Exit(1)
 	}
+	// PageBroker applies its S3 settings to every S3 store, whatever the
+	// storage type of the default store.
+	pageBrokerS3 := mustPageBrokerS3Settings(*pageBrokerS3SettingsPath)
+	startupCABundle := startupCABundleReader(pageBrokerS3.CAFile)
+	mustReadStartupCABundle(startupCABundle, pageBrokerS3.CAFile)
 	if storageCfg.S3 != nil {
-		pageBrokerS3 = mustPageBrokerS3Settings(*pageBrokerS3SettingsPath)
-		startupCABundle = startupCABundleReader(pageBrokerS3.CAFile)
-		mustReadStartupCABundle(startupCABundle, pageBrokerS3.CAFile)
 		if *pageBrokerS3ConfigNamespace == "" {
 			ctrl.Log.Error(fmt.Errorf("missing namespace"),
 				"pagebroker-s3-config-namespace is required with an S3 storage configuration "+

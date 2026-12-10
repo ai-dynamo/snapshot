@@ -200,6 +200,18 @@ TEST_F(ModelStreamerConfigTest, WithoutAStartupStoreTheDefaultChainIgnoresAmbien
   EXPECT_STREQ(std::getenv("AWS_WEB_IDENTITY_TOKEN_FILE"), "/var/run/fake/web-identity-token");
 }
 
+TEST_F(ModelStreamerConfigTest, WithoutAStartupStoreTheConfiguredCaBundleIsKept)
+{
+  SaveAndClear("AWS_CA_BUNDLE");
+  setenv("AWS_CA_BUNDLE", "/etc/snapshot/ca/ca.crt", 1);
+  ConfigureEnvironment(Options{}, nullptr);
+  EXPECT_STREQ(std::getenv("AWS_CA_BUNDLE"), "/etc/snapshot/ca/ca.crt");
+
+  unsetenv("AWS_CA_BUNDLE");
+  ConfigureEnvironment(Options{}, nullptr);
+  EXPECT_EQ(std::getenv("AWS_CA_BUNDLE"), nullptr) << "no bundle keeps the system roots";
+}
+
 TEST_F(ModelStreamerConfigTest, StaticCredentialsStillIsolateTheAmbientEnvironment)
 {
   setenv("AWS_ACCESS_KEY_ID", "fake-ambient-key", 1);
