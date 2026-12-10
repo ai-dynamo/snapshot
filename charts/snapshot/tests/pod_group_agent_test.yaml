@@ -10,7 +10,7 @@ release:
 tests:
   # Off by default.
 
-  - it: gives the agent no pod group flags by default
+  - it: sets the agent namespace and omits pod group flags by default
     asserts:
       - notContains:
           path: spec.template.spec.containers[0].args
@@ -18,8 +18,13 @@ tests:
       - notContains:
           path: spec.template.spec.containers[0].args
           content: --agent-namespace=$(POD_NAMESPACE)
-      - notExists:
-          path: spec.template.spec.containers[0].env[?(@.name == "POD_NAMESPACE")]
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content:
+            name: POD_NAMESPACE
+            valueFrom:
+              fieldRef:
+                fieldPath: metadata.namespace
 
   - it: mounts no coordinator CA or token by default
     asserts:

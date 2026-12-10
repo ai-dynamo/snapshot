@@ -79,6 +79,14 @@ Name of the coordinator and its ServiceAccount and RBAC.
 {{- end }}
 
 {{/*
+Name of the Role that lets the agent read the Secrets and ConfigMaps that
+stores name. The operator keeps its rules.
+*/}}
+{{- define "snapshot.agentStoreAccessRoleName" -}}
+{{- printf "%s-agent-snapshot-stores" (include "snapshot.fullname" .) }}
+{{- end }}
+
+{{/*
 Use the same agent image for the agent, coordinator, and cuinterpose installer.
 */}}
 {{- define "snapshot.agentImage" -}}
@@ -219,11 +227,6 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- printf "%s-pagebroker-storage-config" (include "snapshot.fullname" .) -}}
 {{- end -}}
 
-{{/* Directory the S3 credentials Secret (storage.s3.credentialsSecretRef) is
-     mounted at, shared by the PageBroker and operator containers. Nothing is
-     mounted when the Secret is not set. */}}
-{{- define "snapshot.s3CredentialsMountDir" -}}/etc/snapshot-s3-credentials{{- end -}}
-
 {{/* Directory and file the S3 CA bundle (storage.s3.caBundleConfigMapRef) is
      mounted at, shared by PageBroker and the operator. */}}
 {{- define "snapshot.s3CABundleMountDir" -}}/etc/snapshot-s3-ca{{- end -}}
@@ -241,9 +244,10 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
      misattribute their errors to the including template. Includes the
      rendered stagingSizeLimit, not just pageBroker.staging.sizeLimit: the
      default stagingBytes is derived from it together with both containers'
-     memory limits, so a change to either limit must also roll both. */}}
+     memory limits, so a change to either limit must also roll both. The default
+     store name is left out because only the operator reads it. */}}
 {{- define "snapshot.operatorConfigChecksum" -}}
-{{- toYaml (dict "storage" .Values.storage "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
+{{- toYaml (dict "storage" (omit .Values.storage "defaultStoreName") "pageBrokerS3" .Values.pageBroker.s3 "modelStreamer" .Values.pageBroker.transferEngine.modelStreamer "stagingSizeLimit" (include "snapshot.stagingSizeLimit" .)) | sha256sum -}}
 {{- end -}}
 {{- define "snapshot.modelStreamerConfigPath" -}}{{ include "snapshot.modelStreamerMountDir" . }}/model-streamer.json{{- end -}}
 
@@ -324,6 +328,14 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 
 {{/* Fails the render on S3 settings PageBroker would refuse at startup. */}}
 {{- define "snapshot.validateS3Settings" -}}
+{{- /* The limits reach PageBroker with every storage.type. */ -}}
+{{- $allowed := list "transactionSeconds" "stagingBytes" "activeTransactions" "uploadPartBytes" "uploadBufferBytes" "uploadActiveFiles" "requestSeconds" "uploadRequestRetries" "uploadConnectSeconds" -}}
+{{- $limits := ((.Values.pageBroker.s3 | default dict).limits | default dict) -}}
+{{- range $key, $_ := $limits -}}
+{{- if not (has $key $allowed) -}}
+{{- fail (printf "pageBroker.s3.limits.%s is not a PageBroker S3 limit" $key) -}}
+{{- end -}}
+{{- end -}}
 {{- if eq .Values.storage.type "s3" -}}
 {{- $s3 := .Values.storage.s3 -}}
 {{- if $s3.credentialEndpoint.url -}}
@@ -346,13 +358,6 @@ reads for rootfs-diff capture, and CRI-O config.json fallback).
 {{- end -}}
 {{- if and (not $s3.allowHttp) (hasPrefix "http://" ($s3.endpoint | default "" | lower)) -}}
 {{- fail "storage.s3.endpoint is plain http; set storage.s3.allowHttp=true to accept it" -}}
-{{- end -}}
-{{- $allowed := list "transactionSeconds" "stagingBytes" "activeTransactions" "uploadPartBytes" "uploadBufferBytes" "uploadActiveFiles" "requestSeconds" "uploadRequestRetries" "uploadConnectSeconds" -}}
-{{- $limits := ((.Values.pageBroker.s3 | default dict).limits | default dict) -}}
-{{- range $key, $_ := $limits -}}
-{{- if not (has $key $allowed) -}}
-{{- fail (printf "pageBroker.s3.limits.%s is not a PageBroker S3 limit" $key) -}}
-{{- end -}}
 {{- end -}}
 {{- $activeTransactions := int64 8 -}}
 {{- if hasKey $limits "activeTransactions" -}}
@@ -547,4 +552,47 @@ absolute, normalized path, so a typo cannot mount an unintended directory.
 {{- fail (printf "storage.nodeCache.path must be an absolute path to a directory when storage.nodeCache.enabled is true, got %q" $path) -}}
 {{- end -}}
 {{- $path -}}
+{{- end -}}
+
+{{/* Volume name of a listed claim. A claim name may be longer than a volume
+     name, so the volume is named by a digest of it. */}}
+{{- define "snapshot.pvcClaimVolumeName" -}}
+{{- printf "claim-%s" (sha256sum . | trunc 16) -}}
+{{- end -}}
+
+{{/* Mount path of a listed claim: (dict "root" $ "claimName" $name). */}}
+{{- define "snapshot.pvcClaimMountPath" -}}
+{{- printf "%s/.claims/%s" .root.Values.storage.pvc.basePath .claimName -}}
+{{- end -}}
+
+{{/* Fails the render on a claim list the pods could not mount. A claim that
+     does not exist or is not bound is refused only when the cluster can be
+     read, so `helm template` and a client-side dry run skip that part. */}}
+{{- define "snapshot.validatePVCClaimNames" -}}
+{{- $names := .Values.storage.pvc.claimNames | default list -}}
+{{- range $names -}}
+{{- if and (eq $.Values.storage.type "pvc") (eq . $.Values.storage.pvc.name) -}}
+{{- fail (printf "storage.pvc.claimNames cannot contain storage.pvc.name (%q): the claim is already mounted at %s" . $.Values.storage.pvc.basePath) -}}
+{{- end -}}
+{{- end -}}
+{{- if $names -}}
+{{- if ne .Values.storage.pvc.basePath "/checkpoints" -}}
+{{- fail "storage.pvc.basePath must be /checkpoints with storage.pvc.claimNames: the agent reads the listed claims below /checkpoints" -}}
+{{- end -}}
+{{- $claims := lookup "v1" "PersistentVolumeClaim" .Release.Namespace "" -}}
+{{- if hasKey $claims "items" -}}
+{{- $phases := dict -}}
+{{- range $claims.items -}}
+{{- $_ := set $phases .metadata.name ((.status | default dict).phase | default "") -}}
+{{- end -}}
+{{- range $names -}}
+{{- if not (hasKey $phases .) -}}
+{{- fail (printf "storage.pvc.claimNames: claim %q does not exist in namespace %q" . $.Release.Namespace) -}}
+{{- end -}}
+{{- if ne (get $phases .) "Bound" -}}
+{{- fail (printf "storage.pvc.claimNames: claim %q in namespace %q is not bound" . $.Release.Namespace) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}

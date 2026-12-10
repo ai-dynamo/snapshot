@@ -297,6 +297,19 @@ bool HasMapping(const Path& path)
   return false;
 }
 
+// The staging thread releases a mapping after it sees its submission complete, on its own schedule,
+// so a test waits for the release.
+bool WaitForNoMapping(const Path& path, std::chrono::milliseconds timeout = 5000ms)
+{
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (HasMapping(path)) {
+    if (std::chrono::steady_clock::now() >= deadline)
+      return false;
+    std::this_thread::sleep_for(5ms);
+  }
+  return true;
+}
+
 // Tests run sequentially. Declare before the coordinator so its worker joins
 // before the process-wide mask is restored, including on assertion failure.
 class ScopedUmask {
@@ -1114,7 +1127,7 @@ TEST_F(ModelStreamerSessionTest, LaterBatchFailureReleasesMappingsAndStopsInvent
     EXPECT_TRUE(state.changed.wait_for(lock, 5s, [] { return state.ends_entered == 1; }));
   }
   EXPECT_EQ(result.wait_for(0ms), std::future_status::timeout);
-  EXPECT_FALSE(HasMapping(root_ / "partial/0"));
+  EXPECT_TRUE(WaitForNoMapping(root_ / "partial/0"));
   EXPECT_TRUE(HasMapping(root_ / "partial/1"));
   // C may already be preparing; hold it until B's failed native session ends.
   EXPECT_FALSE(fs::exists(root_ / "partial/3"));

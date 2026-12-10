@@ -95,6 +95,13 @@ spec:
             - {{ printf "--cuinterpose-image-pull-policy=%s" .Values.image.agent.pullPolicy | quote }}
             - {{ printf "--source-pod-seccomp-profile=%s" (ternary "profiles/block-iouring.json" "" .Values.seccomp.applyToSourcePods) | quote }}
             - --snapshot-storage-config=/etc/snapshot/storage.yaml
+            - {{ printf "--default-snapshot-store=%s" .Values.storage.defaultStoreName | quote }}
+            {{- if .Values.rbac.create }}
+            - {{ printf "--agent-store-access-role=%s" (include "snapshot.agentStoreAccessRoleName" .) | quote }}
+            {{- end }}
+            {{- with .Values.storage.pvc.claimNames }}
+            - {{ printf "--pvc-claim-names=%s" (join "," .) | quote }}
+            {{- end }}
             {{- if .Values.operator.bindNewContents }}
             - --bind-new-contents=true
             {{- end }}
@@ -121,14 +128,9 @@ spec:
             - {{ printf "--pagebroker-s3-config-namespace=%s" .Release.Namespace | quote }}
             - {{ printf "--pagebroker-s3-config-name=%s" (include "snapshot.pageBrokerS3ConfigName" .) | quote }}
             - {{ printf "--release-name=%s" .Release.Name | quote }}
-            {{- if .Values.storage.s3.credentialsSecretRef }}
-            - {{ printf "--artifact-cleanup-s3-credentials-path=%s/%s" (include "snapshot.s3CredentialsMountDir" .) .Values.storage.s3.credentialsSecretKey | quote }}
+            - --snapshot-s3-access-settings=/etc/snapshot/s3-access.yaml
             {{- end }}
             - --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
-            {{- if .Values.storage.s3.caBundleConfigMapRef }}
-            - {{ printf "--artifact-cleanup-s3-ca-bundle-path=%s" (include "snapshot.s3CABundlePath" .) | quote }}
-            {{- end }}
-            {{- end }}
             {{- if and (.Values.podGroups).enabled (include "snapshot.coordinatorBuiltInIssuer" .) }}
             # The built-in issuer of the coordinator's TLS certificate. Left
             # out when coordinator.tls brings your own, so the operator writes
@@ -139,8 +141,11 @@ spec:
             - {{ printf "--coordinator-ca-bundle=%s" (include "snapshot.coordinatorCABundleName" .) | quote }}
             - {{ printf "--coordinator-server-name=%s" (include "snapshot.coordinatorServerName" .) | quote }}
             {{- end }}
-          {{- if or .Values.operator.testFailCaptureSourceAnnotation (include "snapshot.s3CredentialEndpointEnabled" .) }}
           env:
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             {{- if .Values.operator.testFailCaptureSourceAnnotation }}
             - name: SNAPSHOT_E2E_TEST_FAIL_CAPTURE_SOURCE_ANNOTATION
               value: {{ .Values.operator.testFailCaptureSourceAnnotation | quote }}
@@ -148,24 +153,23 @@ spec:
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3CredentialEndpointEnv" . | nindent 12 }}
             {{- end }}
-          {{- end }}
           volumeMounts:
             {{- if eq .Values.storage.type "pvc" }}
             - name: checkpoints
               mountPath: {{ .Values.storage.pvc.basePath | quote }}
             {{- end }}
+            {{- range .Values.storage.pvc.claimNames }}
+            - name: {{ include "snapshot.pvcClaimVolumeName" . }}
+              mountPath: {{ include "snapshot.pvcClaimMountPath" (dict "root" $ "claimName" .) | quote }}
+            {{- end }}
             - name: storage-config
               mountPath: /etc/snapshot
               readOnly: true
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-            - name: s3-credentials
-              mountPath: {{ include "snapshot.s3CredentialsMountDir" . }}
-              readOnly: true
-            {{- end }}
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3IdentityTokenVolumeMount" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            {{- if .Values.storage.s3.caBundleConfigMapRef }}
+            # The operator compares the bundle of a store with the one that PageBroker starts with.
             - name: s3-ca-bundle
               mountPath: {{ include "snapshot.s3CABundleMountDir" . }}
               readOnly: true
@@ -176,6 +180,11 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Values.storage.pvc.name }}
         {{- end }}
+        {{- range .Values.storage.pvc.claimNames }}
+        - name: {{ include "snapshot.pvcClaimVolumeName" . }}
+          persistentVolumeClaim:
+            claimName: {{ . | quote }}
+        {{- end }}
         - name: storage-config
           configMap:
             name: {{ include "snapshot.fullname" . }}-config
@@ -183,21 +192,16 @@ spec:
               - key: storage.yaml
                 path: storage.yaml
               {{- if eq .Values.storage.type "s3" }}
+              - key: s3-access.yaml
+                path: s3-access.yaml
+              {{- end }}
+              # The operator reads the PageBroker settings whatever the storage type of the default store.
               - key: pagebroker-s3.yaml
                 path: pagebroker-s3.yaml
-              {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-        - name: s3-credentials
-          secret:
-            secretName: {{ .Values.storage.s3.credentialsSecretRef }}
-            items:
-              - key: {{ .Values.storage.s3.credentialsSecretKey }}
-                path: {{ .Values.storage.s3.credentialsSecretKey }}
-        {{- end }}
         {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
         {{- include "snapshot.s3IdentityTokenVolume" . | nindent 8 }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+        {{- if .Values.storage.s3.caBundleConfigMapRef }}
         - name: s3-ca-bundle
           configMap:
             name: {{ .Values.storage.s3.caBundleConfigMapRef }}

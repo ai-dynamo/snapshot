@@ -110,7 +110,8 @@ Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 6}
+Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
+CRDs already up to date, no changes applied  {"count": 7}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`

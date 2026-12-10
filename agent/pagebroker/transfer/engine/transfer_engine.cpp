@@ -34,7 +34,7 @@ PreparedRestore TransferEngine::PrepareRestore(const StorageBackend&, Cancellati
 RestoreAccess TransferEngine::StageRestore(PreparedRestore, const Path&, Cancellation) const { UnsupportedOperation(); }
 Path TransferEngine::PrepareCheckpoint(const StorageBackend&, const Path&, const std::string&, TransferMode, const PublishedArtifact*, Cancellation) const { UnsupportedOperation(); }
 void TransferEngine::ValidateCheckpointDestination(const StorageBackend&, const PublishedArtifact*, Cancellation) const { UnsupportedOperation(); }
-CheckpointInventory TransferEngine::InspectCheckpoint(const Path&, const PublishedArtifact*, Cancellation) const { UnsupportedOperation(); }
+CheckpointInventory TransferEngine::InspectCheckpoint(const Path&, const StorageBackend&, const PublishedArtifact*, Cancellation) const { UnsupportedOperation(); }
 void TransferEngine::PublishCheckpoint(const Path&, const StorageBackend&, CheckpointInventory, CheckpointPublication*, Cancellation, TransferMode) const { UnsupportedOperation(); }
 
 
@@ -45,7 +45,7 @@ TransferEngine::ResolveArtifactTarget(const ArtifactTarget&) const
 }
 
 void
-TransferEngine::ValidateArtifact(const PublishedArtifact&) const
+TransferEngine::ValidateArtifact(const PublishedArtifact&, const StorageBackend&) const
 {
   throw std::invalid_argument("transfer engine does not support artifacts");
 }

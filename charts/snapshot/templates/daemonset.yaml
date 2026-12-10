@@ -156,12 +156,10 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
-            {{- if (.Values.podGroups).enabled }}
             - name: POD_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            {{- end }}
             - name: SNAPSHOT_LOG_LEVEL
               value: {{ .Values.daemonset.snapshotLogLevel | quote }}
             {{- with .Values.daemonset.nriHostNamespace }}
@@ -181,6 +179,10 @@ spec:
             # Every agent owns direct access to the shared checkpoint store.
             - name: checkpoints
               mountPath: {{ .Values.storage.pvc.basePath }}
+            {{- end }}
+            {{- range .Values.storage.pvc.claimNames }}
+            - name: {{ include "snapshot.pvcClaimVolumeName" . }}
+              mountPath: {{ include "snapshot.pvcClaimMountPath" (dict "root" $ "claimName" .) | quote }}
             {{- end }}
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             # Checkpoint copies an administrator placed on this node. Read only:
@@ -252,19 +254,10 @@ spec:
             runAsUser: 0
             runAsGroup: 0
           env:
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-            - name: AWS_SHARED_CREDENTIALS_FILE
-              value: {{ printf "%s/%s" (include "snapshot.s3CredentialsMountDir" .) .Values.storage.s3.credentialsSecretKey | quote }}
-            {{- end }}
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3CredentialEndpointEnv" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.addressing }}
-            # PageBroker refuses to start unless this agrees with the JSON's addressing.
-            - name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-              value: {{ ternary "1" "0" (eq .Values.storage.s3.addressing "virtual") | quote }}
-            {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            {{- if .Values.storage.s3.caBundleConfigMapRef }}
             # PageBroker refuses to start unless this equals the JSON's caFile.
             - name: AWS_CA_BUNDLE
               value: {{ include "snapshot.s3CABundlePath" . | quote }}
@@ -283,24 +276,29 @@ spec:
             - {{ .Values.pageBroker.maxConcurrentRequests | quote }}
             - --custom-storage-staging-bytes-per-gpu
             - {{ .Values.pageBroker.stagingBytesPerGPU | int64 | quote }}
-            {{- if and .Values.pageBroker.artifactAddressing (eq .Values.storage.type "pvc") }}
-            # Enable only with a broker implementing the PVC artifact backend.
-            - --storage-config
-            - /etc/snapshot/storage.yaml
-            {{- else if eq .Values.storage.type "s3" }}
+            {{- if eq .Values.storage.type "s3" }}
             # Resolved by the operator, not rendered by this chart: the JSON
             # file's storeId requires the Go identity computation the chart
             # cannot reproduce. See operator/cmd/manager/pagebroker_storage_config.go.
             - --storage-config
             - /etc/snapshot-s3/pagebroker-s3-config.json
+            {{- else }}
+            # Only limits, for the S3 stores that requests name.
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+            {{- if .Values.pageBroker.transferEngine.modelStreamer }}
             - --model-streamer-config
             - {{ include "snapshot.modelStreamerConfigPath" . }}
             {{- end }}
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             - --node-cache-root
             - {{ include "snapshot.nodeCacheMountPath" . }}
+            {{- end }}
+            {{- if and (eq .Values.storage.type "s3") .Values.storage.pvc.claimNames }}
+            # The directory of the listed claims, for a store on one of them.
+            - --filesystem-store-root
+            - {{ printf "%s/.claims" .Values.storage.pvc.basePath | quote }}
             {{- end }}
           resources:
             {{- toYaml .Values.pageBroker.resources | nindent 12 }}
@@ -314,6 +312,10 @@ spec:
             - name: checkpoints
               mountPath: {{ .Values.storage.pvc.basePath }}
             {{- end }}
+            {{- range .Values.storage.pvc.claimNames }}
+            - name: {{ include "snapshot.pvcClaimVolumeName" . }}
+              mountPath: {{ include "snapshot.pvcClaimMountPath" (dict "root" $ "claimName" .) | quote }}
+            {{- end }}
             {{- if (.Values.storage.nodeCache | default dict).enabled }}
             - name: node-cache
               mountPath: {{ include "snapshot.nodeCacheMountPath" . }}
@@ -324,15 +326,10 @@ spec:
               mountPath: /etc/snapshot-s3
               readOnly: true
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-            - name: s3-credentials
-              mountPath: {{ include "snapshot.s3CredentialsMountDir" . }}
-              readOnly: true
-            {{- end }}
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3IdentityTokenVolumeMount" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+            {{- if .Values.storage.s3.caBundleConfigMapRef }}
             - name: s3-ca-bundle
               mountPath: {{ include "snapshot.s3CABundleMountDir" . }}
               readOnly: true
@@ -343,7 +340,7 @@ spec:
               subPath: {{ required "storage.s3.caBundleConfigMapKey is required with storage.s3.caBundleConfigMapRef" .Values.storage.s3.caBundleConfigMapKey | quote }}
               readOnly: true
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+            {{- if .Values.pageBroker.transferEngine.modelStreamer }}
             - name: model-streamer-config
               mountPath: {{ include "snapshot.modelStreamerMountDir" . }}
               readOnly: true
@@ -362,6 +359,10 @@ spec:
             items:
               - key: storage.yaml
                 path: storage.yaml
+              {{- if eq .Values.storage.type "pvc" }}
+              - key: pagebroker-s3-limits.json
+                path: pagebroker-s3-limits.json
+              {{- end }}
         - name: pagebroker
           emptyDir:
             medium: Memory
@@ -382,6 +383,11 @@ spec:
           persistentVolumeClaim:
             claimName: {{ .Values.storage.pvc.name }}
         {{- end }}
+        {{- range .Values.storage.pvc.claimNames }}
+        - name: {{ include "snapshot.pvcClaimVolumeName" . }}
+          persistentVolumeClaim:
+            claimName: {{ . | quote }}
+        {{- end }}
         {{- if (.Values.storage.nodeCache | default dict).enabled }}
         # By default a node without the directory gets an empty one, so its
         # agent still starts and its restores read the snapshot store.
@@ -399,18 +405,10 @@ spec:
           configMap:
             name: {{ include "snapshot.pageBrokerS3ConfigName" . | quote }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-        - name: s3-credentials
-          secret:
-            secretName: {{ .Values.storage.s3.credentialsSecretRef }}
-            items:
-              - key: {{ .Values.storage.s3.credentialsSecretKey }}
-                path: {{ .Values.storage.s3.credentialsSecretKey }}
-        {{- end }}
         {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
         {{- include "snapshot.s3IdentityTokenVolume" . | nindent 8 }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
+        {{- if .Values.storage.s3.caBundleConfigMapRef }}
         - name: s3-ca-bundle
           configMap:
             name: {{ .Values.storage.s3.caBundleConfigMapRef }}
@@ -418,7 +416,7 @@ spec:
               - key: {{ .Values.storage.s3.caBundleConfigMapKey }}
                 path: {{ .Values.storage.s3.caBundleConfigMapKey }}
         {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.pageBroker.transferEngine.modelStreamer }}
+        {{- if .Values.pageBroker.transferEngine.modelStreamer }}
         - name: model-streamer-config
           configMap:
             name: {{ include "snapshot.fullname" . }}-config

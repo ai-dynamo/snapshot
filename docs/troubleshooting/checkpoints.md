@@ -149,7 +149,7 @@ Three different shortages, which need different fixes:
 | Reason | What ran out | What to do |
 | --- | --- | --- |
 | `StagingUnavailable` | The node's staging volume was occupied when the checkpoint needed it. An image the size check could not prove too large lands here too, since that check reads a floor rather than the final size. Retried only when the retry limit allows one, which by default it does not | Take the checkpoint again once staging frees. If it keeps happening, stagger the checkpoints sharing that node, or raise the retry limit so the agent waits for them: `spec.checkpointRetryLimit` on the `PodSnapshot` or `SnapshotJob`'s `podSnapshotTemplate`, or `config.checkpoint.defaultRetryLimit` for requests that set none. If it keeps happening against an empty volume, treat it as `ImageTooLarge`: the image does not fit after all |
-| `ImageTooLarge` | The image cannot fit the node's staging volume, however empty it is. The message gives the shortfall in bytes | Raise `pageBroker.staging.sizeLimit`. The chart lowers a cap its writers have no room under, to the smaller of `daemonset.resources.limits.memory` and `pageBroker.resources.limits.memory` less a reserve, so raise both of those with it. See [How the Cap Is Chosen](../operate/configure-storage.md#how-the-cap-is-chosen) |
+| `ImageTooLarge` | The image of a checkpoint that uses staging cannot fit the node's staging volume, however empty it is. The message gives the shortfall in bytes | Raise `pageBroker.staging.sizeLimit`. The chart lowers a cap its writers have no room under, to the smaller of `daemonset.resources.limits.memory` and `pageBroker.resources.limits.memory` less a reserve, so raise both of those with it. See [How the Cap Is Chosen](../operate/configure-storage.md#how-the-cap-is-chosen) |
 | `StoreExhausted` | The destination store is full. No retry on this node frees room there | Free space in the store, or point the checkpoint at one with room |
 
 `ImageTooLarge` is reported two ways: refused before the dump starts, from a
@@ -158,6 +158,42 @@ part-written. Both name the same shortfall.
 
 Whether the workload is still running after any of these: see
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
+
+## A Checkpoint Fails with `StoreUnavailable`
+
+The content is bound to a `SnapshotStore`, and the agent on the source Pod's
+node cannot use that store. The agent stops the attempt before it writes
+anything, and tries again until the retries of the `PodSnapshot` are used or the
+checkpoint deadline passes. The causes and fixes are the ones of a restore: see
+[A Restore Fails with `StoreUnavailable`](restores.md#a-restore-fails-with-storeunavailable).
+When the retries are used, the checkpoint fails with `RetriesExhausted`; see
+[A Checkpoint Fails with `RetriesExhausted`](#a-checkpoint-fails-with-retriesexhausted).
+With the default retry limit of `0`, the checkpoint fails at once with
+`StoreUnavailable`. Take the snapshot again once the store is usable. If an
+earlier attempt of the same checkpoint had suspended the source Pod, this failure
+can end it. Check the Pod events for `SourcePodTerminated`, and recreate the
+source Pod before you take the snapshot again.
+
+## The Data of a Deleted Snapshot Stays in the Store
+
+After you delete a `PodSnapshot`, its `PodSnapshotContent` can leave the data in
+the store. Three Events on the content say why:
+
+| Event | What it means | What to do |
+| --- | --- | --- |
+| `SnapshotsRetained` | The store has `reclaimPolicy: Retain`, or the directory has a `.retained` file. The operator keeps the directory | Nothing, when you want to keep the snapshot. To free the space, check that no content uses `artifacts/<content UID>/` in the store, then remove it by hand |
+| `OtherClusterSnapshotsSkipped` (Warning) | The `.origin` file of the directory names another cluster, so this cluster does not delete it | Check whether the other cluster still exists. If it does not, remove the directory by hand |
+| `StoreInactive` (Warning) | No `SnapshotStore` serves the content, so the cleanup waits and the finalizer stays | Run `kubectl get snapshotstore`, and fix or recreate the store of the content. Use the name that the content records and the same location. Cleanup goes on when that store is `Ready`. Content that records no store name goes on when any `Ready` store has its location |
+
+A content that records no artifact does not wait for a store that no
+`SnapshotStore` serves. A store that exists but cannot be used, for example
+because its claim is not mounted, still blocks the deletion. A sweep removes
+the directory of such a content. Sweeps run every
+`operator.artifactCleanup.scanInterval`, which is 10 minutes by default, and
+each sweep removes a limited number of directories. The removal needs an
+accessible store, a `.origin` file that names this cluster, and no `.retained`
+file, so it can take several sweeps. See
+[Keep Snapshots with Retain](../operate/configure-storage.md#keep-snapshots-with-retain).
 
 ## After a Failed Checkpoint, Is the Workload Still Running?
 

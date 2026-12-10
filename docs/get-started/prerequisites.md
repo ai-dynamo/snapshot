@@ -18,6 +18,7 @@ Every Snapshot installation needs these.
 | Kubernetes | 1.32 or newer | |
 | Linux kernel | 5.13 or newer | |
 | CPU architecture | x86_64 or arm64 | |
+| cgroup | v2 on restore destination nodes | When the agent detects a v1-only destination, it rejects restore before restoring CPU or GPU state. |
 | Container runtime | containerd or CRI-O | The chart defaults to containerd. For CRI-O and OpenShift, see [Installation](installation.md) |
 | NVIDIA GPU Operator | 26.3 or newer | MIG disabled |
 | NVIDIA kernel-mode driver | 580 or newer | A restore on a node with an older driver is refused with the `driver-minimum` check |
@@ -36,6 +37,24 @@ only the baseline.
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 | Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
+
+### Cleanup Markers in a Snapshot Store
+
+The operator writes the files `.origin` and `.retained` in the directory of a
+snapshot. PageBroker also writes `.origin`, before the first file of a
+checkpoint. Each creates a file only when the file is absent. The store must
+support this:
+
+- **S3:** The service must support a conditional write, `If-None-Match: *` on
+  `PutObject`. When the service answers `NotImplemented`, a deleted
+  `PodSnapshotContent` keeps its finalizer. The content shows the Warning event
+  `ArtifactCleanupBlocked`.
+- **PVC:** The file system must support hard links, or the Linux call
+  `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
+  shows the same event.
+
+On an S3 service without this support, a checkpoint in which PageBroker writes
+`.origin` fails.
 
 ### GPU CustomStorage
 

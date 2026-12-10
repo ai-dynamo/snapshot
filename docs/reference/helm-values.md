@@ -35,11 +35,13 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 |-------------------------------------------|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `pageBroker.restoreMode`                  | `direct`                  | PageBroker restore source: `staged` copies CPU images into staging, `direct` reads the original artifact. A copy in the node cache is always read in place.                                               |
 | `storage.type`                            | `pvc`                     | Snapshot store backend: `pvc` or `s3`.                                                                                                                                                                  |
+| `storage.defaultStoreName`                | `default`                 | Name of the `SnapshotStore` that a request without a store name uses; the operator creates it from the `storage.*` values when the cluster has no store. See [Default Store](../operate/configure-storage.md#default-store). |
 | `storage.pvc.create`                      | `true`                    | Create the PVC; set `false` to use an existing one.                                                                                                                                                       |
 | `storage.pvc.name`                        | `snapshot-pvc`            | Shared PVC name.                                                                                                                                                                                          |
 | `storage.pvc.size`                        | `1Ti`                     | Requested size.                                                                                                                                                                                           |
 | `storage.pvc.storageClass`                | `""`                      | Storage class; empty uses the cluster default. Must support `ReadWriteMany`.                                                                                                                              |
 | `storage.pvc.basePath`                    | `/checkpoints`            | Fixed agent mount path; cannot be changed.                                                                                                                                                                |
+| `storage.pvc.claimNames`                  | `[]`                      | Claims that PVC `SnapshotStore` objects may name, besides `storage.pvc.name`. See [Add Claims for PVC Stores](../operate/configure-storage.md#add-claims-for-pvc-stores). |
 | `storage.nodeCache.enabled`               | `false`                   | Restore from a checkpoint copy on the node's local disk when one is there. See [Node Cache](../operate/configure-storage.md#node-cache).                                                                  |
 | `storage.nodeCache.path`                  | `/var/lib/snapshot/cache` | Absolute, normalized path of the directory on the node, and not `/`. The same path is used on every node that runs the agent.                                                                  |
 | `storage.nodeCache.createIfMissing`       | `true`                    | Create the directory, empty, on a node that does not have it. With `false`, the agent Pod does not start on such a node.                                                                                  |
@@ -56,12 +58,12 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
 | `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
 | `storage.s3.caBundleConfigMapKey`         | `ca.crt`                  | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
-| `pageBroker.artifactAddressing`           | `false`                   | Pass store configuration to a compatible PageBroker artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                             |
+| `pageBroker.artifactAddressing`           | `false`                   | Confirm that the PageBroker image implements the PVC artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                            |
 | `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
 | `pageBroker.s3.limits`                    | `{}`                      | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
 | `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
-| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch and shared admission budget in bytes; an oversized file runs alone. Does not cap total staging memory. |
-| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Retained batches per S3 restore, including preparation in progress; 1–20. Does not increase native download admission limits. |
+| `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch size in bytes, and the bytes one S3 connection downloads at once; an oversized file runs alone. Does not cap total staging memory. |
+| `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Batches that PageBroker holds at once for all S3 restores together, prepared or being downloaded; 1–20. Does not increase native download admission limits. |
 
 ## S3 Transfer Limits
 
@@ -69,6 +71,15 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 rejects a key PageBroker does not know, an `activeTransactions` at or above
 `pageBroker.maxConcurrentRequests`, and an `addressing` other than `path` or
 `virtual`; PageBroker enforces the remaining bounds at startup.
+
+The limits and `pageBroker.transferEngine.modelStreamer` apply with every
+`storage.type`. With `storage.type: pvc` they apply to the S3 stores that
+requests name. In that installation:
+
+- PageBroker lowers `activeTransactions` to
+  `pageBroker.maxConcurrentRequests - 1` when it is higher, and the chart does
+  not reject it.
+- `transactionSeconds` limits only the wait for one native restore submission.
 
 | Key | Default | Bounds |
 |-----|---------|--------|

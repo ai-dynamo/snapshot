@@ -81,7 +81,7 @@ class Transaction {
   // Admission and initial byte reservation share one resource lock when limits are enabled.
   void PrepareTransfer(std::shared_ptr<TransactionResources> resources, uintmax_t initial_bytes,
       const PublishedArtifact* artifact = nullptr,
-      std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime);
+      std::chrono::steady_clock::duration lifetime = kDefaultTransactionLifetime, std::string origin = {});
   // Records exclusive ownership after the capture directory has been created.
   void OwnDirectory(const Path& directory);
 

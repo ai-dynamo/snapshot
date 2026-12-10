@@ -51,7 +51,7 @@ operator:
   artifactCleanup:
     # Frequency of pending finalizer recovery and authoritative orphan artifact scans.
     scanInterval: 10m
-    # Maximum orphan roots removed serially in one scan.
+    # Maximum orphan roots removed serially per store in one scan. A directory that the scan keeps does not count.
     batchSize: 10
     # Total metadata-list attempts before a scan fails closed.
     listAttempts: 3
@@ -102,6 +102,11 @@ storage:
   # pvc and s3 are implemented today.
   type: pvc
 
+  # The SnapshotStore used by requests that name none. The operator creates it
+  # from the values below when the cluster has no store. See "Default Store"
+  # in docs/operate/configure-storage.md.
+  defaultStoreName: default
+
   # PVC configuration (when type=pvc)
   pvc:
     # Create a new PVC (set to false if using existing PVC)
@@ -116,6 +121,10 @@ storage:
     # Fixed container-local PVC mount path, not a store identity input. Artifacts
     # use the claim root (/); the privileged helper enforces this local mount.
     basePath: /checkpoints
+    # Claims that PVC SnapshotStore objects may name, besides `name`. Each
+    # must be bound and support ReadWriteMany. See "Add Claims for PVC Stores"
+    # in docs/operate/configure-storage.md.
+    claimNames: []
 
   # S3-compatible object storage (when type=s3). Endpoint, region, bucket and
   # prefix are identity inputs: see api/storage.S3.StoreID.
@@ -213,13 +222,14 @@ pageBroker:
   # uploadBufferBytes, uploadActiveFiles, requestSeconds, uploadRequestRetries,
   # uploadConnectSeconds. stagingBytes defaults to the
   # staging volume cap (staging.sizeLimit), so PageBroker refuses a restore the
-  # volume cannot hold instead of filling it. Used with storage.type=s3 only.
+  # volume cannot hold instead of filling it. With storage.type=pvc the limits
+  # apply to the S3 stores that requests name.
   s3:
     limits: {}
   transferEngine:
     # S3 restore batching and reader tuning, written as given to the JSON
     # file PageBroker reads with --model-streamer-config. Empty passes no file.
-    # Used with storage.type=s3 only.
+    # Applies with every storage.type.
     # restoreBatchBytes defaults to 10000000000 (10 GB); an oversized file
     # runs alone. This is not a limit on total checkpoint staging memory.
     modelStreamer: {}

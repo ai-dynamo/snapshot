@@ -464,6 +464,7 @@ func TestCheckpointBoundSendsArtifactTarget(t *testing.T) {
 	target := &pagebroker.ArtifactTarget{
 		StoreId:  storeID,
 		Artifact: &pagebroker.ArtifactIdentity{ArtifactUid: "content-uid", ContainerName: "main"},
+		Origin:   []byte(`{"version":1}`),
 	}
 	listener := listenPageBroker(t)
 	server := make(chan error, 1)
@@ -513,7 +514,7 @@ func TestCheckpointBoundSendsArtifactTarget(t *testing.T) {
 	defer cancel()
 	// Inspection precedes preparation; stop at the broker before CUDA or CRIU executes.
 	_, err := checkpoint(ctx, nil, logr.Discard(), CheckpointRequest{
-		ContentUID: "content-uid", ContainerName: "main", StoreID: storeID,
+		ContentUID: "content-uid", ContainerName: "main", StoreID: storeID, Origin: []byte(`{"version":1}`),
 	}, cfg, func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 		return &types.CheckpointContainerSnapshot{}, 0, nil
 	})

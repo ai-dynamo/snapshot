@@ -18,12 +18,13 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/controller"
-	"github.com/ai-dynamo/snapshot/operator/internal/maintenance"
-	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
+	storemetrics "github.com/ai-dynamo/snapshot/operator/internal/metrics"
+	"github.com/ai-dynamo/snapshot/operator/internal/storageprobe"
 )
 
 // version is overridable at build time via -ldflags "-X main.version=<tag>".
@@ -33,8 +34,9 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
 	storageConfigPath := flag.String("snapshot-storage-config", "", "Path to resolved storage configuration shared with PageBroker")
+	s3AccessSettingsPath := flag.String("snapshot-s3-access-settings", "",
+		"Path to the access settings of the configured S3 store (credentials Secret, addressing, HTTP permission, CA bundle ConfigMap)")
 	artifactCleanupConfig := bindArtifactCleanupFlags(flag.CommandLine)
-	artifactCleanupS3CredentialsPath, artifactCleanupS3CABundlePath := bindArtifactCleanupS3Flags(flag.CommandLine)
 	cuInterposeConfig := bindCuInterposeFlags(flag.CommandLine)
 	coordinatorTLS := bindCoordinatorTLSFlags(flag.CommandLine)
 	testFailureAnnotation, err := bindTestHookFlags(flag.CommandLine)
@@ -45,6 +47,12 @@ func main() {
 	bindNewContents := flag.Bool("bind-new-contents", false,
 		"Bind new content to the configured store after all agents support artifact addressing")
 	podGroups := bindPodGroupFlags(flag.CommandLine)
+	defaultSnapshotStore := flag.String("default-snapshot-store", "default",
+		"Name of the SnapshotStore that is reconciled while new contents are not bound to a store")
+	agentStoreAccessRole := flag.String("agent-store-access-role", "",
+		"Role in the Snapshot namespace that lets the agent read the Secrets and ConfigMaps that stores name. The operator keeps its rules. Empty leaves the Role alone.")
+	pvcClaimNames := flag.String("pvc-claim-names", "",
+		"Comma-separated claims mounted below the storage base path, each in a directory of its name")
 	pageBrokerS3ConfigNamespace := flag.String("pagebroker-s3-config-namespace", "",
 		"Namespace of the ConfigMap PageBroker reads its S3 configuration from; defaults to POD_NAMESPACE")
 	pageBrokerS3ConfigName := flag.String("pagebroker-s3-config-name", DefaultPageBrokerS3ConfigName,
@@ -60,31 +68,33 @@ func main() {
 		ctrl.Log.Error(err, "invalid pod group configuration")
 		os.Exit(1)
 	}
-	storageCfg, storeID := mustStorageConfig(*storageConfigPath)
-	captureStoreID, err := newContentStoreID(storeID, *bindNewContents)
-	if err != nil {
+	storageCfg, storeID := mustStorageConfig(*storageConfigPath, *s3AccessSettingsPath)
+	if err := validateContentBinding(storeID, *bindNewContents); err != nil {
+		ctrl.Log.Error(err, "invalid content binding configuration")
+		os.Exit(1)
+	}
+	if err := validateSnapshotNamespace(os.Getenv("POD_NAMESPACE"), *bindNewContents); err != nil {
 		ctrl.Log.Error(err, "invalid content binding configuration")
 		os.Exit(1)
 	}
 	if *pageBrokerS3ConfigNamespace == "" {
 		*pageBrokerS3ConfigNamespace = os.Getenv("POD_NAMESPACE")
 	}
-	var pageBrokerS3 pageBrokerS3Settings
+	if err := validatePodNamespace(storageCfg.S3 != nil, os.Getenv("POD_NAMESPACE")); err != nil {
+		ctrl.Log.Error(err, "invalid operator environment")
+		os.Exit(1)
+	}
+	// PageBroker applies its S3 settings to every S3 store, whatever the
+	// storage type of the default store.
+	pageBrokerS3 := mustPageBrokerS3Settings(*pageBrokerS3SettingsPath)
+	startupCABundle := startupCABundleReader(pageBrokerS3.CAFile)
+	mustReadStartupCABundle(startupCABundle, pageBrokerS3.CAFile)
 	if storageCfg.S3 != nil {
-		pageBrokerS3 = mustPageBrokerS3Settings(*pageBrokerS3SettingsPath)
 		if *pageBrokerS3ConfigNamespace == "" {
 			ctrl.Log.Error(fmt.Errorf("missing namespace"),
 				"pagebroker-s3-config-namespace is required with an S3 storage configuration "+
 					"when POD_NAMESPACE is not set")
 			os.Exit(1)
-		}
-		artifactCleanupConfig.S3 = &operatortypes.S3Config{
-			Bucket:          storageCfg.S3.Bucket,
-			Prefix:          storageCfg.S3.Prefix,
-			Region:          storageCfg.S3.Region,
-			Endpoint:        storageCfg.S3.Endpoint,
-			CredentialsPath: *artifactCleanupS3CredentialsPath,
-			CABundlePath:    *artifactCleanupS3CABundlePath,
 		}
 	}
 	artifactCleanupConfig.StoreID = storeID
@@ -108,19 +118,14 @@ func main() {
 	if storeID != "" {
 		ctrl.Log.Info("configured storage store", "storeID", storeID)
 	}
-	if artifactCleanupConfig.S3 != nil {
-		ctrl.Log.Info("configured S3 cleanup credentials", "source", artifactCleanupConfig.S3.CredentialSource())
+
+	scheme, err := newScheme()
+	if err != nil {
+		ctrl.Log.Error(err, "unable to register the API types")
+		os.Exit(1)
 	}
 
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		ctrl.Log.Error(err, "unable to register client-go scheme")
-		os.Exit(1)
-	}
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		ctrl.Log.Error(err, "unable to register API types")
-		os.Exit(1)
-	}
+	snapshotNamespace := os.Getenv("POD_NAMESPACE")
 
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:                        scheme,
@@ -128,7 +133,7 @@ func main() {
 		LeaderElection:                true,
 		LeaderElectionID:              "snapshot-operator.nvidia.com",
 		LeaderElectionReleaseOnCancel: true,
-		Cache:                         operatorCacheOptions(),
+		Cache:                         managerCacheOptions(snapshotNamespace),
 	})
 	if err != nil {
 		ctrl.Log.Error(err, "unable to start manager")
@@ -173,24 +178,38 @@ func main() {
 		NonCacheReadClient:    mgr.GetAPIReader(),
 		Recorder:              mgr.GetEventRecorderFor("podsnapshot-controller"),
 		TestFailureAnnotation: *testFailureAnnotation,
-		StoreID:               captureStoreID,
+		BindNewContents:       *bindNewContents,
+		DefaultStoreName:      *defaultSnapshotStore,
 	}
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
 		os.Exit(1)
 	}
 
-	maintenanceQueue, err := maintenance.NewQueue(
-		context.Background(),
-		mgr.GetClient(),
-		mgr.GetAPIReader(),
-		mgr.GetEventRecorderFor("podsnapshotcontent-artifact-cleanup"),
-		*artifactCleanupConfig,
-	)
+	mustAddDefaultSnapshotStoreCreator(mgr, *defaultSnapshotStore, storageCfg)
+	clusterID := mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
+		Prober:           storageprobe.Default{},
+		Namespace:        snapshotNamespace,
+		DefaultStoreName: *defaultSnapshotStore,
+		BindingEnabled:   *bindNewContents,
+		MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath, mustClaimNames(*pvcClaimNames)),
+		StartupCABundle:  startupCABundle,
+		AgentAccess: &controller.AgentStoreAccess{
+			Client:    mgr.GetClient(),
+			Reader:    mgr.GetAPIReader(),
+			Namespace: snapshotNamespace,
+			RoleName:  *agentStoreAccessRole,
+		},
+	})
+
+	artifactCleanupConfig.ClusterID = clusterID
+	maintenanceQueue, err := newMaintenanceQueue(mgr, artifactCleanupConfig, snapshotNamespace,
+		mountedClaims(storageCfg, artifactCleanupConfig.BasePath, mustClaimNames(*pvcClaimNames)))
 	if err != nil {
 		ctrl.Log.Error(err, "unable to construct maintenance workqueue")
 		os.Exit(1)
 	}
+	ctrlmetrics.Registry.MustRegister(&storemetrics.StoreCollector{Reader: mgr.GetClient()})
 	if err := mgr.Add(maintenanceQueue); err != nil {
 		ctrl.Log.Error(err, "unable to set up maintenance workqueue")
 		os.Exit(1)
@@ -207,6 +226,8 @@ func main() {
 		Recorder:                mgr.GetEventRecorderFor("snapshotjob-controller"),
 		CuInterposeContainer:    *cuInterposeConfig,
 		SourcePodSeccompProfile: *sourcePodSeccompProfile,
+		BindNewContents:         *bindNewContents,
+		DefaultStoreName:        *defaultSnapshotStore,
 	}
 	if err := snapshotJobReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up SnapshotJob controller")
@@ -234,6 +255,18 @@ func operatorCacheOptions() cache.Options {
 }
 
 // setupPodGroupControllers registers shared indexes before the pod group controllers.
+// newScheme returns the scheme with the client-go types and the Snapshot API types.
+func newScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("register client-go scheme: %w", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("register API types: %w", err)
+	}
+	return scheme, nil
+}
+
 func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agentSelector labels.Selector) error {
 	if !podGroups.enabled {
 		return nil

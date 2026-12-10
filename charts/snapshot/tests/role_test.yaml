@@ -17,6 +17,31 @@ tests:
             resources: ["pods/status"]
             verbs: ["patch"]
 
+  - it: lets the agent read the snapshot stores
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["snapshotstores"]
+            verbs: ["get", "list", "watch"]
+
+  - it: lets the agent read only the kube-system namespace for the cluster ID
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["namespaces"]
+            resourceNames: ["kube-system"]
+            verbs: ["get"]
+
   - it: lets the agent maintain source cleanup on member work orders
     documentSelector:
       path: metadata.name

@@ -24,6 +24,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
@@ -34,6 +35,11 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+)
+
+const (
+	unboundContentMinRequeue = 250 * time.Millisecond
+	unboundContentMaxRequeue = 30 * time.Second
 )
 
 // CheckpointParams carries everything the node driver needs to dump one container.
@@ -66,6 +72,12 @@ type CheckpointParams struct {
 	// RecordStarted records that the capture started. The dump calls it right
 	// before its first step that changes the workload.
 	RecordStarted func(context.Context) error
+	// Storage is the resolved store of a bound capture. Nil leaves the store
+	// to PageBroker.
+	Storage *pagebroker.StorageBackend
+	// Origin is the `.origin` record of the artifact directory. Empty sends no
+	// record.
+	Origin []byte
 
 	// Group is the member's part in a pod group attempt. It is nil for standalone.
 	Group *group.Member
@@ -228,6 +240,17 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		}
 		return nil
 	}
+	// The operator may delete content that its PodSnapshot is not bound to,
+	// so the source is not stopped for such content.
+	bound, err := w.snapshotBoundFn(ctx, content)
+	if err != nil {
+		return err
+	}
+	if !bound {
+		logger.V(1).Info("Waiting for the PodSnapshot to be bound to this content")
+		w.requeueCaptureFn(name, unboundContentRequeueDelay(now.Sub(content.CreationTimestamp.Time)))
+		return nil
+	}
 	w.checkpointGates.Delete(name)
 	logger.Info("Source container is ready for checkpoint", "pod", pod.Name, "container", containerName)
 
@@ -235,12 +258,28 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if err != nil {
 		return w.captureStatus.setSnapshotContentFailed(ctx, content, "ContainerNotResolved", err)
 	}
-	// Refused before the suspend, so the workload is never disturbed for a
-	// capture the node cannot stage.
-	if err := w.staging.checkStagingCapacity(ctx, container.pid); err != nil {
-		return w.captureStatus.setSnapshotContentFailed(ctx, content, reasonImageTooLarge, err)
-	}
 	return w.runCheckpoint(ctx, content, pod, containerName, container.id, container.pid, cuInterposeRequested, contentUID, artifactPath)
+}
+
+// snapshotBoundToContent reports whether the PodSnapshot of the content names
+// the content as its bound content.
+func (w *NodeController) snapshotBoundToContent(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (bool, error) {
+	ref := content.Spec.PodSnapshotRef
+	key := client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}
+	snapshot := &snapshotv1alpha1.PodSnapshot{}
+	if err := w.client.Get(ctx, key, snapshot); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("get PodSnapshot %s: %w", key.String(), err)
+	}
+	return snapshot.UID == ref.UID && ptr.Deref(snapshot.Status.BoundPodSnapshotContentName, "") == content.Name, nil
+}
+
+// unboundContentRequeueDelay is the wait before the next look at content that
+// is not bound. It grows with the age of the content.
+func unboundContentRequeueDelay(age time.Duration) time.Duration {
+	return min(max(age/2, unboundContentMinRequeue), unboundContentMaxRequeue)
 }
 
 // readCapturePod fetches the source named by an immutable work order.
@@ -360,6 +399,14 @@ const attemptRetryDelayCeiling = 60 * time.Second
 // Overridden in tests so a retry does not wait out a real backoff.
 var attemptRetryInitialDelay = 5 * time.Second
 
+// waitForRetry returns when the delay ends or the context is done. Tests replace it.
+var waitForRetry = func(ctx context.Context, delay time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(delay):
+	}
+}
+
 // runCheckpoint executes the dump, then writes the terminal status. It runs inline on the queue
 // item rather than a goroutine of its own, which is what keeps the key claimed for the whole dump.
 // The dump terminates the target, so there is no release step.
@@ -438,10 +485,7 @@ func (w *NodeController) runCheckpoint(
 				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
 
-		select {
-		case <-captureCtx.Done():
-		case <-time.After(attemptRetryDelay(spent + 1)):
-		}
+		waitForRetry(captureCtx, attemptRetryDelay(spent+1))
 		// Count the retry only after the wait. If the deadline passes first, the
 		// attempt never runs. Checked after the select, not inside it: when both
 		// cases are ready, select picks at random. Time ran out, so that is the
@@ -451,6 +495,13 @@ func (w *NodeController) runCheckpoint(
 			return w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointTimeout,
 				fmt.Errorf("deadline passed before retry %d of %d could start; last attempt: %w",
 					spent+1, budget, err))
+		}
+		// The work order can end during the wait, and an attempt for it would dump and
+		// stop a source that nobody asks to checkpoint any more.
+		if !w.workOrderStillCapturable(ctx, content) {
+			w.endSource(ctx, logger, pod, containerPID, sourceLive)
+			return w.failCheckpoint(ctx, logger, content, pod,
+				terminalReason(attempt.failure, spent, budget), recordedCause(err, spent, budget))
 		}
 		spent++
 		reportAttemptFailed(ctx, w.clientset, logger, pod, attempt.failure.reason, spent, budget, err)
@@ -622,7 +673,16 @@ func (w *NodeController) attemptCheckpoint(
 	onDumpRepeat func(repeat int, err error),
 ) (*pagebroker.PublishedArtifact, error) {
 	storeID := ""
+	var storage *pagebroker.StorageBackend
+	var origin []byte
 	if content.Spec.Storage != nil {
+		var err error
+		if storage, err = w.storage.resolveStorage(ctx, content.Spec.Storage); err != nil {
+			return nil, err
+		}
+		if origin, err = w.storage.originRecord(ctx, content); err != nil {
+			return nil, err
+		}
 		storeID = content.Spec.Storage.StoreID
 	}
 	params := CheckpointParams{
@@ -635,6 +695,8 @@ func (w *NodeController) attemptCheckpoint(
 		StartedAt:            time.Now(),
 		CuInterposeRequested: cuInterposeRequested,
 		StoreID:              storeID,
+		Storage:              storage,
+		Origin:               origin,
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,

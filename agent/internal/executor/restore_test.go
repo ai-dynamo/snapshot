@@ -384,6 +384,43 @@ func TestInspectRestoreUsesContainerIDWhenProvided(t *testing.T) {
 	}
 }
 
+func TestInspectRestoreRejectsCgroupV1(t *testing.T) {
+	original := resolveCgroupRootFromHostPID
+	t.Cleanup(func() { resolveCgroupRootFromHostPID = original })
+	resolveCgroupRootFromHostPID = func(pid int) (string, error) {
+		if pid != 123 {
+			t.Fatalf("resolved cgroup for PID %d, want destination PID 123", pid)
+		}
+		return "", fmt.Errorf("destination membership: %w", snapshotruntime.ErrCgroupV1Unsupported)
+	}
+	for _, skipCompatCheck := range []bool{false, true} {
+		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+			types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+		snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+			ContainerID: "placeholder-id", SkipCompatCheck: skipCompatCheck,
+		}, manifest)
+		if snap != nil || !errors.Is(err, snapshotruntime.ErrCgroupV1Unsupported) {
+			t.Fatalf("inspectRestore(skipCompatCheck=%t) = %v, %v; want unsupported cgroup v1", skipCompatCheck, snap, err)
+		}
+	}
+}
+
+func TestInspectRestorePreservesCgroupV2Root(t *testing.T) {
+	original := resolveCgroupRootFromHostPID
+	t.Cleanup(func() { resolveCgroupRootFromHostPID = original })
+	resolveCgroupRootFromHostPID = func(int) (string, error) {
+		return "/kubepods/restore/main", nil
+	}
+	manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+		types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+	snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+		ContainerID: "placeholder-id",
+	}, manifest)
+	if err != nil || snap == nil || snap.CgroupRoot != "/kubepods/restore/main" {
+		t.Fatalf("inspectRestore = %v, %v; want destination cgroup v2 root", snap, err)
+	}
+}
+
 func TestInspectRestoreComparesRuntimeImageID(t *testing.T) {
 	const (
 		captured = "sha256:1111111111111111111111111111111111111111111111111111111111111111"

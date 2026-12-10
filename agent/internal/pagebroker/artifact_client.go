@@ -68,27 +68,90 @@ func (c Client) StagedArtifactRestore(ctx context.Context, transactionID string,
 	return imageDirectory(response.GetStagedRestoreDirectory().GetImageDirectory())
 }
 
+// DirectArtifactRestore opens a publication in a filesystem store for direct
+// reads; nothing is staged. Commit or Abort releases it; neither deletes the artifact.
+func (c Client) DirectArtifactRestore(ctx context.Context, transactionID string, artifact *PublishedArtifact) error {
+	if err := validateDirectArtifact(artifact); err != nil {
+		return err
+	}
+	response, err := c.request(ctx, transactionID, directArtifactRestore(artifact))
+	if err != nil {
+		return err
+	}
+	return directRestoreReady(response)
+}
+
+// PrepareGPUDirectArtifactRestore is DirectArtifactRestore with the broker pidfd
+// and CustomStorage execution a GPU restore needs.
+func (c Client) PrepareGPUDirectArtifactRestore(ctx context.Context, transactionID string, artifact *PublishedArtifact, gpuContext *GpuContext) (*CustomStorageExecution, error) {
+	if err := validateDirectArtifact(artifact); err != nil {
+		return nil, err
+	}
+	response, execution, err := c.prepareGPUExecution(ctx, transactionID, gpuContext, directArtifactRestore(artifact))
+	if err != nil {
+		return nil, err
+	}
+	if err := directRestoreReady(response); err != nil {
+		execution.Close()
+		return nil, err
+	}
+	return execution, nil
+}
+
+func directArtifactRestore(artifact *PublishedArtifact) isRequest_Command {
+	return &Request_DirectRestore{DirectRestore: &DirectRestoreRequest{
+		Selector: &DirectRestoreRequest_Artifact{Artifact: artifact},
+	}}
+}
+
+func validateDirectArtifact(artifact *PublishedArtifact) error {
+	if err := validatePublishedArtifact(artifact); err != nil {
+		return err
+	}
+	if artifact.GetStorage().GetFilesystem().GetDirectory() == "" {
+		return fmt.Errorf("PageBroker direct restore requires a publication in a filesystem store")
+	}
+	return nil
+}
+
 // PrepareGPUArtifactCheckpoint is PrepareArtifactCheckpoint with the broker pidfd
-// and CustomStorage execution a GPU capture needs.
+// and CustomStorage execution a GPU capture needs. In a filesystem store the
+// capture is direct, so the image never occupies memory-backed staging.
 func (c Client) PrepareGPUArtifactCheckpoint(ctx context.Context, transactionID string, target *ArtifactTarget, engine *IOEngine, gpuContext *GpuContext) (string, *CustomStorageExecution, error) {
 	if err := validateArtifactTarget(target); err != nil {
 		return "", nil, err
 	}
-	response, execution, err := c.prepareGPUExecution(ctx, transactionID, gpuContext, &Request_PrepareStagedCheckpoint{
-		PrepareStagedCheckpoint: &PrepareStagedCheckpointRequest{
-			Selector: &PrepareStagedCheckpointRequest_Target{Target: target},
-			IoEngine: engine,
-		},
-	})
+	command, imageDirectoryOf := gpuArtifactCheckpoint(target, engine)
+	response, execution, err := c.prepareGPUExecution(ctx, transactionID, gpuContext, command)
 	if err != nil {
 		return "", nil, err
 	}
-	directory, err := imageDirectory(response.GetStagedCheckpointDirectory().GetImageDirectory())
+	directory, err := imageDirectory(imageDirectoryOf(response))
 	if err != nil {
 		execution.Close()
 		return "", nil, err
 	}
 	return directory, execution, nil
+}
+
+// gpuArtifactCheckpoint returns the request of a bound GPU capture and the
+// reader of the image directory in its response. A filesystem store has a
+// directory beside the publication to capture into; an object store stages.
+func gpuArtifactCheckpoint(target *ArtifactTarget, engine *IOEngine) (isRequest_Command, func(*Response) string) {
+	if IsFilesystemStore(target.GetStorage()) {
+		return &Request_PrepareDirectCheckpoint{PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
+			Selector: &PrepareDirectCheckpointRequest_Target{Target: target},
+			IoEngine: engine,
+		}}, func(response *Response) string {
+			return response.GetDirectCheckpointDirectory().GetImageDirectory()
+		}
+	}
+	return &Request_PrepareStagedCheckpoint{PrepareStagedCheckpoint: &PrepareStagedCheckpointRequest{
+		Selector: &PrepareStagedCheckpointRequest_Target{Target: target},
+		IoEngine: engine,
+	}}, func(response *Response) string {
+		return response.GetStagedCheckpointDirectory().GetImageDirectory()
+	}
 }
 
 // PrepareGPUStagedArtifactRestore is StagedArtifactRestore with the broker pidfd
@@ -125,10 +188,19 @@ func (c Client) GetArtifactMetadata(ctx context.Context, transactionID string, a
 	if err != nil {
 		return "", err
 	}
-	if !proto.Equal(result.GetArtifact(), artifact) {
+	if !samePublication(result.GetArtifact(), artifact) {
 		return "", fmt.Errorf("PageBroker metadata names another publication")
 	}
 	return result.GetManifestDirectory(), nil
+}
+
+// samePublication reports whether got names the publication of want. A reply
+// never carries an S3 store, so there the store ID and the handle decide.
+func samePublication(got, want *PublishedArtifact) bool {
+	if want.GetStorage().GetS3() == nil {
+		return proto.Equal(got, want)
+	}
+	return got.GetStoreId() == want.GetStoreId() && got.GetArtifactHandle() == want.GetArtifactHandle()
 }
 
 // LookupArtifactMetadata resolves the publication for a target whose descriptor
@@ -179,4 +251,10 @@ func validatePublishedArtifact(artifact *PublishedArtifact) error {
 		return fmt.Errorf("PageBroker publication requires store ID and artifact handle")
 	}
 	return nil
+}
+
+// IsFilesystemStore reports whether a store is a directory, which a GPU
+// capture can write to directly. An object store is not.
+func IsFilesystemStore(storage *StorageBackend) bool {
+	return storage.GetFilesystem().GetDirectory() != ""
 }

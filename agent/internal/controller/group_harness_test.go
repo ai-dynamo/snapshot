@@ -45,6 +45,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/snapshotstore"
 	agenttypes "github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
@@ -199,7 +200,9 @@ func newGroupHarness(t *testing.T, opts ...groupHarnessOption) *groupHarness {
 // same API writes. The watch converts typed records to the wire representation.
 func watchSnapshotStore(tracker clientgotesting.ObjectTracker, delivery *watchGate) *dynamicfake.FakeDynamicClient {
 	kinds := map[schema.GroupVersionResource]string{
-		podSnapshotContentGVR: "PodSnapshotContentList", podGroupRestoreGVR: "PodGroupRestoreList",
+		podSnapshotContentGVR: "PodSnapshotContentList",
+		podGroupRestoreGVR:    "PodGroupRestoreList",
+		snapshotstore.GVR:     "SnapshotStoreList",
 	}
 	dynamic := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), kinds)
 	dynamic.PrependReactor("list", "*", func(action clientgotesting.Action) (bool, runtime.Object, error) {
@@ -480,6 +483,9 @@ func (h *groupHarness) buildController() (*NodeController, <-chan struct{}) {
 	w := newDefaultController(h.config, h.pods, h.snapshots, h.dynamic, h.runtime, noopInjector{}, log)
 	w.podVolumes = h.markers
 	hooks := h.hooks
+	// These scenarios supply work orders and publications directly.
+	w.snapshotBoundFn = snapshotAlwaysBound
+	w.storage = storeAccess{}
 	w.manifests.fetch = nil
 	if hooks.hookHTTP != nil {
 		w.hookHTTP = hooks.hookHTTP

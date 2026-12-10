@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -18,8 +19,9 @@ import (
 
 // restoreArtifacts selects a checkpoint in the node cache or snapshot store.
 type restoreArtifacts struct {
-	config *types.AgentConfig
-	log    logr.Logger
+	storage *storeAccess
+	config  *types.AgentConfig
+	log     logr.Logger
 	// nodeCacheBasePath is where node cache copies are read. Empty when off.
 	nodeCacheBasePath string
 }
@@ -27,6 +29,7 @@ type restoreArtifacts struct {
 // resolveRestoreArtifact returns the checkpoint a restore reads: a usable copy
 // in the node cache, otherwise the one in the snapshot store.
 func (w restoreArtifacts) resolveRestoreArtifact(
+	ctx context.Context,
 	podKey string,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
@@ -35,7 +38,7 @@ func (w restoreArtifacts) resolveRestoreArtifact(
 	if cached != nil {
 		return cached, nil
 	}
-	artifact, err := w.resolveStoreArtifact(podKey, target, content)
+	artifact, err := w.resolveStoreArtifact(ctx, podKey, target, content)
 	if err != nil {
 		return nil, err
 	}
@@ -86,12 +89,13 @@ func (w restoreArtifacts) resolveNodeCacheArtifact(podKey string, target *restor
 // resolveStoreArtifact resolves the checkpoint in the snapshot store: legacy
 // content by its directory, bound content by its published container.
 func (w restoreArtifacts) resolveStoreArtifact(
+	ctx context.Context,
 	podKey string,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
 	if content.Spec.Storage != nil {
-		return w.resolveBoundRestoreArtifact(target, content)
+		return w.resolveBoundRestoreArtifact(ctx, target, content)
 	}
 	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, target.ContentUID, target.SourceContainerName)
 	if err != nil {
@@ -102,7 +106,7 @@ func (w restoreArtifacts) resolveStoreArtifact(
 		var pathErr *os.PathError
 		if errors.As(err, &pathErr) {
 			w.log.Error(err, "Unable to inspect restore artifact", "pod", podKey, "artifact_path", path)
-			return nil, newRestorePendingError("ArtifactPending", fmt.Sprintf("Unable to inspect artifact %s; retrying", path))
+			return nil, newRestorePendingError(artifactPendingReason, fmt.Sprintf("Unable to inspect artifact %s; retrying", path))
 		}
 		return nil, err
 	}
@@ -119,9 +123,14 @@ func (w restoreArtifacts) resolveStoreArtifact(
 }
 
 func (w restoreArtifacts) resolveBoundRestoreArtifact(
+	ctx context.Context,
 	target *restoreTarget,
 	content *snapshotv1alpha1.PodSnapshotContent,
 ) (*restoreArtifact, error) {
+	storage, err := w.storage.resolveStorage(ctx, content.Spec.Storage)
+	if err != nil {
+		return nil, err
+	}
 	if content.Status.Storage != nil {
 		for _, published := range content.Status.Storage.Artifacts {
 			if published.ContainerName != target.SourceContainerName {
@@ -134,11 +143,12 @@ func (w restoreArtifacts) resolveBoundRestoreArtifact(
 				PublishedArtifact: &pagebroker.PublishedArtifact{
 					StoreId:        content.Spec.Storage.StoreID,
 					ArtifactHandle: published.ArtifactHandle,
+					Storage:        storage,
 				},
 			}, nil
 		}
 	}
-	return nil, newRestorePendingError("ArtifactPending",
+	return nil, newRestorePendingError(artifactPendingReason,
 		fmt.Sprintf("Waiting for a published artifact for container %s", target.SourceContainerName))
 }
 

@@ -620,7 +620,7 @@ func (w *groupRestorer) preflightGroupRestore(ctx context.Context, pod *corev1.P
 		return nil, err
 	}
 	mappings := []podcontract.ContainerMapping{m.mapping}
-	artifact, err := w.artifacts.resolveRestoreArtifact(client.ObjectKeyFromObject(pod).String(), target, content)
+	artifact, err := w.artifacts.resolveRestoreArtifact(ctx, client.ObjectKeyFromObject(pod).String(), target, content)
 	if err != nil {
 		return nil, err
 	}

@@ -85,6 +85,73 @@ commit-level history for each release is on its
   Secret is set. See
   [Use Workload Identity for S3](docs/operate/configure-storage.md#use-workload-identity-for-s3).
 
+- The node agent resolves the `SnapshotStore` of bound content before a
+  checkpoint or a restore. When it cannot use the store, the operation fails
+  with reason `StoreUnavailable` before any I/O. A restore that finds a usable
+  copy in the node cache does not need the store. A restore that is already in
+  progress waits five minutes before it fails with `StoreUnavailable`. Content
+  without a store binding is not affected. See
+  [A Restore Fails with `StoreUnavailable`](docs/troubleshooting/restores.md#a-restore-fails-with-storeunavailable).
+
+- `SnapshotStore` (short name `snapstore`) is a new cluster-scoped kind that
+  describes a place for snapshots, a PVC claim or an S3 bucket. A `PodSnapshot` or a `SnapshotJob`
+  names a store in `snapshotStoreName`; without a name it uses the store named by
+  `storage.defaultStoreName`, which the operator creates from the `storage.*`
+  values when no `SnapshotStore` exists. Without `operator.bindNewContents`, a request that names no store
+  creates unbound content, and no store policy applies to it; see
+  [Enable Artifact Addressing](docs/operate/configure-storage.md#enable-artifact-addressing).
+  A store sets `reclaimPolicy`: `Retain` keeps the data of a snapshot
+  after its content is deleted. A store can limit the namespaces that use it. The
+  operator checks each store, with `operator.bindNewContents` on, and shows
+  the result in the `Ready` condition. The
+  metrics `snapshot_store_ready` and `snapshot_store_bound_contents` report each
+  store. **CRD change:** install the new CRDs before the upgrade. Create stores
+  other than the default only after the agent rollout finishes. See
+  [Create a Store](docs/operate/configure-storage.md#create-a-store).
+
+- `storage.pvc.claimNames` lists claims that the operator and the agents mount,
+  so that PVC stores can use claims other than the default one. Do not list the
+  snapshot volume: it is mounted already, and the chart refuses it in the list. A
+  store whose claim is not listed is not `Ready`.
+
+- The operator and PageBroker mark each snapshot directory with `.origin`, the
+  ID of its cluster. A sweep removes only a directory that names its own cluster,
+  so several clusters can share one store. The operator writes `.origin` for
+  content that was bound before the upgrade. A directory that no content uses
+  at the upgrade never gets one, and the sweep does not remove it. Deleting a content removes only the
+  artifacts that it records, and the next sweep removes the rest. A content that
+  records none keeps its data until a sweep removes it. Sweeps run every 10
+  minutes by default, and a sweep removes at most `batchSize` directories per
+  store, so it can take several sweeps. A
+  deletion that finds another cluster's `.origin` leaves the directory and emits
+  `OtherClusterSnapshotsSkipped`. **Before a rollback**, copy retained data out
+  of the store that `storage.*` names: the previous release deletes it. See
+  [Keep Snapshots with Retain](docs/operate/configure-storage.md#keep-snapshots-with-retain).
+
+- The node agent retries a checkpoint whose store is unavailable, with the
+  retries of its `PodSnapshot`. A restore in progress waits five minutes for the
+  store, and fails with `StoreUnavailable` if the store is still unusable then.
+  The agent reads the Secret and the CA bundle of
+  an S3 store from the Snapshot namespace and sends them to PageBroker with each
+  request, so several S3 stores can differ in endpoint, region and credentials.
+  The chart adds a Role for this, and the operator lists in it only the Secrets
+  and ConfigMaps that stores name. An install with `rbac.create: false` must add
+  the rules that [Install with `rbac.create: false`](docs/operate/configure-storage.md#install-with-rbaccreate-false)
+  lists.
+
+- **Breaking:** the operator no longer takes `--artifact-cleanup-s3-credentials-path`
+  and `--artifact-cleanup-s3-ca-bundle-path`, and the chart no longer mounts the
+  S3 credentials Secret in the operator or in PageBroker. An operator that starts
+  with either flag fails with an unknown-flag error, so remove them from
+  hand-edited arguments. `storage.s3.credentialsSecretRef` still names the Secret
+  of the default store. `storage.s3.caBundleConfigMapRef` now applies to S3
+  stores when the default store is a PVC. Set `spec.s3.addressing` on each S3
+  store: `storage.s3.addressing` applies to the default store only, and a store
+  that omits the field uses `virtual`.
+
+- A cluster supports one Snapshot installation. Non-target artifacts are not
+  supported when the default store is S3.
+
 - S3 restore tuning accepts
   `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` to control batch
   and shared admission bytes. The default remains 10 GB; restart PageBroker
@@ -120,7 +187,8 @@ commit-level history for each release is on its
   `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
   (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
   `pageBroker.transferEngine.modelStreamer`. Changing one restarts PageBroker.
-  An install that sets none of them is unchanged. See
+  An install that sets none of them is unchanged. The last two also apply with
+  `storage.type: pvc`, to the S3 stores that requests name. See
   [Storage](docs/operate/configure-storage.md#other-backends).
 - `daemonset.affinity` accepts `nodeAffinity` instead of failing the install.
   The chart adds the agent's supported architectures to every non-empty
@@ -143,6 +211,13 @@ commit-level history for each release is on its
 
 ### Changed
 
+- `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
+  the S3 restore batches of PageBroker as a whole, not of each restore. Restores
+  that run at the same time share the slots, so raise the value if they slow
+  each other down.
+- Restore now fails early with a clear error when the agent detects a
+  cgroup v1-only destination. See
+  [Prerequisites](docs/get-started/prerequisites.md#baseline-prerequisites).
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
@@ -161,7 +236,7 @@ commit-level history for each release is on its
 - S3 restores prepare up to two batches ahead of downloads by default. Configure
   `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` in Helm
   values, or `restorePreparationSlots` in the tuning JSON (1–20, default 3),
-  to bound retained batches per restore. Restart PageBroker after changing it.
+  to bound the batches that PageBroker retains. Restart PageBroker after changing it.
   Shared native admission limits remain unchanged; oversized files run alone.
 - PageBroker defaults to a 512 MiB S3 read window per client, increased from
   128 MiB. Explicit `s3Reader.maxInflightMiB` and

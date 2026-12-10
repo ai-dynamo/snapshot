@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <utility>
+#include <vector>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
 
@@ -12,8 +13,6 @@ namespace snapshot::pagebroker {
 namespace fs = std::filesystem;
 
 namespace {
-constexpr char kNodeCacheArtifactsDirectory[] = "artifacts";
-
 Path
 CanonicalPath(Path path)
 {
@@ -26,7 +25,7 @@ PosixCopyEngine::PosixCopyEngine(Path storage_root, Path node_cache_root)
 {
   if (!node_cache_root.empty()) {
     node_cache_root_ = CanonicalPath(std::move(node_cache_root));
-    node_cache_artifacts_ = node_cache_root_ / kNodeCacheArtifactsDirectory;
+    node_cache_artifacts_ = node_cache_root_ / kArtifactsDirectory;
   }
 }
 
@@ -50,11 +49,10 @@ PosixCopyEngine::type() const
 
 PreparedRestore
 PosixCopyEngine::PrepareRestore(const StorageBackend& source, Cancellation cancellation,
-    const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const
+    const PublishedArtifact*, bool metadata_only, TransferMode mode) const
 {
-  if (artifact || metadata_only)
-    throw std::invalid_argument("POSIX copy requires filesystem storage");
-  return filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation);
+  // A publication in a filesystem store arrives as its directory in source.
+  return filesystem_storage::PrepareRestore(source, RestoreRoot(source), mode, cancellation, metadata_only);
 }
 
 RestoreAccess
@@ -77,19 +75,18 @@ PosixCopyEngine::PrepareCheckpoint(const StorageBackend& destination, const Path
 
 void
 PosixCopyEngine::ValidateCheckpointDestination(const StorageBackend& destination,
-    const PublishedArtifact* artifact, Cancellation cancellation) const
+    const PublishedArtifact*, Cancellation cancellation) const
 {
   cancellation.ThrowIfCancelled();
-  if (artifact || storage_root_.empty())
+  if (storage_root_.empty())
     throw std::invalid_argument("POSIX copy requires filesystem storage");
   filesystem_storage::DestinationPath(destination, storage_root_);
 }
 
 CheckpointInventory
-PosixCopyEngine::InspectCheckpoint(const Path& source, const PublishedArtifact* artifact, Cancellation cancellation) const
+PosixCopyEngine::InspectCheckpoint(const Path& source, const StorageBackend&, const PublishedArtifact*,
+    Cancellation cancellation) const
 {
-  if (artifact)
-    throw std::invalid_argument("POSIX copy requires filesystem storage");
   return filesystem_storage::BuildCheckpointInventory(source, cancellation);
 }
 
@@ -98,6 +95,29 @@ PosixCopyEngine::PublishCheckpoint(const Path& source, const StorageBackend& des
     CheckpointPublication* publication, Cancellation cancellation, TransferMode mode) const
 {
   ValidateCheckpointDestination(destination, publication ? &publication->artifact : nullptr, cancellation);
+  if (publication && !fs::is_regular_file(source / kManifestName))
+    throw std::invalid_argument("checkpoint requires manifest.yaml");
+  // A published handle is never replaced, as in an S3 store. The agent recovers it by its target.
+  if (publication && fs::exists(fs::symlink_status(filesystem_storage::DestinationPath(destination, storage_root_))))
+    throw TransferError(Failure::TRANSACTION_CONFLICT, "checkpoint is already published; recover using its ID");
+  if (publication)
+    filesystem_storage::WriteOriginIfAbsent(destination, storage_root_, publication->origin);
   filesystem_storage::PublishCheckpoint(source, destination, storage_root_, inventory, mode, cancellation);
+  if (publication)
+    publication->published = true;
+}
+
+PublishedArtifact
+PosixCopyEngine::ResolveArtifactTarget(const ArtifactTarget& target) const
+{
+  return filesystem_storage::ResolveArtifactTarget(target);
+}
+
+void
+PosixCopyEngine::ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend&) const
+{
+  if (storage_root_.empty())
+    throw std::invalid_argument("POSIX copy requires filesystem storage");
+  filesystem_storage::RequirePublished(filesystem_storage::ArtifactDirectory(artifact), storage_root_);
 }
 }  // namespace snapshot::pagebroker
