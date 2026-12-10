@@ -797,7 +797,10 @@ func TestGroupReleaseConfirmsTheLiveAttempt(t *testing.T) {
 		cacheMiss bool
 		failure   string
 		failRead  bool
+		change    string
 	}{
+		{name: "IP changes during attempt read", change: "pod IP", failure: snapshotv1alpha1.PodGroupReasonPodIPChanged},
+		{name: "attempt ends during preparation", change: "preparation", failure: session.ReasonCancelled},
 		{name: "deleted attempt", cacheMiss: true, failure: session.ReasonCancelled},
 		{name: "failed attempt with stale cache", failure: session.ReasonMemberFailed},
 		{name: "active attempt absent from the cache", cacheMiss: true},
@@ -810,10 +813,28 @@ func TestGroupReleaseConfirmsTheLiveAttempt(t *testing.T) {
 			h := newRestoreHarness(t, rg, withAttemptSession(restoreGroupUID))
 			publishing := false
 			reads := 0
+			if tc.change == "preparation" {
+				h.beforePodUID(func() {
+					if publishing {
+						require.NoError(t, client.IgnoreNotFound(h.snapshots.Delete(t.Context(), rg.restore.DeepCopy())))
+					}
+				})
+			}
 			h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
 				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 					if _, ok := obj.(*snapshotv1alpha1.PodGroupRestore); ok && publishing {
 						reads++
+						if tc.change == "pod IP" && reads == 1 {
+							pods := h.pods.CoreV1().Pods(pod.Namespace)
+							live, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+							if err != nil {
+								return err
+							}
+							live.Status.PodIP = "10.2.0.99"
+							if _, err := pods.UpdateStatus(ctx, live, metav1.UpdateOptions{}); err != nil {
+								return err
+							}
+						}
 						if tc.failRead && reads == 1 {
 							return errors.New("the API temporarily could not read the attempt")
 						}
@@ -826,7 +847,7 @@ func TestGroupReleaseConfirmsTheLiveAttempt(t *testing.T) {
 					return executor.RestoreResult{}, err
 				}
 				attempt := rg.restore.DeepCopy()
-				if tc.failure == session.ReasonCancelled {
+				if tc.failure == session.ReasonCancelled && tc.change == "" {
 					if err := h.snapshots.Delete(ctx, attempt); err != nil {
 						return executor.RestoreResult{}, err
 					}

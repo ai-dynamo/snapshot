@@ -250,14 +250,17 @@ func destinationHasStarted(pod *corev1.Pod, name string) bool {
 	return c != nil && (c.State.Running != nil || c.State.Terminated != nil || c.LastTerminationState.Terminated != nil)
 }
 
-// prepareRelease reads the proof and runtime state before its single live
-// Pod read. The final read protects publication against Pod, claim, container
-// and IP changes during those potentially slow operations.
+// prepareRelease reads the proof and runtime state before the worker checks the attempt.
 func (d destination) prepareRelease(ctx context.Context) (ownedDestination, error) {
-	owned, prepareErr := d.inspectVolume(ctx, d.pod, d.id)
-	if prepareErr == nil && !owned.released {
-		prepareErr = d.checkReleaseContainer(ctx, owned)
+	owned, err := d.inspectVolume(ctx, d.pod, d.id)
+	if err == nil && !owned.released {
+		err = d.checkReleaseContainer(ctx, owned)
 	}
+	return owned, err
+}
+
+// confirmRelease checks the live destination after preparation and the attempt read.
+func (d destination) confirmRelease(ctx context.Context, owned ownedDestination, prepareErr error) (ownedDestination, error) {
 	// A confirmed replacement wins even if the original's runtime or
 	// volume could not be read.
 	live, _, err := d.live(ctx, d.id)

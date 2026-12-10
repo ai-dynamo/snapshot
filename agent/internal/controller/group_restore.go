@@ -882,16 +882,11 @@ var (
 // marker is written outside the API, so no resourceVersion can guard the
 // write, and a cached attempt can lag deletion or a recorded failure.
 func (w *groupRestorer) checkReleasePermit(ctx context.Context, m *restoreMember, member *group.Member) error {
-	if err := context.Cause(ctx); err != nil {
+	if err := w.checkReleaseSession(ctx, m, member); err != nil {
 		return err
 	}
-	if !w.now().Before(m.deadline) {
-		return errGroupReleaseDeadline
-	}
-	if err := member.Err(); err != nil {
-		return fmt.Errorf("%w: %w", errGroupEndedBeforeRelease, err)
-	}
 
+	// The attempt can have ended since the worker reconstructed the destination.
 	attempt, err := w.liveRestoreAttempt(ctx, m.restore)
 	if err != nil {
 		return err
@@ -900,7 +895,11 @@ func (w *groupRestorer) checkReleasePermit(ctx context.Context, m *restoreMember
 		return fmt.Errorf("%w: %w", errGroupEndedBeforeRelease, &session.AbortError{Reason: reason})
 	}
 
-	// The deadline and session can change while the API read is in flight.
+	return nil
+}
+
+// checkReleaseSession checks facts that can change during either API read.
+func (w *groupRestorer) checkReleaseSession(ctx context.Context, m *restoreMember, member *group.Member) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
@@ -923,12 +922,7 @@ func (w *groupRestorer) publishGroupRelease(ctx context.Context, d destination, 
 		if !w.now().Before(m.deadline) {
 			return errGroupReleaseDeadline
 		}
-		ready, err := d.prepareRelease(ctx)
-		if err == nil && !ready.released {
-			if err = w.checkReleasePermit(ctx, m, session); err == nil {
-				err = d.publishRelease(ctx, ready, pid)
-			}
-		}
+		err := w.tryGroupRelease(ctx, d, m, session, pid)
 		switch classifyDestinationError(err) {
 		case destinationOK, destinationChanged, destinationGone, destinationIPChanged:
 			return err
@@ -949,6 +943,30 @@ func (w *groupRestorer) publishGroupRelease(ctx context.Context, d destination, 
 		}
 		delay = min(delay*2, 5*time.Second)
 	}
+}
+
+// tryGroupRelease prepares the destination, checks the attempt, then confirms the Pod.
+func (w *groupRestorer) tryGroupRelease(ctx context.Context, d destination, m *restoreMember, session *group.Member, pid int) error {
+	ready, prepareErr := d.prepareRelease(ctx)
+
+	// The existing release marker is proof even if the attempt has since ended.
+	var permitErr error
+	if prepareErr == nil && !ready.released {
+		permitErr = w.checkReleasePermit(ctx, m, session)
+	}
+
+	// Another writer may have updated the Pod during preparation or the attempt read.
+	ready, err := d.confirmRelease(ctx, ready, prepareErr)
+	if err != nil || ready.released {
+		return err
+	}
+	if permitErr != nil {
+		return permitErr
+	}
+	if err := w.checkReleaseSession(ctx, m, session); err != nil {
+		return err
+	}
+	return d.publishRelease(ctx, ready, pid)
 }
 
 // liveRestoreAttempt confirms that this attempt still exists under its UID.
