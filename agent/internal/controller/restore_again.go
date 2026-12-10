@@ -13,6 +13,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
@@ -93,4 +94,15 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRepeatedReason, message)
 	return nil
+}
+
+// containerReplaced reports whether the cached Pod status shows the
+// destination running a container other than the one this restore ran in.
+func (op *restoreOperation) containerReplaced() bool {
+	pod, err := op.controller.restorePodLister.Pods(op.pod.Namespace).Get(op.pod.Name)
+	if err != nil || pod.UID != op.pod.UID {
+		return false
+	}
+	running := restoreContainerIDFromStatus(pod, op.destination)
+	return running != "" && running != snapshotruntime.StripCRIScheme(op.containerID)
 }
