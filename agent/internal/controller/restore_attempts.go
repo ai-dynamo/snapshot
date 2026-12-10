@@ -5,31 +5,69 @@ package controller
 
 import (
 	"fmt"
+	"sync"
 	"time"
+
+	corev1 "k8s.io/api/core/v1"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// loadAttempts returns the destination's attempt record, and false when it
-// has none yet.
-func (op *restoreOperation) loadAttempts() (*types.ContainerRetryStatus, bool) {
-	value, found := op.controller.restoreAttemptRecords.Load(restoreContainerKey(op.pod.UID, op.destination))
-	if !found {
-		return nil, false
-	}
-	record := value.(types.ContainerRetryStatus)
-	return &record, true
+// attemptSeed copies a Pod's stored retry status into memory once, before the
+// agent loads any record of the Pod.
+type attemptSeed struct {
+	once sync.Once
+	err  error
 }
 
-// storeAttempts keeps the destination's record.
+// seedAttempts copies every entry the retry status store holds for the Pod
+// into memory, the first time the agent loads a record of the Pod, as after an
+// agent restart. Every entry is copied, so the agent's next write keeps the
+// entries of destinations it has not restored since. A status the store
+// cannot read is an error: the restore ends rather than grant attempts it
+// cannot count.
+func (w *NodeController) seedAttempts(pod *corev1.Pod) error {
+	value, _ := w.attemptSeeds.LoadOrStore(pod.UID, &attemptSeed{})
+	seed := value.(*attemptSeed)
+	seed.once.Do(func() {
+		status, err := w.retryStatusStore.Load(pod)
+		if err != nil {
+			seed.err = err
+			return
+		}
+		for container, entry := range status {
+			w.restoreAttemptRecords.LoadOrStore(restoreContainerKey(pod.UID, container), entry)
+		}
+	})
+	return seed.err
+}
+
+// loadAttempts returns the destination's attempt record, and false when it
+// has none yet.
+func (op *restoreOperation) loadAttempts() (*types.ContainerRetryStatus, bool, error) {
+	if err := op.controller.seedAttempts(op.pod); err != nil {
+		return nil, false, err
+	}
+	value, found := op.controller.restoreAttemptRecords.Load(restoreContainerKey(op.pod.UID, op.destination))
+	if !found {
+		return nil, false, nil
+	}
+	record := value.(types.ContainerRetryStatus)
+	return &record, true, nil
+}
+
+// storeAttempts keeps the destination's record and queues the Pod's retry
+// status for a write, which runs outside the restore.
 func (op *restoreOperation) storeAttempts(record *types.ContainerRetryStatus) {
 	op.controller.restoreAttemptRecords.Store(restoreContainerKey(op.pod.UID, op.destination), *record)
+	op.controller.queueRetryStatus(op.pod)
 }
 
 // startAttempt resolves the attempt about to start. A restore that allows
-// retries continues the destination's record, which keeps its limit and
-// deadline, or saves the first attempt as a new record before it runs.
+// retries saves the first attempt as a new record before it runs; an agent
+// that restarted during an attempt repeats it within the record's limit and
+// deadline.
 func (op *restoreOperation) startAttempt() (*types.ContainerRetryStatus, error) {
 	now := op.controller.nowFn()
 	limit, err := op.retryLimit()
@@ -40,13 +78,16 @@ func (op *restoreOperation) startAttempt() (*types.ContainerRetryStatus, error) 
 		// When the limit is 0 there are no retries, so the attempt is only
 		// built and logged, not saved: the restore starts over with a full
 		// timeout whenever it runs again, as before retries. With retries, the
-		// attempt is saved, so this agent continues from its number and
-		// deadline when it runs the restore again.
+		// attempt is saved, so the restore continues from its number and
+		// deadline when it runs again, even after an agent restart.
 		record := op.newAttempt(limit, now)
 		op.logAttempt(record, now)
 		return record, nil
 	}
-	record, found := op.loadAttempts()
+	record, found, err := op.loadAttempts()
+	if err != nil {
+		return nil, err
+	}
 	if !found {
 		record = op.newAttempt(limit, now)
 	} else if !record.Deadline.IsZero() && !now.Before(record.Deadline) {
@@ -89,6 +130,7 @@ func (op *restoreOperation) logAttempt(record *types.ContainerRetryStatus, now t
 // the restore starts it over with a full timeout.
 func (op *restoreOperation) forgetAttempts() {
 	op.controller.restoreAttemptRecords.Delete(restoreContainerKey(op.pod.UID, op.destination))
+	op.controller.queueRetryStatus(op.pod)
 }
 
 // retryLimit is the Pod's nvidia.com/restore-retry-limit, or the agent's

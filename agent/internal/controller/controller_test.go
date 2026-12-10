@@ -37,6 +37,7 @@ import (
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/retrystatus"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -151,7 +152,8 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		testr.New(t),
 	)
 	t.Cleanup(w.restoreQueue.ShutDown)
-	if w.checkpointFn == nil || w.restoreFn == nil || w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil || w.controlSentinelExistsFn == nil || w.sendSignalFn == nil || w.restoreQueue == nil {
+	t.Cleanup(w.retryStatusQueue.ShutDown)
+	if w.checkpointFn == nil || w.restoreFn == nil || w.writeControlSentinelFn == nil || w.writePodControlSentinelFn == nil || w.controlSentinelExistsFn == nil || w.sendSignalFn == nil || w.restoreQueue == nil || w.retryStatusQueue == nil || w.retryStatusStore == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
 	if w.compareFn == nil {
@@ -181,12 +183,13 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		clientBuilder = clientBuilder.WithRuntimeObjects(pod)
 	}
 	clientBuilder = clientBuilder.WithStatusSubresource(&corev1.Pod{})
+	clientset := fake.NewClientset(coreObjects...)
 	w := &NodeController{
 		config: &types.AgentConfig{
 			NodeName: testNodeName,
 			Storage:  types.StorageSpec{Type: "pvc", BasePath: t.TempDir()},
 		},
-		clientset:                 fake.NewClientset(coreObjects...),
+		clientset:                 clientset,
 		client:                    clientBuilder.Build(),
 		runtime:                   &fakeRuntime{},
 		injector:                  noopInjector{},
@@ -196,6 +199,8 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 		controlSentinelExistsFn:   func(int, string) (bool, error) { return false, nil },
 		sendSignalFn:              func(logr.Logger, int, syscall.Signal, string) error { return nil },
 		restoreQueue:              workqueue.NewTypedDelayingQueue[client.ObjectKey](),
+		retryStatusQueue:          newRetryStatusQueue(time.Millisecond),
+		retryStatusStore:          retrystatus.NewAnnotationStore(clientset, restoreStatusFieldManager),
 		compareFn:                 compat.Compare,
 		log:                       testr.New(t),
 		captureQueue:              newTestCaptureQueue(t),
@@ -205,6 +210,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.nowFn = time.Now
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	t.Cleanup(w.restoreQueue.ShutDown)
+	t.Cleanup(w.retryStatusQueue.ShutDown)
 	return w
 }
 
