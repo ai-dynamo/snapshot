@@ -167,6 +167,7 @@ func makeNodeController(t *testing.T, fc *fakeCheckpointer, objs ...client.Objec
 	// Set the clock and requeue as newDefaultController does.
 	w.nowFn = time.Now
 	w.requeueCaptureFn = w.captureQueue.AddAfter
+	w.snapshotBoundFn = snapshotAlwaysBound
 	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
 	for _, o := range objs {
 		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
@@ -189,6 +190,11 @@ func newTestCaptureQueue(t *testing.T) workqueue.TypedRateLimitingInterface[stri
 	)
 	t.Cleanup(q.ShutDown)
 	return q
+}
+
+// snapshotAlwaysBound stands for a PodSnapshot that is bound to the content.
+func snapshotAlwaysBound(context.Context, *snapshotv1alpha1.PodSnapshotContent) (bool, error) {
+	return true, nil
 }
 
 // makeWorkOrder builds a PodSnapshotContent work order pinned to a node.
@@ -1455,4 +1461,59 @@ func TestRunCheckpoint_OverrunButSuccessfulDumpIsStillReady(t *testing.T) {
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady),
 		"a committed artifact must be published even if the dump overran its deadline")
 	assert.Nil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
+}
+
+func TestReconcileCapture_WaitsForThePodSnapshotToBeBound(t *testing.T) {
+	for name, snapshot := range map[string]*snapshotv1alpha1.PodSnapshot{
+		"not bound": {ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc"}},
+		"bound to other content": {
+			ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc"},
+			Status:     snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: ptr.To("other")},
+		},
+		"another PodSnapshot of the same name": {
+			ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc", UID: "new-uid"},
+			Status:     snapshotv1alpha1.PodSnapshotStatus{BoundPodSnapshotContentName: ptr.To("podsnapshotcontent-abc")},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+			fc := &fakeCheckpointer{}
+			w := makeNodeController(t, fc, content, makeSourcePod(), snapshot)
+			w.runtime = &fakeRuntime{resolveContainerPID: 7}
+			w.snapshotBoundFn = w.snapshotBoundToContent
+			var requeued time.Duration
+			w.requeueCaptureFn = func(_ string, after time.Duration) { requeued = after }
+
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+			assert.False(t, fc.wasCalled())
+			assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
+			assert.GreaterOrEqual(t, requeued, unboundContentMinRequeue)
+		})
+	}
+}
+
+func TestReconcileCapture_CheckpointsOnceThePodSnapshotIsBound(t *testing.T) {
+	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+	snapshot := &snapshotv1alpha1.PodSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: "inference", Name: "podsnapshot-abc"}}
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, makeSourcePod(), snapshot)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	w.snapshotBoundFn = w.snapshotBoundToContent
+	w.requeueCaptureFn = func(string, time.Duration) {}
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+	require.False(t, fc.wasCalled())
+
+	snapshot.Status.BoundPodSnapshotContentName = ptr.To(content.Name)
+	require.NoError(t, w.client.Update(context.Background(), snapshot))
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.True(t, fc.wasCalled())
+}
+
+func TestUnboundContentRequeueDelayGrowsWithTheAgeOfTheContent(t *testing.T) {
+	assert.Equal(t, unboundContentMinRequeue, unboundContentRequeueDelay(0))
+	assert.Equal(t, 5*time.Second, unboundContentRequeueDelay(10*time.Second))
+	assert.Equal(t, unboundContentMaxRequeue, unboundContentRequeueDelay(time.Hour))
 }
