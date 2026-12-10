@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -60,11 +59,10 @@ func TestPodGroupSnapshotRefusalFitsInStatus(t *testing.T) {
 	refusal := strings.Repeat("x", 32<<10)
 	now := time.Now()
 	observed := podGroupSnapshotObservation{
-		members:   make([]podGroupMemberObservation, len(group.Spec.Members)),
-		admission: podGroupRefusal(refusal),
-		deadline:  now.Add(time.Hour),
+		members:  make([]podGroupMemberObservation, len(group.Spec.Members)),
+		deadline: now.Add(time.Hour),
 	}
-	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, group.Status, now)
+	desired := derivePodGroupSnapshotStatus(&group.Spec, observed, nil, nil, group.Status, podGroupRefusal(refusal), now)
 	require.NoError(t, r.recordStatus(t.Context(), group, desired))
 	t.Logf("status patch: %d bytes", patchSize)
 	assert.Less(t, patchSize, 1<<20, "status patch bytes")
@@ -74,8 +72,7 @@ func TestPodGroupSnapshotRefusalFitsInStatus(t *testing.T) {
 	assert.Equal(t, int32(len(group.Spec.Members)), stored.Status.TotalMembers)
 	require.NotNil(t, stored.Status.CheckpointedMembers)
 	assert.Zero(t, *stored.Status.CheckpointedMembers)
-	failed := meta.FindStatusCondition(stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
-	require.NotNil(t, failed)
+	failed := requirePodGroupCondition(t, stored.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed)
 	assert.Equal(t, refusal, failed.Message, "the group's Failed condition keeps the refusal")
 	require.Len(t, stored.Status.Members, len(group.Spec.Members))
 	for _, m := range stored.Status.Members {
