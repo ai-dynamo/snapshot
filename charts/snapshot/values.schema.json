@@ -2,6 +2,7 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "$comment": "SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.\nSPDX-License-Identifier: Apache-2.0",
   "type": "object",
+  "required": ["coordinator"],
   "properties": {
     "config": {
       "type": "object",
@@ -22,6 +23,82 @@
             "defaultRetryLimit": {
               "type": "integer",
               "minimum": 0
+            }
+          }
+        }
+      }
+    },
+    "coordinator": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["port", "maxMemoryBytes", "tls"],
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 65535
+        },
+        "maxMemoryBytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "memberBytes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "maxValueBytes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 33488896
+        },
+        "maxLibraryValueBytes": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "maxLibraryKeys": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "resources": {
+          "type": "object"
+        },
+        "tls": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["serving", "trust"],
+          "properties": {
+            "serving": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "secretName": {
+                  "type": "string"
+                }
+              }
+            },
+            "trust": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["key"],
+              "properties": {
+                "configMapName": {
+                  "type": "string"
+                },
+                "secretName": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            },
+            "serverName": {
+              "type": "string"
             }
           }
         }
@@ -69,6 +146,14 @@
       "properties": {
         "enabled": {
           "type": "boolean"
+        },
+        "restoreDeadline": {
+          "type": "string",
+          "minLength": 1
+        },
+        "formationTimeout": {
+          "type": "string",
+          "minLength": 1
         }
       }
     }
