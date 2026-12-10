@@ -37,6 +37,10 @@ const (
 	// so an owner sees the retries rather than only the outcome.
 	reasonCheckpointAttemptFailed = "CheckpointAttemptFailed"
 
+	// reasonCheckpointInterrupted is a checkpoint that started under an agent
+	// process that is gone. A checkpoint that started is never run again.
+	reasonCheckpointInterrupted = "CheckpointInterrupted"
+
 	// reasonStoreExhausted is the destination store out of room, which no retry
 	// on this node clears. Staging running out is reasonStagingUnavailable.
 	reasonStoreExhausted = "StoreExhausted"
