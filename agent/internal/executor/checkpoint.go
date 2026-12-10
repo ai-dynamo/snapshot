@@ -403,7 +403,9 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		result.SourceEnded = captureTimings.SourceEnded
 	}
 	if err != nil {
-		if req.Group != nil {
+		// Group cleanup owns the source after a group failure. A standalone
+		// preparation that changed nothing has no source state to recover.
+		if req.Group != nil || errors.Is(err, cuda.ErrSourceUnchanged) {
 			return result, err
 		}
 		return result, sourceNeedsRecovery(err, state.CUDAHostPIDs, data.CuInterpose.UsesCoordinator(), usePageBrokerGPU, result.DumpRetries)
@@ -629,12 +631,19 @@ func checkCuInterposeMountReadOnly(mounts []types.MountInfo) error {
 	return nil
 }
 
+// coordinatorProcRoot and coordinatorBinary are overridden in tests, which run a
+// stand-in for the coordinator in their own namespaces.
+var (
+	coordinatorProcRoot = snapshotruntime.HostProcPath
+	coordinatorBinary   = cuda.DefaultCoordinatorBinaryPath
+)
+
 func coordinatorTarget(hostPID int, namespacePIDs []int) cuda.CuInterposeTarget {
 	return cuda.CuInterposeTarget{
-		ProcRoot:      snapshotruntime.HostProcPath,
+		ProcRoot:      coordinatorProcRoot,
 		HostPID:       hostPID,
 		NamespacePIDs: namespacePIDs,
-		Binary:        cuda.DefaultCoordinatorBinaryPath,
+		Binary:        coordinatorBinary,
 	}
 }
 

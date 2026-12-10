@@ -5,6 +5,7 @@ package cuda
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,6 +31,16 @@ func fakeCoordinator(t *testing.T, exitCode int) (binary, argvFile string) {
 		t.Fatal(err)
 	}
 	return binary, argvFile
+}
+
+// endingCoordinator is a coordinator that only runs ending, a shell command.
+func endingCoordinator(t *testing.T, ending string) string {
+	t.Helper()
+	binary := filepath.Join(t.TempDir(), "coordinator.sh")
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\n"+ending+"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return binary
 }
 
 func fakeNSenter(t *testing.T) {
@@ -114,5 +125,34 @@ func TestCoordinatorFailureIncludesStderr(t *testing.T) {
 				t.Fatalf("error %q lacks %q", err, want)
 			}
 		}
+	}
+}
+
+// Only a prepare that exits with the coordinator's status for it left the source
+// unchanged. A coordinator that a signal ended has no status, and may have begun.
+func TestPrepareReportsTheSourceUnchangedOnlyForTheCoordinatorsStatus(t *testing.T) {
+	fakeNSenter(t)
+	for _, tc := range []struct {
+		name      string
+		ending    string
+		unchanged bool
+	}{
+		{"it asked no process to begin a checkpoint", "exit 3", true},
+		{"it failed after it began", "exit 1", false},
+		{"it refused its arguments", "exit 2", false},
+		{"a signal ended it", "kill -KILL $$", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			binary := endingCoordinator(t, tc.ending)
+			target := CuInterposeTarget{ProcRoot: "/proc", HostPID: os.Getpid(), NamespacePIDs: []int{1}, Binary: binary}
+			err := PrepareCuInterpose(context.Background(), target, t.TempDir())
+			require.Error(t, err)
+			require.Equal(t, tc.unchanged, errors.Is(err, ErrSourceUnchanged), "%v", err)
+			require.ErrorContains(t, err, "cuinterpose coordinator: ")
+
+			// The status means this only for a prepare.
+			require.NotErrorIs(t, InspectCuInterpose(context.Background(), target), ErrSourceUnchanged)
+			require.NotErrorIs(t, RestoreCuInterpose(context.Background(), "/checkpoint", []int{1}, binary), ErrSourceUnchanged)
+		})
 	}
 }

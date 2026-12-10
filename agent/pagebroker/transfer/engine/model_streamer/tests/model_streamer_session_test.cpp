@@ -1008,6 +1008,39 @@ TEST_F(ModelStreamerSessionTest, RestoresManyFilesWithStableSourcesAndPermission
   }
 }
 
+TEST_F(ModelStreamerSessionTest, RestoreWithoutPreallocationSizesFilesWithoutReserving)
+{
+  auto inventory = Inventory(8);
+  inventory.files[3].size_bytes = 0;
+  for (auto& file : inventory.files)
+    file.permissions = fs::perms::owner_read;
+  auto settings = RestoreSettings(kDefaultRestoreBatchBytes);
+  settings.restore_preallocate = false;
+  ModelStreamerRestore restore({}, kDefaultModelStreamerSubmissionTimeout, settings);
+  ASSERT_NO_THROW(restore.Stage(inventory, root_ / "unreserved"));
+  EXPECT_EQ(state.allocation_calls, 0U);
+  EXPECT_EQ(state.submitted, 1U);
+  EXPECT_FALSE(HasMapping(root_ / "unreserved"));
+  for (const auto& file : inventory.files) {
+    const Path staged = root_ / "unreserved" / file.relative_path;
+    EXPECT_EQ(fs::file_size(staged), file.size_bytes);
+    EXPECT_EQ(fs::status(staged).permissions(), file.permissions);
+    if (file.size_bytes != 0) {
+      char data = 0;
+      std::ifstream(staged).get(data);
+      EXPECT_EQ(data, 'd');
+    }
+  }
+}
+
+TEST_F(ModelStreamerSessionTest, RestoreReservesFilesByDefault)
+{
+  auto inventory = Inventory(4);
+  ModelStreamerRestore restore;
+  ASSERT_NO_THROW(restore.Stage(inventory, root_ / "reserved"));
+  EXPECT_EQ(state.allocation_calls, 4U);
+}
+
 TEST_F(ModelStreamerSessionTest, SplitsOneInventoryAtByteBudgetWithEmptyFiles)
 {
   state.sparse_allocations = true;

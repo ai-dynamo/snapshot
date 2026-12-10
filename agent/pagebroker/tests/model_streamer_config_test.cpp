@@ -269,6 +269,20 @@ TEST_F(ModelStreamerConfigTest, RestorePreparationSlotsAreLocalAndBounded)
   }
 }
 
+TEST_F(ModelStreamerConfigTest, RestorePreallocationIsLocalAndOptional)
+{
+  EXPECT_FALSE(ParseConfig("{}").restore_preallocate);
+  for (const bool value : {false, true}) {
+    const auto options = ResolveOptions(ParseConfig(std::string(R"({"restorePreallocate":)") +
+                                                    (value ? "true" : "false") + "}"));
+    EXPECT_EQ(options.restore_preallocate, value);
+    EXPECT_TRUE(options.NativeEnvironment().empty());
+    EXPECT_NO_THROW(options.ValidateEnvironment());
+  }
+  EXPECT_THROW(ParseConfig(R"({"restorePreallocate":1})"), std::invalid_argument);
+  EXPECT_THROW(ParseConfig(R"({"restorePreallocate":"false"})"), std::invalid_argument);
+}
+
 TEST_F(ModelStreamerConfigTest, RejectsMalformedConfigurationWithoutEchoingValues)
 {
   for (const auto* text : {

@@ -26,6 +26,7 @@ using Json = nlohmann::json;
 constexpr char kReadChunkBytesKey[] = "readChunkBytes";
 constexpr char kRestoreBatchBytesKey[] = "restoreBatchBytes";
 constexpr char kRestorePreparationSlotsKey[] = "restorePreparationSlots";
+constexpr char kRestorePreallocateKey[] = "restorePreallocate";
 constexpr char kProcessGroupSizeKey[] = "processGroupSize";
 constexpr char kS3ReaderKey[] = "s3Reader";
 constexpr char kConcurrencyKey[] = "concurrency";
@@ -207,7 +208,7 @@ ParseConfig(std::string_view text)
   catch (const std::exception&) {
     Invalid("JSON");
   }
-  ValidateFields(value, "", {kRestoreBatchBytesKey, kRestorePreparationSlotsKey, kS3ReaderKey, kLoggingKey});
+  ValidateFields(value, "", {kRestoreBatchBytesKey, kRestorePreparationSlotsKey, kRestorePreallocateKey, kS3ReaderKey, kLoggingKey});
   if (value.contains(kS3ReaderKey))
     ValidateFields(value.at(kS3ReaderKey), kS3ReaderKey, {});
   if (value.contains(kLoggingKey))
@@ -221,6 +222,14 @@ ParseConfig(std::string_view text)
     }
     catch (const std::exception&) {
       Invalid(kRestorePreparationSlotsKey);
+    }
+  }
+  if (value.contains(kRestorePreallocateKey)) {
+    try {
+      options.restore_preallocate = utils::config::ReadField<bool>(value, kRestorePreallocateKey);
+    }
+    catch (const std::exception&) {
+      Invalid(kRestorePreallocateKey);
     }
   }
   if (value.contains(kRestoreBatchBytesKey)) {
