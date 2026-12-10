@@ -70,12 +70,13 @@ Re-take the checkpoint with the agent version that will restore it.
 The artifact's content UID and container name must match what the restore
 annotation asked for, and a GPU checkpoint taken through PageBroker
 CustomStorage can only be restored on a node whose agent has CustomStorage
-available.
+available. A checkpoint of a pod group's member restores only with its group.
 
 **Likely causes:**
 
 - The restore mapping names a container that was not the one checkpointed
 - The restore pod landed on a node without CustomStorage support
+- The checkpoint was captured as a member of a pod group, and the restore pod restores it on its own
 
 Check the container mapping on the restore pod against the `PodSnapshot`, and
 the node's agent configuration.
@@ -99,7 +100,15 @@ rather than failed here. That includes a placeholder with an AppArmor or SELinux
 profile when the checkpoint manifest does not confirm a security label for every
 process (check `lsm-labels`). Agents that predate this check write no such
 record, so their checkpoints are refused even when the dumped processes carry
-labels. Re-checkpoint with an agent that records them.
+labels. Re-checkpoint with an agent that records them. On an SELinux node, an
+agent that logged `Failed to make SELinux visible to CRIU` at startup records
+no labels either. Fix that error before you re-checkpoint.
+
+A placeholder with a user namespace of its own, as with `hostUsers: false`, is
+also refused (check `user-namespace`). Snapshot supports the node's user
+namespace only. Remove `hostUsers: false` from the restore Pod and create it
+again. A snapshot of a source Pod that set `hostUsers: false` cannot be
+restored. Take a new snapshot of a Pod without it.
 
 **Likely causes:**
 
@@ -129,6 +138,24 @@ gave, such as `Refused` or `MemberFailed`.
 - Another member refused first
 - The attempt's deadline passed before every member arrived
 
+### recording that the member started
+
+This step applies when the node agent's group controller records member status.
+After all members accept, it sets `nvidia.com/RestoreStarted` on the restore
+Pod before it changes the placeholder. If the write fails, this member stops
+and reports `MemberFailed` to the group before the attempt deadline. If the
+deadline has passed, the coordinator determines the outcome, which can be
+`DeadlineExceeded`.
+
+**Likely causes:**
+
+- The API server was unreachable or refused the status write
+- The restore Pod was deleted or replaced after the operator pinned it
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions}'
+```
+
 ### building GPU context
 
 The agent builds the mapping PageBroker uses to place checkpointed GPU memory
@@ -145,6 +172,27 @@ A checkpoint reports the same step when the agent builds the context from the
 source container's CUDA processes and GPUs. Check that the source pod still
 holds its GPU allocation and that its CUDA processes are running; a process
 that exited between the checkpoint request and the dump leaves nothing to map.
+
+### writing the refresh environment
+
+Before it changes the destination container, the agent writes the container's
+environment, from the container's runtime spec, to `refresh-environment` in the
+container's control directory. It gives the file to the user the container's
+process starts as.
+
+**Likely causes:**
+
+- The placeholder container exited or restarted before the agent reached it
+- The destination container does not mount the `snapshot-control` volume at
+  `/snapshot-control`
+
+Check the container's mounts and the agent's error, then fix the restore Pod
+and create it again:
+
+```bash
+kubectl describe pod <restore-pod> -n <ns>
+kubectl logs $agent -n <snapshot-ns> -c agent | grep "writing the refresh environment"
+```
 
 ### mounting agent bundle into placeholder
 
