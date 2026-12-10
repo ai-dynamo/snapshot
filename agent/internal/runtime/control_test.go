@@ -510,7 +510,10 @@ func TestReadPodControlSentinel(t *testing.T) {
 	if _, err := readSentinelInDir(dir, name); err == nil {
 		t.Fatal("read an oversized sentinel")
 	}
-	if err := os.Rename(file, file+".old"); err != nil {
+	if err := os.WriteFile(file+".old", []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(file+".old", file); err != nil {
