@@ -904,7 +904,8 @@ func dumpCheckpoint(
 // (the base container image provides the filesystem). Two failures are fatal
 // instead, because restore would then fail: a dump whose referenced files
 // cannot be read, since restore decodes the same images, and a rootfs diff
-// that may lack a referenced upperdir file, which restore reopens.
+// that may lack a referenced upperdir file, which restore reopens. A full
+// volume is fatal too: it would publish a checkpoint without its file changes.
 func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDir string, log logr.Logger) error {
 	referenced, err := criu.ReadReferencedPaths(checkpointDir)
 	if err != nil {
@@ -915,6 +916,9 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 		BindMountDests: overlay.BindMountDests,
 		Keep:           referenced,
 	})
+	if err != nil && IsOutOfSpace(err) {
+		return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture rootfs diff: %w", err)}
+	}
 	if errors.Is(err, snapshotruntime.ErrKeptFilesMissing) {
 		return fmt.Errorf("capture rootfs diff: %w", err)
 	}
@@ -925,6 +929,9 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 			"count", len(diff.Kept), "bytes", diff.KeptBytes, "paths", diff.Kept[:min(len(diff.Kept), 20)])
 	}
 	if _, err := snapshotruntime.CaptureDeletedFiles(upperDir, checkpointDir); err != nil {
+		if IsOutOfSpace(err) {
+			return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture deleted files: %w", err)}
+		}
 		log.Error(err, "Failed to capture deleted files")
 	}
 	return nil
