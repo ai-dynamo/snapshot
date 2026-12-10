@@ -54,6 +54,7 @@ import (
 )
 
 type groupHarnessHooks struct {
+	storage           *storeAccess
 	restore           func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error)
 	hookExec          lifecyclehooks.Execer
 	hookHTTP          *http.Client
@@ -486,6 +487,9 @@ func (h *groupHarness) buildController() (*NodeController, <-chan struct{}) {
 	// These scenarios supply work orders and publications directly.
 	w.snapshotBoundFn = snapshotAlwaysBound
 	w.storage = storeAccess{}
+	if hooks.storage != nil {
+		w.storage = *hooks.storage
+	}
 	w.manifests.fetch = nil
 	if hooks.hookHTTP != nil {
 		w.hookHTTP = hooks.hookHTTP

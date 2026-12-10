@@ -82,6 +82,13 @@ be running or suspended.
 kubectl get podgroupsnapshot <name> -n <ns> -o jsonpath='{.status.members}'
 ```
 
+A member also waits for its `PodSnapshot` to bind to its
+`PodSnapshotContent` and for the capture store to become usable.
+It fails with `DeadlineExceeded` if either is still pending at the group deadline.
+Check the member's `status.boundSnapshotContentName` and its content's
+`spec.storage`. The agent logs `StoreUnavailable` with the cause each time a
+store lookup fails. Run `kubectl get snapshotstore <name>` to check that store.
+
 The `nvidia.com/snapshot-source-cleanup` finalizer protects the source
 while a member checkpoints. If the work order is being deleted, or the attempt
 failed and the member has no final status, check the agent log on the source

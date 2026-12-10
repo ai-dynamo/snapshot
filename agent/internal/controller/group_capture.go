@@ -53,6 +53,7 @@ type memberCapture struct {
 	captureStatus       contentStatus
 	readiness           checkpointReadiness
 	staging             stagingGuard
+	storage             *storeAccess
 	podGroups           *podGroups
 	now                 func() time.Time
 	runtime             snapshotruntime.Runtime
@@ -68,7 +69,7 @@ func (w *NodeController) newMemberCapture() *memberCapture {
 	return &memberCapture{
 		config: w.config, client: w.client, clientset: w.clientset, contentIndexer: w.contentIndexer,
 		checkpointGates: &w.checkpointGates, hookExec: w.hookExec, hookHTTP: w.hookHTTP,
-		captureStatus: w.captureStatus, readiness: w.readiness, staging: w.staging, podGroups: w.podGroups, now: w.nowFn,
+		captureStatus: w.captureStatus, readiness: w.readiness, staging: w.staging, storage: &w.storage, podGroups: w.podGroups, now: w.nowFn,
 		runtime: w.runtime, checkpoint: w.checkpointMemberFn, captureQueue: w.captureQueue,
 		capturingContainers: &w.capturingContainers, startedCaptures: &w.startedCaptures,
 	}
@@ -386,6 +387,7 @@ func (w *memberCapture) recordedSource(content *snapshotv1alpha1.PodSnapshotCont
 }
 
 type memberCaptureTarget struct {
+	store                captureStore
 	pod                  *corev1.Pod
 	artifact             captureArtifact
 	container            captureContainer
@@ -434,14 +436,12 @@ func (w *memberCapture) runGroupCheckpoint(
 
 	left := false
 	defer failMemberOnPanic(ctx, session, &left)
-	storeID := ""
-	if content.Spec.Storage != nil {
-		storeID = content.Spec.Storage.StoreID
-	}
 	budget := w.config.Checkpoint.ResolveRetryLimit(content.Spec.CheckpointRetryLimit)
 	start := memberCaptureStart{worker: w, content: content, containerID: target.container.runtimeID}
 	params.StartedAt = time.Now()
-	params.StoreID = storeID
+	params.StoreID = target.store.id
+	params.Storage = target.store.backend
+	params.Origin = target.store.origin
 	params.DumpRetriesRemaining = budget
 	params.DumpWorthRepeating = w.staging.dumpWorthRepeating(ctx, params.ContainerPID)
 	params.OnDumpRepeat = func(repeat int, dumpErr error) {
@@ -1047,8 +1047,18 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	if err := w.staging.checkStagingCapacity(ctx, container.pid); err != nil {
 		return w.failBeforeJoin(ctx, content, pod, reasonImageTooLarge, err)
 	}
+	// A member waits for its store before joining and leaves the source alone.
+	storeCtx, cancelStore := context.WithDeadline(ctx, member.deadline)
+	store, err := w.storage.forCapture(storeCtx, content)
+	cancelStore()
+	if !w.now().Before(member.deadline) {
+		return w.failBeforeJoin(ctx, content, pod, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
+	}
+	if err != nil {
+		return fmt.Errorf("resolve the member's capture store: %w", err)
+	}
 	return w.runGroupCheckpoint(ctx, content, member, memberCaptureTarget{
-		pod: pod, artifact: artifact, container: container, cuInterposeRequested: cuInterposeRequested,
+		store: store, pod: pod, artifact: artifact, container: container, cuInterposeRequested: cuInterposeRequested,
 	})
 }
 
