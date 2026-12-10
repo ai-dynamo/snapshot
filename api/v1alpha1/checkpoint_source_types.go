@@ -55,7 +55,11 @@ type NvidiaCheckpointSource struct {
 // they identify a physical card rather than describe what a restore target has
 // to match.
 type NvidiaCheckpointSourceInstance struct {
-	// ProductName is the GPU model, as nvidia-smi reports it.
+	// ProductName is the GPU model. The agent reads it from the driver's procfs,
+	// or from nvidia-smi in the container if procfs cannot be used or does not
+	// name the GPU. If a GPU listed from procfs gets no name, the field keeps
+	// the procfs value: "Unknown", or absent for an empty model. The gpu-model
+	// check treats both as no model.
 	// +optional
 	ProductName string `json:"productName,omitempty"`
 }
