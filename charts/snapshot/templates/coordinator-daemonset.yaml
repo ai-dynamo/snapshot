@@ -1,0 +1,151 @@
+{{- if (.Values.podGroups).enabled }}
+{{- include "snapshot.validateCoordinator" . }}
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ include "snapshot.coordinatorName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "snapshot.labels" . | nindent 4 }}
+    app.kubernetes.io/component: snapshot-coordinator
+spec:
+  selector:
+    matchLabels:
+      {{- include "snapshot.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: snapshot-coordinator
+  template:
+    metadata:
+      labels:
+        {{- include "snapshot.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: snapshot-coordinator
+      {{- if .Values.openshift.enabled }}
+      annotations:
+        openshift.io/required-scc: restricted-v2
+      {{- end }}
+    spec:
+      serviceAccountName: {{ include "snapshot.coordinatorName" . }}
+      {{- with .Values.daemonset.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      tolerations:
+        - operator: Exists
+        {{- with .Values.daemonset.tolerations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      affinity:
+        nodeAffinity:
+          {{- include "snapshot.agentNodeAffinity" . | nindent 10 }}
+      {{- with .Values.daemonset.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        {{- if not .Values.openshift.enabled }}
+        runAsUser: 65532
+        runAsGroup: 65532
+        {{- end }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: coordinator
+          image: {{ include "snapshot.agentImage" . | quote }}
+          imagePullPolicy: {{ .Values.image.agent.pullPolicy }}
+          command:
+            - /usr/local/bin/snapshot-coordinator
+          args:
+            - --node-name=$(NODE_NAME)
+            - {{ printf "--agent-namespace=%s" .Release.Namespace | quote }}
+            - {{ printf "--agent-service-account=%s" (include "snapshot.serviceAccountName" .) | quote }}
+            - --listen-address=$(POD_IP)
+            - {{ printf "--token-audience=%s" (include "snapshot.coordinatorTokenAudience" .) | quote }}
+            - {{ printf "--tls-cert-dir=%s" (include "snapshot.coordinatorTLSDir" .) | quote }}
+            - {{ printf "--port=%d" (int64 .Values.coordinator.port) | quote }}
+            - {{ printf "--health-port=%s" (include "snapshot.coordinatorHealthPort" .) | quote }}
+            - {{ printf "--max-memory-bytes=%d" (int64 .Values.coordinator.maxMemoryBytes) | quote }}
+            {{- with .Values.coordinator.memberBytes }}
+            - {{ printf "--member-bytes=%d" (int64 .) | quote }}
+            {{- end }}
+            {{- with .Values.coordinator.maxValueBytes }}
+            - {{ printf "--max-value-bytes=%d" (int64 .) | quote }}
+            {{- end }}
+            {{- with .Values.coordinator.maxLibraryValueBytes }}
+            - {{ printf "--max-library-value-bytes=%d" (int64 .) | quote }}
+            {{- end }}
+            {{- with .Values.coordinator.maxLibraryKeys }}
+            - {{ printf "--max-library-keys=%d" (int64 .) | quote }}
+            {{- end }}
+          env:
+            # Override the agent image's default GPU and driver access.
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            {{- if ((.Values.coordinator.resources).limits).memory }}
+            # The coordinator sets Go's soft limit below the container limit.
+            - name: SNAPSHOT_COORDINATOR_MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  resource: limits.memory
+            {{- end }}
+          ports:
+            - name: coordinator
+              containerPort: {{ .Values.coordinator.port }}
+              protocol: TCP
+            - name: health
+              containerPort: {{ include "snapshot.coordinatorHealthPort" . }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.coordinator.resources | nindent 12 }}
+          volumeMounts:
+            - name: coordinator-tls
+              mountPath: {{ include "snapshot.coordinatorTLSDir" . }}
+              readOnly: true
+            # /tmp holds the control buckets' file store, a few hundred KB per
+            # session for honest use.
+            - name: coordinator-tmp
+              mountPath: /tmp
+      volumes:
+        # The operator can issue the certificate after this Pod starts.
+        # The kubelet fills the volume when the Secret appears.
+        - name: coordinator-tls
+          secret:
+            secretName: {{ include "snapshot.coordinatorServingSecretName" . | quote }}
+            optional: true
+            items:
+              - key: tls.crt
+                path: tls.crt
+              - key: tls.key
+                path: tls.key
+        # The coordinator's /tmp is a tmpfs. Writes past sizeLimit fail.
+        - name: coordinator-tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ include "snapshot.coordinatorTmpSizeLimit" . | quote }}
+{{- end }}

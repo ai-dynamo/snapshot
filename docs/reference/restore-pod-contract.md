@@ -306,15 +306,25 @@ target, err := podcontract.BuildGroupTarget(
 ```
 
 The startup probe checks every second with `failureThreshold: 2147483647`, so
-it does not expire in practice. Once an attempt exists and one of its Pods
-is scheduled, the formation timeout bounds the wait for the group to form.
-The restore deadline bounds the restore from formation. The workload owner
-bounds the wait until the snapshot exists and the first group Pod is
-scheduled. If that wait expires, the owner deletes the Pods.
+it does not expire in practice. The formation timeout starts when the operator
+first sees a recorded Pod on a node. The restore deadline starts at formation.
+The workload owner bounds the wait before the formation timeout starts. If
+that wait expires, the owner deletes the Pods. While the named
+`PodGroupSnapshot` is missing or being deleted, the Pod waits and the operator
+reports a Normal `SnapshotPending` Event that names the snapshot. The
+operator rechecks after 10 minutes and tries to refresh the Event if the
+snapshot is still unavailable.
 
 The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's
 `resourceVersion`. A claimed Pod serves one restore attempt.
+
+If the agent reports a group-level failure, it writes
+`nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
+Pod status update. The operator uses the group reason if it meets the member
+reason format and length limits. Otherwise, it uses the `Restored` reason
+and includes the group failure details in the member message.
+See [Pod Group Conditions](api.md#pod-group-conditions).
 
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
