@@ -1439,13 +1439,18 @@ def assert_restored_state(
     gpu: bool,
     container: str | None = None,
     proxy: bool = True,
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+    restore_done: str | None = None,
 ) -> str:
     """Check the restored workload's state, inside the restored container.
 
     With proxy, also check that the restore proxy is PID 1, and that
     restore-complete names the restored workload. Agents from before the
     proxy, in upgrade tests, and nodes without it restore without it.
+    restore_done is where the restoring agent writes restore-complete, which
+    moved in 0.4.
     """
+    restore_done = restore_done or RESTORE_DONE
     proxy = proxy and restore_proxy()
     expected_gpu = source_token if gpu else "disabled"
     # The restored process: the CUDA program, or the CPU loop, whose script
@@ -1457,7 +1462,7 @@ def assert_restored_state(
     proxy_checks = f"""
     IFS= read -r -d '' pid_1_program < {PROC_ROOT}/1/cmdline
     test "$pid_1_program" = {RESTORE_PROXY}
-    restored_pid="$(sed -n 's/^pid=//p' {RESTORE_DONE})"
+    restored_pid="$(sed -n 's/^pid=//p' {restore_done})"
     test -n "$restored_pid"
     tr '\\0' ' ' < "{PROC_ROOT}/$restored_pid/cmdline" | grep -qF {shlex.quote(restored_command)}
     """
@@ -1466,7 +1471,7 @@ def assert_restored_state(
     source_token={shlex.quote(source_token)}
     restore_token={shlex.quote(restore_token)}
     expected_gpu={shlex.quote(expected_gpu)}
-    test -f {RESTORE_DONE}
+    test -f {restore_done}
     {proxy_checks if proxy else ""}
     test "$(cat {FILE_TOKEN})" = "$source_token"
     grep -F "cpu=$source_token" {OBSERVATIONS}

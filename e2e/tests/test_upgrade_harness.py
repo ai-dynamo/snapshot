@@ -157,6 +157,20 @@ def test_restore_proxy_starts_with_0_2(tag: str, proxy: bool) -> None:
     assert scenarios.has_restore_proxy(tag) is proxy
 
 
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+@pytest.mark.parametrize(
+    ("tag", "restore_done"),
+    [
+        ("v0.3.0", "/snapshot-control/restore-complete"),
+        ("v0.4.0-rc.1", "/tmp/snapshot-restore/restore-complete"),
+        ("v0.4.0", "/tmp/snapshot-restore/restore-complete"),
+        ("v0.0.0-g1a2b3c4d", "/tmp/snapshot-restore/restore-complete"),
+    ],
+)
+def test_restore_sentinels_move_to_the_container_with_0_4(tag: str, restore_done: str) -> None:
+    assert scenarios.restore_done_path(tag) == restore_done
+
+
 @pytest.mark.parametrize(
     ("name", "upgraded", "agent"),
     [

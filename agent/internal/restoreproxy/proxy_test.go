@@ -32,7 +32,7 @@ type proxyRun struct {
 	exit    chan int
 }
 
-// startProxy runs the proxy in its own control directory. args are the proxy's
+// startProxy runs the proxy in its own sentinel directory. args are the proxy's
 // own arguments: "--" and the container's command.
 func startProxy(t *testing.T, pollInterval time.Duration, args ...string) *proxyRun {
 	t.Helper()
@@ -43,7 +43,7 @@ func startProxyIn(t *testing.T, dir string, pollInterval time.Duration, args ...
 	t.Helper()
 	r := &proxyRun{dir: dir, signals: make(chan os.Signal, 4), exit: make(chan int, 1)}
 	cfg := Config{
-		ControlDir:   r.dir,
+		SentinelDir:  r.dir,
 		Args:         args,
 		ProcRoot:     "/proc",
 		Signals:      r.signals,
@@ -96,17 +96,17 @@ func pidFile(pid int) string {
 	return string(podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: pid}))
 }
 
-func TestRunRefusesSpentRestore(t *testing.T) {
+func TestRunRefusesResultLeftByEarlierContainer(t *testing.T) {
 	for _, name := range []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, name)
 			require.NoError(t, os.WriteFile(path, []byte("pid=1\n"), 0o644))
 
-			code := Run(Config{ControlDir: dir, ProcRoot: "/proc", Log: testr.New(t)})
+			code := Run(Config{SentinelDir: dir, ProcRoot: "/proc", Log: testr.New(t)})
 
 			assert.Equal(t, podcontract.RestoreNotRepeatableExitCode, code)
-			assert.FileExists(t, path, "the proxy must never delete a control file")
+			assert.FileExists(t, path, "the proxy must never delete a restore result file")
 		})
 	}
 }
@@ -133,6 +133,37 @@ func TestRunWakesOnInotify(t *testing.T) {
 	assert.Equal(t, 0, r.exitCode(t))
 }
 
+// The proxy starts before the agent writes anything, so it creates the
+// directory itself to watch it.
+func TestRunCreatesSentinelDirToWatch(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "tmp", "snapshot-restore")
+	r := startProxyIn(t, dir, time.Hour)
+	pid := startChild(t, "exit 0")
+	r.assertRunning(t)
+	assert.DirExists(t, dir)
+
+	r.complete(t, pidFile(pid))
+
+	assert.Equal(t, 0, r.exitCode(t))
+}
+
+// A proxy that cannot create the directory, as a user without write access to
+// /tmp, polls for the result the agent writes.
+func TestRunPollsWhenSentinelDirCannotBeCreated(t *testing.T) {
+	mkdirAllFn = func(string, os.FileMode) error { return fs.ErrPermission }
+	t.Cleanup(func() { mkdirAllFn = os.MkdirAll })
+	dir := filepath.Join(t.TempDir(), "snapshot-restore")
+	r := startProxyIn(t, dir, 10*time.Millisecond)
+	pid := startChild(t, "exit 0")
+	r.assertRunning(t)
+
+	// The agent creates the directory as it writes the result.
+	require.NoError(t, os.Mkdir(dir, 0o755))
+	r.complete(t, pidFile(pid))
+
+	assert.Equal(t, 0, r.exitCode(t))
+}
+
 // The agent normally kills the container on a failed restore. When it cannot,
 // restore-failed is the proxy's only way to learn that no restore is coming.
 func TestRunExitsWhenRestoreFailsWhileWaiting(t *testing.T) {
@@ -143,7 +174,7 @@ func TestRunExitsWhenRestoreFailsWhileWaiting(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("failed\n"), 0o644))
 
 	assert.Equal(t, podcontract.RestoreNotRepeatableExitCode, r.exitCode(t))
-	assert.FileExists(t, path, "the proxy must never delete a control file")
+	assert.FileExists(t, path, "the proxy must never delete a restore result file")
 }
 
 func TestRunSignalBeforeRestore(t *testing.T) {
@@ -269,7 +300,7 @@ func newColdStartFake(t *testing.T) *coldStartFake {
 // run calls Run directly, for a request that is already there at start.
 func (f *coldStartFake) run(t *testing.T, args []string) int {
 	t.Helper()
-	return Run(Config{ControlDir: f.dir, Args: args, ProcRoot: "/proc", PollInterval: time.Hour, Log: testr.New(t)})
+	return Run(Config{SentinelDir: f.dir, Args: args, ProcRoot: "/proc", PollInterval: time.Hour, Log: testr.New(t)})
 }
 
 func (f *coldStartFake) requestColdStart(t *testing.T) {
@@ -466,7 +497,7 @@ func TestHelperProcess(t *testing.T) {
 	if dir == "" {
 		t.Skip("only runs as the process TestRunColdStartRealExec starts")
 	}
-	os.Exit(Run(Config{ControlDir: dir, Args: flag.Args(), ProcRoot: "/proc", PollInterval: time.Hour, Log: logr.Discard()}))
+	os.Exit(Run(Config{SentinelDir: dir, Args: flag.Args(), ProcRoot: "/proc", PollInterval: time.Hour, Log: logr.Discard()}))
 }
 
 func TestContainerCommand(t *testing.T) {
@@ -531,14 +562,6 @@ func TestExitCode(t *testing.T) {
 			assert.Equal(t, tc.want, exitCode(tc.status))
 		})
 	}
-}
-
-func TestControlDirFromEnv(t *testing.T) {
-	t.Setenv(podcontract.SnapshotControlDirEnv, "")
-	assert.Equal(t, podcontract.SnapshotControlMountPath, ControlDirFromEnv())
-
-	t.Setenv(podcontract.SnapshotControlDirEnv, "/custom")
-	assert.Equal(t, "/custom", ControlDirFromEnv())
 }
 
 func TestReadCmdline(t *testing.T) {

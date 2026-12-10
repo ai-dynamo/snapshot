@@ -15,10 +15,10 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
 
-// fakeContainer lays out procRoot/<pid>/root/snapshot-control, as the agent
-// sees a container through /host/proc, and returns procRoot, the PID and the
-// control directory. The PID is arbitrary: nothing reads the real /proc.
-func fakeContainer(t *testing.T) (procRoot string, pid int, controlDir string) {
+// fakeContainerControlDir lays out procRoot/<pid>/root/snapshot-control, as
+// the agent sees a container through /host/proc, and returns procRoot, the PID
+// and the control directory. The PID is arbitrary: nothing reads the real /proc.
+func fakeContainerControlDir(t *testing.T) (procRoot string, pid int, controlDir string) {
 	t.Helper()
 	procRoot = t.TempDir()
 	pid = 4242
@@ -29,80 +29,13 @@ func fakeContainer(t *testing.T) (procRoot string, pid int, controlDir string) {
 	return procRoot, pid, controlDir
 }
 
-func readSentinel(t *testing.T, path string) string {
-	t.Helper()
-	info, err := os.Lstat(path)
-	if err != nil {
-		t.Fatalf("sentinel not found: %v", err)
-	}
-	if !info.Mode().IsRegular() {
-		t.Fatalf("sentinel %s is %v, not a regular file", path, info.Mode())
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(data)
-}
-
-func TestWriteControlSentinelCreatesAndOverwrites(t *testing.T) {
-	procRoot, pid, controlDir := fakeContainer(t)
-
-	for _, contents := range []string{"pid=1\n", "pid=2\n"} {
-		if err := writeControlSentinel(procRoot, pid, "restore-complete", []byte(contents)); err != nil {
-			t.Fatalf("writeControlSentinel: %v", err)
-		}
-		if got := readSentinel(t, filepath.Join(controlDir, "restore-complete")); got != contents {
-			t.Errorf("sentinel = %q, want %q", got, contents)
-		}
-	}
-	entries, err := os.ReadDir(controlDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(entries) != 1 {
-		t.Errorf("control dir has %d entries, want only the sentinel", len(entries))
-	}
-}
-
-// Existing entries in the control directory are replaced, not written into.
-func TestWriteControlSentinelReplacesExistingEntries(t *testing.T) {
-	for name, entry := range map[string]string{
-		"a temporary name": ".restore-complete.tmp",
-		"the final name":   "restore-complete",
-	} {
-		t.Run(name, func(t *testing.T) {
-			procRoot, pid, controlDir := fakeContainer(t)
-			target := filepath.Join(t.TempDir(), "target")
-			if err := os.WriteFile(target, []byte("original\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(target, filepath.Join(controlDir, entry)); err != nil {
-				t.Fatal(err)
-			}
-
-			if err := writeControlSentinel(procRoot, pid, "restore-complete", []byte("pid=42\n")); err != nil {
-				t.Fatalf("writeControlSentinel: %v", err)
-			}
-
-			if got, _ := os.ReadFile(target); string(got) != "original\n" {
-				t.Errorf("link target = %q, want it unchanged", got)
-			}
-			if got := readSentinel(t, filepath.Join(controlDir, "restore-complete")); got != "pid=42\n" {
-				t.Errorf("sentinel = %q, want %q", got, "pid=42\n")
-			}
-		})
-	}
-}
-
 // The control directory's path resolves inside the container's root.
-func TestWriteControlSentinelResolvesInContainerRoot(t *testing.T) {
-	procRoot, pid, controlDir := fakeContainer(t)
-	root := filepath.Dir(controlDir)
+func TestOpenContainerControlDirResolvesInContainerRoot(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
 	if err := os.Remove(controlDir); err != nil {
 		t.Fatal(err)
 	}
-	inRoot := filepath.Join(root, "elsewhere")
+	inRoot := filepath.Join(filepath.Dir(controlDir), "elsewhere")
 	if err := os.Mkdir(inRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -111,40 +44,48 @@ func TestWriteControlSentinelResolvesInContainerRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := writeControlSentinel(procRoot, pid, "restore-failed", []byte("x\n")); err != nil {
-		t.Fatalf("writeControlSentinel: %v", err)
+	dir, err := openContainerControlDir(procRoot, pid)
+	if err != nil {
+		t.Fatalf("openContainerControlDir: %v", err)
 	}
+	defer dir.Close()
 
-	if got := readSentinel(t, filepath.Join(inRoot, "restore-failed")); got != "x\n" {
-		t.Errorf("sentinel = %q, want %q", got, "x\n")
+	got, err := dir.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.Stat(inRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(got, want) {
+		t.Errorf("opened %s, want %s", dir.Name(), inRoot)
 	}
 }
 
-func TestWriteControlSentinelErrors(t *testing.T) {
-	procRoot, pid, _ := fakeContainer(t)
-	for name, tc := range map[string]struct {
-		pid  int
-		name string
-	}{
-		"PID 0":              {pid: 0, name: "restore-complete"},
-		"negative PID":       {pid: -1, name: "restore-complete"},
-		"no such container":  {pid: pid + 1, name: "restore-complete"},
-		"a path, not a name": {pid: pid, name: "../restore-complete"},
+func TestOpenContainerControlDirErrors(t *testing.T) {
+	procRoot, pid, _ := fakeContainerControlDir(t)
+	for name, hostPID := range map[string]int{
+		"PID 0":             0,
+		"negative PID":      -1,
+		"no such container": pid + 1,
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := writeControlSentinel(procRoot, tc.pid, tc.name, nil); err == nil {
+			if dir, err := openContainerControlDir(procRoot, hostPID); err == nil {
+				dir.Close()
 				t.Fatal("expected an error")
 			}
 		})
 	}
 }
 
-func TestWriteControlSentinelWithoutControlDir(t *testing.T) {
-	procRoot, pid, controlDir := fakeContainer(t)
+func TestOpenContainerControlDirWithoutControlDir(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
 	if err := os.Remove(controlDir); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeControlSentinel(procRoot, pid, "restore-complete", nil); err == nil {
+	if dir, err := openContainerControlDir(procRoot, pid); err == nil {
+		dir.Close()
 		t.Fatal("expected an error for a missing control mount")
 	}
 }
@@ -165,7 +106,7 @@ func TestWriteRefreshEnvironment(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			procRoot, pid, controlDir := fakeContainer(t)
+			procRoot, pid, controlDir := fakeContainerControlDir(t)
 			process := &specs.Process{Env: tt.env, User: specs.User{UID: uint32(uid), GID: uint32(gid)}}
 
 			if err := writeRefreshEnvironment(procRoot, pid, process); err != nil {
@@ -196,7 +137,7 @@ func TestWriteRefreshEnvironmentGivesTheFileAway(t *testing.T) {
 	if os.Getuid() != 0 {
 		t.Skip("only root can give a file to another user")
 	}
-	procRoot, pid, controlDir := fakeContainer(t)
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
 	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: 65534, GID: 65533}}
 
 	if err := writeRefreshEnvironment(procRoot, pid, process); err != nil {
@@ -218,7 +159,7 @@ func TestWriteRefreshEnvironmentFailsWithoutTheOwner(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root can give the file to any user")
 	}
-	procRoot, pid, controlDir := fakeContainer(t)
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
 	process := &specs.Process{Env: []string{"A=b"}, User: specs.User{UID: 0, GID: 0}}
 
 	if err := writeRefreshEnvironment(procRoot, pid, process); err == nil {
@@ -234,49 +175,9 @@ func TestWriteRefreshEnvironmentFailsWithoutTheOwner(t *testing.T) {
 }
 
 func TestWriteRefreshEnvironmentWithoutProcess(t *testing.T) {
-	procRoot, pid, _ := fakeContainer(t)
+	procRoot, pid, _ := fakeContainerControlDir(t)
 	if err := writeRefreshEnvironment(procRoot, pid, nil); err == nil {
 		t.Fatal("writeRefreshEnvironment without a process: want an error")
-	}
-}
-
-func TestControlSentinelExists(t *testing.T) {
-	procRoot, pid, controlDir := fakeContainer(t)
-	check := func(wantExists, wantErr bool) {
-		t.Helper()
-		exists, err := controlSentinelExists(procRoot, pid, "restore-complete")
-		if (err != nil) != wantErr {
-			t.Fatalf("err = %v, want error %v", err, wantErr)
-		}
-		if exists != wantExists {
-			t.Fatalf("exists = %v, want %v", exists, wantExists)
-		}
-	}
-
-	check(false, false) // nothing there
-
-	path := filepath.Join(controlDir, "restore-complete")
-	if err := os.Symlink(filepath.Join(t.TempDir(), "anything"), path); err != nil {
-		t.Fatal(err)
-	}
-	check(false, true) // not a regular file
-
-	if err := os.Remove(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	check(true, false)
-}
-
-func TestControlSentinelExistsWithoutControlDir(t *testing.T) {
-	procRoot, pid, controlDir := fakeContainer(t)
-	if err := os.Remove(controlDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := controlSentinelExists(procRoot, pid, "restore-complete"); err == nil {
-		t.Fatal("expected an error for a missing control mount")
 	}
 }
 

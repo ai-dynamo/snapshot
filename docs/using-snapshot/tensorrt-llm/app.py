@@ -22,6 +22,7 @@ os.environ["TORCHINDUCTOR_COMPILE_THREADS"] = "1"
 from tensorrt_llm import LLM, SamplingParams
 
 CONTROL_DIR = Path(os.environ.get("SNAPSHOT_CONTROL_DIR", "/snapshot-control"))
+RESTORE_COMPLETE = Path("/tmp/snapshot-restore/restore-complete")
 # Small single-GPU sizing so the example fits alongside other GPU tenants and
 # keeps the checkpoint artifact small. Override through the Pod template.
 MAX_NUM_TOKENS = int(os.environ.get("TRTLLM_MAX_NUM_TOKENS", "1024"))
@@ -159,10 +160,10 @@ def main() -> None:
     )
 
     while True:
-        if CONTROL_DIR.joinpath("restore-complete").exists():
+        if RESTORE_COMPLETE.exists():
             # The restore connects this process's output to the restore
             # container's log. Also record a failure in the control directory,
-            # next to the success sentinel, where tools can read it.
+            # where tools can read it.
             try:
                 progress = CONTROL_DIR.joinpath("trtllm-restore-progress")
                 with phase("wake"):

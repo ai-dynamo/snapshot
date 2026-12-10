@@ -102,6 +102,22 @@ def has_restore_proxy(agent_tag: str) -> bool:
     return has_feature(agent_tag, RESTORE_PROXY_RELEASE)
 
 
+# The first release whose agent writes restore-complete in the restore
+# container's own filesystem, not on the control volume.
+# TODO: Temporary until no upgrade test starts from a release before v0.4.0,
+# which is after v0.6.0 while the tests start from the last three minor
+# releases. Then delete this, restore_done_path and its test,
+# workloads.LEGACY_RESTORE_DONE, and the restore_done parameters and arguments.
+RESTORE_SENTINEL_DIR_RELEASE = (0, 4)
+
+
+def restore_done_path(agent_tag: str) -> str:
+    """Where the agent at agent_tag writes restore-complete."""
+    if has_feature(agent_tag, RESTORE_SENTINEL_DIR_RELEASE):
+        return workloads.RESTORE_DONE
+    return workloads.LEGACY_RESTORE_DONE
+
+
 # Agents before this release don't record the security labels of a
 # checkpointed process. A newer agent needs them to restore into a container
 # under an LSM profile, such as AppArmor, so on such a node it refuses an older
@@ -172,10 +188,18 @@ def restore_from_snapshot(
     """
     namespace = ctx.config.namespace
     run = state.run
+    agent_tag = restoring_agent_tag(ctx, upgraded=upgraded)
+    # TODO: Temporary until no upgrade test starts from a release before v0.4.0.
+    restore_done = restore_done_path(agent_tag)
     delete_source(ctx, state)
     k8s.create_pod(
         lifecycle.restore_pod(
-            config=ctx.config, run=run, gpu=gpu, source_node=state.node, snapshot_name=snapshot_name
+            config=ctx.config,
+            run=run,
+            gpu=gpu,
+            source_node=state.node,
+            snapshot_name=snapshot_name,
+            restore_done=restore_done,
         )
     )
     if not restore_succeeded(namespace, run.restore_pod, checkpointed_by=ctx.settings.from_tag):
@@ -188,7 +212,8 @@ def restore_from_snapshot(
         restore_token=run.restore_token,
         checkpoint_observations=state.observations,
         gpu=gpu,
-        proxy=has_restore_proxy(restoring_agent_tag(ctx, upgraded=upgraded)),
+        proxy=has_restore_proxy(agent_tag),
+        restore_done=restore_done,
     )
     return pod
 

@@ -158,7 +158,7 @@ func TestRunRestorePanicFailsTheDestination(t *testing.T) {
 		panic("boom")
 	}
 	var sentinels []string
-	w.writeControlSentinelFn = func(_ int, name string, _ []byte) error {
+	w.writeRestoreSentinelFn = func(_ int, name string, _ []byte) error {
 		sentinels = append(sentinels, name)
 		return nil
 	}
