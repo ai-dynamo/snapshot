@@ -266,6 +266,12 @@ commit-level history for each release is on its
   namespace share them, unless an SCC or `seLinuxOptions.level` sets others
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
+- The restore proxy forwards every signal it can catch to the restored process,
+  not only `SIGTERM`, `SIGINT`, `SIGHUP`, `SIGQUIT`, `SIGUSR1`, and `SIGUSR2`.
+  A restored workload whose stop signal is another one, such as the `SIGWINCH`
+  of the `httpd` image, now receives it when its Pod is deleted. Before, it was
+  killed at the end of the grace period. See
+  [Restore Pod Contract](docs/reference/restore-pod-contract.md).
 
 ### Deprecated
 
