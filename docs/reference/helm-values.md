@@ -141,7 +141,7 @@ payload checksums.
 | `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; on RHCOS 9.6+, set `false` and `seccomp.applyToSourcePods=false`).          |
 | `seccomp.applyToSourcePods`    | `true`                                  | Set the block-iouring seccomp profile on SnapshotJob source Pods; `false` sets none and keeps any profile the `podTemplate` sets itself. On OpenShift, see [Install on OpenShift](../get-started/installation.md#install-on-openshift). |
 | `rbac.create`                  | `true`                                  | Create RBAC for the agent, operator, and any enabled coordinator. |
-| `serviceAccount.create`        | `true`                                  | Create the agent service account.                                                                                                         |
+| `serviceAccount.create`        | `true`                                  | Create the agent service account. `rbac.create` creates the operator's service account. With `rbac.create: false`, create that service account in the release namespace. Its name is the release's full name with `-operator` appended, for example `snapshot-operator`. The operator pod does not start without it. |
 | `serviceAccount.annotations` | `{}` | Annotations for the service account that the agent and PageBroker share, for example to bind a workload identity. Applied only with `serviceAccount.create: true`, and a change does not restart the agent; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
 ## Pod Groups
