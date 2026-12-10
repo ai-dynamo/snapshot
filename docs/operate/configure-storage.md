@@ -67,6 +67,42 @@ The named claim must support `ReadWriteMany`. Access modes are immutable, so a
 `ReadWriteOnce` claim cannot be converted in place. Create a new RWX claim and, if
 the existing checkpoints are needed, copy them over once.
 
+### Add Claims for PVC Stores
+
+A PVC `SnapshotStore` can name the snapshot volume or a claim listed in
+`storage.pvc.claimNames`. The operator, the agent and PageBroker mount each
+listed claim at `/checkpoints/.claims/<claimName>`.
+
+With `operator.bindNewContents` on, a store on a listed claim can become `Ready`
+after its checks pass, for example when the store directory is writable and no
+other store has the same location; with it off, the operator checks only the
+default store. Turn it on after the
+agent rollout finishes; see
+[Enable Artifact Addressing](#enable-artifact-addressing). New snapshots still
+bind only through the store at the location of the `storage.*` values; see
+[Default Store](#default-store).
+
+To add a claim:
+
+1. Create the claim in the release namespace. It must support `ReadWriteMany`
+2. Make sure the claim is `Bound`. A claim of a storage class with
+   `volumeBindingMode: WaitForFirstConsumer` stays `Pending` until a pod uses
+   it, so bind it first, for example with a temporary pod
+3. Add the claim to `storage.pvc.claimNames` and run `helm upgrade`. The
+   operator and every agent pod restart
+
+The list is the whole set, so an upgrade repeats the claims it keeps. Keep the
+other values of the release too, for example `storage.pvc.create` and
+`storage.pvc.name`: add `--reset-then-reuse-values` to the command, or pass them
+again. Without that, Helm resets them to the chart defaults and the agents mount
+the default claim. See [Upgrade](upgrade.md). The chart
+fails the render when a listed claim does not exist or is not bound.
+`helm template` and a client-side dry run cannot read the cluster, so they skip
+that check. When `storage.type` is `pvc`, the chart also refuses
+`storage.pvc.name` in the list, because that claim is already mounted. With
+listed claims,
+`storage.pvc.basePath` must stay `/checkpoints`.
+
 ### Retention
 
 When the chart creates the PVC, `helm uninstall` does not delete it, so the

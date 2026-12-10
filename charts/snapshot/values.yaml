@@ -121,6 +121,10 @@ storage:
     # Fixed container-local PVC mount path, not a store identity input. Artifacts
     # use the claim root (/); the privileged helper enforces this local mount.
     basePath: /checkpoints
+    # Claims that PVC SnapshotStore objects may name, besides `name`. Each
+    # must be bound and support ReadWriteMany. See "Add Claims for PVC Stores"
+    # in docs/operate/configure-storage.md.
+    claimNames: []
 
   # S3-compatible object storage (when type=s3). Endpoint, region, bucket and
   # prefix are identity inputs: see api/storage.S3.StoreID.
