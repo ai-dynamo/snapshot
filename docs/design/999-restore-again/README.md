@@ -172,7 +172,7 @@ sequenceDiagram
 
 Each destination container's `restore-complete` and `restore-failed` will live in `/tmp/snapshot-restore`, in the container's own root filesystem. The path will be `podcontract.RestoreSentinelDirPath`, and the file names and contents stay as today. A container that starts again gets a new root filesystem, and with it no result. The `cold-start` request of [SNEP-322](https://github.com/ai-dynamo/snapshot/pull/800), added in [#1035](https://github.com/ai-dynamo/snapshot/pull/1035), will move there too, so a new container never finds an earlier request either. The agent records a container that cold-started like any other destination. When that container starts again, the agent restores it again, and a failed restore falls back to a cold start again.
 
-- **Write through the container's root.** The agent opens `/snapshot-control` through `/host/proc/<pid>/root`, resolved inside the container's root ([control.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/runtime/control.go#L48-L71)). It will open the new directory the same way, and create it when it is missing.
+- **Write through the container's root.** The agent opens `/snapshot-control` through `/host/proc/<pid>/root`, resolved inside the container's root ([control.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/runtime/control.go#L48-L71)). It will open the new directory inside the container's root too, without following a link, and create it when it is missing ([Security](#security)).
 - **Wait on it in the restore proxy.** The proxy will read the fixed path, instead of the directory it takes from `SNAPSHOT_CONTROL_DIR` today ([proxy.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/restoreproxy/proxy.go#L49-L56)).
 - **Gate on it at startup.** `podcontract.Build` will point the startup gate at the new path ([restore_pod.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/api/podcontract/restore_pod.go#L440-L450)).
 - **Check it after an agent restart.** Each destination's `restore-complete` decides whether the agent restores the container again, or only runs its `lifecycle.postRestore` action ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1284-L1304)). The check will read the new directory. For a Pod with no `nvidia.com/restore-container-ids` annotation, it will also read the control volume, so it does not restore over a process that an older agent restored. That second read will be removed in the release after this change.
@@ -293,7 +293,13 @@ Each row is the state of one destination container when its agent stops. The mid
 
 ### Security
 
-The results will have the same security properties as today's results on the control volume, which the container also controls.
+Today the agent writes the results into `/snapshot-control`, a mount point that the workload cannot replace. `/tmp` belongs to the workload, which can make `snapshot-restore` a link to another directory, such as a mounted volume. The agent runs as root, so it will not follow a link on that path:
+
+- It will open `/tmp` with `openat2` and `RESOLVE_IN_ROOT | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`.
+- It will create `snapshot-restore` with `mkdirat` relative to that descriptor, and open it with `O_NOFOLLOW | O_DIRECTORY`.
+- It will create the result files relative to that directory, as it does on the control volume today ([control.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/runtime/control.go#L105-L139)).
+
+A link or a file at that name fails the restore, with a reason that names the path.
 
 Anyone who can update the restore Pod can rewrite `nvidia.com/restore-container-ids`. After an agent restart, a rewrite can make the agent restore a running container again, or miss one that started again. It affects only that Pod.
 
