@@ -3,7 +3,7 @@
 
 //! The packaged artifacts under test, the control endpoint, and the coordinator.
 
-use crate::process::{self, Child, socket_dir, work_dir};
+use crate::process::{self, Child, Options, socket_dir, work_dir};
 use crate::{core_abi, cu, cuda, loader, sys};
 use cuinterpose_protocol::{
     Manifest, MemoryLocation, Record, Reply, Request, Response, socket_path,
@@ -12,11 +12,14 @@ use std::env;
 use std::ffi::{CStr, c_char, c_int};
 use std::fs;
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{OnceLock, mpsc};
 use std::thread;
+use std::time::SystemTime;
 
 pub(crate) const BUILD_DIR: &str = "CUINTERPOSE_BUILD_DIR";
 const STATE_FILENAME: &str = "cuinterpose.state";
@@ -111,7 +114,11 @@ pub fn require_host_numa() {
 
 /// Sends one control request to `pid` and returns its result.
 pub fn request(pid: u32, request: &Request) -> Result<Reply, String> {
-    let connection = connect(pid);
+    request_in(&socket_dir(), pid, request)
+}
+
+fn request_in(socket_dir: &Path, pid: u32, request: &Request) -> Result<Reply, String> {
+    let connection = connect(socket_dir, pid);
     cuinterpose_protocol::send(&connection, request, None).unwrap();
     let (response, _) = cuinterpose_protocol::receive::<Response>(&connection).unwrap();
     assert_eq!(response.namespace_pid, pid);
@@ -120,14 +127,14 @@ pub fn request(pid: u32, request: &Request) -> Result<Reply, String> {
 
 /// Sends one control request whose reply cannot be delivered.
 pub fn request_without_reply(pid: u32, request: &Request) {
-    let connection = connect(pid);
+    let connection = connect(&socket_dir(), pid);
     // The endpoint has received the complete request when its reply fails.
     connection.shutdown(Shutdown::Read).unwrap();
     cuinterpose_protocol::send(&connection, request, None).unwrap();
 }
 
-fn connect(pid: u32) -> UnixStream {
-    let path = socket_path(&socket_dir(), pid);
+fn connect(socket_dir: &Path, pid: u32) -> UnixStream {
+    let path = socket_path(socket_dir, pid);
     let connection = cuinterpose_protocol::connect(&path, process::TIMEOUT).unwrap();
     connection.set_read_timeout(Some(process::TIMEOUT)).unwrap();
     connection
@@ -135,7 +142,11 @@ fn connect(pid: u32) -> UnixStream {
 
 /// The records `pid` currently reports.
 pub fn records(pid: u32) -> Vec<Record> {
-    match request(pid, &Request::Inspect { namespace_pid: pid }) {
+    records_in(&socket_dir(), pid)
+}
+
+fn records_in(socket_dir: &Path, pid: u32) -> Vec<Record> {
+    match request_in(socket_dir, pid, &Request::Inspect { namespace_pid: pid }) {
         Ok(Reply::Inspection { records }) => records,
         other => panic!("inspect {pid}: {other:?}"),
     }
@@ -177,24 +188,124 @@ pub struct Coordinated {
 
 /// Runs one coordinator action for `pids` without checking its result.
 pub fn coordinate(action: &str, pids: &[u32], checkpoint_dir: Option<&Path>) -> Coordinated {
+    let command = coordinator(action, &socket_dir(), pids, checkpoint_dir);
+    finish(Child::start(command, format!("coordinator {action}"), None))
+}
+
+fn coordinator(
+    action: &str,
+    socket_dir: &Path,
+    pids: &[u32],
+    checkpoint_dir: Option<&Path>,
+) -> Command {
     let mut command = Command::new(&artifacts().coordinator);
     command
         .env_remove("LD_PRELOAD")
         .arg(action)
         .arg("--socket-dir")
-        .arg(socket_dir());
+        .arg(socket_dir);
     if let Some(directory) = checkpoint_dir {
         command.arg("--checkpoint-dir").arg(directory);
     }
     for pid in pids {
         command.arg("--process").arg(pid.to_string());
     }
-    let mut coordinator = Child::start(command, format!("coordinator {action}"), None);
+    command
+}
+
+fn finish(mut coordinator: Child) -> Coordinated {
     let (status, _, stderr) = coordinator.finish();
     Coordinated {
         success: status.success(),
         stderr,
     }
+}
+
+/// One Pod of a group on this node. Its processes create their control sockets in a
+/// directory of the Pod's own, where only the Pod's own coordinator looks for them, and
+/// that coordinator runs as the relay of the Pod's rank.
+pub struct Pod {
+    pub rank: u32,
+    socket_dir: PathBuf,
+    checkpoint_dir: PathBuf,
+    pids: Vec<u32>,
+}
+
+impl Pod {
+    pub fn new(rank: u32) -> Self {
+        let directory = work_dir().join(format!("pod-{rank}"));
+        let [socket_dir, checkpoint_dir] = ["sockets", "checkpoint"].map(|name| {
+            let directory = directory.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            directory
+        });
+        Self {
+            rank,
+            socket_dir,
+            checkpoint_dir,
+            pids: Vec::new(),
+        }
+    }
+
+    /// Starts `role` as a process of this Pod.
+    pub fn spawn(&mut self, role: &str) -> Child {
+        let options = Options::default().socket_dir(&self.socket_dir);
+        let child = process::spawn_with(role, options);
+        self.pids.push(child.pid());
+        child
+    }
+
+    /// The records that each process of this Pod currently reports.
+    pub fn records(&self) -> Manifest {
+        let pids = self.pids.iter();
+        pids.map(|&pid| (pid, records_in(&self.socket_dir, pid)))
+            .collect()
+    }
+
+    /// The records that this Pod's coordinator saved at `--prepare`.
+    pub fn saved(&self) -> Manifest {
+        let state = fs::read(self.checkpoint_dir.join(STATE_FILENAME)).unwrap();
+        cuinterpose_protocol::decode(&state).unwrap()
+    }
+}
+
+/// Runs one coordinator action for every Pod of a group at once, without checking the
+/// results. Each Pod's coordinator is the relay of its rank, as its agent would start it,
+/// and `session` returns the relay's end of the session socket that the agent serves.
+pub fn coordinate_group(
+    action: &str,
+    pods: &[Pod],
+    session: impl Fn(u32) -> UnixStream,
+) -> Vec<Coordinated> {
+    let ranks: Vec<_> = pods.iter().map(|pod| pod.rank.to_string()).collect();
+    let deadline = SystemTime::now() + 2 * process::TIMEOUT;
+    let deadline = deadline.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let coordinators: Vec<_> = pods
+        .iter()
+        .map(|pod| {
+            let checkpoint_dir = (action != "--inspect").then_some(&*pod.checkpoint_dir);
+            let mut command = coordinator(action, &pod.socket_dir, &pod.pids, checkpoint_dir);
+            let session = session(pod.rank);
+            let inherited = session.as_raw_fd();
+            command
+                .args(["--session-fd", &inherited.to_string()])
+                .args(["--rank", &pod.rank.to_string()])
+                .args(["--relay-ranks", &ranks.join(",")])
+                .args(["--deadline", &deadline.as_secs().to_string()]);
+            // SAFETY: fcntl is async-signal-safe, and the descriptor stays open until
+            // spawn returns.
+            unsafe {
+                command.pre_exec(move || {
+                    let fd = BorrowedFd::borrow_raw(inherited);
+                    rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::empty())?;
+                    Ok(())
+                });
+            }
+            let name = format!("coordinator {action} rank {}", pod.rank);
+            Child::start(command, name, None)
+        })
+        .collect();
+    coordinators.into_iter().map(finish).collect()
 }
 
 /// Prepares and restores `pids`, with a native CUDA checkpoint in between if requested,
@@ -236,7 +347,7 @@ type Step<T> = unsafe extern "C" fn(c_int, *mut T) -> sys::CUresult;
 
 /// Locks, checkpoints, restores, and unlocks every target in turn. The restore gives
 /// each target of `swapped` its two GPUs under each other's device number.
-fn native_checkpoint(pids: &[u32], swapped: &[u32]) {
+pub fn native_checkpoint(pids: &[u32], swapped: &[u32]) {
     assert!(
         process::role().is_none(),
         "run native checkpoints from the test process"

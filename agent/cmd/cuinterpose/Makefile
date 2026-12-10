@@ -53,7 +53,8 @@ test-native: native
 	cd rust && cargo test --locked --release -p cuinterpose-coordinator -p cuinterpose-protocol -p cuinterpose-launch --target $(RUST_ARCH)-unknown-linux-musl
 	build/cuinterpose-launch --library "$(CURDIR)/build/libcuinterpose.so" -- /bin/true
 
-# Writes the artifacts and build/cuinterpose-gpu-tests, which tests them on a GPU host.
+# Writes the artifacts and build/cuinterpose-gpu-tests and build/cuinterpose-fabric-tests,
+# which test them on a GPU host.
 gpu-tests:
 	docker buildx build --platform $(PLATFORM) --target cuinterpose-gpu-tests \
 		--output type=local,dest=build -f ../../Dockerfile ../..

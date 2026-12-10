@@ -1,17 +1,22 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // SPDX-License-Identifier: Apache-2.0
 
-//! Validate participants, coordinate CUDA lifecycle phases, and publish state.
+//! Validate participants, coordinate CUDA lifecycle phases, and publish state, for one Pod
+//! alone or as the relay of one Pod in a group that shares CUDA memory across Pods.
 //!
 //! The exit status tells the agent what a failed run may have done to the Pod's
 //! processes. A usage error exits with 2, and any other failure with 1, except a
 //! `--prepare` that started no BeginCheckpoint exchange with any process, which exits
 //! with `SOURCE_UNCHANGED`. The processes then run on as the coordinator found them. A
 //! coordinator that a signal ends has no status, so the agent must take that for a
-//! failure that may have changed them.
+//! failure that may have changed them. A relay's status describes the processes of its
+//! own Pod only, whatever the other Pods of its group have begun.
 
+#[cfg(test)]
+mod fake_agent;
 mod group;
 mod relay;
+mod session;
 mod state;
 #[cfg(test)]
 mod test_records;
@@ -25,10 +30,11 @@ use cuinterpose_protocol::{
 };
 use group::{GroupPid, Rank};
 use relay::{Command, Mode, Outcome};
+use session::Session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 #[derive(Parser)]
 struct Arguments {
@@ -45,6 +51,48 @@ struct Arguments {
     #[arg(long = "process", required = true, action = clap::ArgAction::Append,
           value_parser = clap::value_parser!(u32).range(1..))]
     processes: Vec<NamespacePid>,
+    /// The coordinator's end of the Unix socket to the attempt's session, which it
+    /// inherits from the agent as this descriptor. The agent keeps the other end. Without
+    /// it, the Pod runs alone.
+    #[arg(long, requires_all = ["rank", "relay_ranks", "deadline"],
+          value_parser = clap::value_parser!(i32).range(0..))]
+    session_fd: Option<i32>,
+    /// This Pod's rank in the group.
+    #[arg(long, requires = "session_fd")]
+    rank: Option<group::Rank>,
+    /// Every rank that runs a relay. The lowest leads the group.
+    #[arg(long, requires = "session_fd", value_delimiter = ',')]
+    relay_ranks: Vec<group::Rank>,
+    /// The attempt's deadline in seconds since the Unix epoch.
+    #[arg(long, requires = "session_fd", value_parser = parse_deadline)]
+    deadline: Option<SystemTime>,
+}
+
+/// The time that `--deadline` names. A relay waits up to `relay::END_WAIT` past it, so
+/// that time must fit the system clock too.
+fn parse_deadline(value: &str) -> Result<SystemTime, String> {
+    let seconds = value.parse::<u64>().map_err(|error| error.to_string())?;
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(seconds))
+        .filter(|deadline| deadline.checked_add(relay::END_WAIT).is_some())
+        .ok_or_else(|| "out of range for the system clock".to_owned())
+}
+
+impl Arguments {
+    /// The group that `--session-fd` and its companions describe, if any.
+    fn group(&self) -> Result<Option<(i32, relay::Group)>> {
+        let Some(fd) = self.session_fd else {
+            return Ok(None);
+        };
+        let required = "--session-fd requires its group arguments";
+        let mut group = relay::Group {
+            rank: self.rank.context(required)?,
+            relays: self.relay_ranks.clone(),
+            deadline: self.deadline.context(required)?,
+        };
+        group.check()?;
+        Ok(Some((fd, group)))
+    }
 }
 
 /// The exit status of a `--prepare` that failed before it started a BeginCheckpoint
@@ -338,6 +386,7 @@ fn coordinate(args: Arguments, source: &mut Source) -> Result<()> {
         args.socket_dir.starts_with('/'),
         "--socket-dir must be an absolute path"
     );
+    let membership = args.group()?;
     let socket_dir = Path::new(&args.socket_dir);
     let mut seen = BTreeSet::new();
     let mut peers = Vec::with_capacity(args.processes.len());
@@ -380,7 +429,15 @@ fn coordinate(args: Arguments, source: &mut Source) -> Result<()> {
             (Mode::Restore, None, Some(saved))
         }
     };
-    relay::run(mode, &mut LocalPod::new(&peers, state, saved, source))
+    let member = match membership {
+        Some((fd, group)) => Some((Session::inherit(fd)?, group)),
+        None => None,
+    };
+    relay::run(
+        member,
+        mode,
+        &mut LocalPod::new(&peers, state, saved, source),
+    )
 }
 
 fn main() -> std::process::ExitCode {
