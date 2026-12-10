@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
 
@@ -20,8 +21,31 @@ const (
 	// RestoreContainerMapAnnotation optionally maps the single captured source
 	// container to one or more restore destinations. Its value is a
 	// comma-separated list of source=destination pairs. When absent, restore
-	// uses the captured container name as the destination.
+	// uses the captured container name as the destination. A group restore
+	// Pod uses one pair when the destination has a different name.
 	RestoreContainerMapAnnotation = "nvidia.com/restore-container-map"
+
+	// RestoreFromGroupAnnotation names the PodGroupSnapshot in the Pod's
+	// namespace. BuildGroupTarget sets it when shaping a new Pod. A Pod without
+	// it is never a group target. The operator indexes Pods by this annotation.
+	RestoreFromGroupAnnotation = "nvidia.com/restore-from-group"
+
+	// RestoreGroupLabelsAnnotation lists the comma-separated label keys that
+	// identify the Pods that restore together. The group key is their key=value
+	// pairs sorted by key. The list must not include nvidia.com/podgroupsnapshot,
+	// which Snapshot reserves for the attempt's snapshot name.
+	RestoreGroupLabelsAnnotation = "nvidia.com/restore-group-labels"
+
+	// RestoreMemberLabelAnnotation names the label whose value must equal a
+	// member ID declared by the group content.
+	// Each Pod's member ID is read from its own label.
+	RestoreMemberLabelAnnotation = "nvidia.com/restore-member-label"
+
+	// RestoreGroupUIDAnnotation holds the UID of the PodGroupRestore that
+	// claimed the Pod. Only the operator writes it, in a patch conditional
+	// on the Pod's resourceVersion. A Pod is claimed once and never rebound.
+	// The claim names the only attempt that may act or report on the Pod.
+	RestoreGroupUIDAnnotation = "nvidia.com/restore-group-uid"
 
 	// SkipCompatCheckAnnotation disables compatibility checks for one restore.
 	SkipCompatCheckAnnotation = "nvidia.com/snapshot-skip-compat-check"
@@ -66,6 +90,10 @@ const (
 	// job file.
 	CUDAJobFilePath = SnapshotControlMountPath + "/" + CUDAJobFileName
 
+	// CoordinationDir is the directory of the control volume reserved for the
+	// rendezvous endpoints of a group member's communication libraries.
+	CoordinationDir = "coordination"
+
 	// RestoreStandbyModeEnv asked standby-aware workload entrypoints to remain
 	// inert until Snapshot replaced them with restored processes. Snapshot
 	// published the name but never injected it.
@@ -95,9 +123,33 @@ const (
 	// Pod's one restore was already used.
 	RestoreFailedFile = "restore-failed"
 
+	// ColdStartFile is an empty file the Snapshot agent writes to tell a
+	// destination container's restore proxy to give up on the restore and run
+	// the container's own command in its place (an in-place cold start).
+	ColdStartFile = "cold-start"
+
+	// RefreshEnvironmentFile is written by the Snapshot agent before it
+	// restores into a destination container, so it exists before
+	// RestoreCompleteFile does. It holds the environment the container runtime
+	// gives the destination container's own process, with Kubernetes
+	// references such as the Downward API and Secrets already resolved. The
+	// restored process keeps the source Pod's environment, and reads this file
+	// for values that must follow the restore Pod, such as its name.
+	//
+	// The format is that of /proc/<pid>/environ: NAME=value entries, each
+	// followed by a NUL byte. The file belongs to the user and group the
+	// container's process starts as, and only that user can read it, because
+	// the environment can hold Secret values. A restored process that runs as
+	// another user cannot read it.
+	RefreshEnvironmentFile = "refresh-environment"
+
 	// RestoreCompletePIDKey names the restored process's PID, relative to the
 	// destination container's PID namespace, in RestoreCompleteFile.
 	RestoreCompletePIDKey = "pid"
+
+	// RestoreCompleteAttemptKey names, in RestoreCompleteFile, the UID of the
+	// PodGroupRestore that released a group target. A standalone restore omits it.
+	RestoreCompleteAttemptKey = "attempt"
 
 	// RestoreProxyBinaryName is the PID 1 process Snapshot runs in restore
 	// destination containers. It waits for RestoreCompleteFile, then follows
@@ -114,14 +166,17 @@ const (
 // action must not name one: writing it would act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
-	case RestoreCompleteFile, RestoreFailedFile, RestoreProxyBinaryName, CUDAJobFileName:
+	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RefreshEnvironmentFile,
+		RestoreProxyBinaryName, CUDAJobFileName:
 		return true
 	}
 	return false
 }
 
 // Exit codes reserved by the restore proxy. Every other code is the restored
-// workload's own, or 128 plus the signal number that killed it.
+// workload's own, or SignalExitCodeBase plus the signal that killed it. After
+// a cold start (see ColdStartFile) the proxy has become the container's own
+// command, so its code is that command's own.
 const (
 	// RestoreNotRepeatableExitCode means this Pod's one restore is spent: the
 	// proxy found RestoreCompleteFile or RestoreFailedFile at start, left by an
@@ -132,6 +187,18 @@ const (
 	// process, for example because RestoreCompleteFile was malformed or the
 	// restored PID was not its child.
 	RestoreProxyErrorExitCode = 113
+
+	// ColdStartCommandNotFoundExitCode means a cold start was requested and the
+	// container's command was not found, as a shell reports a missing program.
+	ColdStartCommandNotFoundExitCode = 127
+
+	// ColdStartExecFailedExitCode means a cold start was requested and the
+	// container's command could not run.
+	ColdStartExecFailedExitCode = 126
+
+	// SignalExitCodeBase plus a signal's number is the exit code of a process
+	// that signal ended, as a shell reports it.
+	SignalExitCodeBase = 128
 )
 
 // RestoreComplete is the content of RestoreCompleteFile.
@@ -139,11 +206,21 @@ type RestoreComplete struct {
 	// PID is the restored process, relative to the destination container's
 	// PID namespace.
 	PID int
+
+	// Attempt is the UID of the PodGroupRestore that released a group target, and
+	// empty for a standalone restore.
+	Attempt types.UID
 }
 
-// FormatRestoreComplete renders the content of RestoreCompleteFile.
+// FormatRestoreComplete renders the content of RestoreCompleteFile. The
+// attempt key is written only for a group target, so a standalone restore's
+// file is unchanged.
 func FormatRestoreComplete(rc RestoreComplete) []byte {
-	return []byte(RestoreCompletePIDKey + "=" + strconv.Itoa(rc.PID) + "\n")
+	content := RestoreCompletePIDKey + "=" + strconv.Itoa(rc.PID) + "\n"
+	if rc.Attempt != "" {
+		content += RestoreCompleteAttemptKey + "=" + string(rc.Attempt) + "\n"
+	}
+	return []byte(content)
 }
 
 // ParseRestoreComplete reads the content of RestoreCompleteFile. Unknown keys
@@ -159,17 +236,25 @@ func ParseRestoreComplete(data []byte) (RestoreComplete, error) {
 		if !ok {
 			return RestoreComplete{}, fmt.Errorf("invalid %s line %q: expected key=value", RestoreCompleteFile, line)
 		}
-		if key != RestoreCompletePIDKey {
-			continue
+		switch key {
+		case RestoreCompletePIDKey:
+			if rc.PID != 0 {
+				return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)
+			}
+			pid, err := strconv.Atoi(value)
+			if err != nil || pid <= 0 {
+				return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
+			}
+			rc.PID = pid
+		case RestoreCompleteAttemptKey:
+			if rc.Attempt != "" {
+				return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)
+			}
+			if value == "" {
+				return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
+			}
+			rc.Attempt = types.UID(value)
 		}
-		if rc.PID != 0 {
-			return RestoreComplete{}, fmt.Errorf("duplicate %s key %q", RestoreCompleteFile, key)
-		}
-		pid, err := strconv.Atoi(value)
-		if err != nil || pid <= 0 {
-			return RestoreComplete{}, fmt.Errorf("invalid %s %s %q", RestoreCompleteFile, key, value)
-		}
-		rc.PID = pid
 	}
 	if rc.PID == 0 {
 		return RestoreComplete{}, fmt.Errorf("%s has no %s", RestoreCompleteFile, RestoreCompletePIDKey)
@@ -182,6 +267,12 @@ func ParseRestoreComplete(data []byte) (RestoreComplete, error) {
 type ContainerMapping struct {
 	Source      string
 	Destination string
+}
+
+// String returns the mapping as source=destination, one pair of
+// RestoreContainerMapAnnotation's format.
+func (m ContainerMapping) String() string {
+	return m.Source + "=" + m.Destination
 }
 
 // GetRestoreFromSnapshotName returns the same-namespace PodSnapshot named by
@@ -248,21 +339,34 @@ func ValidateContainerMappings(mappings []ContainerMapping, capturedSource strin
 	}
 	destinations := make(map[string]struct{}, len(mappings))
 	for _, mapping := range mappings {
-		source := mapping.Source
-		destination := mapping.Destination
-		if errs := validation.IsDNS1123Label(source); len(errs) != 0 {
-			return fmt.Errorf("invalid restore source container %q: %s", source, strings.Join(errs, "; "))
+		if err := validateContainerMappingNames(mapping); err != nil {
+			return err
 		}
-		if errs := validation.IsDNS1123Label(destination); len(errs) != 0 {
-			return fmt.Errorf("invalid restore destination container %q: %s", destination, strings.Join(errs, "; "))
+		if mapping.Source != capturedSource {
+			return fmt.Errorf("restore source container %q does not match captured container %q",
+				mapping.Source, capturedSource)
 		}
-		if source != capturedSource {
-			return fmt.Errorf("restore source container %q does not match captured container %q", source, capturedSource)
+		if _, duplicate := destinations[mapping.Destination]; duplicate {
+			return fmt.Errorf("duplicate restore destination container %q", mapping.Destination)
 		}
-		if _, duplicate := destinations[destination]; duplicate {
-			return fmt.Errorf("duplicate restore destination container %q", destination)
-		}
-		destinations[destination] = struct{}{}
+		destinations[mapping.Destination] = struct{}{}
+	}
+	return nil
+}
+
+// validateContainerMappingNames checks that both containers of a mapping have
+// valid container names. It needs no snapshot, so a group target's claim can
+// be checked without knowing which container the member checkpointed.
+func validateContainerMappingNames(mapping ContainerMapping) error {
+	if err := validateRestoreContainerName("source", mapping.Source); err != nil {
+		return err
+	}
+	return validateRestoreContainerName("destination", mapping.Destination)
+}
+
+func validateRestoreContainerName(role, name string) error {
+	if errs := validation.IsDNS1123Label(name); len(errs) != 0 {
+		return fmt.Errorf("invalid restore %s container %q: %s", role, name, strings.Join(errs, "; "))
 	}
 	return nil
 }
