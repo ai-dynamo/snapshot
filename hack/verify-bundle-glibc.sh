@@ -119,8 +119,14 @@ docker run --rm --platform "linux/$arch" -e DEBIAN_FRONTEND=noninteractive -e LO
     /usr/bin/tar -C /tmpfs-src -czf - . | tar -C /tmpfs-dst --extract --gzip --no-unquote --no-wildcards -f -
     [ "$(cat /tmpfs-dst/file)" = tmpfs ]
     ip -V
-    # Placeholder binaries inherit the same environment: one that
-    # links libselinux, which lib/ also holds, must still load its own.
+    # Placeholder binaries inherit the same environment. mkdir links
+    # libselinux, which lib/ also holds: with lib/ on LD_LIBRARY_PATH it
+    # would load the agent-built copy, which needs a newer glibc than this
+    # placeholder has. TestUseInjectedBundle keeps lib/ off it; this shows
+    # why that matters, then that mkdir loads its own libselinux without it.
+    if LD_LIBRARY_PATH=/bundle/lib mkdir /placeholder-tool-with-lib 2>/dev/null; then
+        echo "NOTE: mkdir loaded the bundle libselinux, so this placeholder no longer shows why lib/ stays off LD_LIBRARY_PATH" >&2
+    fi
     mkdir /placeholder-tool-ran
     echo "criu, tar and ip start through their shims under the bundled loader"
 '
