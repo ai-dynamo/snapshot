@@ -117,9 +117,8 @@ storage:
     # use the claim root (/); the privileged helper enforces this local mount.
     basePath: /checkpoints
 
-  # S3-compatible object storage (when type=s3). Requires a Snapshot release
-  # newer than v0.2.0; see docs/get-started/prerequisites.md. Endpoint, region,
-  # bucket and prefix are identity inputs: see api/storage.S3.StoreID.
+  # S3-compatible object storage (when type=s3). Endpoint, region, bucket and
+  # prefix are identity inputs: see api/storage.S3.StoreID.
   s3:
     # S3-compatible endpoint, an absolute http(s) URL with no path, query or
     # userinfo, e.g. "https://s3.example.com".
@@ -234,6 +233,57 @@ pageBroker:
     limits:
       cpu: 32
       memory: 256Gi
+
+# The coordinator is a DaemonSet on the Pod network with its own
+# ServiceAccount. It serves groups whose rank-0 member runs on its node.
+# Deployed only with podGroups.enabled.
+coordinator:
+  # The port on the Pod's IP that agents connect to over TLS.
+  port: 4224
+  # Caps data and control reservations separately. The coordinator uses this
+  # value plus 64 MiB to size its memory-backed /tmp for control state.
+  # See Coordinator Tuning in helm-values.md for memory sizing.
+  maxMemoryBytes: 1073741824
+  # Session tuning. Unset values use the coordinator's defaults.
+  # Bytes reserved for data per member.
+  memberBytes: null
+  # Largest value an agent may write, in bytes.
+  maxValueBytes: null
+  # Largest value a communication library may write, in bytes.
+  maxLibraryValueBytes: null
+  # Number of library keys per session, including deleted keys.
+  maxLibraryKeys: null
+  # The coordinator gives Go 90% of limits.memory as a soft limit. This leaves
+  # headroom but cannot prevent an OOM. Without a limit it leaves Go unchanged.
+  # Budget data, the memory-backed control store, concurrent reply buffers,
+  # and runtime overhead; twice maxMemoryBytes is not a worst-case guarantee.
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 1
+      memory: 2Gi
+  # The coordinator serves tls.crt and tls.key, and agents trust the CA bundle
+  # ca.crt for serverName. By default the operator issues all three under a
+  # private CA, in the release's namespace. To bring your own, for example from
+  # cert-manager and trust-manager, set serving.secretName and one trust
+  # source; that turns the operator's issuer off.
+  tls:
+    serving:
+      # A kubernetes.io/tls Secret in the release's namespace, with tls.crt and
+      # tls.key. Its certificate must name serverName as a DNS name.
+      secretName: ""
+    # The CA bundle agents trust: exactly one of a ConfigMap and a Secret in the
+    # release's namespace, and the key that holds the bundle.
+    trust:
+      configMapName: ""
+      secretName: ""
+      key: ca.crt
+    # The name agents verify the serving certificate against, never resolved.
+    # Set it only with your own serving Secret. Empty is
+    # <release fullname>-coordinator.<namespace>.
+    serverName: ""
 
 # DaemonSet configuration for the checkpoint/restore agent
 daemonset:
