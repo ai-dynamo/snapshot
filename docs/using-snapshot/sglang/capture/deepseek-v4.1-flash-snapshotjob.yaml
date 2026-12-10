@@ -46,11 +46,10 @@ spec:
               snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2])
             - deepseek-ai/DeepSeek-V4.1-Flash
             - 2cba9e42aa026125f3ed06c6d98c1db82f7ca027
+          # Do not set HF_HUB_DISABLE_XET here: Hugging Face downloads files over 50 GB only through Xet.
           env:
             - name: HF_HOME
               value: /hf-cache
-            - name: HF_HUB_DISABLE_XET
-              value: "1"
           volumeMounts:
             - name: model-cache
               mountPath: /hf-cache
