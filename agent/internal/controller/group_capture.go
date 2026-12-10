@@ -961,20 +961,14 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	}
 	if chosen != content.Name {
 		logger.V(1).Info("Another work order owns this source pod", "pod", pod.Name, "owner", chosen)
-		// The predecessor can release its hold through a watch. The member's
-		// own deadline still expires without touching that source.
-		if remaining := member.deadline.Sub(w.now()); remaining > 0 {
-			w.captureQueue.AddAfter(name, remaining)
-			return nil
-		}
-		return w.captureStatus.setSnapshotContentFailed(ctx, content, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
+		return w.waitForSource(ctx, content, member.deadline)
 	}
 	// The choice above can change while a dump runs, and two dumps of one container fail both.
 	claim := captureContainerKey(pod.UID, containerName)
 	if holder, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
 		logger.V(1).Info("Another work order is checkpointing this target container",
 			"pod", pod.Name, "container", containerName, "owner", holder)
-		return nil
+		return w.waitForSource(ctx, content, member.deadline)
 	}
 	defer func() {
 		if w.capturingContainers.CompareAndDelete(claim, content.Name) {
@@ -1054,6 +1048,16 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	return w.runGroupCheckpoint(ctx, content, member, memberCaptureTarget{
 		pod: pod, artifact: artifact, container: container, cuInterposeRequested: cuInterposeRequested,
 	})
+}
+
+// waitForSource lets the predecessor's wakeup unblock work before expiry.
+// A timeout updates only the waiter, since the predecessor may own the label.
+func (w *memberCapture) waitForSource(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, deadline time.Time) error {
+	if remaining := deadline.Sub(w.now()); remaining > 0 {
+		w.captureQueue.AddAfter(content.Name, remaining)
+		return nil
+	}
+	return w.captureStatus.setSnapshotContentFailed(ctx, content, session.ReasonDeadlineExceeded, context.DeadlineExceeded)
 }
 
 // recoverStartedMember settles the original capture without joining a session.

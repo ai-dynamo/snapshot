@@ -521,3 +521,40 @@ func TestRetiredSourceCleanupClaim(t *testing.T) {
 		})
 	}
 }
+
+// TestGroupCaptureClaimWaitExpires leaves the source with the predecessor.
+func TestGroupCaptureClaimWaitExpires(t *testing.T) {
+	t.Log("Let a pinned member reach the local claim while another work order holds it")
+	g := newCaptureGroup()
+	content, pod := g.contents[0], g.pods[0]
+	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+	h := newCaptureHarness(t, g)
+	h.captureSchedules = make(chan captureSchedule, 1)
+	start := g.group.CreationTimestamp.Truncate(time.Second)
+	g.group.CreationTimestamp = metav1.NewTime(start)
+	deadline := start.Add(time.Duration(g.group.Spec.DeadlineSeconds) * time.Second)
+	h.at(start)
+	h.step()
+	key := captureContainerKey(pod.UID, "main")
+	holder := endingSourceClaim("predecessor-uid")
+	h.controller.capturingContainers.Store(key, holder)
+	h.capture(content.Name)
+	select {
+	case retry := <-h.captureSchedules:
+		assert.Equal(t, captureSchedule{name: content.Name, delay: deadline.Sub(start)}, retry)
+	default:
+		t.Error("the waiter did not schedule its deadline")
+	}
+
+	t.Log("Fail only the waiter when its deadline arrives")
+	h.at(deadline)
+	h.capture(content.Name)
+	failed := condition(h.liveContent(content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, session.ReasonDeadlineExceeded, failed.Reason)
+	actual, held := h.controller.capturingContainers.Load(key)
+	require.True(t, held)
+	assert.Equal(t, holder, actual)
+	assert.Equal(t, "true", h.live(pod).Labels[snapshotv1alpha1.CaptureEligibleLabel])
+	assert.Empty(t, h.stops.list())
+}
