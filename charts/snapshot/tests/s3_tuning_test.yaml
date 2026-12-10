@@ -154,7 +154,7 @@ tests:
       - failedTemplate:
           errorPattern: "activeTransactions must be below pageBroker.maxConcurrentRequests"
 
-  - it: writes path addressing to the file and the environment PageBroker checks it against
+  - it: writes path addressing to the file and sets no addressing environment variable
     set:
       storage.s3.addressing: path
     asserts:
@@ -162,14 +162,14 @@ tests:
           path: data["pagebroker-s3.yaml"]
           pattern: '^addressing: "path"\n'
         template: templates/configmap.yaml
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
             name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-            value: "0"
+          any: true
         template: templates/daemonset.yaml
 
-  - it: writes virtual addressing with the matching environment value
+  - it: writes virtual addressing to the file and sets no addressing environment variable
     set:
       storage.s3.addressing: virtual
     asserts:
@@ -177,11 +177,11 @@ tests:
           path: data["pagebroker-s3.yaml"]
           pattern: '^addressing: "virtual"\n'
         template: templates/configmap.yaml
-      - contains:
+      - notContains:
           path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
             name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-            value: "1"
+          any: true
         template: templates/daemonset.yaml
 
   - it: rejects an addressing mode PageBroker does not know

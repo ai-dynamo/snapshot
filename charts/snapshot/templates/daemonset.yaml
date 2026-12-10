@@ -229,11 +229,6 @@ spec:
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3CredentialEndpointEnv" . | nindent 12 }}
             {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.addressing }}
-            # PageBroker refuses to start unless this agrees with the JSON's addressing.
-            - name: RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING
-              value: {{ ternary "1" "0" (eq .Values.storage.s3.addressing "virtual") | quote }}
-            {{- end }}
             {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.caBundleConfigMapRef }}
             # PageBroker refuses to start unless this equals the JSON's caFile.
             - name: AWS_CA_BUNDLE

@@ -121,9 +121,11 @@ TEST_F(ModelStreamerConfigTest, AppliesAllNativeSettingsAndSharedConnection)
       {"PROCESS_GROUP_SIZE", "2"}, {"OBJ_CONCURRENCY", "2"}, {"S3_TARGET_GBPS", "10"},
       {"S3_MAX_CONNECTIONS", "8"}, {"S3_MAX_INFLIGHT_MIB", "64"}, {"S3_MAX_RETRIES", "0"},
       {"S3_TIMEOUT", "0"}, {"S3_REQUEST_TIMEOUT_MS", "2000"}, {"S3_LOW_SPEED_LIMIT", "1024"},
-      {"LOG_LEVEL", "DEBUG"}, {"LOG_TO_STDERR", "1"}, {"S3_USE_VIRTUAL_ADDRESSING", "0"}};
+      {"LOG_LEVEL", "DEBUG"}, {"LOG_TO_STDERR", "1"}};
   for (const auto& [suffix, value] : expected)
     EXPECT_STREQ(std::getenv(("RUNAI_STREAMER_" + suffix).c_str()), value.c_str()) << suffix;
+  // The addressing mode goes to each native session, not to the environment.
+  EXPECT_EQ(std::getenv("RUNAI_STREAMER_S3_USE_VIRTUAL_ADDRESSING"), nullptr);
   EXPECT_STREQ(std::getenv("AWS_CA_BUNDLE"), "/test/ca.pem");
   EXPECT_STREQ(std::getenv("AWS_EC2_METADATA_DISABLED"), "true");
   EXPECT_NO_THROW(options.ValidateEnvironment());

@@ -68,8 +68,8 @@ data:
     {{- end }}
     {{- toYaml $access | nindent 4 }}
   # PageBroker-only S3 settings, none of them a store identity input. The
-  # operator merges them into the JSON file PageBroker reads; the DaemonSet
-  # sets the environment PageBroker checks them against.
+  # operator merges them into the JSON file PageBroker reads. For the CA
+  # bundle, the DaemonSet also sets the environment PageBroker checks it against.
   pagebroker-s3.yaml: |
     {{- with .Values.storage.s3.addressing }}
     addressing: {{ . | quote }}
