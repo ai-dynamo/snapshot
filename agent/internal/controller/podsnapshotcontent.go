@@ -964,6 +964,7 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		PodNamespace:         params.Pod.Namespace,
 		PodUID:               string(params.Pod.UID),
 		PodIP:                params.Pod.Status.PodIP,
+		HostNetwork:          params.Pod.Spec.HostNetwork,
 		Pod:                  podEnvironment(params.Pod, params.ContainerName),
 		Clientset:            w.clientset,
 		CuInterposeRequested: params.CuInterposeRequested,

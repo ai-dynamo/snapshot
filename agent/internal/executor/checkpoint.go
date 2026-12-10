@@ -138,6 +138,7 @@ type CheckpointRequest struct {
 	PodNamespace  string
 	PodUID        string
 	PodIP         string
+	HostNetwork   bool
 	Clientset     kubernetes.Interface
 
 	// StoreID binds this capture to a configured store; empty means legacy.
@@ -341,7 +342,8 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 		// Every step above only read the source or wrote to the capture's own
 		// staging, so a refusal leaves the source as Snapshot found it.
 		admitStart := time.Now()
-		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName, state, checkProcesses)
+		fabricPeers, err := admitCapture(ctx, req.Group, req.PodIP, req.PodUID, req.ContainerName,
+			req.HostNetwork, cfg.CRIU.TcpEstablished, state, checkProcesses)
 		if err != nil {
 			return nil, failStep(StepAdmitGroup, err)
 		}

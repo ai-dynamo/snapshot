@@ -271,16 +271,30 @@ placeholder for nsrestore to read. Causes are the same as for the bundle mount.
 ### keeping the connections to the pod group's other members
 
 A member of a pod group keeps its TCP connections to the other members. Before
-CRIU runs, the agent drops the packets of those connections in the restore
-Pod's network namespace. CRIU then restores the member and waits, before any
+CRIU runs, the agent drops the packets of those connections with a filter on
+the restore container's cgroup. CRIU then restores the member and waits, before any
 of its processes runs, until every member has restored its sockets
 (`sockets-restored`). The agent then lifts the hold, turns `SO_KEEPALIVE` back
 on for the connections that had it, and lets CRIU continue.
 
+This wait uses the Snapshot coordinator session. It has the same members and
+deadline as GPU preparation, so a peer failure can abort CRIU while it waits
+at its post-restore hook.
+
+The agent protects an established IPv4 TCP connection when both socket ends
+belong to target containers. For a connection between Pods, each member
+publishes its image's endpoint tuples. Both members must report the same two
+addresses and ports in opposite directions. A sidecar can share a captured
+Pod's IP. Its connection is excluded when the target container's image has
+no matching socket. For a pair inside one image, nsrestore reports both final
+tuples after reserving any replacement ports and before it starts CRIU.
+
 **Likely causes:**
 
 - Another member failed, or the attempt's deadline passed before every member restored its sockets
-- The agent could not write the hold's nftables table in the Pod's network namespace, for example on a node whose kernel lacks nf_tables
+- Another member failed before it told the group of its connections (`read the connections of rank`), and its agent's log carries the step
+- The member's encoded TCP inventory exceeds the 1 MiB per-member limit (`over the limit`). The number of connections that fit depends on the encoded addresses and ports
+- The agent could not attach the hold's filter to the restore container's cgroup. The node needs cgroup v2 and Linux 5.9 or newer, and the agent needs `CAP_BPF` and `CAP_NET_ADMIN`
 - nsrestore exited before CRIU restored the sockets, and then the agent log also names the step nsrestore failed at
 
 ```bash
