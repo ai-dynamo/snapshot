@@ -179,7 +179,8 @@ func fetchArtifactMetadata(ctx context.Context, broker pagebroker.Client, artifa
 // The DaemonSet side inspects the placeholder and launches nsrestore,
 // which handles rootfs application, CRIU restore, and CUDA restore inside the namespace.
 //
-// A RestoreCleanupError still carries the result: the restore itself succeeded.
+// A failed attempt returns a *RestoreFailure. A RestoreCleanupError still
+// carries the result: the restore itself succeeded.
 func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req RestoreRequest, mounts RestoreMounter) (restored RestoreResult, retErr error) {
 	ctx = logr.NewContext(ctx, log)
 
@@ -226,19 +227,19 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		}
 	}
 	if err := validateRestoreManifest(req, manifest); err != nil {
-		return RestoreResult{}, failStep(StepValidateManifest, err)
+		return RestoreResult{}, failStep(StepValidateManifest, nonRetryable(err))
 	}
 	if manifest.CuInterpose != nil {
 		// These libraries belong to the checkpointed process. The agent supplies their
 		// files, but an upgraded bundle may differ from the bytes loaded at capture.
 		if err := cuda.VerifyCuInterposeLibraryIdentity(cuInterposeBundlePath, manifest.CuInterpose); err != nil {
-			return RestoreResult{}, failStep(StepVerifyCuInterpose, err)
+			return RestoreResult{}, failStep(StepVerifyCuInterpose, nonRetryable(err))
 		}
 	}
 
 	txn.customStorage = manifest.CUDA.CustomStorage
 	if err := validateCustomStorageRestore(req, manifest); err != nil {
-		return RestoreResult{}, failStep(StepValidateManifest, err)
+		return RestoreResult{}, failStep(StepValidateManifest, nonRetryable(err))
 	}
 
 	if req.Group != nil && req.ContainerID == "" {
@@ -351,12 +352,10 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	}
 	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, txn.gpu)
 	if err != nil {
-		if txn.customStorage {
-			// Abort may stop the placeholder before the controller can write its
-			// failure marker. Preserve the one-restore-per-pod contract first.
-			if markerErr := snapshotruntime.WriteControlSentinel(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
-				log.Error(markerErr, "Failed to write restore-failed sentinel")
-			}
+		if txn.customStorage && containerChanged(err) {
+			// Processes nsrestore left behind stop once the abort drained the GPU
+			// work PageBroker gave them. An untouched container holds nothing of
+			// PageBroker's, so it is kept for another attempt.
 			txn.terminate = func(stopCtx context.Context) error {
 				return rt.TerminateContainer(stopCtx, req.ContainerID)
 			}
@@ -378,18 +377,18 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		return validateRestoredProcessFunc(snap.TargetRoot, result.RestoredPID, log)
 	}
 	if err := validateRestored(); err != nil {
-		return RestoreResult{}, failStep(StepValidateRestored, err)
+		return RestoreResult{}, &changedContainerError{err: failStep(StepValidateRestored, err)}
 	}
 	if req.Group != nil {
 		// No member is released before every member is reconstructed.
 		releaseStart := time.Now()
 		if err := req.Group.Barrier(ctx, group.Release); err != nil {
-			return RestoreResult{}, failStep(StepGroupBarrier, err)
+			return RestoreResult{}, &changedContainerError{err: failStep(StepGroupBarrier, err)}
 		}
 		groupDuration += time.Since(releaseStart)
 		// A member can lose its restored process while waiting for its peers.
 		if err := validateRestored(); err != nil {
-			return RestoreResult{}, failStep(StepValidateRestored, err)
+			return RestoreResult{}, &changedContainerError{err: failStep(StepValidateRestored, err)}
 		}
 	}
 
@@ -588,8 +587,8 @@ func checkRestoreProxy(pid int) error {
 	}
 	// Adding " " makes sure the path is not just the start of a different app's name (snapshot-restore-proxy-other).
 	if !strings.HasPrefix(cmdline+" ", podcontract.RestoreProxyPath+" ") {
-		return fmt.Errorf("the container's PID 1 is %q, not %s: the agent's NRI plugin did not set up this container; check that NRI is enabled in the container runtime",
-			cmdline, podcontract.RestoreProxyPath)
+		return nonRetryable(fmt.Errorf("the container's PID 1 is %q, not %s: the agent's NRI plugin did not set up this container; check that NRI is enabled in the container runtime",
+			cmdline, podcontract.RestoreProxyPath))
 	}
 	return nil
 }
