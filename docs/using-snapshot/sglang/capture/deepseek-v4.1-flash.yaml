@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # One-node DeepSeek V4.1 Flash example on 8 B200 GPUs.
-# Engine kwargs below use a 128K context and bounded concurrency.
+# Server arguments below use a 128K context and bounded concurrency.
 
 apiVersion: apps/v1
 kind: Deployment
@@ -69,7 +69,7 @@ spec:
             seccompProfile:
               type: RuntimeDefault
         - name: model-cache
-          image: lmsysorg/sglang:v0.5.21@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
           command:
             - python3
@@ -81,17 +81,16 @@ spec:
               snapshot_download(repo_id=sys.argv[1], revision=sys.argv[2])
             - deepseek-ai/DeepSeek-V4.1-Flash
             - 2cba9e42aa026125f3ed06c6d98c1db82f7ca027
+          # Do not set HF_HUB_DISABLE_XET here: Hugging Face downloads files over 50 GB only through Xet.
           env:
             - name: HF_HOME
               value: /hf-cache
-            - name: HF_HUB_DISABLE_XET
-              value: "1"
           volumeMounts:
             - name: model-cache
               mountPath: /hf-cache
       containers:
         - name: main
-          image: lmsysorg/sglang:v0.5.21@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
           command:
             - /tmp/snapshot-cuda/cuinterpose-launch
@@ -99,23 +98,49 @@ spec:
             - /tmp/snapshot-cuda/libcuinterpose.so
             - --
             - python3
-            - -u
-            - /snapshot-app/app.py
+            - -m
+            - sglang.launch_server
           args:
-            - --mode
-            - snapshot
-            - |-
-              {
-                "model_path": "deepseek-ai/DeepSeek-V4.1-Flash",
-                "revision": "2cba9e42aa026125f3ed06c6d98c1db82f7ca027",
-                "tp_size": 8,
-                "ep_size": 8,
-                "trust_remote_code": true, "page_size": 256,
-                "context_length": 131072, "max_running_requests": 64, "mem_fraction_static": 0.85,
-                "speculative_algorithm": "DSPARK", "speculative_dspark_block_size": 5,
-                "cuda_graph_max_bs_decode": 64, "chunked_prefill_size": 4096
-              }
+            - --model-path
+            - deepseek-ai/DeepSeek-V4.1-Flash
+            - --revision
+            - 2cba9e42aa026125f3ed06c6d98c1db82f7ca027
+            - --host
+            - 0.0.0.0
+            - --port
+            - "8000"
+            - --enable-memory-saver
+            - --checkpoint-prepare-on-startup
+            - --tp-size
+            - "8"
+            - --ep-size
+            - "8"
+            - --trust-remote-code
+            - --page-size
+            - "256"
+            - --context-length
+            - "131072"
+            - --max-running-requests
+            - "64"
+            - --mem-fraction-static
+            - "0.85"
+            - --speculative-algorithm
+            - DSPARK
+            - --speculative-dspark-block-size
+            - "5"
+            - --cuda-graph-max-bs-decode
+            - "64"
+            - --chunked-prefill-size
+            - "4096"
           env:
+            - name: SGLANG_ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sglang-admin-api-key
+                  key: key
+            # The paused server runs no generation, so /health must not send one.
+            - name: SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION
+              value: "false"
             - name: HF_HOME
               value: /hf-cache
             - name: HF_HUB_OFFLINE
@@ -141,12 +166,10 @@ spec:
               memory: 1Ti
               nvidia.com/gpu: "8"
           readinessProbe:
-            exec:
-              command:
-                - cat
-                - /snapshot-control/ready-for-snapshot
+            httpGet:
+              path: /health
+              port: api
             periodSeconds: 1
-            failureThreshold: 3600
           volumeMounts:
             - name: shm
               mountPath: /dev/shm
@@ -158,9 +181,6 @@ spec:
             - name: snapshot-control
               mountPath: /snapshot-control
               subPath: main
-            - name: app
-              mountPath: /snapshot-app
-              readOnly: true
       volumes:
         - name: shm
           emptyDir:
@@ -173,6 +193,3 @@ spec:
             claimName: model-cache
         - name: snapshot-control
           emptyDir: {}
-        - name: app
-          configMap:
-            name: sglang-app

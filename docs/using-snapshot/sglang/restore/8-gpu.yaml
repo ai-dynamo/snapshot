@@ -30,14 +30,14 @@ spec:
         nvidia.com/gpu.product: NVIDIA-B200
       containers:
         - name: main
-          image: lmsysorg/sglang:v0.5.21@sha256:b1259f3ea3275f66237c498ea388919729018bc9f01c3d638391e06e2cf3f469
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
           imagePullPolicy: IfNotPresent
           # The source's command. Snapshot replaces it with its restore proxy,
           # which waits for the restore and then follows the restored process.
           command:
             - python3
-            - -u
-            - /snapshot-app/app.py
+            - -m
+            - sglang.launch_server
           env:
             - name: SNAPSHOT_CONTROL_DIR
               value: /snapshot-control
@@ -51,35 +51,87 @@ spec:
             limits:
               memory: 1Ti
               nvidia.com/gpu: "8"
-          readinessProbe:
+          # Holds the readiness probe until the restore is complete.
+          startupProbe:
             exec:
               command:
                 - cat
-                - /snapshot-control/sglang-restore-ready
+                - /snapshot-control/restore-complete
             periodSeconds: 1
             failureThreshold: 3600
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: api
+            periodSeconds: 1
           volumeMounts:
-            - name: shm
-              mountPath: /dev/shm
             - name: model-cache
               mountPath: /hf-cache
             - name: snapshot-control
               mountPath: /snapshot-control
               subPath: main
-            - name: app
-              mountPath: /snapshot-app
-              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+        # Snapshot's postRestore hook calls this container, which adds the
+        # admin API key that the hook cannot send.
+        - name: resume
+          image: lmsysorg/sglang:nightly-dev-20261209-3517ced1@sha256:99e48a9e3a54a4161552257891a21054aeb94d1881bd735ea78decc336b31c9c
+          imagePullPolicy: IfNotPresent
+          command:
+            - python3
+            - -c
+          args:
+            - |
+              import http.server
+              import os
+              import urllib.error
+              import urllib.request
+              class Resume(http.server.BaseHTTPRequestHandler):
+                  def do_POST(self):
+                      request = urllib.request.Request(
+                          "http://127.0.0.1:8000/checkpoint/restore",
+                          method="POST",
+                          headers={"Authorization": "Bearer " + os.environ["SGLANG_ADMIN_API_KEY"]},
+                      )
+                      try:
+                          with urllib.request.urlopen(request, timeout=25) as response:
+                              status, body = response.status, response.read()
+                      except urllib.error.HTTPError as error:
+                          status, body = error.code, error.read()
+                      except OSError as error:
+                          status, body = 503, str(error).encode()
+                      print(status, body.decode(), flush=True)
+                      self.send_response(status)
+                      self.end_headers()
+                      self.wfile.write(body)
+              http.server.HTTPServer(("", 8001), Resume).serve_forever()
+          env:
+            - name: SGLANG_ADMIN_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sglang-admin-api-key
+                  key: key
+            # The SGLang image requests every GPU, which this container does not need.
+            - name: NVIDIA_VISIBLE_DEVICES
+              value: void
+          ports:
+            - name: resume
+              containerPort: 8001
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
       volumes:
-        - name: shm
-          emptyDir:
-            medium: Memory
-            sizeLimit: 64Gi
         - name: model-cache
           persistentVolumeClaim:
             claimName: model-cache
         - name: snapshot-control
           emptyDir:
             medium: Memory
-        - name: app
-          configMap:
-            name: sglang-app
+        - name: shm
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Gi

@@ -36,15 +36,16 @@ application does not start from scratch. The proxy waits for the restore, then
 follows the restored process. The container ends when the restored process does.
 
 The restored pod also becomes Ready differently from the source pod. The source pod
-is Ready when the workload writes the `ready-for-snapshot` file. The restored pod is
+is Ready when the workload writes the `ready-for-snapshot` file, or, for SGLang and
+Triton, when the health endpoint of the server answers. The restored pod is
 Ready when the framework writes its post-restore file, such as `vllm-restore-ready`
 for vLLM. Each framework page lists its own under After the Restore:
 [vLLM](supported-frameworks/vllm.md#after-the-restore),
 [SGLang](supported-frameworks/sglang.md#after-the-restore),
 [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#after-the-restore), and
-[Triton](supported-frameworks/triton.md#after-the-restore). Triton writes no
-file. Its restored pod is Ready when the restore is complete and its readiness
-endpoint answers.
+[Triton](supported-frameworks/triton.md#after-the-restore). SGLang and Triton
+write no file. Their restored pods are Ready when the restore is complete and
+the readiness endpoint of the server answers.
 
 ## Choose the Restore Profile
 

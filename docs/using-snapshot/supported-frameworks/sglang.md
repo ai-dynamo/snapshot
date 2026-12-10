@@ -1,14 +1,14 @@
 # Prepare an SGLang Workload
 
-This guide makes an SGLang workload snapshot-ready by mounting an entrypoint
-into an SGLang runtime image, implementing Snapshot's [workload
+This guide makes an SGLang workload snapshot-ready by running SGLang's own
+server with its checkpoint support turned on, implementing Snapshot's [workload
 contract](../../reference/workload-contract.md).
 
 The example runs an SGLang image that includes SGLang, CUDA, and
 `torch_memory_saver`, unmodified. The capture manifests pin the exact upstream
-image, and one program, `app.py`, is mounted into it from a ConfigMap to prepare
-SGLang for checkpoint and resume it after restore. The Snapshot agent injects
-the restore tooling at runtime.
+image and start `sglang.launch_server`, which prepares SGLang for checkpoint
+when it starts. A second container in the restore pod resumes SGLang after
+restore. The Snapshot agent injects the restore tooling at runtime.
 
 Before you start, complete [Before You Start](../README.md#before-you-start) and
 [Choose Your Recipe](../README.md#choose-your-recipe). Run the commands from
@@ -18,30 +18,38 @@ Before you start, complete [Before You Start](../README.md#before-you-start) and
 
 ### Before the Checkpoint
 
-The program creates a direct `sglang.Engine`, runs one generation, and calls
-`TokenizerManager.pause_generation()` followed by
-`Engine.release_memory_occupation(tags=["kv_cache"])` to discard the KV cache
-while keeping model weights on the GPU. It writes `ready-for-snapshot` only
-after both operations succeed.
+The server loads the model selected in the capture manifest, runs one warmup
+generation, and then `--checkpoint-prepare-on-startup` pauses generation and
+releases the KV cache, as `POST /checkpoint/prepare` does, while keeping model
+weights on the GPU. `GET /health` returns a 200 status only after both
+operations succeed. The paused server runs no generation until it resumes.
 
-The program enables SGLang's memory saver and disables CPU weight backup.
+The server enables SGLang's memory saver and keeps CPU weight backup off.
 Weights are saved directly from GPU memory without a CPU backup copy.
+
+The recipe uses `/health` as the signal that the server is safe to checkpoint.
+It is the readiness probe of the source Deployment, and the
+`checkpointReadinessProbe` of the `SnapshotJob`. A `SnapshotJob` without this
+probe waits for a `ready-for-snapshot` file, which SGLang does not write. See
+[Lifecycle Hooks](../../reference/workload-contract.md#lifecycle-hooks).
 
 ### After the Restore
 
-After restore, the checkpointed process calls
-`Engine.resume_memory_occupation(tags=["kv_cache"])` and
-`TokenizerManager.continue_generation()`. It runs another generation and starts
-an API on port 8000. It writes `sglang-restore-ready` only after the generation
-succeeds and the API is listening.
+After restore, Snapshot sends the `postRestore` POST to the `resume` container
+of the restore pod. That container sends `POST /checkpoint/restore` with the
+admin API key, and the server then allocates the KV cache again and continues
+generation. `GET /ready` returns a 200 status only after the server resumes.
 To check that the restore worked, see
 [Verify the Restored Pod](../restore.md#verify-the-restored-pod).
 
 ### Image and Settings
 
-The capture manifests run the tested SGLang image unmodified, and mount `app.py`
-at `/snapshot-app` from the `sglang-app` ConfigMap created in
-[Create the app.py ConfigMap](#create-the-apppy-configmap).
+The capture manifests run the tested SGLang nightly image unmodified, and read
+the admin API key from the `sglang-admin-api-key` Secret created in
+[Create the Admin API Key Secret](#create-the-admin-api-key-secret). SGLang
+1.0.0 and earlier do not have the `/checkpoint` routes.
+`SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=false` lets `/health` answer while the
+server is paused.
 
 ### Model Cache
 
@@ -56,39 +64,34 @@ The source and restore pods must use the same immutable image, mount the
 Snapshot control volume at `/snapshot-control`, and mount the same model cache
 at `/hf-cache`.
 
-The program writes `ready-for-snapshot` and `sglang-restore-ready` into the control
-volume. Snapshot and the pod's readiness check read those files to know when the
-process is safe to checkpoint and when the restore is complete. The recipe
-manifests already mount it. If you write your own manifest, see
+SGLang writes nothing to the control volume. Snapshot writes `restore-complete`
+there, and the restore pod's startup probe reads it to know when the restore is
+complete. The recipe manifests already mount it. If you write your own
+manifest, see
 [Pod Requirements](../../reference/workload-contract.md#pod-requirements).
 
-## Create the app.py ConfigMap
+## Create the Admin API Key Secret
 
-Create the ConfigMap that the capture manifests mount `app.py` from:
-
-```bash
-kubectl create configmap sglang-app \
-  --namespace "$WORKLOAD_NAMESPACE" \
-  --from-file=app.py=sglang/app.py
-```
-
-`kubectl create configmap` fails if the ConfigMap already exists. To update it
-after editing `app.py`, use `apply` instead:
+Create the Secret that the capture and restore manifests read the admin API key
+from. The command generates a random key:
 
 ```bash
-kubectl create configmap sglang-app \
+kubectl create secret generic sglang-admin-api-key \
   --namespace "$WORKLOAD_NAMESPACE" \
-  --from-file=app.py=sglang/app.py \
-  --dry-run=client --output yaml | \
-  kubectl apply --namespace "$WORKLOAD_NAMESPACE" --filename -
+  --from-literal=key="$(openssl rand -hex 32)"
 ```
+
+`kubectl create secret` fails if the Secret already exists. All SGLang recipes
+in the namespace use the same Secret. Keep the same key in it from the
+checkpoint to the restore, because the restored server keeps the key that it
+read when it started.
 
 ## Choose the Model
 
 The recipes already select their model, for example in
 [`capture/qwen3-0.6b.yaml`](../sglang/capture/qwen3-0.6b.yaml). The init container
 downloads it into the [Model Cache](../README.md#model-cache), and the main
-container's last argument is a JSON object of `sglang.Engine` keyword arguments:
+container's `--model-path` argument loads it:
 
 ```yaml
 initContainers:
@@ -99,43 +102,38 @@ initContainers:
 containers:
   - name: main
     args:
-      - --mode
-      - snapshot
-      - '{"model_path": "Qwen/Qwen3-0.6B"}'
+      - --model-path
+      - Qwen/Qwen3-0.6B
 ```
 
 ### Run Another Model
 
 To run another model, change the model name in both places in a copy of the
 manifest: the `model-cache` init container, which downloads the model, and the
-`main` container's `model_path` argument. The main container runs offline from the
+`main` container's `--model-path` argument. The main container runs offline from the
 model cache, so it can only load a model the init container has downloaded.
 
 ### Engine Sizing
 
 The example configures a context length of 10240 tokens for a 24 GiB NVIDIA A10
-GPU. Reduce `SGLANG_CONTEXT_LENGTH` for a smaller GPU or increase it only after
+GPU. Reduce `--context-length` for a smaller GPU or increase it only after
 validating the resulting memory use. The KV cache page size is set through
-`SGLANG_PAGE_SIZE` (default `16`).
+`--page-size` (`16`).
 
 ### Engine Arguments
 
-`app.py` sets `trust_remote_code=False`; Qwen3 needs no custom model code. Add
-other `sglang.Engine` keyword arguments, such as `trust_remote_code` or
-`tp_size`, to the same JSON object.
-
-> [!NOTE]
-> This example runs SGLang directly through `sglang.Engine` rather than
-> `sglang.launch_server`, so the standard server's command-line arguments do not
-> apply. Engine keyword arguments come from the JSON argument, and other runtime settings
-> are supplied through SGLang's [environment variables](https://docs.sglang.ai/references/environment_variables.html)
-> set in the Deployment's Pod template.
+`sglang.launch_server` gets its arguments from `args` in the `main` container.
+To add other `sglang.launch_server` arguments, such as `--trust-remote-code`,
+add them to `args` in a copy of the manifest. Keep `--enable-memory-saver` and
+`--checkpoint-prepare-on-startup`. Other runtime settings are supplied through
+SGLang's
+[environment variables](https://docs.sglang.ai/references/environment_variables.html)
+set in the Deployment's Pod template.
 
 ### Eight-GPU Recipes
 
-The JSON argument sets `tp_size` and `ep_size` to the GPU count. Set `dp_size`
-or `pp_size` in the same object for other layouts. Both places pin a `revision`
-of the model.
+The arguments set `--tp-size` and `--ep-size` to the GPU count. Set `--dp-size`
+in the same list for other layouts. Both places pin a `revision` of the model.
 
 ## Deploy the Source Pod
 
@@ -173,8 +171,8 @@ source replica itself. Continue with
    ```
 
 2. Wait until the SGLang replica finishes initialization and becomes safe to
-   checkpoint. The readiness probe succeeds after `app.py` writes
-   `ready-for-snapshot`. Allow `--timeout=60m` for an eight-GPU recipe, because
+   checkpoint. The readiness probe succeeds after the server is prepared and
+   answers `/health`. Allow `--timeout=60m` for an eight-GPU recipe, because
    its first run downloads the model:
 
    ```bash
@@ -184,8 +182,9 @@ source replica itself. Continue with
      --timeout=30m
    ```
 
-3. List the generated pod. Use its name in the `PodSnapshot` that you create in
-   [Checkpoint a Pod](../checkpoint.md):
+3. List the generated pod. Use its name in the recipe's `PodSnapshot`,
+   [`capture/qwen3-0.6b-podsnapshot.yaml`](../sglang/capture/qwen3-0.6b-podsnapshot.yaml),
+   when you checkpoint in [Checkpoint a Pod](../checkpoint.md):
 
    ```bash
    kubectl get pods \
