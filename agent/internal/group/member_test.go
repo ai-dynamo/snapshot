@@ -57,6 +57,42 @@ func TestAdmissionGathersEveryMember(t *testing.T) {
 	each(t, members, func(ctx context.Context, m *Member) error { return m.Leave(ctx) })
 }
 
+// Every member gets what every member published, by rank, also a member that
+// publishes nothing, and one that publishes again.
+func TestExchangeConnectionsGathersEveryMember(t *testing.T) {
+	members := joinAll(t, 3)
+	published := [][]byte{[]byte(`{"candidates":["10.0.0.1:40000>10.0.0.2:7000"]}`), []byte(`{}`), []byte(`{"listenPorts":[7000]}`)}
+	got := make([][][]byte, len(members))
+	each(t, members, func(ctx context.Context, m *Member) error {
+		var err error
+		got[m.Rank()], err = m.ExchangeConnections(ctx, published[m.Rank()])
+		return err
+	})
+	for rank := range members {
+		require.Equal(t, published, got[rank], "what rank %d read", rank)
+	}
+	again, err := members[0].ExchangeConnections(within(t), published[0])
+	require.NoError(t, err)
+	require.Equal(t, published, again)
+
+	each(t, members, func(ctx context.Context, m *Member) error { return m.Leave(ctx) })
+}
+
+// A member whose peer never publishes learns how the attempt ended.
+func TestExchangeConnectionsEndsWithTheAttempt(t *testing.T) {
+	members := joinAll(t, 2)
+	failed := make(chan error, 1)
+	go func() {
+		_, err := members[0].ExchangeConnections(within(t), []byte(`{}`))
+		failed <- err
+	}()
+	require.NoError(t, members[1].Fail(within(t)))
+	err := <-failed
+	// The peer can fail before this member publishes or while it reads, so
+	// the step that learns of it differs. How the attempt ended does not.
+	require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonRefused})
+}
+
 func TestAdmissionRefusesMembersRestoringDifferentCaptures(t *testing.T) {
 	members := joinAll(t, 2)
 	errs := make([]error, len(members))

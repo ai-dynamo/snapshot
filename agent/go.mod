@@ -2,12 +2,16 @@ module github.com/ai-dynamo/snapshot/agent
 
 go 1.27.4
 
-tool google.golang.org/protobuf/cmd/protoc-gen-go
+tool (
+	github.com/cilium/ebpf/cmd/bpf2go
+	google.golang.org/protobuf/cmd/protoc-gen-go
+)
 
 require (
 	github.com/ai-dynamo/snapshot/api v0.0.0
 	github.com/ai-dynamo/snapshot/coordinator v0.0.0
 	github.com/checkpoint-restore/go-criu/v8 v8.5.0
+	github.com/cilium/ebpf v0.22.0
 	github.com/containerd/containerd/v2 v2.4.2
 	github.com/containerd/errdefs v1.0.0
 	github.com/containerd/nri v0.12.5

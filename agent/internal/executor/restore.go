@@ -134,6 +134,7 @@ type RestoreRequest struct {
 	PodName                     string
 	PodNamespace                string
 	TargetPodIP                 string
+	HostNetwork                 bool
 	ArtifactContainerName       string
 	DestinationContainerName    string
 	Clientset                   kubernetes.Interface
@@ -338,7 +339,18 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		// Every check above only read the artifact and the placeholder, so a
 		// refusal leaves the placeholder as Snapshot found it.
 		admitStart := time.Now()
-		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, checkPlaceholder); err != nil {
+		if err := admitRestore(ctx, req.Group, req.TargetPodIP, manifest, snap.TargetGPUUUIDs, func() error {
+			// The TCP preflight briefly attaches an empty hold to the placeholder's cgroup.
+			if manifest.CRIUDump.CRIU.TcpEstablished {
+				if err := checkPlaceholder(); err != nil {
+					return err
+				}
+			}
+			if err := checkKeptConnections(req.Group, manifest, req.TargetPodIP, req.HostNetwork, snap.CgroupRoot); err != nil {
+				return err
+			}
+			return checkPlaceholder()
+		}); err != nil {
 			return RestoreResult{}, failStep(StepAdmitGroup, err)
 		}
 		groupDuration = time.Since(admitStart)
@@ -421,13 +433,32 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		point:  sourceMount,
 	})
 
-	// Staging and mounting can outlive the placeholder inspected at admission.
+	var kept *keptConnections
 	if req.Group != nil {
+		// Staging and mounting can outlive the placeholder inspected at admission.
 		if err := waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID); err != nil {
 			return RestoreResult{}, failStep(StepRunNSRestore, err)
 		}
+		checkpointPath := artifactPath
+		if !direct {
+			checkpointPath = staged
+		}
+		kept, err = keepConnections(ctx, log, req.Group, manifest, req.TargetPodIP, snap, checkpointPath)
+		if err != nil {
+			return RestoreResult{}, failStep(StepKeepPeerConnections, err)
+		}
+		// This lifts the hold only when serve has not: when the restore fails
+		// before every member restored its sockets, or serve's lift failed.
+		defer kept.close()
+		// Reading the images and installing the hold can outlive the target.
+		if err := waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID); err != nil {
+			return RestoreResult{}, kept.wait(failStep(StepRunNSRestore, err))
+		}
 	}
-	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
+	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu, kept)
+	if kept != nil {
+		err = kept.wait(err)
+	}
 	if err != nil {
 		if usePageBrokerGPU {
 			// Abort may stop the placeholder before the controller can write its
@@ -440,6 +471,12 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			}
 		}
 		return RestoreResult{}, failStepUnlessNamed(StepRunNSRestore, err)
+	}
+	if kept != nil {
+		// CRIU waited at sockets-restored for the other members, which the
+		// summary counts as the group's time, not CRIU's.
+		result.CRIURestoreDuration -= kept.waited
+		groupDuration += kept.waited
 	}
 	gpuRestoreComplete = usePageBrokerGPU
 	lastMount := activeMounts[len(activeMounts)-1]
@@ -885,7 +922,7 @@ func waitForPinnedRestoreContainer(ctx context.Context, rt snapshotruntime.Runti
 	return err
 }
 
-func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution) (*RestoreInNamespaceResult, error) {
+func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, snap *types.RestoreContainerSnapshot, mp nsmount.MountPoint, checkpointPath string, gpu *pagebroker.CustomStorageExecution, kept *keptConnections) (*RestoreInNamespaceResult, error) {
 
 	cmd, closeFiles, err := snapshotruntime.CommandInNamespaces(ctx, snap.PlaceholderPID, mp.NsFd(),
 		snap.TargetRoot, filepath.Join(nsmount.SnapshotBinSrc, "nsrestore"))
@@ -919,6 +956,9 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	}
 
 	cmd.Args = append(cmd.Args, args...)
+	if kept != nil {
+		kept.inherit(cmd)
+	}
 	if req.Group != nil {
 		relay, err := req.Group.OpenRelay(ctx)
 		if err != nil {
@@ -959,6 +999,10 @@ func execNSRestore(ctx context.Context, log logr.Logger, req RestoreRequest, sna
 	return output.result()
 }
 
+// firstExtraFileDescriptor is the number that a child process has for the
+// first of its command's extra files. Every descriptor that nsrestore inherits
+// is appended to the extra files and named to nsrestore by the number that
+// follows from its place there, so no two can have the same number.
 const firstExtraFileDescriptor = 3
 
 // inheritRelay gives nsrestore, which cmd runs, the session socket of the
