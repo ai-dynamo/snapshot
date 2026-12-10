@@ -350,8 +350,10 @@ func TestMemberRequiresTheStoredStart(t *testing.T) {
 		name     string
 		reject   bool
 		storedID string
+		noStart  bool
 	}{
 		{name: "strict rejection", reject: true},
+		{name: "matching ID without Started", noStart: true},
 		{name: "missing ID"},
 		{name: "another ID", storedID: "containerd://another"},
 	} {
@@ -373,7 +375,11 @@ func TestMemberRequiresTheStoredStart(t *testing.T) {
 						if err := c.SubResource(sub).Patch(ctx, obj, patch, opts...); err != nil {
 							return err
 						}
-						current.Status.StartedContainerID = tc.storedID
+						if tc.noStart {
+							meta.RemoveStatusCondition(&current.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionStarted)
+						} else {
+							current.Status.StartedContainerID = tc.storedID
+						}
 						return c.Status().Update(ctx, current)
 					}
 					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)

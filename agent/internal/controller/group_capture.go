@@ -860,9 +860,14 @@ func (s *memberCaptureStart) record(ctx context.Context) error {
 		// A successful response is the stored object. If it differs, the
 		// callback still aborts before the executor changes the source.
 		recordedID := s.containerID
-		if err == nil && s.content.Status.StartedContainerID != s.containerID {
+		if err == nil {
 			recordedID = s.content.Status.StartedContainerID
-			err = fmt.Errorf("the API stored source container ID %q, expected %q", recordedID, s.containerID)
+			switch {
+			case !contentStarted(s.content):
+				err = errors.New("the API did not store the Started condition")
+			case recordedID != s.containerID:
+				err = fmt.Errorf("the API stored source container ID %q, expected %q", recordedID, s.containerID)
+			}
 		}
 		s.worker.startedCaptures.Store(s.content.Name, startedCapture{uid: s.content.UID, containerID: recordedID})
 	}
