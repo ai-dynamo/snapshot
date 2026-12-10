@@ -117,6 +117,7 @@ jobs:
           uv run --locked --project e2e pytest \
             e2e/tests/test_agent_container.py \
             e2e/tests/test_cpu_restore_failure_probe.py \
+            e2e/tests/test_dump_multicast_groups.py \
             e2e/tests/test_benchmark.py \
             e2e/tests/test_benchmark_outcomes.py \
             e2e/tests/test_benchmark_history.py \
@@ -172,7 +173,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: helm plugin install https://github.com/helm-unittest/helm-unittest
+      - run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.3.0
       - run: helm unittest charts/snapshot/
 
   pagebroker-image:
