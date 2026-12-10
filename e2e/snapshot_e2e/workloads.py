@@ -391,6 +391,14 @@ def workload_scheduling(*, cpu_only: bool | None = None) -> dict[str, Any]:
     }
 
 
+# A workload image whose glibc (2.35) is older than the agent's, so restore
+# must run criu, and the tar and ip it starts, under the agent bundle's own
+# loader (#1046). The same digest as hack/verify-bundle-glibc.sh's placeholder.
+OLD_GLIBC_IMAGE = (
+    "ubuntu:22.04@sha256:5ec03bb3441e8b0bf3b4f9cd4629a1ae763010dc3035bb8da3ae6cf026486401"
+)
+
+
 def workload_image() -> str:
     image = os.environ.get("SNAPSHOT_E2E_WORKLOAD_IMAGE")
     if image:
