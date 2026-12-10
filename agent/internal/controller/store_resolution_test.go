@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -365,4 +366,41 @@ func TestTheSecretOfAnS3StoreIsReadWithTheOperationContext(t *testing.T) {
 	_, err := w.resolveStorage(ctx, &snapshotv1alpha1.CheckpointStorageBinding{StoreID: testStoreID})
 
 	require.ErrorIs(t, err, context.Canceled)
+}
+
+// A direct capture writes to the store, so staging that is too small for the
+// image must not refuse it. Every other capture is staged.
+func TestCapturesDirectly(t *testing.T) {
+	s3Store := func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+		return &snapshotv1alpha1.SnapshotStore{Spec: snapshotv1alpha1.SnapshotStoreSpec{
+			S3: &snapshotv1alpha1.S3StoreSpec{Bucket: "bucket"},
+		}}, nil
+	}
+	unbound := makeWorkOrder("content", "node-a", "x")
+	bound := boundWorkOrder("content", "node-a", "x")
+	for _, tc := range []struct {
+		name          string
+		content       *snapshotv1alpha1.PodSnapshotContent
+		store         func(*snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error)
+		customStorage bool
+		cudaPIDs      []int
+		want          bool
+	}{
+		{"GPU capture without a store", unbound, nil, true, []int{7}, true},
+		{"GPU capture to a PVC store", bound, pvcStoreOn("team-a", "prod"), true, []int{7}, true},
+		{"GPU capture to an S3 store", bound, s3Store, true, []int{7}, false},
+		{"GPU capture to a store that does not resolve", bound, storeUnavailable, true, []int{7}, false},
+		{"CPU capture to a PVC store", bound, pvcStoreOn("team-a", "prod"), true, nil, false},
+		{"GPU capture without CustomStorage", unbound, nil, false, []int{7}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := &NodeController{
+				config:          &types.AgentConfig{CustomStorageAvailable: tc.customStorage},
+				resolveStoreFn:  tc.store,
+				claims:          mountedClaims("/checkpoints", "/checkpoints/.claims/team-a"),
+				cudaProcessesFn: func(context.Context, []int, logr.Logger) []int { return tc.cudaPIDs },
+			}
+			assert.Equal(t, tc.want, w.capturesDirectly(context.Background(), tc.content, 1))
+		})
+	}
 }

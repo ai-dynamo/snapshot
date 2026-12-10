@@ -127,6 +127,9 @@ Three different shortages, which need different fixes:
 floor on what the image must write, or after a dump has run out of room
 part-written. Both name the same shortfall.
 
+A GPU checkpoint that PageBroker writes directly to a PVC does not use
+staging, so it is not refused before the dump starts.
+
 Whether the workload is still running after any of these: see
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
 

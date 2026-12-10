@@ -81,6 +81,7 @@ type NodeController struct {
 
 	stagingCapacityFn    func(string) (int64, error)
 	minimumImageSizeFn   func(string, []int) (int64, error)
+	cudaProcessesFn      func(context.Context, []int, logr.Logger) []int
 	reviveGPUProcessesFn func(context.Context, []int, string, logr.Logger) error
 	restoreQueue         workqueue.TypedDelayingInterface[client.ObjectKey]
 	restorePodLister     corev1listers.PodLister
@@ -336,6 +337,7 @@ func newDefaultController(
 		hostProcPath:              snapshotruntime.HostProcPath,
 		stagingCapacityFn:         snapshotruntime.StagingCapacity,
 		minimumImageSizeFn:        snapshotruntime.MinimumImageSize,
+		cudaProcessesFn:           cuda.FilterProcesses,
 		reviveGPUProcessesFn:      cuda.ReviveProcessTree,
 		compareFn:                 compat.Compare,
 		hookExec:                  rt,

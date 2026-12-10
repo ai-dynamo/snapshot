@@ -138,7 +138,7 @@ func (c Client) PrepareGPUArtifactCheckpoint(ctx context.Context, transactionID 
 // reader of the image directory in its response. A filesystem store has a
 // directory beside the publication to capture into; an object store stages.
 func gpuArtifactCheckpoint(target *ArtifactTarget, engine *IOEngine) (isRequest_Command, func(*Response) string) {
-	if target.GetStorage().GetFilesystem().GetDirectory() != "" {
+	if IsFilesystemStore(target.GetStorage()) {
 		return &Request_PrepareDirectCheckpoint{PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
 				Selector: &PrepareDirectCheckpointRequest_Target{Target: target},
 				IoEngine: engine,
@@ -251,4 +251,10 @@ func validatePublishedArtifact(artifact *PublishedArtifact) error {
 		return fmt.Errorf("PageBroker publication requires store ID and artifact handle")
 	}
 	return nil
+}
+
+// IsFilesystemStore reports whether a store is a directory, which a GPU
+// capture can write to directly. An object store is not.
+func IsFilesystemStore(storage *StorageBackend) bool {
+	return storage.GetFilesystem().GetDirectory() != ""
 }

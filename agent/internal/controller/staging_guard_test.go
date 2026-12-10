@@ -118,6 +118,25 @@ func TestReconcileCaptureRecordsImageTooLarge(t *testing.T) {
 	assert.False(t, fc.wasCalled(), "a capture refused for size must not suspend the workload")
 }
 
+// A direct GPU capture writes to the store, so a staging volume smaller than
+// the image does not refuse it.
+func TestReconcileCaptureDoesNotRefuseADirectCaptureForStagingSize(t *testing.T) {
+	content := makeWorkOrder("content-a", "node-a", "a")
+	pod := makeSourcePod()
+	fc := &fakeCheckpointer{}
+	w := makeNodeController(t, fc, content, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 7}
+	w.config.PageBroker.StagingPath = "/pagebroker/staging"
+	w.config.CustomStorageAvailable = true
+	w.stagingCapacityFn = func(string) (int64, error) { return 1 << 30, nil }
+	w.minimumImageSizeFn = func(string, []int) (int64, error) { return 4 << 30, nil }
+	w.cudaProcessesFn = func(context.Context, []int, logr.Logger) []int { return []int{7} }
+
+	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+	assert.True(t, fc.wasCalled(), "a direct capture must run whatever the staging size")
+}
+
 // The preflight only ever establishes "too big", never "fits", so a capture it
 // let through can still run out of room. Only a measurement says which
 // condition that was, and the answer decides whether retrying is worth anything.

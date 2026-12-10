@@ -254,8 +254,8 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return w.setSnapshotContentFailed(ctx, content, "ContainerNotResolved", fmt.Errorf("resolve container %q: %w", containerName, err))
 	}
 	// Refused before the suspend, so the workload is never disturbed for a
-	// capture the node cannot stage.
-	if err := w.checkStagingCapacity(ctx, containerPID); err != nil {
+	// capture the node cannot stage. A direct capture does not use staging.
+	if err := w.checkStagingCapacity(ctx, containerPID); err != nil && !w.capturesDirectly(ctx, content, containerPID) {
 		return w.setSnapshotContentFailed(ctx, content, reasonImageTooLarge, err)
 	}
 	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, contentUID, artifactPath)
