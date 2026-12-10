@@ -120,13 +120,9 @@ func main() {
 		ctrl.Log.Info("configured S3 cleanup credentials", "source", artifactCleanupConfig.S3.CredentialSource())
 	}
 
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		ctrl.Log.Error(err, "unable to register client-go scheme")
-		os.Exit(1)
-	}
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		ctrl.Log.Error(err, "unable to register API types")
+	scheme, err := newScheme()
+	if err != nil {
+		ctrl.Log.Error(err, "unable to register the API types")
 		os.Exit(1)
 	}
 
@@ -258,6 +254,18 @@ func operatorCacheOptions() cache.Options {
 }
 
 // setupPodGroupControllers registers shared indexes before the pod group controllers.
+// newScheme returns the scheme with the client-go types and the Snapshot API types.
+func newScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("register client-go scheme: %w", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("register API types: %w", err)
+	}
+	return scheme, nil
+}
+
 func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agentSelector labels.Selector) error {
 	if !podGroups.enabled {
 		return nil
