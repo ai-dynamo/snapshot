@@ -51,12 +51,12 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
 	var peerIPs criu.IPMap
 	flag.Var(&peerIPs, "peer-ips", "Capture-time to current IPs of the other members of the Pod's group, as old=new,...")
-	keepPlanFD := flag.Int("keep-plan-fd", -1, "Inherited file that holds what a group member's restore takes from the other members: the TCP connections it keeps, and the ports it leaves to them")
-	peerSyncFD := flag.Int("peer-sync-fd", -1, "Inherited socket on which a group member's restore reports its restored sockets and waits for the agent")
+	keepPlanFD := flag.Int("keep-plan-fd", -1, "Inherited file listing preserved cross-member TCP tuples and the number of local endpoints to register")
+	peerSyncFD := flag.Int("peer-sync-fd", -1, "Inherited socket for registering final local TCP ports and waiting for all members to restore their sockets")
 	relaySessionFD := flag.Int("relay-session-fd", -1, "Inherited session socket of the cuInterpose relay of a pod group member")
 	relayArgs := flag.String("relay-args", "", "Space-separated arguments that place the cuInterpose relay in its pod group")
 	var holdFDs []int
-	flag.Func("hold-fd", "Inherited link of the hold on a group member's kept TCP connections, once per link. The hold lasts while this process has it", func(value string) error {
+	flag.Func("hold-fd", "Inherited BPF link that keeps the packet filter attached if the agent exits before detaching it (once per link)", func(value string) error {
 		fd, err := strconv.Atoi(value)
 		holdFDs = append(holdFDs, fd)
 		return err
@@ -186,11 +186,10 @@ func validateInheritedDescriptors(descriptors []inheritedDescriptor) error {
 	return nil
 }
 
-// keepHoldLinks keeps the inherited links of the agent's hold on the kept TCP
-// connections open in this process alone, until it exits. The hold is then in
-// place for as long as this process lives, also when the agent is gone, and no
-// longer: CRIU and the restored processes, which may outlive this process, do
-// not inherit the links.
+// keepHoldLinks keeps a reference to each link while nsrestore runs. The agent
+// detaches the filters on release. If it exits first, the links protect the
+// sockets while nsrestore aborts CRIU. Close-on-exec keeps the descriptors out
+// of CRIU and the restored workload.
 func keepHoldLinks(fds []int) error {
 	for _, fd := range fds {
 		if fd < minimumInheritedDescriptor {
