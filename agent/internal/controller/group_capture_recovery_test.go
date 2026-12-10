@@ -218,6 +218,10 @@ func TestCaptureSuccessorsWaitForTheSourceFinalizer(t *testing.T) {
 			require.Equal(t, []string{"worker-0"}, h.stops.list())
 			err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(predecessor), &snapshotv1alpha1.PodSnapshotContent{})
 			require.True(t, apierrors.IsNotFound(err), "cleanup released the deleting holder: %v", err)
+			require.Eventually(t, func() bool {
+				cached, err := h.controller.cachedContent(predecessor.Name)
+				return err == nil && cached == nil
+			}, time.Second, time.Millisecond)
 			require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > enqueues }, time.Second, time.Millisecond)
 			h.capture(successor.Name)
 			assert.True(t, checkpointer.wasCalled())
@@ -700,4 +704,129 @@ func TestGroupCaptureKeepsAnUnknownSource(t *testing.T) {
 			}, 5*time.Second, time.Millisecond)
 		})
 	}
+}
+
+// TestGroupCaptureWakesWhenEligibilityEnds checks both ways ordinary ownership
+// can stop while another controller keeps the predecessor visible.
+func TestGroupCaptureWakesWhenEligibilityEnds(t *testing.T) {
+	for _, mode := range []string{"unstarted deletion", "terminal with old container protected", "terminal with current container protected"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Log("Set up competing work orders for the same source Pod")
+			g := newCaptureGroup()
+			owner, pod := g.contents[0], g.pods[0]
+			owner.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
+			owner.Finalizers = []string{"example.test/keep"}
+			if mode != "unstarted deletion" {
+				owner.Finalizers = append(owner.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+				owner.Status.StartedContainerID = "containerd://old"
+				if mode == "terminal with current container protected" {
+					owner.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+				}
+				meta.SetStatusCondition(&owner.Status.Conditions, metav1.Condition{
+					Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+				})
+			}
+			successor := makeWorkOrder("successor", "node-a", "successor")
+			successor.Spec.Source.PodRef = owner.Spec.Source.PodRef
+			h := newCaptureHarness(t, g)
+			h.apply(successor)
+			h.captureEnqueues = &queueAdds[string]{}
+			h.step()
+			h.observedContent(successor, func(*snapshotv1alpha1.PodSnapshotContent) bool { return true })
+			require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > 0 }, time.Second, time.Millisecond)
+			initial := h.captureEnqueues.count(successor.Name)
+
+			t.Log("Wake the successor from the predecessor update")
+			if mode == "unstarted deletion" {
+				require.NoError(t, h.snapshots.Delete(t.Context(), owner))
+			} else {
+				live := h.liveContent(owner.Name)
+				meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+					Type: snapshotv1alpha1.PodSnapshotConditionFailed, Status: metav1.ConditionTrue, Reason: "CheckpointFailed",
+				})
+				require.NoError(t, h.snapshots.Status().Update(t.Context(), live))
+			}
+			require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > initial }, 2*time.Second, time.Millisecond)
+			chosen, err := captureOwnerForPod(h.controller.contentIndexer, pod)
+			require.NoError(t, err)
+			if mode == "terminal with current container protected" {
+				assert.Equal(t, owner.Name, chosen)
+			} else {
+				assert.Equal(t, successor.Name, chosen)
+			}
+		})
+	}
+}
+
+// TestGroupCaptureWakesWhenTheLocalCleanupClaimSettles checks the wake when
+// removing the durable finalizer itself produces no update.
+func TestGroupCaptureWakesWhenTheLocalCleanupClaimSettles(t *testing.T) {
+	t.Log("Set up a deleting member that protects an exited container")
+	g := newCaptureGroup()
+	content, pod := g.contents[0], g.pods[0]
+	content.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+	content.Status.StartedContainerID = "containerd://old"
+	meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+	})
+	successor := makeWorkOrder("successor", "node-a", "successor")
+	successor.Spec.Source.PodRef = content.Spec.Source.PodRef
+	h := newCaptureHarness(t, g)
+	h.apply(successor)
+	h.captureEnqueues = &queueAdds[string]{}
+	h.runtime.containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
+		return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+	}
+	h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+		Patch: func(_ context.Context, _ client.WithWatch, _ client.Object, _ client.Patch, _ ...client.PatchOption) error {
+			return errors.New("finalizer patch failed")
+		},
+	}))
+	require.NoError(t, h.snapshots.Delete(t.Context(), content))
+	h.step()
+	h.observedContent(content, func(c *snapshotv1alpha1.PodSnapshotContent) bool { return c.DeletionTimestamp != nil })
+	h.observedContent(successor, func(*snapshotv1alpha1.PodSnapshotContent) bool { return true })
+	initial := h.captureEnqueues.count(successor.Name)
+
+	t.Log("Clean up the old container and wake on the released local claim")
+	h.capture(content.Name)
+	assert.Positive(t, h.captureRetryCount(content.Name))
+	assert.Greater(t, h.captureEnqueues.count(successor.Name), initial)
+	assert.Contains(t, h.liveContent(content.Name).Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+	owner, err := captureOwnerForPod(h.controller.contentIndexer, pod)
+	require.NoError(t, err)
+	assert.Equal(t, successor.Name, owner)
+}
+
+// TestGroupCaptureRetiresTwoDeletedUIDsWithOneName covers a replacement delete
+// delivered before the capture queue runs the original item.
+func TestGroupCaptureRetiresTwoDeletedUIDsWithOneName(t *testing.T) {
+	t.Log("Record two deletions on the same queue key while the first UID owns cleanup")
+	g := newCaptureGroup()
+	first, pod := g.contents[0], g.pods[0]
+	meta.SetStatusCondition(&first.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+	})
+	second := first.DeepCopy()
+	second.UID = "replacement"
+	successor := makeWorkOrder("successor", "node-a", "successor")
+	successor.Spec.Source.PodRef = first.Spec.Source.PodRef
+	h := newGroupHarness(t)
+	h.config.NodeName = first.Spec.Source.NodeName
+	h.apply(successor)
+	h.captureEnqueues = &queueAdds[string]{}
+	h.step()
+	h.observedContent(successor, func(*snapshotv1alpha1.PodSnapshotContent) bool { return true })
+	initial := h.captureEnqueues.count(successor.Name)
+	key := captureContainerKey(pod.UID, "main")
+	h.controller.capturingContainers.Store(key, endingSourceClaim(first.UID))
+	h.controller.memberCapture.enqueueDeleted(first)
+	h.controller.memberCapture.enqueueDeleted(second)
+
+	t.Log("Retire both records and release the first UID's claim")
+	h.capture(first.Name)
+	_, held := h.controller.capturingContainers.Load(key)
+	assert.False(t, held)
+	assert.False(t, h.controller.memberCapture.hasWork(first.Name, nil))
+	assert.Greater(t, h.captureEnqueues.count(successor.Name), initial)
 }

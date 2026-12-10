@@ -1655,8 +1655,11 @@ func TestDeletedMemberRetriesSourceCleanup(t *testing.T) {
 		assert.Equal(t, "worker-0", id)
 	}
 
-	t.Log("Source cleanup wakes the competitor after releasing the claim")
-	require.Eventually(t, func() bool { return h.captureEnqueues.count(competitor.Name) > successorAdds }, time.Second, time.Millisecond)
+	t.Log("Source cleanup wakes the competitor and the informer observes the predecessor's deletion")
+	require.Eventually(t, func() bool {
+		cached, err := h.controller.cachedContent(content.Name)
+		return err == nil && cached == nil && h.captureEnqueues.count(competitor.Name) > successorAdds
+	}, time.Second, time.Millisecond)
 	h.capture(competitor.Name)
 	assert.Equal(t, 1, competitorCalls)
 }

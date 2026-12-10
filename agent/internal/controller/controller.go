@@ -14,7 +14,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -1739,16 +1738,16 @@ func (w *NodeController) enqueueContent(obj interface{}) {
 	}
 }
 
-// enqueueContentUpdate also wakes successors when a group owner fails or
-// its source cleanup finalizer is removed.
+// enqueueContentUpdate also wakes successors when a group work order loses
+// eligibility or releases its durable source protection.
 func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 	w.enqueueContent(newObj)
 	old, oldOK := contentFromInformerObj(oldObj)
 	current, currentOK := contentFromInformerObj(newObj)
 	if oldOK && currentOK && old.UID == current.UID && current.Spec.PodGroup != nil {
-		settled := slices.Contains(old.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) &&
-			!slices.Contains(current.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
-		if settled || !isContentTerminal(old) && isContentFailed(current) {
+		stoppedOwning := captureEligibleContent(old) && !captureEligibleContent(current)
+		settled := sourceCleanupRequired(old) && !sourceCleanupRequired(current)
+		if stoppedOwning || settled {
 			w.enqueueCaptureForPod(current.Spec.PodSnapshotRef.Namespace, current.Spec.Source.PodRef.Name)
 		}
 	}
@@ -1865,6 +1864,10 @@ func contentFromInformerObj(obj interface{}) (*snapshotv1alpha1.PodSnapshotConte
 	return content, true
 }
 
+func captureEligibleContent(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	return content.DeletionTimestamp.IsZero() && !isContentTerminal(content)
+}
+
 // chooseActiveContent returns the name of the oldest non-terminal PodSnapshotContent among the indexed
 // objects (oldest first by CreationTimestamp, ties broken by Name), or "" when none are active.
 // Driving the oldest until it finishes gives deterministic, stable selection across pod events.
@@ -1872,7 +1875,7 @@ func chooseActiveContent(objs []interface{}) string {
 	var chosen *snapshotv1alpha1.PodSnapshotContent
 	for _, obj := range objs {
 		content, ok := contentFromInformerObj(obj)
-		if !ok || !content.DeletionTimestamp.IsZero() || isContentTerminal(content) {
+		if !ok || !captureEligibleContent(content) {
 			continue
 		}
 		if chosen == nil ||

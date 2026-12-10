@@ -22,6 +22,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"time"
 
@@ -62,7 +63,8 @@ type memberCapture struct {
 	captureQueue        workqueue.TypedRateLimitingInterface[string]
 	capturingContainers *sync.Map
 	startedCaptures     *sync.Map
-	deleted             sync.Map
+	deletedMu           sync.Mutex
+	deleted             map[string]map[ktypes.UID]*snapshotv1alpha1.PodSnapshotContent
 	outcomes            sync.Map
 }
 
@@ -74,6 +76,7 @@ func (w *NodeController) newMemberCapture() *memberCapture {
 		captureStatus: w.captureStatus, readiness: w.readiness, staging: w.staging, storage: &w.storage, podGroups: w.podGroups, now: w.nowFn,
 		runtime: w.runtime, checkpoint: w.checkpointMemberFn, captureQueue: w.captureQueue,
 		capturingContainers: &w.capturingContainers, startedCaptures: &w.startedCaptures,
+		deleted: make(map[string]map[ktypes.UID]*snapshotv1alpha1.PodSnapshotContent),
 	}
 }
 
@@ -355,7 +358,9 @@ func (w *memberCapture) hasWork(name string, content *snapshotv1alpha1.PodSnapsh
 		return true
 	}
 	_, outcome := w.captureOutcome(name)
-	_, deleted := w.deleted.Load(name)
+	w.deletedMu.Lock()
+	deleted := len(w.deleted[name]) > 0
+	w.deletedMu.Unlock()
 	return outcome || deleted
 }
 
@@ -536,7 +541,7 @@ func (w *memberCapture) endRecordedSource(
 			return false, err
 		}
 	}
-	w.capturingContainers.CompareAndDelete(key, claim)
+	w.releaseSourceClaim(ctx, key, claim, content.UID, source.pod)
 	return stopped, nil
 }
 
@@ -569,21 +574,32 @@ func (w *memberCapture) failBeforeJoin(
 // enqueueDeleted retires a member's source claim and label on the capture queue instead of
 // blocking its informer. The tombstone carries the original source identity.
 func (w *memberCapture) enqueueDeleted(content *snapshotv1alpha1.PodSnapshotContent) {
-	w.deleted.Store(content.Name, content)
+	w.deletedMu.Lock()
+	if w.deleted[content.Name] == nil {
+		w.deleted[content.Name] = make(map[ktypes.UID]*snapshotv1alpha1.PodSnapshotContent)
+	}
+	w.deleted[content.Name][content.UID] = content
+	w.deletedMu.Unlock()
 	w.captureQueue.Add(content.Name)
 }
 
-// reconcileRetiredCapture drops state for a work order that left the cache.
+// reconcileRetiredCapture drops state for work orders that left the cache.
 // Current is nil when the cache has no work order with this name.
 func (w *memberCapture) reconcileRetiredCapture(ctx context.Context, name string, current *snapshotv1alpha1.PodSnapshotContent) error {
-	if removed, found := w.deleted.Load(name); found {
-		content := removed.(*snapshotv1alpha1.PodSnapshotContent)
+	// Informer events can arrive while this pass is checking the API.
+	w.deletedMu.Lock()
+	removed := maps.Clone(w.deleted[name])
+	w.deletedMu.Unlock()
+
+	var errs []error
+	for uid, content := range removed {
 		var released bool
-		if current == nil || current.UID != content.UID {
+		if current == nil || current.UID != uid {
 			var err error
 			released, err = w.retireSourceClaim(ctx, content)
 			if err != nil {
-				return err
+				errs = append(errs, err)
+				continue
 			}
 
 			// Only an unstarted member can have an unused source label.
@@ -592,13 +608,23 @@ func (w *memberCapture) reconcileRetiredCapture(ctx context.Context, name string
 				err := w.releaseRetiredSourceLabel(cleanup, content)
 				cancel()
 				if err != nil {
-					return err
+					errs = append(errs, err)
+					continue
 				}
 			}
 		}
-		w.deleted.CompareAndDelete(name, removed)
+
+		// Leave any newer event in the queue's pending records.
+		w.deletedMu.Lock()
+		if w.deleted[name][uid] == content {
+			delete(w.deleted[name], uid)
+			if len(w.deleted[name]) == 0 {
+				delete(w.deleted, name)
+			}
+		}
+		w.deletedMu.Unlock()
 		if released {
-			w.wakeSourceCaptures(ctx, content.UID, pinnedMemberSourcePod(content))
+			w.wakeSourceCaptures(ctx, uid, pinnedMemberSourcePod(content))
 		}
 	}
 	if outcome, found := w.captureOutcome(name); found && (current == nil || outcome.uid != current.UID || isContentTerminal(current)) {
@@ -607,7 +633,7 @@ func (w *memberCapture) reconcileRetiredCapture(ctx context.Context, name string
 	if current == nil || isContentTerminal(current) {
 		w.startedCaptures.Delete(name)
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // retireSourceClaim releases an absent work order's claim, if it still has one.
@@ -702,6 +728,13 @@ func pinnedMemberSourcePod(content *snapshotv1alpha1.PodSnapshotContent) *corev1
 		Name: content.Spec.Source.PodRef.Name, Namespace: content.Spec.PodSnapshotRef.Namespace,
 		UID: content.Spec.Source.PodRef.UID,
 	}}
+}
+
+// releaseSourceClaim gives waiters another pass only when this owner released its claim.
+func (w *memberCapture) releaseSourceClaim(ctx context.Context, key string, holder any, owner ktypes.UID, pod *corev1.Pod) {
+	if w.capturingContainers.CompareAndDelete(key, holder) {
+		w.wakeSourceCaptures(ctx, owner, pod)
+	}
 }
 
 // wakeSourceCaptures enqueues work that can take ownership of the source.
@@ -1000,11 +1033,7 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 			"pod", pod.Name, "container", containerName, "owner", holder)
 		return w.waitForSource(ctx, content, member.deadline)
 	}
-	defer func() {
-		if w.capturingContainers.CompareAndDelete(claim, content.Name) {
-			w.wakeSourceCaptures(ctx, content.UID, pod)
-		}
-	}()
+	defer w.releaseSourceClaim(ctx, claim, content.Name, content.UID, pod)
 
 	if handled, err := w.failMemberOnContainerExit(ctx, content, pod); handled {
 		return err
