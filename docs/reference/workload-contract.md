@@ -296,6 +296,17 @@ carries depends on what creates it:
           emptyDir: {}
   ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:95f7733ffe68a78ef212da9c4f67a463c1ea4ee870c2e9ce67012e5f4893ddca -->
+
+Snapshot can preserve FABRIC sharing of device memory and multicast objects
+among processes in the same target container. Each imported FABRIC handle must
+have a matching export from a participating process. See
+[Prerequisites](../get-started/prerequisites.md#fabric-memory-sharing).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 The eight-GPU recipes in [Using Snapshot](../using-snapshot/README.md#choose-your-recipe)
 are complete examples of both.
 

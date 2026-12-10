@@ -50,6 +50,22 @@ If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
 agent needs.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:29e890e70c8ab9bf75bc6e14bf201eb4b06ce875cb819eef35825a648c59bd98 -->
+
+### Multi-GPU Workloads
+
+When you upgrade from CuInterpose control protocol version 1 to version 2,
+restart source Pods with the updated shim before you checkpoint them.
+The [protocol version check](../../agent/cmd/cuinterpose/rust/protocol/src/lib.rs)
+rejects a shim that still uses version 1 during inspection. This failure leaves
+the source Pod unchanged. See
+[Checkpoint Files and Compatibility](../design/multi-gpu/README.md#checkpoint-files-and-compatibility)
+for restore requirements.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### Pod Groups
 
 With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
