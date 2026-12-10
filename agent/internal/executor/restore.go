@@ -576,11 +576,15 @@ var readInitCmdline = func(pid int) (string, error) {
 	return details.Cmdline, nil
 }
 
-// checkRestoreProxy refuses a container whose PID 1 is not the restore proxy.
+// CheckRestoreProxy refuses a container whose PID 1 is not the restore proxy.
 // The agent's NRI plugin makes the proxy PID 1 when the container is created.
 // Without the proxy, nothing in the container waits for the restore, and the
 // container does not end when the restored workload does.
-func checkRestoreProxy(pid int) error {
+//
+// The controller calls it too, before it asks a container for a cold start: a
+// failed restore attempt can stop the container, and only the proxy reads the
+// cold-start file.
+func CheckRestoreProxy(pid int) error {
 	cmdline, err := readInitCmdline(pid)
 	if err != nil {
 		return fmt.Errorf("read the command of the container's PID 1: %w", err)
@@ -615,7 +619,7 @@ func inspectRestore(
 	}
 	log.V(1).Info("Resolved placeholder container", "pid", placeholderPID)
 	if !req.WithoutProxy {
-		if err := checkRestoreProxy(placeholderPID); err != nil {
+		if err := CheckRestoreProxy(placeholderPID); err != nil {
 			return nil, 0, err
 		}
 	}
