@@ -266,6 +266,14 @@ commit-level history for each release is on its
   namespace share them, unless an SCC or `seLinuxOptions.level` sets others
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
+- A `PodSnapshot` that names a target container its source Pod does not have
+  fails with `InvalidTargetContainer`. It used to stay `Pending` for as long as
+  the Pod ran, and held back every later checkpoint of that Pod. With
+  `nvidia.com/snapshot-multi-gpu: enabled`, or a `checkpointReadinessProbe` on a
+  named port, it already failed, as `CuInterposeMisconfigured` or
+  `InvalidCheckpointReadinessProbe`, and now fails as `InvalidTargetContainer`
+  instead. See
+  [Checkpoint troubleshooting](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-invalidtargetcontainer).
 
 ### Deprecated
 
