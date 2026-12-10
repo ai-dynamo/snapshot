@@ -18,6 +18,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -30,6 +32,14 @@ import (
 // Their Rust coordinators use the Go session. The participants script the GPU operations.
 func newFabricRestoreAttempt(t *testing.T, failImport bool) (*[2]*group.Member, func(context.Context, int) error, <-chan struct{}, func()) {
 	t.Helper()
+	members, run, reached, release := newFabricRestoreSession(t, "restore-attempt", [2]string{"creator", "importer"}, failImport)
+	return members, func(ctx context.Context, rank int) error { return run(ctx, members[rank]) }, reached, release
+}
+
+// newFabricRestoreSession starts two scripted participants and serves the relay
+// for each member that runs against their shared coordination session.
+func newFabricRestoreSession(t *testing.T, attempt types.UID, ids [2]string, failImport bool) (*[2]*group.Member, func(context.Context, *group.Member) error, <-chan struct{}, func()) {
+	t.Helper()
 	tools := os.Getenv("SNAPSHOT_CUINTERPOSE_TEST_DIR")
 	if tools == "" {
 		t.Skip("set SNAPSHOT_CUINTERPOSE_TEST_DIR to the cuInterpose CPU test binaries")
@@ -37,8 +47,8 @@ func newFabricRestoreAttempt(t *testing.T, failImport bool) (*[2]*group.Member, 
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	t.Cleanup(cancel)
 	srv := coordinatortest.Start(t)
-	spec := server.Spec{UID: "restore-attempt", Deadline: time.Now().Add(time.Minute),
-		Members: []session.Member{{ID: "creator", Rank: 0}, {ID: "importer", Rank: 1}}}
+	spec := server.Spec{UID: attempt, Deadline: time.Now().Add(time.Minute),
+		Members: []session.Member{{ID: ids[0], Rank: 0}, {ID: ids[1], Rank: 1}}}
 	require.NoError(t, srv.Ensure(ctx, spec))
 	var members [2]*group.Member
 	var pids [2]int
@@ -50,7 +60,7 @@ func newFabricRestoreAttempt(t *testing.T, failImport bool) (*[2]*group.Member, 
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = client.Close() })
 		members[rank] = group.NewMember(client, string(spec.UID), pod.ID)
-		role := pod.ID
+		role := [2]string{"creator", "importer"}[rank]
 		if rank == 1 && failImport {
 			role = "failing-importer"
 		}
@@ -86,8 +96,9 @@ func newFabricRestoreAttempt(t *testing.T, failImport bool) (*[2]*group.Member, 
 			})
 		}
 	}
-	run := func(ctx context.Context, rank int) error {
-		relay, err := members[rank].OpenRelay(ctx)
+	run := func(ctx context.Context, member *group.Member) error {
+		rank := member.Rank()
+		relay, err := member.OpenRelay(ctx)
 		if err != nil {
 			return err
 		}
