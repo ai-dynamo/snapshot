@@ -17,6 +17,8 @@ import (
 
 // podGroupMemberObservation is what one reconcile saw of one member.
 type podGroupMemberObservation struct {
+	// occupied is the object at the derived name, even when it belongs elsewhere.
+	occupied *snapshotv1alpha1.PodSnapshot
 	// podSnapshot is the member's PodSnapshot: the one at the member's name
 	// that this group controls and whose source is the member's. Nil when
 	// there is none.
@@ -24,13 +26,15 @@ type podGroupMemberObservation struct {
 	// content is the member's content. An existing binding selects it by
 	// name and UID. Before binding, it must point back to the PodSnapshot.
 	content *snapshotv1alpha1.PodSnapshotContent
-	// sourcePod is the Pod and node that admission checked.
-	sourcePod *snapshotv1alpha1.PodGroupMemberSourcePod
+	// contentConfirmed records a successful live lookup, including absence.
+	contentConfirmed bool
 	// podSnapshotDeleted is true when the observation found the member's
 	// pinned PodSnapshot gone, or replaced by another object, while the member
 	// was unfinished. It fails the member for good, so Reconcile records it
 	// only from an observation through the API server.
 	podSnapshotDeleted bool
+	// unconfirmed leaves the member's status as recorded when its read fails.
+	unconfirmed bool
 }
 
 // podGroupSnapshotObservation is everything derivePodGroupSnapshotStatus reads
@@ -39,20 +43,20 @@ type podGroupSnapshotObservation struct {
 	// members holds one entry per spec member, in rank order.
 	members      []podGroupMemberObservation
 	groupContent *snapshotv1alpha1.PodGroupSnapshotContent
-	admission    podGroupAdmission
+	// recordConfirmed distinguishes a live lookup, including absence, from the cache.
+	recordConfirmed bool
+	// incomplete defers group outcomes and readiness publication on read errors.
+	incomplete bool
 	// deleting is true once the group has a deletion timestamp.
 	deleting bool
+	// restores holds the attempts that reference a deleting snapshot by name and UID.
+	restores []snapshotv1alpha1.PodGroupRestore
 	// deadline is the group's creation time plus spec.deadlineSeconds.
 	deadline time.Time
 }
 
-// member returns the observation of the member at rank, or an empty one.
-func (o podGroupSnapshotObservation) member(rank int) podGroupMemberObservation {
-	if rank < len(o.members) {
-		return o.members[rank]
-	}
-	return podGroupMemberObservation{}
-}
+// podGroupReasonCheckpointed is the Ready reason for a restorable group.
+const podGroupReasonCheckpointed = "Checkpointed"
 
 // The messages of a member failed by a cause of the whole group, and the
 // group's message when it is deleted before any member started.
@@ -106,12 +110,16 @@ var podGroupSnapshotKind = podGroupKind{
 // The group's Failed and Admitted conditions follow the rules both kinds share
 // (see podGroupAttempt.updateConditions), and Ready is the PodGroupSnapshot's
 // own: once every member is Checkpointed, it follows the record's Ready
-// condition. A missing record withdraws Ready. The group is never recaptured.
+// condition. A live confirmation that the bound record is gone withdraws
+// Ready. A nil ready means the member contents supplied no new readiness
+// decision. The group is never recaptured.
 func derivePodGroupSnapshotStatus(
 	spec *snapshotv1alpha1.PodGroupSnapshotSpec,
 	observed podGroupSnapshotObservation,
 	contentStatus *snapshotv1alpha1.PodGroupSnapshotContentStatus,
+	ready *metav1.Condition,
 	previous snapshotv1alpha1.PodGroupSnapshotStatus,
+	admission podGroupAdmission,
 	now time.Time,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
 	next := previous.DeepCopy()
@@ -132,30 +140,31 @@ func derivePodGroupSnapshotStatus(
 		if status.Phase == "" {
 			status.Phase = snapshotv1alpha1.CheckpointPhasePending
 		}
-		deriveMemberStatus(&status, observed.member(rank), bindings[member.ID])
+		facts := observed.members[rank]
+		if !facts.unconfirmed {
+			deriveMemberStatus(&status, facts, bindings[member.ID])
+		}
 		next.Members[rank] = status
 	}
 
-	attempt := newPodGroupAttempt(&podGroupSnapshotKind, spec.DeadlineSeconds, observed.admission,
+	attempt := newPodGroupAttempt(&podGroupSnapshotKind, spec.DeadlineSeconds, admission,
 		observed.deleting, !now.Before(observed.deadline), podGroupSnapshotMemberViews(next.Members))
 	next.TotalMembers = int32(attempt.outcomes.members)
 	next.CheckpointedMembers = ptr.To(int32(attempt.outcomes.members - attempt.outcomes.notDone))
-	for i := range next.Members {
-		if m := &next.Members[i]; !isCheckpointPhaseFinal(m.Phase) {
-			if cause := attempt.memberCause(m.PodSnapshot != nil); cause != nil {
-				m.Phase, m.Reason, m.Message = snapshotv1alpha1.CheckpointPhaseFailed, cause.reason, cause.message
+	// Only a complete observation decides a group outcome or imposes its
+	// cause on unfinished members. Verified reports were copied above.
+	if !observed.incomplete {
+		for i := range next.Members {
+			if m := &next.Members[i]; !isCheckpointPhaseFinal(m.Phase) {
+				if cause := attempt.memberCause(m.PodSnapshot != nil); cause != nil {
+					m.Phase, m.Reason, m.Message = snapshotv1alpha1.CheckpointPhaseFailed, cause.reason, cause.message
+				}
 			}
 		}
+		attempt.updateConditions(&next.Conditions, now)
 	}
 
-	attempt.updateConditions(&next.Conditions, now)
-
-	if attempt.outcomes.allDone {
-		ready := metav1.Condition{Status: metav1.ConditionFalse,
-			Reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, Message: "the PodGroupSnapshotContent is gone"}
-		if contentStatus != nil {
-			ready = *meta.FindStatusCondition(contentStatus.Conditions, snapshotv1alpha1.PodGroupConditionReady)
-		}
+	if attempt.outcomes.allDone && ready != nil {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, ready.Status,
 			podGroupCause{ready.Reason, ready.Message}, now)
 	}
@@ -165,40 +174,15 @@ func derivePodGroupSnapshotStatus(
 // bindPodGroupSnapshotContent records the capture's content and every source
 // Pod checked by admission in one status.
 func bindPodGroupSnapshotContent(
-	status snapshotv1alpha1.PodGroupSnapshotStatus, observed podGroupSnapshotObservation,
+	status snapshotv1alpha1.PodGroupSnapshotStatus, record *snapshotv1alpha1.PodGroupSnapshotContent,
+	sources []*snapshotv1alpha1.PodGroupMemberSourcePod,
 ) snapshotv1alpha1.PodGroupSnapshotStatus {
 	bound := status.DeepCopy()
-	record := observed.groupContent
 	bound.BoundGroupContentRef = &snapshotv1alpha1.ObjectIdentity{Name: record.Name, UID: record.UID}
 	for rank := range bound.Members {
-		bound.Members[rank].SourcePod = observed.member(rank).sourcePod.DeepCopy()
+		bound.Members[rank].SourcePod = sources[rank].DeepCopy()
 	}
 	return *bound
-}
-
-// podGroupSnapshotChangeIsIrreversible reports whether recording derived over
-// the persisted status of a PodGroupSnapshot would make an irreversible
-// decision (see isIrreversiblePodGroupChange). deleting says whether the group
-// is being deleted, so that Reconcile would release its finalizer once derived
-// is recorded.
-func podGroupSnapshotChangeIsIrreversible(
-	persisted, derived *snapshotv1alpha1.PodGroupSnapshotStatus, deleting bool,
-) bool {
-	return isIrreversiblePodGroupChange(
-		podGroupSnapshotMemberViews(persisted.Members), podGroupSnapshotMemberViews(derived.Members),
-		persisted.Conditions, derived.Conditions,
-		deleting && podGroupSnapshotReleasable(derived),
-	)
-}
-
-// podGroupContentChangeIsIrreversible reports whether a new binding or
-// Ready transition needs confirmation from the API server.
-func podGroupContentChangeIsIrreversible(
-	record *snapshotv1alpha1.PodGroupSnapshotContent, desired *snapshotv1alpha1.PodGroupSnapshotContentStatus,
-) bool {
-	return desired != nil && (len(desired.Members) > len(record.Status.Members) ||
-		(!meta.IsStatusConditionTrue(record.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) &&
-			meta.IsStatusConditionTrue(desired.Conditions, snapshotv1alpha1.PodGroupConditionReady)))
 }
 
 // podGroupSnapshotMemberViews returns the shared rules' view of each member.
@@ -254,7 +238,7 @@ func deriveMemberStatus(
 	case observed.podSnapshotDeleted && m.PodSnapshot != nil:
 		m.Phase, m.Reason = snapshotv1alpha1.CheckpointPhaseFailed, snapshotv1alpha1.ReasonPodSnapshotDeleted
 		m.Message = fmt.Sprintf("PodSnapshot %q was deleted before the member was checkpointed", m.PodSnapshot.Name)
-	case content != nil && binding.UID != "" && content.UID == binding.UID &&
+	case observed.contentConfirmed && content != nil && binding.UID != "" && content.UID == binding.UID &&
 		content.Name == binding.Name && snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
 		m.Phase = snapshotv1alpha1.CheckpointPhaseCheckpointed
 	case m.StartedAt != nil:
@@ -278,56 +262,90 @@ func podGroupContentBindings(
 	return bindings
 }
 
-// derivePodGroupSnapshotContentStatus binds content through the member's
-// recorded PodSnapshot and derives readiness from the bound contents.
+// derivePodGroupSnapshotContentStatus records confirmed bindings and decides
+// readiness for both resources. Ready needs a complete, live artifact view.
+// A confirmed loss can withdraw Ready even if another read failed.
 func derivePodGroupSnapshotContentStatus(
 	observed podGroupSnapshotObservation, previous snapshotv1alpha1.PodGroupSnapshotStatus, now time.Time,
-) *snapshotv1alpha1.PodGroupSnapshotContentStatus {
+) (*snapshotv1alpha1.PodGroupSnapshotContentStatus, *metav1.Condition) {
 	record := observed.groupContent
 	ref := previous.BoundGroupContentRef
-	if record == nil || ref == nil || record.Name != ref.Name || record.UID != ref.UID {
-		return nil
+	if ref == nil {
+		return nil, nil
 	}
-	pins := make(map[string]*snapshotv1alpha1.ObjectIdentity, len(previous.Members))
-	for _, member := range previous.Members {
-		pins[member.ID] = member.PodSnapshot
+	groupReady := meta.IsStatusConditionTrue(previous.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+	if record == nil || record.Name != ref.Name || record.UID != ref.UID || len(record.Spec.Members) != len(observed.members) {
+		if observed.recordConfirmed || (!observed.incomplete && !groupReady) {
+			return nil, &metav1.Condition{Status: metav1.ConditionFalse,
+				Reason: snapshotv1alpha1.PodGroupReasonArtifactUnavailable, Message: "the PodGroupSnapshotContent is gone"}
+		}
+		return nil, nil
 	}
+	bindings, members := checkpointMemberReferences(&previous, record)
 	next := record.Status.DeepCopy()
-	bindings := podGroupContentBindings(next.Members)
+	published := checkpointRecordReady(record) || groupReady
+	confirmedReady := !observed.incomplete
 	var unavailable []string
 	for rank, member := range record.Spec.Members {
-		observation := observed.member(rank)
+		observation := observed.members[rank]
+		if observation.unconfirmed {
+			confirmedReady = false
+			continue
+		}
 		binding := bindings[member.ID]
-		snap, content := observation.podSnapshot, observation.content
-		if binding.UID == "" && content != nil && matchesPodSnapshotPin(pins[member.ID], snap) &&
-			ptr.Equal(snap.Spec.PodGroup, groupContentMembership(record, member.ID)) {
-			binding = snapshotv1alpha1.ObjectIdentity{Name: content.Name, UID: content.UID}
+		bound := binding.UID != ""
+		effective := observation.contentBinding(record, member.ID, members[member.ID], binding)
+		if effective != binding && observation.contentConfirmed {
+			binding = effective
 			next.Members = append(next.Members, snapshotv1alpha1.PodGroupSnapshotContentMemberStatus{
 				ID: member.ID, Content: binding,
 			})
 		}
-		var problem string
-		switch {
-		case binding.UID == "":
-			problem = "its PodSnapshotContent is not bound"
-		case content == nil || content.UID != binding.UID || content.Name != binding.Name:
-			problem = "its PodSnapshotContent is gone"
-		case !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
-			problem = fmt.Sprintf("PodSnapshotContent %q is not Ready", content.Name)
-		default:
+		problem := checkpointArtifactProblem(binding, observation.content)
+		confirmedReady = confirmedReady && observation.contentConfirmed && problem == ""
+		if problem == "" || (published || observed.incomplete) && (!bound || !observation.contentConfirmed) {
 			continue
 		}
 		unavailable = append(unavailable, fmt.Sprintf("member %q (rank %d) cannot be restored: %s", member.ID, rank, problem))
+	}
+	if len(unavailable) == 0 && !confirmedReady {
+		return next, nil
 	}
 	if len(unavailable) > 0 {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionFalse,
 			podGroupCause{snapshotv1alpha1.PodGroupReasonArtifactUnavailable, strings.Join(unavailable, "; ")}, now)
 	} else {
 		setPodGroupCondition(&next.Conditions, snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionTrue,
-			podGroupCause{string(snapshotv1alpha1.CheckpointPhaseCheckpointed),
+			podGroupCause{podGroupReasonCheckpointed,
 				fmt.Sprintf("all %d members are checkpointed", len(record.Spec.Members))}, now)
 	}
-	return next
+	return next, meta.FindStatusCondition(next.Conditions, snapshotv1alpha1.PodGroupConditionReady)
+}
+
+// contentBinding returns the recorded binding or a candidate linked to the
+// recorded child. A candidate still needs a live confirmation before writing.
+func (o podGroupMemberObservation) contentBinding(record *snapshotv1alpha1.PodGroupSnapshotContent, id string,
+	previous *snapshotv1alpha1.PodGroupSnapshotMemberStatus, binding snapshotv1alpha1.ObjectIdentity,
+) snapshotv1alpha1.ObjectIdentity {
+	if binding.UID == "" && o.content != nil && previous != nil &&
+		matchesPodSnapshotPin(previous.PodSnapshot, o.podSnapshot) &&
+		ptr.Equal(o.podSnapshot.Spec.PodGroup, groupContentMembership(record, id)) {
+		return snapshotv1alpha1.ObjectIdentity{Name: o.content.Name, UID: o.content.UID}
+	}
+	return binding
+}
+
+func checkpointArtifactProblem(binding snapshotv1alpha1.ObjectIdentity, content *snapshotv1alpha1.PodSnapshotContent) string {
+	switch {
+	case binding.UID == "":
+		return "its PodSnapshotContent is not bound"
+	case content == nil || content.UID != binding.UID || content.Name != binding.Name:
+		return "its PodSnapshotContent is gone"
+	case !snapshotv1alpha1.IsPodSnapshotContentSucceeded(content):
+		return fmt.Sprintf("PodSnapshotContent %q is not Ready", content.Name)
+	default:
+		return ""
+	}
 }
 
 // isCheckpointPhaseFinal reports whether a member's phase can no longer change.
@@ -336,14 +354,20 @@ func isCheckpointPhaseFinal(phase snapshotv1alpha1.CheckpointPhase) bool {
 }
 
 // podGroupSnapshotReleasable reports whether a deleting PodGroupSnapshot can
-// release its finalizer. The checkpoint is finished when its members are all
-// in a final phase, even if its group content is no longer ready.
-func podGroupSnapshotReleasable(status *snapshotv1alpha1.PodGroupSnapshotStatus) bool {
+// drop its finalizer. Its checkpoint members must all be final and every
+// restore must be finished before the group content and member PodSnapshots
+// can be removed.
+func podGroupSnapshotReleasable(observed podGroupSnapshotObservation, status *snapshotv1alpha1.PodGroupSnapshotStatus) bool {
 	if len(status.Members) == 0 {
 		return false
 	}
 	for _, m := range status.Members {
 		if !isCheckpointPhaseFinal(m.Phase) {
+			return false
+		}
+	}
+	for i := range observed.restores {
+		if !podGroupRestoreFinished(&observed.restores[i].Status) {
 			return false
 		}
 	}

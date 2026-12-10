@@ -5,7 +5,6 @@ package controller
 
 import (
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,10 +58,9 @@ func TestPodGroupAttemptPassesRestoreReasons(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var conditions []metav1.Condition
 			newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, tc.members).
-				updateConditions(&conditions, pgNow)
+				updateConditions(&conditions, checkpointTestTime())
 
-			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
-			require.NotNil(t, failed)
+			failed := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			assert.Equal(t, tc.want, failed.Reason)
 		})
 	}
@@ -141,10 +139,9 @@ func TestPodGroupAttemptFailureWithMembersWithoutWork(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var conditions []metav1.Condition
 			newPodGroupAttempt(&podGroupSnapshotKind, 600, tc.admission, tc.deleting, tc.pastDeadline, tc.members).
-				updateConditions(&conditions, pgNow)
+				updateConditions(&conditions, checkpointTestTime())
 
-			failed := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionFailed)
-			require.NotNil(t, failed)
+			failed := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionFailed)
 			assert.Equal(t, metav1.ConditionTrue, failed.Status)
 			assert.Equal(t, tc.want.reason, failed.Reason)
 			assert.Equal(t, tc.want.message, failed.Message)
@@ -158,10 +155,9 @@ func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 	t.Run("the failure it just decided", func(t *testing.T) {
 		var conditions []metav1.Condition
 		newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, members).
-			updateConditions(&conditions, pgNow)
+			updateConditions(&conditions, checkpointTestTime())
 
-		admitted := meta.FindStatusCondition(conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
-		require.NotNil(t, admitted)
+		admitted := requirePodGroupCondition(t, conditions, snapshotv1alpha1.PodGroupConditionAdmitted)
 		assert.Equal(t, metav1.ConditionFalse, admitted.Status)
 		assert.Equal(t, snapshotv1alpha1.PodGroupReasonRefused, admitted.Reason)
 		assert.Equal(t, `member "a" (rank 0) failed with Own: Own message`, admitted.Message)
@@ -171,7 +167,7 @@ func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 		conditions := []metav1.Condition{{Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue,
 			Reason: snapshotv1alpha1.PodGroupReasonDeadlineExceeded, Message: "the first cause"}}
 		newPodGroupAttempt(&podGroupSnapshotKind, 600, podGroupAdmission{}, false, false, members).
-			updateConditions(&conditions, pgNow)
+			updateConditions(&conditions, checkpointTestTime())
 
 		require.Len(t, conditions, 2)
 		assert.Equal(t, "the first cause", conditions[0].Message)
@@ -180,84 +176,10 @@ func TestPodGroupAttemptAdmittedTakesTheFailure(t *testing.T) {
 	})
 }
 
-func TestPodGroupRequeuePollsOnlyForUnwatchedWaits(t *testing.T) {
-	unfinished := []podGroupMemberView{{id: "a"}}
-	deadline := pgNow.Add(time.Hour)
-	for _, tc := range []struct {
-		reason string
-		want   time.Duration
-	}{
-		{snapshotv1alpha1.PodGroupReasonAgentNotReady, podGroupAdmissionRequeue},
-		{snapshotv1alpha1.PodGroupReasonSourcePodUnscheduled, podGroupAdmissionRequeue},
-		{snapshotv1alpha1.PodGroupReasonPreviousGroupCleanup, time.Hour},
-	} {
-		t.Run(tc.reason, func(t *testing.T) {
-			admission := podGroupAdmission{podGroupAdmissionWaiting, tc.reason, ""}
-			assert.Equal(t, tc.want, podGroupRequeue(admission, deadline, pgNow, unfinished))
-		})
-	}
-}
-
-func TestIsIrreversiblePodGroupChange(t *testing.T) {
-	admitted := podGroupMemberView{id: "a", hasWork: true}
-	running := podGroupMemberView{id: "a", hasWork: true, started: true}
-	done := podGroupMemberView{id: "a", hasWork: true, started: true, done: true}
-	failed := failedView("a", 0, true, "CriuDumpFailed")
-	cond := func(condType string, status metav1.ConditionStatus, reason string) metav1.Condition {
-		return metav1.Condition{Type: condType, Status: status, Reason: reason}
-	}
-	failedCond := cond(snapshotv1alpha1.PodGroupConditionFailed, metav1.ConditionTrue, snapshotv1alpha1.PodGroupReasonMemberFailed)
-	readyCond := cond(snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionTrue, "Checkpointed")
-	withdrawn := cond(snapshotv1alpha1.PodGroupConditionReady, metav1.ConditionFalse, snapshotv1alpha1.PodGroupReasonArtifactUnavailable)
-	committed := cond(snapshotv1alpha1.PodGroupConditionAdmitted, metav1.ConditionTrue, snapshotv1alpha1.PodGroupReasonCommitted)
-
-	for _, tc := range []struct {
-		name                string
-		persisted, derived  []podGroupMemberView
-		persistedConditions []metav1.Condition
-		derivedConditions   []metav1.Condition
-		releases            bool
-		want                bool
-	}{
-		{name: "a member succeeds", persisted: []podGroupMemberView{running}, derived: []podGroupMemberView{done}, want: true},
-		{name: "a member fails", persisted: []podGroupMemberView{running}, derived: []podGroupMemberView{failed}, want: true},
-		{name: "a member the persisted status lacks is final", derived: []podGroupMemberView{failed}, want: true},
-		{
-			name: "Failed turns True", persisted: []podGroupMemberView{failed}, derived: []podGroupMemberView{failed},
-			derivedConditions: []metav1.Condition{failedCond}, want: true,
-		},
-		{
-			name: "Ready turns True", persisted: []podGroupMemberView{done}, derived: []podGroupMemberView{done},
-			persistedConditions: []metav1.Condition{withdrawn}, derivedConditions: []metav1.Condition{readyCond}, want: true,
-		},
-		{
-			name: "the finalizer would be released", persisted: []podGroupMemberView{failed}, derived: []podGroupMemberView{failed},
-			persistedConditions: []metav1.Condition{failedCond}, derivedConditions: []metav1.Condition{failedCond},
-			releases: true, want: true,
-		},
-		{name: "nothing changes", persisted: []podGroupMemberView{running}, derived: []podGroupMemberView{running}},
-		{name: "a member starts", persisted: []podGroupMemberView{admitted}, derived: []podGroupMemberView{running}},
-		{
-			name:      "a final member stays final, and Failed stays True",
-			persisted: []podGroupMemberView{failed}, derived: []podGroupMemberView{failed},
-			persistedConditions: []metav1.Condition{failedCond}, derivedConditions: []metav1.Condition{failedCond},
-		},
-		{
-			name: "Admitted turns True", persisted: []podGroupMemberView{admitted}, derived: []podGroupMemberView{running},
-			derivedConditions: []metav1.Condition{committed},
-		},
-		{
-			name: "Ready is withdrawn", persisted: []podGroupMemberView{done}, derived: []podGroupMemberView{done},
-			persistedConditions: []metav1.Condition{readyCond}, derivedConditions: []metav1.Condition{withdrawn},
-		},
-		{
-			name: "Ready appears False", persisted: []podGroupMemberView{done}, derived: []podGroupMemberView{done},
-			derivedConditions: []metav1.Condition{withdrawn},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.want, isIrreversiblePodGroupChange(tc.persisted, tc.derived,
-				tc.persistedConditions, tc.derivedConditions, tc.releases))
-		})
-	}
+// requirePodGroupCondition returns the recorded condition or fails at the assertion site.
+func requirePodGroupCondition(t *testing.T, conditions []metav1.Condition, kind string) *metav1.Condition {
+	t.Helper()
+	condition := meta.FindStatusCondition(conditions, kind)
+	require.NotNil(t, condition, "condition %s", kind)
+	return condition
 }
