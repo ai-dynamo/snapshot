@@ -114,6 +114,8 @@ Today the container that starts again runs its inert command with nothing restor
 
 **Restoring again needs the `PodSnapshot`.** A repeat restore reads the same `PodSnapshot` and its `PodSnapshotContent`. If either was deleted, the repeat restore fails its preflight, and it is final. This is accepted.
 
+**A `postRestore` file on a volume can let a process resume too early.** A Pod that keeps its `postRestore` file on an `emptyDir` or another volume still has the earlier file when its container is restored again. The restored process finds the file at once, and can resume while the agent still restores its GPU memory. New Pods keep the file in the container's own filesystem, which the checkpoint leaves out ([Starting each restore without an earlier result](#starting-each-restore-without-an-earlier-result)). This is accepted.
+
 ## Design Details
 
 Each restore will leave two things behind: its results, in the container's own filesystem, and the agent's record of the container it ran in. A destination whose running container is not the recorded one has started again. The agent's restore controller will restore it, as it already does after an agent restart.
