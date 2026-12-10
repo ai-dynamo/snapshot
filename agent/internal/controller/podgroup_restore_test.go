@@ -910,6 +910,44 @@ func TestClaimedGroupRestoreWaitsForFormation(t *testing.T) {
 	assert.Empty(t, h.stops.list())
 }
 
+// TestGroupRestoreChangesItsWaitAfterClaim checks the transition before any
+// runtime pins exist and the watch-driven wait after the report lands.
+func TestGroupRestoreChangesItsWaitAfterClaim(t *testing.T) {
+	rg := newRestoreGroup(t)
+	rg.unform()
+	pod := rg.pods[0]
+	claim := pod.Annotations[podcontract.RestoreGroupUIDAnnotation]
+	delete(pod.Annotations, podcontract.RestoreGroupUIDAnnotation)
+	h := newRestoreHarness(t, rg)
+	h.step()
+
+	t.Log("Report the wait for the claim")
+	require.False(t, h.reconcile(pod))
+	unclaimed := h.live(pod)
+	require.Equal(t, waitingForGroupClaim, findRestoredCondition(unclaimed).Message)
+
+	t.Log("After the claim, report the wait for formation instead")
+	unclaimed.Annotations[podcontract.RestoreGroupUIDAnnotation] = claim
+	h.apply(unclaimed)
+	h.observed(pod, func(p *corev1.Pod) bool {
+		return p.Annotations[podcontract.RestoreGroupUIDAnnotation] == claim
+	})
+	require.False(t, h.reconcile(pod))
+	formedWait := findRestoredCondition(h.live(pod))
+	require.NotNil(t, formedWait)
+	require.Equal(t, waitingForGroupPin(nil), formedWait.Message)
+	assert.Equal(t, podcontract.RestoreReasonGroupPending, formedWait.Reason)
+
+	t.Log("An unchanged wait needs no further write")
+	h.observed(pod, func(p *corev1.Pod) bool {
+		report := findRestoredCondition(p)
+		return report != nil && report.Message == formedWait.Message
+	})
+	h.pods.ClearActions()
+	require.False(t, h.reconcile(pod))
+	assert.NotContains(t, podActionVerbs(h.pods), "patch")
+}
+
 // See SNEP-324, Failure handling and recovery.
 func TestGroupRestoreCacheMissConfirmsAttemptLive(t *testing.T) {
 	for name, tc := range map[string]struct {

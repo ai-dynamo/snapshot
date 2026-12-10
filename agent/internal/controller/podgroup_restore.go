@@ -518,7 +518,7 @@ func (w *groupRestorer) cachedRestoreWait(ctx context.Context, pod *corev1.Pod, 
 	}
 	groupPending := condition != nil && condition.Status == corev1.ConditionFalse && condition.Reason == podcontract.RestoreReasonGroupPending
 	if claim == "" {
-		if !groupPending {
+		if !groupPending || condition.Message != waitingForGroupClaim {
 			return false, nil
 		}
 		_, err := podcontract.ParseGroupRestoreDeclaration(pod.Annotations, pod.Labels)
@@ -539,7 +539,7 @@ func (w *groupRestorer) cachedRestoreWait(ctx context.Context, pod *corev1.Pod, 
 		return false, nil
 	}
 	if member == nil || member.pin == nil {
-		return groupPending, nil
+		return groupPending && condition.Message == waitingForGroupPin(member), nil
 	}
 	if !isRestorePodActive(pod) || isRestoreTerminal(pod) || hasPostRestoreCleanup(pod) {
 		return false, nil
