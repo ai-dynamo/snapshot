@@ -93,9 +93,29 @@ spec:
             # CuInterpose libraries for opted-in workloads.
             - {{ printf "--cuinterpose-image=%s" (include "snapshot.agentImage" .) | quote }}
             - {{ printf "--cuinterpose-image-pull-policy=%s" .Values.image.agent.pullPolicy | quote }}
+            - {{ printf "--source-pod-seccomp-profile=%s" (ternary "profiles/block-iouring.json" "" .Values.seccomp.applyToSourcePods) | quote }}
             - --snapshot-storage-config=/etc/snapshot/storage.yaml
             {{- if .Values.operator.bindNewContents }}
             - --bind-new-contents=true
+            {{- end }}
+            {{- if (.Values.podGroups).enabled }}
+            # Pod-group admission checks the node agent Pods of this release
+            # on each member's node, selected as the agent DaemonSet selects them.
+            {{- /* Until node agents advertise pod-group support, checkpoints
+            wait with AgentNotReady before creating member PodSnapshots. The
+            operator creates restore attempts and records and claims their Pods.
+            Restores that reach the node check wait with NodeNotGroupCapable
+            until the formation timeout. */}}
+            - --enable-pod-groups=true
+            - {{ printf "--agent-namespace=%s" .Release.Namespace | quote }}
+            - {{ printf "--agent-selector=app.kubernetes.io/component=snapshot-agent,app.kubernetes.io/instance=%s" .Release.Name | quote }}
+            {{- /* Older values may omit the bounds. The operator then uses its defaults. */}}
+            {{- with .Values.podGroups.restoreDeadline }}
+            - {{ printf "--pod-group-restore-deadline=%s" . | quote }}
+            {{- end }}
+            {{- with .Values.podGroups.formationTimeout }}
+            - {{ printf "--pod-group-formation-timeout=%s" . | quote }}
+            {{- end }}
             {{- end }}
             {{- if eq .Values.storage.type "s3" }}
             - {{ printf "--pagebroker-s3-config-namespace=%s" .Release.Namespace | quote }}
@@ -108,6 +128,16 @@ spec:
             {{- if .Values.storage.s3.caBundleConfigMapRef }}
             - {{ printf "--artifact-cleanup-s3-ca-bundle-path=%s" (include "snapshot.s3CABundlePath" .) | quote }}
             {{- end }}
+            {{- end }}
+            {{- if and (.Values.podGroups).enabled (include "snapshot.coordinatorBuiltInIssuer" .) }}
+            # The built-in issuer of the coordinator's TLS certificate. Left
+            # out when coordinator.tls brings your own, so the operator writes
+            # none of these.
+            - {{ printf "--coordinator-tls-namespace=%s" .Release.Namespace | quote }}
+            - {{ printf "--coordinator-ca-secret=%s" (include "snapshot.coordinatorCASecretName" .) | quote }}
+            - {{ printf "--coordinator-tls-secret=%s" (include "snapshot.coordinatorTLSSecretName" .) | quote }}
+            - {{ printf "--coordinator-ca-bundle=%s" (include "snapshot.coordinatorCABundleName" .) | quote }}
+            - {{ printf "--coordinator-server-name=%s" (include "snapshot.coordinatorServerName" .) | quote }}
             {{- end }}
           {{- if or .Values.operator.testFailCaptureSourceAnnotation (include "snapshot.s3CredentialEndpointEnabled" .) }}
           env:

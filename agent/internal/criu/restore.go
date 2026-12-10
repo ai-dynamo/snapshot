@@ -148,7 +148,7 @@ func ExecuteRestore(
 
 // BuildRestoreOpts assembles CriuOpts for a CRIU restore from the checkpoint manifest.
 // ImagesDirFd and WorkDirFd are left unset — ExecuteRestore opens them at restore time.
-func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile string, log logr.Logger) (*criurpc.CriuOpts, error) {
+func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile, lsmMountContext string, log logr.Logger) (*criurpc.CriuOpts, error) {
 	extMounts, err := buildRestoreExtMounts(m)
 	if err != nil {
 		return nil, err
@@ -195,6 +195,12 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile string
 	// included, as in runc's restore.
 	if lsmProfile != "" {
 		criuOpts.LsmProfile = proto.String(lsmProfile)
+	}
+	// Without it, a mount that CRIU recreates, such as /dev/shm, keeps the
+	// source's SELinux categories, and processes at the target's label cannot
+	// use it.
+	if lsmMountContext != "" {
+		criuOpts.LsmMountContext = proto.String(lsmMountContext)
 	}
 
 	return criuOpts, nil

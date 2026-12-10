@@ -92,9 +92,6 @@ bucket instead, set `storage.type: s3`.
 
 ### S3 Requirements
 
-- The S3 backend ships with the agent and PageBroker images of a Snapshot
-  release newer than v0.2.0. See
-  [S3 Snapshot Store](../get-started/prerequisites.md#s3-snapshot-store)
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
   legacy local-path checkpoint mode. The chart fails the render without it. See
   [Enable Artifact Addressing](#enable-artifact-addressing) for the rollout order
@@ -213,8 +210,8 @@ kubectl get pod <agent-pod> -n <snapshot-ns> \
 ```
 
 When credentials do not resolve, a checkpoint fails with a storage error on the
-`PodSnapshotContent`, and a restore fails on the restore pod's
-`nvidia.com/Restored` condition; see
+`PodSnapshotContent` that ends in `S3 credentials did not resolve`, and a
+restore fails on the restore pod's `nvidia.com/Restored` condition; see
 [Find the Message](../troubleshooting/reading-a-failure-message.md#find-the-message).
 The operator logs the failed cleanup request.
 
@@ -223,7 +220,7 @@ Secret was meant to be set and no identity is bound, the install succeeds and
 the first checkpoint fails with:
 
 ```text
-PageBroker STORAGE_UNAVAILABLE: S3 checkpoint operation failed
+PageBroker STORAGE_UNAVAILABLE: S3 checkpoint operation failed: S3 credentials did not resolve
 ```
 
 Check the PageBroker container's variables with the command above: no

@@ -277,6 +277,40 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              podGroup:
+                description: |-
+                  PodGroup identifies the member in its PodGroupSnapshotContent. A member
+                  is checkpointed and restored only with its group.
+                  The PodGroupSnapshot controller sets this field on the member snapshots
+                  it creates.
+                properties:
+                  memberID:
+                    description: |-
+                      MemberID identifies the member in the PodGroupSnapshotContent's spec.members.
+                      Its rank is that member's position in the list.
+                    maxLength: 63
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  name:
+                    description: |-
+                      Name is looked up in the referring object's namespace for namespaced
+                      objects.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
+                  uid:
+                    description: UID distinguishes this object from a replacement
+                      that reuses its name.
+                    maxLength: 128
+                    minLength: 1
+                    type: string
+                required:
+                - memberID
+                - name
+                - uid
+                type: object
               source:
                 description: |-
                   Source identifies the checkpointed workload. It is a struct (rather than an
