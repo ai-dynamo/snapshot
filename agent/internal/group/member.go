@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,6 +91,7 @@ type Member struct {
 	// recorded even when the call fails, and the other members may then pass
 	// the barrier.
 	enteredAdmitted atomic.Bool
+	failureReport   sync.Once
 }
 
 // Join connects to the session of the attempt cfg names, as cfg.Member.
@@ -217,12 +219,15 @@ const failureReportTimeout = 30 * time.Second
 // FailAttempt fails the attempt and closes its connection, even when the
 // member's own context was cancelled. It waits up to failureReportTimeout
 // for the coordinator to accept the report or publish the attempt's end.
+// Once the first report closes the connection, there is nothing left to wait for.
 func (m *Member) FailAttempt(ctx context.Context, log logr.Logger) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureReportTimeout)
-	defer cancel()
-	if err := m.Fail(ctx); err != nil {
-		log.Error(err, "Failed to fail the pod group's attempt", "attempt", m.Attempt())
-	}
+	m.failureReport.Do(func() {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), failureReportTimeout)
+		defer cancel()
+		if err := m.Fail(ctx); err != nil {
+			log.Error(err, "Failed to fail the pod group's attempt", "attempt", m.Attempt())
+		}
+	})
 }
 
 // Fail ends the attempt for every member, unless it has ended already, and

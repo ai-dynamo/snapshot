@@ -14,6 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
@@ -197,21 +198,38 @@ func TestFailAfterAnAdmittedWaitThatEndedEarlyFailsAsMemberFailed(t *testing.T) 
 
 func TestFailFromTheDeadlineOnLeavesTheAttemptToTheDeadline(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		committed bool
+		name        string
+		committed   bool
+		unavailable bool
 	}{
 		{name: "before the attempt commits"},
 		{name: "after the attempt commits", committed: true},
+		{name: "second failure after a report timed out", unavailable: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				deadline := time.Now()
+				if tc.unavailable {
+					deadline = deadline.Add(failureReportTimeout - 500*time.Millisecond)
+				}
 				s := &deadlineSession{
 					metaSession: metaSession{meta: session.Meta{Deadline: deadline}},
 					done:        make(chan struct{}),
 				}
 				m := &Member{session: s}
 				m.enteredAdmitted.Store(tc.committed)
+				if tc.unavailable {
+					t.Log("Let the report time out and close before the coordinator publishes an outcome")
+					s.unavailable = true
+					m.FailAttempt(t.Context(), logr.Discard())
+					require.True(t, s.closed)
+
+					t.Log("Report failure again after the deadline without waiting")
+					then := time.Now()
+					m.FailAttempt(t.Context(), logr.Discard())
+					assert.Zero(t, time.Since(then))
+					return
+				}
 				// The coordinator reaches the deadline after the member does.
 				time.AfterFunc(time.Second, func() { close(s.done) })
 
@@ -268,9 +286,10 @@ func each(t *testing.T, members []*Member, op func(context.Context, *Member) err
 // deadlineSession ends when the test's coordinator reaches its deadline.
 type deadlineSession struct {
 	metaSession
-	done    chan struct{}
-	failure string
-	closed  bool
+	done        chan struct{}
+	failure     string
+	closed      bool
+	unavailable bool
 }
 
 func (s *deadlineSession) Done() <-chan struct{} { return s.done }
@@ -279,7 +298,11 @@ func (*deadlineSession) Err() error {
 	return &session.AbortError{Reason: session.ReasonDeadlineExceeded}
 }
 
-func (s *deadlineSession) Fail(_ context.Context, reason string) error {
+func (s *deadlineSession) Fail(ctx context.Context, reason string) error {
+	if s.unavailable {
+		<-ctx.Done()
+		return ctx.Err()
+	}
 	s.failure = reason
 	return nil
 }
