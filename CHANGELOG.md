@@ -34,6 +34,22 @@ commit-level history for each release is on its
 
 ### Added
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:bf658012e590b16d0413c33349346be0bec626992d730308ec33c7dd384287da -->
+
+- CuInterpose checkpoints and restores GPU memory and multicast objects that
+  processes in one Pod share through CUDA FABRIC handles. FABRIC restore needs
+  CUDA user-mode driver 620.58 or newer. A standalone checkpoint refuses
+  FABRIC imports from another Pod during inspection.
+  **Breaking:** the upgraded coordinator uses protocol version 2. Restart Pods
+  that use the old CuInterpose shim before checkpointing them again. Until
+  then, inspection refuses the checkpoint and leaves the Pod running. Restore
+  still needs the snapshot's matching libraries and a compatible coordinator.
+  See [Checkpoint files and compatibility](docs/design/multi-gpu/README.md#checkpoint-files-and-compatibility).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 - The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
   the checkpointed container has a liveness probe. A probe that fails during
   the dump restarts the container and fails the checkpoint. See
@@ -289,6 +305,16 @@ commit-level history for each release is on its
   checkpoints taken after the upgrade get it; take older ones again.
 
 ### Fixed
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:93f55b78517b61178eb69f2d5fe5cae4a8274063d5cd78192469b21ad33532be -->
+
+- A standalone checkpoint leaves the source Pod running if CuInterpose
+  preparation fails before the coordinator starts asking any process to begin
+  checkpointing.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
