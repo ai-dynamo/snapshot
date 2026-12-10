@@ -253,11 +253,6 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if err != nil {
 		return w.setSnapshotContentFailed(ctx, content, "ContainerNotResolved", fmt.Errorf("resolve container %q: %w", containerName, err))
 	}
-	// Refused before the suspend, so the workload is never disturbed for a
-	// capture the node cannot stage.
-	if err := w.checkStagingCapacity(ctx, containerPID); err != nil {
-		return w.setSnapshotContentFailed(ctx, content, reasonImageTooLarge, err)
-	}
 	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, contentUID, artifactPath)
 }
 
@@ -979,6 +974,9 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,
 		RecordStarted:        params.RecordStarted,
+		// The executor runs this before the suspend, and only for a staged
+		// capture: it alone knows the capture mode.
+		CheckStagingCapacity: func() error { return w.checkStagingCapacity(ctx, params.ContainerPID) },
 	}
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.

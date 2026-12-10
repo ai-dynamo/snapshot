@@ -212,6 +212,61 @@ TEST_F(BrokerFilesystemArtifactTest, CommitDoesNotReplaceAPublishedHandle)
   EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "pages.img"));
 }
 
+TEST_F(BrokerFilesystemArtifactTest, DirectCheckpointCapturesBesideThePublicationAndCommitRenamesIt)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_direct_checkpoint()->mutable_target() = Target("main", "record-1");
+  const auto prepared = broker.HandleRequest(request);
+  ASSERT_TRUE(prepared.has_direct_checkpoint_directory()) << prepared.DebugString();
+  const Path output(prepared.direct_checkpoint_directory().image_directory());
+  // The capture is in the store, beside its publication, and not in staging.
+  EXPECT_EQ(output.parent_path(), Store() / "artifacts/content-uid/containers");
+  EXPECT_NE(output, Store() / kHandle);
+  std::ofstream(output / "manifest.yaml") << "manifest";
+  std::ofstream(output / "pages.img") << "pages";
+  request.mutable_commit();
+
+  const auto committed = broker.HandleRequest(request);
+
+  ASSERT_TRUE(committed.has_commit_complete()) << committed.DebugString();
+  EXPECT_EQ(committed.commit_complete().published_artifact().store_id(), kStoreId);
+  EXPECT_EQ(committed.commit_complete().published_artifact().artifact_handle(), kHandle);
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "manifest.yaml"));
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "pages.img"));
+  EXPECT_TRUE(fs::is_regular_file(Store() / "artifacts/content-uid/.origin"));
+  EXPECT_FALSE(fs::exists(output));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, AbortOfADirectCheckpointRemovesItsDirectoryFromTheStore)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_direct_checkpoint()->mutable_target() = Target();
+  const auto prepared = broker.HandleRequest(request);
+  ASSERT_TRUE(prepared.has_direct_checkpoint_directory()) << prepared.DebugString();
+  const Path output(prepared.direct_checkpoint_directory().image_directory());
+  std::ofstream(output / "pages.img") << "pages";
+  request.mutable_abort();
+
+  ASSERT_TRUE(broker.HandleRequest(request).has_abort_complete());
+
+  EXPECT_FALSE(fs::exists(output));
+  EXPECT_FALSE(fs::exists(Store() / kHandle));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, DirectCheckpointRefusesATargetWithoutAFilesystemStore)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  auto target = Target();
+  target.clear_storage();
+  *request.mutable_prepare_direct_checkpoint()->mutable_target() = target;
+
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+  EXPECT_FALSE(fs::exists(Store() / "artifacts"));
+}
+
 TEST_F(BrokerFilesystemArtifactTest, MissingPublicationIsNotFound)
 {
   Broker broker(staging_, storage_);

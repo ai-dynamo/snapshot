@@ -6,9 +6,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"strings"
-
-	"golang.org/x/sys/unix"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
@@ -59,6 +56,11 @@ type captureFailure struct {
 // the step can narrow this further.
 func classifyCaptureFailure(err error) captureFailure {
 	cause := captureCause(err)
+	var tooLarge *executor.StagingCapacityError
+	if errors.As(cause, &tooLarge) {
+		// The size of staging does not change between attempts.
+		return captureFailure{reason: reasonImageTooLarge}
+	}
 	var unavailable *snapshotstore.UnavailableError
 	if errors.As(cause, &unavailable) {
 		// A store, a Secret or a mount that is missing during a rollout appears
@@ -130,6 +132,5 @@ func captureCause(err error) error {
 // the cause rather than the whole error: a joined cleanup failure carrying the
 // same words would otherwise make a transient failure read as a full store.
 func isOutOfSpace(err error) bool {
-	return errors.Is(err, unix.ENOSPC) ||
-		strings.Contains(strings.ToLower(err.Error()), strings.ToLower(unix.ENOSPC.Error()))
+	return executor.IsOutOfSpace(err)
 }

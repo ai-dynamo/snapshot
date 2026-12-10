@@ -153,9 +153,16 @@ message GetArtifactMetadataRequest
     ArtifactTarget target = 2;
   }
 }
+// Captures into a temporary directory beside the destination, which Commit renames into place.
 message PrepareDirectCheckpointRequest
 {
-  StorageBackend destination = 1;
+  // Exactly one of destination or target is required.
+  oneof selector
+  {
+    StorageBackend destination = 1;  // Filesystem directory of a snapshot without a store binding.
+    ArtifactTarget target = 3;       // Publication in a filesystem store; an object store has no direct write.
+  }
+  // Required for destination. Optional with target, where only POSIX copy applies.
   IOEngine io_engine = 2;
 }
 // Completes a live transaction. PageBroker retains up to 1,024 terminal transactions for up to one hour.

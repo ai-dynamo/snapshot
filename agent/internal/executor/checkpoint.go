@@ -149,6 +149,11 @@ type CheckpointRequest struct {
 	// record.
 	Origin []byte
 
+	// CheckStagingCapacity refuses a capture that the node's staging can never
+	// hold. It runs only for a staged capture, before the capture is prepared.
+	// Nil skips the check.
+	CheckStagingCapacity func() error
+
 	// DumpRetriesRemaining is what is left of the capture's retry budget, spent repeating
 	// the dump while the workload is still suspended and still dumpable. A member of a pod
 	// group never repeats its dump, whatever the budget: see captureCheckpoint.
@@ -215,6 +220,8 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	committed := false
 	preparationAttempted := false
 	dumpComplete := false
+	direct := false
+	var tmpDir string
 	var gpu *pagebroker.CustomStorageExecution
 	defer func() {
 		if gpu != nil {
@@ -233,8 +240,16 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			return
 		}
 		if gpu != nil {
-			if err := gpu.Abort(ctx); err != nil {
+			err := gpu.Abort(ctx)
+			if err != nil {
 				retErr = errors.Join(retErr, CleanupFailure(fmt.Errorf("abort PageBroker checkpoint: %w", err)))
+			}
+			// PageBroker removes a direct capture when it aborts. One that died or
+			// lost the transaction leaves the capture in the store.
+			if direct && abortReleased(err) {
+				if err := removeDirectCapture(tmpDir, transactionID); err != nil {
+					retErr = errors.Join(retErr, CleanupFailure(fmt.Errorf("remove direct checkpoint %q: %w", tmpDir, err)))
+				}
 			}
 		} else {
 			retErr = abortCheckpointTransaction(broker, transactionID, retErr)
@@ -280,8 +295,14 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 			return nil, failStep(StepBuildGPUContext, err)
 		}
 	}
+	// One inspection decides both the capture mode and whether staging must hold the image.
+	direct = capturesDirectly(usePageBrokerGPU, bound, req.Storage)
+	if !direct && req.CheckStagingCapacity != nil {
+		if err := req.CheckStagingCapacity(); err != nil {
+			return nil, failStep(StepPrepareCheckpoint, &StagingCapacityError{Err: err})
+		}
+	}
 	preparationAttempted = true
-	var tmpDir string
 	tmpDir, gpu, err = prepareCheckpointTarget(ctx, broker, transactionID, bound, target, finalDir, executionContext)
 	if err != nil {
 		preparationAttempted = !pagebroker.IsDialError(err)
@@ -648,6 +669,22 @@ func configureCheckpoint(
 	return criuOpts, m, nil
 }
 
+// capturesDirectly reports whether a capture writes its image to the store and
+// not to staging. That is a GPU capture through PageBroker, unless its store
+// is an object store.
+func capturesDirectly(usePageBrokerGPU, bound bool, storage *pagebroker.StorageBackend) bool {
+	return usePageBrokerGPU && (!bound || pagebroker.IsFilesystemStore(storage))
+}
+
+// StagingCapacityError refuses a staged capture whose image the node's staging
+// can never hold. The capture stops before it is prepared.
+type StagingCapacityError struct {
+	Err error
+}
+
+func (e *StagingCapacityError) Error() string { return e.Err.Error() }
+func (e *StagingCapacityError) Unwrap() error { return e.Err }
+
 // DumpSpaceError names the directory a dump ran out of room in. PageBroker
 // chooses that directory, so it is not always the node's staging volume, and a
 // caller measuring the wrong filesystem would reach the wrong conclusion about
@@ -666,6 +703,38 @@ func withDumpDirectory(err error, dir string) error {
 		return err
 	}
 	return &DumpSpaceError{Dir: dir, Err: err}
+}
+
+// withGPUDirectory records where PageBroker was writing GPU data when the
+// volume filled. PageBroker reports a full volume only in its message.
+func withGPUDirectory(err error, dir string) error {
+	if !IsOutOfSpace(err) {
+		return err
+	}
+	return &DumpSpaceError{Dir: dir, Err: err}
+}
+
+// IsOutOfSpace reports a full filesystem. PageBroker gives a full volume no
+// code of its own, so for its errors the message text is all there is.
+func IsOutOfSpace(err error) bool {
+	return errors.Is(err, unix.ENOSPC) ||
+		strings.Contains(strings.ToLower(err.Error()), strings.ToLower(unix.ENOSPC.Error()))
+}
+
+// abortReleased reports whether PageBroker no longer holds the transaction:
+// it aborted it, it lost it, or the PageBroker process is gone.
+func abortReleased(err error) bool {
+	return err == nil || pagebroker.TransactionGone(err)
+}
+
+// removeDirectCapture removes the directory of a failed direct capture from
+// the store. The name ends with the transaction ID of this attempt, so it is
+// never a publication or the capture of another node.
+func removeDirectCapture(dir, transactionID string) error {
+	if dir == "" || !strings.HasSuffix(filepath.Base(dir), transactionID) {
+		return nil
+	}
+	return os.RemoveAll(dir)
 }
 
 // captureCheckpointFunc is overridden in tests: captureCheckpoint runs CRIU
@@ -835,7 +904,8 @@ func dumpCheckpoint(
 // (the base container image provides the filesystem). Two failures are fatal
 // instead, because restore would then fail: a dump whose referenced files
 // cannot be read, since restore decodes the same images, and a rootfs diff
-// that may lack a referenced upperdir file, which restore reopens.
+// that may lack a referenced upperdir file, which restore reopens. A full
+// volume is fatal too: it would publish a checkpoint without its file changes.
 func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDir string, log logr.Logger) error {
 	referenced, err := criu.ReadReferencedPaths(checkpointDir)
 	if err != nil {
@@ -846,6 +916,9 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 		BindMountDests: overlay.BindMountDests,
 		Keep:           referenced,
 	})
+	if err != nil && IsOutOfSpace(err) {
+		return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture rootfs diff: %w", err)}
+	}
 	if errors.Is(err, snapshotruntime.ErrKeptFilesMissing) {
 		return fmt.Errorf("capture rootfs diff: %w", err)
 	}
@@ -856,6 +929,9 @@ func captureOverlay(upperDir string, overlay types.OverlayManifest, checkpointDi
 			"count", len(diff.Kept), "bytes", diff.KeptBytes, "paths", diff.Kept[:min(len(diff.Kept), 20)])
 	}
 	if _, err := snapshotruntime.CaptureDeletedFiles(upperDir, checkpointDir); err != nil {
+		if IsOutOfSpace(err) {
+			return &DumpSpaceError{Dir: checkpointDir, Err: fmt.Errorf("capture deleted files: %w", err)}
+		}
 		log.Error(err, "Failed to capture deleted files")
 	}
 	return nil
@@ -889,7 +965,7 @@ func captureGPU(ctx context.Context, data *types.CheckpointManifest, state *type
 		start := time.Now()
 		result, err := gpu.Checkpoint(ctx, state.CUDANSPIDs, state.CUDAHostPIDs, pidfds)
 		if err != nil {
-			return 0, fmt.Errorf("PageBroker GPU checkpoint: %w", err)
+			return 0, withGPUDirectory(fmt.Errorf("PageBroker GPU checkpoint: %w", err), checkpointDir)
 		}
 		logGPUResult(log, result)
 		return time.Since(start), nil
