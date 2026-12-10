@@ -40,6 +40,10 @@ const (
 	// The recorded Pod UIDs identify the exact Pods.
 	PodGroupSnapshotLabel = "nvidia.com/podgroupsnapshot"
 
+	// SnapshotSourceCleanupFinalizer keeps a member work order until the node
+	// agent settles its recorded source container.
+	SnapshotSourceCleanupFinalizer = "nvidia.com/snapshot-source-cleanup"
+
 	// PodGroupInUseFinalizer keeps a group resource, of either kind, while its
 	// own attempt runs, and a PodGroupSnapshot, with the snapshots of its
 	// members, also while any unfinished PodGroupRestore references its UID.

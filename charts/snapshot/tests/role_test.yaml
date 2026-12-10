@@ -17,6 +17,18 @@ tests:
             resources: ["pods/status"]
             verbs: ["patch"]
 
+  - it: lets the agent maintain source cleanup on member work orders
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent-podsnapshotcontents
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podsnapshotcontents"]
+            verbs: ["get", "list", "watch", "patch"]
+
   - it: allows the agent to read pod group resources when enabled
     set:
       podGroups.enabled: true

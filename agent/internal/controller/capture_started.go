@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -94,6 +95,11 @@ func recordStarted(
 		if contentStarted(current) {
 			*content = *current
 			return false, errCaptureAlreadyStarted
+		}
+		// A group member cannot start without preserving the work order for
+		// source cleanup, including after an optimistic-lock conflict.
+		if current.Spec.PodGroup != nil && !slices.Contains(current.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+			return false, errContentSettled
 		}
 		if attempt == readyStatusConflictLimit {
 			break

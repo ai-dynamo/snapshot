@@ -83,6 +83,11 @@ when it binds a `PodSnapshot`; callers never create it.
 | `storage.artifacts[].containerName`             | string                       | Required container name; entries must be unique.                                                                                                                                                                                           |
 | `storage.artifacts[].artifactHandle`            | string                       | Required opaque publication locator within the bound store, up to 4096 characters. Callers must not interpret it as a filesystem path.                                                                                                     |
 
+For group members, the node agent adds `nvidia.com/snapshot-source-cleanup`
+before it records `Started`. This finalizer keeps the work order while the agent
+completes the checkpoint or settles the recorded source container. The agent
+removes it once the source is settled. See [A Pod Group Member Fails Without Reaching a Step](../troubleshooting/checkpoints.md#a-pod-group-member-fails-without-reaching-a-step).
+
 ### SnapshotJob
 
 Runs a checkpoint-ready workload pod and checkpoints it into a `PodSnapshot` in

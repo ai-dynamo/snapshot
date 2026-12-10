@@ -25,10 +25,13 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
@@ -271,6 +274,9 @@ func (w *memberCapture) settleCaptureOutcome(ctx context.Context, content *snaps
 				outcome.reason, fmt.Sprintf("Checkpoint failed: %v", outcome.cause))
 		}
 		w.forgetCaptureOutcome(content.Name)
+		if err == nil {
+			return w.removeSourceFinalizer(ctx, content)
+		}
 		return nil
 	}
 	return err
@@ -511,10 +517,34 @@ func (w *memberCapture) endRecordedSource(ctx context.Context, name string, sour
 		return false, fmt.Errorf("work order %s is using the source container", holder)
 	}
 	stopped, err := source.End(ctx)
-	if err == nil {
-		w.capturingContainers.CompareAndDelete(key, claim)
+	if err != nil {
+		return false, err
 	}
-	return stopped, err
+
+	// A successful exact-ID stop settles the container. A skipped stop
+	// needs runtime evidence: a Pod GET alone cannot prove termination.
+	if !stopped {
+		if err := w.confirmRecordedSourceExited(ctx, source.id); err != nil {
+			return false, err
+		}
+	}
+	w.capturingContainers.CompareAndDelete(key, claim)
+	return stopped, nil
+}
+
+// confirmRecordedSourceExited checks the exact runtime ID when no stop was sent.
+func (w *memberCapture) confirmRecordedSourceExited(ctx context.Context, id string) error {
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), sourceCleanupReadTimeout)
+	defer cancel()
+	state, err := w.runtime.ContainerState(check, id)
+	switch {
+	case status.Code(err) == codes.NotFound, err == nil && state == runtimeapi.ContainerState_CONTAINER_EXITED:
+		return nil
+	case err != nil:
+		return fmt.Errorf("check recorded source container %q: %w", id, err)
+	default:
+		return fmt.Errorf("waiting for recorded source container %q to exit", id)
+	}
 }
 
 // failBeforeJoin fails content before its capture starts. A pod group member
@@ -535,76 +565,80 @@ func (w *memberCapture) enqueueDeleted(content *snapshotv1alpha1.PodSnapshotCont
 	w.captureQueue.Add(content.Name)
 }
 
-// reconcileRetiredCapture settles a removed work order by its exact UID.
-// A displaced tombstone cannot discard an earlier pending stop.
+// reconcileRetiredCapture releases the label of a deleted, unstarted member.
+// The finalizer keeps a started member's work order visible until its stop.
 func (w *memberCapture) reconcileRetiredCapture(ctx context.Context, name string, current *snapshotv1alpha1.PodSnapshotContent) error {
-	removed, hasTombstone := w.deleted.Load(name)
-	var tombstone *snapshotv1alpha1.PodSnapshotContent
-	if hasTombstone {
-		tombstone = removed.(*snapshotv1alpha1.PodSnapshotContent)
-	}
-	deleting := current != nil && current.Spec.PodGroup != nil && current.Spec.Source.NodeName == w.config.NodeName && !current.DeletionTimestamp.IsZero()
-	var settledUID ktypes.UID
-	if outcome, found := w.captureOutcome(name); found {
-		if current == nil || outcome.uid != current.UID || isContentTerminal(current) || deleting ||
-			(tombstone != nil && tombstone.UID == outcome.uid) {
-			// Decide an aborted start from the last observation of that work order.
-			retired := current
-			if tombstone != nil && tombstone.UID == outcome.uid {
-				retired = tombstone
-			}
-			needsStop := outcome.startFailed && retired != nil && retired.UID == outcome.uid &&
-				contentStarted(retired) && !isContentTerminal(retired) && !w.ownsAbortedStart(retired)
-			if deleting && tombstone == nil && current.UID == outcome.uid && outcome.startFailed && !needsStop {
-				// Keep the evidence for a later delivery of this deletion.
-				return nil
-			}
-			if err := w.settleRetiredCapture(ctx, name, outcome); err != nil {
+	if removed, found := w.deleted.Load(name); found {
+		content := removed.(*snapshotv1alpha1.PodSnapshotContent)
+		if !contentStarted(content) && content.Spec.Source.NodeName == w.config.NodeName {
+			cleanup, cancel := context.WithTimeout(ctx, sourceCleanupReadTimeout)
+			err := w.releaseRetiredSourceLabel(cleanup, content)
+			cancel()
+			if err != nil {
 				return err
 			}
-			if !needsStop {
-				settledUID = outcome.uid
-			}
-		} else if tombstone != nil && contentStarted(tombstone) {
-			// Let the current capture settle its saved outcome before the
-			// older tombstone can save a stop under the same work key.
-			return nil
 		}
+		w.deleted.CompareAndDelete(name, removed)
+	}
+	if outcome, found := w.captureOutcome(name); found && (current == nil || outcome.uid != current.UID || isContentTerminal(current)) {
+		w.forgetCaptureOutcome(name)
 	}
 	if current == nil || isContentTerminal(current) {
 		w.startedCaptures.Delete(name)
 	}
-	if tombstone == nil && !deleting {
-		return nil
-	}
-
-	// Both observations can name the same deletion. Settle its source once.
-	cleanup, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	if tombstone != nil {
-		if err := w.retireMemberSource(cleanup, tombstone, settledUID); err != nil {
-			return err
-		}
-		w.deleted.CompareAndDelete(name, removed)
-	}
-	if deleting && (tombstone == nil || current.UID != tombstone.UID) {
-		return w.retireMemberSource(cleanup, current, settledUID)
-	}
 	return nil
 }
 
-// settleRetiredCapture keeps an unfinished stop on the work key even if
-// the Pod disappears or another deletion replaces its tombstone.
-func (w *memberCapture) settleRetiredCapture(ctx context.Context, name string, outcome *captureOutcome) error {
-	if source := outcome.cleanup; source != nil {
-		if _, err := w.endRecordedSource(ctx, name, source); err != nil {
-			return fmt.Errorf("end the retired checkpoint's source: %w", err)
-		}
-		// A source event may have reached a successor before the claim was released.
-		w.wakeSourceCaptures(ctx, outcome.uid, source.pod)
+// removeSourceFinalizer releases the work order after the source is settled.
+func (w *memberCapture) removeSourceFinalizer(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if !slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+		return nil
 	}
-	w.forgetCaptureOutcome(name)
-	return nil
+	current := content.DeepCopy()
+	patch := client.MergeFromWithOptions(content, client.MergeFromWithOptimisticLock{})
+	current.Finalizers = slices.DeleteFunc(current.Finalizers, func(finalizer string) bool {
+		return finalizer == snapshotv1alpha1.SnapshotSourceCleanupFinalizer
+	})
+	return client.IgnoreNotFound(w.client.Patch(ctx, current, patch))
+}
+
+// finalizeDeletingMember settles the source while its work order is visible.
+func (w *memberCapture) finalizeDeletingMember(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
+	if !contentStarted(content) {
+		// A pre-start finalizer protects no source. An unrelated finalizer
+		// can still hold the terminating work order, so release its label here.
+		if err := w.removeSourceFinalizer(ctx, content); err != nil {
+			return err
+		}
+		return w.releaseRetiredSourceLabel(ctx, content)
+	}
+
+	outcome := w.pendingCaptureOutcome(content)
+	settledHere := outcome != nil && (outcome.ready || outcome.startFailed && w.ownsAbortedStart(content))
+	if !settledHere {
+		source, found, err := w.recordedSource(content, pinnedMemberSourcePod(content))
+		if err != nil {
+			return err
+		}
+		if !found && slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+			return errors.New("cannot finalize a started member without its recorded source container ID")
+		}
+		if found {
+			if _, err := w.endRecordedSource(ctx, content.Name, source); err != nil {
+				return fmt.Errorf("end the deleting checkpoint's source: %w", err)
+			}
+		}
+	}
+	return w.removeSourceFinalizer(ctx, content)
+}
+
+// pinnedMemberSourcePod carries the immutable source identity when the live
+// Pod can no longer be read. A runtime observation must still settle the ID.
+func pinnedMemberSourcePod(content *snapshotv1alpha1.PodSnapshotContent) *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Name: content.Spec.Source.PodRef.Name, Namespace: content.Spec.PodSnapshotRef.Namespace,
+		UID: content.Spec.Source.PodRef.UID,
+	}}
 }
 
 // wakeSourceCaptures enqueues work that can take ownership of the source.
@@ -638,14 +672,9 @@ func (w *memberCapture) activeSourceCaptures(contentUID ktypes.UID, pod *corev1.
 	return names, nil
 }
 
-// retireMemberSource ends a started member's recorded source or releases the
-// label of a source this member never started to checkpoint.
-func (w *memberCapture) retireMemberSource(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, settledUID ktypes.UID) error {
-	started := contentStarted(content)
-	if content.Spec.Source.NodeName != w.config.NodeName ||
-		started && (content.UID == settledUID || isContentTerminal(content) || content.Status.StartedContainerID == "" || content.Spec.Source.PodRef.UID == "") {
-		return nil
-	}
+// releaseRetiredSourceLabel clears a deleted, unstarted member's label if
+// no other work order needs it.
+func (w *memberCapture) releaseRetiredSourceLabel(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) error {
 	pod, err := readCapturePod(ctx, w.client, content)
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -655,15 +684,6 @@ func (w *memberCapture) retireMemberSource(ctx context.Context, content *snapsho
 	}
 	if reason, _ := classifySourcePodIdentity(content, pod); reason != "" || pod.Spec.NodeName != content.Spec.Source.NodeName {
 		return nil
-	}
-	if started {
-		source, _, err := w.recordedSource(content, pod)
-		if err != nil {
-			return err
-		}
-		outcome := &captureOutcome{uid: content.UID, cleanup: source}
-		w.rememberCaptureOutcome(content.Name, outcome)
-		return w.settleRetiredCapture(ctx, content.Name, outcome)
 	}
 	key := client.ObjectKeyFromObject(pod)
 	newer, err := w.activeSourceCaptures(content.UID, pod)
@@ -727,7 +747,7 @@ func (s *memberCaptureStart) record(ctx context.Context) error {
 	// Check the live state before the first write. A stale initial list could
 	// otherwise hide a start from a previous agent. Only one agent may work
 	// on the node. An overlapping agent invalidates same-process attribution.
-	if err := s.readCurrent(ctx); err != nil {
+	if err := s.protectSource(ctx); err != nil {
 		s.failed = errors.Is(err, errReadCaptureState)
 		return err
 	}
@@ -739,6 +759,38 @@ func (s *memberCaptureStart) record(ctx context.Context) error {
 	}
 	s.failed = errors.Is(err, errReadCaptureState) || sent && err != nil
 	return err
+}
+
+// protectSource confirms the work order and holds it before recording Started.
+// A lost reply can be resolved only while the original callback is running.
+func (s *memberCaptureStart) protectSource(ctx context.Context) error {
+	if err := s.readCurrent(ctx); err != nil {
+		return err
+	}
+	for attempt := 0; attempt < readyStatusConflictLimit; attempt++ {
+		if slices.Contains(s.content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+			return nil
+		}
+
+		current := s.content.DeepCopy()
+		current.Finalizers = append(current.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+		patch := client.MergeFromWithOptions(s.content, client.MergeFromWithOptimisticLock{})
+		patchErr := s.worker.client.Patch(ctx, current, patch)
+		if patchErr == nil {
+			*s.content = *current
+			return nil
+		}
+
+		// Recheck after a conflict or a reply that could hide a committed
+		// write. The live read also recognizes deletion and replacement.
+		if err := s.readCurrent(ctx); err != nil {
+			return err
+		}
+		if !apierrors.IsConflict(patchErr) && !slices.Contains(s.content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+			return fmt.Errorf("hold the work order for source cleanup: %w", patchErr)
+		}
+	}
+	return errors.New("the work order changed while adding its source cleanup finalizer")
 }
 
 // readCurrent confirms the original work order before the member writes Started.
@@ -800,10 +852,17 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 		err = cause
 	}, "content", name)
 
-	if content.Spec.Source.NodeName != w.config.NodeName ||
-		!content.DeletionTimestamp.IsZero() || isContentTerminal(content) {
+	if content.Spec.Source.NodeName != w.config.NodeName {
 		w.checkpointGates.Delete(name)
 		return nil
+	}
+	if isContentTerminal(content) {
+		w.checkpointGates.Delete(name)
+		return w.removeSourceFinalizer(ctx, content)
+	}
+	if content.DeletionTimestamp != nil {
+		w.checkpointGates.Delete(name)
+		return w.finalizeDeletingMember(ctx, content)
 	}
 	// A pod group member's capture runs once: what this agent already
 	// concluded is recorded again rather than checkpointed again.
@@ -950,6 +1009,10 @@ func (w *memberCapture) recoverStartedMember(ctx context.Context, content *snaps
 func (w *memberCapture) resolveMemberSource(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (captureArtifact, *corev1.Pod, error) {
 	artifact, reason, err := resolveCaptureArtifact(w.config.Storage.BasePath, content)
 	if err != nil {
+		if contentStarted(content) && slices.Contains(content.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+			// An invalid artifact path cannot settle a started source.
+			return captureArtifact{}, nil, err
+		}
 		return captureArtifact{}, nil, w.captureStatus.setSnapshotContentFailed(ctx, content, reason, err)
 	}
 	contentUID, containerName, artifactPath := artifact.uid, artifact.container, artifact.path
@@ -965,9 +1028,15 @@ func (w *memberCapture) resolveMemberSource(ctx context.Context, content *snapsh
 		return captureArtifact{}, nil, err
 	}
 	if apierrors.IsNotFound(err) {
+		if contentStarted(content) {
+			return artifact, pinnedMemberSourcePod(content), nil
+		}
 		return captureArtifact{}, nil, w.captureStatus.setSnapshotContentFailed(ctx, content, "SourcePodNotFound", capturePodNotFound(content))
 	}
 	if reason, msg := classifySourcePodIdentity(content, pod); reason != "" {
+		if contentStarted(content) {
+			return artifact, pinnedMemberSourcePod(content), nil
+		}
 		return captureArtifact{}, nil, w.captureStatus.setSnapshotContentFailed(ctx, content, reason, errors.New(msg))
 	}
 	return artifact, pod, nil

@@ -851,13 +851,13 @@ func TestDeletingStartedMemberRecoversItsSource(t *testing.T) {
 	}
 }
 
-// TestRetiredCaptureRetriesAfterAnotherDeletion preserves a stop begun
-// from durable Started state when a later tombstone displaces the original.
-func TestRetiredCaptureRetriesAfterAnotherDeletion(t *testing.T) {
-	t.Log("Fail the first cleanup of a deleting member after restart")
+// TestDeletingMemberKeepsItsSourceCleanupRecord makes the agent restart
+// while a deleting member still owns a stop that failed.
+func TestDeletingMemberKeepsItsSourceCleanupRecord(t *testing.T) {
+	t.Log("Delete a started member and make its first stop fail")
 	g := newCaptureGroup()
 	content, pod := g.contents[0], g.pods[0]
-	content.Finalizers = []string{"test.example/hold"}
+	content.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
 	content.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
 	meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
 		Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
@@ -866,37 +866,57 @@ func TestRetiredCaptureRetriesAfterAnotherDeletion(t *testing.T) {
 	h.stops.failFirst = wantContainerOperationAttempts
 	require.NoError(t, h.snapshots.Delete(t.Context(), content))
 	h.step()
-	h.observedContent(content, func(current *snapshotv1alpha1.PodSnapshotContent) bool {
-		return current.DeletionTimestamp != nil
-	})
 	h.capture(content.Name)
 	require.Len(t, h.stops.list(), wantContainerOperationAttempts)
 	require.Positive(t, h.captureRetryCount(content.Name))
-
-	t.Log("Delete a new work order under the same name before the retry runs")
 	live := h.liveContent(content.Name)
-	live.Finalizers = nil
-	require.NoError(t, h.snapshots.Update(t.Context(), live))
-	replacement := makeWorkOrder(content.Name, pod.Spec.NodeName, "replacement")
-	replacement.UID = "replacement-content"
-	replacement.Spec.PodGroup = content.Spec.PodGroup.DeepCopy()
-	h.apply(replacement)
-	h.observedContent(replacement, func(current *snapshotv1alpha1.PodSnapshotContent) bool {
-		return current.UID == replacement.UID
-	})
-	require.NoError(t, h.snapshots.Delete(t.Context(), replacement))
-	require.Eventually(t, func() bool {
-		obj, found := h.controller.memberCapture.deleted.Load(content.Name)
-		return found && obj.(*snapshotv1alpha1.PodSnapshotContent).UID == replacement.UID
-	}, time.Second, time.Millisecond)
+	require.Contains(t, live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+	require.False(t, isContentTerminal(live))
 
-	t.Log("Retry the saved stop for the original container")
+	t.Log("Restart and settle the source before the content disappears")
+	h = h.crash()
 	h.capture(content.Name)
-	stops := h.stops.list()
-	require.Len(t, stops, wantContainerOperationAttempts+1)
-	for _, id := range stops {
+	require.Len(t, h.stops.list(), wantContainerOperationAttempts+1)
+	for _, id := range h.stops.list() {
 		assert.Equal(t, "worker-0", id)
 	}
+	err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(content), live)
+	assert.True(t, apierrors.IsNotFound(err), "cleanup released the finalizer: %v", err)
+}
+
+// TestDeletingMemberWithNoPodWaitsForExactContainerProof distinguishes
+// disappearance from an unavailable runtime after deletion.
+func TestDeletingMemberWithNoPodWaitsForExactContainerProof(t *testing.T) {
+	t.Log("Keep the start record while the Pod is absent and the runtime is unavailable")
+	g := newCaptureGroup()
+	content, pod := g.contents[0], g.pods[0]
+	content.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+	content.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+	meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+	})
+	h := newCaptureHarness(t, g)
+	require.NoError(t, h.pods.CoreV1().Pods(pod.Namespace).Delete(t.Context(), pod.Name, metav1.DeleteOptions{}))
+	h.runtime.containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+		assert.Equal(t, "worker-0", snapshotruntime.StripCRIScheme(id))
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, errors.New("runtime unavailable")
+	}
+	require.NoError(t, h.snapshots.Delete(t.Context(), content))
+	h.step()
+	h.capture(content.Name)
+	require.Contains(t, h.liveContent(content.Name).Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+	assert.Positive(t, h.captureRetryCount(content.Name))
+	assert.Empty(t, h.stops.list())
+
+	t.Log("Remove the finalizer when the runtime confirms the exact ID is gone")
+	h.runtime.containerStateFn = func(_ context.Context, id string) (runtimeapi.ContainerState, error) {
+		assert.Equal(t, "worker-0", snapshotruntime.StripCRIScheme(id))
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, status.Error(codes.NotFound, "container gone")
+	}
+	h.capture(content.Name)
+	err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(content), &snapshotv1alpha1.PodSnapshotContent{})
+	assert.True(t, apierrors.IsNotFound(err), "cleanup released the finalizer: %v", err)
+	assert.Empty(t, h.stops.list())
 }
 
 // TestCaptureSuccessorWakesWhenTheFailedOwnerReachesTheCache covers the

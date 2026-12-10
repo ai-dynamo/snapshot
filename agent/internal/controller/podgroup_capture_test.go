@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -25,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -405,10 +407,12 @@ func TestGroupCheckpointVerifiesAnUncertainStart(t *testing.T) {
 			require.Positive(t, h.captureRetryCount(content.Name))
 
 			t.Log("Settle the failure against the observed work order")
-			if tc.landed {
+			if live.ResourceVersion != cached.ResourceVersion {
 				assert.True(t, apierrors.IsConflict(h.controller.memberCapture.Reconcile(h.ctx, cached)))
 				assert.Empty(t, h.stops.list())
-				h.observedContent(live, contentStarted)
+				h.observedContent(live, func(current *snapshotv1alpha1.PodSnapshotContent) bool {
+					return current.ResourceVersion == live.ResourceVersion
+				})
 				h.capture(content.Name)
 			} else {
 				require.NoError(t, h.controller.memberCapture.Reconcile(h.ctx, cached))
@@ -421,6 +425,94 @@ func TestGroupCheckpointVerifiesAnUncertainStart(t *testing.T) {
 			assert.Equal(t, reasonCheckpointFailed, failed.Reason)
 			assert.Empty(t, h.stops.list())
 			assert.NotContains(t, h.live(pod).Labels, snapshotv1alpha1.CaptureEligibleLabel)
+		})
+	}
+}
+
+// TestMemberStartProtectsCleanup checks the resource versions and the
+// outcomes when the finalizer request is ambiguous or deletion wins.
+func TestMemberStartProtectsCleanup(t *testing.T) {
+	for _, scenario := range []string{"success", "lost reply", "lost reply and failed read", "delete before start"} {
+		t.Run(scenario, func(t *testing.T) {
+			g := newCaptureGroup()
+			content := g.contents[0]
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			var finalizerVersion string
+			var writes, dumps int
+			failRead := false
+			h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					err := c.Patch(ctx, obj, patch, opts...)
+					current, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
+					if !ok || err != nil || !slices.Contains(current.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) || finalizerVersion != "" {
+						return err
+					}
+					finalizerVersion = current.ResourceVersion
+					switch scenario {
+					case "lost reply", "lost reply and failed read":
+						failRead = scenario == "lost reply and failed read"
+						return errors.New("lost finalizer patch reply")
+					case "delete before start":
+						return c.Delete(ctx, current.DeepCopy())
+					default:
+						return nil
+					}
+				},
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == content.Name && failRead {
+						failRead = false
+						return errors.New("work order read failed")
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					current := obj.(*snapshotv1alpha1.PodSnapshotContent)
+					if sub == "status" && contentStarted(current) && !isContentTerminal(current) {
+						writes++
+						assert.Equal(t, finalizerVersion, current.ResourceVersion)
+						assert.NotEmpty(t, finalizerVersion)
+					}
+					return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+				},
+			}))
+			h.setup().checkpointMember = func(ctx context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+				if err := params.RecordStarted(ctx); err != nil {
+					return executor.CheckpointResult{}, err
+				}
+				dumps++
+				return executor.CheckpointResult{}, nil
+			}
+
+			t.Log("Record the finalizer and the start through the same callback")
+			h.step()
+			h.capture(content.Name)
+			require.NotEmpty(t, finalizerVersion)
+			if scenario != "lost reply and failed read" {
+				assert.Equal(t, 1, writes)
+			}
+			if scenario == "success" || scenario == "lost reply" {
+				assert.Equal(t, 1, dumps)
+				assert.NotContains(t, h.liveContent(content.Name).Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+				return
+			}
+
+			t.Log("Settle the failed or deleted work order without changing the source")
+			assert.Zero(t, dumps)
+			h.observedContent(content, func(live *snapshotv1alpha1.PodSnapshotContent) bool {
+				return slices.Contains(live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+			})
+			h.capture(content.Name)
+			assert.Zero(t, dumps)
+			assert.Empty(t, h.stops.list())
+			live := &snapshotv1alpha1.PodSnapshotContent{}
+			err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(content), live)
+			if scenario == "delete before start" {
+				assert.True(t, apierrors.IsNotFound(err), "cleanup released the finalizer: %v", err)
+			} else {
+				require.NoError(t, err)
+				assert.True(t, isContentFailed(live))
+				assert.NotContains(t, live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+			}
 		})
 	}
 }
@@ -930,6 +1022,11 @@ func TestGroupCheckpointAfterARestart(t *testing.T) {
 				t.Log("Recover a durably started capture on a fresh agent")
 				h := newCaptureHarness(t, g)
 				h.setup().checkpointMember = fc.fnMember
+				if tc.replacement && tc.lastID == "" {
+					h.runtime.containerStateFn = func(context.Context, string) (runtimeapi.ContainerState, error) {
+						return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+					}
+				}
 				h.stops.failFirst = tc.errorsBefore
 
 				h.step()
@@ -1456,8 +1553,8 @@ func TestDeletedMemberRetriesSourceCleanup(t *testing.T) {
 	require.NoError(t, h.snapshots.Delete(t.Context(), started))
 	require.Eventually(t, func() bool { return h.captureEnqueues.count(content.Name) > before }, 5*time.Second, time.Millisecond)
 
-	// A second work order targets the same source after the first left the
-	// cache. Its own dispatch cannot take the container from cleanup.
+	// A second work order targets the same source while the first is deleting.
+	// Its own dispatch cannot take the container from cleanup.
 	competitor := content.DeepCopy()
 	competitor.Name, competitor.UID, competitor.ResourceVersion = "competitor", "competitor-uid", ""
 	competitor.Spec.PodGroup = nil
@@ -1467,18 +1564,18 @@ func TestDeletedMemberRetriesSourceCleanup(t *testing.T) {
 	h.capture(competitor.Name)
 	assert.Zero(t, competitorCalls, "the old source's pending stop holds the capture reservation")
 
-	// Even a later deletion under the old name cannot discard the stop.
-	replacement := content.DeepCopy()
-	replacement.UID, replacement.ResourceVersion = "later-content", ""
-	h.apply(replacement)
-	h.observedContent(replacement, func(*snapshotv1alpha1.PodSnapshotContent) bool { return true })
-	before = h.captureEnqueues.count(content.Name)
-	require.NoError(t, h.snapshots.Delete(t.Context(), replacement))
-	require.Eventually(t, func() bool { return h.captureEnqueues.count(content.Name) > before }, 5*time.Second, time.Millisecond)
+	t.Log("Retain the deleted work order across a failed retry")
 	h.capture(content.Name)
 	require.Len(t, h.stops.list(), 2*wantContainerOperationAttempts)
+	deleting := h.liveContent(content.Name)
+	assert.NotNil(t, deleting.DeletionTimestamp)
+	assert.Contains(t, deleting.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+	assert.False(t, isContentTerminal(deleting))
+
 	successorAdds := h.captureEnqueues.count(competitor.Name)
 	h.capture(content.Name)
+	err := h.snapshots.Get(h.ctx, client.ObjectKeyFromObject(content), &snapshotv1alpha1.PodSnapshotContent{})
+	require.True(t, apierrors.IsNotFound(err), "the stopped source releases the finalizer: %v", err)
 	final := h.stops.list()
 	require.Len(t, final, 2*wantContainerOperationAttempts+1)
 	for _, id := range final {
@@ -1486,7 +1583,7 @@ func TestDeletedMemberRetriesSourceCleanup(t *testing.T) {
 	}
 
 	t.Log("Source cleanup wakes the competitor after releasing the claim")
-	require.Greater(t, h.captureEnqueues.count(competitor.Name), successorAdds)
+	require.Eventually(t, func() bool { return h.captureEnqueues.count(competitor.Name) > successorAdds }, time.Second, time.Millisecond)
 	h.capture(competitor.Name)
 	assert.Equal(t, 1, competitorCalls)
 }
@@ -1779,6 +1876,12 @@ func TestGroupCaptureDoesNotPublishReadyToAReplacement(t *testing.T) {
 			var original snapshotv1alpha1.PodSnapshotContent
 			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(current), &original))
 			require.NoError(t, c.Delete(ctx, &original))
+			// Simulate an authorized removal of the finalizer before the
+			// replacement is created. The Ready write must still use its UID.
+			require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(current), &original))
+			original.Finalizers = nil
+			require.NoError(t, c.Update(ctx, &original))
+			original.DeletionTimestamp = nil
 			replacement := original.DeepCopy()
 			replacement.ResourceVersion = ""
 			replacement.UID = "replacement-content"
