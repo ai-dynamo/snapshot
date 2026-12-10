@@ -552,3 +552,39 @@ func TestArtifactCheckpointRequestCarriesALargeCABundle(t *testing.T) {
 		t.Fatal("the fake PageBroker did not finish its reply")
 	}
 }
+
+func TestGPUArtifactCheckpointIsDirectOnlyInAFilesystemStore(t *testing.T) {
+	identity := &ArtifactIdentity{ArtifactUid: "content-1", ContainerName: "main"}
+	for _, tc := range []struct {
+		name    string
+		storage *StorageBackend
+		direct  bool
+	}{
+		{"filesystem store", filesystem("/claims/store"), true},
+		{"object store", &StorageBackend{Kind: &StorageBackend_S3{S3: &S3Storage{Bucket: "bucket"}}}, false},
+		{"configured store", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &ArtifactTarget{StoreId: "store", Artifact: identity, Storage: tc.storage}
+			command, imageDirectoryOf := gpuArtifactCheckpoint(target, nil)
+			direct := &Response{Result: &Response_DirectCheckpointDirectory{
+				DirectCheckpointDirectory: &DirectCheckpointDirectory{ImageDirectory: proto.String("/claims/store/tx")}}}
+			staged := &Response{Result: &Response_StagedCheckpointDirectory{
+				StagedCheckpointDirectory: &StagedCheckpointDirectory{ImageDirectory: proto.String("/staging/checkpoint/tx")}}}
+			var want isRequest_Command = &Request_PrepareStagedCheckpoint{PrepareStagedCheckpoint: &PrepareStagedCheckpointRequest{
+				Selector: &PrepareStagedCheckpointRequest_Target{Target: target}}}
+			response, directory := staged, "/staging/checkpoint/tx"
+			if tc.direct {
+				want = &Request_PrepareDirectCheckpoint{PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
+					Selector: &PrepareDirectCheckpointRequest_Target{Target: target}}}
+				response, directory = direct, "/claims/store/tx"
+			}
+			if !proto.Equal(&Request{Command: command}, &Request{Command: want}) {
+				t.Fatalf("request = %v, want %v", command, want)
+			}
+			if got := imageDirectoryOf(response); got != directory {
+				t.Fatalf("image directory = %q, want %q", got, directory)
+			}
+		})
+	}
+}

@@ -323,7 +323,10 @@ func directRestore(source string) isRequest_Command {
 
 func prepareDirectCheckpoint(destination string) isRequest_Command {
 	return &Request_PrepareDirectCheckpoint{
-		PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{Destination: filesystem(destination), IoEngine: posixCopy()},
+		PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
+			Selector: &PrepareDirectCheckpointRequest_Destination{Destination: filesystem(destination)},
+			IoEngine: posixCopy(),
+		},
 	}
 }
 

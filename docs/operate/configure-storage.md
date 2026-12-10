@@ -572,7 +572,7 @@ the sidecar:
   that volume. When the dump succeeds, PageBroker publishes it to the PVC: it
   renames any previous artifact for the same snapshot aside, then renames
   the new one into place. The destination path is briefly absent between those
-  two renames. A failed dump is aborted and never touches the PVC. A GPU CustomStorage checkpoint instead writes directly to a temporary directory beside the destination on the PVC; a failed one removes that temporary directory without promoting it, so it still never publishes a completed snapshot, but it does touch the PVC along the way.
+  two renames. A failed dump is aborted and never touches the PVC. A GPU CustomStorage checkpoint instead writes directly to a temporary directory beside the destination on the PVC; a failed one removes that temporary directory without promoting it, so it still never publishes a completed snapshot, but it does touch the PVC along the way. A GPU checkpoint to a PVC store that a `SnapshotStore` names is written in the same way.
 - **Restore.** By default (`pageBroker.restoreMode: direct`), CRIU restores
   directly from the artifact already on the PVC; nothing is copied into
   staging. Setting `pageBroker.restoreMode: staged` has PageBroker copy the

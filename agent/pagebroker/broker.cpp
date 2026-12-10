@@ -935,6 +935,16 @@ Response
 Broker::PrepareDirectCheckpoint(const Request& request)
 {
   const auto& input = request.prepare_direct_checkpoint();
+  if (input.has_target()) {
+    if (input.target().origin().size() > kMaxOriginBytes)
+      throw std::invalid_argument("origin record is too large");
+    // Only a filesystem store has a directory beside the publication to capture into.
+    if (!input.target().storage().has_filesystem())
+      throw std::invalid_argument("direct checkpoint requires a target in a filesystem store");
+    const auto& engine = FilesystemArtifactEngine(input.has_io_engine() ? &input.io_engine() : nullptr);
+    const auto artifact = engine.ResolveArtifactTarget(input.target());
+    return StageCheckpoint(request, filesystem_storage::ArtifactDirectory(artifact), engine, &artifact, input.target().origin());
+  }
   const auto& destination = RequireFilesystemDestination(input.destination());
   const auto& engine = Engine(input.io_engine());
   return StageCheckpoint(request, destination, engine);
