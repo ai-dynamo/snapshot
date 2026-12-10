@@ -156,6 +156,12 @@ navigation:
   - section: Development
     slug: development
     contents:
+      - page: Set Up a Development Environment
+        path: ../docs/development/development-environment.md
+        slug: development-environment
+      - page: Set Up a Development Environment with a Coding Agent
+        path: ../docs/development/agent-setup-prompt.md
+        slug: agent-setup-prompt
       - page: Build from Source
         path: ../docs/development/build-from-source.md
         slug: build-from-source

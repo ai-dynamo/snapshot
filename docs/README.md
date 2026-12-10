@@ -58,6 +58,8 @@ This page lists every page in the Snapshot documentation, grouped by section.
 
 ## Development
 
+- [Set Up a Development Environment](development/development-environment.md) - Prepare a checkout for the build, the tests, and a local cluster without a GPU.
+- [Set Up a Development Environment with a Coding Agent](development/agent-setup-prompt.md) - A prompt that asks a coding agent to do the setup.
 - [Building from Source](development/build-from-source.md) - Build the images and install locally.
 - [Reproducing the Benchmarks](development/benchmarks-guide.md) - Run the cold-start, checkpoint, and restore measurements.
 - [Writing Documentation](development/writing-docs.md) - Where a change goes and how to write it.
