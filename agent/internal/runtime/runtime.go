@@ -12,11 +12,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/containerd/errdefs"
 	securejoin "github.com/cyphar/filepath-securejoin"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	internalapi "k8s.io/cri-api/pkg/apis"
+	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	remote "k8s.io/cri-client/pkg"
 )
 
@@ -32,10 +34,32 @@ const (
 	criCallTimeout    = 10 * time.Second
 )
 
+// ErrContainerNotFound identifies an absent container or task in ResolveContainer.
+var ErrContainerNotFound = errors.New("container not found")
+
+// missingContainerError preserves the backend's diagnostic and gRPC status
+// while exposing absence through the runtime lookup contract.
+type missingContainerError struct{ error }
+
+func (e missingContainerError) Is(target error) bool { return target == ErrContainerNotFound }
+func (e missingContainerError) Unwrap() error        { return e.error }
+
+func containerLookupError(err error) error {
+	if errdefs.IsNotFound(err) || status.Code(err) == codes.NotFound {
+		return missingContainerError{err}
+	}
+	return err
+}
+
 // Runtime abstracts the container-identity APIs behind a two-backend switch.
 // Resolve methods return non-nil *specs.Spec with PID > 0 on success, or an error.
 type Runtime interface {
+	// ResolveContainer returns ErrContainerNotFound in the error chain when
+	// the exact container or its task is absent.
 	ResolveContainer(ctx context.Context, id string) (int, *specs.Spec, error)
+	// ContainerState reads the exact container through CRI. A missing
+	// container counts as exited.
+	ContainerState(ctx context.Context, id string) (runtimeapi.ContainerState, error)
 	ResolveContainerIDByPod(ctx context.Context, pod, ns, ctr string) (string, error)
 	ResolveContainerByPod(ctx context.Context, pod, ns, ctr string) (int, *specs.Spec, error)
 	ResolveContainerImageID(ctx context.Context, id string) (string, error)
@@ -129,6 +153,23 @@ func stopContainerIfPresent(ctx context.Context, service internalapi.RuntimeServ
 		return nil
 	}
 	return err
+}
+
+func readContainerState(ctx context.Context, service internalapi.RuntimeService, id string) (runtimeapi.ContainerState, error) {
+	ctx, cancel := context.WithTimeout(ctx, criCallTimeout)
+	defer cancel()
+
+	resp, err := service.ContainerStatus(ctx, id, false)
+	if status.Code(err) == codes.NotFound {
+		return runtimeapi.ContainerState_CONTAINER_EXITED, nil
+	}
+	if err != nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, err
+	}
+	if resp.GetStatus() == nil {
+		return runtimeapi.ContainerState_CONTAINER_UNKNOWN, fmt.Errorf("runtime did not report state for container %q", id)
+	}
+	return resp.GetStatus().GetState(), nil
 }
 
 // defaultSocketFor returns the conventional socket path for a runtime type.

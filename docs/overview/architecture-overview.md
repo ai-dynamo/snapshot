@@ -26,6 +26,7 @@ the restore proxy, which Snapshot injects.
 | **CRD installer** | Init container of the operator | Applies the bundled CRDs on every rollout (`crdUpgrade.enabled`). |
 | **Node agent** | DaemonSet, privileged, GPU nodes | The node-local control loop. Watches this node's work orders and restore pods, and executes CRIU and CUDA checkpoint/restore against containers on the node. |
 | **PageBroker** | Container in the agent pod, privileged | Owns the movement of snapshot data between the node and the snapshot store, including the GPU engine that reads and writes GPU payloads. |
+| **Pod group coordinator** | DaemonSet on the Pod network with `podGroups.enabled` (alpha) | Holds the coordination sessions of the pod groups whose rank-0 member runs on its node, for the agents of every member. |
 | **Restore proxy** | PID 1 of each restore destination container | Injected by the agent's NRI plugin at container creation. Waits for the restore, then follows the restored process and exits with its status. |
 | **`nsrestore`** | Short-lived helper, exec'd by the agent | Performs the restore from *inside* the destination container's namespaces. |
 | **`snapshotctl`** | CLI | Lower-level checkpoint and restore from a pod manifest, without the CRDs. See [CLI](../reference/cli.md). |
@@ -59,14 +60,17 @@ results, and both watch what the other wrote.
 
 ## Resources
 
-All three custom resources are in `nvidia.com/v1alpha1`, and every `spec` is
-immutable after creation.
+The custom resources use the `nvidia.com/v1alpha1` API. Each `spec` is immutable
+after creation.
 
 | Resource | Scope | Created by | Role |
 |---|---|---|---|
 | `PodSnapshot` | Namespaced | Caller | The request and the handle. Names the source pod and the single container to checkpoint; later, the thing a restore points at. |
 | `PodSnapshotContent` | Cluster | Operator | The work order *and* the artifact of record. Pins the source pod UID and its node, and carries the store binding. |
 | `SnapshotJob` | Namespaced | Caller | Runs a pod from a template and checkpoints it once ready, producing a `PodSnapshot`. A self-contained checkpoint job. |
+| `PodGroupSnapshot` | Namespaced | Caller | Requests a coordinated checkpoint of a group of Pods. |
+| `PodGroupSnapshotContent` | Cluster | Operator | Records the member artifacts of a group checkpoint. |
+| `PodGroupRestore` | Namespaced | Operator | Tracks the member Pods, claims, and progress of a group restore attempt. |
 
 `PodSnapshotContent` is cluster-scoped because the artifact outlives the
 namespace that requested it, and because its `nvidia.com/snapshot-node` label is
@@ -75,10 +79,15 @@ binding in `status.boundSnapshotContentName`; both objects share one `Ready` /
 `Failed` condition vocabulary, and the operator mirrors the content's terminal
 result onto the snapshot.
 
-Restore has no resource of its own. A pod requests one with the
-`nvidia.com/restore-from` annotation naming a `PodSnapshot` in its namespace,
-plus the rest of the [Restore Pod Contract](../reference/restore-pod-contract.md). The
-agent reports progress on the `nvidia.com/Restored` pod condition.
+For single-Pod restore, the Pod names a `PodSnapshot` in its namespace with
+`nvidia.com/restore-from`. See the
+[Restore Pod Contract](../reference/restore-pod-contract.md). The agent reports
+progress on the `nvidia.com/Restored` Pod condition.
+
+For group restore, the operator creates a
+[PodGroupRestore](../reference/api.md#podgrouprestore) when the first
+[group restore Pod](../reference/restore-pod-contract.md#group-restore-targets)
+declares an existing `PodGroupSnapshot`.
 
 ## Checkpoint Flow
 
@@ -291,6 +300,31 @@ its own output. Checkpointed containers need a seccomp profile
 blocking `io_uring`, which CRIU cannot checkpoint, and the chart ships one.
 A snapshot contains the workload's complete memory, so protect the store
 accordingly. See [Allow the Privileged Node Agent](../get-started/installation.md#allow-the-privileged-node-agent).
+
+The pod group coordinator listens on its Pod's IP, at `coordinator.port` for
+agents and port 4225 for probes.
+
+- Agents connect over TLS. With pod groups enabled and no external TLS settings,
+  the operator issues the serving certificate under a private CA. You can bring
+  your own serving Secret and
+  trust bundle instead, for example from cert-manager and trust-manager. See
+  [Pod Groups](../reference/helm-values.md#pod-groups).
+- The coordinator admits an agent by its Pod-bound ServiceAccount token.
+  For a held session, it checks that the member runs on the agent's node.
+  An agent reconnecting to a missing session gets read-only access to learn
+  that the session is gone.
+- Agents verify the serving certificate for the configured server name against
+  the trust bundle. With the built-in issuer, each release has its own private
+  CA. Every coordinator of a release serves the same certificate. Agents use
+  the coordinator Pod's placement to identify its node.
+
+The coordinator runs as non-root with no capabilities and a read-only root
+filesystem. It uses the Pod network and its own process and IPC namespaces.
+Its ServiceAccount can read the three pod group kinds and create TokenReviews.
+
+The operator replaces its CA when it is missing, invalid, or expired.
+Group attempts can fail while the new certificate and trust bundle propagate. See
+[Built-in Coordinator TLS](../get-started/installation.md#built-in-coordinator-tls).
 
 ## Multi-GPU
 

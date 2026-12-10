@@ -34,6 +34,11 @@ commit-level history for each release is on its
 
 ### Added
 
+- The node agent emits a `LivenessProbeDuringCheckpoint` Warning event when
+  the checkpointed container has a liveness probe. A probe that fails during
+  the dump restarts the container and fails the checkpoint. See
+  [Pod Requirements](docs/reference/workload-contract.md#pod-requirements).
+
 - Refresh environment: before it restores into a container, the node agent
   writes the container's environment to `refresh-environment` in the control
   directory, readable only by the user the container's process starts as. A
@@ -222,6 +227,12 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- A node agent that restarts during a checkpoint no longer takes it again,
+  which could publish a damaged snapshot. It fails the checkpoint with
+  `CheckpointInterrupted` and stops only the source container, which the new
+  `status.startedContainerID` records. CRD change: deploy the matching CRDs
+  and node agent together. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](docs/troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
 - PageBroker can reach an S3 store that runs in the cluster by its Service
   name, such as a `storage.s3.endpoint` on `minio.minio.svc`. The agent pod
   runs on the host network and resolved names through the node, which does not
