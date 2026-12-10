@@ -78,6 +78,8 @@ type CheckpointParams struct {
 	// Origin is the `.origin` record of the artifact directory. Empty sends no
 	// record.
 	Origin []byte
+	// CheckStagingCapacity rejects an image that cannot fit, when staged.
+	CheckStagingCapacity func() error
 
 	// Group is the member's part in a pod group attempt. It is nil for standalone.
 	Group *group.Member
@@ -672,18 +674,10 @@ func (w *NodeController) attemptCheckpoint(
 	dumpWorthRepeating func(error) (bool, string),
 	onDumpRepeat func(repeat int, err error),
 ) (*pagebroker.PublishedArtifact, error) {
-	storeID := ""
-	var storage *pagebroker.StorageBackend
-	var origin []byte
-	if content.Spec.Storage != nil {
-		var err error
-		if storage, err = w.storage.resolveStorage(ctx, content.Spec.Storage); err != nil {
-			return nil, err
-		}
-		if origin, err = w.storage.originRecord(ctx, content); err != nil {
-			return nil, err
-		}
-		storeID = content.Spec.Storage.StoreID
+	// Resolve storage before the executor does any work on the source.
+	store, err := w.storage.forCapture(ctx, content)
+	if err != nil {
+		return nil, err
 	}
 	params := CheckpointParams{
 		Pod:                  pod,
@@ -694,9 +688,9 @@ func (w *NodeController) attemptCheckpoint(
 		HostPath:             artifactPath,
 		StartedAt:            time.Now(),
 		CuInterposeRequested: cuInterposeRequested,
-		StoreID:              storeID,
-		Storage:              storage,
-		Origin:               origin,
+		StoreID:              store.id,
+		Storage:              store.backend,
+		Origin:               store.origin,
 		DumpRetriesRemaining: dumpRetriesRemaining,
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,

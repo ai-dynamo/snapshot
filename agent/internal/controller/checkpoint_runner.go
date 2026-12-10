@@ -33,27 +33,9 @@ type checkpointRunner struct {
 func (w *NodeController) executorCheckpoint(ctx context.Context, params CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 	log := logr.FromContextOrDiscard(ctx)
 
-	req := executor.CheckpointRequest{
-		ContainerID:          params.ContainerID,
-		ContainerName:        params.ContainerName,
-		ContentUID:           params.ContentUID,
-		StartedAt:            params.StartedAt,
-		NodeName:             w.config.NodeName,
-		PodName:              params.Pod.Name,
-		PodNamespace:         params.Pod.Namespace,
-		PodIP:                params.Pod.Status.PodIP,
-		Pod:                  podEnvironment(params.Pod, params.ContainerName),
-		Clientset:            w.clientset,
-		CuInterposeRequested: params.CuInterposeRequested,
-		StoreID:              params.StoreID,
-		Storage:              params.Storage,
-		Origin:               params.Origin,
-		CheckStagingCapacity: func() error { return w.staging.checkStagingCapacity(ctx, params.ContainerPID) },
-		DumpRetriesRemaining: params.DumpRetriesRemaining,
-		DumpWorthRepeating:   params.DumpWorthRepeating,
-		OnDumpRepeat:         params.OnDumpRepeat,
-		RecordStarted:        params.RecordStarted,
-	}
+	// Standalone captures check staging only if the executor needs it.
+	params.CheckStagingCapacity = func() error { return w.staging.checkStagingCapacity(ctx, params.ContainerPID) }
+	req := checkpointRequest(w.config.NodeName, w.clientset, params)
 	// Recovering the source belongs to runCheckpoint, which is the only place that
 	// knows whether another attempt follows.
 	artifact, err := executor.Checkpoint(ctx, w.runtime, log, req, w.config)
@@ -111,6 +93,9 @@ func checkpointRequest(node string, pods kubernetes.Interface, params Checkpoint
 		Clientset:            pods,
 		CuInterposeRequested: params.CuInterposeRequested,
 		StoreID:              params.StoreID,
+		Storage:              params.Storage,
+		Origin:               params.Origin,
+		CheckStagingCapacity: params.CheckStagingCapacity,
 		DumpRetriesRemaining: params.DumpRetriesRemaining,
 		DumpWorthRepeating:   params.DumpWorthRepeating,
 		OnDumpRepeat:         params.OnDumpRepeat,

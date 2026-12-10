@@ -87,3 +87,30 @@ func (w storeAccess) originRecord(ctx context.Context, content *snapshotv1alpha1
 	return snapshotstore.BuildOrigin(clusterID, content.CreationTimestamp.Time,
 		content.Spec.PodSnapshotRef.Namespace, content.Spec.PodSnapshotRef.Name)
 }
+
+// captureStore contains the request fields resolved for one capture. Its zero
+// value leaves storage to PageBroker for content with no store binding.
+type captureStore struct {
+	id      string
+	backend *pagebroker.StorageBackend
+	origin  []byte
+}
+
+// forCapture returns the store address and origin record of bound content.
+func (w storeAccess) forCapture(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent) (captureStore, error) {
+	binding := content.Spec.Storage
+	if binding == nil {
+		return captureStore{}, nil
+	}
+
+	// Resolve both before the capture can write an artifact to the store.
+	backend, err := w.resolveStorage(ctx, binding)
+	if err != nil {
+		return captureStore{}, err
+	}
+	origin, err := w.originRecord(ctx, content)
+	if err != nil {
+		return captureStore{}, err
+	}
+	return captureStore{id: binding.StoreID, backend: backend, origin: origin}, nil
+}

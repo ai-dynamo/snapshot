@@ -839,3 +839,22 @@ func TestSettleAttemptOutranksARefinedFailure(t *testing.T) {
 	assert.Equal(t, reasonStagingUnavailable, settled.failure.reason,
 		"the shortage is still named for the operator")
 }
+
+func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
+	t.Log("Build a request with the resolved store, origin record, and staging check")
+	backend := &pagebroker.StorageBackend{}
+	capacityErr := errors.New("staging cannot hold the image")
+	pod := makeSourcePod()
+	req := checkpointRequest("node-a", nil, CheckpointParams{
+		Pod: pod, ContainerName: "main", StoreID: testStoreID,
+		Storage: backend, Origin: []byte("origin"),
+		CheckStagingCapacity: func() error { return capacityErr },
+	})
+
+	assert.Equal(t, string(pod.UID), req.PodUID)
+	assert.Equal(t, testStoreID, req.StoreID)
+	assert.Same(t, backend, req.Storage)
+	assert.Equal(t, []byte("origin"), req.Origin)
+	require.NotNil(t, req.CheckStagingCapacity)
+	assert.ErrorIs(t, req.CheckStagingCapacity(), capacityErr)
+}
