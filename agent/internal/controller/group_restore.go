@@ -878,34 +878,37 @@ var (
 	errGroupEndedBeforeRelease = errors.New("the group ended before the member released")
 )
 
-// releasePermit checks the deadline and the session at the point of
-// publication, after the destination has completed its live reads.
-type releasePermit struct {
-	now      func() time.Time
-	deadline time.Time
-	session  *group.Member
-	attempts cache.Indexer
-	restore  *restoreMember
-}
-
-func (p releasePermit) check(ctx context.Context) error {
+// checkReleasePermit checks the attempt at the point of publication. The
+// marker is written outside the API, so no resourceVersion can guard the
+// write, and a cached attempt can lag deletion or a recorded failure.
+func (w *groupRestorer) checkReleasePermit(ctx context.Context, m *restoreMember, member *group.Member) error {
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	if !p.now().Before(p.deadline) {
+	if !w.now().Before(m.deadline) {
 		return errGroupReleaseDeadline
 	}
-	if err := p.session.Err(); err != nil {
+	if err := member.Err(); err != nil {
 		return fmt.Errorf("%w: %w", errGroupEndedBeforeRelease, err)
 	}
-	// The release barrier protects the reconstruction. A failure observed
-	// after this check can still race the marker, and a released peer keeps running.
-	if attempt, found, err := cachedGroupRestore(p.attempts, p.restore.restore.Namespace, p.restore.attempt()); err != nil {
+
+	attempt, err := w.liveRestoreAttempt(ctx, m.restore)
+	if err != nil {
 		return err
-	} else if found {
-		if reason, _, ended := groupDestinationEndReason(attempt, p.restore, p.restore.attempt()); ended {
-			return fmt.Errorf("%w: %w", errGroupEndedBeforeRelease, &session.AbortError{Reason: reason})
-		}
+	}
+	if reason, _, ended := groupDestinationEndReason(attempt, m, m.attempt()); ended {
+		return fmt.Errorf("%w: %w", errGroupEndedBeforeRelease, &session.AbortError{Reason: reason})
+	}
+
+	// The deadline and session can change while the API read is in flight.
+	if err := context.Cause(ctx); err != nil {
+		return err
+	}
+	if !w.now().Before(m.deadline) {
+		return errGroupReleaseDeadline
+	}
+	if err := member.Err(); err != nil {
+		return fmt.Errorf("%w: %w", errGroupEndedBeforeRelease, err)
 	}
 	return nil
 }
@@ -914,7 +917,6 @@ func (p releasePermit) check(ctx context.Context) error {
 // decided. A retryable read error must never send this worker back to a pass
 // that would interpret its start record as interrupted work.
 func (w *groupRestorer) publishGroupRelease(ctx context.Context, d destination, m *restoreMember, session *group.Member, pid int) error {
-	permit := releasePermit{now: w.now, deadline: m.deadline, session: session, attempts: w.attempts, restore: m}
 	delay := 100 * time.Millisecond
 	var lastError string
 	for {
@@ -923,7 +925,7 @@ func (w *groupRestorer) publishGroupRelease(ctx context.Context, d destination, 
 		}
 		ready, err := d.prepareRelease(ctx)
 		if err == nil && !ready.released {
-			if err = permit.check(ctx); err == nil {
+			if err = w.checkReleasePermit(ctx, m, session); err == nil {
 				err = d.publishRelease(ctx, ready, pid)
 			}
 		}

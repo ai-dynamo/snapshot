@@ -39,6 +39,7 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
 const firstDestination = "target-0-engine"
@@ -786,6 +787,101 @@ func TestGroupReleaseUsesRecordedAttemptFailure(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, complete)
 	assert.Equal(t, []string{firstDestination}, h.stops.list())
+}
+
+// TestGroupReleaseConfirmsTheLiveAttempt covers deleting and stale restores
+// at the boundary that publishes the release marker.
+func TestGroupReleaseConfirmsTheLiveAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cacheMiss bool
+		failure   string
+		failRead  bool
+	}{
+		{name: "deleted attempt", cacheMiss: true, failure: session.ReasonCancelled},
+		{name: "failed attempt with stale cache", failure: session.ReasonMemberFailed},
+		{name: "active attempt absent from the cache", cacheMiss: true},
+		{name: "transient API failure", failRead: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Change what the worker can observe once it has reconstructed the member")
+			rg := newRestoreGroup(t)
+			pod := rg.pods[0]
+			h := newRestoreHarness(t, rg, withAttemptSession(restoreGroupUID))
+			publishing := false
+			reads := 0
+			h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*snapshotv1alpha1.PodGroupRestore); ok && publishing {
+						reads++
+						if tc.failRead && reads == 1 {
+							return errors.New("the API temporarily could not read the attempt")
+						}
+					}
+					return c.Get(ctx, key, obj, opts...)
+				},
+			}))
+			h.setup().restore = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+				if err := req.RecordMemberStarted(ctx); err != nil {
+					return executor.RestoreResult{}, err
+				}
+				attempt := rg.restore.DeepCopy()
+				if tc.failure == session.ReasonCancelled {
+					if err := h.snapshots.Delete(ctx, attempt); err != nil {
+						return executor.RestoreResult{}, err
+					}
+				}
+				if tc.failure == session.ReasonMemberFailed {
+					if err := h.snapshots.Get(ctx, client.ObjectKeyFromObject(attempt), attempt); err != nil {
+						return executor.RestoreResult{}, err
+					}
+					meta.SetStatusCondition(&attempt.Status.Conditions, metav1.Condition{
+						Type: snapshotv1alpha1.PodGroupConditionFailed, Status: metav1.ConditionTrue, Reason: tc.failure,
+					})
+					if err := h.snapshots.Status().Update(ctx, attempt); err != nil {
+						return executor.RestoreResult{}, err
+					}
+				}
+				if tc.cacheMiss {
+					index := h.controller.groupRestore.attempts
+					entry, found, err := index.GetByKey(client.ObjectKeyFromObject(attempt).String())
+					if err != nil {
+						return executor.RestoreResult{}, err
+					}
+					if found {
+						if err := index.Delete(entry); err != nil {
+							return executor.RestoreResult{}, err
+						}
+					}
+				}
+				publishing = true
+				return executor.RestoreResult{RestoredPID: 42}, nil
+			}
+			h.step()
+			h.observedAttempt(rg.restore, func(*snapshotv1alpha1.PodGroupRestore) bool { return true })
+			resume := h.holdSnapshotUpdates()
+			defer resume()
+
+			t.Log("Publish only while the original attempt is still active")
+			h.reconcile(pod)
+			assert.Positive(t, reads)
+			if tc.failRead {
+				assert.Equal(t, 2, reads)
+			}
+			complete, err := h.marker(pod, podcontract.RestoreCompleteFile)
+			require.NoError(t, err)
+			live := h.live(pod)
+			if tc.failure == "" {
+				assert.NotEmpty(t, complete)
+				assert.True(t, isRestoreSucceeded(live))
+			} else {
+				assert.Empty(t, complete)
+				assert.Equal(t, podcontract.RestoreReasonFailed, findRestoredCondition(live).Reason)
+				assert.Equal(t, tc.failure, postRestoreGroupReason(live))
+				assert.Equal(t, []string{firstDestination}, h.stops.list())
+			}
+		})
+	}
 }
 
 // TestGroupProgressWriteIsBestEffort leaves the start write intact while
