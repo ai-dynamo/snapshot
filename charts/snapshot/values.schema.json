@@ -16,6 +16,15 @@
               "maximum": 10
             }
           }
+        },
+        "restore": {
+          "type": "object",
+          "properties": {
+            "defaultRetryLimit": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
         }
       }
     },
