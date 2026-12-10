@@ -222,6 +222,7 @@ const (
 	restoreFinalizerUpdateFailedReason = "RestoreFinalizerUpdateFailed"
 	restoreStatusUpdateFailedReason    = "RestoreStatusUpdateFailed"
 	restoreRequestedReason             = "RestoreRequested"
+	restoreRepeatedReason              = "RestoreRepeated"
 	restoreSourceSelectedReason        = "RestoreSourceSelected"
 	restoreCompatUncheckedReason       = "RestoreCompatibilityUnchecked"
 	controlVolumeOnDiskReason          = "ControlVolumeOnDisk"
@@ -558,11 +559,16 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	}
 	pod = pod.DeepCopy()
 	panicked = pod
+	// Read before containerRestarted, which can keep the annotation's record in memory.
+	handled := w.restoreHandled(pod)
 	if w.skipRequestedAfterRefusal(pod) {
 		// The skip request is the way back for a pod the gates turned down, so
 		// it has to clear the in-process marker as well as the condition below.
 		w.handledRestores.Delete(string(pod.UID))
-	} else if w.restoreHandled(pod) {
+	} else if w.containerRestarted(pod) {
+		requeue = w.setRestoreInProgress(ctx, pod) != nil
+		return
+	} else if handled {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		return
 	} else if isRestoreTerminal(pod) {
