@@ -91,6 +91,13 @@ type PodSnapshotSpec struct {
 	// it creates.
 	// +optional
 	PodGroup *PodGroupSnapshotMembership `json:"podGroup,omitempty"`
+
+	// SnapshotStoreName is the SnapshotStore that holds the snapshot.
+	// Empty means the default store.
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*)?$`
+	// +optional
+	SnapshotStoreName string `json:"snapshotStoreName,omitempty"`
 }
 
 // PodSnapshotSource identifies the workload a PodSnapshot was taken from.

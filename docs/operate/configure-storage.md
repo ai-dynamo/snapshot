@@ -95,6 +95,32 @@ bucket instead, set `storage.type: s3`.
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
   legacy local-path checkpoint mode. The chart fails the render without it. See
   [Enable Artifact Addressing](#enable-artifact-addressing) for the rollout order
+- A bucket with versioning keeps an old version and a delete marker for every
+  object that Snapshot deletes. That covers each deleted snapshot and the test
+  object of the store access check, which the operator writes and deletes every
+  ten minutes. Add a lifecycle rule under the `artifacts/` directory of the
+  store: `<prefix>/artifacts/`, or `artifacts/` when the prefix is empty. This
+  example is for the prefix `team-a`:
+
+  ```json
+  {
+    "Rules": [
+      {
+        "ID": "snapshot-expire-old-versions",
+        "Status": "Enabled",
+        "Filter": { "Prefix": "team-a/artifacts/" },
+        "NoncurrentVersionExpiration": { "NoncurrentDays": 1 },
+        "Expiration": { "ExpiredObjectDeleteMarker": true }
+      }
+    ]
+  }
+  ```
+
+  The rule removes old versions for good. Old versions become eligible for
+  removal after one day. They can stay longer, for example until the next
+  midnight UTC. After they are removed, bucket versioning cannot restore a
+  deleted snapshot. One day is only an example. Choose the retention period
+  that your site needs.
 
 ### Required S3 Settings
 
@@ -142,12 +168,12 @@ credentials file, which PageBroker reads once at startup, these credentials are
 renewed by the chain itself in both components, without a restart.
 
 Two identities need access to the bucket, because uploads and restores run in
-PageBroker and cleanup runs in the operator:
+PageBroker, and cleanup and the store access check run in the operator:
 
 | Component | Service account | Annotations value | Access under the store's prefix |
 |-----------|-----------------|-------------------|---------------------------------|
 | PageBroker, in the agent pod | The agent's: the release's full name, for example `snapshot`, unless `serviceAccount.name` sets another. With `serviceAccount.create: false` and no name, it is `default` | `serviceAccount.annotations` | Read, write and list |
-| Operator | The operator's, the agent's default name with `-operator` appended | `operator.serviceAccount.annotations` | List and delete |
+| Operator | The operator's, the agent's default name with `-operator` appended | `operator.serviceAccount.annotations` | Read, write, list and delete |
 
 Bind each to an identity with that access. How the pods get that identity
 depends on the platform:
@@ -545,6 +571,27 @@ only if your node has more GPUs or a larger `pageBroker.stagingBytesPerGPU`.
 Each agent pod requests 10 CPU and 33Gi of memory in total by default, including
 the GPU engine transfer buffers. Nodes must have that allocatable capacity.
 Limits are not checked at scheduling time.
+
+#### Nodes Where CPU and GPU Share Memory
+
+On a node whose CPU and GPU share one memory pool, such as NVIDIA GB10
+(DGX Spark, 128 GB), the staging volume, PageBroker's GPU transfer buffers and
+the workload's own GPU memory all come out of the same RAM:
+
+- A checkpoint needs room in that pool for its staged CPU image while the
+  workload is still running. With GPU CustomStorage, the GPU state is written
+  to the snapshot volume directly and does not pass through staging.
+- Size the requests and limits for the node rather than keeping the defaults,
+  which assume a large multi-GPU node. On a dedicated DGX Spark serving one
+  model of about 30 GB, a 1Gi request and a 48Gi limit for the agent, 8Gi and
+  64Gi for PageBroker, and `pageBroker.staging.sizeLimit=40Gi` checkpoint the
+  Nemotron 3.5 Lightning NIM (about 27 GiB) in about 6 seconds and restore it
+  in 6 to 7 seconds.
+- The small requests do not reserve that memory. While checkpoints run, keep
+  other workloads' memory off the node, or raise the requests.
+- Keep `pageBroker.restoreMode` at `direct` (the default): a restore then
+  reads the CPU images from the snapshot volume instead of copying them into
+  staging.
 
 ### Why the Staging Volume Needs a Cap
 
