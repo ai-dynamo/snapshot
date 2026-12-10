@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -208,6 +209,9 @@ func TestGroupCheckpointFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.tcpEstablished {
+				stubSourceHold(t, nil)
+			}
 			member, peer := joinMembers(t)
 			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
 			staging := t.TempDir()
@@ -444,7 +448,7 @@ func TestGroupCheckpointWhoseCuInterposePreparationFailsDumpsAndResumesNoMember(
 				peerEnded = runPeer(t, peer, own, group.NetFreeze)
 			} else {
 				// The peer fails the attempt, as its failed preparation would.
-				peerEnded = runLatePeer(t, peer, own, true, letGo, steps, group.NetFreeze)
+				peerEnded = runLatePeer(t, peer, own, true, letGo, steps, group.NetFreeze, group.NetFreeze)
 			}
 			socket := serveCheckpointStaging(t, t.TempDir())
 			stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
@@ -904,10 +908,10 @@ func TestGroupCheckpointDumpsOnlyOnceEveryMemberArrivesAtNetFreeze(t *testing.T)
 				}
 				return s
 			})
-			steps := make(chan string, 4)
+			steps := make(chan string, 8)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
-				tc.peerFails, letGo, steps, group.NetFreeze)
+				tc.peerFails, letGo, steps, group.NetFreeze, group.NetFreeze, group.NetHeld)
 			requests := make(chan string, 4)
 			socket := recordCheckpointStaging(t, t.TempDir(), requests)
 			// Only the dump is replaced. The GPU checkpoint before net-freeze
@@ -967,7 +971,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 	steps := make(chan string, 8)
 	letGo := make(chan struct{})
 	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")},
-		false, letGo, steps, group.NetFreeze)
+		false, letGo, steps, group.NetFreeze, group.NetFreeze, group.NetHeld)
 	socket := serveCheckpointStaging(t, t.TempDir())
 	originalDump := dumpCheckpointFunc
 	t.Cleanup(func() { dumpCheckpointFunc = originalDump })
@@ -1010,7 +1014,7 @@ func TestGroupCheckpointDoesNotRepeatAFailedDump(t *testing.T) {
 	<-returned
 
 	require.ErrorContains(t, err, "the dump failed")
-	<-peerEnded
+	require.ErrorIs(t, (<-peerEnded).err, &session.AbortError{Reason: session.ReasonMemberFailed})
 	assert.Equal(t, []string{"record", "the peer arrives at net-freeze", "dump"}, received(steps))
 }
 
@@ -1023,7 +1027,7 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 	srv := coordinatortest.Start(t)
 	deadline := time.Now().Add(2 * time.Second)
 	member, peer := joinMembersOver(t, srv, deadline, nil)
-	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+	peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze, group.NetHeld)
 	// The capture's context ends at the attempt's deadline, as its caller's does.
 	ctx, cancel := context.WithDeadline(groupTestContext(t), deadline)
 	defer cancel()
@@ -1051,7 +1055,8 @@ func TestGroupCheckpointThatDumpsPastTheDeadlineReleasesTheDump(t *testing.T) {
 
 // A session reports a barrier's release that it has recorded even to a capture
 // whose context has ended since. CRIU takes no context, so a member whose
-// capture ended as net-freeze released stops there, before its dump.
+// capture ended as net-freeze released never dumps. It holds its traffic and
+// stops at net-held, where a context that has ended records no arrival.
 func TestGroupCheckpointThatEndsAsNetFreezeReleasesNeverDumps(t *testing.T) {
 	ctx, endCapture := context.WithCancel(groupTestContext(t))
 	defer endCapture()
@@ -1175,7 +1180,7 @@ func TestGroupRestoreCompletesOnlyOnceEveryMemberArrivesAtRelease(t *testing.T) 
 			steps := make(chan string, 8)
 			letGo := make(chan struct{})
 			peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
-				tc.peerFails, letGo, steps, group.SocketsRestored, group.Release)
+				tc.peerFails, letGo, steps, group.Release, group.SocketsRestored, group.Release)
 			base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
 			// The staged copy opens no file, so the member keeps no connection.
 			staging := t.TempDir()
@@ -1245,7 +1250,7 @@ func TestGroupRestoreFailsTheAttemptWhenNSRestoreReportsACoordinatorFailure(t *t
 	// the member's restore has returned.
 	letGo := make(chan struct{})
 	peerEnded := runLatePeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"},
-		false, letGo, steps, group.SocketsRestored, group.Release)
+		false, letGo, steps, group.Release, group.SocketsRestored, group.Release)
 	base := writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1"))
 	// The staged copy opens no file, so the member keeps no connection.
 	staging := t.TempDir()
@@ -1390,10 +1395,7 @@ func (s afterBarrier) Barrier(ctx context.Context, name string) error {
 	return err
 }
 
-// publishConnections has peer tell the group what its image has of TCP
-// sockets, as its restore does once it has staged its checkpoint, without
-// waiting for what the other members tell. A capture's members tell nothing,
-// so a peer that waited would wait until its attempt ends.
+// publishConnections publishes a peer's inventory without waiting for the test member.
 func publishConnections(ctx context.Context, peer *group.Member, sockets criu.MemberSockets) {
 	value, err := json.Marshal(sockets)
 	if err != nil {
@@ -1410,9 +1412,8 @@ type peerOutcome struct {
 }
 
 // runPeer runs a peer's admission with own, then waits at the admitted barrier
-// and at each of next, as a peer whose own steps all succeed would. Once the
-// attempt has committed, the peer tells the group of an image without TCP
-// sockets, as publishConnections does. A peer
+// and at each of next. It publishes an empty socket inventory, as a member
+// without established TCP connections would. A peer
 // that passes them leaves the attempt then, and its outcome is how Leave
 // returned, which waits for the member to leave too. A peer stopped by the
 // attempt's end closes its connection.
@@ -1450,17 +1451,18 @@ func runPeer(t *testing.T, peer *group.Member, own group.Admission, next ...stri
 const peerDelay = 50 * time.Millisecond
 
 // runLatePeer runs a peer as runPeer does, on through every barrier of next
-// but the last, and holds it before the last until letGo is closed. The peer
-// then arrives at that barrier or, if fails is set, fails the attempt
-// instead, as a peer whose own step before it failed would. It records which
-// on steps, before it does it. A peer that passes that barrier leaves the
-// attempt, as runPeer's does.
+// before held, and holds it before held until letGo is closed. The peer then
+// arrives at held, and at the barriers of next after it, or, if fails is set,
+// fails the attempt instead, as a peer whose own step before held failed
+// would. It records which on steps, before it does it. A peer that passes
+// every barrier leaves the attempt, as runPeer's does.
 func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, fails bool,
-	letGo <-chan struct{}, steps chan<- string, next ...string,
+	letGo <-chan struct{}, steps chan<- string, held string, next ...string,
 ) <-chan peerOutcome {
 	t.Helper()
 	ctx := groupTestContext(t)
-	passed, held := next[:len(next)-1], next[len(next)-1]
+	at := slices.Index(next, held)
+	passed, after := next[:at], next[at+1:]
 	ended := make(chan peerOutcome, 1)
 	go func() {
 		outcome := peerOutcome{err: peer.Admit(ctx, own)}
@@ -1484,6 +1486,11 @@ func runLatePeer(t *testing.T, peer *group.Member, own group.Admission, fails bo
 				} else {
 					steps <- "the peer arrives at " + held
 					outcome.err = peer.Barrier(ctx, held)
+					for _, barrier := range after {
+						if outcome.err == nil {
+							outcome.err = peer.Barrier(ctx, barrier)
+						}
+					}
 				}
 			case <-ctx.Done():
 				outcome.err = ctx.Err()
@@ -1635,7 +1642,7 @@ func recordCheckpointStaging(t *testing.T, staging string, requests chan<- strin
 // anything else a capture's later steps would read.
 func inspectNothing(t *testing.T) func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 	return func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
-		return &types.CheckpointContainerSnapshot{PID: 1, RootFS: t.TempDir()}, 0, nil
+		return &types.CheckpointContainerSnapshot{PID: 1, RootFS: t.TempDir(), HostCgroupPath: testSourceCgroup}, 0, nil
 	}
 }
 
@@ -1649,7 +1656,7 @@ func cudaSourceRuntime() *changingCaptureRuntime {
 // else a capture's later steps would read.
 func inspectCUDA(t *testing.T) func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 	return func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
-		return &types.CheckpointContainerSnapshot{PID: os.Getpid(), RootFS: t.TempDir(), CUDAHostPIDs: []int{os.Getpid()}, CUDANSPIDs: []int{1}}, 0, nil
+		return &types.CheckpointContainerSnapshot{PID: os.Getpid(), RootFS: t.TempDir(), HostCgroupPath: testSourceCgroup, CUDAHostPIDs: []int{os.Getpid()}, CUDANSPIDs: []int{1}}, 0, nil
 	}
 }
 
