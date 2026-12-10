@@ -165,6 +165,10 @@ This proposal has these limitations:
   ([Failure and Recovery](#failure-and-recovery)).
 - **Node cache disabled:** Disabling the node cache does not remove the
   copies. They stay on the disk until the administrator deletes them.
+- **Node that returns:** A node that comes back after its Node object was
+  deleted can hold copies that no policy selects. Snapshot does not remove
+  them ([Failure and Recovery](#failure-and-recovery)). The administrator
+  deletes them from the disk.
 - **Node that cannot restore the snapshot:** A policy can select a node whose
   hardware does not fit the snapshot. Snapshot fills the copy, and the
   existing compatibility checks refuse the restore. Select nodes by a label
@@ -353,9 +357,9 @@ rules apply:
 - A fill that fails or reaches the timeout counts as an attempt. The cache
   controller then reports the copy as `Pending`, with the count and the
   cause.
-- A fill that is refused for the size limit, cancelled, or interrupted by
-  an agent restart does not count.
-- A fill that a PageBroker restart interrupts counts as an attempt.
+- A fill that an agent restart or a PageBroker restart interrupts counts
+  as an attempt.
+- A fill that is refused for the size limit or cancelled does not count.
 - The node cache object holds the count, so an agent restart keeps it.
 - After the third failure the copy is `Failed` with the reason
   `RetriesExhausted`, and the cache controller makes no further attempt.
@@ -404,9 +408,10 @@ copy that a fill or a removal handles. Nothing scans the disk at other
 times.
 
 - **Agent restart:** The cache controller asks PageBroker to delete what is
-  left in `.fill/`. A fill that was running starts again, and a removal that
-  was running continues. A restore that still reads a copy is not affected,
-  because PageBroker does not delete a copy that it has open.
+  left in `.fill/`. A fill that was running starts again, and counts as an
+  attempt. A removal that was running continues. A restore that still reads
+  a copy is not affected, because PageBroker does not delete a copy that it
+  has open.
 - **PageBroker restart:** A fill that was running starts again, and counts
   as an attempt.
 - **Coordinator restart:** The coordinator reads the policies, snapshots,
@@ -514,7 +519,7 @@ status:
 | `spec.snapshots[].namespace`, `.name` | string, required | The `PodSnapshot` that the copy is listed under. |
 | `spec.snapshots[].contentUID` | string, required | UID of the `PodSnapshotContent`. |
 | `spec.snapshots[].contentName` | string, required | Name of the `PodSnapshotContent`. The cache controller reads it to fill the copy. |
-| `spec.snapshots[].policies` | list of string, 1 entry or more | Names of the policies that select this copy for the node, in name order. |
+| `spec.snapshots[].policies` | list of string, 1 to 4 entries | Names of the policies that select this copy for the node, in name order. When more than 4 policies select it, the first 4. |
 | `spec.snapshots[].source` | object, on at most one entry | Set while the node may fill this copy. |
 | `spec.snapshots[].source.from` | enum, required | Where the copy comes from. The only value is `Store`. |
 | `spec.unlistedSnapshotCount` | integer | Selected snapshots beyond the 500 entries. They are not filled. |
@@ -526,7 +531,7 @@ status:
 | `status.snapshots[].contentUID` | string | UID of the `PodSnapshotContent`. |
 | `status.snapshots[].state` | enum | `Pending`, `Ready`, or `Failed`. |
 | `status.snapshots[].reason` | enum | Only with `Failed`: `SizeLimit`, `RetriesExhausted`, or `Missing`. |
-| `status.snapshots[].message` | string | A description of the last failure. |
+| `status.snapshots[].message` | string, at most 256 characters | A description of the last failure. |
 | `status.snapshots[].attempts` | integer | Failed attempts, 0 to 3. |
 | `status.snapshots[].lastFailureTime` | time | When the last attempt failed. |
 | `status.snapshots[].size` | quantity | The size of the copy, recorded when the fill ends. |
