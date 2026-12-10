@@ -21,6 +21,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
+	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
@@ -536,15 +537,18 @@ func writeRestoreCRIUConf(settings *types.CRIUSettings, scratchDir, criuBundleDi
 	return confPath, nil
 }
 
-// bundledCRIUPath returns the path to the criu binary inside bundleDir.
-// BinaryPath in the checkpoint manifest refers to the agent filesystem and is
-// unusable inside the placeholder namespace; criu must always come from the injected bundle.
+// bundledCRIUPath returns the criu shim inside bundleDir. go-criu starts it as
+// `<path> swrk <fd>`, which leaves no room for loader arguments, so the shim
+// (a symlink to nsrestore) runs the bundled criu under the bundled loader. Both
+// the shim and the criu it starts must be there.
 func bundledCRIUPath(bundleDir string) (string, error) {
-	path := filepath.Join(bundleDir, "criu")
-	if _, err := os.Stat(path); err != nil {
-		return "", fmt.Errorf("criu binary not found in injected bundle at %s: %w", path, err)
+	shim := filepath.Join(bundleDir, nsmount.BundleShimDir, nsmount.BundleCRIU)
+	for _, path := range []string{shim, filepath.Join(bundleDir, nsmount.BundleCRIU)} {
+		if _, err := os.Stat(path); err != nil {
+			return "", fmt.Errorf("criu not found in injected bundle at %s: %w", path, err)
+		}
 	}
-	return path, nil
+	return shim, nil
 }
 
 func overrideLibDir(conf, libDir string) string {

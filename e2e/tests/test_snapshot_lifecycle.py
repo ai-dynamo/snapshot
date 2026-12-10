@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import time
 from typing import Any
 
@@ -1219,6 +1220,75 @@ def test_restore_into_a_pod_with_every_mount_succeeds(
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
         assert "RestoreIncompatible" not in restore_event_reasons(
             config.namespace, run.restore_pod
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+# The file the source leaves in /dev/shm. /dev/shm is the one tmpfs CRIU
+# dumps itself (runtime.BuildMountPolicy externalizes every other mount, memory
+# emptyDirs included), and it restores it by starting tar from PATH.
+SHM_FILE = "/dev/shm/snapshot-e2e-token"
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
+def test_restore_into_an_image_with_an_older_glibc_succeeds(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    # Source and placeholder both run ubuntu:22.04, older than the agent's
+    # glibc. Restore succeeds only if criu, and the tar it starts for
+    # /dev/shm, run under the bundle's loader rather than the placeholder's.
+    run = dataclasses.replace(run, image=snap.OLD_GLIBC_IMAGE)
+    try:
+        source_pod = snap.source_pod(config=config, run=run, gpu=False)
+        command = source_pod["spec"]["containers"][0]["command"]
+        write_shm = f"printf '%s\\n' \"${{{snap.SOURCE_TOKEN_ENV}}}\" > {SHM_FILE}\n"
+        command[-1] = write_shm + command[-1]
+        k8s.create_pod(source_pod)
+        source = snap.wait_for_pod_ready(config.namespace, run.source_pod)
+        snap.wait_for_file(config.namespace, run.source_pod, snap.SOURCE_READY)
+        assert (
+            k8s.exec_command(config.namespace, run.source_pod, f"cat {SHM_FILE}").strip()
+            == run.source_token
+        )
+        snap.create_podsnapshot(
+            config.namespace, run.snapshot_name, run.source_pod, source.metadata.uid
+        )
+        snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        k8s.create_pod(
+            snap.restore_pod(config=config, run=run, gpu=False, source_node=source.spec.node_name)
+        )
+        snap.wait_for_restored_condition(
+            config.namespace, run.restore_pod, "True", "RestoreSucceeded"
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        # Read /dev/shm as the restored workload sees it: CRIU recreates it in
+        # the workload's own mount namespace, not in the container's that
+        # exec enters, where nsrestore unmounted it before the restore.
+        success_marker = "__snapshot_restored_shm_verified__"
+        output = k8s.exec_command(
+            config.namespace,
+            run.restore_pod,
+            f"""
+            set -euo pipefail
+            restored_pid="$(sed -n 's/^pid=//p' {snap.RESTORE_DONE})"
+            test -n "$restored_pid"
+            token="$(cat /proc/$restored_pid/root{SHM_FILE})"
+            test "$token" = {run.source_token}
+            awk '$5 == "/dev/shm" && / - tmpfs / {{ found = 1 }} END {{ exit !found }}' \\
+              /proc/$restored_pid/mountinfo
+            echo {success_marker}
+            """,
+        )
+        assert success_marker in output.splitlines(), (
+            f"/dev/shm check failed for {config.namespace}/{run.restore_pod}:\n{output}"
         )
     except Exception:
         snap.debug_dump(config, run)

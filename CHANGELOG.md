@@ -215,6 +215,13 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- Restore works for workloads whose glibc is older than the node agent's,
+  such as ubuntu:22.04 (glibc 2.35) (#1046). criu, and the `tar` and `ip` it
+  starts, ran under the workload's loader and glibc, which could not load
+  them. They now run under the loader and glibc in the agent's restore
+  bundle. GPU workloads need glibc 2.34 or newer, for
+  `cuda-checkpoint-helper` and the cuinterpose libraries; the agent image
+  build now checks both.
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new
