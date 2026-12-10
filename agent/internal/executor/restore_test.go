@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/testr"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -259,8 +260,8 @@ func TestCleanupRestoreMountsRetainsLibrariesOnlyAfterSuccess(t *testing.T) {
 func TestMain(m *testing.M) {
 	readInitCmdline = func(int) (string, error) { return podcontract.RestoreProxyPath, nil }
 	writeRefreshEnvironmentFunc = func(int, *specs.Process) error { return nil }
-	resolveCgroupRootsFromHostPID = func(int) ([]types.CgroupRoot, error) {
-		return []types.CgroupRoot{{Path: "/kubepods/restore/main"}}, nil
+	resolveCgroupRoots = func(string, int) ([]*criurpc.CgroupRoot, error) {
+		return []*criurpc.CgroupRoot{{Ctrl: proto.String(""), Path: proto.String("/kubepods/restore/main")}}, nil
 	}
 	os.Exit(m.Run())
 }
@@ -356,17 +357,35 @@ func TestInspectRestoreUsesContainerIDWhenProvided(t *testing.T) {
 }
 
 func TestInspectRestoreCgroupRoots(t *testing.T) {
-	strPtr := func(s string) *string { return &s }
+	t.Run("ignore skips destination cgroup lookup", func(t *testing.T) {
+		original := resolveCgroupRoots
+		t.Cleanup(func() { resolveCgroupRoots = original })
+		resolveCgroupRoots = func(string, int) ([]*criurpc.CgroupRoot, error) {
+			t.Fatal("ignore must not look up destination cgroups")
+			return nil, nil
+		}
+		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{
+			CRIU: types.CRIUSettings{ManageCgroupsMode: " IGNORE "},
+		}, types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+		snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
+			ContainerID: "placeholder-id",
+		}, manifest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(snap.CgroupRoots) != 0 {
+			t.Fatalf("ignore returned cgroup roots %v", snap.CgroupRoots)
+		}
+	})
 
 	t.Run("resolves multi-controller cgroup v1 roots", func(t *testing.T) {
-		original := resolveCgroupRootsFromHostPID
-		t.Cleanup(func() { resolveCgroupRootsFromHostPID = original })
-		want := []types.CgroupRoot{
-			{Controller: strPtr("devices"), Path: "/kubepods/restore/target"},
-			{Controller: strPtr("memory"), Path: "/kubepods/restore/target"},
-			{Controller: strPtr("net_cls,net_prio"), Path: "/network-qos-group"},
+		original := resolveCgroupRoots
+		t.Cleanup(func() { resolveCgroupRoots = original })
+		want := []*criurpc.CgroupRoot{
+			{Ctrl: proto.String("devices"), Path: proto.String("/kubepods/restore/target")},
+			{Ctrl: proto.String("net_cls,net_prio"), Path: proto.String("/network-qos-group")},
 		}
-		resolveCgroupRootsFromHostPID = func(pid int) ([]types.CgroupRoot, error) {
+		resolveCgroupRoots = func(_ string, pid int) ([]*criurpc.CgroupRoot, error) {
 			if pid != 123 {
 				t.Fatalf("resolved cgroup for PID %d, want 123", pid)
 			}
@@ -380,20 +399,15 @@ func TestInspectRestoreCgroupRoots(t *testing.T) {
 		if err != nil {
 			t.Fatalf("inspectRestore: %v", err)
 		}
-		if len(snap.CgroupRoots) != len(want) {
-			t.Fatalf("got %d cgroup roots, want %d", len(snap.CgroupRoots), len(want))
-		}
-		for i := range want {
-			if snap.CgroupRoots[i].Controller == nil || *snap.CgroupRoots[i].Controller != *want[i].Controller || snap.CgroupRoots[i].Path != want[i].Path {
-				t.Fatalf("CgroupRoots[%d] = %+v, want %+v", i, snap.CgroupRoots[i], want[i])
-			}
+		if !reflect.DeepEqual(snap.CgroupRoots, want) {
+			t.Fatalf("cgroup roots = %+v, want %+v", snap.CgroupRoots, want)
 		}
 	})
 
 	t.Run("fails fast when destination cgroup lookup fails", func(t *testing.T) {
-		original := resolveCgroupRootsFromHostPID
-		t.Cleanup(func() { resolveCgroupRootsFromHostPID = original })
-		resolveCgroupRootsFromHostPID = func(int) ([]types.CgroupRoot, error) {
+		original := resolveCgroupRoots
+		t.Cleanup(func() { resolveCgroupRoots = original })
+		resolveCgroupRoots = func(string, int) ([]*criurpc.CgroupRoot, error) {
 			return nil, errors.New("cgroup unreadable")
 		}
 		for _, skipCompatCheck := range []bool{false, true} {
@@ -409,35 +423,6 @@ func TestInspectRestoreCgroupRoots(t *testing.T) {
 		}
 	})
 
-	t.Run("fails fast when destination cgroup roots are empty", func(t *testing.T) {
-		original := resolveCgroupRootsFromHostPID
-		t.Cleanup(func() { resolveCgroupRootsFromHostPID = original })
-		resolveCgroupRootsFromHostPID = func(int) ([]types.CgroupRoot, error) {
-			return nil, nil
-		}
-		manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
-			types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
-		snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
-			ContainerID: "placeholder-id",
-		}, manifest)
-		if snap != nil || err == nil || !strings.Contains(err.Error(), "no cgroup roots") {
-			t.Fatalf("inspectRestore = %v, %v; want empty cgroup roots error", snap, err)
-		}
-	})
-
-	t.Run("rejects unsafe manageCgroupsMode early in inspectRestore for both v2 and v1", func(t *testing.T) {
-		for _, mode := range []string{"full", "strict", "ignore"} {
-			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{
-				CRIU: types.CRIUSettings{ManageCgroupsMode: mode},
-			}, types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
-			snap, _, err := inspectRestore(context.Background(), &restoreFakeRuntime{}, testr.New(t), RestoreRequest{
-				ContainerID: "placeholder-id",
-			}, manifest)
-			if snap != nil || err == nil || !strings.Contains(err.Error(), mode) {
-				t.Fatalf("inspectRestore(mode=%q) = %v, %v; want rejection naming %q", mode, snap, err, mode)
-			}
-		}
-	})
 }
 
 func TestInspectRestoreComparesRuntimeImageID(t *testing.T) {

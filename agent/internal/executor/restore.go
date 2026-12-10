@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -53,13 +54,9 @@ var writeRefreshEnvironmentFunc = snapshotruntime.WriteRefreshEnvironment
 // Tests can substitute the host procfs used to inspect GPU state and processes.
 var hostProcPath = snapshotruntime.HostProcPath
 
-// resolveCgroupRootsFromHostPID is overridden in tests because /host/proc exists
+// resolveCgroupRoots is overridden in tests because /host/proc exists
 // only on a real node.
-var resolveCgroupRootsFromHostPID = snapshotruntime.ResolveCgroupRootsFromHostPID
-
-// checkDestinationCgroupHierarchyFunc validates checkpoint cgroup.img against the
-// destination container's cgroup roots (and full directory hierarchy in "none" mode).
-var checkDestinationCgroupHierarchyFunc = criu.CheckDestinationCgroupHierarchy
+var resolveCgroupRoots = snapshotruntime.ResolveCgroupRootsFromProc
 
 // RestoreMounter installs the fixed binary bundle, the cuinterpose libraries and one
 // validated checkpoint artifact inside a placeholder container's mount namespace.
@@ -407,13 +404,6 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		preparationAttempted = !pagebroker.IsDialError(err)
 		return RestoreResult{}, failStep(StepPrepareRestore, err)
 	}
-	hostCheckpointDir := staged
-	if direct {
-		hostCheckpointDir = artifactPath
-	}
-	if err := checkDestinationCgroupHierarchyFunc(hostCheckpointDir, manifest.CRIUDump.CRIU.ManageCgroupsMode, snap.CgroupRoots); err != nil {
-		return RestoreResult{}, failStep(StepPrepareRestore, err)
-	}
 	mountStart := time.Now()
 	sourceMount, containerCheckpointPath, err := mountRestoreSource(ctx, mounts, bundleMount, direct, artifactPath, staged)
 	pageBrokerMountDuration = time.Since(mountStart)
@@ -745,15 +735,16 @@ func inspectRestore(
 		}
 	}
 
-	cgroupRoots, err := resolveCgroupRootsFromHostPID(placeholderPID)
+	mode, err := manifest.CRIUDump.CRIU.CgroupMode()
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to resolve placeholder cgroup roots: %w", err)
+		return nil, 0, fmt.Errorf("CRIU settings in the snapshot manifest: %w", err)
 	}
-	if len(cgroupRoots) == 0 {
-		return nil, 0, fmt.Errorf("placeholder container %d has no cgroup roots", placeholderPID)
-	}
-	if err := criu.ValidateRestoreManageCgroupsMode(manifest.CRIUDump.CRIU.ManageCgroupsMode, cgroupRoots); err != nil {
-		return nil, 0, err
+	var cgroupRoots []*criurpc.CgroupRoot
+	if mode != criurpc.CriuCgMode_IGNORE {
+		cgroupRoots, err = resolveCgroupRoots(hostProcPath, placeholderPID)
+		if err != nil {
+			return nil, 0, fmt.Errorf("failed to resolve placeholder cgroup roots: %w", err)
+		}
 	}
 
 	targetRoot := fmt.Sprintf("%s/%d/root", snapshotruntime.HostProcPath, placeholderPID)

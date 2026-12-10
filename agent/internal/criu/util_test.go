@@ -12,6 +12,8 @@ import (
 
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
@@ -81,46 +83,50 @@ func TestGPUDeviceMountsRejectInvalidPaths(t *testing.T) {
 	}
 }
 
-func TestParseManageCgroupsMode(t *testing.T) {
-	tests := []struct {
-		raw      string
-		wantMode criurpc.CriuCgMode
-		wantErr  bool
-	}{
-		{raw: "ignore", wantMode: criurpc.CriuCgMode_IGNORE},
-		{raw: "none", wantMode: criurpc.CriuCgMode_CG_NONE},
-		{raw: "soft", wantMode: criurpc.CriuCgMode_SOFT},
-		{raw: "full", wantMode: criurpc.CriuCgMode_FULL},
-		{raw: "strict", wantMode: criurpc.CriuCgMode_STRICT},
-		// Case insensitive + whitespace trimming
-		{raw: "IGNORE", wantMode: criurpc.CriuCgMode_IGNORE},
-		{raw: " None ", wantMode: criurpc.CriuCgMode_CG_NONE},
-		{raw: " Soft ", wantMode: criurpc.CriuCgMode_SOFT},
-		{raw: "  FULL  ", wantMode: criurpc.CriuCgMode_FULL},
-		// Empty string defaults to SOFT (matches Helm default)
-		{raw: "", wantMode: criurpc.CriuCgMode_SOFT},
-		// Invalid
-		{raw: "bogus", wantErr: true},
+func TestCheckpointCgroupModeRoundTrip(t *testing.T) {
+	state := &types.CheckpointContainerSnapshot{
+		PID: 1, RootFS: "/", Mounts: []types.MountInfo{{MountPoint: "/"}},
 	}
+	for _, tc := range []struct {
+		mode string
+		want criurpc.CriuCgMode
+	}{
+		{"", criurpc.CriuCgMode_SOFT},
+		{" Soft ", criurpc.CriuCgMode_SOFT},
+		{" NONE ", criurpc.CriuCgMode_CG_NONE},
+		{"ignore", criurpc.CriuCgMode_IGNORE},
+		{"full", criurpc.CriuCgMode_FULL},
+		{"strict", criurpc.CriuCgMode_STRICT},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			settings := types.CRIUSettings{ManageCgroupsMode: tc.mode}
+			dump, err := BuildDumpOptions(state, &settings, dir, logr.Discard())
+			require.NoError(t, err)
+			require.Equal(t, tc.want, dump.GetManageCgroupsMode())
+			require.NoError(t, types.WriteManifest(dir, &types.CheckpointManifest{
+				Artifact: types.ArtifactManifest{ContentUID: "test", ContainerName: "main"},
+				CRIUDump: types.NewCRIUDumpManifest(dump, settings),
+			}))
+			saved, err := types.ReadManifest(dir)
+			require.NoError(t, err)
 
-	for _, tc := range tests {
-		t.Run(tc.raw, func(t *testing.T) {
-			mode, _, err := parseManageCgroupsMode(tc.raw)
-			if tc.wantErr {
-				if err == nil {
-					t.Errorf("expected error for %q, got mode=%v", tc.raw, mode)
+			v1 := &criurpc.CgroupRoot{Ctrl: proto.String("cpu,cpuacct"), Path: proto.String("/pod")}
+			v2 := &criurpc.CgroupRoot{Ctrl: proto.String(""), Path: proto.String("/unified")}
+			for _, roots := range [][]*criurpc.CgroupRoot{{v1}, {v2}, {v1, v2}} {
+				restore, err := BuildRestoreOpts(saved, roots, "", "", logr.Discard())
+				require.NoError(t, err)
+				require.Equal(t, tc.want, restore.GetManageCgroupsMode())
+				if tc.want == criurpc.CriuCgMode_IGNORE {
+					require.Empty(t, restore.CgRoot)
+				} else {
+					require.Equal(t, roots, restore.CgRoot)
 				}
-				return
-			}
-			if err != nil {
-				t.Fatalf("unexpected error for %q: %v", tc.raw, err)
-			}
-			if mode != tc.wantMode {
-				t.Errorf("mode = %v, want %v", mode, tc.wantMode)
 			}
 		})
 	}
 }
+
 func TestReadLogTail(t *testing.T) {
 	t.Run("returns whole small log", func(t *testing.T) {
 		path := t.TempDir() + "/dump.log"
@@ -234,14 +240,6 @@ func TestApplyCommonSettings(t *testing.T) {
 		settings := &types.CRIUSettings{ImageIoMode: "bogus"}
 		if err := applyCommonSettings(opts, settings); err == nil {
 			t.Error("expected error for invalid ImageIoMode")
-		}
-	})
-
-	t.Run("invalid mode returns error", func(t *testing.T) {
-		opts := &criurpc.CriuOpts{}
-		settings := &types.CRIUSettings{ManageCgroupsMode: "invalid"}
-		if err := applyCommonSettings(opts, settings); err == nil {
-			t.Error("expected error for invalid ManageCgroupsMode")
 		}
 	})
 
@@ -426,96 +424,30 @@ func TestBuildRestoreOptsLSMMountContext(t *testing.T) {
 	}
 }
 
+func TestInvalidCgroupMode(t *testing.T) {
+	settings := types.CRIUSettings{ManageCgroupsMode: "invalid"}
+	_, err := BuildDumpOptions(&types.CheckpointContainerSnapshot{}, &settings, t.TempDir(), logr.Discard())
+	require.ErrorContains(t, err, "manageCgroupsMode")
+
+	manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+		CRIU: settings, ExtMnt: map[string]string{"/": "/"},
+	}}
+	_, err = BuildRestoreOpts(manifest, nil, "", "", logr.Discard())
+	require.ErrorContains(t, err, "manageCgroupsMode")
+}
+
 func TestBuildRestoreOptsCgroupRoots(t *testing.T) {
-	strPtr := func(s string) *string { return &s }
-	manifestWithMode := func(mode string) *types.CheckpointManifest {
-		return &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
-			CRIU:   types.CRIUSettings{ManageCgroupsMode: mode},
-			ExtMnt: map[string]string{"root": "/"},
-		}}
+	manifest := &types.CheckpointManifest{CRIUDump: types.CRIUDumpManifest{
+		ExtMnt: map[string]string{"/": "/"},
+	}}
+	for _, invalid := range []*criurpc.CgroupRoot{
+		nil,
+		{Path: proto.String("/pod")},
+		{Ctrl: proto.String("devices"), Path: proto.String("")},
+	} {
+		_, err := BuildRestoreOpts(manifest, []*criurpc.CgroupRoot{invalid}, "", "", logr.Discard())
+		require.Error(t, err)
 	}
-
-	t.Run("pure cgroup v2 sets global root without ctrl", func(t *testing.T) {
-		opts, err := BuildRestoreOpts(manifestWithMode("soft"), []types.CgroupRoot{
-			{Path: "/kubepods/restore/main"},
-		}, "", "", logr.Discard())
-		if err != nil {
-			t.Fatalf("BuildRestoreOpts: %v", err)
-		}
-		if len(opts.CgRoot) != 1 || opts.CgRoot[0].Ctrl != nil || opts.CgRoot[0].GetPath() != "/kubepods/restore/main" {
-			t.Fatalf("CgRoot = %+v, want single global root", opts.CgRoot)
-		}
-	})
-
-	t.Run("cgroup v1 sets per-controller roots preserving co-mounted controllers", func(t *testing.T) {
-		roots := []types.CgroupRoot{
-			{Controller: strPtr("devices"), Path: "/kubepods/restore/target"},
-			{Controller: strPtr("memory"), Path: "/kubepods/restore/target"},
-			{Controller: strPtr("net_cls,net_prio"), Path: "/network-qos-group"},
-			{Controller: strPtr("name=systemd"), Path: "/kubepods/restore/target"},
-		}
-		for _, mode := range []string{"", "soft", "none"} {
-			opts, err := BuildRestoreOpts(manifestWithMode(mode), roots, "", "", logr.Discard())
-			if err != nil {
-				t.Fatalf("BuildRestoreOpts(mode=%q): %v", mode, err)
-			}
-			if len(opts.CgRoot) != len(roots) {
-				t.Fatalf("mode=%q: got %d CgRoot entries, want %d", mode, len(opts.CgRoot), len(roots))
-			}
-			for i, want := range roots {
-				if opts.CgRoot[i].Ctrl == nil || opts.CgRoot[i].GetCtrl() != *want.Controller {
-					t.Fatalf("mode=%q: CgRoot[%d].Ctrl = %v, want %q", mode, i, opts.CgRoot[i].Ctrl, *want.Controller)
-				}
-				if opts.CgRoot[i].GetPath() != want.Path {
-					t.Fatalf("mode=%q: CgRoot[%d].Path = %q, want %q", mode, i, opts.CgRoot[i].GetPath(), want.Path)
-				}
-			}
-		}
-	})
-
-	t.Run("hybrid host sets explicit empty ctrl for unified v2 entry", func(t *testing.T) {
-		opts, err := BuildRestoreOpts(manifestWithMode("soft"), []types.CgroupRoot{
-			{Controller: strPtr("devices"), Path: "/kubepods/restore/target"},
-			{Controller: strPtr(""), Path: "/kubepods/restore/unified"},
-		}, "", "", logr.Discard())
-		if err != nil {
-			t.Fatalf("BuildRestoreOpts: %v", err)
-		}
-		if len(opts.CgRoot) != 2 {
-			t.Fatalf("got %d CgRoot entries, want 2", len(opts.CgRoot))
-		}
-		if opts.CgRoot[1].Ctrl == nil || *opts.CgRoot[1].Ctrl != "" || opts.CgRoot[1].GetPath() != "/kubepods/restore/unified" {
-			t.Fatalf("unified entry = %+v, want non-nil empty Ctrl", opts.CgRoot[1])
-		}
-	})
-
-	t.Run("uniformly rejects unsafe or incompatible manageCgroupsMode for both v2 and v1 remapping", func(t *testing.T) {
-		cases := []struct {
-			name  string
-			roots []types.CgroupRoot
-		}{
-			{name: "v2", roots: []types.CgroupRoot{types.NewGlobalCgroupRoot("/kubepods/restore/main")}},
-			{name: "v1", roots: []types.CgroupRoot{types.NewV1CgroupRoot("devices", "/kubepods/restore/target")}},
-		}
-		for _, tc := range cases {
-			for _, mode := range []string{"soft", "none"} {
-				if _, err := BuildRestoreOpts(manifestWithMode(mode), tc.roots, "", "", logr.Discard()); err != nil {
-					t.Fatalf("BuildRestoreOpts(%s, mode=%q): unexpected error %v", tc.name, mode, err)
-				}
-			}
-			for _, mode := range []string{"full", "strict", "ignore"} {
-				if _, err := BuildRestoreOpts(manifestWithMode(mode), tc.roots, "", "", logr.Discard()); err == nil {
-					t.Fatalf("BuildRestoreOpts(%s, mode=%q): expected error", tc.name, mode)
-				}
-			}
-		}
-	})
-
-	t.Run("rejects empty cgroup root path", func(t *testing.T) {
-		if _, err := BuildRestoreOpts(manifestWithMode("soft"), []types.CgroupRoot{{Controller: strPtr("devices"), Path: ""}}, "", "", logr.Discard()); err == nil {
-			t.Fatal("expected error for empty cgroup root path")
-		}
-	})
 }
 
 // The hook runs before CRIU creates any process or mount; its error aborts

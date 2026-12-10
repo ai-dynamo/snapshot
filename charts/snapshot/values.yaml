@@ -448,8 +448,10 @@ config:
     extUnixSk: true         # External Unix sockets
     linkRemap: true         # Required for deleted-but-open files (e.g. POSIX semaphores in /dev/shm)
     extMasters: true        # External bind mount masters
-    # Saved in the checkpoint manifest. Restore accepts only soft or none;
-    # other CRIU modes can dump, but those checkpoints cannot be restored.
+    # CRIU cgroup mode: soft, none, ignore, full, or strict.
+    # soft keeps existing limits and creates missing groups. none requires
+    # all groups to exist. ignore skips remapping. full and strict restore
+    # saved properties, and strict fails if a group already exists.
     manageCgroupsMode: soft
     imageIoMode: direct     # CRIU image I/O mode (writeback/direct); direct uses O_DIRECT to avoid page-cache double-buffering
 

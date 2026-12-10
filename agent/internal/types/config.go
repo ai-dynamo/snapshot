@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
+
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -71,6 +73,9 @@ func (c *AgentConfig) Validate() error {
 			Field:   "criu",
 			Message: "tcpClose and tcpEstablished cannot both be true",
 		}
+	}
+	if _, err := c.CRIU.CgroupMode(); err != nil {
+		return err
 	}
 	switch strings.ToLower(strings.TrimSpace(c.CRIU.ImageIoMode)) {
 	case "", "writeback", "direct":
@@ -233,6 +238,27 @@ type CRIUSettings struct {
 	LibDir            string `yaml:"libDir"`
 	AllowUprobes      bool   `yaml:"allowUprobes"`
 	SkipInFlight      bool   `yaml:"skipInFlight"`
+}
+
+// CgroupMode resolves the mode used for checkpoint and saved for restore.
+func (s *CRIUSettings) CgroupMode() (criurpc.CriuCgMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s.ManageCgroupsMode)) {
+	case "", "soft":
+		return criurpc.CriuCgMode_SOFT, nil
+	case "none":
+		return criurpc.CriuCgMode_CG_NONE, nil
+	case "ignore":
+		return criurpc.CriuCgMode_IGNORE, nil
+	case "full":
+		return criurpc.CriuCgMode_FULL, nil
+	case "strict":
+		return criurpc.CriuCgMode_STRICT, nil
+	default:
+		return 0, &ConfigError{
+			Field:   "criu.manageCgroupsMode",
+			Message: fmt.Sprintf("unknown mode %q (expected soft, none, ignore, full, or strict)", s.ManageCgroupsMode),
+		}
+	}
 }
 
 // OverlaySettings is the static config for rootfs exclusions.

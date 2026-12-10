@@ -4,8 +4,7 @@
 package types
 
 import (
-	"strings"
-
+	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/ai-dynamo/snapshot/api/compat"
@@ -45,64 +44,12 @@ type CheckpointContainerSnapshot struct {
 	GPUs compat.GPUInfo
 }
 
-// CgroupRoot represents one CRIU cgroup root remapping entry.
-// Use NewGlobalCgroupRoot, NewUnifiedCgroupRoot, and NewV1CgroupRoot rather than
-// inspecting Controller directly.
-type CgroupRoot struct {
-	Controller *string `json:"controller,omitempty"`
-	Path       string  `json:"path"`
-}
-
-// NewGlobalCgroupRoot creates a global CRIU cgroup root (pure cgroup v2).
-func NewGlobalCgroupRoot(path string) CgroupRoot {
-	return CgroupRoot{Path: path}
-}
-
-// NewUnifiedCgroupRoot creates an explicit cgroup v2-only root (hybrid hosts)
-// that does not act as a fallback for unmatched v1 controllers.
-func NewUnifiedCgroupRoot(path string) CgroupRoot {
-	ctrl := ""
-	return CgroupRoot{Controller: &ctrl, Path: path}
-}
-
-// NewV1CgroupRoot creates a controller-specific cgroup v1 root (preserving
-// co-mounted controller groups such as "net_cls,net_prio" or "name=systemd").
-func NewV1CgroupRoot(controller, path string) CgroupRoot {
-	return CgroupRoot{Controller: &controller, Path: path}
-}
-
-// IsGlobal reports whether this entry targets CRIU's global cgroup root.
-func (r CgroupRoot) IsGlobal() bool {
-	return r.Controller == nil
-}
-
-// IsUnified reports whether this entry targets the unified cgroup v2 hierarchy.
-func (r CgroupRoot) IsUnified() bool {
-	return r.Controller == nil || *r.Controller == ""
-}
-
-// Controllers returns the individual v1 controller names for this entry, or nil
-// for global/unified v2 entries.
-func (r CgroupRoot) Controllers() []string {
-	if r.IsUnified() {
-		return nil
-	}
-	parts := strings.Split(*r.Controller, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if trimmed := strings.TrimSpace(p); trimmed != "" {
-			out = append(out, trimmed)
-		}
-	}
-	return out
-}
-
 // RestoreContainerSnapshot holds inspected state for the restore target.
 type RestoreContainerSnapshot struct {
 	TargetGPUUUIDs []string
 	PlaceholderPID int
 	TargetRoot     string
-	CgroupRoots    []CgroupRoot
+	CgroupRoots    []*criurpc.CgroupRoot
 	// LSMProfile is the placeholder container's AppArmor profile or SELinux
 	// label, as CRIU's lsm_profile takes it ("apparmor:<name>" or
 	// "selinux:<label>"), or criu.LSMProfileNone ("none:") when it has none.

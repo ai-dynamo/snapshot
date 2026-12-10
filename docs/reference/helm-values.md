@@ -317,7 +317,7 @@ restarts the agent pod on each node.
 | `extUnixSk`         | `true`                                 | External Unix sockets.                                                                   |
 | `linkRemap`         | `true`                                 | Support deleted-but-open files (e.g. `/dev/shm` semaphores).                             |
 | `extMasters`        | `true`                                 | External bind-mount masters.                                                             |
-| `manageCgroupsMode` | `soft`                                 | Use `soft` or `none` for restorable checkpoints. Dump also accepts `ignore`, `full`, and `strict`; restore refuses those modes. |
+| `manageCgroupsMode` | `soft`                                 | CRIU cgroup mode. See [Cgroup modes](#cgroup-modes) below.                             |
 | `imageIoMode`       | `direct`                               | CRIU image I/O: `writeback` or `direct`.                                                 |
 | `rstSibling`        | `true`                                 | Restore as a sibling process (required for go-criu swrk mode).                           |
 | `mntnsCompatMode`   | `false`                                | Mount-namespace compatibility mode, applied during restore.                              |
@@ -329,29 +329,19 @@ restarts the agent pod on each node.
 | `allowUprobes`      | `true`                                 | Kernel/userspace probe compatibility.                                                    |
 | `skipInFlight`      | `true`                                 | Skip in-flight TCP connections.                                                          |
 
-### Destination Cgroups
+### Cgroup modes
 
-The agent reads each destination container's cgroup membership before restoring.
-On v1, it passes a separate root for each controller hierarchy to CRIU, retaining
-co-mounted controller lists and named hierarchies. On a hybrid host, the unified
-v2 hierarchy has its own mapping. Pure v2 uses a single destination root.
+The agent checks `config.criu.manageCgroupsMode` at startup. An empty value
+defaults to `soft`. Restore uses the mode saved in the snapshot, so changing
+the Helm value affects future checkpoints only.
 
-Both v1 and v2 restores accept only these modes:
+On cgroup v1, v2, and hybrid nodes, the agent maps processes to the destination
+container's cgroups in every mode except `ignore`.
 
-- `soft` keeps the CPU, memory, and device policies of existing destination
-  groups. CRIU may create missing child groups and restore their properties,
-  subject to the destination parent's limits. It can also restore directory
-  permissions.
-- `none` uses only groups that already exist, without restoring their properties
-  or directory permissions. The agent checks that every required child group
-  from `cgroup.img` exists at the destination before starting CRIU.
-
-For either mode, the agent checks that the checkpoint's controller hierarchies
-have destination mappings. After CRIU returns, it verifies restored process and
-thread memberships before restoring CUDA state. A missing mapping or a process
-outside the destination roots fails the restore.
-
-The cgroup mode is saved in the checkpoint manifest. To migrate checkpoints made
-with `full`, `strict`, or `ignore`, set `config.criu.manageCgroupsMode` to `soft`
-(or `none` with all destination groups prepared) and take new checkpoints.
-Changing the current agent configuration does not change an existing manifest.
+| Mode | Restore behavior |
+|------|------------------|
+| `soft` (default) | Keep existing settings. Create missing groups and restore their saved properties. |
+| `none` | Keep existing settings. Fail if a required group is missing. |
+| `ignore` | Skip destination cgroup lookup and remapping. The caller is responsible for process placement. |
+| `full` | Create missing groups and apply saved properties even to existing groups. This can overwrite destination limits. |
+| `strict` | Create groups and restore saved properties. Fail if a required group already exists. |

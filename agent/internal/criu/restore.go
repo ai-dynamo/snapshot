@@ -148,7 +148,7 @@ func ExecuteRestore(
 
 // BuildRestoreOpts assembles CriuOpts for a CRIU restore from the checkpoint manifest.
 // ImagesDirFd and WorkDirFd are left unset — ExecuteRestore opens them at restore time.
-func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoots []types.CgroupRoot, lsmProfile, lsmMountContext string, log logr.Logger) (*criurpc.CriuOpts, error) {
+func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoots []*criurpc.CgroupRoot, lsmProfile, lsmMountContext string, log logr.Logger) (*criurpc.CriuOpts, error) {
 	extMounts, err := buildRestoreExtMounts(m)
 	if err != nil {
 		return nil, err
@@ -162,7 +162,7 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoots []types.CgroupRoo
 		ExtMnt:  extMounts,
 	}
 	if err := applyCommonSettings(criuOpts, &settings); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("CRIU settings in the snapshot manifest: %w", err)
 	}
 
 	// Restore-only options
@@ -183,24 +183,13 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoots []types.CgroupRoo
 	// actually protects the C/R window for tcpEstablished connections.
 	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
 
-	if err := validateRestoreManageCgroupsMode(criuOpts.GetManageCgroupsMode(), cgroupRoots); err != nil {
-		return nil, err
-	}
-	if len(cgroupRoots) > 0 && shouldSetCgroupRoot(criuOpts.GetManageCgroupsMode()) {
-		cgRoots := make([]*criurpc.CgroupRoot, 0, len(cgroupRoots))
+	if criuOpts.GetManageCgroupsMode() != criurpc.CriuCgMode_IGNORE {
 		for _, root := range cgroupRoots {
-			if root.Path == "" {
-				return nil, fmt.Errorf("destination cgroup root path is empty")
+			if root == nil || root.Ctrl == nil || root.GetPath() == "" {
+				return nil, fmt.Errorf("destination cgroup root requires a path and an explicit controller")
 			}
-			cgRoot := &criurpc.CgroupRoot{
-				Path: proto.String(root.Path),
-			}
-			if !root.IsGlobal() {
-				cgRoot.Ctrl = proto.String(*root.Controller)
-			}
-			cgRoots = append(cgRoots, cgRoot)
 		}
-		criuOpts.CgRoot = cgRoots
+		criuOpts.CgRoot = cgroupRoots
 	}
 
 	// The restore target's own security label, for every restored process.

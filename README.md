@@ -97,7 +97,7 @@ Before installing Snapshot, make sure the following are in place:
 
 - Kubernetes 1.32 or newer, with NVIDIA GPU nodes running Linux kernel 5.13 or newer
 - containerd or CRI-O as the container runtime
-- cgroup v1 or v2; restores use the destination container's cgroups (see [CRIU options](docs/reference/helm-values.md#agent-config-config))
+- cgroup v1, v2, or hybrid on restore destination nodes (see [cgroup modes](docs/reference/helm-values.md#cgroup-modes))
 - [NVIDIA GPU Operator](https://github.com/NVIDIA/gpu-operator) 26.3 or newer, with MIG disabled
 - NVIDIA kernel-mode driver 580 or newer
 - A shared snapshot store: an RWX storage class or an S3 bucket — see [Configure Storage](docs/operate/configure-storage.md)

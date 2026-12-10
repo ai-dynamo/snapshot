@@ -30,7 +30,7 @@ type RestoreOptions struct {
 	CheckpointPath         string
 	CUDADeviceMap          string
 	GPUMountAliases        map[string]string
-	CgroupRoots            []types.CgroupRoot
+	CgroupRoots            []*criurpc.CgroupRoot
 	LSMProfile             string
 	LSMMountContext        string
 	TargetPodIP            string
@@ -283,11 +283,6 @@ func executeRestore(
 			"namespace_pids", process.NamespacePIDs,
 			"cmdline", process.Cmdline,
 		)
-	}
-	if len(criuOpts.CgRoot) > 0 {
-		if err := snapshotruntime.VerifyProcessTreeCgroups("/proc", processes, restoredPID, opts.CgroupRoots); err != nil {
-			return nil, 0, nil, failStep(StepRestoreCRIU, fmt.Errorf("verify restored cgroup memberships: %w", err))
-		}
 	}
 
 	// CUDA restore — remap checkpoint-time innermost namespace PIDs onto the
