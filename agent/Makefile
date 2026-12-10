@@ -36,13 +36,15 @@ test: test-go
 test-go:
 	go test ./...
 
-# Runs the tests that need a real API server (envtest kube-apiserver and etcd):
-# the fenced status writes on a pod group's restore Pods. The integration tag
-# keeps them out of make test. The package needs no Linux-only code, so this
-# also runs on a Mac.
+# The status writer's API-server tests also run on macOS. The controller's
+# integration tests compile against the Linux container runtime.
+integration_packages := ./internal/targetstatus/...
+ifeq ($(shell uname -s),Linux)
+integration_packages += ./internal/controller/...
+endif
 test-integration: $(SETUP_ENVTEST)
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" \
-	  go test -tags=integration ./internal/targetstatus/... ./internal/controller/...
+	  go test -tags=integration $(integration_packages)
 
 # Run the PageBroker CPU tests with the PageBroker image's build dependencies.
 test-pagebroker:
