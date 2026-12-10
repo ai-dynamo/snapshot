@@ -133,9 +133,21 @@ commit-level history for each release is on its
   `snapshotctl restore --apply-seccomp-profile=false` leave the manifest's
   seccomp settings unchanged. The default, `true`, is unchanged (#1002). See
   [`snapshotctl` CLI](docs/reference/cli.md#checkpoint).
+- Restore retry: `config.restore.defaultRetryLimit` (default `0`), or the
+  restore Pod's `nvidia.com/restore-retry-limit`, gives each destination
+  container more restore attempts after the first fails. All attempts share
+  `config.restore.timeoutSeconds`. Each failed attempt gets a
+  `RestoreAttemptFailed` event, and `nvidia.com/restore-retry-status` holds the
+  last failure. Only a failure that left the container untouched is retried,
+  in the same container. See
+  [Restore Retry](docs/design/restore-retry/README.md).
 
 ### Changed
 
+- A node agent that stops during a restore attempt, as in a DaemonSet roll, no
+  longer fails the restore. The next agent on the node runs the attempt again.
+  With a retry limit above 0, the attempt keeps its deadline. See
+  [Restore Retry](docs/design/restore-retry/README.md#agent-restarts).
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
