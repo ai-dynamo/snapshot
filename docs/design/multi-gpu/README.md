@@ -19,6 +19,7 @@ SPDX-License-Identifier: Apache-2.0
 - [Design](#design)
   - [Components](#components)
   - [Interposing VMM sharing](#interposing-vmm-sharing)
+    - [FABRIC Handles](#fabric-handles)
     - [Creator and checkpoint holder](#creator-and-checkpoint-holder)
     - [Multicast tracking](#multicast-tracking)
   - [Adapting legacy allocation and IPC APIs](#adapting-legacy-allocation-and-ipc-apis)
@@ -90,8 +91,8 @@ CuInterpose addresses those limits while preserving the application's existing a
 
 ### Non-Goals
 
-- Cross-Pod coordination or live sharing between nodes.
-  Cross-node restore moves the captured group together to a compatible destination.
+- Checkpoint and restore of live memory sharing between Pods through the
+  current agent integration.
 - Replacing native CUDA checkpointing, CRIU, or Snapshot's storage interfaces.
 - Automatically draining GPU work, changing the participant group during capture, or retrying and rolling back a failed lifecycle operation.
 - General support for every CUDA allocation or IPC API.
@@ -121,8 +122,16 @@ CuInterpose is available as an opt-in Beta within this workload contract.
 
 ### Limitations
 
-CuInterpose supports memory sharing through CUDA legacy memory IPC and VMM APIs between processes in one container on a single node.
-Memory sharing across nodes through [Multi-Node NVLink (MNNVL)](https://docs.nvidia.com/multi-node-nvlink-systems/mnnvl-user-guide/overview.html) is not yet supported.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4af419b3593625c12774a7845bdc2ad77fd7ba7ab400e56b8c6683962d27727e -->
+
+CuInterpose supports CUDA legacy memory IPC and VMM sharing between processes
+in one container, including [FABRIC handles](#fabric-handles). The agent
+inspects each Pod on its own, so it rejects FABRIC imports whose exporter is
+in another Pod.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The main operational constraints are:
 
@@ -130,7 +139,7 @@ The main operational constraints are:
 | --- | --- |
 | Incomplete participant group | All required sharing processes must be captured and restored together. |
 | Fork and exec | Children forked before the parent's `cuInit` may initialize CUDA independently. Children forked after initialization must `exec` or exit before using CUDA or being checkpointed. Forking during initialization is unsupported. |
-| Failure during preparation or reconstruction | The attempt is unusable. Terminate the affected workload rather than retrying a lost reply or resuming partial state. |
+| Failure during preparation or reconstruction | See [Failure Behavior](#failure-behavior) for when a failed attempt leaves the source unchanged. |
 | Memory overhead | Preserving shared data requires additional host memory, and adapting allocations can increase GPU memory use. See [Performance and Scalability](#performance-and-scalability). |
 | Artifact mismatch | Restore requires matching CuInterpose libraries. See [Checkpoint files and compatibility](#checkpoint-files-and-compatibility). |
 | Virtual shareable FD | The FD from `cuMemExportToShareableHandle` is a socket that carries an allocation reference. Pass it, duplicate it, and close it as usual, but do not read from it. A read removes the reference, and later imports of that FD fail. See [Interposing VMM sharing](#interposing-vmm-sharing). |
@@ -334,13 +343,56 @@ The [appendix](#handle-and-state-formats) specifies the handle encodings.
 A reply to a unicast export request includes the full backing size and the CUDA location where the creator allocated it.
 The importer queries `cuMemGetAllocationPropertiesFromHandle` and records its own handles and mappings.
 
-Tracked sharing uses only `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, with pinned DEVICE or HOST_NUMA backing for unicast allocations.
-Multicast objects must also enable POSIX export.
-Imports from processes without CuInterpose must be released, together with their mappings, before checkpoint because the shim cannot reconstruct those external sharing relationships.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0ea5e1c688153bc2a69b9fc851b907feefc3451338f99fec38424b4bd2aa16e6 -->
+
+POSIX sharing uses `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR`, with pinned
+DEVICE or HOST_NUMA backing for unicast allocations.
+Release imports from processes without CuInterpose and unmap their mappings
+before checkpoint. The shim cannot reconstruct those relationships.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c18507bcb4b465b9cdca5c572281a3d64520b10ac91738fab15b564727a0469d -->
+
+#### FABRIC Handles
+
+The [shim](../../../agent/cmd/cuinterpose/rust/core/src/memory/fabric.rs)
+records CUDA FABRIC exports and imports. It returns the driver's opaque handle
+on export and passes the handle to the driver on import. Each shareable
+allocation or multicast object requests one export type: FABRIC or POSIX.
+FABRIC unicast allocations use pinned device memory. See
+[Prerequisites](../../get-started/prerequisites.md#fabric-memory-sharing) for the
+driver requirement.
+
+An import's kind can remain unknown during inspection. The
+[coordinator](../../../agent/cmd/cuinterpose/rust/coordinator/src/group.rs)
+matches each import to its creator's export by handle. It rejects missing
+exports and conflicting kinds. During preparation, it supplies the creator's
+kind to the shim before the shim freezes its records. The creator saves the
+FABRIC allocation because the importer does not know its size.
+
+The [relay](../../../agent/cmd/cuinterpose/rust/coordinator/src/relay.rs) can
+validate records from multiple Pods as one topology. It identifies each
+process by Pod rank and namespace PID. FABRIC imports can resolve across
+those ranks, while POSIX sharing stays within one Pod.
+
+Creators return replacement handles after `LOAD_ALLOCATIONS` for unicast
+backing and `RESTORE_MULTICAST_CREATORS` for multicast objects. The coordinator
+passes those replacements to importers and uses them to compare the restored
+records with the snapshot. A participating shim can translate a handle that
+the application kept from before the checkpoint if it learned the replacement
+during restore.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 #### Creator and checkpoint holder
 
-Several processes may retain the same allocation, but saving its contents in every process would duplicate the checkpoint data.
+For POSIX sharing, the coordinator saves one copy of each allocation, even if
+several processes retain it.
 The coordinator therefore selects one *holder*, a process with a handle or mapping, to save and recreate the backing.
 The *creator* is the process that originally allocated it.
 Existing imports can remain valid after the creator releases its own handles and mappings, so another holder may need to preserve the allocation.
@@ -526,7 +578,8 @@ It therefore saves the full backing of each assigned allocation so the checkpoin
 Each shared allocation is saved once.
 
 For `cuMemCreate`, [`CUmemAllocationProp.requestedHandleTypes`](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/structCUmemAllocationProp__v1.html) controls exportability.
-Setting it to `0` creates a nonexportable allocation, while `CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR` enables POSIX file descriptor export.
+Setting it to `0` creates a nonexportable allocation. For shareable
+allocations, select [POSIX](#interposing-vmm-sharing) or [FABRIC](#fabric-handles).
 
 The shim marks an allocation as shared after a successful tracked export, import, or binding into a tracked multicast object.
 It keeps that classification after export descriptors are closed or `cuMulticastUnbind` removes bindings.
@@ -621,6 +674,9 @@ sequenceDiagram
     C-->>A: Group passes preflight
     Note over A,S: Application finishes outstanding work and prevents new work
     A->>C: Prepare participant group
+    C->>S: INSPECT
+    S-->>C: Current resource records
+    C->>C: Validate topology before freezing
     C->>S: BEGIN_CHECKPOINT, one process at a time
     S-->>C: Frozen resource records
     C->>C: Validate group and select holders
@@ -646,7 +702,9 @@ Processes with a mapped core library take part in coordinator operations, and ea
 A missing or unresponsive socket is an error, not a reason to omit that process.
 
 The read-only `INSPECT` operation lets the coordinator validate creators, holders, mapping ranges, and multicast membership without changing process state.
-Because resources can still change after inspection, the coordinator validates the records again after each participant has entered checkpoint mode.
+Preparation repeats inspection and validates the topology before the first
+`BEGIN_CHECKPOINT` exchange. The coordinator validates the records again after
+all participants enter checkpoint mode.
 
 `BEGIN_CHECKPOINT` requires an active process with no outstanding driver calls that temporarily released the state lock.
 It prevents changes to tracked resources before returning the process's records.
@@ -715,7 +773,7 @@ Multicast reconstruction requires four separate group barriers:
 
 | Operation | Dependency satisfied before advancing |
 | --- | --- |
-| `RESTORE_MULTICAST_CREATORS` | Each creator makes an export FD for its recreated multicast object available to peers. |
+| `RESTORE_MULTICAST_CREATORS` | Each creator makes an export FD or replacement FABRIC handle for its recreated multicast object available to peers. |
 | `RESTORE_MULTICAST_IMPORTERS` | Every importer obtains a local object handle. |
 | `RESTORE_MULTICAST_DEVICES` | Every participating device is attached to the object before any process binds member memory. |
 | `RESTORE_MULTICAST_BINDINGS` | Bindings, original mappings, and access permissions are restored. |
@@ -840,7 +898,17 @@ Otherwise, the helper's native multi-GPU jobfile requirement still applies.
 - `SNAPSHOT_CONTROL_TIMEOUT_SECONDS` sets the internal control timeout, defaulting to 10 seconds.
 - `SNAPSHOT_CARRIER_TIMEOUT_SECONDS` sets the internal carrier save/load timeout, defaulting to 3600 seconds.
 
-Each process reads these environment settings from its own environment.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:638c6f3218cc10dbdcf36179f0e3d3e80a5b3504eee5988a2b802e3c34558035 -->
+
+Each process reads these settings from its own environment.
+
+For the coordinator, set `CUINTERPOSE_COORDINATOR_DEBUG=1` to include the
+full request in exchange errors. By default, an error shows the step,
+participant PID, socket, and cause.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Failure behavior
 
@@ -848,9 +916,31 @@ A failed checkpoint or restore operation can leave processes with only some of t
 If a reply is lost, the coordinator cannot determine which driver mutations completed, and its records are insufficient to resume or roll back the operation safely.
 It therefore abandons the attempt rather than retrying.
 
-Read-only inspection is different because it leaves the source workload unchanged.
-Once preparation begins, the agent terminates the source workload if preparation fails or a reply is lost.
-Callers that run the coordinator directly must enforce the same rule.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7b567636bbe45f53fb40666ce72717dedf389b52a6c316fbdc6c19c77a6efcb1 -->
+
+The [coordinator's exit status](../../../agent/cmd/cuinterpose/rust/coordinator/src/main.rs)
+distinguishes these outcomes:
+
+| Status | Meaning |
+| --- | --- |
+| `0` | Success. |
+| `1` | Operation failed. For `--prepare`, the coordinator started at least one `BeginCheckpoint` exchange, even if the request did not arrive. |
+| `2` | Usage error. |
+| `3` | `--prepare` failed before starting any `BeginCheckpoint` exchange in this Pod. Its processes are unchanged. |
+
+Read-only inspection leaves the source unchanged. For standalone preparation,
+the [agent](../../../agent/internal/cuda/cuinterpose.go) treats only status
+`3` as confirmation that the source is unchanged. If the coordinator ends
+with a signal, the processes can be in a partial state. The agent terminates
+the standalone source if it cannot confirm that preparation left it unchanged.
+A relay's exit status describes only the processes in its own Pod.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+If you run the coordinator directly, apply the same termination rule after a
+failed standalone preparation.
 
 An application operation can return an ordinary driver error when it has not irreversibly changed tracked state.
 For example, if malloc or IPC setup fails before returning a pointer to the application, the shim cleans up the resources before returning an error.
@@ -863,7 +953,8 @@ Restore needs to know which processes shared each allocation and verify that rec
 CuInterpose records that information in two checkpoint files:
 
 - `cuinterpose.state` is versioned MessagePack metadata mapping namespace PIDs to captured allocation, mapping, and multicast records.
-  It contains no allocation contents, persistent driver handles, or socket paths.
+  It holds the captured FABRIC handles for matching imports to replacements.
+  It contains no allocation contents or socket paths.
 - `manifest.yaml` records the PIDs that participate in coordinator operations and both library hashes alongside Snapshot's full list of native CUDA participants.
 
 ```yaml
@@ -892,7 +983,10 @@ CRIU restores the shim's in-memory state, so both libraries must be available at
 Upgrading either library requires a new checkpoint, and the libraries are not currently archived with it.
 
 The launcher and coordinator are not part of the checkpointed workload and need not match those hashes.
-The coordinator must support the checkpoint's state format and the restored shim's protocol.
+The coordinator must support the checkpoint's state format and use the same
+control protocol version as the shim. See
+[Upgrade Snapshot and the CRDs](../../operate/upgrade.md#multi-gpu-workloads)
+for how this affects running source Pods.
 
 ### Performance and Scalability
 
@@ -1027,7 +1121,7 @@ The process runtime starts only after an intercepted `cuInit` succeeds.
 | `cuMemCreate`, `cuMemRelease`, `cuMemRetainAllocationHandle` | Tracks supported VMM allocations and translates application-visible virtual allocation handles to the CUDA driver handle. Refuses to retain converted malloc and IPC imports, as CUDA does for `cudaMalloc` memory. |
 | `cuMemMap`, `cuMemUnmap`, `cuMemSetAccess` | Records address ranges, allocation offsets, and access permissions. Access from another GPU selects the host carrier. |
 | `cuMemGetAllocationPropertiesFromHandle` | Resolves virtual handles and preserves application-visible allocation properties. |
-| `cuMemExportToShareableHandle`, `cuMemImportFromShareableHandle` | Replaces raw export FDs with virtual shareable handles and imports the creator's real allocation through a peer request. |
+| `cuMemExportToShareableHandle`, `cuMemImportFromShareableHandle` | Uses virtual shareable FDs and peer requests for POSIX sharing. Records FABRIC exports and imports, and uses real FABRIC handles with the driver. |
 | `cuMemAlloc_v2`, `cuMemFree_v2`, `cuMemGetAddressRange_v2` | Implements synchronous device malloc with VMM backing, frees it, and reports the application's requested range. |
 | `cuPointerGetAttribute` | Reports `CU_POINTER_ATTRIBUTE_IS_LEGACY_CUDA_IPC_CAPABLE` for converted malloc and IPC imports as CUDA does for `cudaMalloc` memory. Other attributes go to CUDA. |
 | `cuCtxEnablePeerAccess`, `cuCtxDisablePeerAccess` | After peer access is enabled successfully, grants the current GPU access to existing and future converted malloc/IPC mappings owned by the peer context. Disabling peer access stops grants for future mappings but preserves permissions already granted to existing mappings. |
@@ -1040,12 +1134,13 @@ Property-only queries such as `cuMemGetAllocationGranularity` and `cuMulticastGe
 ### Handle and state formats
 
 Peers need a stable allocation reference to find the same backing, and the coordinator needs records it can compare across capture and restore.
-The protocol and state file encode this metadata in a versioned MessagePack envelope, limited to 32 MiB.
+The [protocol and state file](../../../agent/cmd/cuinterpose/rust/protocol/src/lib.rs)
+encode this metadata in a version 2 MessagePack envelope, limited to 32 MiB.
 The packet queued on a virtual shareable FD contains a fixed 24-byte value:
 
 | Bytes | Value |
 | --- | --- |
-| 4 | `CUI\x01` |
+| 4 | `CUI\x02` |
 | 4 | Creator namespace PID, little-endian |
 | 16 | Allocation ID |
 
@@ -1059,7 +1154,7 @@ The virtual memory-IPC handle occupies a 64-byte `CUipcMemHandle`:
 
 | Field | Bytes |
 | --- | --- |
-| ASCII `CUIPC001` | 8 |
+| ASCII `CUIPC002` | 8 |
 | Creator namespace PID | 4 |
 | Allocation ID | 16 |
 | Reserved zeros | 20 |
@@ -1072,7 +1167,7 @@ The handle records the requested size separately from the rounded backing extent
 #### Decoded state example
 
 ```yaml
-version: 1
+version: 2
 body:
   41:
     - allocation:

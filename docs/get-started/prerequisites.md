@@ -35,6 +35,7 @@ only the baseline.
 | --- | --- | --- |
 | GPU CustomStorage | CUDA driver API 13.4 or newer (user-mode driver `libcuda.so` 615 or newer) | [GPU CustomStorage](#gpu-customstorage) |
 | Multi-GPU workloads | Same as GPU CustomStorage | [Multi-GPU Workloads](#multi-gpu-workloads) |
+| FABRIC memory sharing | CUDA user-mode driver (`libcuda.so`) 620.58 or newer | [FABRIC Memory Sharing](#fabric-memory-sharing) |
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 | Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
 
@@ -81,6 +82,20 @@ too long and uses too much memory to be practical. To select a newer user-mode
 driver, see
 [Check the CUDA User-Mode Driver](../operate/cuda-driver.md). See also
 [Multi-GPU Workloads](../reference/workload-contract.md#multi-gpu-workloads).
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:5f5d0249f62bde4833e7fac3f4a2fe9096366acb5b12e8090ca3e12509a4e580 -->
+
+### FABRIC Memory Sharing
+
+The CUDA user-mode driver must recreate the fabric event after CUDA restores a
+process. With an older driver, a FABRIC import during restore can fail with
+`CUDA_ERROR_INVALID_VALUE`. See
+[Check the CUDA User-Mode Driver](../operate/cuda-driver.md) to check which
+`libcuda.so` the workload loads.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Restore Proxy
 

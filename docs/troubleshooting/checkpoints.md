@@ -241,6 +241,10 @@ answer before the checkpoint becomes destructive.
 - A CUDA process started without the shim
 - The delivery mount is writable
 - The coordinator is not running
+- The source Pod still runs an older shim with an incompatible protocol version.
+  See [Upgrade Snapshot and the CRDs](../operate/upgrade.md#multi-gpu-workloads).
+- An imported FABRIC handle has no matching export among the checkpoint
+  participants. Check that the exporting process participates in the checkpoint.
 
 ### admitting the pod group
 
@@ -301,9 +305,12 @@ The agent builds CRIU's dump options from the inspected container and writes
 
 The agent checkpoints GPU memory for each CUDA process, through the driver's
 checkpoint tool or through PageBroker for CustomStorage, after preparing
-cuinterpose when the shim is in use. A failure here, or in the CRIU dump that
-follows, leaves the source process unsafe to resume, so the agent terminates
-it.
+cuinterpose when the shim is in use. For a standalone Pod, if preparation fails
+before the coordinator starts a `BeginCheckpoint` exchange, the agent leaves the
+source running. See [Multi-GPU](../design/multi-gpu/README.md#failure-behavior).
+Once the first exchange starts, the agent terminates the standalone source on
+a preparation failure. A failure in the GPU checkpoint or CRIU dump also leaves
+the source unsafe to resume.
 
 **Likely causes:**
 
