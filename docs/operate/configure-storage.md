@@ -713,6 +713,41 @@ and it has no way to know the size of a snapshot before CRIU writes it. The head
 of the agent. Leaving `sizeLimit` missing, null, or empty falls back to the
 chart's `56Gi` default, not the node's allocatable memory.
 
+### Restore Without Preallocation
+
+By default, an S3 restore reserves each staging file before it downloads. A
+restore that does not fit is rejected at admission with `INSUFFICIENT_STORAGE`
+with either setting. If the volume fills after admission, the restore fails
+when it next reserves a file, and PageBroker returns `STORAGE_ERROR` with
+`checkpoint storage operation failed`; the response does not name `ENOSPC`.
+With `pageBroker.transferEngine.modelStreamer.restorePreallocate: false`,
+PageBroker skips the reservation and the download allocates pages as it writes
+them.
+
+> [!WARNING]
+> With `restorePreallocate: false`, a staging volume that fills after admission
+> crashes PageBroker with `SIGBUS`. Every checkpoint and restore in flight on
+> the node fails with it, including other tenants'. The agent only reports that
+> the PageBroker connection closed (`read PageBroker response: EOF`). To tell it
+> from other causes, check the `pagebroker` container in the agent Pod: it
+> restarts, and its last state is `terminated` with reason `Error` and
+> exit code 135 (128 + `SIGBUS`). Its previous logs
+> (`kubectl logs <agent-pod> -n <snapshot-ns> -c pagebroker --previous`) end
+> without a message about the failure.
+
+Before you set it to `false`, check that:
+
+- The staging volume has room for every restore and checkpoint that can run on
+  the node at the same time. PageBroker admits a restore by checking its files'
+  total logical size against `stagingBytes` and the volume's free space, but the
+  filesystem allocates each file in whole pages. A checkpoint reserves one byte
+  until Commit, when the agent has PageBroker upload it to the snapshot store,
+  so its files are not counted while they are written.
+  [Restore batching](../../agent/pagebroker/MODEL_STREAMER.md#restore-batching)
+  lists what to add up.
+- The node has that much RAM available. The staging volume is memory, and its
+  `sizeLimit` caps the volume without reserving the RAM.
+
 ### Upgrade from a Chart Without PageBroker
 
 When upgrading from a chart that shipped without PageBroker, do not use
