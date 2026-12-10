@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +21,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/cache"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -413,4 +416,108 @@ func TestStandaloneCaptureWithPodGroupsEnabled(t *testing.T) {
 	h.capture(content.Name)
 	require.True(t, fc.wasCalled())
 	assert.True(t, isContentTerminal(h.liveContent(content.Name)))
+}
+
+// TestRetiredSourceCleanupClaim drives deletion cleanup without a saved outcome.
+func TestRetiredSourceCleanupClaim(t *testing.T) {
+	for _, scenario := range []string{"deleted", "evicted then deleted", "different holder", "settled"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Log("Start a deleting work order and drive the original container's stop")
+				g := newCaptureGroup()
+				content, pod := g.contents[0], g.pods[0]
+				content.Finalizers = []string{snapshotv1alpha1.SnapshotSourceCleanupFinalizer}
+				content.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+				meta.SetStatusCondition(&content.Status.Conditions, metav1.Condition{
+					Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+				})
+				successor := makeWorkOrder("successor", "node-a", "successor")
+				successor.Spec.Source.PodRef = content.Spec.Source.PodRef
+				successor.CreationTimestamp = metav1.NewTime(content.CreationTimestamp.Add(time.Second))
+				h := newCaptureHarness(t, g)
+				h.apply(successor)
+				h.captureEnqueues = &queueAdds[string]{}
+				if scenario != "settled" {
+					h.stops.failFirst = wantContainerOperationAttempts
+				}
+				fc := &fakeCheckpointer{}
+				h.setup().checkpoint = fc.fn
+				var reads atomic.Int32
+				h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						if _, ok := obj.(*snapshotv1alpha1.PodSnapshotContent); ok && key.Name == content.Name {
+							reads.Add(1)
+						}
+						return c.Get(ctx, key, obj, opts...)
+					},
+				}))
+				require.NoError(t, h.snapshots.Delete(t.Context(), content))
+				h.step()
+				h.capture(content.Name)
+
+				t.Log("Observe departure of the original work order")
+				key := captureContainerKey(pod.UID, "main")
+				holder, held := h.controller.capturingContainers.Load(key)
+				require.Equal(t, scenario != "settled", held)
+				_, saved := h.controller.memberCapture.captureOutcome(content.Name)
+				require.False(t, saved, "deletion cleanup has no saved outcome")
+				if scenario == "different holder" {
+					holder = endingSourceClaim("another-uid")
+					h.controller.capturingContainers.Store(key, holder)
+				}
+				if scenario == "evicted then deleted" {
+					// A filtered watch delivers a delete for the previous matching object.
+					// The harness drops nonmatching updates, so deliver that event explicitly.
+					cached, exists, err := h.controller.contentIndexer.GetByKey(content.Name)
+					require.NoError(t, err)
+					require.True(t, exists)
+					live := h.liveContent(content.Name)
+					delete(live.Labels, snapshotv1alpha1.SnapshotNodeLabel)
+					require.NoError(t, h.snapshots.Update(t.Context(), live))
+					require.NoError(t, h.controller.contentIndexer.Delete(cached))
+					h.controller.forgetContent(cache.DeletedFinalStateUnknown{Key: content.Name, Obj: cached})
+					reads.Store(0)
+					h.capture(content.Name)
+					assert.Equal(t, int32(1), reads.Load())
+					assert.Positive(t, h.captureRetryCount(content.Name))
+					actual, held := h.controller.capturingContainers.Load(key)
+					require.True(t, held)
+					assert.Equal(t, holder, actual)
+				}
+				if scenario != "settled" {
+					// The administrator verified the recorded container exited.
+					live := h.liveContent(content.Name)
+					live.Finalizers = nil
+					require.NoError(t, h.snapshots.Update(t.Context(), live))
+				}
+				synctest.Wait()
+				_, exists, err := h.controller.contentIndexer.GetByKey(content.Name)
+				require.NoError(t, err)
+				require.False(t, exists)
+
+				t.Log("Retire the matching claim on the old key and wake the replacement")
+				replaced := h.live(pod)
+				replaced.Status.ContainerStatuses[0].ContainerID = "containerd://replacement"
+				h.apply(replaced)
+				synctest.Wait()
+				adds := h.captureEnqueues.count(successor.Name)
+				reads.Store(0)
+				h.capture(content.Name)
+				assert.Zero(t, h.captureRetryCount(content.Name))
+				if scenario == "different holder" || scenario == "settled" {
+					assert.Zero(t, reads.Load())
+					actual, held := h.controller.capturingContainers.Load(key)
+					assert.Equal(t, scenario == "different holder", held)
+					assert.Equal(t, holder, actual)
+					return
+				}
+				assert.Equal(t, int32(1), reads.Load())
+				_, held = h.controller.capturingContainers.Load(key)
+				assert.False(t, held)
+				assert.Greater(t, h.captureEnqueues.count(successor.Name), adds)
+				h.capture(successor.Name)
+				assert.True(t, fc.wasCalled())
+			})
+		})
+	}
 }
