@@ -1698,67 +1698,120 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 }
 
 func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *testing.T) {
-	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-	snapshot, content := readySnapshotObjects()
-	w := makeTestController(t, pod, snapshot, content)
-	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
-	path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
-	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(path, 0o700))
+	for _, fault := range []string{"status error", "conflicts", "timeout", "timeout after commit"} {
+		t.Run(fault, func(t *testing.T) {
+			t.Log("Prepare one restore and fail its terminal status write")
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			snapshot, content := readySnapshotObjects()
+			w := makeTestController(t, pod, snapshot, content)
+			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+			path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+			require.NoError(t, err)
+			require.NoError(t, os.MkdirAll(path, 0o700))
 
-	restoreCalls := 0
-	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
-		restoreCalls++
-		return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+			failed := fault != "status error"
+			restoreCalls := 0
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				restoreCalls++
+				if failed {
+					return executor.RestoreResult{}, errors.New("the original restore failure")
+				}
+				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+			}
+			sentinelWritten := false
+			w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
+				assert.Equal(t, 4242, pid)
+				if failed {
+					assert.Equal(t, podcontract.RestoreFailedFile, name)
+				} else {
+					assert.Equal(t, podcontract.RestoreCompleteFile, name)
+					sentinelWritten = true
+				}
+				return nil
+			}
+			w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
+				assert.Equal(t, 4242, pid)
+				assert.Equal(t, podcontract.RestoreCompleteFile, name)
+				return sentinelWritten, nil
+			}
+			statusPatches := 0
+			retrying := false
+			clientset := w.clientset.(*fake.Clientset)
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				patch := action.(clientgotesting.PatchAction)
+				if patch.GetSubresource() != "status" {
+					return false, nil, nil
+				}
+				statusPatches++
+				if statusPatches == 1 || retrying {
+					return false, nil, nil
+				}
+				switch fault {
+				case "conflicts":
+					return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("Pod changed"))
+				case "timeout after commit":
+					current, err := clientset.Tracker().Get(patch.GetResource(), pod.Namespace, pod.Name)
+					if err != nil {
+						return true, nil, err
+					}
+					live := current.(*corev1.Pod).DeepCopy()
+					if err := json.Unmarshal(patch.GetPatch(), live); err != nil {
+						return true, nil, err
+					}
+					if err := clientset.Tracker().Update(patch.GetResource(), live, pod.Namespace); err != nil {
+						return true, nil, err
+					}
+					fallthrough
+				case "timeout":
+					return true, nil, apierrors.NewTimeoutError("terminal status timed out", 0)
+				default:
+					return true, nil, errors.New("terminal status failed")
+				}
+			})
+
+			processQueuedRestorePod(t, w, pod)
+			assert.Equal(t, 1, restoreCalls)
+			assert.False(t, w.restoreHandled(pod))
+			assert.Equal(t, fault != "conflicts", sawEventReason(clientset, restoreStatusUpdateFailedReason))
+
+			live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.True(t, hasFinalizer(live, restorePodFinalizer))
+			condition := restoredPodCondition(live)
+			require.NotNil(t, condition)
+			// Keep the informer behind the API when the timeout hid a successful write.
+			if fault == "timeout after commit" {
+				assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+				condition.Reason = podcontract.RestoreReasonInProgress
+			} else {
+				assert.Equal(t, podcontract.RestoreReasonInProgress, condition.Reason)
+			}
+
+			t.Log("Retry publication without restoring the destination again")
+			retrying = true
+			previousPatches := statusPatches
+			processQueuedRestorePod(t, w, live)
+			assert.Equal(t, 1, restoreCalls, "a status retry must not replay CRIU")
+			if fault == "timeout after commit" {
+				assert.Equal(t, previousPatches, statusPatches)
+			}
+			assert.True(t, w.restoreHandled(live))
+
+			live, err = w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.False(t, hasFinalizer(live, restorePodFinalizer))
+			condition = restoredPodCondition(live)
+			require.NotNil(t, condition)
+			if failed {
+				assert.Equal(t, corev1.ConditionFalse, condition.Status)
+				assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+				assert.Contains(t, condition.Message, "the original restore failure")
+			} else {
+				assert.Equal(t, corev1.ConditionTrue, condition.Status)
+				assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+			}
+		})
 	}
-	sentinelWritten := false
-	w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
-		assert.Equal(t, 4242, pid)
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		sentinelWritten = true
-		return nil
-	}
-	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
-		assert.Equal(t, 4242, pid)
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		return sentinelWritten, nil
-	}
-	statusPatches := 0
-	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
-		patch := action.(clientgotesting.PatchAction)
-		if patch.GetSubresource() != "status" {
-			return false, nil, nil
-		}
-		statusPatches++
-		if statusPatches == 2 {
-			return true, nil, errors.New("terminal status failed")
-		}
-		return false, nil, nil
-	})
-
-	processQueuedRestorePod(t, w, pod)
-	assert.Equal(t, 1, restoreCalls)
-	assert.False(t, w.restoreHandled(pod))
-	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreStatusUpdateFailedReason))
-
-	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.True(t, hasFinalizer(live, restorePodFinalizer))
-	condition := restoredPodCondition(live)
-	require.NotNil(t, condition)
-	assert.Equal(t, podcontract.RestoreReasonInProgress, condition.Reason)
-
-	processQueuedRestorePod(t, w, live)
-	assert.Equal(t, 1, restoreCalls, "completion sentinel must prevent CRIU replay")
-	assert.True(t, w.restoreHandled(live))
-
-	live, err = w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
-	require.NoError(t, err)
-	assert.False(t, hasFinalizer(live, restorePodFinalizer))
-	condition = restoredPodCondition(live)
-	require.NotNil(t, condition)
-	assert.Equal(t, corev1.ConditionTrue, condition.Status)
-	assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
 }
 
 func TestRestoreFinalizerRemovalRetriesWithoutReplayingRestore(t *testing.T) {
@@ -2312,11 +2365,15 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 		name   string
 		status corev1.ConditionStatus
 		change string
+		before string
 	}{
 		{name: "standalone succeeds", status: corev1.ConditionTrue},
 		{name: "standalone fails", status: corev1.ConditionFalse},
 		{name: "another finalizer added", change: "add"},
 		{name: "same-name replacement", change: "replace"},
+		{name: "replaced before status", before: "replace"},
+		{name: "group route before status", before: "group"},
+		{name: "kubelet updated status", before: "kubelet"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Start with a protected restore Pod and an API that enforces preconditions")
@@ -2328,7 +2385,20 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 				ObjectIdentity: snapshotv1alpha1.ObjectIdentity{Name: "captured-pair", UID: "group-content-uid"},
 				MemberID:       "leader",
 			}
-			w := makeTestController(t, pod, snapshot)
+			// Seed the change before the stale worker makes its terminal apply.
+			current := pod.DeepCopy()
+			if tc.before != "" {
+				current.ResourceVersion = "11"
+			}
+			switch tc.before {
+			case "replace":
+				current.UID = "replacement-pod"
+			case "group":
+				current.Annotations[podcontract.RestoreFromGroupAnnotation] = "captured-pair"
+			case "kubelet":
+				current.Status.Phase = corev1.PodRunning
+			}
+			w := makeTestController(t, current, snapshot)
 			clientset := w.clientset.(*fake.Clientset)
 			var versions []string
 			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
@@ -2343,6 +2413,9 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 				}
 				live := object.(*corev1.Pod).DeepCopy()
 				if patch.GetSubresource() == "status" {
+					if submitted.UID != "" && (submitted.UID != live.UID || submitted.ResourceVersion != live.ResourceVersion) {
+						return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("stale Pod"))
+					}
 					live.Status.Conditions = submitted.Status.Conditions
 					live.ResourceVersion = "11"
 					written := live.DeepCopy()
@@ -2367,9 +2440,21 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 			t.Log("Finish using the written status or retry the refusal after another write")
 			if tc.change == "" {
 				clientset.ClearActions()
-				require.NoError(t, w.finishRestore(t.Context(), pod, tc.status, "TestFinished", "finished"))
+				status := tc.status
+				if tc.before != "" {
+					status = corev1.ConditionTrue
+				}
+				require.NoError(t, w.finishRestore(t.Context(), pod, status, "TestFinished", "finished"))
+				reads := 0
 				for _, action := range clientset.Actions() {
-					assert.NotEqual(t, "get", action.GetVerb())
+					if action.GetVerb() == "get" {
+						reads++
+					}
+				}
+				if tc.before == "" {
+					assert.Zero(t, reads)
+				} else {
+					assert.Equal(t, 1, reads)
 				}
 			} else {
 				assert.True(t, w.reconcileRestorePod(t.Context(), pod))
@@ -2377,6 +2462,14 @@ func TestRestoreFinalizerRemovalUsesTheObservedPod(t *testing.T) {
 			pods := clientset.CoreV1().Pods(pod.Namespace)
 			live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
+			if tc.before == "replace" || tc.before == "group" {
+				assert.Nil(t, restoredPodCondition(live))
+				assert.False(t, w.restoreHandled(live))
+				assert.Empty(t, eventsForReason(clientset, "TestFinished"))
+				assert.True(t, hasFinalizer(live, restorePodFinalizer))
+				assert.Empty(t, versions)
+				return
+			}
 			if tc.change == "add" {
 				assert.True(t, hasFinalizer(live, restorePodFinalizer))
 				processQueuedRestorePod(t, w, live)

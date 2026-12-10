@@ -116,6 +116,9 @@ type NodeController struct {
 
 	handledRestores sync.Map
 
+	// restoreCompletions holds a restoreCompletion per UID until its status lands.
+	restoreCompletions sync.Map
+
 	// restoresWithoutStore holds a restoreStoreWait per UID of a pod whose
 	// restore is in progress and cannot use its store.
 	restoresWithoutStore sync.Map
@@ -560,6 +563,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 		return
 	}
 	w.handledRestores.Delete(string(pod.UID))
+	w.restoreCompletions.Delete(pod.UID)
 	if w.groupRestore != nil {
 		w.groupRestore.forgetGroupTarget(pod.UID)
 	}
@@ -669,6 +673,16 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	pod = pod.DeepCopy()
 	panicked = pod
 	group = w.groupTargetRelevant(pod)
+
+	// A terminal verdict awaiting publication takes precedence over another restore.
+	if held, found := w.restoreCompletions.Load(pod.UID); found {
+		completion := held.(restoreCompletion)
+		if completion.request.matches(pod) && pod.DeletionTimestamp == nil {
+			requeue = w.retryRestoreCompletion(ctx, pod, completion) != nil
+			return
+		}
+		w.restoreCompletions.Delete(pod.UID)
+	}
 	if group {
 		if ctx.Err() != nil {
 			return
@@ -972,9 +986,18 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	// considering a CRIU replay.
 	recovering := restoreInProgress(pod)
 	message := fmt.Sprintf("Restoring %d destination container(s) from PodSnapshot %s", len(plan.mappings), plan.artifact.SnapshotName)
-	if _, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message); err != nil {
+	written, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
+	if err != nil {
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		return true
+	}
+
+	// Keep using the Pod that was evaluated to build the restore plan.
+	if written.UID != pod.UID {
+		return false
+	}
+	if restoreRequestOf(pod).matches(written) {
+		pod.ResourceVersion = written.ResourceVersion
 	}
 	if !recovering {
 		warnControlVolumeOnDisk(ctx, w.clientset, w.log, pod)
@@ -1571,17 +1594,116 @@ func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, po
 	return false
 }
 
+// standaloneRestoreRequest identifies the restore that produced a verdict.
+type standaloneRestoreRequest struct {
+	uid               ktypes.UID
+	snapshot, mapping string
+	skipCompatibility string
+}
+
+func restoreRequestOf(pod *corev1.Pod) standaloneRestoreRequest {
+	return standaloneRestoreRequest{
+		uid:               pod.UID,
+		snapshot:          pod.Annotations[podcontract.RestoreFromAnnotation],
+		mapping:           pod.Annotations[podcontract.RestoreContainerMapAnnotation],
+		skipCompatibility: pod.Annotations[podcontract.SkipCompatCheckAnnotation],
+	}
+}
+
+func (r standaloneRestoreRequest) matches(pod *corev1.Pod) bool {
+	return !isGroupRestorePod(pod) && r == restoreRequestOf(pod)
+}
+
+type restoreCompletion struct {
+	request standaloneRestoreRequest
+	verdict restoreVerdict
+}
+
+const restoreCompletionConflictLimit = 4
+
 func (w *NodeController) finishRestore(
 	ctx context.Context,
 	pod *corev1.Pod,
 	status corev1.ConditionStatus,
 	reason, message string,
 ) error {
-	written, err := w.applyRestoredCondition(ctx, pod, status, reason, message)
-	if err != nil {
-		return w.finishRestoreReport(ctx, pod, status, reason, message, err)
+	completion := restoreCompletion{request: restoreRequestOf(pod), verdict: restoreVerdict{status: status, reason: reason, message: message}}
+	if !completion.request.matches(pod) {
+		return nil
 	}
-	return w.finishRestoreReport(ctx, written, status, reason, message, nil)
+
+	// Remember the result before the write can fail or lose its acknowledgement.
+	w.restoreCompletions.Store(pod.UID, completion)
+	return w.writeRestoreCompletion(ctx, pod, completion)
+}
+
+// retryRestoreCompletion confirms the state after an ambiguous or failed write.
+func (w *NodeController) retryRestoreCompletion(ctx context.Context, pod *corev1.Pod, completion restoreCompletion) error {
+	current, err := w.readRestoreCompletionPod(ctx, pod, completion.request)
+	if err != nil || current == nil {
+		return err
+	}
+	return w.writeRestoreCompletion(ctx, current, completion)
+}
+
+// readRestoreCompletionPod reads the API directly to disambiguate a write or
+// obtain a new version after a conflict while preserving the original request.
+func (w *NodeController) readRestoreCompletionPod(ctx context.Context, pod *corev1.Pod, request standaloneRestoreRequest) (*corev1.Pod, error) {
+	current, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
+	if apierrors.IsNotFound(err) || err == nil && !request.matches(current) {
+		w.restoreCompletions.Delete(request.uid)
+		return nil, nil
+	}
+	return current, err
+}
+
+// applyFencedRestoredCondition applies the condition to the observed Pod version.
+func (w *NodeController) applyFencedRestoredCondition(ctx context.Context, pod *corev1.Pod, status corev1.ConditionStatus, reason, message string) (*corev1.Pod, error) {
+	config := restoredConditionApply(pod.DeepCopy(), status, reason, message).
+		WithUID(pod.UID).WithResourceVersion(pod.ResourceVersion)
+	return w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, config, metav1.ApplyOptions{
+		FieldManager: restoreStatusFieldManager, Force: true,
+	})
+}
+
+// writeRestoreCompletion retries only the status write for a completed restore.
+func (w *NodeController) writeRestoreCompletion(ctx context.Context, current *corev1.Pod, completion restoreCompletion) error {
+	verdict := completion.verdict
+	var conflict error
+	for range restoreCompletionConflictLimit {
+		// A lost reply may have left the desired condition in the API.
+		condition := findRestoredCondition(current)
+		if condition != nil && condition.Status == verdict.status && condition.Reason == verdict.reason && condition.Message == verdict.message {
+			w.restoreCompletions.Delete(completion.request.uid)
+			return w.finishRestoreFinalizer(ctx, current)
+		}
+
+		// Use the returned Pod for finalizer cleanup only after the fenced write.
+		written, err := w.applyFencedRestoredCondition(ctx, current, verdict.status, verdict.reason, verdict.message)
+		switch {
+		case err == nil:
+			// Keep the Pod used by the current pass in sync with the recorded condition.
+			current.Status.Conditions = written.Status.Conditions
+			w.restoreCompletions.Delete(completion.request.uid)
+			return w.finishRestoreReport(ctx, written, verdict.status, verdict.reason, verdict.message, nil)
+		case apierrors.IsNotFound(err):
+			w.restoreCompletions.Delete(completion.request.uid)
+			return nil
+		case !apierrors.IsConflict(err) && !apierrors.IsInvalid(err):
+			return w.finishRestoreReport(ctx, current, verdict.status, verdict.reason, verdict.message, err)
+		}
+
+		// Kubernetes can reject a UID mismatch as Invalid rather than Conflict.
+		latest, readErr := w.readRestoreCompletionPod(ctx, current, completion.request)
+		if readErr != nil || latest == nil {
+			return readErr
+		}
+		if !apierrors.IsConflict(err) {
+			return w.finishRestoreReport(ctx, latest, verdict.status, verdict.reason, verdict.message, err)
+		}
+		current, conflict = latest, err
+	}
+	return conflict
 }
 
 func (w *NodeController) finishRestoreReport(
@@ -1595,12 +1717,18 @@ func (w *NodeController) finishRestoreReport(
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record %s restore status: %v", reason, err))
 		return err
 	}
-	w.markRestoreHandled(pod)
+	// Only a recorded status transition produces a completion event.
 	eventType := corev1.EventTypeWarning
 	if status == corev1.ConditionTrue {
 		eventType = corev1.EventTypeNormal
 	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, eventType, reason, message)
+	return w.finishRestoreFinalizer(ctx, pod)
+}
+
+// finishRestoreFinalizer completes a Pod whose terminal status is already stored.
+func (w *NodeController) finishRestoreFinalizer(ctx context.Context, pod *corev1.Pod) error {
+	w.markRestoreHandled(pod)
 	finalizerErr := w.removeRestoreFinalizer(ctx, pod)
 	if finalizerErr != nil && !apierrors.IsConflict(finalizerErr) {
 		w.log.Error(finalizerErr, "Failed to remove restore protection finalizer", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
@@ -1656,11 +1784,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		const reason = podcontract.RestoreReasonIncompatible
 		// A conflict returns to dispatch, where the current Pod may be a
 		// different request. This refusal has no group-claim precondition.
-		config := restoredConditionApply(pod.DeepCopy(), corev1.ConditionFalse, reason, message).
-			WithUID(pod.UID).WithResourceVersion(pod.ResourceVersion)
-		written, err := w.clientset.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, config, metav1.ApplyOptions{
-			FieldManager: restoreStatusFieldManager, Force: true,
-		})
+		written, err := w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, reason, message)
 		if apierrors.IsNotFound(err) {
 			return false
 		}
