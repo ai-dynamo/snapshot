@@ -36,10 +36,8 @@ func (r snapshotStoreResolution) Usable() bool { return r.Reason == "" }
 
 // resolveSnapshotStore returns the store a request in namespace names, or the
 // default store. While binding is off, only the default store is usable.
-// cleanupStoreID is the store ID that artifact cleanup serves; empty skips
-// that check.
 func resolveSnapshotStore(ctx context.Context, reader client.Reader, namespace, requested, defaultName string,
-	bindingEnabled bool, cleanupStoreID string,
+	bindingEnabled bool,
 ) (snapshotStoreResolution, error) {
 	name := requested
 	if name == "" {
@@ -65,12 +63,12 @@ func resolveSnapshotStore(ctx context.Context, reader client.Reader, namespace, 
 		}
 		return snapshotStoreResolution{}, fmt.Errorf("get SnapshotStore %q: %w", name, err)
 	}
-	return storeUsability(store, namespace, cleanupStoreID), nil
+	return storeUsability(store, namespace), nil
 }
 
 // storeUsability says whether new content of a request in namespace can be
 // bound through the store.
-func storeUsability(store *snapshotv1alpha1.SnapshotStore, namespace, cleanupStoreID string) snapshotStoreResolution {
+func storeUsability(store *snapshotv1alpha1.SnapshotStore, namespace string) snapshotStoreResolution {
 	if !store.DeletionTimestamp.IsZero() {
 		return snapshotStoreResolution{
 			Store:   store,
@@ -91,22 +89,6 @@ func storeUsability(store *snapshotv1alpha1.SnapshotStore, namespace, cleanupSto
 			Store:   store,
 			Reason:  ReasonNamespaceNotAllowed,
 			Message: fmt.Sprintf("store %q does not allow namespace %q in allowedNamespaces", store.Name, namespace),
-		}
-	}
-	// Artifact cleanup does not read the reclaim policy of content.
-	if store.Spec.ReclaimPolicy == snapshotv1alpha1.ReclaimPolicyRetain {
-		return snapshotStoreResolution{
-			Store:   store,
-			Reason:  ReasonStoreNotReady,
-			Message: fmt.Sprintf("store %q has the reclaim policy Retain, which is not supported", store.Name),
-		}
-	}
-	// Artifact cleanup serves one store.
-	if cleanupStoreID != "" && store.Status.StoreID != cleanupStoreID {
-		return snapshotStoreResolution{
-			Store:   store,
-			Reason:  ReasonStoreNotReady,
-			Message: fmt.Sprintf("store %q is not the store in the storage configuration, and artifact cleanup serves only that store", store.Name),
 		}
 	}
 	return snapshotStoreResolution{Store: store}

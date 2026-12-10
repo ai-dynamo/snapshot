@@ -6,6 +6,7 @@ package maintenance
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -240,6 +241,7 @@ func TestSweepRecoversDeleteContentAfterRetryExhaustion(t *testing.T) {
 				Name: "pending", UID: "pending-uid", ResourceVersion: "1", DeletionTimestamp: &now,
 				Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 			}}
+			withHandle(content)
 			q, recorder := newTestQueue(t, base, content)
 			patchClient := &failingPatchClient{Client: q.client, fail: failure == "finalizer patch failure"}
 			q.client = patchClient
@@ -280,7 +282,7 @@ func TestSweepRecoversDeleteContentAfterRetryExhaustion(t *testing.T) {
 				require.NoError(t, os.Remove(root))
 				require.NoError(t, os.Mkdir(root, 0o750))
 			} else {
-				require.NoDirExists(t, root, "artifacts were removed before the finalizer patch failed")
+				require.NoDirExists(t, filepath.Join(root, "containers", "main"), "artifacts were removed before the finalizer patch failed")
 			}
 			q.apiReader = &metadataReader{list: func(list *metav1.PartialObjectMetadataList, _ *client.ListOptions) error {
 				emptyMetadataPage(list, "10", "")
@@ -294,7 +296,7 @@ func TestSweepRecoversDeleteContentAfterRetryExhaustion(t *testing.T) {
 			require.True(t, q.processNextItem(ctx, logr.Discard()))
 			require.Zero(t, q.queue.Len())
 			require.Zero(t, q.queue.NumRequeues(key), "success must reset the retry count")
-			require.NoDirExists(t, root)
+			require.NoDirExists(t, filepath.Join(root, "containers", "main"))
 			err := q.client.Get(ctx, client.ObjectKey{Name: content.Name}, current)
 			require.True(t, apierrors.IsNotFound(err), "finalizer removal must finish deletion: %v", err)
 		})
@@ -324,7 +326,19 @@ type stubBackend struct {
 
 func (b stubBackend) Name() string { return backends.NamePVC }
 
+func (b stubBackend) ReadMarker(context.Context, string, string) ([]byte, bool, error) {
+	return nil, false, nil
+}
+
+func (b stubBackend) WriteMarker(context.Context, string, string, []byte) (bool, error) {
+	return false, nil
+}
+
 func (b stubBackend) Delete(ctx context.Context, _ string) error { return b.delete(ctx) }
+
+func (b stubBackend) DeleteHandles(ctx context.Context, _ string, _ []string) error {
+	return b.delete(ctx)
+}
 
 func (b stubBackend) Candidates(context.Context, logr.Logger) (map[string]struct{}, error) {
 	return map[string]struct{}{}, nil
@@ -337,6 +351,7 @@ func queueWithPendingDelete(t *testing.T, backend Backend) (*Queue, WorkItemKey)
 		Name: "content", UID: "uid-1", ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, _ := newTestQueue(t, t.TempDir(), content)
 	q.registry = BackendRegistry{backends: map[string]Backend{backends.NamePVC: backend}}
 	key := newDeleteContentKey(content.Name, content.UID)
@@ -382,30 +397,32 @@ func TestProcessNextItemRetriesItemThatOverranItsTimeout(t *testing.T) {
 
 func TestSweepRetainsCompletedAndCanaryArtifactRoots(t *testing.T) {
 	base := t.TempDir()
-	for _, uid := range []string{"completed", "canary", "orphan"} {
+	for _, uid := range []string{testUID(11), testUID(12), testUID(13)} {
 		root, err := artifact.ResolveContentRoot(base, uid)
 		require.NoError(t, err)
 		require.NoError(t, os.MkdirAll(root, 0o750))
+		writeTestOrigin(t, root)
 	}
 	q, _ := newTestQueue(t, base)
+	q.config.ClusterID = thisCluster
 	q.apiReader = &metadataReader{list: func(list *metav1.PartialObjectMetadataList, _ *client.ListOptions) error {
 		emptyMetadataPage(list, "1", "")
 		list.Items = []metav1.PartialObjectMetadata{
-			{ObjectMeta: metav1.ObjectMeta{UID: types.UID("completed")}},
+			{ObjectMeta: metav1.ObjectMeta{UID: types.UID(testUID(11))}},
 			// A live content UID is an active writer's lease on its artifact
 			// root. Sweeping it would race the writer.
-			{ObjectMeta: metav1.ObjectMeta{UID: types.UID("canary")}},
+			{ObjectMeta: metav1.ObjectMeta{UID: types.UID(testUID(12))}},
 		}
 		return nil
 	}}
 
 	require.NoError(t, q.processSweep(context.Background(), logr.Discard()))
-	for _, uid := range []string{"completed", "canary"} {
+	for _, uid := range []string{testUID(11), testUID(12)} {
 		root, err := artifact.ResolveContentRoot(base, uid)
 		require.NoError(t, err)
 		require.DirExists(t, root)
 	}
-	orphanRoot, err := artifact.ResolveContentRoot(base, "orphan")
+	orphanRoot, err := artifact.ResolveContentRoot(base, testUID(13))
 	require.NoError(t, err)
 	require.NoDirExists(t, orphanRoot)
 }

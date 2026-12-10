@@ -316,42 +316,21 @@ func TestSnapshotReconciler_NamedRequestBindsToThatStore(t *testing.T) {
 	assert.Equal(t, "gold", boundContentOf(t, r, snap.Name).Spec.Storage.SnapshotStoreName)
 }
 
-func TestSnapshotReconciler_BindsOnlyThroughTheStoreThatCleanupServes(t *testing.T) {
+func TestSnapshotReconciler_BindsThroughAStoreAtAnotherLocationAndKeepsItsReclaimPolicy(t *testing.T) {
 	elsewhere := readyStore("gold")
 	elsewhere.Status.StoreID = "store-v1-" + strings.Repeat("b", 64)
+	elsewhere.Spec.ReclaimPolicy = snapshotv1alpha1.ReclaimPolicyRetain
+	s := snapshotReconcilerScheme()
+	snap := makeSnapshotForReconcile()
+	snap.Spec.SnapshotStoreName = "gold"
+	r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default"), elsewhere))
 
-	for _, tc := range []struct {
-		name  string
-		store string
-		bound bool
-	}{
-		{"the store of the storage configuration", "default", true},
-		{"a store at another location", "gold", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := snapshotReconcilerScheme()
-			snap := makeSnapshotForReconcile()
-			snap.Spec.SnapshotStoreName = tc.store
-			r := bindingReconciler(makeSnapshotReconciler(s, snap, scheduledPod(), readyStore("default"), elsewhere.DeepCopy()))
-			r.CleanupStoreID = readyStore("default").Status.StoreID
+	reconcileSnapshot(t, r, snap.Name)
 
-			reconcileSnapshot(t, r, snap.Name)
-
-			updated := &snapshotv1alpha1.PodSnapshot{}
-			require.NoError(t, r.Get(context.Background(), types.NamespacedName{Namespace: "inference", Name: snap.Name}, updated))
-			if tc.bound {
-				assert.Equal(t, tc.store, boundContentOf(t, r, snap.Name).Spec.Storage.SnapshotStoreName)
-				return
-			}
-			assert.Equal(t, ReasonStoreNotReady, readyReasonOf(t, r, snap.Name))
-			assert.Contains(t, meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady).Message,
-				"artifact cleanup serves only that store")
-			assert.Nil(t, updated.Status.BoundPodSnapshotContentName)
-			contents := &snapshotv1alpha1.PodSnapshotContentList{}
-			require.NoError(t, r.List(context.Background(), contents))
-			assert.Empty(t, contents.Items)
-		})
-	}
+	binding := boundContentOf(t, r, snap.Name).Spec.Storage
+	assert.Equal(t, "gold", binding.SnapshotStoreName)
+	assert.Equal(t, elsewhere.Status.StoreID, binding.StoreID)
+	assert.Equal(t, snapshotv1alpha1.ReclaimPolicyRetain, binding.ReclaimPolicy)
 }
 
 func TestSnapshotReconciler_WaitsForAStoreThatCannotBeUsed(t *testing.T) {
@@ -362,8 +341,6 @@ func TestSnapshotReconciler_WaitsForAStoreThatCannotBeUsed(t *testing.T) {
 	terminating := readyStore("default")
 	terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
 	terminating.Finalizers = []string{SnapshotStoreProtectionFinalizer}
-	retain := readyStore("default")
-	retain.Spec.ReclaimPolicy = snapshotv1alpha1.ReclaimPolicyRetain
 
 	for _, tc := range []struct {
 		name    string
@@ -374,7 +351,6 @@ func TestSnapshotReconciler_WaitsForAStoreThatCannotBeUsed(t *testing.T) {
 		{"missing", nil, ReasonStoreNotFound, `store "default" does not exist`},
 		{"not ready", notReady, ReasonStoreNotReady, "StoreUnreachable: write: denied"},
 		{"terminating", terminating, ReasonStoreTerminating, "is being deleted"},
-		{"retain", retain, ReasonStoreNotReady, "reclaim policy Retain"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := snapshotReconcilerScheme()

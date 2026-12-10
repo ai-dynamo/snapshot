@@ -22,7 +22,6 @@ import (
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	"github.com/ai-dynamo/snapshot/api/v1alpha1"
 	"github.com/ai-dynamo/snapshot/operator/internal/controller"
-	"github.com/ai-dynamo/snapshot/operator/internal/maintenance"
 	"github.com/ai-dynamo/snapshot/operator/internal/storageprobe"
 	operatortypes "github.com/ai-dynamo/snapshot/operator/internal/types"
 )
@@ -183,7 +182,6 @@ func main() {
 		TestFailureAnnotation: *testFailureAnnotation,
 		BindNewContents:       *bindNewContents,
 		DefaultStoreName:      *defaultSnapshotStore,
-		CleanupStoreID:        storeID,
 	}
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
@@ -191,7 +189,7 @@ func main() {
 	}
 
 	mustAddDefaultSnapshotStoreCreator(mgr, *defaultSnapshotStore, storageCfg)
-	mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
+	clusterID := mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
 		Prober:           storageprobe.Default{},
 		Namespace:        snapshotNamespace,
 		DefaultStoreName: *defaultSnapshotStore,
@@ -199,13 +197,9 @@ func main() {
 		MountPath:        mountedClaims(storageCfg, artifactCleanupConfig.BasePath, mustClaimNames(*pvcClaimNames)),
 	})
 
-	maintenanceQueue, err := maintenance.NewQueue(
-		context.Background(),
-		mgr.GetClient(),
-		mgr.GetAPIReader(),
-		mgr.GetEventRecorderFor("podsnapshotcontent-artifact-cleanup"),
-		*artifactCleanupConfig,
-	)
+	artifactCleanupConfig.ClusterID = clusterID
+	maintenanceQueue, err := newMaintenanceQueue(mgr, artifactCleanupConfig, snapshotNamespace,
+		mountedClaims(storageCfg, artifactCleanupConfig.BasePath, mustClaimNames(*pvcClaimNames)))
 	if err != nil {
 		ctrl.Log.Error(err, "unable to construct maintenance workqueue")
 		os.Exit(1)
@@ -228,7 +222,6 @@ func main() {
 		SourcePodSeccompProfile: *sourcePodSeccompProfile,
 		BindNewContents:         *bindNewContents,
 		DefaultStoreName:        *defaultSnapshotStore,
-		CleanupStoreID:          storeID,
 	}
 	if err := snapshotJobReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up SnapshotJob controller")

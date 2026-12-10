@@ -37,6 +37,20 @@ only the baseline.
 | Restore proxy | containerd 2.2 or newer, with NRI v0.10 or newer enabled | [Restore Proxy](#restore-proxy) |
 | Pod groups | HTTPS ServiceAccount issuer and agent access to `coordinator.port` | [Pod Groups](#pod-groups) |
 
+### Cleanup Markers in a Snapshot Store
+
+The operator writes the files `.origin` and `.retained` in the directory of a
+snapshot. It creates a file only when the file is absent. The store must support
+this:
+
+- **S3:** The service must support a conditional write, `If-None-Match: *` on
+  `PutObject`. When the service answers `NotImplemented`, a deleted
+  `PodSnapshotContent` keeps its finalizer. The content shows the Warning event
+  `ArtifactCleanupBlocked`.
+- **PVC:** The file system must support hard links, or the Linux call
+  `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
+  shows the same event.
+
 ### GPU CustomStorage
 
 Requires CUDA driver API 13.4 or newer, which is user-mode driver (`libcuda.so`)

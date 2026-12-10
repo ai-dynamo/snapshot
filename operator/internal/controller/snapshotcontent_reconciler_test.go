@@ -33,7 +33,12 @@ type deleteContentCall struct {
 }
 
 type fakeEnqueuer struct {
-	calls []deleteContentCall
+	calls   []deleteContentCall
+	origins []deleteContentCall
+}
+
+func (f *fakeEnqueuer) EnqueueEnsureOrigin(name string, uid types.UID) {
+	f.origins = append(f.origins, deleteContentCall{name: name, uid: uid})
 }
 
 func (f *fakeEnqueuer) EnqueueDeleteContent(name string, uid types.UID) {
@@ -53,6 +58,8 @@ func TestSnapshotContentReconcilerAddsFinalizer(t *testing.T) {
 	require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKey{Name: content.Name}, current))
 	assert.ElementsMatch(t, []string{"example.com/other", maintenance.PodSnapshotContentArtifactCleanupFinalizer}, current.Finalizers)
 	assert.Empty(t, enqueuer.calls)
+	assert.Equal(t, []deleteContentCall{{name: "content", uid: types.UID("uid-1")}}, enqueuer.origins,
+		"the origin is written for a new content")
 }
 
 func TestSnapshotContentReconcilerNoopWhenFinalizerAlreadyPresent(t *testing.T) {
@@ -65,6 +72,7 @@ func TestSnapshotContentReconcilerNoopWhenFinalizerAlreadyPresent(t *testing.T) 
 	_, err := reconcileSnapshotContent(context.Background(), kubeClient, enqueuer, ctrl.Request{NamespacedName: client.ObjectKey{Name: content.Name}})
 	require.NoError(t, err)
 	assert.Empty(t, enqueuer.calls)
+	assert.Len(t, enqueuer.origins, 1, "content bound before this release gets its origin")
 }
 
 func TestSnapshotContentReconcilerEnqueuesDeleteContentWhenFinalizerPresent(t *testing.T) {
@@ -80,6 +88,7 @@ func TestSnapshotContentReconcilerEnqueuesDeleteContentWhenFinalizerPresent(t *t
 
 	require.Len(t, enqueuer.calls, 1)
 	assert.Equal(t, deleteContentCall{name: "content", uid: types.UID("uid-3")}, enqueuer.calls[0])
+	assert.Empty(t, enqueuer.origins, "a content that is being deleted gets no origin")
 
 	current := &snapshotv1alpha1.PodSnapshotContent{}
 	require.NoError(t, kubeClient.Get(context.Background(), client.ObjectKey{Name: content.Name}, current))

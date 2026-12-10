@@ -29,11 +29,12 @@ func managerCacheOptions(namespace string) cache.Options {
 
 // mustSetupSnapshotStoreController adds the SnapshotStore controller to the
 // manager and exits on an error. It fills the clients, the recorder and the
-// cluster ID of the reconciler. Without a namespace the controller is off.
-func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.SnapshotStoreReconciler) {
+// cluster ID of the reconciler, and returns the cluster ID. Without a
+// namespace the controller is off and the cluster ID is empty.
+func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.SnapshotStoreReconciler) string {
 	if reconciler.Namespace == "" {
-		ctrl.Log.Info("SnapshotStore controller is disabled: POD_NAMESPACE is not set")
-		return
+		ctrl.Log.Info("SnapshotStore controller is disabled, and the orphan sweep deletes nothing: POD_NAMESPACE is not set")
+		return ""
 	}
 	clusterID, err := kubeSystemUID(context.Background(), mgr.GetAPIReader())
 	if err != nil {
@@ -48,6 +49,7 @@ func mustSetupSnapshotStoreController(mgr ctrl.Manager, reconciler *controller.S
 		ctrl.Log.Error(err, "unable to set up SnapshotStore controller")
 		os.Exit(1)
 	}
+	return clusterID
 }
 
 // mustAddDefaultSnapshotStoreCreator adds the creator of the default

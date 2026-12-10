@@ -18,7 +18,16 @@ type Backend interface {
 	Name() string
 	// Delete is a no-op when contentUID has nothing to remove.
 	Delete(ctx context.Context, contentUID string) error
+	// DeleteHandles removes only the artifacts that the handles name below the
+	// directory of contentUID. It leaves the markers and any other file.
+	DeleteHandles(ctx context.Context, contentUID string, handles []string) error
 	Candidates(ctx context.Context, logger logr.Logger) (map[string]struct{}, error)
+	// ReadMarker returns a marker file of one content directory, or false
+	// when it is absent.
+	ReadMarker(ctx context.Context, contentUID, name string) ([]byte, bool, error)
+	// WriteMarker creates a marker file and never changes one that exists. It
+	// reports whether it created the file.
+	WriteMarker(ctx context.Context, contentUID, name string, data []byte) (bool, error)
 }
 
 // NonTargetArtifactBackend adds failed SnapshotJob non-target artifact cleanup for stores that support

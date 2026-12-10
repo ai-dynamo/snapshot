@@ -24,7 +24,10 @@ const (
 // ArtifactCleanupConfig configures content finalizer cleanup and orphan scans.
 type ArtifactCleanupConfig struct {
 	// StoreID identifies the configured backend; empty permits legacy content only.
-	StoreID      string
+	StoreID string
+	// ClusterID is the UID of the kube-system namespace. Empty disables the
+	// `.origin` and `.retained` records.
+	ClusterID    string
 	BasePath     string
 	ScanInterval time.Duration
 	BatchSize    int

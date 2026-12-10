@@ -15,7 +15,7 @@ func bindArtifactCleanupFlags(flags *flag.FlagSet) *operatortypes.ArtifactCleanu
 	flags.DurationVar(&cfg.ScanInterval, "artifact-cleanup-scan-interval", operatortypes.DefaultArtifactScanInterval,
 		"Interval between pending finalizer recovery and orphan artifact scans")
 	flags.IntVar(&cfg.BatchSize, "artifact-cleanup-batch-size", operatortypes.DefaultArtifactBatchSize,
-		"Maximum orphan artifact roots removed per scan")
+		"Maximum orphan artifact roots removed per store and scan. A directory that a scan keeps does not count")
 	flags.IntVar(&cfg.ListAttempts, "artifact-cleanup-list-attempts", operatortypes.DefaultArtifactListAttempts,
 		"Maximum complete metadata-list attempts per scan")
 	flags.IntVar(&cfg.Workers, "artifact-cleanup-workers", operatortypes.DefaultArtifactWorkers,
