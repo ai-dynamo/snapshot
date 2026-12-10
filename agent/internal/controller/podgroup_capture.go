@@ -55,6 +55,7 @@ type memberCapture struct {
 	checkpoint          func(context.Context, CheckpointParams) (executor.CheckpointResult, error)
 	captureQueue        workqueue.TypedRateLimitingInterface[string]
 	capturingContainers *sync.Map
+	startedCaptures     *sync.Map
 	deleted             sync.Map
 	outcomes            sync.Map
 }
@@ -65,7 +66,7 @@ func (w *NodeController) newMemberCapture() *memberCapture {
 		checkpointGates: &w.checkpointGates, hookExec: w.hookExec, hookHTTP: w.hookHTTP,
 		captureStatus: w.captureStatus, readiness: w.readiness, staging: w.staging, podGroups: w.podGroups, now: w.nowFn,
 		runtime: w.runtime, checkpoint: w.checkpointMemberFn, captureQueue: w.captureQueue,
-		capturingContainers: &w.capturingContainers,
+		capturingContainers: &w.capturingContainers, startedCaptures: &w.startedCaptures,
 	}
 }
 
@@ -234,8 +235,8 @@ type captureOutcome struct {
 	reason        string
 	cause         error
 	cleanup       *captureSource
-	// verifyStart requires a live read before acting on an uncertain start.
-	verifyStart bool
+	// startFailed means the callback returned before the source changed.
+	startFailed bool
 }
 
 // settleCaptureOutcome writes outcome on content, and keeps it until the
@@ -430,7 +431,7 @@ func (w *memberCapture) runGroupCheckpoint(
 		storeID = content.Spec.Storage.StoreID
 	}
 	budget := w.config.Checkpoint.ResolveRetryLimit(content.Spec.CheckpointRetryLimit)
-	start := memberCaptureStart{client: w.client, content: content, containerID: target.container.runtimeID}
+	start := memberCaptureStart{worker: w, content: content, containerID: target.container.runtimeID}
 	params.StartedAt = time.Now()
 	params.StoreID = storeID
 	params.DumpRetriesRemaining = budget
@@ -461,9 +462,10 @@ func (w *memberCapture) runGroupCheckpoint(
 	if ended := attemptEndReason(err, member.deadline, w.now()); ended != "" {
 		reason = ended
 	}
-	if start.uncertain {
+	if start.failed {
 		w.rememberCaptureOutcome(content.Name, &captureOutcome{
-			uid: content.UID, pod: pod, reason: reason, cause: err, verifyStart: true,
+			uid: content.UID, pod: pod, reason: reason,
+			cause: fmt.Errorf("the checkpoint never changed the source: %w", err), startFailed: true,
 		})
 		return err
 	}
@@ -544,20 +546,33 @@ func (w *memberCapture) reconcileRetiredCapture(ctx context.Context, name string
 	deleting := current != nil && current.Spec.PodGroup != nil && current.Spec.Source.NodeName == w.config.NodeName && !current.DeletionTimestamp.IsZero()
 	var settledUID ktypes.UID
 	if outcome, found := w.captureOutcome(name); found {
-		if deleting && outcome.uid == current.UID && outcome.verifyStart {
-			return w.verifyMemberStart(ctx, name, outcome)
-		}
 		if current == nil || outcome.uid != current.UID || isContentTerminal(current) || deleting ||
 			(tombstone != nil && tombstone.UID == outcome.uid) {
+			// Decide an aborted start from the last observation of that work order.
+			retired := current
+			if tombstone != nil && tombstone.UID == outcome.uid {
+				retired = tombstone
+			}
+			needsStop := outcome.startFailed && retired != nil && retired.UID == outcome.uid &&
+				contentStarted(retired) && !isContentTerminal(retired) && !w.ownsAbortedStart(retired)
+			if deleting && tombstone == nil && current.UID == outcome.uid && outcome.startFailed && !needsStop {
+				// Keep the evidence for a later delivery of this deletion.
+				return nil
+			}
 			if err := w.settleRetiredCapture(ctx, name, outcome); err != nil {
 				return err
 			}
-			settledUID = outcome.uid
+			if !needsStop {
+				settledUID = outcome.uid
+			}
 		} else if tombstone != nil && contentStarted(tombstone) {
 			// Let the current capture settle its saved outcome before the
 			// older tombstone can save a stop under the same work key.
 			return nil
 		}
+	}
+	if current == nil || isContentTerminal(current) {
+		w.startedCaptures.Delete(name)
 	}
 	if tombstone == nil && !deleting {
 		return nil
@@ -702,51 +717,59 @@ func (w *memberCapture) failGroupCheckpoint(
 }
 
 type memberCaptureStart struct {
-	client      client.Client
+	worker      *memberCapture
 	content     *snapshotv1alpha1.PodSnapshotContent
 	containerID string
-	uncertain   bool
+	failed      bool
 }
 
 func (s *memberCaptureStart) record(ctx context.Context) error {
+	// Check the live state before the first write. A stale initial list could
+	// otherwise hide a start from a previous agent. Only one agent may work
+	// on the node. An overlapping agent invalidates same-process attribution.
+	if err := s.readCurrent(ctx); err != nil {
+		s.failed = errors.Is(err, errReadCaptureState)
+		return err
+	}
+
 	const message = "Every member of the pod group passed admission; checkpointing this member"
-	sent, err := recordStarted(ctx, s.client, s.content, s.containerID, message)
-	s.uncertain = errors.Is(err, errReadCaptureState) || sent && err != nil
+	sent, err := recordStarted(ctx, s.worker.client, s.content, s.containerID, message)
+	if sent {
+		s.worker.startedCaptures.Store(s.content.Name, startedCapture{uid: s.content.UID, containerID: s.containerID})
+	}
+	s.failed = errors.Is(err, errReadCaptureState) || sent && err != nil
 	return err
 }
 
-// verifyMemberStart resolves an uncertain start against the API server before
-// the member can report failure or recover an interrupted checkpoint.
-func (w *memberCapture) verifyMemberStart(ctx context.Context, name string, outcome *captureOutcome) error {
-	var live snapshotv1alpha1.PodSnapshotContent
-	err := w.client.Get(ctx, client.ObjectKey{Name: name}, &live)
-	if apierrors.IsNotFound(err) {
-		w.forgetCaptureOutcome(name)
-		return nil
+// readCurrent confirms the original work order before the member writes Started.
+func (s *memberCaptureStart) readCurrent(ctx context.Context) error {
+	live := &snapshotv1alpha1.PodSnapshotContent{}
+	err := s.worker.client.Get(ctx, client.ObjectKeyFromObject(s.content), live)
+	switch {
+	case apierrors.IsNotFound(err):
+		return errContentSettled
+	case err != nil:
+		return fmt.Errorf("%w for PodSnapshotContent %s: %w", errReadCaptureState, s.content.Name, err)
+	case live.UID != s.content.UID || isContentTerminal(live) || live.DeletionTimestamp != nil:
+		return errContentSettled
 	}
-	if err != nil {
-		return fmt.Errorf("verify the member's checkpoint start: %w", err)
+
+	*s.content = *live
+	if contentStarted(live) {
+		return errCaptureAlreadyStarted
 	}
-	if live.UID != outcome.uid || isContentTerminal(&live) {
-		w.forgetCaptureOutcome(name)
-		return nil
+	return nil
+}
+
+// ownsAbortedStart compares the recorded start with the one this process sent.
+// Callers also require a failed start callback before skipping the stop.
+func (w *memberCapture) ownsAbortedStart(content *snapshotv1alpha1.PodSnapshotContent) bool {
+	value, found := w.startedCaptures.Load(content.Name)
+	if !found {
+		return false
 	}
-	if !live.DeletionTimestamp.IsZero() {
-		if err := w.retireMemberSource(ctx, &live, ""); err != nil {
-			return err
-		}
-		w.forgetCaptureOutcome(name)
-		return nil
-	}
-	if contentStarted(&live) {
-		if err := w.recoverStartedMember(ctx, &live); err != nil {
-			return err
-		}
-		w.forgetCaptureOutcome(name)
-		return nil
-	}
-	w.leaveSourceAsFound(ctx, outcome.pod)
-	return w.settleCaptureOutcome(ctx, &live, outcome)
+	start := value.(startedCapture)
+	return start.uid == content.UID && start.containerID == content.Status.StartedContainerID
 }
 
 func (w *memberCapture) removeMemberCaptureEligibleLabel(ctx context.Context, pod *corev1.Pod) {
@@ -785,8 +808,11 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	// A pod group member's capture runs once: what this agent already
 	// concluded is recorded again rather than checkpointed again.
 	if outcome := w.pendingCaptureOutcome(content); outcome != nil {
-		if outcome.verifyStart {
-			return w.verifyMemberStart(ctx, name, outcome)
+		if outcome.startFailed {
+			if contentStarted(content) && !w.ownsAbortedStart(content) {
+				return w.recoverStartedMember(ctx, content)
+			}
+			w.leaveSourceAsFound(ctx, outcome.pod)
 		}
 		return w.settleCaptureOutcome(ctx, content, outcome)
 	}

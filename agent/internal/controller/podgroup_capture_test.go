@@ -383,7 +383,11 @@ func TestGroupCheckpointVerifiesAnUncertainStart(t *testing.T) {
 			}))
 			h.setup().checkpointMember = func(ctx context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
 				checkpoints++
-				return executor.CheckpointResult{}, params.RecordStarted(ctx)
+				if err := params.RecordStarted(ctx); err != nil {
+					return executor.CheckpointResult{}, err
+				}
+				t.Error("a start with an unconfirmed write must not reach the dump")
+				return executor.CheckpointResult{}, nil
 			}
 			h.step()
 			cached, err := h.controller.cachedContent(content.Name)
@@ -400,22 +404,100 @@ func TestGroupCheckpointVerifiesAnUncertainStart(t *testing.T) {
 			require.Empty(t, h.stops.list())
 			require.Positive(t, h.captureRetryCount(content.Name))
 
-			require.NoError(t, h.controller.memberCapture.Reconcile(h.ctx, cached))
+			t.Log("Settle the failure against the observed work order")
+			if tc.landed {
+				assert.True(t, apierrors.IsConflict(h.controller.memberCapture.Reconcile(h.ctx, cached)))
+				assert.Empty(t, h.stops.list())
+				h.observedContent(live, contentStarted)
+				h.capture(content.Name)
+			} else {
+				require.NoError(t, h.controller.memberCapture.Reconcile(h.ctx, cached))
+			}
 			live = h.liveContent(content.Name)
 			failed := condition(live, snapshotv1alpha1.PodSnapshotConditionFailed)
 			require.NotNil(t, failed)
 			assert.Equal(t, 1, starts)
 			assert.Equal(t, 1, checkpoints)
-			if tc.landed {
-				assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+			assert.Equal(t, reasonCheckpointFailed, failed.Reason)
+			assert.Empty(t, h.stops.list())
+			assert.NotContains(t, h.live(pod).Labels, snapshotv1alpha1.CaptureEligibleLabel)
+		})
+	}
+}
+
+// TestDeletingMemberWithALostStartReply preserves the known untouched source
+// through a deletion in the same process and stops it after a restart.
+func TestDeletingMemberWithALostStartReply(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		t.Run(fmt.Sprintf("restart=%t", restart), func(t *testing.T) {
+			t.Log("Lose the start write's reply before the member touches its source")
+			g := newCaptureGroup()
+			content, pod := g.contents[0], g.pods[0]
+			content.Finalizers = []string{"test.example/hold"}
+			h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+			h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+				SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+					err := c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+					if err == nil && sub == "status" && contentStarted(obj.(*snapshotv1alpha1.PodSnapshotContent)) {
+						return errors.New("lost the start write reply")
+					}
+					return err
+				},
+			}))
+			h.setup().checkpointMember = func(ctx context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+				return executor.CheckpointResult{}, params.RecordStarted(ctx)
+			}
+			h.step()
+			h.capture(content.Name)
+			require.True(t, contentStarted(h.liveContent(content.Name)))
+			require.Empty(t, h.stops.list())
+			require.NoError(t, h.snapshots.Delete(h.ctx, content))
+
+			t.Log("Settle the deleting work order")
+			if restart {
+				h = h.crash()
+			}
+			h.observedContent(content, func(live *snapshotv1alpha1.PodSnapshotContent) bool {
+				return live.DeletionTimestamp != nil
+			})
+			h.capture(content.Name)
+			if restart {
 				assert.Equal(t, []string{snapshotruntime.StripCRIScheme(pod.Status.ContainerStatuses[0].ContainerID)}, h.stops.list())
 			} else {
-				assert.Equal(t, reasonCheckpointFailed, failed.Reason)
 				assert.Empty(t, h.stops.list())
-				assert.NotContains(t, h.live(pod).Labels, snapshotv1alpha1.CaptureEligibleLabel)
 			}
 		})
 	}
+}
+
+// TestGroupCheckpointRecoversAnEarlierStartHiddenFromTheCache verifies the
+// original container is recovered before a fresh start can be written.
+func TestGroupCheckpointRecoversAnEarlierStartHiddenFromTheCache(t *testing.T) {
+	t.Log("Hide an earlier Started record from the member's cached work order")
+	g := newCaptureGroup()
+	content, pod := g.contents[0], g.pods[0]
+	h := newCaptureHarness(t, g, withAttemptSession(captureGroupUID))
+	h.setup().checkpointMember = func(ctx context.Context, params CheckpointParams) (executor.CheckpointResult, error) {
+		return executor.CheckpointResult{}, params.RecordStarted(ctx)
+	}
+	h.step()
+	cached, err := h.controller.cachedContent(content.Name)
+	require.NoError(t, err)
+	require.NotNil(t, cached)
+	require.False(t, contentStarted(cached))
+	live := h.liveContent(content.Name)
+	live.Status.StartedContainerID = pod.Status.ContainerStatuses[0].ContainerID
+	meta.SetStatusCondition(&live.Status.Conditions, metav1.Condition{
+		Type: snapshotv1alpha1.PodSnapshotConditionStarted, Status: metav1.ConditionTrue, Reason: "CheckpointStarted",
+	})
+	require.NoError(t, h.snapshots.Status().Update(h.ctx, live))
+
+	t.Log("Recover that recorded container through the stale work order")
+	require.NoError(t, h.controller.memberCapture.Reconcile(h.ctx, cached))
+	failed := condition(h.liveContent(content.Name), snapshotv1alpha1.PodSnapshotConditionFailed)
+	require.NotNil(t, failed)
+	assert.Equal(t, reasonCheckpointInterrupted, failed.Reason)
+	assert.Equal(t, []string{snapshotruntime.StripCRIScheme(live.Status.StartedContainerID)}, h.stops.list())
 }
 
 // See SNEP-324, Failure handling and recovery.
