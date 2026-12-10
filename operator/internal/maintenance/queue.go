@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -85,8 +86,10 @@ func NewQueue(ctx context.Context, kubeClient client.Client, apiReader client.Re
 	if err := q.registry.Init(ctx, cfg); err != nil {
 		return nil, err
 	}
-	if _, err := q.backend(); err != nil {
-		return nil, err
+	if !strings.EqualFold(configuredBackend, backends.NameS3) {
+		if _, err := q.backend(); err != nil {
+			return nil, err
+		}
 	}
 	return q, nil
 }
@@ -114,6 +117,9 @@ func (q *Queue) backendForContent(ctx context.Context, content *snapshotv1alpha1
 		backend, _, err := q.stores.forContent(ctx, content)
 		if err != nil || backend != nil {
 			return backend, err
+		}
+		if content.Spec.Storage != nil {
+			return nil, fmt.Errorf("%w: no store has the store ID of content %s", errStoreInactive, content.Name)
 		}
 	}
 	if content.Spec.Storage != nil {
@@ -243,9 +249,10 @@ func (q *Queue) process(ctx context.Context, key WorkItemKey, logger logr.Logger
 	case ModeSweep:
 		return q.processSweep(ctx, logger)
 	case ModeNonTargetSweep:
-		backend, err := q.backend()
-		if err != nil {
-			return err
+		// An S3 store has no base path, so there is no backend and nothing to sweep.
+		backend, registered := q.registry.Get(q.configuredBackend)
+		if !registered {
+			return nil
 		}
 		return q.processNonTargetArtifactSweep(ctx, backend, logger)
 	default:

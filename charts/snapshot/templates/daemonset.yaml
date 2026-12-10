@@ -222,10 +222,6 @@ spec:
             runAsUser: 0
             runAsGroup: 0
           env:
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-            - name: AWS_SHARED_CREDENTIALS_FILE
-              value: {{ printf "%s/%s" (include "snapshot.s3CredentialsMountDir" .) .Values.storage.s3.credentialsSecretKey | quote }}
-            {{- end }}
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
             {{- include "snapshot.s3CredentialEndpointEnv" . | nindent 12 }}
             {{- end }}
@@ -296,11 +292,6 @@ spec:
             {{- if eq .Values.storage.type "s3" }}
             - name: pagebroker-s3-config
               mountPath: /etc/snapshot-s3
-              readOnly: true
-            {{- end }}
-            {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-            - name: s3-credentials
-              mountPath: {{ include "snapshot.s3CredentialsMountDir" . }}
               readOnly: true
             {{- end }}
             {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
@@ -381,14 +372,6 @@ spec:
         - name: pagebroker-s3-config
           configMap:
             name: {{ include "snapshot.pageBrokerS3ConfigName" . | quote }}
-        {{- end }}
-        {{- if and (eq .Values.storage.type "s3") .Values.storage.s3.credentialsSecretRef }}
-        - name: s3-credentials
-          secret:
-            secretName: {{ .Values.storage.s3.credentialsSecretRef }}
-            items:
-              - key: {{ .Values.storage.s3.credentialsSecretKey }}
-                path: {{ .Values.storage.s3.credentialsSecretKey }}
         {{- end }}
         {{- if include "snapshot.s3CredentialEndpointEnabled" . }}
         {{- include "snapshot.s3IdentityTokenVolume" . | nindent 8 }}

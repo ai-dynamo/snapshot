@@ -45,14 +45,10 @@ func newMaintenanceQueue(mgr ctrl.Manager, cfg *operatortypes.ArtifactCleanupCon
 		return nil, err
 	}
 	if snapshotNamespace != "" {
-		factory := storeBackendFactory{
+		queue.UseStores(storeBackendFactory{
 			reader: mgr.GetAPIReader(), namespace: snapshotNamespace, mountPath: mountPath,
 			isMountPoint: processMountPointChecker(),
-		}
-		if cfg.S3 != nil {
-			factory.caBundlePath = cfg.S3.CABundlePath
-		}
-		queue.UseStores(factory)
+		})
 	}
 	return queue, nil
 }
@@ -72,9 +68,6 @@ type storeBackendFactory struct {
 	// a claim that the pod spec lists but the kernel did not mount would be an ordinary directory
 	// below another volume. A nil function skips the check.
 	isMountPoint func(path string) (bool, error)
-	// caBundlePath is the CA bundle of the operator process. A store with no
-	// CA bundle of its own uses it.
-	caBundlePath string
 }
 
 func (f storeBackendFactory) BackendFor(ctx context.Context, store *snapshotv1alpha1.SnapshotStore) (maintenance.Backend, error) {
@@ -110,10 +103,9 @@ func (f storeBackendFactory) pvc(spec *snapshotv1alpha1.PVCStoreSpec) (maintenan
 
 func (f storeBackendFactory) s3(ctx context.Context, spec *snapshotv1alpha1.S3StoreSpec) (maintenance.Backend, error) {
 	config := backends.S3ClientConfig{
-		Region:       spec.Region,
-		Endpoint:     spec.Endpoint,
-		PathStyle:    spec.Addressing == addressingPath,
-		CABundlePath: f.caBundlePath,
+		Region:    spec.Region,
+		Endpoint:  spec.Endpoint,
+		PathStyle: spec.Addressing == addressingPath,
 	}
 	if ref := spec.CredentialsSecretRef; ref != nil {
 		config.Credentials = aws.CredentialsProviderFunc(func(ctx context.Context) (aws.Credentials, error) {

@@ -226,7 +226,7 @@ type sweepTarget struct {
 }
 
 // sweepTargets returns the stores of one sweep: the Ready and terminating
-// SnapshotStores, and the configured store when no SnapshotStore describes it.
+// SnapshotStores, and the storage base path when no SnapshotStore describes it.
 func (q *Queue) sweepTargets(ctx context.Context) ([]sweepTarget, error) {
 	var targets []sweepTarget
 	var errs []error
@@ -241,13 +241,8 @@ func (q *Queue) sweepTargets(ctx context.Context) ([]sweepTarget, error) {
 			}
 		}
 	}
-	if !configuredCovered {
-		backend, err := q.backend()
-		if err != nil {
-			errs = append(errs, err)
-		} else {
-			targets = append(targets, sweepTarget{storeID: q.config.StoreID, backend: backend})
-		}
+	if backend, registered := q.registry.Get(q.configuredBackend); registered && !configuredCovered {
+		targets = append(targets, sweepTarget{storeID: q.config.StoreID, backend: backend})
 	}
 	return targets, errors.Join(errs...)
 }

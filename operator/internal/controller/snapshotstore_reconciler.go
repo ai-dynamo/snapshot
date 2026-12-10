@@ -39,6 +39,11 @@ const (
 	ReasonClaimNotMounted        = "ClaimNotMounted"
 	ReasonStoreUnreachable       = "StoreUnreachable"
 	ReasonCredentialsUnavailable = "CredentialsUnavailable"
+	// ReasonRestoreSettingsMismatch is on an S3 store whose CA bundle differs
+	// from the one PageBroker started with. The native restore engine trusts
+	// only the startup bundle, so such a store could checkpoint and never
+	// restore.
+	ReasonRestoreSettingsMismatch = "RestoreSettingsMismatch"
 	// ReasonStoreTerminating is on a store that is being deleted while
 	// content uses it.
 	ReasonStoreTerminating = "StoreTerminating"
@@ -80,6 +85,9 @@ type SnapshotStoreReconciler struct {
 	BindingEnabled   bool
 	// MountPath returns the mount path of a claim.
 	MountPath func(claimName string) (string, bool)
+	// StartupCABundle is the CA bundle that PageBroker started with. Empty
+	// means the system roots.
+	StartupCABundle func() ([]byte, error)
 	// AgentAccess keeps the Role that lets the agent read the Secret of a store.
 	// Nil leaves the Role alone.
 	AgentAccess *AgentStoreAccess

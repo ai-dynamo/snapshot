@@ -5,7 +5,6 @@ package maintenance
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/ai-dynamo/snapshot/operator/internal/maintenance/backends"
@@ -43,25 +42,17 @@ type BackendRegistry struct {
 	backends map[string]Backend
 }
 
-// Init registers only the one configured backend; Stage 1 supports a single
-// configured store per installation.
-func (r *BackendRegistry) Init(ctx context.Context, cfg operatortypes.ArtifactCleanupConfig) error {
+// Init registers the backend of the configured storage base path. Content with
+// no store binding and failed SnapshotJob attempts live there. An S3 store has
+// no base path; its content is bound, so the SnapshotStore that it names
+// serves it.
+func (r *BackendRegistry) Init(_ context.Context, cfg operatortypes.ArtifactCleanupConfig) error {
 	configuredBackend := cfg.BackendType
 	if configuredBackend == "" {
 		configuredBackend = backends.NamePVC
 	}
-	switch strings.ToUpper(configuredBackend) {
-	case backends.NamePVC:
+	if strings.EqualFold(configuredBackend, backends.NamePVC) {
 		r.register(backends.NewPVCBackend(cfg.BasePath))
-	case backends.NameS3:
-		if cfg.S3 == nil {
-			return fmt.Errorf("s3 maintenance backend configured without an s3 config")
-		}
-		s3Backend, err := backends.NewS3Backend(ctx, backends.NewS3Config(*cfg.S3))
-		if err != nil {
-			return fmt.Errorf("construct S3 maintenance backend: %w", err)
-		}
-		r.register(s3Backend)
 	}
 	return nil
 }

@@ -544,3 +544,35 @@ func TestSweepDeletesNothingWhenTheClusterIDIsUnknown(t *testing.T) {
 		assert.DirExists(t, kept, "without a cluster ID no directory can be shown to belong to this cluster")
 	}
 }
+
+func TestContentBoundToAStoreThatNoStoreHasIsInactiveEvenWithAConfiguredStore(t *testing.T) {
+	// The configured store can have another ID than the content, or the same one: no store serves the
+	// content in either case, and the content never falls back to the configured store.
+	for _, configuredStoreID := range []string{"", "id-other", "id-gone"} {
+		t.Run("configured store ID "+configuredStoreID, func(t *testing.T) {
+			content := storeContent("content", "uid-1", "", "id-gone", snapshotv1alpha1.ReclaimPolicyDelete)
+			content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
+				Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "artifacts/uid-1/containers/main"}},
+			}
+			q, _ := storeQueue(t, pvcStores{}, content)
+			q.config.StoreID = configuredStoreID
+
+			err := q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-1"))
+
+			require.ErrorIs(t, err, errStoreInactive)
+			assert.Contains(t, finalizers(t, q, "content"), PodSnapshotContentArtifactCleanupFinalizer)
+		})
+	}
+}
+
+func TestSweepTargetsAreTheStoresAloneWhenTheConfiguredBackendHasNoImplementation(t *testing.T) {
+	base := t.TempDir()
+	q, _ := storeQueue(t, pvcStores{"team-a": base}, readyStore("team-a", "id-a"))
+	q.configuredBackend = "S3"
+
+	targets, err := q.sweepTargets(context.Background())
+
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	assert.Equal(t, "team-a", targets[0].name)
+}
