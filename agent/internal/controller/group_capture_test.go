@@ -455,6 +455,12 @@ func TestMemberStartProtectsCleanup(t *testing.T) {
 						failRead = scenario == "lost reply and failed read"
 						return errors.New("lost finalizer patch reply")
 					case "delete before start":
+						// Observe the finalizer-only version first. It satisfies the
+						// old predicate while deletion cleanup is still ineligible.
+						h.observedContent(content, func(cached *snapshotv1alpha1.PodSnapshotContent) bool {
+							return slices.Contains(cached.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) &&
+								cached.DeletionTimestamp == nil
+						})
 						return c.Delete(ctx, current.DeepCopy())
 					default:
 						return nil
@@ -501,7 +507,8 @@ func TestMemberStartProtectsCleanup(t *testing.T) {
 			t.Log("Settle the failed or deleted work order without changing the source")
 			assert.Zero(t, dumps)
 			h.observedContent(content, func(live *snapshotv1alpha1.PodSnapshotContent) bool {
-				return slices.Contains(live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer)
+				return slices.Contains(live.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) &&
+					(scenario != "delete before start" || live.DeletionTimestamp != nil)
 			})
 			h.capture(content.Name)
 			assert.Zero(t, dumps)
