@@ -328,7 +328,14 @@ N/A
 - A container created during a restore is restored once that restore ends.
 - A Pod restored before an agent upgrade, with no record, that the controller run leaves alone.
 
-**End-to-end.** In the lifecycle suite ([test_snapshot_lifecycle.py](../../../e2e/tests/test_snapshot_lifecycle.py)), on CPU and GPU nodes, a restore Pod with `restartPolicy: Always` whose restored process exits is restored again in the same Pod. Its container waits on `/tmp/snapshot-restore/restore-complete`. The condition shows `RestoreRepeated`, and the restored process matches the source.
+**End-to-end.** In the lifecycle suite ([test_snapshot_lifecycle.py](../../../e2e/tests/test_snapshot_lifecycle.py)), on CPU and GPU nodes:
+
+- A restore Pod with `restartPolicy: Always` whose restored process exits is restored again in the same Pod. Its container waits on `/tmp/snapshot-restore/restore-complete`. The condition shows `RestoreRepeated`, and the restored process matches the source.
+- The same case in the lane without the restore proxy ([e2e-cpu.yaml](../../../.github/workflows/e2e-cpu.yaml), "Run CPU tests without the restore proxy").
+- [Story 2](#story-2-a-restore-fails-while-the-node-is-busy): a restore that fails, then a restore in the next container that succeeds.
+- An agent restart between the two restores, so the agent reads the annotation.
+
+In the upgrade suite ([e2e-upgrade.yaml](../../../.github/workflows/e2e-upgrade.yaml)), an upgrade from the previous release, with a Pod that the previous release restored.
 
 ### Graduation Criteria
 
