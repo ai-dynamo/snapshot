@@ -786,6 +786,9 @@ func TestGroupCaptureWakesWhenTheLocalCleanupClaimSettles(t *testing.T) {
 	h.step()
 	h.observedContent(content, func(c *snapshotv1alpha1.PodSnapshotContent) bool { return c.DeletionTimestamp != nil })
 	h.observedContent(successor, func(*snapshotv1alpha1.PodSnapshotContent) bool { return true })
+	require.Eventually(t, func() bool {
+		return h.captureEnqueues.count(successor.Name) > 0
+	}, time.Second, time.Millisecond)
 	initial := h.captureEnqueues.count(successor.Name)
 
 	t.Log("Clean up the old container and wake on the released local claim")
