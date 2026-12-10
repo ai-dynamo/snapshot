@@ -95,6 +95,7 @@ spec:
             - {{ printf "--cuinterpose-image-pull-policy=%s" .Values.image.agent.pullPolicy | quote }}
             - {{ printf "--source-pod-seccomp-profile=%s" (ternary "profiles/block-iouring.json" "" .Values.seccomp.applyToSourcePods) | quote }}
             - --snapshot-storage-config=/etc/snapshot/storage.yaml
+            - {{ printf "--default-snapshot-store=%s" .Values.storage.defaultStoreName | quote }}
             {{- if .Values.operator.bindNewContents }}
             - --bind-new-contents=true
             {{- end }}
@@ -124,6 +125,7 @@ spec:
             {{- if .Values.storage.s3.credentialsSecretRef }}
             - {{ printf "--artifact-cleanup-s3-credentials-path=%s/%s" (include "snapshot.s3CredentialsMountDir" .) .Values.storage.s3.credentialsSecretKey | quote }}
             {{- end }}
+            - --snapshot-s3-access-settings=/etc/snapshot/s3-access.yaml
             - --pagebroker-s3-settings=/etc/snapshot/pagebroker-s3.yaml
             {{- if .Values.storage.s3.caBundleConfigMapRef }}
             - {{ printf "--artifact-cleanup-s3-ca-bundle-path=%s" (include "snapshot.s3CABundlePath" .) | quote }}
@@ -185,6 +187,8 @@ spec:
               - key: storage.yaml
                 path: storage.yaml
               {{- if eq .Values.storage.type "s3" }}
+              - key: s3-access.yaml
+                path: s3-access.yaml
               - key: pagebroker-s3.yaml
                 path: pagebroker-s3.yaml
               {{- end }}

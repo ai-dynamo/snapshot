@@ -34,6 +34,8 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
 	storageConfigPath := flag.String("snapshot-storage-config", "", "Path to resolved storage configuration shared with PageBroker")
+	s3AccessSettingsPath := flag.String("snapshot-s3-access-settings", "",
+		"Path to the access settings of the configured S3 store (credentials Secret, addressing, HTTP permission, CA bundle ConfigMap)")
 	artifactCleanupConfig := bindArtifactCleanupFlags(flag.CommandLine)
 	artifactCleanupS3CredentialsPath, artifactCleanupS3CABundlePath := bindArtifactCleanupS3Flags(flag.CommandLine)
 	cuInterposeConfig := bindCuInterposeFlags(flag.CommandLine)
@@ -63,9 +65,12 @@ func main() {
 		ctrl.Log.Error(err, "invalid pod group configuration")
 		os.Exit(1)
 	}
-	storageCfg, storeID := mustStorageConfig(*storageConfigPath)
-	captureStoreID, err := newContentStoreID(storeID, *bindNewContents)
-	if err != nil {
+	storageCfg, storeID := mustStorageConfig(*storageConfigPath, *s3AccessSettingsPath)
+	if err := validateContentBinding(storeID, *bindNewContents); err != nil {
+		ctrl.Log.Error(err, "invalid content binding configuration")
+		os.Exit(1)
+	}
+	if err := validateSnapshotNamespace(os.Getenv("POD_NAMESPACE"), *bindNewContents); err != nil {
 		ctrl.Log.Error(err, "invalid content binding configuration")
 		os.Exit(1)
 	}
@@ -115,13 +120,9 @@ func main() {
 		ctrl.Log.Info("configured S3 cleanup credentials", "source", artifactCleanupConfig.S3.CredentialSource())
 	}
 
-	scheme := runtime.NewScheme()
-	if err := clientgoscheme.AddToScheme(scheme); err != nil {
-		ctrl.Log.Error(err, "unable to register client-go scheme")
-		os.Exit(1)
-	}
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		ctrl.Log.Error(err, "unable to register API types")
+	scheme, err := newScheme()
+	if err != nil {
+		ctrl.Log.Error(err, "unable to register the API types")
 		os.Exit(1)
 	}
 
@@ -178,13 +179,16 @@ func main() {
 		NonCacheReadClient:    mgr.GetAPIReader(),
 		Recorder:              mgr.GetEventRecorderFor("podsnapshot-controller"),
 		TestFailureAnnotation: *testFailureAnnotation,
-		StoreID:               captureStoreID,
+		BindNewContents:       *bindNewContents,
+		DefaultStoreName:      *defaultSnapshotStore,
+		CleanupStoreID:        storeID,
 	}
 	if err := podSnapshotReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up PodSnapshot controller")
 		os.Exit(1)
 	}
 
+	mustAddDefaultSnapshotStoreCreator(mgr, *defaultSnapshotStore, storageCfg)
 	mustSetupSnapshotStoreController(mgr, &controller.SnapshotStoreReconciler{
 		Prober:           storageprobe.Default{},
 		Namespace:        snapshotNamespace,
@@ -220,6 +224,9 @@ func main() {
 		Recorder:                mgr.GetEventRecorderFor("snapshotjob-controller"),
 		CuInterposeContainer:    *cuInterposeConfig,
 		SourcePodSeccompProfile: *sourcePodSeccompProfile,
+		BindNewContents:         *bindNewContents,
+		DefaultStoreName:        *defaultSnapshotStore,
+		CleanupStoreID:          storeID,
 	}
 	if err := snapshotJobReconciler.SetupWithManager(mgr); err != nil {
 		ctrl.Log.Error(err, "unable to set up SnapshotJob controller")
@@ -247,6 +254,18 @@ func operatorCacheOptions() cache.Options {
 }
 
 // setupPodGroupControllers registers shared indexes before the pod group controllers.
+// newScheme returns the scheme with the client-go types and the Snapshot API types.
+func newScheme() (*runtime.Scheme, error) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("register client-go scheme: %w", err)
+	}
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, fmt.Errorf("register API types: %w", err)
+	}
+	return scheme, nil
+}
+
 func setupPodGroupControllers(mgr ctrl.Manager, podGroups *podGroupConfig, agentSelector labels.Selector) error {
 	if !podGroups.enabled {
 		return nil

@@ -225,6 +225,7 @@ func buildPodSnapshot(sj *snapshotv1alpha1.SnapshotJob, pod *corev1.Pod) (*snaps
 		sj.Spec.PodSnapshotTemplate.Containers,
 	)
 	snap.Spec.CheckpointRetryLimit = sj.Spec.PodSnapshotTemplate.CheckpointRetryLimit
+	snap.Spec.SnapshotStoreName = sj.Spec.PodSnapshotTemplate.SnapshotStoreName
 	return snap, nil
 }
 
