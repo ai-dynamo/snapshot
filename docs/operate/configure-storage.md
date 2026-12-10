@@ -92,9 +92,6 @@ bucket instead, set `storage.type: s3`.
 
 ### S3 Requirements
 
-- The S3 backend ships with the agent and PageBroker images of a Snapshot
-  release newer than v0.2.0. See
-  [S3 Snapshot Store](../get-started/prerequisites.md#s3-snapshot-store)
 - `storage.type: s3` requires `operator.bindNewContents: true`, because S3 has no
   legacy local-path checkpoint mode. The chart fails the render without it. See
   [Enable Artifact Addressing](#enable-artifact-addressing) for the rollout order
