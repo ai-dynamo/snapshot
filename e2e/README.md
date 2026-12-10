@@ -43,10 +43,17 @@ passes it through `SNAPSHOT_E2E_SNAPSHOT_TAG`.
 The GPU suites share one host cluster, and each installs a Snapshot agent on
 every GPU node. Before a GPU, framework, or upgrade suite creates its vCluster,
 `snapshot_e2e.infra.suite_slot` creates the suite's host namespace and waits
-for a suite slot. Up to six suites run at once, in the order their host
-namespaces were created. A suite that finds no slot in 175 minutes fails with a
-`No suite slot` error that names the suites holding the slots. A suite that
-cannot list the host namespaces runs without a slot and warns
+for a suite slot. Suites start in the order their host namespaces were created.
+The slot count is how many suites fit in the room other workloads leave on the
+tightest GPU node and in the free GPUs on the nodes the suite's workloads can
+use. Once two or more fit, one is kept as headroom. When the count cannot be
+worked out, because the nodes or Pods cannot be read, no GPU node qualifies, or
+a request cannot be parsed, the suite keeps its last count, or uses 6 slots if
+it has none yet. A suite waiting for a slot logs how the count was worked out.
+A suite that finds no slot in 175 minutes fails with a `No suite slot` error
+that names the suites holding the slots. A suite that
+cannot list the host namespaces keeps waiting and tries again. A suite that is
+not allowed to list them runs without a slot and warns
 `Running without a suite slot`.
 
 To see the suites in line, oldest first, run this against the host cluster:
@@ -59,6 +66,10 @@ A suite frees its slot when its cleanup deletes its host namespace, even when
 the suite fails or is cancelled. A run that loses its runner keeps its slot
 until a later suite deletes host namespaces older than 12 hours.
 
+Each suite's vCluster control plane requests 500m CPU and 1 GiB of memory. The
+scheduler puts it on a node with no other suite's control plane when it can.
+The slot count uses only the room on the GPU nodes.
+
 ### Pull requests
 
 Pull requests are tested by `e2e-pr.yaml` on their copy-pr-bot mirror branch
@@ -68,11 +79,12 @@ mirrored automatically; any other needs a maintainer's `/ok to test <sha>`.
 
 On each mirror push the workflow first checks whether the pull request touches
 the images, chart, CRDs, harness, or these workflows, comparing against where it
-branched from `main`. If it does, the CPU suite runs while the operator, agent,
-and pagebroker images are built from the mirrored commit and pushed to GHCR as
-`v0.0.0-pull-request-<number>-g<sha8>`. The GPU suite in `e2e.yaml` and the
-framework suites in `e2e-frameworks.yaml` run only once both succeed, and
-install those images rather than main's. They install them under a tag that
+branched from `main`. If it does, the operator, agent, and pagebroker images
+are built from the mirrored commit and pushed to GHCR as
+`v0.0.0-pull-request-<number>-g<sha8>`. The CPU suite installs those images
+rather than main's. The GPU suite in `e2e.yaml` and the framework suites in
+`e2e-frameworks.yaml` run only once the CPU suite succeeds, and install the
+same images. The suites install them under a tag that
 the `Verify candidate images` job adds for each run attempt,
 `v0.0.0-pull-request-<number>-g<sha8>-<run_id>-<run_attempt>`. A re-run pushes
 new images under the per-commit tag, and a node that resolved that tag in an
@@ -88,9 +100,11 @@ pull request images seven days after they are pushed.
 
 ### CPU Mode (k3d)
 
-`e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart and running `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
+On a pull request, `e2e-cpu.yaml` builds no image. The k3d node pulls the candidate agent and PageBroker images from GHCR, and the installer checks their digests. The CPU tests need an operator with the test hooks, which the candidate operator does not have. The `Build operator image with test hooks` job of `e2e-pr.yaml` builds it from the start of the run and passes it as a workflow artifact. The CPU job imports that image into the node. The `Verify agent restore bundle` job of `e2e-pr.yaml` checks the restore bundle against an older userspace.
 
-`hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
+A manual run of `e2e-cpu.yaml` builds the operator, agent, and PageBroker images while creating a k3d cluster. It pushes the images to the cluster's disposable registry and waits for all four tasks before installing the chart. `hack/ci-prepare-cpu-e2e.sh` reports a failed worker's name and exit status, stops its peers, and retains logs on failure or cancellation. The phase summary counts preparation once and lists overlapping image builds separately. Image builds share `hack/ci-build-image.sh` with the build action and only read the standard image caches.
+
+Both kinds of run then execute `pytest -m cpu`. Ordinary CPU tests use three workers; serial tests run alone. Older-runtime tests without the restore proxy run afterwards.
 
 The CPU workflow and local runner set `SNAPSHOT_E2E_CPU_ONLY=true`. This
 explicit mode requires direct setup and exactly one ready, schedulable node.
@@ -190,8 +204,8 @@ it with the credentials Secret and a default bucket, then prints the chart value
 `SNAPSHOT_E2E_S3_ACCESS_KEY` and `SNAPSHOT_E2E_S3_SECRET_KEY`, because the store listens
 on the node network and must not use a default login; the workflow generates both per job.
 The store runs on the host
-network because the agent pod, which hosts PageBroker, does too and cannot resolve
-cluster service names. The job derives `SNAPSHOT_E2E_S3_PORT` and
+network, where the agent pod, which hosts PageBroker, runs too and reaches it at
+the node address. The job derives `SNAPSHOT_E2E_S3_PORT` and
 `SNAPSHOT_E2E_S3_CONSOLE_PORT` from the run id, so two runs on one node do not collide. In S3 mode
 the test needs no S3 client of its own: it checks the descriptor in the
 PodSnapshotContent status and that nothing was written to the checkpoint volume.
@@ -311,9 +325,9 @@ and checks that their operator and agent images and chart are published. It
 prints a JSON list of `{tag, chart_version}` and drops the version under test:
 
 ```bash
-# Latest release
+# Latest published release
 python3 hack/resolve-snapshot-image-tag.py --from ""
-# Newest patch release of each of the last 3 minor versions
+# Newest published patch release of each of the last 3 minor versions
 python3 hack/resolve-snapshot-image-tag.py --from-minor-versions 3
 # Specific release tags and main commits
 python3 hack/resolve-snapshot-image-tag.py --from v0.1.0,1a2b3c4d
@@ -321,6 +335,12 @@ python3 hack/resolve-snapshot-image-tag.py --from v0.1.0,1a2b3c4d
 
 Only main and release-branch commits are published, so a feature-branch commit
 cannot be used. Set `GH_TOKEN` to avoid GitHub API rate limits.
+
+A version you name with `--from` must be published, or the script fails. When
+the script picks the releases itself, it passes over a release that has no
+images or chart in GHCR and prints a warning. It then takes the next patch
+release down in the same minor version, and leaves out a minor version that has
+no published release.
 
 ## Upgrade Tests
 
@@ -391,7 +411,8 @@ and upgrades to the version under test.
 The versions to upgrade from are the newest patch release of each of the last
 `UPGRADE_FROM_MINOR_VERSIONS` (3) minor versions, prereleases excluded. With
 fewer minor versions, the newest patch release of each existing minor version
-is tested.
+is tested. The run passes over a release that has no images or chart in GHCR.
+See [Installing a Published Version](#installing-a-published-version).
 
 | Trigger | Profile | Configs | Skipping |
 | --- | --- | --- | --- |

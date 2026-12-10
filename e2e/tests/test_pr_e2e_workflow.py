@@ -52,6 +52,54 @@ def test_gpu_suites_check_the_running_images_against_the_candidate(jobs):
         assert env["SNAPSHOT_E2E_IMAGE_DIGESTS"] == "${{ inputs.image_digests || '' }}"
 
 
+def test_cpu_suite_installs_the_candidate_and_the_operator_with_test_hooks(jobs):
+    cpu = jobs["cpu"]
+    assert set(cpu["needs"]) == {"candidate", "operator_test_hooks"}
+    publish = step(jobs["operator_test_hooks"], "Publish image")
+    assert publish["with"]["overwrite"] is True
+    # As long as hack/prune-ghcr.py keeps the candidate images.
+    assert publish["with"]["retention-days"] == 7
+    assert cpu["with"] == {
+        "snapshot_tag": "${{ needs.candidate.outputs.tag }}",
+        "image_digests": "${{ needs.candidate.outputs.digests }}",
+        "operator_artifact": publish["with"]["name"],
+    }
+    build = step(jobs["operator_test_hooks"], "Build image")["with"]
+    assert "--build-arg GO_BUILD_TAGS=snapshot_e2e" in build["build_args"]
+    assert build["push"] == "false"
+
+    called = yaml.safe_load((ROOT / cpu["uses"]).read_text())
+    assert set(cpu["with"]) <= set(called[True]["workflow_call"]["inputs"])
+    # The name the CPU job installs the operator under.
+    assert called["env"]["IMAGE_REGISTRY"] == build["registry"]
+    assert called["env"]["IMAGE_TAG"] == build["tags"]
+    job = called["jobs"]["cpu-e2e"]
+    # Every step that builds or pushes an image is for a manual run only.
+    for name in (
+        "Create the image registry",
+        "Set up Docker Buildx",
+        "Log in to GHCR",
+        "Build images and create k3d cluster",
+        "Verify the bundled tar on an older placeholder",
+    ):
+        assert step(job, name)["if"] == "${{ !inputs.snapshot_tag }}"
+    install = step(job, "Install Snapshot")["run"]
+    assert "jq -c 'del(.operator)'" in install
+
+
+def test_the_restore_bundle_check_does_not_delay_the_candidate(jobs):
+    bundle = jobs["agent_bundle"]
+    assert bundle["needs"] == "changes"
+    check = step(bundle, "Verify the bundled tar on an older placeholder")
+    assert "hack/verify-bundle-glibc.sh" in check["run"]
+    assert "Verify the bundled tar on an older placeholder" not in [
+        s.get("name") for s in jobs["images"]["steps"]
+    ]
+    # A bundle that fails the check stops the run before the GPU runners.
+    for suite in GPU_SUITES:
+        assert "agent_bundle" in jobs[suite]["needs"]
+
+
 def test_candidate_checks_every_built_image(jobs):
     images = jobs["images"]["strategy"]["matrix"]["image"]
     script = step(jobs["candidate"], "Tag this attempt's images and check their digests")["run"]

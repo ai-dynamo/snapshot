@@ -28,6 +28,7 @@ func TestCheckWritePath(t *testing.T) {
 		{"any volume", "/data/released", true},
 		{"own file in the control volume", podcontract.SnapshotControlMountPath + "/released", true},
 		{"Snapshot's file in the control volume", podcontract.SnapshotControlMountPath + "/" + podcontract.RestoreCompleteFile, false},
+		{"the cold-start request in the control volume", podcontract.SnapshotControlMountPath + "/" + podcontract.ColdStartFile, false},
 		{"Snapshot's file name elsewhere", "/data/" + podcontract.RestoreCompleteFile, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
