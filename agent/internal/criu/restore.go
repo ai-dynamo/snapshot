@@ -185,8 +185,8 @@ func BuildRestoreOpts(m *types.CheckpointManifest, cgroupRoot, lsmProfile, lsmMo
 	// therefore inert, and it keeps criu from forking iptables-restore, which
 	// the injected bundle does not carry.
 	//
-	// Do NOT mirror this into BuildDumpOpts. Dump is where lock_connection
-	// actually protects the C/R window for tcpEstablished connections.
+	// A dump skips the lock only when the agent holds the container's traffic
+	// itself: see SkipNetworkLock.
 	criuOpts.NetworkLock = criurpc.CriuNetworkLockMethod_SKIP.Enum()
 
 	if cgroupRoot != "" && shouldSetCgroupRoot(criuOpts.GetManageCgroupsMode()) {
