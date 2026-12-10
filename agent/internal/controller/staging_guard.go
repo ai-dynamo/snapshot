@@ -14,9 +14,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
-	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
-	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
 // reasonImageTooLarge ends a capture this node can never stage. Staging that is
@@ -54,23 +52,6 @@ func (w *NodeController) checkStagingCapacity(ctx context.Context, containerPID 
 			minimum, total, shortfall)
 	}
 	return nil
-}
-
-// capturesDirectly reports whether the capture writes its image to the store
-// and not to staging. That is a GPU capture through PageBroker, unless its
-// store is an object store. Any doubt reads as staged, so the refusal stands.
-func (w *NodeController) capturesDirectly(ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, containerPID int) bool {
-	if !w.config.CustomStorageAvailable || w.cudaProcessesFn == nil {
-		return false
-	}
-	if binding := content.Spec.Storage; binding != nil {
-		storage, err := w.resolveStorage(ctx, binding)
-		if err != nil || !pagebroker.IsFilesystemStore(storage) {
-			return false
-		}
-	}
-	pids := snapshotruntime.ProcessTreePIDs(containerPID)
-	return len(w.cudaProcessesFn(ctx, pids, logr.FromContextOrDiscard(ctx))) > 0
 }
 
 // refineFullStaging separates the storage conditions a part-written dump can hit.

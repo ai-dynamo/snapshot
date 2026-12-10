@@ -6,6 +6,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -97,17 +98,16 @@ func TestCheckStagingCapacityIgnoresWhatOtherCapturesHold(t *testing.T) {
 	assert.NoError(t, w.checkStagingCapacity(context.Background(), 1))
 }
 
-// The refusal has to reach the work order, or the capture suspends a workload
-// the node was never going to be able to stage.
+// The executor refuses a staged capture that is too large before it prepares
+// it. The refusal has to reach the work order under its own reason, and it is
+// not retried, because the size of staging does not change.
 func TestReconcileCaptureRecordsImageTooLarge(t *testing.T) {
 	content := makeWorkOrder("content-a", "node-a", "a")
 	pod := makeSourcePod()
-	fc := &fakeCheckpointer{}
+	refusal := &executor.StagingCapacityError{Err: errors.New("image needs at least 4 bytes of staging")}
+	fc := &fakeCheckpointer{err: fmt.Errorf("checkpoint: %w", refusal)}
 	w := makeNodeController(t, fc, content, pod)
 	w.runtime = &fakeRuntime{resolveContainerPID: 7}
-	w.config.PageBroker.StagingPath = "/pagebroker/staging"
-	w.stagingCapacityFn = func(string) (int64, error) { return 1 << 30, nil }
-	w.minimumImageSizeFn = func(string, []int) (int64, error) { return 4 << 30, nil }
 
 	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
 
@@ -115,26 +115,7 @@ func TestReconcileCaptureRecordsImageTooLarge(t *testing.T) {
 	require.True(t, isContentFailed(got))
 	assert.Equal(t, reasonImageTooLarge,
 		meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed).Reason)
-	assert.False(t, fc.wasCalled(), "a capture refused for size must not suspend the workload")
-}
-
-// A direct GPU capture writes to the store, so a staging volume smaller than
-// the image does not refuse it.
-func TestReconcileCaptureDoesNotRefuseADirectCaptureForStagingSize(t *testing.T) {
-	content := makeWorkOrder("content-a", "node-a", "a")
-	pod := makeSourcePod()
-	fc := &fakeCheckpointer{}
-	w := makeNodeController(t, fc, content, pod)
-	w.runtime = &fakeRuntime{resolveContainerPID: 7}
-	w.config.PageBroker.StagingPath = "/pagebroker/staging"
-	w.config.CustomStorageAvailable = true
-	w.stagingCapacityFn = func(string) (int64, error) { return 1 << 30, nil }
-	w.minimumImageSizeFn = func(string, []int) (int64, error) { return 4 << 30, nil }
-	w.cudaProcessesFn = func(context.Context, []int, logr.Logger) []int { return []int{7} }
-
-	require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
-
-	assert.True(t, fc.wasCalled(), "a direct capture must run whatever the staging size")
+	assert.Equal(t, captureFailure{reason: reasonImageTooLarge}, classifyCaptureFailure(fc.err))
 }
 
 // The preflight only ever establishes "too big", never "fits", so a capture it
