@@ -55,6 +55,9 @@ While discussing [SNEP-247](https://github.com/ai-dynamo/snapshot/pull/836), whi
 
 - **A retry limit or an opt-out.** Every start after the restore ended gets a new restore. Retrying a failed restore in place, with a limit, is [#247](https://github.com/ai-dynamo/snapshot/issues/247), with its SNEP in [#836](https://github.com/ai-dynamo/snapshot/pull/836).
 - **Moving the other files on the control volume.** The source container clears its own `ready-for-snapshot` before it initializes ([Workload Contract](../../reference/workload-contract.md#checkpoint-source-workload)). The restore proxy stays on the volume.
+- **Restoring a Pod group member again.** The agent will not restore a group restore Pod again ([Finding a container that started again](#finding-a-container-that-started-again)). The agent's part of group restore, from [SNEP-324](https://github.com/ai-dynamo/snapshot/pull/325), is not on `main` yet ([#934](https://github.com/ai-dynamo/snapshot/pull/934)). That work will need to follow this change:
+  - A group member uses the same startup gate and restore proxy, so it will read its results in `/tmp/snapshot-restore`. The agent must write them there for a group member too.
+  - A member's container that starts again finds no result, and the group startup gate does not expire. The agent must end that container, for example with `restore-failed` in its `/tmp`, so it exits with code 112.
 
 ## Proposal
 
@@ -201,6 +204,7 @@ if req.PostRestoreFile != "" {
   - It will read each destination's running container ID from the Pod status ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L1702-L1712)).
   - When the running and recorded IDs differ, the destination runs a new container, and the controller will restore it again.
   - It will leave a Pod without `nvidia.com/restore-container-ids` alone, since an agent older than this change restored it.
+  - It will leave a group restore Pod alone. The controller handles only Pods with `nvidia.com/restore-from` ([controller.go](https://github.com/ai-dynamo/snapshot/blob/640147f4ea100674d8df02ed2991f11b6e59fd75/agent/internal/controller/controller.go#L501-L507)), and a group restore Pod must not carry it ([restore_group.go](https://github.com/ai-dynamo/snapshot/blob/e2fd29e8f722449957dbe78ac7f2c8dddcc7e1d1/api/podcontract/restore_group.go#L41-L43)). Its `nvidia.com/RestoreStarted` condition already says that the agent never runs CRIU in it again ([restore_status.go](https://github.com/ai-dynamo/snapshot/blob/e2fd29e8f722449957dbe78ac7f2c8dddcc7e1d1/api/podcontract/restore_status.go#L44-L49)).
 
 ```go
 // startedAgain lists the destinations whose running container the record does not name.
@@ -341,6 +345,7 @@ N/A
 - A controller run that finds a container other than the recorded one sets the restore back in progress and restores it. A sibling keeps its restored process and gets its action again.
 - A container created during a restore is restored once that restore ends.
 - A Pod restored before an agent upgrade, with no record, that the controller run leaves alone.
+- A group restore Pod whose container starts again, which the controller run leaves alone.
 
 **End-to-end.** In the lifecycle suite ([test_snapshot_lifecycle.py](../../../e2e/tests/test_snapshot_lifecycle.py)), on CPU and GPU nodes:
 
