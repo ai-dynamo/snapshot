@@ -751,9 +751,10 @@ Before you set it to `false`, check that:
 ### Stage on Huge Pages
 
 The kubelet mounts the staging `emptyDir` as a tmpfs with default options, and
-that tmpfs uses 4 KiB pages. A staged S3 restore writes every page of the
-checkpoint to staging and frees it when the restore commits. On 4 KiB pages,
-that work takes most of the time of a large restore.
+that tmpfs uses the node's base page size, 4 KiB on x86-64. A staged S3
+restore writes every page of the checkpoint to staging and frees it when the
+restore commits. On base pages, that work takes most of the time of a large
+restore.
 
 In one 338 GB restore, staging on 2 MiB transparent huge pages gave these
 results:
@@ -763,11 +764,14 @@ results:
 | 4 KiB         | 8.2 GB/s  | 28 s   | 101 s   |
 | 2 MiB         | 20.5 GB/s | 1.1 s  | 38 s    |
 
-The 2 MiB results come from a staging tmpfs mounted with `huge=always`. With
+Both rows were measured on x86-64 with `restorePreallocate: false`,
+`restoreBatchBytes: 400000000000` and `s3Reader.concurrency: 32`; see
+[Restore Without Preallocation](#restore-without-preallocation). The 2 MiB
+results come from a staging tmpfs mounted with `huge=always`. With
 the `shmem_enabled=force` setting below and a staging tmpfs without `huge=`,
 the same restore also staged on 2 MiB pages, and commit took 2 s to 5 s
-instead of 28 s. On a node with fragmented memory, some pages can stay at
-4 KiB.
+instead of 28 s. On a node with fragmented memory, some pages can stay at the
+base page size.
 
 The chart cannot pass `huge=` to the `emptyDir`. On a node dedicated to
 snapshot workloads, turn on huge pages for every tmpfs on the node instead:
@@ -796,7 +800,10 @@ huge page can be partly empty. The huge page size is the node's PMD size, shown
 in `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`. It is 2 MiB on x86-64
 and on arm64 with 4 KiB base pages, and 512 MiB on arm64 with 64 KiB base
 pages. PageBroker admits a restore by the sum of its file sizes, not by the
-pages they use. All transfers in flight share one `stagingBytes` budget. When
+pages they use. Staged S3 restores and checkpoints in flight share one
+`stagingBytes` budget. On a PVC installation, a staged transfer with a PVC
+store is not counted against it but still uses staging space, so leave room for
+it in `sizeLimit`. When
 `stagingBytes` is omitted, it is the rendered `sizeLimit`, capped at 1 TiB, as
 [S3 Transfer Limits](../reference/helm-values.md#s3-transfer-limits)
 describes. Raising `sizeLimit` alone then raises the budget by the same amount
