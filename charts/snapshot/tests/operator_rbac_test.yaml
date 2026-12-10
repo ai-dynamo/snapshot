@@ -99,6 +99,8 @@ tests:
               - podgroupsnapshotcontents.nvidia.com
               - podgrouprestores.nvidia.com
               - snapshotstores.nvidia.com
+              - snapshotcachepolicies.nvidia.com
+              - snapshotnodecaches.nvidia.com
             verbs: ["get", "patch"]
 
   - it: lets the operator reconcile stores and name the cluster

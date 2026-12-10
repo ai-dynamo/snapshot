@@ -1,0 +1,228 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.19.0
+  name: snapshotnodecaches.nvidia.com
+spec:
+  group: nvidia.com
+  names:
+    kind: SnapshotNodeCache
+    listKind: SnapshotNodeCacheList
+    plural: snapshotnodecaches
+    singular: snapshotnodecache
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - description: Size in use
+      jsonPath: .status.used
+      name: Used
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SnapshotNodeCache lists the local copies of snapshots that one node should
+          hold, and reports the ones it holds. It has the name of its Node.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: SnapshotNodeCacheSpec lists the copies that one node should
+              hold.
+            properties:
+              snapshots:
+                description: Snapshots lists the copies that the node should hold.
+                items:
+                  description: NodeCacheSnapshot is one copy that a node should hold.
+                  properties:
+                    contentName:
+                      description: ContentName is the name of the PodSnapshotContent.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    contentUID:
+                      description: ContentUID is the UID of the PodSnapshotContent.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    name:
+                      description: Name is the name of the PodSnapshot that the copy
+                        is listed under.
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    namespace:
+                      description: Namespace is the namespace of the PodSnapshot that
+                        the copy is listed under.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    policies:
+                      description: |-
+                        Policies names the policies that select this copy for the node, in
+                        name order. When more policies select it, these are the first.
+                      items:
+                        maxLength: 253
+                        type: string
+                      maxItems: 4
+                      minItems: 1
+                      type: array
+                      x-kubernetes-list-type: set
+                    source:
+                      description: Source is set while the node may fill this copy.
+                      properties:
+                        from:
+                          description: From is where the copy comes from.
+                          enum:
+                          - Store
+                          type: string
+                      required:
+                      - from
+                      type: object
+                    unlistedPolicyCount:
+                      description: |-
+                        UnlistedPolicyCount counts the policies that select this copy beyond
+                        the listed names.
+                      format: int32
+                      minimum: 0
+                      type: integer
+                  required:
+                  - contentName
+                  - contentUID
+                  - name
+                  - namespace
+                  - policies
+                  type: object
+                maxItems: 500
+                type: array
+                x-kubernetes-list-map-keys:
+                - contentUID
+                x-kubernetes-list-type: map
+                x-kubernetes-validations:
+                - message: at most one entry can have a source
+                  rule: self.filter(s, has(s.source)).size() <= 1
+              unlistedSnapshotCount:
+                description: |-
+                  UnlistedSnapshotCount counts the selected snapshots beyond the listed
+                  entries. They are not filled.
+                format: int32
+                minimum: 0
+                type: integer
+            type: object
+          status:
+            description: SnapshotNodeCacheStatus reports the copies of one node.
+            properties:
+              maxSize:
+                anyOf:
+                - type: integer
+                - type: string
+                description: MaxSize is the configured size limit of the copies on
+                  the node.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+              snapshots:
+                description: Snapshots has one entry for each copy that the node tried
+                  to fill.
+                items:
+                  description: NodeCacheSnapshotStatus reports one copy on a node.
+                  properties:
+                    attempts:
+                      description: Attempts counts the failed fill attempts.
+                      format: int32
+                      maximum: 3
+                      minimum: 0
+                      type: integer
+                    contentUID:
+                      description: ContentUID is the UID of the PodSnapshotContent.
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    lastFailureTime:
+                      description: LastFailureTime is when the last attempt failed.
+                      format: date-time
+                      type: string
+                    message:
+                      description: Message describes the last failure.
+                      maxLength: 256
+                      type: string
+                    name:
+                      description: Name is the name of the PodSnapshot that the copy
+                        is listed under.
+                      maxLength: 253
+                      type: string
+                    namespace:
+                      description: Namespace is the namespace of the PodSnapshot that
+                        the copy is listed under.
+                      maxLength: 63
+                      type: string
+                    reason:
+                      description: Reason says why the copy is Failed.
+                      enum:
+                      - SizeLimit
+                      - RetriesExhausted
+                      - Missing
+                      type: string
+                    size:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      description: Size is the size of the copy, recorded when its
+                        fill ends.
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    state:
+                      description: State is the state of the copy.
+                      enum:
+                      - Pending
+                      - Ready
+                      - Failed
+                      type: string
+                  required:
+                  - contentUID
+                  - state
+                  type: object
+                  x-kubernetes-validations:
+                  - message: reason is allowed only with state Failed
+                    rule: '!has(self.reason) || self.state == ''Failed'''
+                maxItems: 500
+                type: array
+                x-kubernetes-list-map-keys:
+                - contentUID
+                x-kubernetes-list-type: map
+              updatedAt:
+                description: UpdatedAt is when the node last wrote the status.
+                format: date-time
+                type: string
+              used:
+                anyOf:
+                - type: integer
+                - type: string
+                description: Used is the total size of the Ready copies.
+                pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                x-kubernetes-int-or-string: true
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
