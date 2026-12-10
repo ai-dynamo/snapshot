@@ -513,6 +513,7 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 		name          string
 		captured      *types.PodGroupManifest
 		targetPodIP   string
+		wantMapError  string
 		wantStep      Step
 		wantMounted   bool
 		wantCommitted bool
@@ -540,14 +541,16 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			wantReason:  session.ReasonRefused,
 		},
 		{
-			name:        "the restore moves both members to one IP",
-			captured:    capturedAs("member-0", "member-0", "member-1"),
-			targetPodIP: "10.0.0.2",
-			wantStep:    StepAdmitGroup,
-			wantReason:  session.ReasonRefused,
+			name:         "the restore moves both members to one IP",
+			wantMapError: "both move to",
+			captured:     capturedAs("member-0", "member-0", "member-1"),
+			targetPodIP:  "10.0.0.2",
+			wantStep:     StepAdmitGroup,
+			wantReason:   session.ReasonRefused,
 		},
 		{
-			name: "a member's Pod IP at capture is not IPv4",
+			name:         "a member's Pod IP at capture is not IPv4",
+			wantMapError: "maps IPv4 addresses only",
 			captured: func() *types.PodGroupManifest {
 				captured := capturedAs("member-0", "member-0", "member-1")
 				captured.Members[1].PodIP = netip.MustParseAddr("fd00::2")
@@ -572,6 +575,14 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			peerEnded := runPeer(t, peer,
 				group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"}, group.Release)
 			base := writeGroupArtifact(t, tc.captured)
+			if tc.wantMapError != "" {
+				directory, err := nsmount.ResolveArtifactPath(base, "content", "main")
+				require.NoError(t, err)
+				manifest, err := types.ReadManifest(directory)
+				require.NoError(t, err)
+				manifest.CRIUDump.CRIU.TcpEstablished = true
+				require.NoError(t, types.WriteManifest(directory, manifest))
+			}
 
 			mounted := false
 			mounter := stoppingMounter{stop: func() error {
@@ -585,6 +596,9 @@ func TestGroupRestoreFailsTheAttemptAsRefusedUntilItCommits(t *testing.T) {
 			}
 			_, err := Restore(groupTestContext(t), &restoreFakeRuntime{}, testr.New(t), req, mounter)
 
+			if tc.wantMapError != "" {
+				require.ErrorContains(t, err, tc.wantMapError)
+			}
 			assert.Equal(t, tc.wantStep, StepOf(err), "%v", err)
 			assert.Equal(t, tc.wantMounted, mounted)
 			outcome := <-peerEnded
@@ -1979,10 +1993,20 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	ctx := groupTestContext(t)
 	peerEnded := make(chan error, 1)
 	go func() {
-		err := peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), CaptureID: "capture-1"})
-		// The peer's image has the other end of the member's connection.
-		publishConnections(ctx, peer, criu.MemberSockets{Candidates: []criu.TCPTuple{tcpTuple("10.0.0.2:6001", "10.0.0.1:40000")}})
-		for _, barrier := range []string{group.Admitted, group.SocketsRestored, group.Release} {
+		err := peer.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr("10.0.0.1"), CaptureID: "capture-1"})
+		if err == nil {
+			err = peer.Barrier(ctx, group.Admitted)
+		}
+		if err == nil {
+			// The peer must see an explicit empty record. An absent record
+			// would leave a real peer waiting until the session deadline.
+			var inventories [][]byte
+			inventories, err = peer.ExchangeConnections(ctx, []byte(`{"candidates":["10.0.0.2:6001>10.0.0.1:40000"]}`))
+			if err == nil {
+				assert.JSONEq(t, "{}", string(inventories[member.Rank()]))
+			}
+		}
+		for _, barrier := range []string{group.SocketsRestored, group.Release} {
 			if err == nil {
 				err = peer.Barrier(ctx, barrier)
 			}
@@ -2035,7 +2059,7 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	validateRestoredProcessFunc = func(string, int, logr.Logger) error { return nil }
 	req := RestoreRequest{
 		BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
-		TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+		TargetPodIP: "10.0.0.1", HostNetwork: true, WithoutProxy: true, SkipCompatCheck: true, Group: member,
 		GroupDestination:            testGroupRestoreDestination{},
 		PageBrokerControlSocketPath: socket, PageBrokerRestoreMode: "staged",
 	}
@@ -2044,7 +2068,7 @@ func TestGroupRestoreKeepsNoConnectionOfACaptureThatClosedThem(t *testing.T) {
 	// A hold could not be installed here, so a restore that tried fails.
 	require.NoError(t, err)
 	assert.Empty(t, held, "the connections the agent holds")
-	assert.Equal(t, []string{"--peer-ips", "10.0.0.2=10.0.0.2", "--peer-sync-fd", "3", "--keep-plan-fd", "4"}, passed,
+	assert.Equal(t, []string{"--peer-ips", "", "--peer-sync-fd", "3", "--keep-plan-fd", "4"}, passed,
 		"what the agent passes nsrestore")
 	assert.Empty(t, plan.Connections, "the connections the plan keeps")
 	require.NoError(t, member.Leave(ctx))

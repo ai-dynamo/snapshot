@@ -178,7 +178,7 @@ func TestRestoreKeepaliveOfTheProcessesOfACgroup(t *testing.T) {
 	}
 	outside := criu.TCPConnection{Local: h.connection.Remote, Remote: h.connection.Local, KeepAlive: true}
 
-	err := RestoreKeepalive(h.cgroup, []criu.TCPConnection{h.connection, outside})
+	err := RestoreKeepalive(t.Context(), h.cgroup, []criu.TCPConnection{h.connection, outside})
 	want := fmt.Sprintf("found 1 of the 2 connections that had SO_KEEPALIVE, and not %s to %s", outside.Local, outside.Remote)
 	if err == nil || err.Error() != want {
 		t.Errorf("RestoreKeepalive with a connection of a process outside the cgroup = %v, want %q", err, want)

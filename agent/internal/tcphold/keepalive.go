@@ -13,6 +13,7 @@
 package tcphold
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -40,23 +41,26 @@ import (
 // processes and where the hold on those connections is. A container's network
 // namespace has more in it than the container: the Pod's other containers,
 // and for a hostNetwork Pod every process of the node.
-func RestoreKeepalive(cgroupPath string, connections []criu.TCPConnection) error {
+func RestoreKeepalive(ctx context.Context, cgroupPath string, connections []criu.TCPConnection) error {
 	missing := keepaliveConnections(connections)
 	if len(missing) == 0 {
 		return nil
 	}
-	pids, err := cgroupProcesses(cgroupPath)
+	pids, err := cgroupProcesses(ctx, cgroupPath)
 	if err != nil {
 		return err
 	}
-	return restoreKeepalive(pids, missing)
+	return restoreKeepalive(ctx, pids, missing)
 }
 
 // cgroupProcesses returns the processes in the cgroup at cgroupPath and in
 // the cgroups below it.
-func cgroupProcesses(cgroupPath string) ([]int, error) {
+func cgroupProcesses(ctx context.Context, cgroupPath string) ([]int, error) {
 	var pids []int
 	err := filepath.WalkDir(cgroupPath, func(path string, entry fs.DirEntry, err error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var procs []byte
 		if err == nil {
 			if !entry.IsDir() {
@@ -89,16 +93,19 @@ func cgroupProcesses(cgroupPath string) ([]int, error) {
 // the processes of pids hold, and empties missing as it finds them. It visits
 // no further process once missing is empty, since a process it does not need
 // could only fail the restore.
-func restoreKeepalive(pids []int, missing keepaliveSet) error {
+func restoreKeepalive(ctx context.Context, pids []int, missing keepaliveSet) error {
 	expected := len(missing)
 	// The processes of one Pod share sockets, so each socket is set once.
 	done := make(map[string]bool)
 	var copyErrs []error
 	for _, pid := range pids {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if len(missing) == 0 {
 			return nil
 		}
-		copyErr, err := restoreProcessKeepalive(pid, missing, done)
+		copyErr, err := restoreProcessKeepalive(ctx, pid, missing, done)
 		if err != nil {
 			return err
 		}
@@ -129,7 +136,7 @@ func keepaliveNotFound(expected int, missing keepaliveSet, copyErrs []error) err
 // and records each socket in done. It looks at no further socket once missing
 // is empty. It returns the first socket it could not copy separately, since
 // another process may hold the same socket.
-func restoreProcessKeepalive(pid int, missing keepaliveSet, done map[string]bool) (copyErr, err error) {
+func restoreProcessKeepalive(ctx context.Context, pid int, missing keepaliveSet, done map[string]bool) (copyErr, err error) {
 	dir := fmt.Sprintf("/proc/%d/fd", pid)
 	fds, err := os.ReadDir(dir)
 	if err != nil {
@@ -143,6 +150,9 @@ func restoreProcessKeepalive(pid int, missing keepaliveSet, done map[string]bool
 		}
 	}()
 	for _, f := range fds {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if len(missing) == 0 {
 			break
 		}

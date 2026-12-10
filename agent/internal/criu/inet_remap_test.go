@@ -135,10 +135,11 @@ func TestConfigureInetRemapRejectsIPv6(t *testing.T) {
 func TestConfigureInetRemapSkipsWhenTcpEstablishedDisabled(t *testing.T) {
 	m := &types.CheckpointManifest{
 		K8s: types.SourcePodManifest{
-			PodIP: "10.0.0.11",
+			PodIP: "unused malformed IP",
 		},
 	}
 
+	t.Setenv(InetRemapEnvVar, "stale.map")
 	if err := ConfigureInetRemap(m, podIPMap(t, m, "10.1.4.21"), testr.New(t)); err != nil {
 		t.Fatalf("ConfigureInetRemap: %v", err)
 	}
@@ -185,6 +186,7 @@ func TestRestoreIPMap(t *testing.T) {
 				t.Fatalf("peers: %v", err)
 			}
 			m := &types.CheckpointManifest{K8s: types.SourcePodManifest{PodIP: tt.sourceIP}}
+			m.CRIUDump.CRIU.TcpEstablished = true
 			got, err := RestoreIPMap(m, tt.targetIP, peers)
 			if tt.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {

@@ -73,8 +73,11 @@ func (m IPMap) moved(addr netip.Addr) netip.Addr {
 // RestoreIPMap returns the IP map of one restore: this Pod's IP at capture,
 // from its manifest, mapped to targetPodIP, together with peers, which maps the
 // other members of the Pod's group. This Pod's own pair is left out when either
-// IP is unknown.
+// IP is unknown. A capture without established TCP needs no remap.
 func RestoreIPMap(m *types.CheckpointManifest, targetPodIP string, peers IPMap) (IPMap, error) {
+	if !m.CRIUDump.CRIU.TcpEstablished {
+		return nil, nil
+	}
 	ipMap := maps.Clone(peers)
 	if ipMap == nil {
 		ipMap = IPMap{}
