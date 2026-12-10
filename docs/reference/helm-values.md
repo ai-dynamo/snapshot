@@ -31,6 +31,10 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 
 ## Storage
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:a740073e177589bf3155de93ce09e5f51ce2ca2ee7fdc2dc8adc6cd8788762ff -->
+
 | Value                                     | Default                   | Description                                                                                                                                                                                               |
 |-------------------------------------------|---------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `pageBroker.restoreMode`                  | `direct`                  | PageBroker restore source: `staged` copies CPU images into staging, `direct` reads the original artifact. A copy in the node cache is always read in place.                                               |
@@ -54,9 +58,9 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.s3.credentialEndpoint.url`       | `""`                      | `https` URL of an endpoint that exchanges a service-account token for temporary S3 credentials. The endpoint must implement the container-credentials protocol of the S3 clients. Empty disables it. Cannot be combined with `storage.s3.credentialsSecretRef`. See [workload identity](../operate/configure-storage.md#use-workload-identity-for-s3). |
 | `storage.s3.credentialEndpoint.tokenAudience` | `""`                      | Audience of the token presented to the endpoint. Required with `storage.s3.credentialEndpoint.url`. |
 | `storage.s3.credentialEndpoint.tokenExpirationSeconds` | `3600`                    | Lifetime of the token; Kubernetes rotates it before it expires. At least 600. |
-| `storage.s3.addressing`                   | `""`                      | Bucket addressing PageBroker uses: `virtual` (its default when empty) or `path`.                                                                                                                          |
-| `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
-| `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
+| `storage.s3.addressing`                   | `""`                      | Bucket addressing for the S3 default store: `virtual` (default when empty) or `path`. See [Optional S3 Settings](../operate/configure-storage.md#optional-s3-settings). |
+| `storage.s3.allowHttp`                    | `false`                   | Accept an HTTP endpoint for the S3 default store. |
+| `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap that supplies the CA bundle for all S3 stores. See [Optional S3 Settings](../operate/configure-storage.md#optional-s3-settings). |
 | `storage.s3.caBundleConfigMapKey`         | `ca.crt`                  | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
 | `pageBroker.artifactAddressing`           | `false`                   | Confirm that the PageBroker image implements the PVC artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                            |
 | `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
@@ -64,6 +68,8 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
 | `pageBroker.transferEngine.modelStreamer.restoreBatchBytes` | `10000000000`             | S3 restore batch size in bytes, and the bytes one S3 connection downloads at once; an oversized file runs alone. Does not cap total staging memory. |
 | `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` | `3`                       | Batches that PageBroker holds at once for all S3 restores together, prepared or being downloaded; 1–20. Does not increase native download admission limits. |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## S3 Transfer Limits
 

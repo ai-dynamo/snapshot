@@ -39,10 +39,19 @@ PageBroker sets it up.
 
 ## PageBroker Does Not Start After an S3 Settings Change
 
-After a change to `storage.s3.addressing` or the CA bundle, a PageBroker pod can
-start before the operator has rewritten its configuration. PageBroker refuses to
-start while its environment and its configuration disagree, and the pod
-recovers after the operator's configuration catches up and PageBroker restarts.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:212ab6c04d21f44e5ad15d3da3ca126dd8ed07ea40a4da0a5a2627954bf973f4 -->
+
+With an S3 default store, a PageBroker pod can start before the operator rewrites
+its configuration for a CA bundle change. PageBroker refuses to start while the
+bundle path in its configuration differs from the path in its environment. The
+pod recovers after the operator updates the configuration and PageBroker
+restarts. For either default store type, check that the CA bundle ConfigMap and
+key exist. See [Optional S3 Settings](../operate/configure-storage.md#optional-s3-settings).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 PageBroker also refuses to start on a key it does not know in
 `pageBroker.transferEngine.modelStreamer`, so a misspelled key shows up as a
 failing pod, not as a rendering error. Read the PageBroker container log for the
