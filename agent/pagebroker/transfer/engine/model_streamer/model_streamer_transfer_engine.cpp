@@ -3,6 +3,7 @@
 
 #include "model_streamer_transfer_engine.hpp"
 
+#include <cstddef>
 #include <exception>
 #include <stdexcept>
 #include <string>
@@ -48,37 +49,80 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
 }  // namespace
 
 ModelStreamerTransferEngine::ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer)
-    : store_(std::move(config)), model_streamer_(std::move(model_streamer)), restore_(CreateRestore())
+    : store_(std::move(config)), model_streamer_(std::move(model_streamer)),
+      restore_resources_(std::make_shared<ModelStreamerRestoreResources>(model_streamer_))
 {
   ValidateModelStreamerEnvironment(store_.config().transfer);
+  // Build a coordinator of the configured store now, so that invalid restore
+  // settings fail at startup. It is not kept: it has no worker and no session
+  // before its first restore.
+  CreateRestore(store_.config().transfer.connection);
 }
 
 std::shared_ptr<ModelStreamerRestore>
-ModelStreamerTransferEngine::CreateRestore() const
+ModelStreamerTransferEngine::CreateRestore(const S3Connection& connection) const
 {
   model_streamer_.ValidateEnvironment();
-  const auto& options = store_.config().transfer;
-  const auto& connection = options.connection;
   return std::make_shared<ModelStreamerRestore>(
       ModelStreamerSessionOptions{connection.region, connection.endpoint, connection.access_key_id,
-                                  connection.secret_access_key, connection.session_token},
-      options.restore_timeout, model_streamer_);
+                                  connection.secret_access_key, connection.session_token,
+                                  connection.use_virtual_addressing},
+      store_.config().transfer.restore_timeout, model_streamer_, restore_resources_);
 }
 
-// Reuse a healthy coordinator; replace it after a terminal native failure.
-// Existing callers keep the old wrapper until they finish cleanup.
+// Existing callers keep a replaced wrapper until they finish cleanup.
 std::shared_ptr<ModelStreamerRestore>
-ModelStreamerTransferEngine::AcquireRestore() const
+ModelStreamerTransferEngine::AcquireRestore(const S3Connection& connection) const
 {
   // Declare before the lock so destruction joins the old worker after unlocking.
   std::shared_ptr<ModelStreamerRestore> previous;
   std::lock_guard lock(restore_mutex_);
-  if (restore_->Failed()) {
-    auto replacement = CreateRestore();
-    previous = std::exchange(restore_, std::move(replacement));
+  for (auto& session : sessions_) {
+    if (session.connection == connection) {
+      if (session.restore->Failed())
+        previous = std::exchange(session.restore, CreateRestore(connection));
+      ++running_restores_;
+      return session.restore;
+    }
   }
-  return restore_;
+  // No limit on the number of connections. A coordinator stays until it fails
+  // or no restore runs.
+  const auto& restore = sessions_.emplace_back(connection, CreateRestore(connection)).restore;
+  ++running_restores_;
+  return restore;
 }
+
+void
+ModelStreamerTransferEngine::ReleaseRestore() const noexcept
+{
+  // The coordinators end their sessions under the lock. A restore that
+  // arrives meanwhile must not start reading first: this caller would then
+  // wait for its download.
+  std::lock_guard lock(restore_mutex_);
+  if (--running_restores_ == 0)
+    sessions_.clear();
+}
+
+class ModelStreamerTransferEngine::RunningRestore {
+ public:
+  RunningRestore(const ModelStreamerTransferEngine& engine, const S3Connection& connection)
+      : engine_(engine), restore_(engine.AcquireRestore(connection))
+  {
+  }
+  ~RunningRestore()
+  {
+    // Release the coordinator first, so that the engine holds the last reference.
+    restore_.reset();
+    engine_.ReleaseRestore();
+  }
+  RunningRestore(const RunningRestore&) = delete;
+  RunningRestore& operator=(const RunningRestore&) = delete;
+  ModelStreamerRestore* operator->() const noexcept { return restore_.get(); }
+
+ private:
+  const ModelStreamerTransferEngine& engine_;
+  std::shared_ptr<ModelStreamerRestore> restore_;
+};
 
 IoEngine
 ModelStreamerTransferEngine::type() const
@@ -91,7 +135,8 @@ ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Pat
 {
   try {
     cancellation.ThrowIfCancelled();
-    AcquireRestore()->Stage(preparation.inventory, destination, cancellation);
+    const RunningRestore restore(*this, store_.config().transfer.connection);
+    restore->Stage(preparation.inventory, destination, cancellation);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }

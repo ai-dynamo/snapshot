@@ -144,6 +144,10 @@ commit-level history for each release is on its
 
 ### Changed
 
+- `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` now limits
+  the S3 restore batches of PageBroker as a whole, not of each restore. Restores
+  that run at the same time share the slots, so raise the value if they slow
+  each other down.
 - **Breaking:** the agent timeout values lost their redundant prefixes.
   `config.checkpoint.checkpointTimeoutSeconds` is now
   `config.checkpoint.timeoutSeconds`, and `config.restore.restoreTimeoutSeconds`
@@ -162,7 +166,7 @@ commit-level history for each release is on its
 - S3 restores prepare up to two batches ahead of downloads by default. Configure
   `pageBroker.transferEngine.modelStreamer.restorePreparationSlots` in Helm
   values, or `restorePreparationSlots` in the tuning JSON (1–20, default 3),
-  to bound retained batches per restore. Restart PageBroker after changing it.
+  to bound the batches that PageBroker retains. Restart PageBroker after changing it.
   Shared native admission limits remain unchanged; oversized files run alone.
 - PageBroker defaults to a 512 MiB S3 read window per client, increased from
   128 MiB. Explicit `s3Reader.maxInflightMiB` and

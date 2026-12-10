@@ -35,6 +35,9 @@ constexpr char kEndpointKey[] = "endpoint";
 constexpr char kAccessKeyIdKey[] = "access_key_id";
 constexpr char kSecretAccessKeyKey[] = "secret_access_key";
 constexpr char kSessionTokenKey[] = "session_token";
+constexpr char kUseVirtualAddressingKey[] = "use_virtual_addressing";
+constexpr char kNativeTrue[] = "1";
+constexpr char kNativeFalse[] = "0";
 
 constexpr unsigned kResponsePollTimeoutMs = 25;
 constexpr auto kCancellationPollInterval = std::chrono::milliseconds(25);
@@ -178,6 +181,10 @@ ModelStreamerRestore::StreamerEntry::ReleaseMappings() noexcept
       request.destinations[i] = MAP_FAILED;
     }
   }
+  if (batch_slots != nullptr) {
+    batch_slots->Release();
+    batch_slots = nullptr;
+  }
 }
 
 ModelStreamerRestore::ModelStreamerRestore(std::chrono::milliseconds submission_timeout)
@@ -185,11 +192,146 @@ ModelStreamerRestore::ModelStreamerRestore(std::chrono::milliseconds submission_
 {
 }
 
+void
+ModelStreamerSessionGate::Enter()
+{
+  std::unique_lock lock(mutex_);
+  changed_.wait(lock, [this] { return pending_ends_ == 0; });
+  ++inside_;
+}
+
+void
+ModelStreamerSessionGate::Leave() noexcept
+{
+  {
+    std::lock_guard lock(mutex_);
+    --inside_;
+  }
+  changed_.notify_all();
+}
+
+bool
+ModelStreamerSessionGate::HasPendingEnds() const noexcept
+{
+  std::lock_guard lock(mutex_);
+  return pending_ends_ != 0;
+}
+
+void
+ModelStreamerSessionGate::Add(void** streamer_handle)
+{
+  std::lock_guard lock(mutex_);
+  streamer_handles_.push_back(streamer_handle);
+}
+
+void
+ModelStreamerSessionGate::Remove(void** streamer_handle) noexcept
+{
+  std::lock_guard lock(mutex_);
+  std::erase(streamer_handles_, streamer_handle);
+}
+
+void
+ModelStreamerSessionGate::EndSessions(void* const* streamer_handle) noexcept
+{
+  {
+    std::unique_lock lock(mutex_);
+    if (*streamer_handle == nullptr)
+      return;
+    ++pending_ends_;
+    changed_.wait(lock, [this] { return inside_ == 0; });
+    for (void** handle : streamer_handles_) {
+      if (*handle != nullptr) {
+        runai_file_streamer_end(*handle);
+        *handle = nullptr;
+      }
+    }
+    --pending_ends_;
+  }
+  changed_.notify_all();
+}
+
+RestoreBatchSlots::RestoreBatchSlots(std::size_t limit)
+    : limit_(limit)
+{
+  if (limit_ == 0)
+    throw std::invalid_argument("restore batch slots must be positive");
+}
+
+bool
+RestoreBatchSlots::MayTake(const void* restore) const
+{
+  return used_ != limit_ && (line_.empty() || line_.front() == restore);
+}
+
+bool
+RestoreBatchSlots::TryAcquire(const void* restore, bool wait_in_line)
+{
+  {
+    std::lock_guard lock(mutex_);
+    if (!MayTake(restore)) {
+      if (wait_in_line && std::find(line_.begin(), line_.end(), restore) == line_.end())
+        line_.push_back(restore);
+      return false;
+    }
+    if (!line_.empty())
+      line_.pop_front();
+    ++used_;
+  }
+  // The next restore in line may take a slot that is still free.
+  changed_.notify_all();
+  return true;
+}
+
+void
+RestoreBatchSlots::WaitUntilAvailable(const void* restore, Clock::time_point until)
+{
+  std::unique_lock lock(mutex_);
+  changed_.wait_until(lock, until, [&] { return MayTake(restore); });
+}
+
+std::size_t
+RestoreBatchSlots::Waiting()
+{
+  std::lock_guard lock(mutex_);
+  return line_.size();
+}
+
+void
+RestoreBatchSlots::LeaveLine(const void* restore) noexcept
+{
+  {
+    std::lock_guard lock(mutex_);
+    std::erase(line_, restore);
+  }
+  changed_.notify_all();
+}
+
+void
+RestoreBatchSlots::Release() noexcept
+{
+  {
+    std::lock_guard lock(mutex_);
+    --used_;
+  }
+  changed_.notify_all();
+}
+
+// An invalid zero is reported by the coordinator; keep the slots valid here.
+ModelStreamerRestoreResources::ModelStreamerRestoreResources(const model_streamer::settings::Options& settings)
+    : ModelStreamerRestoreResources(
+          std::max<std::size_t>(1, settings.restore_preparation_slots.value_or(kDefaultRestorePreparationSlots)))
+{
+}
+
 ModelStreamerRestore::ModelStreamerRestore(
     ModelStreamerSessionOptions options,
     std::chrono::milliseconds submission_timeout,
-    const model_streamer::settings::Options& settings)
-    : submission_timeout_(submission_timeout),
+    const model_streamer::settings::Options& settings,
+    std::shared_ptr<ModelStreamerRestoreResources> resources)
+    : resources_(resources ? std::move(resources)
+                           : std::make_shared<ModelStreamerRestoreResources>(std::numeric_limits<std::size_t>::max())),
+      submission_timeout_(submission_timeout),
       restore_batch_bytes_(settings.restore_batch_bytes.value_or(kDefaultRestoreBatchBytes)),
       restore_preparation_slots_(settings.restore_preparation_slots.value_or(kDefaultRestorePreparationSlots)),
       options_(std::move(options)),
@@ -209,6 +351,7 @@ ModelStreamerRestore::ModelStreamerRestore(
     if (value->find('\0') != std::string::npos)
       throw std::invalid_argument("Model Streamer session options must not contain NUL bytes");
   }
+  resources_->gate.Add(&streamer_handle_);
 }
 
 ModelStreamerRestore::~ModelStreamerRestore() noexcept
@@ -216,6 +359,7 @@ ModelStreamerRestore::~ModelStreamerRestore() noexcept
   RequestStop();
   if (worker_.joinable())
     worker_.join();
+  resources_->gate.Remove(&streamer_handle_);
 }
 
 bool
@@ -261,9 +405,13 @@ ModelStreamerRestore::Run() noexcept
       error = WaitForWork();
       if (error)
         break;
-      // The native ABI permits concurrent submissions, but request and response
-      // calls must be serialized. Only this worker calls the native API.
+      // Request and response calls must be serialized, so only this worker
+      // makes them. Another coordinator's teardown can end this session's idle
+      // handle from its own thread, while this worker is outside the gate.
       ProcessWork();
+      // Stay inside the gate only while submissions are active.
+      if (active_.empty())
+        gate_guard_.reset();
     }
   }
   catch (...) {
@@ -302,6 +450,10 @@ ModelStreamerRestore::Start()
   append(kAccessKeyIdKey, options_.access_key_id);
   append(kSecretAccessKeyKey, options_.secret_access_key);
   append(kSessionTokenKey, options_.session_token);
+  if (options_.use_virtual_addressing) {
+    keys.push_back(kUseVirtualAddressingKey);
+    values.push_back(*options_.use_virtual_addressing ? kNativeTrue : kNativeFalse);
+  }
   if (!keys.empty()) {
     const int status = runai_file_streamer_set_credentials(
         streamer_handle_, keys.data(), values.data(), static_cast<unsigned>(keys.size()));
@@ -417,6 +569,12 @@ ModelStreamerRestore::SubmitPending()
       return;
     if (!entry)
       break;
+    // Passing this check admits the batch. A drain requested after it waits
+    // for the batch, which can still reach the native library.
+    if (gate_guard_ && resources_->gate.HasPendingEnds())
+      break;
+    if (!gate_guard_)
+      gate_guard_.emplace(resources_->gate);
     if (streamer_handle_ == nullptr)
       Start();
     // Retain the queued reference until submission and registration finish.
@@ -612,10 +770,9 @@ ModelStreamerRestore::FinishFailedSession()
 void
 ModelStreamerRestore::StopStreamer() noexcept
 {
-  if (streamer_handle_ != nullptr) {
-    runai_file_streamer_end(streamer_handle_);
-    streamer_handle_ = nullptr;
-  }
+  // The drain waits for every coordinator to leave the gate, so leave first.
+  gate_guard_.reset();
+  resources_->gate.EndSessions(&streamer_handle_);
 }
 
 void
@@ -684,11 +841,16 @@ ModelStreamerRestore::PrepareNextBatch(RestoreProgress& progress)
   auto& file = progress.next_file;
   if (file == progress.inventory.files.end())
     return false;
-  // Own the entry before filesystem work. Failed insertion destroys the still
-  // unprepared entry; outer cleanup drains any previously published batches.
-  auto& entry = *progress.submissions.emplace_back(std::make_shared<StreamerEntry>());
-  entry.restore_state = progress.restore_state;
-  entry.cancellation = progress.stage_stop;
+  auto batch = std::make_shared<StreamerEntry>();
+  batch->restore_state = progress.restore_state;
+  batch->cancellation = progress.stage_stop;
+  // Every restore in PageBroker shares the batch slots. Take one before any
+  // file is allocated; ReleaseMappings returns it.
+  AcquireBatchSlot(progress);
+  batch->batch_slots = &resources_->batch_slots;
+  // Own the entry before filesystem work. A failed insertion destroys it, which
+  // returns the slot; outer cleanup drains the published batches.
+  auto& entry = *progress.submissions.emplace_back(std::move(batch));
   while (file != progress.inventory.files.end()) {
     const Path staged = progress.destination / file->relative_path;
     if (file->size_bytes == 0) {
@@ -723,6 +885,22 @@ ModelStreamerRestore::WaitAndRetireFrontBatch(RestoreProgress& progress)
   }
   front->ReleaseMappings();
   progress.submissions.pop_front();
+}
+
+void
+ModelStreamerRestore::AcquireBatchSlot(RestoreProgress& progress)
+{
+  auto& slots = resources_->batch_slots;
+  // A restore with published batches retires one instead of waiting in line.
+  while (!slots.TryAcquire(&progress, progress.submissions.empty())) {
+    if (!progress.submissions.empty()) {
+      WaitAndRetireFrontBatch(progress);
+      continue;
+    }
+    slots.WaitUntilAvailable(&progress, std::min(
+        progress.stage_stop.Deadline(), Cancellation::Clock::now() + kCancellationPollInterval));
+    CheckRestoreProgress(progress);
+  }
 }
 
 void
@@ -761,6 +939,7 @@ ModelStreamerRestore::RestoreFiles(const CheckpointInventory& inventory, const P
   }
   catch (...) {
     const auto primary = std::current_exception();
+    resources_->batch_slots.LeaveLine(&progress);
     CancelAndDrain(progress);
     std::rethrow_exception(primary);
   }
