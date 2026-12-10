@@ -82,9 +82,13 @@ be running or suspended.
 kubectl get podgroupsnapshot <name> -n <ns> -o jsonpath='{.status.members}'
 ```
 
-If the content disappears during a source-stop retry, the running agent
-keeps trying to stop the originally recorded container. An agent restart
-ends this retry once the content is gone.
+The `nvidia.com/snapshot-source-cleanup` finalizer protects the source
+while a member checkpoints. If the work order is being deleted, or the attempt
+failed and the member has no final status, check the agent log on the source
+node for pending cleanup.
+
+If the source node cannot return, remove the finalizer manually only after you
+verify that the recorded container stopped or permanently fence the node.
 
 ## A Checkpoint Fails with `RetriesExhausted`
 
