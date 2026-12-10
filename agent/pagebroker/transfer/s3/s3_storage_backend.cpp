@@ -20,19 +20,19 @@ constexpr char kS3UriPrefix[] = "s3://";
 constexpr char kPayloadDirectory[] = "data";
 const std::string kPayloadPrefix = std::string(kPayloadDirectory) + "/";
 
-constexpr char kArtifactsPrefix[] = "artifacts/";
-constexpr char kContainersComponent[] = "/containers/";
+const std::string kArtifactsPrefix = std::string(kArtifactsDirectory) + "/";
+const std::string kContainersComponent = "/" + std::string(kContainersDirectory) + "/";
 
 void
 ValidateArtifactHandle(std::string_view handle)
 {
   if (!handle.starts_with(kArtifactsPrefix))
     throw std::invalid_argument("invalid S3 artifact handle");
-  handle.remove_prefix(sizeof(kArtifactsPrefix) - 1);
+  handle.remove_prefix(kArtifactsPrefix.size());
   const auto separator = handle.find(kContainersComponent);
   if (separator == handle.npos)
     throw std::invalid_argument("invalid S3 artifact handle");
-  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + sizeof(kContainersComponent) - 1));
+  filesystem_storage::ValidateArtifactIdentity(handle.substr(0, separator), handle.substr(separator + kContainersComponent.size()));
 }
 
 }  // namespace
@@ -84,7 +84,7 @@ S3StorageBackend::ResolveTarget(const ArtifactTarget& target) const
   if (target.store_id() != config_.store_id)
     throw CheckpointError(Failure::STORE_MISMATCH, "target belongs to another store");
   filesystem_storage::ValidateArtifactIdentity(identity.artifact_uid(), identity.container_name());
-  const auto handle = std::string(kArtifactsPrefix) + identity.artifact_uid() + kContainersComponent + identity.container_name();
+  const auto handle = kArtifactsPrefix + identity.artifact_uid() + kContainersComponent + identity.container_name();
   PublishedArtifact artifact;
   artifact.set_store_id(config_.store_id);
   artifact.set_artifact_handle(handle);
@@ -106,8 +106,13 @@ S3StorageBackend::ValidateArtifactDescriptor(const PublishedArtifact& storage) c
 S3ObjectLocation
 S3StorageBackend::Object(const PublishedArtifact& storage, const std::string& key) const
 {
-  const auto prefix = config_.prefix.empty() ? "" : config_.prefix + "/";
-  return {config_.bucket, prefix + storage.artifact_handle() + "/" + key};
+  return {config_.bucket, KeyPrefix() + storage.artifact_handle() + "/" + key};
+}
+
+std::string
+S3StorageBackend::KeyPrefix() const
+{
+  return config_.prefix.empty() ? "" : config_.prefix + "/";
 }
 
 void
@@ -212,13 +217,49 @@ S3StorageBackend::PrepareRestore(const PublishedArtifact& storage, bool metadata
   return prepared;
 }
 
+S3ObjectLocation
+S3StorageBackend::OriginObject(const PublishedArtifact& storage) const
+{
+  ValidateArtifactHandle(storage.artifact_handle());
+  const auto& handle = storage.artifact_handle();
+  // The content UID starts after the prefix, so a UID that equals the name of
+  // the containers directory is not taken for the separator.
+  const auto directory = handle.substr(0, handle.find(kContainersComponent, kArtifactsPrefix.size()));
+  return {config_.bucket, KeyPrefix() + directory + "/" + kOriginName};
+}
+
+void
+S3StorageBackend::WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const
+{
+  if (origin.empty())
+    return;
+  const auto object = OriginObject(storage);
+  auto& client = Client();
+  if (client.Head(object, cancellation).has_value())
+    return;
+  try {
+    client.Put(object, origin, kMaxOriginBytes, cancellation);
+  }
+  catch (const S3Error&) {
+    // A concurrent writer may have created the object between the check and the write.
+    if (client.Head(object, cancellation).has_value())
+      return;
+    throw;
+  }
+}
+
 void
 S3StorageBackend::PublishCheckpoint(const Path& source, CheckpointInventory inventory, CheckpointPublication& publication,
     Cancellation cancellation) const
 {
   if (publication.pending_index.empty()) {
     CheckCheckpointDestination(publication.artifact, cancellation);
+    WriteOrigin(publication.artifact, publication.origin, cancellation);
     publication.pending_index = UploadCheckpointPayloads(source, inventory, publication.artifact, cancellation);
+  }
+  else if (!publication.origin.empty() && !Client().Head(OriginObject(publication.artifact), cancellation)) {
+    // Cleanup removed the artifact after the upload, so the index would name missing payload.
+    throw CheckpointError(Failure::STORAGE_ERROR, "the artifact was removed before its index was published");
   }
   // Retry the saved index verbatim when the preceding publication outcome was uncertain.
   PublishIndex(publication.artifact, publication.pending_index, cancellation);

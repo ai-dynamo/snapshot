@@ -75,6 +75,11 @@ RestoreAccess CompleteRestore(PreparedRestore preparation, const Path& destinati
 Path PrepareCheckpoint(const StorageBackend& destination, const Path& storage_root,
     const Path& staging_directory, const std::string& transaction_id, TransferMode mode);
 
+// Writes the origin record of the artifact that holds destination, whole or not
+// at all. An existing record is kept, and an empty origin writes nothing.
+// Fails when the existing entry is not a regular file.
+void WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin);
+
 // Publishes by direct rename or staged copy, checking cancellation before promotion.
 void PublishCheckpoint(const Path& source, const StorageBackend& destination, const Path& storage_root,
     const CheckpointInventory& inventory, TransferMode mode, Cancellation cancellation = {});

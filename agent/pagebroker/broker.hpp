@@ -85,7 +85,7 @@ class Broker {
       const PublishedArtifact* artifact = nullptr);
   Response PrepareCheckpoint(const Request& request);
   Response StageCheckpoint(const Request& request, const StorageBackend& destination, const TransferEngine& engine,
-      const PublishedArtifact* artifact = nullptr);
+      const PublishedArtifact* artifact = nullptr, std::string origin = {});
   // The Snapshot Agent sends COMMIT after CRIU returns; the provider will send it directly later.
   Response Commit(const Request& request);
   Response CleanupRestore(

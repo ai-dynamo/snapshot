@@ -31,12 +31,13 @@ class BrokerFilesystemArtifactTest : public BrokerTransferTest {
   // The store is a directory below the storage root, as a claim with a subPath is.
   Path Store() const { return storage_ / "claim/prod"; }
 
-  ArtifactTarget Target() const
+  ArtifactTarget Target(const std::string& container = "main", const std::string& origin = "") const
   {
     ArtifactTarget target;
     target.set_store_id(kStoreId);
     target.mutable_artifact()->set_artifact_uid("content-uid");
-    target.mutable_artifact()->set_container_name("main");
+    target.mutable_artifact()->set_container_name(container);
+    target.set_origin(origin);
     target.mutable_storage()->mutable_filesystem()->set_directory(Store().string());
     return target;
   }
@@ -51,10 +52,11 @@ class BrokerFilesystemArtifactTest : public BrokerTransferTest {
   }
 
   // Publishes a checkpoint with a manifest and one image file.
-  PublishedArtifact Publish(Broker& broker, const std::string& transaction)
+  PublishedArtifact Publish(Broker& broker, const std::string& transaction, const std::string& container = "main",
+      const std::string& origin = "")
   {
     auto request = RequestFor(transaction);
-    *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target();
+    *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target(container, origin);
     const auto prepared = broker.HandleRequest(request);
     EXPECT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
     // With no staging directory the files below would land in the working directory.
@@ -384,5 +386,42 @@ TEST_F(BrokerFilesystemArtifactTest, RefusesAnEngineOtherThanPosixCopy)
   request.mutable_prepare_staged_checkpoint()->mutable_io_engine()->mutable_model_streamer();
 
   EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+}
+
+TEST_F(BrokerFilesystemArtifactTest, CommitLeavesTheOriginRecordAndALaterContainerKeepsIt)
+{
+  Broker broker(staging_, storage_);
+  const auto origin = Store() / "artifacts/content-uid/.origin";
+
+  Publish(broker, "first", "main", "record-1");
+  ASSERT_TRUE(fs::is_regular_file(origin));
+  std::string text;
+  std::ifstream(origin) >> text;
+  EXPECT_EQ(text, "record-1");
+
+  // A second container of the artifact leaves the first record in place.
+  Publish(broker, "second", "sidecar", "record-2");
+  std::ifstream(origin) >> text;
+  EXPECT_EQ(text, "record-1");
+  EXPECT_TRUE(fs::is_regular_file(Store() / "artifacts/content-uid/containers/sidecar/manifest.yaml"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, WritesNoOriginFileForAnEmptyRecord)
+{
+  Broker broker(staging_, storage_);
+  Publish(broker, "save");
+  EXPECT_FALSE(fs::exists(Store() / "artifacts/content-uid/.origin"));
+  EXPECT_TRUE(fs::is_regular_file(Store() / kHandle / "manifest.yaml"));
+}
+
+TEST_F(BrokerFilesystemArtifactTest, RefusesAnOriginRecordThatIsTooLarge)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("save");
+  *request.mutable_prepare_staged_checkpoint()->mutable_target() = Target("main", std::string(64 * 1024 + 1, 'x'));
+  const auto response = broker.HandleRequest(request);
+  ASSERT_TRUE(response.has_failure()) << response.DebugString();
+  EXPECT_EQ(response.failure().code(), Failure::INVALID_REQUEST);
+  EXPECT_FALSE(fs::exists(Store() / "artifacts"));
 }
 }  // namespace snapshot::pagebroker

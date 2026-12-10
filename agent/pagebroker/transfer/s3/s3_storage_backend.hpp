@@ -64,10 +64,17 @@ class S3StorageBackend {
   // OUTCOME_UNKNOWN so callers can retry with the exact saved index.
   void PublishIndex(const PublishedArtifact& storage, const std::string& index, Cancellation cancellation) const;
 
+  // Location of the origin record of the artifact.
+  S3ObjectLocation OriginObject(const PublishedArtifact& storage) const;
+  // Writes the origin record unless the object exists. An empty record writes nothing.
+  void WriteOrigin(const PublishedArtifact& storage, const std::string& origin, Cancellation cancellation) const;
+
   // Initializes one shared rclone client safely on the first operation that needs it.
   S3Client& Client() const;
   // Places a key beneath the validated artifact's prefix.
   S3ObjectLocation Object(const PublishedArtifact& storage, const std::string& key) const;
+  // The configured prefix with its separator, or empty.
+  std::string KeyPrefix() const;
   // Uploads the planned files in one batch; overlapping writers are unsupported.
   void UploadFiles(const Path& source, const CheckpointInventory& inventory,
       const PublishedArtifact& storage, Cancellation cancellation) const;

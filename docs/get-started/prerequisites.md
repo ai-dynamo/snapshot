@@ -41,8 +41,9 @@ only the baseline.
 ### Cleanup Markers in a Snapshot Store
 
 The operator writes the files `.origin` and `.retained` in the directory of a
-snapshot. It creates a file only when the file is absent. The store must support
-this:
+snapshot. PageBroker also writes `.origin`, before the first file of a
+checkpoint. Each creates a file only when the file is absent. The store must
+support this:
 
 - **S3:** The service must support a conditional write, `If-None-Match: *` on
   `PutObject`. When the service answers `NotImplemented`, a deleted
@@ -51,6 +52,9 @@ this:
 - **PVC:** The file system must support hard links, or the Linux call
   `renameat2` with `RENAME_NOREPLACE`. When it supports neither, the content
   shows the same event.
+
+On an S3 service without this support, a checkpoint in which PageBroker writes
+`.origin` fails.
 
 ### GPU CustomStorage
 

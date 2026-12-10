@@ -5,11 +5,14 @@
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <filesystem>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -20,6 +23,7 @@
 
 #include "transfer/engine/transfer_engine.hpp"
 #include "gpu/storage_manifest.hpp"
+#include "utils/file_io.hpp"
 
 namespace snapshot::pagebroker::filesystem_storage {
 namespace fs = std::filesystem;
@@ -27,10 +31,25 @@ namespace {
 constexpr std::size_t kMaxArtifactUidBytes = 256;
 constexpr std::size_t kMaxContainerNameBytes = 63;
 
-// Layout of a publication below the directory of its store:
-// artifacts/<artifact UID>/containers/<container name>.
-constexpr char kArtifactsDirectory[] = "artifacts";
-constexpr char kContainersDirectory[] = "containers";
+// Creates a file that does not exist and syncs its bytes. Returns false when
+// the name exists. A failed write removes the partial file.
+bool
+CreateFileExclusive(int directory, const char* name, const std::string& bytes)
+{
+  FileDescriptor file(openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0644));
+  if (file.get() < 0) {
+    if (errno == EEXIST)
+      return false;
+    throw std::system_error(errno, std::generic_category(), "create origin file");
+  }
+  errno = 0;
+  if (!utils::WriteAll(file.get(), bytes) || fsync(file.get()) != 0) {
+    const int error = errno == 0 ? EIO : errno;
+    unlinkat(directory, name, 0);
+    throw std::system_error(error, std::generic_category(), "write origin file");
+  }
+  return true;
+}
 
 bool
 IsPathWithinStorageRoot(const Path& path, const Path& relative)
@@ -243,6 +262,47 @@ Path
 DestinationPath(const StorageBackend& destination, const Path& storage_root)
 {
   return StoragePath(destination, storage_root, "destination");
+}
+
+void
+WriteOriginIfAbsent(const StorageBackend& destination, const Path& storage_root, const std::string& origin)
+{
+  if (origin.empty())
+    return;
+  const Path published = DestinationPath(destination, storage_root);
+  const Path containers = published.parent_path();
+  const Path directory = containers.parent_path();
+  if (published.filename().empty() || containers.filename() != kContainersDirectory ||
+      directory.filename().empty() || directory.parent_path().filename() != kArtifactsDirectory)
+    throw std::invalid_argument("origin destination must name a publication in an artifact directory");
+  fs::create_directories(directory);
+  const FileDescriptor descriptor(open(directory.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW));
+  if (descriptor.get() < 0)
+    throw std::system_error(errno, std::generic_category(), "open artifact directory");
+  const int fd = descriptor.get();
+
+  struct stat existing {};
+  if (fstatat(fd, kOriginName, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+    // Cleanup reads only a regular file, so any other entry would block it.
+    if (!S_ISREG(existing.st_mode))
+      throw TransferError(Failure::STORAGE_ERROR, "the origin record of the artifact directory is not a regular file");
+    return;
+  }
+  if (errno != ENOENT)
+    throw std::system_error(errno, std::generic_category(), "check origin file");
+
+  // Write a private name first and rename it, so no reader sees a partial record.
+  // The agent and the operator derive the same bytes for one content UID, so a
+  // writer that replaces the record of another leaves its content unchanged.
+  std::random_device entropy;
+  const std::string temporary = std::string(kOriginName) + "." + std::to_string(entropy()) + std::to_string(entropy());
+  if (!CreateFileExclusive(fd, temporary.c_str(), origin))
+    throw std::system_error(EEXIST, std::generic_category(), "create origin file");
+  if (renameat(fd, temporary.c_str(), fd, kOriginName) != 0) {
+    const int error = errno;
+    unlinkat(fd, temporary.c_str(), 0);
+    throw std::system_error(error, std::generic_category(), "publish origin file");
+  }
 }
 
 void

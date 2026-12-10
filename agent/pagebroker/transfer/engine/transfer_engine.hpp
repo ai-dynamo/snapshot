@@ -36,6 +36,8 @@ struct CheckpointPublication {
   PublishedArtifact artifact;
   std::string pending_index;
   bool published = false;
+  // Origin record to write when the artifact has none. Empty writes nothing.
+  std::string origin;
 };
 
 // Engines reject operations they do not implement.
