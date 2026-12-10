@@ -421,6 +421,16 @@ def wait_for_operator_rollout(config: k8s.E2EConfig, timeout: int = 180) -> None
     lifecycle.wait_for("the operator rollout", rolled_out, timeout)
 
 
+def wait_for_agent_rollout(config: k8s.E2EConfig, timeout: int = 300) -> None:
+    def rolled_out() -> bool | None:
+        daemonsets = k8s.list_snapshot_daemonsets(config.namespace, config.release, "snapshot-agent")
+        if daemonsets and all(k8s.daemonset_ready(daemonset) for daemonset in daemonsets):
+            return True
+        return None
+
+    lifecycle.wait_for("the agent rollout", rolled_out, timeout)
+
+
 S3_STORE_LABEL = "app.kubernetes.io/name=snapshot-s3"
 S3_STORE_CONTAINER = "store"
 MINIO_CLIENT = "/opt/bitnami/minio-client/bin/mc"
