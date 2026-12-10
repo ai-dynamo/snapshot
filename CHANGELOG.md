@@ -266,6 +266,11 @@ commit-level history for each release is on its
   namespace share them, unless an SCC or `seLinuxOptions.level` sets others
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
+- A checkpoint fails with `CheckpointTimeout` only when
+  `config.checkpoint.timeoutSeconds` has passed. A checkpoint whose commit lost
+  its connection to PageBroker and got no answer for 30 seconds failed with
+  `CheckpointTimeout`. It now fails with `CheckpointFailed`, and the message
+  names the failed step.
 
 ### Deprecated
 
