@@ -39,6 +39,9 @@ func TestS3StoreIDRejectsInvalidIdentity(t *testing.T) {
 		{"prefix backslash", func(s *storage.S3) { s.Prefix = `a\b` }},
 		{"prefix control character", func(s *storage.S3) { s.Prefix = "a\x00b" }},
 		{"prefix invalid UTF-8", func(s *storage.S3) { s.Prefix = "\xff" }},
+		{"prefix inner space", func(s *storage.S3) { s.Prefix = "team a" }},
+		{"prefix non-ASCII letter", func(s *storage.S3) { s.Prefix = "modèles" }},
+		{"prefix longer than 384 bytes", func(s *storage.S3) { s.Prefix = strings.Repeat("a", 385) }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s3 := validS3()
@@ -144,7 +147,7 @@ func TestS3StoreIDDistinguishesEachField(t *testing.T) {
 
 func TestNormalizedS3Prefix(t *testing.T) {
 	for raw, want := range map[string]string{
-		"": "", ".": "", "a//b/./": "a/b", "a/b/": "a/b", "modèles": "modèles",
+		"": "", ".": "", "a//b/./": "a/b", "a/b/": "a/b", "team@a/v1~x": "team@a/v1~x",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			s3 := storage.S3{Prefix: raw}
