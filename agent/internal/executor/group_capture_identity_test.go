@@ -24,8 +24,8 @@ import (
 	"google.golang.org/protobuf/proto"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
-	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
@@ -200,6 +200,7 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 	}{
 		{name: "process present in dump", recorded: true, captured: true},
 		{name: "process exits during the admission exchange", exitPhase: "admission", wantStep: StepAdmitGroup},
+		{name: "process exits during relay inspection", exitPhase: "relay inspect", wantStep: StepAdmitGroup},
 		{name: "process exits during the admitted barrier", exitPhase: group.Admitted, wantStep: StepInspectSource},
 		{name: "process exits while recording Started", exitPhase: "record", wantStep: StepInspectSource, recorded: true},
 		{name: "process exits during net-freeze", exitPhase: group.NetFreeze, wantStep: StepInspectSource, recorded: true, captured: true},
@@ -210,12 +211,20 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 			child, reap := startCaptureChild(t)
 
 			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
-				if tc.exitPhase != "" && tc.exitPhase != "record" {
+				switch tc.exitPhase {
+				case "admission", group.Admitted, group.NetFreeze:
 					return changeDuringGroupWait(s, tc.exitPhase, reap)
 				}
 				return s
 			})
-			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2")}, group.NetFreeze)
+			relay := tc.exitPhase == "relay inspect"
+			peerEnded := runPeer(t, peer, group.Admission{PodIP: netip.MustParseAddr("10.0.0.2"), RunsRelay: relay}, group.NetFreeze)
+			if relay {
+				stubCuInterpose(t, func(target cuda.CuInterposeTarget) error {
+					reap()
+					return insertThroughRelay(target.Relay, "inspect.fabric-peers", fabricPeersOfTwo(false))
+				})
+			}
 			rt := &changingCaptureRuntime{pid: os.Getpid(), state: runtimeapi.ContainerState_CONTAINER_RUNNING}
 			inspect := func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 				return &types.CheckpointContainerSnapshot{
@@ -224,16 +233,14 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 			}
 
 			captured, dumped := false, false
-			originalCapture := captureCheckpointFunc
-			t.Cleanup(func() { captureCheckpointFunc = originalCapture })
-			captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, _ *types.CheckpointManifest,
-				_ *types.CheckpointContainerSnapshot, dir, _ string, _ logr.Logger, _ *pagebroker.CustomStorageExecution,
-				_ int, _ func(error) (bool, string), _ func(int, error), beforeGroupDump func() error,
-			) (*checkpointPhaseTimings, error) {
-				captured = true
-				if err := beforeGroupDump(); err != nil {
-					return nil, err
-				}
+			stubGPUCheckpoint(t, func(cuda.CuInterposeTarget) error {
+				return errors.New("unexpected cuInterpose preparation")
+			}, func() { captured = true })
+			originalDump := dumpCheckpointFunc
+			t.Cleanup(func() { dumpCheckpointFunc = originalDump })
+			dumpCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, _ *types.CheckpointManifest,
+				_ *types.CheckpointContainerSnapshot, dir string, _ *checkpointPhaseTimings, _ logr.Logger,
+			) error {
 				dumped = true
 				root := &pstree.PstreeEntry{Pid: proto.Uint32(1), Ppid: proto.Uint32(0), Pgid: proto.Uint32(1), Sid: proto.Uint32(1)}
 				if tc.threadOnly {
@@ -243,7 +250,7 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 					child := &pstree.PstreeEntry{Pid: proto.Uint32(namespacePID), Ppid: root.Pid, Pgid: root.Pgid, Sid: root.Sid}
 					writeOverlayTestImage(t, dir, "pstree.img", "PSTREE", root, child)
 				}
-				return &checkpointPhaseTimings{}, nil
+				return nil
 			}
 
 			requests := make(chan string, 4)

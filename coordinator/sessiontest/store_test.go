@@ -523,6 +523,74 @@ func TestGetWaitsHoldNoReadBudget(t *testing.T) {
 	}
 }
 
+func TestGetToHoldsRoomUntilItsConsumerReturns(t *testing.T) {
+	h := newHarness(t)
+	ctx := testclock.Within(t)
+	ses := h.session(t, 2)
+	bucket := ses.bucket(t, session.NamespaceCuInterpose)
+	probe := "$JS.API.DIRECT.GET.KV_" + bucket + "." + session.Subject(bucket, "cuinterpose.probe")
+	var probeReads atomic.Int32
+	ses.proxies[0].observeRequests(h, func(line string) {
+		if strings.HasPrefix(line, "PUB "+probe+" ") {
+			probeReads.Add(1)
+		}
+	})
+	sessions := ses.connectAll(t)
+	reader, peer := sessions[0].CuInterpose(), sessions[1].CuInterpose()
+	require.NoError(t, peer.Insert(ctx, "probe", []byte("ready")))
+
+	// More absent keys than delivery slots can all start watching.
+	const waits = session.MaxConcurrentGets + 1
+	received := make(chan string, waits)
+	hold, release := context.WithCancel(ctx)
+	defer release()
+	done := make(chan error, waits)
+	for i := range waits {
+		key := fmt.Sprintf("late.%d", i)
+		go func() {
+			done <- reader.GetTo(ctx, key, time.Minute, func(value []byte) {
+				received <- string(value)
+				<-hold.Done()
+			})
+		}()
+	}
+	ses.awaitConsumers(t, bucket, waits)
+	for i := range session.MaxConcurrentGets {
+		key := fmt.Sprintf("late.%d", i)
+		require.NoError(t, peer.Insert(ctx, key, []byte(key)))
+		select {
+		case value := <-received:
+			require.Equal(t, key, value)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+
+	// All deliveries are in use. The stalled consumer must apply pressure
+	// before a present value is fetched. The caller can cancel its wait.
+	blocked, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	err := reader.GetTo(blocked, "probe", 0, func([]byte) { t.Error("delivery past the bound") })
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Zero(t, probeReads.Load())
+
+	release()
+	err = reader.GetTo(ctx, "probe", 0, func(value []byte) { assert.Equal(t, "ready", string(value)) })
+	require.NoError(t, err)
+	require.EqualValues(t, 1, probeReads.Load())
+	last := fmt.Sprintf("late.%d", waits-1)
+	require.NoError(t, peer.Insert(ctx, last, []byte(last)))
+	select {
+	case value := <-received:
+		require.Equal(t, last, value)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for range waits {
+		require.NoError(t, <-done)
+	}
+}
+
 // TestReplyHeadroom checks that what a read's reply carries beyond its value
 // fits session.ReplyHeadroom with room to spare, with the longest attempt UID,
 // member ID, and key: a library key, which its encoding lengthens. The client

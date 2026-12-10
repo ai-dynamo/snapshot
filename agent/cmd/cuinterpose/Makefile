@@ -51,6 +51,7 @@ test-native: native
 	# The GPU tests need two GPUs. See test-gpu.
 	cd rust && cargo test --locked --workspace --exclude cuinterpose-gpu-tests --target $(RUST_ARCH)-unknown-linux-gnu
 	cd rust && cargo test --locked --release -p cuinterpose-coordinator -p cuinterpose-protocol -p cuinterpose-launch --target $(RUST_ARCH)-unknown-linux-musl
+	install -m 0755 rust/target/$(RUST_ARCH)-unknown-linux-musl/release/examples/fabric_participant build/fabric_participant
 	build/cuinterpose-launch --library "$(CURDIR)/build/libcuinterpose.so" -- /bin/true
 
 # Writes the artifacts and build/cuinterpose-gpu-tests and build/cuinterpose-fabric-tests,
