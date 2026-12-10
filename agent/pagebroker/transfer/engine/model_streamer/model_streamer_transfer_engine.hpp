@@ -17,11 +17,16 @@
 namespace snapshot::pagebroker {
 // Artifact operations require descriptors resolved or validated by this engine
 // at request admission through ResolveArtifactTarget() or ValidateArtifact().
+// A request that names its S3 storage uses that store. A request that names none
+// uses the startup store, when the engine has one.
 // Restore coordinators and their native sessions exist only while a restore runs.
 class ModelStreamerTransferEngine final : public TransferEngine {
  public:
-  // Binds artifact operations to the configured S3 store.
+  // Serves the startup store for requests that name no storage.
   explicit ModelStreamerTransferEngine(S3Config config, model_streamer::settings::Options model_streamer = {});
+
+  // Serves only the stores that requests name. Limits and timeouts come from defaults.
+  explicit ModelStreamerTransferEngine(S3TransferOptions defaults, model_streamer::settings::Options model_streamer = {});
 
   // Identifies the Model Streamer transfer implementation.
   IoEngine type() const override;
@@ -42,7 +47,8 @@ class ModelStreamerTransferEngine final : public TransferEngine {
       const PublishedArtifact* artifact = nullptr, Cancellation cancellation = {}) const override;
 
   // Scans local checkpoint output before publication admission.
-  CheckpointInventory InspectCheckpoint(const Path& source, const PublishedArtifact* artifact = nullptr,
+  CheckpointInventory InspectCheckpoint(const Path& source, const StorageBackend& destination,
+      const PublishedArtifact* artifact = nullptr,
       Cancellation cancellation = {}) const override;
 
   // Delegates checkpoint publication and retry state to the storage backend.
@@ -51,14 +57,16 @@ class ModelStreamerTransferEngine final : public TransferEngine {
       CheckpointPublication* publication = nullptr, Cancellation cancellation = {},
       TransferMode mode = TransferMode::Staged) const override;
 
-  // Resolves a logical artifact target in the configured S3 store.
+  // Resolves a logical artifact target in the S3 store that the target names.
   PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const override;
 
   // Validates the store identity and handle of an S3 publication descriptor.
-  void ValidateArtifact(const PublishedArtifact& artifact) const override;
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage = {}) const override;
 
  private:
-  // Checks restore settings at startup; process-level settings must remain fixed.
+  // The store of a request: built from the storage that it names for this
+  // call, else the startup store.
+  std::shared_ptr<const S3StorageBackend> BackendFor(const std::string& store_id, const S3Storage* storage) const;
 
   // One native restore session and the connection it is fixed to.
   struct RestoreSession {
@@ -81,8 +89,13 @@ class ModelStreamerTransferEngine final : public TransferEngine {
 
   // Holds the coordinator of one restore from AcquireRestore() to ReleaseRestore().
   class RunningRestore;
-  S3StorageBackend store_;
+  const S3TransferOptions defaults_;
   const model_streamer::settings::Options model_streamer_;
+  // Counts the S3 operations of every store, so that uploadActiveFiles and the
+  // upload buffer bound the process and not each store.
+  const std::shared_ptr<S3OperationPermits> operation_permits_;
+  // The startup store. Null when the engine serves only the stores that requests name.
+  const std::shared_ptr<const S3StorageBackend> store_;
   // Shared by every coordinator, so that they end their native sessions
   // together and stage within one set of batch slots.
   const std::shared_ptr<ModelStreamerRestoreResources> restore_resources_;

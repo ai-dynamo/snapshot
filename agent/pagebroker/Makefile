@@ -117,8 +117,10 @@ test: $(TEST_BINARIES)
 build/pagebroker-test: $(call objects,$(PAGEBROKER_TEST_SOURCES)) $(PROTO_OBJECT)
 	$(CXX) $(CXXFLAGS) $^ $(BROKER_TEST_WRAP_FLAGS) -lprotobuf $(GTEST_FLAGS) $(NIXL_FLAGS) $(TRANSFER_FLAGS) -ldl -o $@
 
+# The test supplies the checkpoint index; no other test of this binary reads an object.
 build/model-streamer-recovery-test: $(call objects,$(MODEL_STREAMER_RECOVERY_TEST_SOURCES)) $(PROTO_OBJECT)
-	$(CXX) $(CXXFLAGS) $^ -lprotobuf $(GTEST_FLAGS) -o $@
+	$(CXX) $(CXXFLAGS) $^ -Wl,--wrap=_ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE \
+		-lprotobuf $(GTEST_FLAGS) -o $@
 
 build/model-streamer-session-test: $(call objects,$(MODEL_STREAMER_SESSION_TEST_SOURCES))
 	$(CXX) $(CXXFLAGS) $^ $(GTEST_FLAGS) $(MODEL_STREAMER_SESSION_TEST_WRAP_FLAGS) -o $@

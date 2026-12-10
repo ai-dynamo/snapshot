@@ -82,9 +82,13 @@ data:
     {{- end }}
     limits:
       {{- include "snapshot.pageBrokerS3Limits" . | nindent 6 }}
+  {{- else }}
+  # The file PageBroker reads with --storage-config when the default store is a
+  # PVC. It defines no store: the limits apply to the S3 stores that requests name.
+  pagebroker-s3-limits.json: {{ dict "limits" (include "snapshot.pageBrokerS3Limits" . | fromYaml) | toJson | quote }}
+  {{- end }}
   {{- if .Values.pageBroker.transferEngine.modelStreamer }}
   model-streamer.json: {{ toJson .Values.pageBroker.transferEngine.modelStreamer | quote }}
-  {{- end }}
   {{- end }}
   config.yaml: |
     # Pinned to pvc/checkpoints regardless of storage.type or storage.pvc.basePath

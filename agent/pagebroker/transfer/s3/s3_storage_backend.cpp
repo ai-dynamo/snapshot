@@ -37,7 +37,8 @@ ValidateArtifactHandle(std::string_view handle)
 
 }  // namespace
 
-S3StorageBackend::S3StorageBackend(S3Config config) : config_(std::move(config))
+S3StorageBackend::S3StorageBackend(S3Config config, std::shared_ptr<S3OperationPermits> operation_permits)
+    : config_(std::move(config)), operation_permits_(std::move(operation_permits))
 {
   if (config_.bucket.empty() || config_.store_id.empty())
     throw std::invalid_argument("S3 checkpoint storage is not configured");
@@ -55,7 +56,7 @@ S3Client&
 S3StorageBackend::Client() const
 {
   std::call_once(client_once_, [this] {
-    client_ = std::make_unique<S3Client>(config_.transfer.connection, config_.transfer.upload_limits);
+    client_ = std::make_unique<S3Client>(config_.transfer.connection, config_.transfer.upload_limits, operation_permits_);
   });
   return *client_;
 }
@@ -123,8 +124,7 @@ S3StorageBackend::BuildCheckpointInventory(const Path& source, const PublishedAr
   auto inventory = filesystem_storage::BuildCheckpointInventory(source, cancellation, kMaxCheckpointEntries);
   (void)SerializeCheckpointIndex(inventory);
   for (const auto& file : inventory.files) {
-    const auto object = Object(storage, kPayloadPrefix + file.relative_path.generic_string());
-    object.Validate();
+    Object(storage, kPayloadPrefix + file.relative_path.generic_string()).Validate();
     config_.transfer.upload_limits.ValidateFileSize(file.size_bytes);
   }
   return inventory;

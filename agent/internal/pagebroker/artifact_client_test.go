@@ -317,6 +317,36 @@ func TestMetadataRejectsOtherOrEmptyResults(t *testing.T) {
 	}
 }
 
+func TestMetadataAcceptsAnS3PublicationWithoutItsStorage(t *testing.T) {
+	artifact := testPublication()
+	artifact.Storage = &StorageBackend{Kind: &StorageBackend_S3{S3: &S3Storage{
+		Endpoint: "https://s3.example.com", Region: "r", Bucket: "b", Credentials: []byte("secret"),
+	}}}
+	returned := &PublishedArtifact{StoreId: artifact.StoreId, ArtifactHandle: artifact.ArtifactHandle}
+	other := &PublishedArtifact{StoreId: artifact.StoreId, ArtifactHandle: "artifacts/content-2/containers/main/index.json"}
+	for _, tc := range []struct {
+		name   string
+		result *PublishedArtifact
+		ok     bool
+	}{
+		{"the publication without its storage", returned, true},
+		{"another publication", other, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_GetArtifactMetadataComplete{
+					GetArtifactMetadataComplete: &GetArtifactMetadataComplete{ManifestDirectory: "/staging/metadata/tx", Artifact: tc.result},
+				}))
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, err := client.GetArtifactMetadata(ctx, "tx", artifact); (err == nil) != tc.ok {
+				t.Fatalf("accepted = %v, want %v: %v", err == nil, tc.ok, err)
+			}
+		})
+	}
+}
+
 func TestLookupReportsMissingPublicationAsTypedFailure(t *testing.T) {
 	code := Failure_ARTIFACT_NOT_FOUND
 	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {

@@ -729,7 +729,7 @@ installation:
 1. Select matching agent/operator/PageBroker images that implement the artifact
    contract, including the PageBroker PVC backend. Set
    `pageBroker.artifactAddressing=true` and keep
-   `operator.bindNewContents=false`. This configures compatible brokers while
+   `operator.bindNewContents=false`. This rolls out compatible brokers while
    allowing legacy snapshots throughout the rollout. Wait for the agent DaemonSet
    rollout to complete on every node before continuing.
 2. Set `operator.bindNewContents=true`, keeping
@@ -737,8 +737,7 @@ installation:
    binds; it does not roll the agents again. New contents now record the
    configured store and require publication descriptors.
 
-Both settings default to `false`, so the chart adds no artifact-backend
-arguments until explicitly enabled. Agent and PageBroker images must still
+Both settings default to `false`. Agent and PageBroker images must still
 match. A fresh installation with compatible images may enable both settings
 together, provided no checkpoints are submitted until all agents are ready.
 Existing unbound contents remain readable through the legacy path.
@@ -875,9 +874,7 @@ is removed from the list.
 
 ### How PageBroker Addresses Artifacts
 
-With `pageBroker.artifactAddressing=true`, the sidecar receives the resolved
-store configuration (`--storage-config /etc/snapshot/storage.yaml`) and derives
-the store identity from it at startup. Checkpoints bound to that store are addressed by
+Checkpoints bound to a store are addressed by
 identity rather than by path: the agent names the store, the content UID and
 the container, and PageBroker publishes the image at
 `artifacts/<contentUID>/containers/<name>/`, the same layout as before, with a

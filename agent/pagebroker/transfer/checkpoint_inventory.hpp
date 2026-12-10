@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -13,6 +14,7 @@
 #include "file_descriptor.hpp"
 
 namespace snapshot::pagebroker {
+struct S3Connection;
 using Path = std::filesystem::path;
 
 // The file whose presence at the root of a publication marks it as complete.
@@ -88,6 +90,8 @@ struct PreparedRestore {
   TransferMode mode = TransferMode::Staged;
   Path local_source;
   FileDescriptor source{-1};
+  // Connection of the S3 store that holds the files. Unset for a local source.
+  std::shared_ptr<const S3Connection> s3_connection;
 };
 
 // Only staging_directory is owned by the transaction and eligible for cleanup.

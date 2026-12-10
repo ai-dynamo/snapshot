@@ -121,7 +121,8 @@ commit-level history for each release is on its
   `storage.s3.addressing`, `storage.s3.allowHttp`, a CA bundle
   (`storage.s3.caBundleConfigMapRef`), `pageBroker.s3.limits` and
   `pageBroker.transferEngine.modelStreamer`. Changing one restarts PageBroker.
-  An install that sets none of them is unchanged. See
+  An install that sets none of them is unchanged. The last two also apply with
+  `storage.type: pvc`, to the S3 stores that requests name. See
   [Storage](docs/operate/configure-storage.md#other-backends).
 - `daemonset.affinity` accepts `nodeAffinity` instead of failing the install.
   The chart adds the agent's supported architectures to every non-empty

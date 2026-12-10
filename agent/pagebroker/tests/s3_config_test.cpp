@@ -7,9 +7,13 @@
 #include <fstream>
 #include <cstdlib>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include "daemon.hpp"
+#include "pagebroker_types.hpp"
+#include "transfer/engine/transfer_engine.hpp"
 
 #include "tests/temporary_directory.hpp"
 #include <nlohmann/json.hpp>
@@ -187,6 +191,24 @@ TEST(S3ConfigTest, OptionalLimitsPreserveDefaults)
   }
 }
 
+TEST(S3ConfigTest, AFileWithOnlyLimitsDefinesNoStore)
+{
+  const auto config = ParseS3Config(R"({"limits":{"stagingBytes":4096,"activeTransactions":3,"uploadActiveFiles":1,"uploadRequestRetries":7}})");
+  EXPECT_TRUE(config.store_id.empty());
+  EXPECT_TRUE(config.bucket.empty());
+  EXPECT_EQ(config.staging_bytes, 4096u);
+  EXPECT_EQ(config.active_transactions, 3u);
+  EXPECT_EQ(config.transfer.upload_limits.active_files, 1u);
+  EXPECT_EQ(config.transfer.upload_limits.request_retries, 7u);
+  EXPECT_TRUE(ParseS3Config(R"({"limits":{}})").store_id.empty());
+  // An empty file is a store file with its fields missing, not a limits file.
+  EXPECT_THROW(ParseS3Config("{}"), std::invalid_argument);
+  // One store field makes the file a store, which then needs all its fields.
+  EXPECT_THROW(ParseS3Config(R"({"limits":{},"bucket":"checkpoint-bucket"})"), std::invalid_argument);
+  EXPECT_THROW(ParseS3Config(R"({"limits":{},"allowHttp":true})"), std::invalid_argument);
+  EXPECT_THROW(ParseS3Config(R"({"limits":{"unknown":1}})"), std::invalid_argument);
+}
+
 TEST(S3ConfigTest, ReportsFieldsWithoutSuppliedValues)
 {
   auto expect_error = [](const std::string& text, const char* field) {
@@ -325,6 +347,135 @@ TEST(S3ConfigTest, RejectsAmbiguousAndUnboundedConfiguration)
   value["allowHttp"] = true;
   EXPECT_NO_THROW(ParseS3Config(value.dump()));
   EXPECT_THROW(ParseS3Config(std::string(65537, 'x')), std::invalid_argument);
+}
+
+S3Storage
+RequestStorage()
+{
+  S3Storage storage;
+  storage.set_endpoint("https://s3.example.test");
+  storage.set_region("us-east-1");
+  storage.set_bucket("checkpoint-bucket");
+  storage.set_prefix("snapshots");
+  return storage;
+}
+
+TEST(RequestS3ConfigTest, BuildsTheStoreFromTheRequestAndTheDefaultLimits)
+{
+  S3TransferOptions defaults;
+  defaults.upload_limits.request_retries = 7;
+  defaults.restore_timeout = std::chrono::minutes(5);
+  defaults.connection.access_key_id = "startup-key";
+  defaults.connection.secret_access_key = "startup-secret";
+  auto storage = RequestStorage();
+  storage.set_addressing("path");
+  const auto config = RequestS3Config(defaults, "store-1", storage);
+  EXPECT_EQ(config.store_id, "store-1");
+  EXPECT_EQ(config.bucket, "checkpoint-bucket");
+  EXPECT_EQ(config.prefix, "snapshots");
+  EXPECT_EQ(config.transfer.connection.endpoint, "https://s3.example.test");
+  EXPECT_EQ(config.transfer.connection.region, "us-east-1");
+  EXPECT_FALSE(config.transfer.connection.use_virtual_addressing);
+  EXPECT_EQ(config.transfer.upload_limits.request_retries, 7u);
+  EXPECT_EQ(config.transfer.restore_timeout, std::chrono::minutes(5));
+  // Credentials come from the request only, never from the defaults.
+  EXPECT_TRUE(config.transfer.connection.UsesDefaultCredentialChain());
+}
+
+TEST(RequestS3ConfigTest, ParsesTheCredentialsOfTheRequest)
+{
+  auto storage = RequestStorage();
+  storage.set_credentials("[default]\naws_access_key_id=fake-key\naws_secret_access_key=fake-secret\naws_session_token=fake-token\n");
+  const auto connection = RequestS3Config({}, "store-1", storage).transfer.connection;
+  EXPECT_EQ(connection.access_key_id, "fake-key");
+  EXPECT_EQ(connection.secret_access_key, "fake-secret");
+  EXPECT_EQ(connection.session_token, "fake-token");
+  EXPECT_TRUE(connection.use_virtual_addressing);
+  storage.set_credentials("[default]\naws_access_key_id=fake-key\n");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+}
+
+TEST(RequestS3ConfigTest, WebIdentityWithoutARegionOnPageBrokerRefusesAStoreWithNoCredentials)
+{
+  const char* names[] = {"AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_REGION", "AWS_DEFAULT_REGION"};
+  std::vector<std::optional<std::string>> saved;
+  for (const auto* name : names) {
+    const auto* value = std::getenv(name);
+    saved.push_back(value ? std::optional<std::string>(value) : std::nullopt);
+    unsetenv(name);
+  }
+  auto storage = RequestStorage();
+  EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+  setenv("AWS_WEB_IDENTITY_TOKEN_FILE", "/test-only/token", 1);
+  // The store has a region, but the native reader cannot use it for the token exchange.
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  for (const auto* region : {"AWS_REGION", "AWS_DEFAULT_REGION"}) {
+    setenv(region, "eu-west-1", 1);
+    EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+    unsetenv(region);
+  }
+  storage.set_credentials("[default]\naws_access_key_id=fake-key\naws_secret_access_key=fake-secret\n");
+  EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+  for (std::size_t i = 0; i < saved.size(); ++i) {
+    if (saved[i]) setenv(names[i], saved[i]->c_str(), 1);
+    else unsetenv(names[i]);
+  }
+}
+
+TEST(RequestS3ConfigTest, RefusesAnIncompleteOrUnsafeStore)
+{
+  auto storage = RequestStorage();
+  EXPECT_THROW(RequestS3Config({}, "", storage), std::invalid_argument);
+  storage.set_addressing("subdomain");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  storage = RequestStorage();
+  storage.set_endpoint("");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  storage = RequestStorage();
+  storage.set_region("");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  storage = RequestStorage();
+  storage.set_prefix("../other");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  storage = RequestStorage();
+  storage.set_bucket("");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+}
+
+TEST(RequestS3ConfigTest, ACredentialsErrorExcludesTheSuppliedSecret)
+{
+  constexpr char kFakeSecret[] = "fake-sensitive-value";
+  auto storage = RequestStorage();
+  storage.set_credentials(std::string("[default]\naws_secret_access_key=") + kFakeSecret);
+  try {
+    (void)RequestS3Config({}, "store-1", storage);
+    FAIL() << "invalid credentials accepted";
+  }
+  catch (const std::invalid_argument& error) {
+    EXPECT_EQ(std::string_view(error.what()).find(kFakeSecret), std::string_view::npos);
+  }
+}
+
+TEST(RequestS3ConfigTest, AnHttpEndpointNeedsAllowHttp)
+{
+  auto storage = RequestStorage();
+  storage.set_endpoint("http://localhost:9000");
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
+  storage.set_allow_http(true);
+  EXPECT_NO_THROW(RequestS3Config({}, "store-1", storage));
+}
+
+class RequestS3ConfigEnvironmentTest : public S3CredentialsTest {};
+
+TEST_F(RequestS3ConfigEnvironmentTest, ARequestStoreTrustsTheStartupCaBundle)
+{
+  EXPECT_TRUE(RequestS3Config({}, "store-1", RequestStorage()).transfer.connection.ca_file.empty());
+  setenv("AWS_CA_BUNDLE", "/mounted/ca.pem", 1);
+  auto storage = RequestStorage();
+  storage.set_ca_bundle("fake CA bundle");
+  EXPECT_EQ(RequestS3Config({}, "store-1", storage).transfer.connection.ca_file, "/mounted/ca.pem");
+  setenv("AWS_CA_BUNDLE", "relative/ca.pem", 1);
+  EXPECT_THROW(RequestS3Config({}, "store-1", storage), std::invalid_argument);
 }
 }  // namespace
 }  // namespace snapshot::pagebroker

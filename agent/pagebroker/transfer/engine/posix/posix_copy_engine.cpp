@@ -86,7 +86,8 @@ PosixCopyEngine::ValidateCheckpointDestination(const StorageBackend& destination
 }
 
 CheckpointInventory
-PosixCopyEngine::InspectCheckpoint(const Path& source, const PublishedArtifact*, Cancellation cancellation) const
+PosixCopyEngine::InspectCheckpoint(const Path& source, const StorageBackend&, const PublishedArtifact*,
+    Cancellation cancellation) const
 {
   return filesystem_storage::BuildCheckpointInventory(source, cancellation);
 }
@@ -113,7 +114,7 @@ PosixCopyEngine::ResolveArtifactTarget(const ArtifactTarget& target) const
 }
 
 void
-PosixCopyEngine::ValidateArtifact(const PublishedArtifact& artifact) const
+PosixCopyEngine::ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend&) const
 {
   if (storage_root_.empty())
     throw std::invalid_argument("POSIX copy requires filesystem storage");

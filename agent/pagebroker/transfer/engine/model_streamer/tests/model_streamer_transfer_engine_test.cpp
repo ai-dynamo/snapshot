@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -50,6 +51,7 @@ std::atomic<unsigned> starts = 0;
 std::atomic<unsigned> ends = 0;
 std::atomic<RunaiFileStreamerSubmissionId> next_submission_id = 0;
 std::atomic<bool> hold_responses = false;
+bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
 fs::path fake_s3_root;
@@ -59,7 +61,9 @@ std::mutex native_mutex;
 std::condition_variable native_changed;
 bool hold_end = false;
 bool end_entered = false;
+constexpr char kEndpointKey[] = "endpoint";
 std::map<std::string, std::string> configured;
+std::vector<std::string> configured_endpoints;
 
 class ScopedEnvironment {
  public:
@@ -91,10 +95,12 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
   {
     starts = ends = next_submission_id = 0;
     hold_responses = false;
+    expect_serial_starts = true;
     fail_first_session = true;
     timeout_first_session = false;
     credential_status = credential_calls = 0;
     configured.clear();
+    configured_endpoints.clear();
     fake_s3_root.clear();
     hold_end = end_entered = false;
     options_.connection.region = "test-region";
@@ -121,6 +127,7 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
   {
     PreparedRestore result;
     result.inventory.files.push_back({"s3://local-test-bucket/data", "data", 9});
+    result.s3_connection = std::make_shared<const S3Connection>(options_.connection);
     return result;
   }
 
@@ -136,7 +143,9 @@ runai_file_streamer_start(void** streamer)
 {
   // Recovery may retain the old coordinator, but its native session must end
   // before a replacement starts.
-  EXPECT_EQ(starts.load(), ends.load());
+  if (expect_serial_starts) {
+    EXPECT_EQ(starts.load(), ends.load());
+  }
   const unsigned generation = ++starts;
   *streamer = new FakeStreamer{fail_first_session && generation == 1, timeout_first_session && generation == 1};
   return 0;
@@ -147,10 +156,13 @@ runai_file_streamer_set_credentials(void* value, const char** keys, const char**
 {
   EXPECT_NE(value, nullptr);
   EXPECT_TRUE(static_cast<FakeStreamer*>(value)->responses.empty());
+  std::lock_guard lock(native_mutex);
   ++credential_calls;
   configured.clear();
   for (unsigned i = 0; i < count; ++i)
     configured.emplace(keys[i], values[i]);
+  const auto endpoint = configured.find(kEndpointKey);
+  configured_endpoints.push_back(endpoint == configured.end() ? std::string{} : endpoint->second);
   return credential_status;
 }
 
@@ -270,11 +282,7 @@ TEST_F(ModelStreamerTransferEngineTest, ReplacesTerminallyFailedRestoreSession)
   std::ofstream(source / "data") << "recovered";
 
   fake_s3_root = source;
-  const auto prepare = [] {
-    PreparedRestore result;
-    result.inventory.files.push_back({"s3://local-test-bucket/data", "data", 9});
-    return result;
-  };
+  const auto prepare = [this] { return Prepared(); };
   {
     ModelStreamerTransferEngine engine(Config());
     EXPECT_THROW(engine.StageRestore(prepare(), root / "first"), std::runtime_error);
@@ -360,6 +368,7 @@ TEST_F(ModelStreamerTransferEngineTest, S3RestoreReturnsOwnedLocalAccess)
   ModelStreamerTransferEngine engine(config);
   PreparedRestore prepared;
   prepared.inventory.files.push_back({"s3://local-test-bucket/payload", "payload", 3});
+  prepared.s3_connection = std::make_shared<const S3Connection>(config.transfer.connection);
   const auto destination = root_.path() / "restored";
   const auto access = engine.StageRestore(std::move(prepared), destination);
   EXPECT_EQ(access.image_directory, destination);
@@ -369,6 +378,49 @@ TEST_F(ModelStreamerTransferEngineTest, S3RestoreReturnsOwnedLocalAccess)
   ASSERT_EQ(fstat(access.source.get(), &retained), 0);
   EXPECT_EQ(local.st_ino, retained.st_ino);
   EXPECT_TRUE(fs::exists(destination / "payload"));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, StagesConcurrentRestoresOnTheirOwnStoreConnections)
+{
+  constexpr char kFirstEndpoint[] = "https://first.example.invalid";
+  constexpr char kSecondEndpoint[] = "https://second.example.invalid";
+  expect_serial_starts = false;
+  fail_first_session = false;
+  hold_responses = true;
+  fake_s3_root = root_.path();
+  std::ofstream(root_.path() / "data") << "123456789";
+  options_.restore_timeout = std::chrono::seconds(10);
+  ModelStreamerTransferEngine engine(Config());
+  const auto first_destination = root_.path() / "first";
+  const auto second_destination = root_.path() / "second";
+  const auto stage = [&](const char* endpoint, const Path& destination) {
+    auto connection = options_.connection;
+    connection.endpoint = endpoint;
+    auto preparation = Prepared();
+    preparation.s3_connection = std::make_shared<const S3Connection>(std::move(connection));
+    return engine.StageRestore(std::move(preparation), destination);
+  };
+
+  auto first = std::async(std::launch::async, stage, kFirstEndpoint, first_destination);
+  auto second = std::async(std::launch::async, stage, kSecondEndpoint, second_destination);
+  {
+    std::unique_lock lock(native_mutex);
+    EXPECT_TRUE(native_changed.wait_for(lock, std::chrono::seconds(5), [] { return next_submission_id >= 2; }));
+    EXPECT_EQ(starts, 2U);
+    EXPECT_EQ(ends, 0U);
+  }
+  hold_responses = false;
+
+  EXPECT_NO_THROW(first.get());
+  EXPECT_NO_THROW(second.get());
+  // Both coordinators went when the last restore returned.
+  EXPECT_EQ(ends, 2U);
+  std::sort(configured_endpoints.begin(), configured_endpoints.end());
+  EXPECT_EQ(configured_endpoints, (std::vector<std::string>{kFirstEndpoint, kSecondEndpoint}));
+  for (const auto& destination : {first_destination, second_destination}) {
+    std::ifstream restored(destination / "data");
+    EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "123456789");
+  }
 }
 
 TEST_F(ModelStreamerTransferEngineTest, ConfiguredBatchBudgetSurvivesCoordinatorReplacement)
@@ -466,8 +518,15 @@ TEST_F(ModelStreamerTransferEngineTest, S3RecoveryPreservesConnectionAndTimeout)
   std::ofstream(source / "data") << "recovered";
   fake_s3_root = source;
   ModelStreamerTransferEngine engine(Config());
+  // Prepared for the configured connection, before the options change.
+  const auto connection = std::make_shared<const S3Connection>(options_.connection);
+  const auto prepare = [&] {
+    auto prepared = Prepared();
+    prepared.s3_connection = connection;
+    return prepared;
+  };
   options_.connection.region = "changed-after-construction";
-  EXPECT_THROW(engine.StageRestore(Prepared(), root_.path() / "failed"), std::runtime_error);
+  EXPECT_THROW(engine.StageRestore(prepare(), root_.path() / "failed"), std::runtime_error);
   const auto original = configured;
   EXPECT_EQ(original.at("region"), "test-region");
   EXPECT_EQ(original.at("endpoint"), options_.connection.endpoint);
@@ -482,11 +541,11 @@ TEST_F(ModelStreamerTransferEngineTest, S3RecoveryPreservesConnectionAndTimeout)
   ASSERT_EQ(starts.load(), ends.load());
   starts = ends = 0;
   const auto begin = std::chrono::steady_clock::now();
-  EXPECT_THROW(engine.StageRestore(Prepared(), root_.path() / "timed-out"), std::runtime_error);
+  EXPECT_THROW(engine.StageRestore(prepare(), root_.path() / "timed-out"), std::runtime_error);
   EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(2));
   EXPECT_EQ(configured, original);
   timeout_first_session = false;
-  EXPECT_NO_THROW(engine.StageRestore(Prepared(), root_.path() / "recovered"));
+  EXPECT_NO_THROW(engine.StageRestore(prepare(), root_.path() / "recovered"));
   EXPECT_EQ(configured, original);
   EXPECT_EQ(credential_calls, 3);
   EXPECT_EQ(fs::file_size(root_.path() / "recovered/data"), 9);
@@ -553,7 +612,7 @@ TEST_F(ModelStreamerTransferEngineTest, RejectsInvalidUtf8FilenameAsInvalidReque
   std::ofstream(invalid) << "payload";
   ASSERT_TRUE(fs::is_regular_file(invalid));
   try {
-    engine.InspectCheckpoint(root_.path(), &artifact);
+    engine.InspectCheckpoint(root_.path(), {}, &artifact);
     FAIL() << "invalid UTF-8 filename accepted";
   }
   catch (const TransferError& error) {
@@ -589,7 +648,7 @@ TEST_F(ModelStreamerTransferEngineTest, ConfiguresOnceForReusedNativeSession)
   EXPECT_EQ(ends, 0U);
   EXPECT_EQ(configured.size(), 5);
   EXPECT_EQ(configured.at("region"), "test-region");
-  EXPECT_EQ(configured.at("endpoint"), options.endpoint);
+  EXPECT_EQ(configured.at(kEndpointKey), options.endpoint);
   EXPECT_EQ(configured.at("access_key_id"), options.access_key_id);
   EXPECT_EQ(configured.at("secret_access_key"), options.secret_access_key);
   EXPECT_EQ(configured.at("session_token"), options.session_token);
@@ -679,6 +738,7 @@ TEST_F(ModelStreamerTransferEngineTest, CancelledRestoreDrainsBeforeEngineReplac
   const auto prepare = [&] {
     PreparedRestore prepared;
     prepared.inventory = inventory;
+    prepared.s3_connection = std::make_shared<const S3Connection>(options_.connection);
     return prepared;
   };
   Cancellation cancellation;
@@ -735,4 +795,181 @@ TEST_F(ModelStreamerTransferEngineTest, PassesTheAddressingModeOfTheStore)
     EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "addressed");
     EXPECT_EQ(configured.at("use_virtual_addressing"), use_virtual_addressing ? "1" : "0");
   }
+}
+
+namespace {
+ArtifactTarget
+RequestTarget(const std::string& store_id)
+{
+  ArtifactTarget target;
+  target.set_store_id(store_id);
+  target.mutable_artifact()->set_artifact_uid("content-1");
+  target.mutable_artifact()->set_container_name("main");
+  auto* storage = target.mutable_storage()->mutable_s3();
+  storage->set_endpoint("https://s3.example.invalid");
+  storage->set_region("us-east-1");
+  storage->set_bucket("local-test-bucket");
+  storage->set_addressing("path");
+  storage->set_credentials("[default]\naws_access_key_id=request-key\naws_secret_access_key=request-secret\n");
+  return target;
+}
+
+}  // namespace
+
+TEST_F(ModelStreamerTransferEngineTest, ServesTheStoreOfARequestWithoutAStartupStore)
+{
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  EXPECT_EQ(artifact.store_id(), "request-store");
+  EXPECT_EQ(artifact.artifact_handle(), "artifacts/content-1/containers/main");
+  EXPECT_FALSE(artifact.has_storage());
+  EXPECT_EQ(artifact.SerializeAsString().find("request-secret"), std::string::npos);
+
+  auto described = artifact;
+  EXPECT_NO_THROW(engine.ValidateArtifact(described, target.storage()));
+  described.set_artifact_handle("invalid");
+  EXPECT_THROW(engine.ValidateArtifact(described, target.storage()), std::invalid_argument);
+  EXPECT_EQ(starts, 0);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, ChecksACaptureAgainstTheStoreThatTheRequestNames)
+{
+  ModelStreamerTransferEngine engine(options_);
+  auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  std::ofstream(root_.path() / "manifest.yaml") << "version: 1\n";
+  std::ofstream(root_.path() / std::string(200, 'f')) << "payload";
+
+  EXPECT_EQ(engine.InspectCheckpoint(root_.path(), target.storage(), &artifact).files.size(), 2u);
+  // No startup store, so a capture needs the store of its request.
+  EXPECT_THROW(engine.InspectCheckpoint(root_.path(), {}, &artifact), TransferError);
+
+  // The prefix of the store counts toward the key length, as it does at upload.
+  target.set_store_id("prefixed-store");
+  target.mutable_storage()->mutable_s3()->set_prefix(std::string(800, 'p'));
+  EXPECT_THROW(engine.InspectCheckpoint(root_.path(), target.storage(), &artifact), TransferError);
+  EXPECT_EQ(starts, 0);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, ValidatesAResolvedTargetInTheStoreThatTheRequestNames)
+{
+  ModelStreamerTransferEngine without_startup(options_);
+  const auto target = RequestTarget("request-store");
+  auto artifact = without_startup.ResolveArtifactTarget(target);
+  EXPECT_THROW(without_startup.ValidateArtifact(artifact), std::invalid_argument);
+  EXPECT_NO_THROW(without_startup.ValidateArtifact(artifact, target.storage()));
+
+  ModelStreamerTransferEngine with_startup(Config());
+  const auto other = RequestTarget("another-store");
+  artifact = with_startup.ResolveArtifactTarget(other);
+  EXPECT_NO_THROW(with_startup.ValidateArtifact(artifact, other.storage()));
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RefusesARequestWithoutStorageWhenThereIsNoStartupStore)
+{
+  ModelStreamerTransferEngine engine(options_);
+  auto target = RequestTarget("request-store");
+  target.clear_storage();
+  EXPECT_THROW(engine.ResolveArtifactTarget(target), std::invalid_argument);
+  PublishedArtifact artifact;
+  artifact.set_store_id("request-store");
+  artifact.set_artifact_handle("artifacts/content-1/containers/main");
+  EXPECT_THROW(engine.ValidateArtifact(artifact), std::invalid_argument);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, KeepsTheStoreCheckForRequestsWithoutStorage)
+{
+  ModelStreamerTransferEngine engine(Config());
+  auto target = RequestTarget("test-store");
+  target.clear_storage();
+  EXPECT_EQ(engine.ResolveArtifactTarget(target).store_id(), "test-store");
+  target.set_store_id("another-store");
+  try {
+    engine.ResolveArtifactTarget(target);
+    FAIL() << "foreign target accepted without storage";
+  } catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::STORE_MISMATCH);
+  }
+  // A request that names its storage selects that store.
+  EXPECT_EQ(engine.ResolveArtifactTarget(RequestTarget("another-store")).store_id(), "another-store");
+}
+
+// Every request for a store is checked in full.
+TEST_F(ModelStreamerTransferEngineTest, ChecksEveryRequestForAStore)
+{
+  ModelStreamerTransferEngine engine(options_);
+  auto target = RequestTarget("request-store");
+  target.mutable_storage()->mutable_s3()->set_endpoint("http://s3.example.invalid");
+  target.mutable_storage()->mutable_s3()->set_allow_http(true);
+  EXPECT_NO_THROW(engine.ResolveArtifactTarget(target));
+  // The same store without allowHttp is refused, also after an accepted request.
+  target.mutable_storage()->mutable_s3()->set_allow_http(false);
+  EXPECT_THROW(engine.ResolveArtifactTarget(target), std::invalid_argument);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RestoresWithTheConnectionOfThePreparedStore)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  std::ofstream(root_.path() / "data") << "123456789";
+  ModelStreamerTransferEngine engine(options_);
+  auto prepared = Prepared();
+  auto connection = std::make_shared<S3Connection>();
+  connection->region = "request-region";
+  connection->endpoint = "https://s3.example.invalid";
+  connection->access_key_id = "request-key";
+  connection->secret_access_key = "request-secret";
+  prepared.s3_connection = connection;
+  EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
+  EXPECT_EQ(configured.at("region"), "request-region");
+  EXPECT_EQ(configured.at("access_key_id"), "request-key");
+  EXPECT_EQ(starts, 1);
+}
+
+namespace {
+// The checkpoint index that the store of the request returns.
+constexpr char kRequestIndex[] =
+    R"({"format":"snapshot.s3-checkpoint/v1","rootMode":448,"directories":[],)"
+    R"("files":[{"path":"data","mode":384,"size":9},{"path":"manifest.yaml","mode":384,"size":8}]})";
+}  // namespace
+
+// GNU ld's method wrapper receives the implicit this pointer first.
+extern "C" std::optional<std::string>
+__wrap__ZN8snapshot10pagebroker8S3Client3GetB5cxx11ERKNS0_16S3ObjectLocationEmNS0_12CancellationE(
+    S3Client*, const S3ObjectLocation& object, std::size_t, Cancellation)
+{
+  EXPECT_EQ(object.key, "artifacts/content-1/containers/main/index.json");
+  return kRequestIndex;
+}
+
+// The restore that the engine prepares for a request reads with the connection
+// of that request, not with the settings that the engine started with.
+TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectionOfItsStore)
+{
+  fail_first_session = false;
+  fake_s3_root = root_.path();
+  const auto payload = root_.path() / "artifacts/content-1/containers/main/data";
+  fs::create_directories(payload);
+  std::ofstream(payload / "data") << "requested";
+  std::ofstream(payload / "manifest.yaml") << "manifest";
+  ModelStreamerTransferEngine engine(options_);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::Staged);
+  EXPECT_NO_THROW(engine.StageRestore(std::move(prepared), root_.path() / "restored"));
+  EXPECT_EQ(configured.at("region"), "us-east-1");
+  EXPECT_EQ(configured.at("access_key_id"), "request-key");
+  EXPECT_EQ(configured.at("secret_access_key"), "request-secret");
+  std::ifstream restored(root_.path() / "restored" / "data");
+  EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "requested");
+  EXPECT_EQ(starts, 1);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepare)
+{
+  ModelStreamerTransferEngine engine(Config());
+  EXPECT_THROW(engine.StageRestore({}, root_.path() / "restored"), TransferError);
+  EXPECT_EQ(starts, 0);
 }

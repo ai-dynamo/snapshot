@@ -58,7 +58,7 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 | `storage.s3.allowHttp`                    | `false`                   | Accept a plain-http endpoint.                                                                                                                                                                             |
 | `storage.s3.caBundleConfigMapRef`         | `""`                      | ConfigMap holding the CA bundle for the endpoint's TLS certificate, mounted into PageBroker and the operator.                                                                                             |
 | `storage.s3.caBundleConfigMapKey`         | `ca.crt`                  | Key in that ConfigMap holding the bundle.                                                                                                                                                                 |
-| `pageBroker.artifactAddressing`           | `false`                   | Pass store configuration to a compatible PageBroker artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                             |
+| `pageBroker.artifactAddressing`           | `false`                   | Confirm that the PageBroker image implements the PVC artifact backend. Deploy this before enabling `operator.bindNewContents`.                                                                            |
 | `operator.bindNewContents`                | `false`                   | Bind new snapshots to the configured store. Enable after all agents have completed the compatible artifact-backend rollout; see [storage activation](../operate/configure-storage.md#enable-artifact-addressing). Required for `storage.type: s3`. |
 | `pageBroker.s3.limits`                    | `{}`                      | PageBroker's S3 transfer and transaction limits; see [S3 Transfer Limits](#s3-transfer-limits) for the keys and bounds.                                                                                |
 | `pageBroker.transferEngine.modelStreamer` | `{}`                      | Tuning for the engine that reads S3 restores, written as given; keys are in [Model Streamer configuration](../../agent/pagebroker/MODEL_STREAMER.md).                                                |
@@ -71,6 +71,15 @@ values, see [values.yaml](../../charts/snapshot/values.yaml).
 rejects a key PageBroker does not know, an `activeTransactions` at or above
 `pageBroker.maxConcurrentRequests`, and an `addressing` other than `path` or
 `virtual`; PageBroker enforces the remaining bounds at startup.
+
+The limits and `pageBroker.transferEngine.modelStreamer` apply with every
+`storage.type`. With `storage.type: pvc` they apply to the S3 stores that
+requests name. In that installation:
+
+- PageBroker lowers `activeTransactions` to
+  `pageBroker.maxConcurrentRequests - 1` when it is higher, and the chart does
+  not reject it.
+- `transactionSeconds` limits only the wait for one native restore submission.
 
 | Key | Default | Bounds |
 |-----|---------|--------|

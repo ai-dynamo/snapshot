@@ -171,10 +171,19 @@ func (c Client) GetArtifactMetadata(ctx context.Context, transactionID string, a
 	if err != nil {
 		return "", err
 	}
-	if !proto.Equal(result.GetArtifact(), artifact) {
+	if !samePublication(result.GetArtifact(), artifact) {
 		return "", fmt.Errorf("PageBroker metadata names another publication")
 	}
 	return result.GetManifestDirectory(), nil
+}
+
+// samePublication reports whether got names the publication of want. A reply
+// never carries an S3 store, so there the store ID and the handle decide.
+func samePublication(got, want *PublishedArtifact) bool {
+	if want.GetStorage().GetS3() == nil {
+		return proto.Equal(got, want)
+	}
+	return got.GetStoreId() == want.GetStoreId() && got.GetArtifactHandle() == want.GetArtifactHandle()
 }
 
 // LookupArtifactMetadata resolves the publication for a target whose descriptor

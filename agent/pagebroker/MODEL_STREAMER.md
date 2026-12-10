@@ -7,7 +7,8 @@ SPDX-License-Identifier: Apache-2.0
 
 PageBroker accepts an optional `--model-streamer-config /path/streamer.json`
 startup argument for S3 restore batching and native reader tuning alongside
-`--storage-config /path/s3.json`. Filesystem storage uses POSIX and does not use
+`--storage-config /path/s3.json`. The tuning applies to the startup S3 store and
+to the S3 stores that requests name. Filesystem storage uses POSIX and does not use
 Model Streamer. The former `filesystem` tuning group is rejected.
 Both optional arguments may appear in either order. Existing invocations work
 without a tuning file.
