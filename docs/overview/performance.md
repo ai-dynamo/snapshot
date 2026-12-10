@@ -9,6 +9,9 @@ these results with another setup.
 > See the [benchmark guide](../development/benchmarks-guide.md) for setup and commands, and the
 > [runner README](../../benchmarks/README.md) for the code layout.
 
+For warmed serving throughput and latency, see
+[Serving Performance with io_uring Restrictions and Restore](../../benchmarks/io-uring/REPORT.md).
+
 During cold start, the engine loads weights, creates workers and sets up device memory.
 It also compiles and tunes kernels, then captures CUDA graphs. Snapshot restores the
 process with this work complete and the engine ready to serve requests.

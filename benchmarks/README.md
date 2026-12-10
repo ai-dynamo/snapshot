@@ -10,6 +10,11 @@ See the [benchmark guide](../docs/development/benchmarks-guide.md) for setup and
 commands, and [Performance Benchmarks](../docs/overview/performance.md) for
 published results.
 
+See [Serving Performance with io_uring Restrictions and Restore](io-uring/REPORT.md)
+for warmed serving throughput and latency.
+[io_uring Benchmark Analysis](io-uring/README.md) contains the supporting data
+and reproduction instructions.
+
 ## Requirements
 
 - `uv`
