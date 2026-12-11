@@ -500,26 +500,67 @@ func TestRestoreQueueRequeuesDirtyKeyAfterDone(t *testing.T) {
 }
 
 func TestProcessRestoreQueueItemUsesCachedPod(t *testing.T) {
-	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-	w := makeTestController(t, pod)
-	w.restoreQueue.ShutDown()
-	testClock := clocktesting.NewFakeClock(time.Now())
-	w.restoreQueue = workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[client.ObjectKey](), workqueue.TypedRateLimitingQueueConfig[client.ObjectKey]{Clock: testClock})
-	t.Cleanup(w.restoreQueue.ShutDown)
-	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
-	require.NoError(t, indexer.Add(pod))
-	w.restorePodLister = corev1listers.NewPodLister(indexer)
-	key := client.ObjectKeyFromObject(pod)
-	w.restoreQueue.Add(key)
-	item, shutdown := w.restoreQueue.Get()
-	require.False(t, shutdown)
+	for _, tc := range []struct {
+		name, snapshot string
+		deleting       bool
+		wantPending    bool
+		wantEvents     int
+		wantRequeues   int
+	}{
+		{name: "restore requested", snapshot: "snapshot-a", wantPending: true, wantEvents: 1, wantRequeues: 1},
+		{name: "ordinary pod under queued key"},
+		{name: "deleting pod with only protection", deleting: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Log("Queue the key and seed the cache with the current Pod")
+				pod := restorePod(map[string]string{})
+				if tc.snapshot != "" {
+					pod.Annotations[podcontract.RestoreFromAnnotation] = tc.snapshot
+				}
+				if tc.deleting {
+					deletion := metav1.Now()
+					pod.DeletionTimestamp = &deletion
+					pod.Finalizers = []string{restorePodFinalizer}
+				}
+				w := makeTestController(t, pod)
+				w.restoreQueue.ShutDown()
+				testClock := clocktesting.NewFakeClock(time.Now())
+				w.restoreQueue = workqueue.NewTypedRateLimitingQueueWithConfig(workqueue.DefaultTypedControllerRateLimiter[client.ObjectKey](), workqueue.TypedRateLimitingQueueConfig[client.ObjectKey]{Clock: testClock})
+				defer w.restoreQueue.ShutDown()
+				restoreCalls := 0
+				w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+					restoreCalls++
+					return executor.RestoreResult{}, nil
+				}
 
-	w.processRestoreQueueItem(context.Background(), item)
+				t.Log("Dispatch the queued key and check the observed Pod")
+				processQueuedRestorePod(t, w, pod)
+				assert.Zero(t, restoreCalls)
+				assert.Equal(t, tc.wantPending, hasPodStatusApply(w))
+				if tc.wantPending {
+					assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"SnapshotPending"`)
+				}
+				eventCount := 0
+				for _, action := range w.clientset.(*fake.Clientset).Actions() {
+					if action.Matches("create", "events") {
+						eventCount++
+					}
+				}
+				assert.Equal(t, tc.wantEvents, eventCount)
+				live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.False(t, hasFinalizer(live, restorePodFinalizer))
 
-	assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"SnapshotPending"`)
-	assert.Zero(t, w.restoreQueue.Len())
-	testClock.Step(restoreSafetyRequeueInterval)
-	assert.Eventually(t, func() bool { return w.restoreQueue.Len() == 1 }, time.Second, time.Millisecond)
+				t.Log("Advance the retry clock")
+				synctest.Wait()
+				assert.Zero(t, w.restoreQueue.Len())
+				testClock.Step(restoreSafetyRequeueInterval)
+				synctest.Wait()
+				assert.Equal(t, tc.wantRequeues, w.restoreQueue.Len())
+			})
+		})
+	}
 }
 
 func TestPreflightRestore(t *testing.T) {

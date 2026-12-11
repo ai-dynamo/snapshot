@@ -670,6 +670,11 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		requeue = true
 		return
 	}
+	// A queued name can now refer to a Pod that has no restore work.
+	if !w.restorePodRelevant(pod) {
+		w.restoreCompletions.Delete(pod.UID)
+		return
+	}
 	pod = pod.DeepCopy()
 	panicked = pod
 	group = w.groupTargetRelevant(pod)
