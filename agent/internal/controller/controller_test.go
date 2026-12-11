@@ -786,6 +786,7 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 				pod := multiRestorePod()
 				pod.ResourceVersion = "10"
 				pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[:1]
+				pod.Finalizers = []string{restorePodFinalizer}
 				w := makeTestController(t, pod)
 				clientset := w.clientset.(*fake.Clientset)
 				tracker := clientset.Tracker()
@@ -1778,7 +1779,8 @@ func TestRestoreFinalizerIsNotAddedWhilePreflightIsPending(t *testing.T) {
 // restore starts only after both writes land on the Pod that was planned.
 func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T) {
 	for _, tc := range []struct {
-		name, stage, change string
+		name, stage, change  string
+		wantProtectionErrors int
 	}{
 		{name: "continues from the finalizer response"},
 		{name: "replaced before finalizer", stage: "before finalizer", change: "replace"},
@@ -1787,6 +1789,8 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 		{name: "kubelet update before progress", stage: "before progress", change: "kubelet"},
 		{name: "admission changes the finalizer response", stage: "finalizer admission"},
 		{name: "admission changes the progress response", stage: "progress admission"},
+		{name: "admission removes protection from the finalizer response", stage: "finalizer admission", change: "finalizer", wantProtectionErrors: 1},
+		{name: "admission removes protection from the progress response", stage: "progress admission", change: "finalizer", wantProtectionErrors: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Prepare a ready standalone restore and a versioned Pod")
@@ -1830,7 +1834,11 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 				}
 				written.ResourceVersion = strconv.Itoa(version + 1)
 				if adding && tc.stage == "finalizer admission" || progress && tc.stage == "progress admission" {
-					written.Annotations[podcontract.RestoreFromAnnotation] = "snapshot-b"
+					if tc.change == "finalizer" {
+						written.Finalizers = nil
+					} else {
+						written.Annotations[podcontract.RestoreFromAnnotation] = "snapshot-b"
+					}
 				}
 
 				// A write from another client lands before the next status apply.
@@ -1863,7 +1871,10 @@ func TestRestoreFinalizerProtectsExecutionAndIsRemovedAfterSuccess(t *testing.T)
 			}
 
 			t.Log("Dispatch the original plan and check the effect of the writes")
-			requeue := w.reconcileRestorePod(t.Context(), pod)
+			logs := &logRecorder{}
+			ctx := logr.NewContext(t.Context(), logr.New(&recordingSink{recorder: logs}))
+			requeue := w.reconcileRestorePod(ctx, pod)
+			assert.Len(t, logs.fieldsOf("Cannot start restore on an unprotected Pod"), tc.wantProtectionErrors)
 			live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			if tc.stage != "" {

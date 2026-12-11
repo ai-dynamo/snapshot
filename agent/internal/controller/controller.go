@@ -776,8 +776,9 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 		return true
 	}
 
-	// Admission may change the request in the successful write itself.
-	if !restoreRequestOf(pod).matches(protected) {
+	// Admission can change the request or remove protection in the write itself.
+	if !restoreRequestOf(pod).matches(protected) ||
+		!checkRestoreProtection(ctx, protected, "finalizer patch") {
 		return true
 	}
 	return w.restorePodContainers(ctx, protected, plan, podKey)
@@ -1010,8 +1011,9 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 		return true
 	}
 
-	// Dispatch workers only for the request this plan was built from.
-	if !restoreRequestOf(pod).matches(written) {
+	// Dispatch only while the original request still has restore protection.
+	if !restoreRequestOf(pod).matches(written) ||
+		!checkRestoreProtection(ctx, written, "progress write") {
 		return true
 	}
 	pod = written
@@ -1570,6 +1572,18 @@ func isLostRestoreFence(err error) bool {
 			return true
 		}
 	}
+	return false
+}
+
+// checkRestoreProtection verifies that the API kept the finalizer before the restore starts.
+func checkRestoreProtection(ctx context.Context, pod *corev1.Pod, write string) bool {
+	if hasFinalizer(pod, restorePodFinalizer) {
+		return true
+	}
+
+	logr.FromContextOrDiscard(ctx).Error(errors.New("restore protection finalizer missing from write response"),
+		"Cannot start restore on an unprotected Pod", "pod", client.ObjectKeyFromObject(pod).String(),
+		"write", write, "finalizer", restorePodFinalizer, "hint", "an admission policy may have removed the finalizer")
 	return false
 }
 

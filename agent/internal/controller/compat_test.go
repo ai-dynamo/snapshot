@@ -460,9 +460,15 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 		r.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
 		r.seedPod(t)
 		r.comparison.calls = nil
+		restoreCalls := 0
+		r.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+			restoreCalls++
+			return executor.RestoreResult{}, errors.New("test restore stopped")
+		}
 
 		r.reconcile(t)
 
+		assert.Equal(t, 1, restoreCalls)
 		assert.Empty(t, r.comparison.calls, "the reopened restore was compared anyway")
 		assert.Len(t, r.events(t, podcontract.RestoreReasonIncompatible), 1, "the reopened restore was refused again")
 	})

@@ -121,6 +121,8 @@ func (r *gatedRestore) reconcile(t *testing.T) {
 // reports from.
 func (r *gatedRestore) runRestore(t *testing.T) bool {
 	t.Helper()
+	r.pod.Finalizers = []string{restorePodFinalizer}
+	r.seedPod(t)
 	return r.controller.restorePodContainers(context.Background(),
 		r.pod,
 		&restorePlan{artifact: r.artifact, mappings: gatedRestoreMappings()},
