@@ -57,9 +57,9 @@ all four.
 
 ## Build and test
 
-Run everything from the repository root. Go 1.27.4 — the version is pinned in
-`hack/tools.mk`, `go.work`, all four `go.mod` files, `agent/Dockerfile`, and
-the workflows, and they must agree.
+Run everything from the repository root. Go 1.27.5 — the version is pinned in
+`hack/tools.mk`, `go.work`, all four `go.mod` files, the agent and operator
+Dockerfiles, and the workflows, and they must agree.
 
 ```bash
 make check        # default goal: the full local gate (see below)
