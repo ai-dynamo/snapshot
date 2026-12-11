@@ -748,6 +748,80 @@ Before you set it to `false`, check that:
 - The node has that much RAM available. The staging volume is memory, and its
   `sizeLimit` caps the volume without reserving the RAM.
 
+### Stage on Huge Pages
+
+The kubelet mounts the staging `emptyDir` as a tmpfs with default options, and
+that tmpfs uses the node's base page size, 4 KiB on x86-64. A staged S3
+restore writes every page of the checkpoint to staging and frees it when the
+restore commits. On base pages, that work takes most of the time of a large
+restore.
+
+In one 338 GB restore, staging on 2 MiB transparent huge pages gave these
+results:
+
+| Staging pages | Download  | Commit | Restore |
+|---------------|-----------|--------|---------|
+| 4 KiB         | 8.2 GB/s  | 28 s   | 101 s   |
+| 2 MiB         | 20.5 GB/s | 1.1 s  | 38 s    |
+
+Both rows were measured on x86-64 with `restorePreallocate: false`,
+`restoreBatchBytes: 400000000000` and `s3Reader.concurrency: 32`; see
+[Restore Without Preallocation](#restore-without-preallocation). The two rows
+ran back to back. In later runs on a day when S3 delivered 6 to 10 GB/s,
+download speed did not follow the page size, so expect the gain in commit time
+rather than in download speed. The 2 MiB results come from a staging tmpfs
+mounted with `huge=always`. With
+the `shmem_enabled=force` setting below and a staging tmpfs without `huge=`,
+the same restore also staged on 2 MiB pages, and commit took 2 s to 5 s
+instead of 28 s. On a node with fragmented memory, some pages can stay at the
+base page size.
+
+The chart cannot pass `huge=` to the `emptyDir`. On a node dedicated to
+snapshot workloads, turn on huge pages for every tmpfs on the node instead:
+
+```bash
+echo force > /sys/kernel/mm/transparent_hugepage/shmem_enabled
+```
+
+The setting does not survive a reboot. Set it from the node's boot
+configuration, for example a systemd unit or your node image. The kernel reads
+it when it allocates a page, and it applies to the existing staging volume
+without a restart. To check the setting, read the same file: the active value
+is shown in brackets, as `[force]`. `ShmemHugePages` in `/proc/meminfo` counts
+huge pages for every shmem user on the node. Its growth during a restore is a
+node-level signal only. It does not show that staging uses huge pages.
+
+> [!WARNING]
+> `force` applies to every tmpfs on the node, including the memory `emptyDir`
+> volumes and `/dev/shm` of other Pods. It also applies to System V shared
+> memory, memfds, shared anonymous mappings, and GPU driver (DRM) objects. The
+> kernel documents `force` as an option for testing. Set it only on nodes where
+> you have tested those workloads with it.
+
+A staged file can use up to one huge page more than its size, because its last
+huge page can be partly empty. The huge page size is the node's PMD size, shown
+in `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size`. It is 2 MiB on x86-64
+and on arm64 with 4 KiB base pages, and 512 MiB on arm64 with 64 KiB base
+pages. PageBroker admits a restore by the sum of its file sizes, not by the
+pages they use. Staged S3 restores and checkpoints in flight share one
+`stagingBytes` budget. On a PVC installation, a staged transfer with a PVC
+store is not counted against it but still uses staging space, so leave room for
+it in `sizeLimit`. When
+`stagingBytes` is omitted, it is the rendered `sizeLimit`, capped at 1 TiB, as
+[S3 Transfer Limits](../reference/helm-values.md#s3-transfer-limits)
+describes. Raising `sizeLimit` alone then raises the budget by the same amount
+and leaves no room for the empty page space. Checkpoints also write to the
+staging volume. `stagingBytes` does not count their data until they publish,
+and then a checkpoint fails with `INSUFFICIENT_STORAGE` if its size does not
+fit in the budget left by the other transfers in progress. Set
+`pageBroker.s3.limits.stagingBytes` to cover the restores and checkpoints that
+can run at the same time, at most 1 TiB in total. Then set `sizeLimit` to at
+least `stagingBytes` plus one huge page for each file of those transfers, which
+covers the worst case. The chart can lower `sizeLimit` from the memory limits
+without regard to `stagingBytes`, as
+[How the Cap Is Chosen](#how-the-cap-is-chosen) describes, so check that the
+rendered value is at least `stagingBytes` plus that allowance.
+
 ### Upgrade from a Chart Without PageBroker
 
 When upgrading from a chart that shipped without PageBroker, do not use
