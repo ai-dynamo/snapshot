@@ -210,17 +210,25 @@ Restore with the agent version that took the checkpoint, or re-checkpoint.
 
 ### inspecting placeholder container
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:9d6585b9b2ee3983872ae575f505a4813024ad439e49607edaa3d937aedf3811 -->
+
 The agent resolves the placeholder container through the node runtime, reads
 its mounts, cgroup root, image and security profile, and maps the checkpoint's
 GPUs onto the GPUs visible in the placeholder. Mismatches that make the node
-unable to run the checkpoint are refused with reason `RestoreIncompatible`
-rather than failed here. That includes a placeholder with an AppArmor or SELinux
-profile when the checkpoint manifest does not confirm a security label for every
-process (check `lsm-labels`). Agents that predate this check write no such
-record, so their checkpoints are refused even when the dumped processes carry
-labels. Re-checkpoint with an agent that records them. On an SELinux node, an
-agent that logged `Failed to make SELinux visible to CRIU` at startup records
-no labels either. Fix that error before you re-checkpoint.
+unable to run the checkpoint are refused with reason `RestoreIncompatible`.
+
+The `lsm-labels` check refuses a restore into a container with an AppArmor or
+SELinux profile if the snapshot does not confirm a label for every process.
+Take a new snapshot with an agent that records process labels. On SELinux
+nodes, upgrade Snapshot first if your agent predates SELinux support.
+
+If the source node agent logged `Failed to make SELinux visible to CRIU` at
+startup, fix the cause and restart that agent. Check that the error does not
+appear in its new startup logs, then checkpoint the source Pod again.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 A placeholder with a user namespace of its own, as with `hostUsers: false`, is
 also refused (check `user-namespace`). Snapshot supports the node's user

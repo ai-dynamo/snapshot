@@ -124,9 +124,18 @@ container runtime and its security rules. Set these values when you install:
   SCC, and the operator uses `anyuid`. With pod groups enabled, the coordinator
   uses `restricted-v2` and gets its user ID from the namespace's range.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8b2ca156cb9ad218827d214ac5799b72649389c5d447a4f8f8c5b9319df46a7c -->
+
 The chart creates these SCC permissions only while `rbac.create` is `true`, the
 default. If you set it to `false`, grant the agent and the operator permission
 to use their SCCs yourself.
+
+For SELinux process labels and snapshot requirements, see the
+[Restore Pod Contract](../reference/restore-pod-contract.md).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 Create the snapshot volume through a `ReadWriteMany` storage class, such as an
 EFS storage class:
