@@ -92,6 +92,7 @@ def _benchmark_config(args: argparse.Namespace) -> BenchmarkConfig:
         drop_page_cache=not getattr(args, "no_drop_page_cache", False),
         detailed_timing=getattr(args, "detailed_timing", False),
         restore_count=getattr(args, "restore_count", 3),
+        first_response=getattr(args, "first_response", False),
     )
 
 
@@ -176,12 +177,26 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         model = models[args.model_label]
     out_dir = results.invocation_dir(Path(args.output_dir), git_sha=run._git_sha())
-    result = _run_one(cfg, engine, model, args, out_dir)
-    if result is None:
-        return 0
-    path = results.write_result(result, out_dir)
-    print(f"wrote {path}")
-    return 0
+    if getattr(args, "repetitions", 1) < 1:
+        raise ValueError("repetitions must be positive")
+    if getattr(args, "repetitions", 1) > 1 and args.keep:
+        raise ValueError("repetitions greater than one cannot retain GPU workloads with --keep")
+    failures = 0
+    for _ in range(getattr(args, "repetitions", 1)):
+        try:
+            result = _run_one(cfg, engine, model, args, out_dir)
+        except CleanupError:
+            raise
+        except Exception as error:
+            if not cfg.first_response:
+                raise
+            print(f"run failed: {error}", file=sys.stderr)
+            failures += 1
+            continue
+        if result is not None:
+            path = results.write_result(result, out_dir)
+            print(f"wrote {path}")
+    return 1 if failures else 0
 
 
 def _run_one(
@@ -303,6 +318,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     run_parser = subparsers.add_parser("run", help="Run one model against one engine.")
     _add_cluster_args(run_parser)
+    run_parser.add_argument("--first-response", action="store_true", help="Measure matched client-observed first inference responses")
+    run_parser.add_argument("--repetitions", type=int, default=1, help="Sequential full cold/restore runs")
     run_parser.add_argument("--engine", choices=sorted(ENGINES), default="vllm")
     run_parser.add_argument(
         "--model-label", help='e.g. "Qwen3 0.6B", must match models.yaml'
@@ -355,6 +372,7 @@ def build_parser() -> argparse.ArgumentParser:
         "sweep", help="Run every model in a models.yaml sequentially."
     )
     _add_cluster_args(sweep_parser)
+    sweep_parser.add_argument("--first-response", action="store_true", help="Measure matched client-observed first inference responses")
     sweep_parser.add_argument("--engine", choices=sorted(ENGINES), default="vllm")
     sweep_parser.add_argument("--image", required=True)
     sweep_parser.add_argument(

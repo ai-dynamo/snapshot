@@ -59,6 +59,13 @@ commit-level history for each release is on its
   key, so remove it before rolling back. See
   [Model Streamer configuration](agent/pagebroker/MODEL_STREAMER.md#restore-batching).
 
+- Deployment snapshot-reuse tests cover scale-to-zero, restart, scale-out, and
+  Pod replacement. GPU framework coverage is opt-in. See
+  [Deployment Snapshot Reuse](e2e/README.md#deployment-snapshot-reuse).
+- Optional first-response benchmarks retain failed samples and report counts
+  and medians for matched cold and restored workloads. See
+  [First Successful Inference Response](docs/development/benchmarks-guide.md#first-successful-inference-response).
+
 - Node cache: with `storage.nodeCache.enabled`, a restore reads a checkpoint
   copy from a directory on its node's local disk, and reads the snapshot store
   when the node holds none. An administrator places and removes the copies.

@@ -128,6 +128,7 @@ jobs:
             e2e/tests/test_agent_container.py \
             e2e/tests/test_cpu_restore_failure_probe.py \
             e2e/tests/test_dump_multicast_groups.py \
+            e2e/tests/test_deployments.py \
             e2e/tests/test_benchmark.py \
             e2e/tests/test_benchmark_outcomes.py \
             e2e/tests/test_benchmark_history.py \
@@ -151,6 +152,7 @@ jobs:
             e2e/tests/test_upgrade_harness.py \
             e2e/tests/test_workload_node_targeting.py \
             e2e/tests/test_workload_scripts.py -vv
+          PYTHONPATH=benchmarks uv run --locked --project e2e pytest benchmarks/tests -vv
 
   # Runs on every pull request so cross-cutting changes (shared workflows, the
   # history writer's output shape) cannot silently break the dashboard.

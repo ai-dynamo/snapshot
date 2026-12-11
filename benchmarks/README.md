@@ -63,7 +63,7 @@ cache policy and saves the probe results.
 ## Local checks
 
 ```bash
-uv run --project benchmarks python -m unittest discover -s benchmarks/tests
+uv run --project benchmarks python -m pytest benchmarks/tests
 ```
 
 These checks test guide manifests, simulated lifecycle calls, timing calculations and
