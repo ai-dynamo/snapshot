@@ -100,7 +100,7 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	result, err := restore(ctx, opts, log)
 	if err != nil {
 		// The host agent reads the cause from stdout; stderr only reaches its logs.
-		_ = json.NewEncoder(os.Stdout).Encode(executor.RestoreInNamespaceResult{Error: err.Error(), Step: string(executor.StepOf(err))})
+		_ = json.NewEncoder(os.Stdout).Encode(executor.NewRestoreInNamespaceFailure(err))
 		fatal(log, err, "restore failed")
 	}
 	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
