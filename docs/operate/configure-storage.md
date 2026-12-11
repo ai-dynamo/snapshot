@@ -172,8 +172,24 @@ Credentials of the default store come from one of two places:
 - No Secret - the workload identity of the Snapshot pods; see
   [Use Workload Identity for S3](#use-workload-identity-for-s3)
 
-See [Helm Chart Values](../reference/helm-values.md#storage) for all S3 values,
-including the key prefix and the credentials key.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e31135aaf88ccfe0da138485418ef8317726d49e82be8780b1076844d5afbe70 -->
+
+For an S3 store in the cluster, set `storage.s3.endpoint` to a URL with the
+Kubernetes Service name, for example `https://minio.minio.svc:9000`. The
+[agent DaemonSet](../../charts/snapshot/templates/daemonset.yaml) configures
+cluster DNS so PageBroker can resolve the Service name.
+
+If DNS only resolves the Service name, set `storage.s3.addressing: path`.
+Path addressing puts the bucket in the URL path. The default virtual
+addressing puts the bucket in the hostname, such as
+`<bucket>.minio.minio.svc`, which needs its own DNS resolution.
+
+For the full list of S3 settings, see
+[Helm Chart Values](../reference/helm-values.md#storage).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### Optional S3 Settings
 
