@@ -91,6 +91,10 @@ declares an existing `PodGroupSnapshot`.
 
 ## Checkpoint Flow
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ea406c8363031fa3b0948b03308e9d2d28e5c3da89d51ea5490137eeac59f12c -->
+
 From a ready pod to a stored artifact:
 
 1. **Request.** The caller creates a `PodSnapshot` naming a running pod and one
@@ -109,18 +113,20 @@ From a ready pod to a stored artifact:
    [Workload Contract](../reference/workload-contract.md). A container with a
    `checkpointReadinessProbe` waits for that probe instead; see
    [Lifecycle hooks](../design/lifecycle-hooks/README.md).
-5. **Checkpoint**, in this order, into a PageBroker transaction:
-   GPU state first (PageBroker's GPU engine, or `cuda-checkpoint`), then the
-   CRIU dump, then the overlay rootfs diff. The dump always terminates the
-   source process; there is no resume-after-checkpoint mode.
+5. **Checkpoint.** Before it changes the workload, the agent
+   [records `Started` and the source container ID](../../agent/internal/controller/capture_started.go#L71).
+   It writes the GPU state (PageBroker's GPU engine or `cuda-checkpoint`), the
+   CRIU dump, and the overlay rootfs diff to a PageBroker transaction.
+   The dump terminates the source process.
 6. **Commit.** PageBroker publishes the snapshot into the store atomically. The
    agent writes `Ready` on the content, along with what the checkpoint ran on
    (kernel, image digest, driver, GPU models), and the operator mirrors `Ready`
    onto the `PodSnapshot`.
 
-A failure at any step writes `Failed` with a reason, and the agent kills the
-CUDA-locked source process rather than leaving it hung. The artifact is never
-half-published: a failed transaction is aborted.
+If the start record fails, the agent leaves the source workload unchanged. A
+failed transaction does not publish a partial artifact.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```mermaid
 sequenceDiagram
@@ -265,24 +271,29 @@ Terminal states are sticky and specific. A `Failed` condition names its cause
 `Ready` deliberately is not terminal on a `PodSnapshot`: it mirrors the content,
 and keeps mirroring it.
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b6489b9207da9c2388e4bc21ba0c1fb6d50901282996d274aeedc9664a4bc53f -->
+
 The system is built so that an interruption is recoverable rather than
 ambiguous:
 
-- Checkpoint and restore are both workqueue-driven, so a restarted agent replays
-  the work order instead of losing it. A checkpoint that committed before the
-  agent died is recognized from the published snapshot and promoted to `Ready`.
+- A restarted agent checks pending work again. If a checkpoint already
+  recorded `Started`, the agent does not run it again. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
 - Because the dump kills the source pod, a dead source is not by itself a
   failure. The operator waits out a five-minute grace window and checks for a
   committed snapshot before it attributes the pod's death to the checkpoint.
 - A restore that already completed is detected from its sentinel rather than
   replayed through CRIU.
-- A failed checkpoint is retried against the workload it already suspended,
-  rather than ending and charging the caller a full model load to ask again.
-  Retry is off by default. The limit is the request's own
+- If a checkpoint can be retried, the agent that started it retries it against
+  the same container. Retry is off by default. The limit is the request's own
   `checkpointRetryLimit`, or `config.checkpoint.defaultRetryLimit` when it sets
   none. [SNEP-394](../design/394-capture-retry/README.md) has the design, and
   [Checkpoint retries](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-retriesexhausted)
   what an exhausted one reports.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Security Boundaries
 

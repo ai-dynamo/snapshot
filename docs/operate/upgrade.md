@@ -36,15 +36,23 @@ one of two ways:
 For the defaults a new chart version can change, see
 [Helm Chart Values](../reference/helm-values.md).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:6097e5a8f6796f17207e7d6e8a67042fca199eafd11f016954a4c616fb3cac26 -->
+
 During the upgrade:
 
 - The node agent restarts on each GPU node. Let running checkpoints finish
-  before you upgrade. A checkpoint that the restart interrupts fails with
-  `CheckpointInterrupted`.
+  before you upgrade. The restart protection applies only after the agent
+  records `Started`. An older agent can leave a standalone checkpoint without
+  that condition, so the new agent can run it again. See
+  [A Checkpoint Fails with `CheckpointInterrupted`](../troubleshooting/checkpoints.md#a-checkpoint-fails-with-checkpointinterrupted).
 - The operator restarts and updates the CRDs. See
   [How the CRDs Are Updated](#how-the-crds-are-updated).
 - Snapshots taken with an older version still restore. If one cannot, the
   restore fails with a clear error.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 If you use a private node agent image, set its pull secret in the same
 `helm upgrade`. Otherwise the new chart defaults remove the image access the
@@ -84,11 +92,21 @@ Review: Oz and Dan to confirm. These points come from the upgrade e2e tests
 
 - You can upgrade directly from the newest patch release of each of the last
   three minor versions.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:ebaf60046ca0330ac3d5f7d0dab925dd2e2d00345de14ee5ff228a2119d1e5a6 -->
+
 - The order in which the parts finish does not matter. The new operator works
   with the old node agents, and the new node agents work with the old operator
-  and CRDs, while the rollout completes. Until the CRDs are updated, an agent
-  that fails an interrupted checkpoint cannot stop its source container. If
-  that container stays stopped, delete the source Pod.
+  and CRDs, while the rollout completes.
+
+Deploy the matching CRDs and node agent in the same upgrade. If the installed
+CRD does not yet support `status.startedContainerID`, the API server drops the
+ID from new status writes. The agent still does not repeat a checkpoint that
+recorded `Started`, but it cannot stop the source container without the ID.
+If the source container stays suspended, delete the source Pod.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## How the CRDs Are Updated
 

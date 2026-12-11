@@ -90,20 +90,33 @@ them.
 Whether the workload is still running is reported separately. See
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:eb37c6d5a76ae24b54ba1cfd85361f43820f50f5dabd677d67f24b389afe4877 -->
+
 ## A Checkpoint Fails with `CheckpointInterrupted`
 
-The checkpoint started to change the workload and could not finish. Usually
-the `snapshot-agent` restarted during the checkpoint. The restarted agent does
-not take the checkpoint again. It stops the container in
-`status.startedContainerID`, which can still be suspended, and fails the
-checkpoint. A container or Pod that replaced it is left alone. The same failure
-occurs when the kubelet replaced the source container between two attempts.
-The source Pod gets a `CheckpointInterrupted` event, and a
-`SourcePodTerminated` event when the agent stopped the container.
+A restarted agent does not run a checkpoint again after the
+`PodSnapshotContent` records `Started`. It can still
+[mark a committed checkpoint `Ready`](../../agent/internal/controller/podsnapshotcontent.go#L245)
+if the content has no storage binding. If it cannot read the filesystem, the
+agent retries the lookup before stopping the container or failing the
+checkpoint. A checkpoint with a storage binding needs the commit reply to
+become `Ready`.
 
-If the `PodSnapshotContent` is gone before the agent stops the container, for
-example because the agent was down, the container can stay suspended. Delete
-the source Pod in that case.
+For an interrupted checkpoint, the agent tries to stop only the container in
+`status.startedContainerID` before it records `CheckpointInterrupted`.
+A replacement container or Pod is left alone. This failure also occurs if the
+kubelet replaced the source container between attempts. Check the source Pod
+for a `CheckpointInterrupted` event. The agent also emits
+`SourcePodTerminated` if the runtime stops the recorded container or reports
+that it is already gone.
+
+If `status.startedContainerID` is absent, the agent cannot stop the container.
+This can happen if an older agent recorded `Started` for a Pod group member or
+if the old CRD dropped the ID. The container can also stay suspended if the
+`PodSnapshotContent` disappears before the stop succeeds. If the original
+source container stays suspended, delete its Pod.
 
 To find the cause, read the condition's message and the previous agent log.
 Then create a new `PodSnapshot` or `SnapshotJob`:
@@ -112,6 +125,8 @@ Then create a new `PodSnapshot` or `SnapshotJob`:
 kubectl get podsnapshotcontent <name> -o jsonpath='{.status.conditions[?(@.type=="Failed")].message}'
 kubectl logs $agent -n <snapshot-ns> --all-containers --previous
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## A Checkpoint Fails with `ImageTooLarge`, `StagingUnavailable`, or `StoreExhausted`
 
@@ -260,6 +275,10 @@ reason the first member gave, such as `Refused` or `MemberFailed`.
 - The attempt's deadline passed before every member arrived
 - The cuInterpose relay refused the group's topology, for example memory one Pod imports that no member exported, which its error names
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8bf0f478417885f671e8c47624dc310e93cae8e3d95d589ca1792ec7c88357e1 -->
+
 ### recording that the checkpoint started
 
 The agent sets `Started` on the `PodSnapshotContent` before capture changes the
@@ -271,11 +290,12 @@ passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
 **Likely causes:**
 
 - The API server was unreachable or refused the status write
-- The `PodSnapshotContent` was deleted or already failed
 
 ```bash
 kubectl logs $agent -n <snapshot-ns> -c agent | grep -F 'recording that the checkpoint started'
 ```
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### staging CUDA job file
 
