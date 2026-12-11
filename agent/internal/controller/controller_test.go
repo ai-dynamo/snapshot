@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -772,29 +773,91 @@ func TestIsRestoreTerminalRequiresKnownTerminalOutcome(t *testing.T) {
 }
 
 func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t *testing.T) {
-	pod := multiRestorePod()
-	pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[:1]
-	w := makeTestController(t, pod)
-	ctx, cancel := context.WithCancel(context.Background())
-	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
-		assert.Equal(t, "engine-0", req.DestinationContainerName)
-		cancel()
-		return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
-	}
-	plan := &restorePlan{
-		artifact: &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"},
-		mappings: []podcontract.ContainerMapping{
-			{Source: "main", Destination: "engine-0"},
-			{Source: "main", Destination: "engine-1"},
-		},
-	}
-	requeue := w.restorePodContainers(ctx, pod, plan, "inference/restore-worker")
+	for _, tc := range []struct {
+		name, change, wantMessage string
+	}{
+		{name: "publishes partial progress", wantMessage: "1 pending"},
+		{name: "Pod replaced during execution", change: "replace"},
+		{name: "kubelet update during execution", change: "kubelet", wantMessage: "Restoring 2 destination container(s)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				t.Log("Observe one running and one pending restore destination")
+				pod := multiRestorePod()
+				pod.ResourceVersion = "10"
+				pod.Status.ContainerStatuses = pod.Status.ContainerStatuses[:1]
+				w := makeTestController(t, pod)
+				clientset := w.clientset.(*fake.Clientset)
+				tracker := clientset.Tracker()
+				applyPatch := clientgotesting.ObjectReaction(tracker)
+				clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+					patch := action.(clientgotesting.PatchAction)
+					_, live, err := observePodPatch(tracker, patch)
+					if err != nil {
+						return true, nil, err
+					}
+					if live.ResourceVersion != "10" {
+						return false, nil, nil
+					}
 
-	assert.True(t, requeue)
-	payload := string(lastPodStatusApply(t, w).GetPatch())
-	assert.Contains(t, payload, `"reason":"RestoreInProgress"`)
-	assert.Contains(t, payload, "1 succeeded")
-	assert.Contains(t, payload, "1 pending")
+					// Give the progress response a fresh version for the aggregate write.
+					_, obj, err := applyPatch(action)
+					if err != nil {
+						return true, nil, err
+					}
+					written := obj.(*corev1.Pod)
+					written.ResourceVersion = "11"
+					return true, written, tracker.Update(patch.GetResource(), written, pod.Namespace)
+				})
+				pods := clientset.CoreV1().Pods(pod.Namespace)
+				w.restoreFn = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+					assert.Equal(t, "engine-0", req.DestinationContainerName)
+					if tc.change != "" {
+						live, err := pods.Get(ctx, pod.Name, metav1.GetOptions{})
+						if err != nil {
+							return executor.RestoreResult{}, err
+						}
+						live.ResourceVersion = "12"
+						switch tc.change {
+						case "replace":
+							live.UID, live.Status.Conditions = "replacement-pod", nil
+						case "kubelet":
+							live.Status.PodIP = "10.0.0.2"
+						}
+						if _, err := pods.Update(ctx, live, metav1.UpdateOptions{}); err != nil {
+							return executor.RestoreResult{}, err
+						}
+					}
+					return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
+				}
+				plan := &restorePlan{
+					artifact: &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"},
+					mappings: []podcontract.ContainerMapping{
+						{Source: "main", Destination: "engine-0"},
+						{Source: "main", Destination: "engine-1"},
+					},
+				}
+
+				t.Log("Let the pending destination time out and inspect the aggregate report")
+				requeue := w.restorePodContainers(t.Context(), pod, plan, "inference/restore-worker")
+				assert.True(t, requeue)
+				assert.False(t, sawEventReason(clientset, restoreStatusUpdateFailedReason))
+				payload := string(lastPodStatusApply(t, w).GetPatch())
+				assert.Contains(t, payload, `"reason":"RestoreInProgress"`)
+				assert.Contains(t, payload, "1 succeeded")
+				assert.Contains(t, payload, "1 pending")
+
+				live, err := pods.Get(t.Context(), pod.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				condition := restoredPodCondition(live)
+				if tc.wantMessage == "" {
+					assert.Nil(t, condition)
+				} else if assert.NotNil(t, condition) {
+					assert.Contains(t, condition.Message, tc.wantMessage)
+				}
+			})
+		})
+	}
 }
 
 func TestLogWithStepAddsTheStepKeyOnlyWhenNamed(t *testing.T) {
@@ -1186,16 +1249,58 @@ func TestPreflightRestoreWaitsForPodIPBeforeTCPRestore(t *testing.T) {
 }
 
 func TestReconcileRestorePodReportsPendingPreflightConditionAndEvent(t *testing.T) {
-	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
-	w := makeTestController(t, pod)
+	for _, tc := range []struct {
+		name                  string
+		reported, replacement bool
+		wantEvent             bool
+	}{
+		{name: "records pending before emitting the event", wantEvent: true},
+		{name: "pending is already recorded", reported: true},
+		{name: "Pod replaced before the pending write", replacement: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Observe a restore Pod whose snapshot is missing")
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			pod.ResourceVersion = "10"
+			if tc.reported {
+				setPodCondition(&pod.Status, corev1.PodCondition{
+					Type: podcontract.RestoredCondition, Status: corev1.ConditionFalse,
+					Reason: "SnapshotPending", Message: "Waiting for PodSnapshot " + pod.Namespace + "/snapshot-a",
+				})
+			}
+			current := pod.DeepCopy()
+			if tc.replacement {
+				current.UID, current.ResourceVersion = "replacement-pod", "11"
+			}
+			w := makeTestController(t, current)
+			clientset := w.clientset.(*fake.Clientset)
+			clientset.PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				_, _, err := observePodPatch(clientset.Tracker(), action.(clientgotesting.PatchAction))
+				return err != nil, nil, err
+			})
 
-	requeue := w.reconcileRestorePod(context.Background(), pod)
-
-	assert.True(t, requeue)
-	payload := string(lastPodStatusApply(t, w).GetPatch())
-	assert.Contains(t, payload, `"status":"False"`)
-	assert.Contains(t, payload, `"reason":"SnapshotPending"`)
-	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), "SnapshotPending"))
+			t.Log("Reconcile and check the pending transition")
+			assert.True(t, w.reconcileRestorePod(t.Context(), pod))
+			assert.Equal(t, tc.wantEvent, sawEventReason(clientset, "SnapshotPending"))
+			assert.False(t, sawEventReason(clientset, restoreStatusUpdateFailedReason))
+			assert.Equal(t, !tc.reported, hasPodStatusApply(w))
+			if tc.wantEvent {
+				actions := clientset.Actions()
+				require.Len(t, actions, 2)
+				assert.Equal(t, "status", actions[0].GetSubresource())
+				assert.Equal(t, "events", actions[1].GetResource().Resource)
+			}
+			live, err := clientset.CoreV1().Pods(pod.Namespace).Get(t.Context(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			condition := restoredPodCondition(live)
+			if tc.replacement {
+				assert.Nil(t, condition)
+			} else if assert.NotNil(t, condition) {
+				assert.Equal(t, corev1.ConditionFalse, condition.Status)
+				assert.Equal(t, "SnapshotPending", condition.Reason)
+			}
+		})
+	}
 }
 
 func TestPendingDependencyDoesNotOverwriteRestoreInProgress(t *testing.T) {

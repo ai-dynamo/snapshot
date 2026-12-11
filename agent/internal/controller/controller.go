@@ -768,7 +768,7 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 	switch {
 	case apierrors.IsNotFound(err):
 		return false
-	case isRestoreStartConflict(err):
+	case isLostRestoreFence(err):
 		return true
 	case err != nil:
 		w.log.Error(err, "Failed to protect restore Pod", "pod", podKey)
@@ -1003,7 +1003,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	switch {
 	case apierrors.IsNotFound(err):
 		return false
-	case isRestoreStartConflict(err):
+	case isLostRestoreFence(err):
 		return true
 	case err != nil:
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
@@ -1079,9 +1079,13 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 	tally := tallyRestoreResults(results)
 	verdict := tally.verdict(artifact.SnapshotName)
 	if len(tally.pending) != 0 {
-		// The pass is not over, so a write that fails is reported and dropped
-		// rather than retried: the next pass publishes again.
-		if _, err := w.applyRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message); err != nil {
+		// Kubelet updates can race a long restore. The aggregate only updates
+		// the progress message; the next pass computes it again if this write fails.
+		_, err := w.applyFencedRestoredCondition(ctx, pod, verdict.status, verdict.reason, verdict.message)
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		if err != nil && !isLostRestoreFence(err) {
 			emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
 		}
 		return true
@@ -1546,8 +1550,8 @@ func restoredConditionApply(pod *corev1.Pod, status corev1.ConditionStatus, reas
 		WithStatus(corev1apply.PodStatus().WithConditions(condition))
 }
 
-// isRestoreStartConflict reports that the request needs to be planned again.
-func isRestoreStartConflict(err error) bool {
+// isLostRestoreFence reports that the observed Pod cannot be used for the write.
+func isLostRestoreFence(err error) bool {
 	if apierrors.IsConflict(err) {
 		return true
 	}
@@ -1884,10 +1888,21 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, pending.reason, pending.message)
 		return true
 	}
-	_, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, pending.reason, pending.message)
-	if err != nil {
+	// Report a pending transition only when the observed condition changes.
+	if condition := findRestoredCondition(pod); condition != nil &&
+		condition.Status == corev1.ConditionFalse && condition.Reason == pending.reason && condition.Message == pending.message {
+		return true
+	}
+	_, err := w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, pending.reason, pending.message)
+	switch {
+	case apierrors.IsNotFound(err):
+		return false
+	case isLostRestoreFence(err):
+		return true
+	case err != nil:
 		w.log.Error(err, "Failed to apply pending restore condition", "pod", podKey)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, fmt.Sprintf("Failed to record pending restore status: %v", err))
+		return true
 	}
 	w.log.V(1).Info("Restore preflight is pending", "pod", podKey, "reason", pending.reason, "message", pending.message)
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, pending.reason, pending.message)
