@@ -413,6 +413,15 @@ The caller sets these annotations on the new pod to trigger a restore:
 | `nvidia.com/restore-container-map`      | Optional. Comma-separated `source=destination` pairs mapping the single checkpointed container to one or more restore containers. When absent, the checkpointed container name is the destination.                                                                                                                                                                                                                                                                                                                                                                       |
 | `nvidia.com/snapshot-skip-compat-check` | Optional. Set to `"true"` to attempt the restore without the compatibility checks, which otherwise refuse a snapshot this node cannot run. The value must parse as a boolean, so any other spelling, including `"yes"`, leaves the checks in place. Treat it as a debugging escape hatch: a restore that should have been refused instead fails somewhere inside CRIU. Adding it to a pod whose restore was already refused reopens that restore in place, so this is the one case that needs no new pod. A restore that was attempted and failed still does. |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8f84d2b933a24e8d6775d0c3095f7e1dc86c3588e905ff90c43097627bed2296 -->
+
+Skipping compatibility checks does not bypass the
+[cgroup v1 refusal](../troubleshooting/restores.md#cgroup-v1-error).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 Snapshot then reports restore progress with a pod status condition, written by
 the node agent and not set by the caller:
 

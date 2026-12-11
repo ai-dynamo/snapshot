@@ -239,6 +239,37 @@ kubectl describe pod <restore-pod> -n <ns>
 kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:0db46d38b9f1ea03dd3e4499ce1e55c7de22b82be74dd38f48703e5161d460ac -->
+
+#### Cgroup v1 Error
+
+The failure message contains:
+
+```text
+cgroup v1 is not supported; Snapshot restore requires cgroup v2
+```
+
+The agent detected only cgroup v1 memberships for the destination container.
+It stops before restoring CPU or GPU state, even when compatibility checks are
+skipped.
+
+On the destination node, check the cgroup filesystem:
+
+```bash
+stat -fc %T /sys/fs/cgroup
+```
+
+A fully unified cgroup v2 node prints `cgroup2fs`. On a hybrid node, read
+`/proc/<pid>/cgroup` for the running destination container's host PID. A line
+that starts with `0::` identifies a unified cgroup v2 membership.
+
+Recreate the restore Pod on a node with cgroup v2. See
+[Prerequisites](../get-started/prerequisites.md#baseline-prerequisites).
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 ### admitting the pod group
 
 For a member of a pod group, the agent checks that the checkpoint is the
