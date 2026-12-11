@@ -177,12 +177,30 @@ including the key prefix and the credentials key.
 
 ### Optional S3 Settings
 
-PageBroker, the node agent container that reads and writes the snapshot store,
-uses these settings to connect to the buckets and tune transfers.
-`storage.s3.caBundleConfigMapRef` applies to every S3 store, also when the
-default store is a PVC. `storage.s3.addressing` applies to the default store
-only; set `spec.s3.addressing` on every other S3 store. The other settings apply
-only to `storage.type: s3`.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3426fbd4a6109cca9cc964931c77735c296d593071c1a2ab748b1179263cacc8 -->
+
+The CA bundle, S3 transfer limits, and Model Streamer settings apply to every
+S3 store, including when the default store is a PVC.
+
+To use a private CA, create a ConfigMap with the PEM bundle in the Helm release
+namespace. Set `storage.s3.caBundleConfigMapRef` to its name and
+`storage.s3.caBundleConfigMapKey` to the key that holds the bundle. The
+[chart](../../charts/snapshot/templates/daemonset.yaml) mounts the bundle in
+PageBroker for either default store type. The
+[operator checks that it can read the bundle at startup](../../operator/cmd/manager/pagebroker_s3_settings.go)
+and exits if it cannot. Leave the reference empty to use the system roots.
+
+`storage.s3.addressing` and `storage.s3.allowHttp` configure the S3 default
+store. For other S3 stores, set `spec.s3.addressing` and `spec.s3.allowHTTP`
+on the `SnapshotStore`. With a PVC default store, leave `storage.s3.addressing`
+empty or set it to `path` or `virtual`. The operator checks this value at
+startup even when there is no S3 default store.
+
+The table lists the settings and their defaults.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 | Value | Effect | Default |
 |-------|--------|---------|
