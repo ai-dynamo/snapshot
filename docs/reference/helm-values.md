@@ -222,8 +222,24 @@ refuses one without the other, `coordinator.tls.serverName` or
 writes. See
 [Security Boundaries](../overview/architecture-overview.md#security-boundaries).
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7a10e17f49d2e6ab095eb183088fde94cff88a0bc7f57505f0baf63c64df8fa8 -->
+
+The chart converts `coordinator.tls.serverName` to lowercase. Use a DNS name
+of at most 253 characters. IP addresses and wildcard names are invalid.
+
+If `storage.type: s3` and the built-in issuer is active, use separate resources
+for S3. The chart rejects `storage.s3.caBundleConfigMapRef` if it names
+`<fullname>-coordinator-ca-bundle`. It rejects
+`storage.s3.credentialsSecretRef` if it names `<fullname>-coordinator-ca` or
+`<fullname>-coordinator-tls`. See the
+[chart validation](../../charts/snapshot/templates/_helpers.tpl).
+
 See [Built-in Coordinator TLS](../get-started/installation.md#built-in-coordinator-tls)
 for certificate lifetimes and renewal.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 With `rbac.create: true`, enabling pod groups grants the operator access to
 `PodGroupRestore` objects and permission to patch Pods across namespaces to

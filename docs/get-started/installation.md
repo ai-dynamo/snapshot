@@ -272,7 +272,22 @@ With `podGroups.enabled`, check the coordinator DaemonSet separately:
 kubectl rollout status daemonset/snapshot-coordinator --namespace snapshot
 ```
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:b7084cdfcd65b5eabf9b0748cf1d4406a738499ec9d32a932355a22e095e1f98 -->
+
 ## Uninstall
+
+If you use the built-in coordinator TLS issuer, record the namespace and the
+names of its two Secrets and ConfigMap before you uninstall Snapshot or turn
+off the issuer. Read the namespace from `--coordinator-tls-namespace` and the
+names from `--coordinator-ca-secret`, `--coordinator-tls-secret`, and
+`--coordinator-ca-bundle` in the operator Deployment. The
+[chart template](../../charts/snapshot/templates/operator-deployment.yaml)
+sets these flags from the release namespace and the chart's full name, which
+can be set with `fullnameOverride`.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 helm uninstall snapshot --namespace snapshot
@@ -291,12 +306,18 @@ certificate: the CA Secret, the serving Secret, and the trust bundle ConfigMap.
 Uninstalling Snapshot, turning `podGroups.enabled` off, or switching to your own
 certificates leaves these resources, including the CA's private key.
 
-After you uninstall the operator or disable its coordinator TLS flags, look up
-the three resources by name. Use the namespace from
-`--coordinator-tls-namespace` and the names from `--coordinator-ca-secret`,
-`--coordinator-tls-secret`, and `--coordinator-ca-bundle`. With the chart, they
-are in the release namespace, named as [Pod
-Groups](../reference/helm-values.md#pod-groups) lists.
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:3a1608aeed06b773f7225fba7c2f35d03724c6bdcb2c2492f983df96a9948042 -->
+
+Wait for the operator Pods that ran the issuer to stop before you delete the
+TLS resources. If an upgrade turned off the issuer, wait for the operator
+rollout to finish and confirm that the old Pods have stopped. The
+[issuer checks for missing resources again while it runs](../../operator/internal/coordinatortls/issuer.go)
+and can recreate them. Look up the three resources in the namespace you
+recorded:
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ```bash
 kubectl get --namespace <tls-namespace> --show-labels \
