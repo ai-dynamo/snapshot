@@ -70,6 +70,9 @@ navigation:
           - page: vLLM
             path: ../docs/using-snapshot/supported-frameworks/vllm.md
             slug: vllm
+          - page: vLLM with ModelExpress
+            path: ../docs/using-snapshot/supported-frameworks/vllm-modelexpress.md
+            slug: vllm-modelexpress
           - page: SGLang
             path: ../docs/using-snapshot/supported-frameworks/sglang.md
             slug: sglang

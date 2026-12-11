@@ -101,7 +101,8 @@ The following items are under way.
   [#946](https://github.com/ai-dynamo/snapshot/issues/946)).
 - **Faster restores with ModelExpress (vLLM).** Running replicas hand model
   weights to new replicas over the network, so a new replica restores faster
-  from a smaller snapshot
+  from a smaller snapshot. A first recipe, for one GPU, is in
+  [Prepare a vLLM Workload with ModelExpress](using-snapshot/supported-frameworks/vllm-modelexpress.md)
   ([#927](https://github.com/ai-dynamo/snapshot/issues/927)).
 - **Node-local copies.** A restore reads a copy of the snapshot on the node's
   fast local storage, such as NVMe, when there is one, and reads the snapshot

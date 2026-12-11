@@ -204,3 +204,5 @@ source replica itself. Continue with
 
 - [Checkpoint a Pod](../checkpoint.md) - Create a snapshot of the source replica
 - [Restore a Pod](../restore.md) - Start a new pod from the snapshot
+- [Prepare a vLLM Workload with ModelExpress](vllm-modelexpress.md) - Keep the
+  weights out of the snapshot and reload them from a running replica
