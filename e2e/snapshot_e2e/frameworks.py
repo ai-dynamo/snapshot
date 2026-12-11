@@ -4,9 +4,9 @@
 """Inference framework workloads under e2e test.
 
 Each framework's program and manifests live under docs/using-snapshot/<name>/ in the
-repository root. This module pins what the tests need to know about each one:
-which control-dir files it writes, how long each phase may take, and which
-model it serves.
+repository root, except SGLang's, under e2e/framework-workloads/sglang/. This
+module pins what the tests need to know about each one: which control-dir files
+it writes, how long each phase may take, and which model it serves.
 """
 
 from __future__ import annotations
@@ -19,6 +19,9 @@ from pathlib import Path
 import yaml
 
 FRAMEWORKS_DIR = Path(__file__).resolve().parent.parent.parent / "docs" / "using-snapshot"
+# The e2e and benchmark runs use their own copy of the SGLang workload, so the
+# SGLang guide can change without changing them.
+FRAMEWORK_WORKLOADS_DIR = Path(__file__).resolve().parent.parent / "framework-workloads"
 
 CONTAINER = "main"
 API_PORT = 8000
@@ -122,6 +125,7 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         # default 300s budget in CI; give it more room than the other
         # frameworks need.
         restore_timeout_seconds=600,
+        workloads_dir=FRAMEWORK_WORKLOADS_DIR,
     ),
     "tensorrt-llm": FrameworkSpec(
         name="tensorrt-llm",
