@@ -1933,10 +1933,28 @@ func observePodPatch(tracker clientgotesting.ObjectTracker, patch clientgotestin
 }
 
 func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *testing.T) {
-	for _, fault := range []string{"status error", "conflicts", "timeout", "timeout after commit"} {
-		t.Run(fault, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, fault           string
+		skipBefore, skipAfter string
+		failed, wantWarning   bool
+		committed, discard    bool
+	}{
+		{name: "status error", wantWarning: true},
+		{name: "conflicts", fault: "conflicts", failed: true},
+		{name: "timeout", fault: "timeout", failed: true, wantWarning: true},
+		{name: "timeout after commit", fault: "timeout after commit", failed: true, wantWarning: true, committed: true},
+		{name: "equivalent skip setting at conflict", skipAfter: "false"},
+		{name: "changed skip setting at conflict", skipBefore: "false", skipAfter: "true", discard: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Log("Prepare one restore and fail its terminal status write")
 			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			if tc.skipAfter != "" {
+				pod.ResourceVersion = "10"
+			}
+			if tc.skipBefore != "" {
+				pod.Annotations[podcontract.SkipCompatCheckAnnotation] = tc.skipBefore
+			}
 			snapshot, content := readySnapshotObjects()
 			w := makeTestController(t, pod, snapshot, content)
 			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
@@ -1944,11 +1962,10 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 			require.NoError(t, err)
 			require.NoError(t, os.MkdirAll(path, 0o700))
 
-			failed := fault != "status error"
 			restoreCalls := 0
 			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 				restoreCalls++
-				if failed {
+				if tc.failed {
 					return executor.RestoreResult{}, errors.New("the original restore failure")
 				}
 				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
@@ -1956,7 +1973,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 			sentinelWritten := false
 			w.writeControlSentinelFn = func(pid int, name string, _ []byte) error {
 				assert.Equal(t, 4242, pid)
-				if failed {
+				if tc.failed {
 					assert.Equal(t, podcontract.RestoreFailedFile, name)
 				} else {
 					assert.Equal(t, podcontract.RestoreCompleteFile, name)
@@ -1981,7 +1998,23 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 				if statusPatches == 1 || retrying {
 					return false, nil, nil
 				}
-				switch fault {
+				if tc.skipAfter != "" {
+					if statusPatches == 2 {
+						_, live, err := observePodPatch(clientset.Tracker(), patch)
+						if err != nil {
+							return true, nil, err
+						}
+						updated := live.DeepCopy()
+						updated.Annotations[podcontract.SkipCompatCheckAnnotation] = tc.skipAfter
+						updated.ResourceVersion = "11"
+						if err := clientset.Tracker().Update(patch.GetResource(), updated, pod.Namespace); err != nil {
+							return true, nil, err
+						}
+					}
+					_, _, err := observePodPatch(clientset.Tracker(), patch)
+					return err != nil, nil, err
+				}
+				switch tc.fault {
 				case "conflicts":
 					return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), pod.Name, errors.New("Pod changed"))
 				case "timeout after commit":
@@ -2006,16 +2039,32 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 
 			processQueuedRestorePod(t, w, pod)
 			assert.Equal(t, 1, restoreCalls)
-			assert.False(t, w.restoreHandled(pod))
-			assert.Equal(t, fault != "conflicts", sawEventReason(clientset, restoreStatusUpdateFailedReason))
+			assert.Equal(t, tc.wantWarning, sawEventReason(clientset, restoreStatusUpdateFailedReason))
 
 			live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
+			if tc.skipAfter != "" {
+				_, held := w.restoreCompletions.Load(pod.UID)
+				assert.False(t, held)
+				assert.Equal(t, tc.discard, hasFinalizer(live, restorePodFinalizer))
+				assert.Equal(t, !tc.discard, w.restoreHandled(live))
+				condition := restoredPodCondition(live)
+				require.NotNil(t, condition)
+				if tc.discard {
+					assert.Equal(t, podcontract.RestoreReasonInProgress, condition.Reason)
+				} else {
+					assert.Equal(t, corev1.ConditionTrue, condition.Status)
+					assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
+				}
+				return
+			}
+
+			assert.False(t, w.restoreHandled(pod))
 			assert.True(t, hasFinalizer(live, restorePodFinalizer))
 			condition := restoredPodCondition(live)
 			require.NotNil(t, condition)
 			// Keep the informer behind the API when the timeout hid a successful write.
-			if fault == "timeout after commit" {
+			if tc.committed {
 				assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
 				condition.Reason = podcontract.RestoreReasonInProgress
 			} else {
@@ -2027,7 +2076,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 			previousPatches := statusPatches
 			processQueuedRestorePod(t, w, live)
 			assert.Equal(t, 1, restoreCalls, "a status retry must not replay CRIU")
-			if fault == "timeout after commit" {
+			if tc.committed {
 				assert.Equal(t, previousPatches, statusPatches)
 			}
 			assert.True(t, w.restoreHandled(live))
@@ -2037,7 +2086,7 @@ func TestRestoreStatusRetryUsesCompletionSentinelWithoutReplayingRestore(t *test
 			assert.False(t, hasFinalizer(live, restorePodFinalizer))
 			condition = restoredPodCondition(live)
 			require.NotNil(t, condition)
-			if failed {
+			if tc.failed {
 				assert.Equal(t, corev1.ConditionFalse, condition.Status)
 				assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
 				assert.Contains(t, condition.Message, "the original restore failure")

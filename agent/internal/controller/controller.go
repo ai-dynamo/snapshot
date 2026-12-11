@@ -1656,7 +1656,7 @@ func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, po
 type standaloneRestoreRequest struct {
 	uid               ktypes.UID
 	snapshot, mapping string
-	skipCompatibility string
+	skipCompatibility bool
 }
 
 func restoreRequestOf(pod *corev1.Pod) standaloneRestoreRequest {
@@ -1664,7 +1664,7 @@ func restoreRequestOf(pod *corev1.Pod) standaloneRestoreRequest {
 		uid:               pod.UID,
 		snapshot:          pod.Annotations[podcontract.RestoreFromAnnotation],
 		mapping:           pod.Annotations[podcontract.RestoreContainerMapAnnotation],
-		skipCompatibility: pod.Annotations[podcontract.SkipCompatCheckAnnotation],
+		skipCompatibility: podcontract.SkipCompatCheckFromAnnotations(pod.Annotations),
 	}
 }
 
