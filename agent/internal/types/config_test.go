@@ -169,7 +169,7 @@ func TestResolveRetryLimit(t *testing.T) {
 		requested  *int32
 		want       int
 	}{
-		{"neither set takes the default", nil, nil, DefaultCheckpointRetryLimit},
+		{"neither set takes the default", nil, nil, defaultCheckpointRetryLimit},
 		{"the cluster default applies when the request is silent", ptr.To(3), nil, 3},
 		{"a configured zero is honoured", ptr.To(0), nil, 0},
 		{"an explicit request wins", ptr.To(3), ptr.To(int32(1)), 1},
@@ -181,6 +181,37 @@ func TestResolveRetryLimit(t *testing.T) {
 				t.Errorf("ResolveRetryLimit() = %d, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestResolveRestoreRetryLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		document string
+		want     int
+	}{
+		{"absent keeps retry off", "restore:\n  timeoutSeconds: 60\n", 0},
+		{"a configured limit is honoured", "restore:\n  defaultRetryLimit: 4\n", 4},
+		{"a configured zero is honoured", "restore:\n  defaultRetryLimit: 0\n", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var cfg AgentConfig
+			require.NoError(t, yaml.Unmarshal([]byte(tc.document), &cfg))
+			if got := cfg.Restore.ResolveRetryLimit(); got != tc.want {
+				t.Errorf("ResolveRetryLimit() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoreSpecRejectsANegativeRetryLimit(t *testing.T) {
+	if err := (&RestoreSpec{TimeoutSeconds: 60, DefaultRetryLimit: ptr.To(-1)}).Validate(); err == nil {
+		t.Error("a negative defaultRetryLimit should not validate")
+	}
+	for _, limit := range []*int{nil, ptr.To(0), ptr.To(5)} {
+		if err := (&RestoreSpec{TimeoutSeconds: 60, DefaultRetryLimit: limit}).Validate(); err != nil {
+			t.Errorf("defaultRetryLimit %v should validate, got %v", limit, err)
+		}
 	}
 }
 
