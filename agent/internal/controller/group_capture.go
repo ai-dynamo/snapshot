@@ -624,7 +624,7 @@ func (w *memberCapture) reconcileRetiredCapture(ctx context.Context, name string
 		}
 		w.deletedMu.Unlock()
 		if released {
-			w.wakeSourceCaptures(ctx, uid, pinnedMemberSourcePod(content))
+			wakeSourceCaptures(ctx, w.contentIndexer, w.captureQueue, uid, pinnedMemberSourcePod(content))
 		}
 	}
 	if outcome, found := w.captureOutcome(name); found && (current == nil || outcome.uid != current.UID || isContentTerminal(current)) {
@@ -733,25 +733,25 @@ func pinnedMemberSourcePod(content *snapshotv1alpha1.PodSnapshotContent) *corev1
 // releaseSourceClaim gives waiters another pass only when this owner released its claim.
 func (w *memberCapture) releaseSourceClaim(ctx context.Context, key string, holder any, owner ktypes.UID, pod *corev1.Pod) {
 	if w.capturingContainers.CompareAndDelete(key, holder) {
-		w.wakeSourceCaptures(ctx, owner, pod)
+		wakeSourceCaptures(ctx, w.contentIndexer, w.captureQueue, owner, pod)
 	}
 }
 
 // wakeSourceCaptures enqueues work that can take ownership of the source.
-func (w *memberCapture) wakeSourceCaptures(ctx context.Context, owner ktypes.UID, pod *corev1.Pod) {
-	waiting, err := w.activeSourceCaptures(owner, pod)
+func wakeSourceCaptures(ctx context.Context, index cache.Indexer, queue workqueue.TypedRateLimitingInterface[string], owner ktypes.UID, pod *corev1.Pod) {
+	waiting, err := activeSourceCaptures(index, owner, pod)
 	if err != nil {
 		logr.FromContextOrDiscard(ctx).Error(err, "Failed to look up captures waiting for the source")
 		return
 	}
 	for _, name := range waiting {
-		w.captureQueue.Add(name)
+		queue.Add(name)
 	}
 }
 
 // activeSourceCaptures finds other work orders using the same source Pod.
-func (w *memberCapture) activeSourceCaptures(contentUID ktypes.UID, pod *corev1.Pod) ([]string, error) {
-	candidates, err := w.contentIndexer.ByIndex(podRefIndex, pod.Namespace+"/"+pod.Name)
+func activeSourceCaptures(index cache.Indexer, contentUID ktypes.UID, pod *corev1.Pod) ([]string, error) {
+	candidates, err := index.ByIndex(podRefIndex, pod.Namespace+"/"+pod.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -782,7 +782,7 @@ func (w *memberCapture) releaseRetiredSourceLabel(ctx context.Context, content *
 		return nil
 	}
 	key := client.ObjectKeyFromObject(pod)
-	newer, err := w.activeSourceCaptures(content.UID, pod)
+	newer, err := activeSourceCaptures(w.contentIndexer, content.UID, pod)
 	if err != nil {
 		return fmt.Errorf("check whether another checkpoint owns the source Pod %s: %w", key, err)
 	}
@@ -798,7 +798,7 @@ func (w *memberCapture) releaseRetiredSourceLabel(ctx context.Context, content *
 
 	// A work order may have arrived during the patch. Wake it if it could
 	// have observed the old label and gone back to waiting.
-	newer, err = w.activeSourceCaptures(content.UID, pod)
+	newer, err = activeSourceCaptures(w.contentIndexer, content.UID, pod)
 	if err != nil {
 		return fmt.Errorf("look up capture work orders after removing the source label from Pod %s: %w", key, err)
 	}

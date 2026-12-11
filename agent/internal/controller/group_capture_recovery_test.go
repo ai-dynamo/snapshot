@@ -342,67 +342,132 @@ func TestCaptureSuccessorWakesWhenTheFailedOwnerReachesTheCache(t *testing.T) {
 // TestCaptureSuccessorWakesAfterTheFailedOwnerReleasesItsClaim covers
 // SNEP-324 failure handling when another work order names the same source.
 func TestCaptureSuccessorWakesAfterTheFailedOwnerReleasesItsClaim(t *testing.T) {
-	t.Log("Expire the original work order and pause it after publishing its failure")
-	g := newCaptureGroup()
-	owner := g.contents[0]
-	owner.CreationTimestamp = metav1.NewTime(time.Now().Add(-time.Minute))
-	successor := makeWorkOrder("successor", "node-a", "successor")
-	successor.CreationTimestamp = metav1.Now()
-	successor.Spec.Source.PodRef.UID = g.pods[0].UID
-	h := newCaptureHarness(t, g)
-	h.apply(successor)
-	h.at(g.group.CreationTimestamp.Add(time.Hour))
-	fc := &fakeCheckpointer{}
-	h.setup().checkpoint = fc.fn
-	h.captureEnqueues = &queueAdds[string]{}
-	published := make(chan struct{})
-	resume := make(chan struct{})
-	h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
-		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
-			err := c.SubResource(sub).Patch(ctx, obj, patch, opts...)
-			content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
-			if err == nil && ok && content.UID == owner.UID && isContentFailed(content) {
-				close(published)
-				select {
-				case <-resume:
-				case <-ctx.Done():
+	for _, tc := range []struct {
+		name         string
+		standalone   bool
+		releaseFirst bool
+	}{
+		{name: "group predecessor"},
+		{name: "standalone terminal update after release", standalone: true, releaseFirst: true},
+		{name: "standalone terminal update before release", standalone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				if tc.standalone {
+					t.Log("Fail the standalone predecessor and pause it after publishing its failure")
+				} else {
+					t.Log("Expire the original work order and pause it after publishing its failure")
 				}
-			}
-			return err
-		},
-	}))
-	h.step()
-	require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > 0 }, 5*time.Second, time.Millisecond)
-	initialAdds := h.captureEnqueues.count(successor.Name)
-	release := sync.OnceFunc(func() { close(resume) })
-	defer release()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		h.capture(owner.Name)
-	}()
-	select {
-	case <-published:
-	case <-time.After(5 * time.Second):
-		t.Fatal("owner did not publish its failure")
+				g := newCaptureGroup()
+				owner := g.contents[0]
+				successor := makeWorkOrder("successor", "node-a", "successor")
+				successor.Spec.Source.PodRef.UID = g.pods[0].UID
+				if tc.standalone {
+					owner, successor = successor, owner
+				}
+				owner.CreationTimestamp = metav1.NewTime(g.group.CreationTimestamp.Add(-time.Minute))
+				successor.CreationTimestamp = g.group.CreationTimestamp
+				h := newCaptureHarness(t, g)
+				var deliverStatus func()
+				if tc.standalone {
+					h.apply(owner)
+					h.at(g.group.CreationTimestamp.Time)
+					h.runtime.resolveContainerPID = 0
+					h.holdPodUpdates()
+					if tc.releaseFirst {
+						deliverStatus = h.holdSnapshotUpdates()
+					}
+				} else {
+					h.apply(successor)
+					h.at(g.group.CreationTimestamp.Add(time.Hour))
+				}
+				fc := &fakeCheckpointer{}
+				h.setup().checkpoint = fc.fn
+				h.captureEnqueues = &queueAdds[string]{}
+				published := make(chan struct{})
+				resume := make(chan struct{})
+				h.setSnapshotClient(interceptor.NewClient(h.snapshots, interceptor.Funcs{
+					SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+						err := c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+						content, ok := obj.(*snapshotv1alpha1.PodSnapshotContent)
+						if err == nil && ok && content.UID == owner.UID && isContentFailed(content) {
+							close(published)
+							select {
+							case <-resume:
+							case <-ctx.Done():
+							}
+						}
+						return err
+					},
+				}))
+				h.step()
+				require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > 0 }, 5*time.Second, time.Millisecond)
+				if tc.standalone {
+					t.Log("Confirm that the older work order blocks the group member")
+					h.capture(successor.Name)
+					assert.Zero(t, h.joins.Load())
+				}
+				initialAdds := h.captureEnqueues.count(successor.Name)
+				release := sync.OnceFunc(func() { close(resume) })
+				defer release()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					h.capture(owner.Name)
+				}()
+				select {
+				case <-published:
+				case <-time.After(5 * time.Second):
+					t.Fatal("owner did not publish its failure")
+				}
+				if tc.releaseFirst {
+					t.Log("Release first while the predecessor is still eligible in the cache")
+					ownerAdds := h.captureEnqueues.count(owner.Name)
+					release()
+					<-done
+					assert.Equal(t, ownerAdds, h.captureEnqueues.count(owner.Name))
+					assert.Greater(t, h.captureEnqueues.count(successor.Name), initialAdds)
+					h.capture(successor.Name)
+					assert.Zero(t, h.joins.Load())
+
+					t.Log("Deliver the terminal update and look for a separate watch wake")
+					adds := h.captureEnqueues.count(successor.Name)
+					deliverStatus()
+					h.observedContent(owner, isContentFailed)
+					require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > adds }, time.Second, time.Millisecond)
+				} else {
+					h.observedContent(owner, isContentFailed)
+					synctest.Wait()
+					assert.Greater(t, h.captureEnqueues.count(successor.Name), initialAdds)
+
+					t.Log("Try the successor while the failed owner still holds its in-process claim")
+					h.pods.ClearActions()
+					h.capture(successor.Name)
+					require.Contains(t, podActionVerbs(h.pods), "get")
+					require.False(t, fc.wasCalled())
+					assert.Zero(t, h.joins.Load())
+
+					t.Log("Release the claim and observe a fresh enqueue for the successor")
+					adds := h.captureEnqueues.count(successor.Name)
+					release()
+					<-done
+					require.Greater(t, h.captureEnqueues.count(successor.Name), adds)
+				}
+
+				t.Log("Drive the woken successor")
+				if tc.standalone {
+					h.runtime.resolveContainerPID = 7
+				}
+				h.capture(successor.Name)
+				if tc.standalone {
+					assert.EqualValues(t, 1, h.joins.Load())
+				} else {
+					require.True(t, fc.wasCalled())
+					assert.Equal(t, string(successor.UID), fc.lastParams().ContentUID)
+				}
+			})
+		})
 	}
-	h.observedContent(owner, isContentFailed)
-	require.Eventually(t, func() bool { return h.captureEnqueues.count(successor.Name) > initialAdds }, 5*time.Second, time.Millisecond)
-
-	t.Log("Try the successor while the failed owner still holds its in-process claim")
-	h.pods.ClearActions()
-	h.capture(successor.Name)
-	require.Contains(t, podActionVerbs(h.pods), "get")
-	require.False(t, fc.wasCalled())
-
-	t.Log("Release the claim and observe a fresh enqueue for the successor")
-	adds := h.captureEnqueues.count(successor.Name)
-	release()
-	<-done
-	require.Greater(t, h.captureEnqueues.count(successor.Name), adds)
-	h.capture(successor.Name)
-	require.True(t, fc.wasCalled())
-	assert.Equal(t, string(successor.UID), fc.lastParams().ContentUID)
 }
 
 // TestStandaloneCaptureWithPodGroupsEnabled checks that an ordinary work order

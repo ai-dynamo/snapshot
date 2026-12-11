@@ -214,7 +214,7 @@ func (w *NodeController) endDeletedCapture(ctx context.Context, content *snapsho
 	if _, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
 		return nil
 	}
-	defer w.capturingContainers.Delete(claim)
+	defer w.releaseStandaloneSourceClaim(ctx, claim, content, pod)
 	stopped, err := w.endRecordedSource(ctx, content, pod, containerName)
 	if err == nil && stopped {
 		emitRecoveryEvent(ctx, w.clientset, logr.FromContextOrDiscard(ctx), pod, reasonSourcePodTerminated,

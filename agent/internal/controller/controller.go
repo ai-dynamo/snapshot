@@ -1943,13 +1943,13 @@ func (w *NodeController) enqueueContent(obj interface{}) {
 	}
 }
 
-// enqueueContentUpdate also wakes successors when a group work order loses
+// enqueueContentUpdate also wakes successors when a work order loses
 // eligibility or releases its durable source protection.
 func (w *NodeController) enqueueContentUpdate(oldObj, newObj any) {
 	w.enqueueContent(newObj)
 	old, oldOK := contentFromInformerObj(oldObj)
 	current, currentOK := contentFromInformerObj(newObj)
-	if oldOK && currentOK && old.UID == current.UID && current.Spec.PodGroup != nil {
+	if oldOK && currentOK && old.UID == current.UID {
 		stoppedOwning := captureEligibleContent(old) && !captureEligibleContent(current)
 		settled := sourceCleanupRequired(old) && !sourceCleanupRequired(current)
 		if stoppedOwning || settled {

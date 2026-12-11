@@ -196,7 +196,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 			"pod", pod.Name, "container", containerName, "owner", holder)
 		return nil
 	}
-	defer w.capturingContainers.Delete(claim)
+	defer w.releaseStandaloneSourceClaim(ctx, claim, content, pod)
 
 	// A checkpoint that started is never run again by an agent that does not
 	// remember starting it. That agent restarted, so it cannot know how far
@@ -394,6 +394,15 @@ func captureOwnerForPod(index cache.Indexer, pod *corev1.Pod) (string, error) {
 		}
 	}
 	return chooseActiveContent(objs), nil
+}
+
+// releaseStandaloneSourceClaim wakes other captures after this work order frees the source.
+func (w *NodeController) releaseStandaloneSourceClaim(
+	ctx context.Context, key string, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod,
+) {
+	if w.capturingContainers.CompareAndDelete(key, content.Name) {
+		wakeSourceCaptures(ctx, w.contentIndexer, w.captureQueue, content.UID, pod)
+	}
 }
 
 const attemptRetryDelayCeiling = 60 * time.Second
