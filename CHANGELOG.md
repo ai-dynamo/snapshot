@@ -349,6 +349,10 @@ commit-level history for each release is on its
   (#1221). The fix is in the restore, so it also applies to snapshots taken
   before the upgrade.
 
+- `snapshotctl checkpoint --help` and `snapshotctl restore --help` exit with
+  status 0. They printed the flags, then logged `snapshotctl failed` with a
+  stack trace and exited with status 1.
+
 ### Deprecated
 
 - `SNAPSHOT_RESTORE_STANDBY` (`podcontract.RestoreStandbyModeEnv`): restore
