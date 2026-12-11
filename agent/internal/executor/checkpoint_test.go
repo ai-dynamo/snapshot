@@ -772,11 +772,12 @@ func TestCheckpointCommitFailureReleasesOnlySettledFailures(t *testing.T) {
 				return &checkpointPhaseTimings{}, nil
 			}
 
-			_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
+			result, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
 				func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 					return &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}, 0, nil
 				})
 			require.Equal(t, StepCommitCheckpoint, StepOf(err), "the failure must name the commit step")
+			require.True(t, result.SourceEnded, "the controller must know the dump completed")
 			_ = listener.Close()
 			waitPageBrokerTest(t, served)
 			close(seen)
@@ -1236,6 +1237,56 @@ func TestCaptureCheckpointReportsEachRepeat(t *testing.T) {
 
 			require.Error(t, err)
 			assert.Equal(t, tc.wantReports, got)
+		})
+	}
+}
+
+// TestDumpCheckpointReportsMetadataErrors injects filesystem failures
+// after a successful dump, through each operation that collects its metadata.
+func TestDumpCheckpointReportsMetadataErrors(t *testing.T) {
+	// A CRIU service-worker reply makes the dump succeed without mutating
+	// any real process. The images in each row then exercise metadata reads.
+	resp, err := (&criurpc.CriuResp{Type: criurpc.CriuReqType_DUMP.Enum(), Success: proto.Bool(true)}).MarshalVT()
+	require.NoError(t, err)
+	fixture := filepath.Join(t.TempDir(), "$reply-fixture")
+	require.NoError(t, os.Mkdir(fixture, 0o700))
+	reply := filepath.Join(fixture, "reply")
+	require.NoError(t, os.WriteFile(reply, resp, 0o600))
+	binary := filepath.Join(fixture, "criu")
+	script := `#!/bin/sh
+set -e
+dd bs=65536 count=1 <&"$2" >/dev/null 2>/dev/null
+cat "${0%/*}/reply" >&"$2"
+`
+	require.NoError(t, os.WriteFile(binary, []byte(script), 0o700))
+
+	for _, test := range []struct {
+		name, message string
+	}{
+		{name: "labels", message: "security labels"},
+		{name: "manifest", message: "failed to write checkpoint manifest"},
+		{name: "overlay", message: "read the files the dump references"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			dir := t.TempDir()
+			state := &types.CheckpointContainerSnapshot{}
+			switch test.name {
+			case "labels":
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "core-1.img"), []byte("invalid core image"), 0o600))
+			case "manifest":
+				require.NoError(t, os.Mkdir(filepath.Join(dir, "manifest.yaml"), 0o700))
+			case "overlay":
+				state.UpperDir = t.TempDir()
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "files.img"), []byte("invalid files image"), 0o600))
+			}
+			manifest := types.NewCheckpointManifest("content", "main", types.CRIUDumpManifest{},
+				types.SourcePodManifest{}, types.OverlayManifest{}, types.HostManifest{})
+			timings := &checkpointPhaseTimings{DumpRetries: 2}
+			err := dumpCheckpoint(t.Context(), &criurpc.CriuOpts{}, &types.CRIUSettings{BinaryPath: binary},
+				manifest, state, dir, timings, logr.Discard())
+			require.ErrorContains(t, err, test.message)
+			assert.True(t, timings.SourceEnded)
+
 		})
 	}
 }

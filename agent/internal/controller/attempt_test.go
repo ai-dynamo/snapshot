@@ -96,8 +96,10 @@ func TestAttemptCheckpointSendsTheOriginRecordOfABoundContent(t *testing.T) {
 	var got CheckpointParams
 	w := &NodeController{
 		config: &types.AgentConfig{},
-		clusterIDFn: func(context.Context) (string, error) {
-			return "cluster-1", nil
+		storage: storeAccess{
+			clusterIDFn: func(context.Context) (string, error) {
+				return "cluster-1", nil
+			},
 		},
 		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			got = p
@@ -125,8 +127,10 @@ func TestAttemptCheckpointFailsWhenTheClusterIDCannotBeRead(t *testing.T) {
 	called := false
 	w := &NodeController{
 		config: &types.AgentConfig{},
-		clusterIDFn: func(context.Context) (string, error) {
-			return "", &snapshotstore.UnavailableError{Message: "the cluster ID cannot be read"}
+		storage: storeAccess{
+			clusterIDFn: func(context.Context) (string, error) {
+				return "", &snapshotstore.UnavailableError{Message: "the cluster ID cannot be read"}
+			},
 		},
 		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			called = true
@@ -151,9 +155,11 @@ func TestAttemptCheckpointSendsNoOriginForAContentWithNoStore(t *testing.T) {
 	var got CheckpointParams
 	w := &NodeController{
 		config: &types.AgentConfig{},
-		clusterIDFn: func(context.Context) (string, error) {
-			t.Fatal("the cluster ID is not needed without a store")
-			return "", nil
+		storage: storeAccess{
+			clusterIDFn: func(context.Context) (string, error) {
+				t.Fatal("the cluster ID is not needed without a store")
+				return "", nil
+			},
 		},
 		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			got = p
@@ -854,8 +860,9 @@ func TestRunCheckpointDoesNotRetryAFullStagingDumpWhoseAbortFailed(t *testing.T)
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	w.config.Checkpoint.DefaultRetryLimit = ptr.To(2)
 	w.config.PageBroker.StagingPath = staging
-	w.stagingCapacityFn = func(string) (int64, error) { return 8 << 30, nil }
-	w.minimumImageSizeFn = func(string, []int) (int64, error) { return 1 << 30, nil }
+	w.staging.path = staging
+	w.staging.capacity = func(string) (int64, error) { return 8 << 30, nil }
+	w.staging.minimumSize = func(string, []int) (int64, error) { return 1 << 30, nil }
 
 	attempts := 0
 	w.checkpointFn = func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
@@ -891,4 +898,23 @@ func TestSettleAttemptOutranksARefinedFailure(t *testing.T) {
 	assert.False(t, settled.failure.retryable, "a failed abort outranks the refinement")
 	assert.Equal(t, reasonStagingUnavailable, settled.failure.reason,
 		"the shortage is still named for the operator")
+}
+
+func TestCheckpointRequestCarriesStoreAndStagingCheck(t *testing.T) {
+	t.Log("Build a request with the resolved store, origin record, and staging check")
+	backend := &pagebroker.StorageBackend{}
+	capacityErr := errors.New("staging cannot hold the image")
+	pod := makeSourcePod()
+	req := checkpointRequest("node-a", nil, CheckpointParams{
+		Pod: pod, ContainerName: "main", StoreID: testStoreID,
+		Storage: backend, Origin: []byte("origin"),
+		CheckStagingCapacity: func() error { return capacityErr },
+	})
+
+	assert.Equal(t, string(pod.UID), req.PodUID)
+	assert.Equal(t, testStoreID, req.StoreID)
+	assert.Same(t, backend, req.Storage)
+	assert.Equal(t, []byte("origin"), req.Origin)
+	require.NotNil(t, req.CheckStagingCapacity)
+	assert.ErrorIs(t, req.CheckStagingCapacity(), capacityErr)
 }

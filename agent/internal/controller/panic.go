@@ -63,7 +63,7 @@ func (w *NodeController) failCaptureAfterPanic(ctx context.Context, name string,
 		if w.recoverCommittedCaptureAfterPanic(ctx, content, name) {
 			return
 		}
-		err := w.setSnapshotContentFailed(ctx, content, "AgentPanic", errors.New(cause.Error()))
+		err := w.captureStatus.setSnapshotContentFailed(ctx, content, "AgentPanic", errors.New(cause.Error()))
 		if err == nil {
 			return
 		}
@@ -87,7 +87,7 @@ func (w *NodeController) recoverCommittedCaptureAfterPanic(ctx context.Context, 
 	if err != nil {
 		return false
 	}
-	recovered, err := w.recoverCommittedArtifact(ctx, content, contentUID, containerName, artifactPath)
+	recovered, err := w.captureStatus.recoverCommittedArtifact(ctx, content, contentUID, containerName, artifactPath)
 	if err != nil {
 		w.log.Error(err, "Failed to promote a committed capture after recovered panic", "content", name)
 	}
@@ -107,7 +107,7 @@ func (w *NodeController) failRestoreAfterPanic(ctx context.Context, key client.O
 	// eligible for redelivery into the same panic.
 	w.markRestoreHandled(pod)
 	for attempt := range panicStatusRetries {
-		err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
+		_, err := w.applyRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, cause.Error())
 		if err == nil {
 			return
 		}

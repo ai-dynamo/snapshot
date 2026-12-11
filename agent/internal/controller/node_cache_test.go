@@ -55,19 +55,19 @@ func nodeCacheController(t *testing.T) (*NodeController, *snapshotv1alpha1.PodSn
 		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: nodeCacheTestContainer, ArtifactHandle: "h"}},
 	}
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
-	w.nodeCacheBasePath = t.TempDir()
+	w.artifacts.nodeCacheBasePath = t.TempDir()
 	return w, content
 }
 
 func TestResolveRestoreArtifactPrefersNodeCacheCopy(t *testing.T) {
 	w, content := nodeCacheController(t)
-	path := writeNodeCacheCopy(t, w.nodeCacheBasePath, "content-uid", "content-uid")
+	path := writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
 
-	artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
 	assert.True(t, artifact.NodeCache)
 	assert.Equal(t, path, artifact.Path)
-	assert.Equal(t, w.nodeCacheBasePath, artifact.BasePath)
+	assert.Equal(t, w.artifacts.nodeCacheBasePath, artifact.BasePath)
 	assert.Equal(t, "direct", artifact.RestoreMode)
 	assert.Nil(t, artifact.PublishedArtifact, "a node cache copy is read by path, not through the store")
 	assert.Equal(t, "snap", artifact.SnapshotName)
@@ -77,13 +77,13 @@ func TestResolveRestoreArtifactPrefersNodeCacheCopy(t *testing.T) {
 
 func TestPreflightReusesTheNodeCacheManifest(t *testing.T) {
 	w, content := nodeCacheController(t)
-	path := writeNodeCacheCopy(t, w.nodeCacheBasePath, "content-uid", "content-uid")
-	artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+	path := writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
+	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
 	require.NotNil(t, artifact.Manifest)
 	require.NoError(t, os.Remove(filepath.Join(path, "manifest.yaml")))
 
-	manifest, location, err := w.preflightManifest(context.Background(), artifact)
+	manifest, location, err := w.compatibility.preflightManifest(context.Background(), artifact)
 
 	require.NoError(t, err)
 	assert.Same(t, artifact.Manifest, manifest)
@@ -151,9 +151,9 @@ func TestResolveRestoreArtifactFallsBackToTheStore(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w, content := nodeCacheController(t)
 			w.config.PageBroker.RestoreMode = "staged"
-			tc.arrange(t, w.nodeCacheBasePath)
+			tc.arrange(t, w.artifacts.nodeCacheBasePath)
 
-			artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+			artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 			require.NoError(t, err)
 			assert.False(t, artifact.NodeCache)
 			assert.Equal(t, w.config.Storage.BasePath, artifact.BasePath)
@@ -168,9 +168,9 @@ func TestResolveRestoreArtifactFallsBackToTheStore(t *testing.T) {
 func TestNodeCacheCopyRestoresWithoutTheStoreLink(t *testing.T) {
 	w, content := nodeCacheController(t)
 	content.Spec.Storage.StoreID = "another-store"
-	writeNodeCacheCopy(t, w.nodeCacheBasePath, "content-uid", "content-uid")
+	writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
 
-	artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
 	assert.True(t, artifact.NodeCache)
 	assert.Nil(t, artifact.PublishedArtifact)
@@ -178,7 +178,7 @@ func TestNodeCacheCopyRestoresWithoutTheStoreLink(t *testing.T) {
 	w, content = nodeCacheController(t)
 	content.Spec.Storage.StoreID = "another-store"
 
-	artifact, err = w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+	artifact, err = w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
 	assert.False(t, artifact.NodeCache)
 	require.NotNil(t, artifact.PublishedArtifact)
@@ -190,10 +190,10 @@ func TestNodeCacheCopyRestoresWithoutTheStoreLink(t *testing.T) {
 // With the node cache off nothing changes: no lookup, and no source event.
 func TestResolveRestoreArtifactIgnoresNodeCacheWhenOff(t *testing.T) {
 	w, content := nodeCacheController(t)
-	writeNodeCacheCopy(t, w.nodeCacheBasePath, "content-uid", "content-uid")
-	w.nodeCacheBasePath = ""
+	writeNodeCacheCopy(t, w.artifacts.nodeCacheBasePath, "content-uid", "content-uid")
+	w.artifacts.nodeCacheBasePath = ""
 
-	artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	require.NoError(t, err)
 	assert.False(t, artifact.NodeCache)
 	require.NotNil(t, artifact.PublishedArtifact)
@@ -206,7 +206,7 @@ func TestResolveRestoreArtifactKeepsStoreErrorsOnAMiss(t *testing.T) {
 	w, content := nodeCacheController(t)
 	content.Status.Storage = nil
 
-	_, err := w.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
+	_, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", nodeCacheTarget(), content)
 	var pending *restorePendingError
 	require.ErrorAs(t, err, &pending)
 	assert.Equal(t, "ArtifactPending", pending.reason)
@@ -241,6 +241,6 @@ func TestNodeCacheSettingReachesTheController(t *testing.T) {
 		w := newDefaultController(cfg, fake.NewClientset(), nil, nil, &fakeRuntime{}, noopInjector{}, testr.New(t))
 		t.Cleanup(w.restoreQueue.ShutDown)
 
-		assert.Equal(t, want, w.nodeCacheBasePath, document)
+		assert.Equal(t, want, w.artifacts.nodeCacheBasePath, document)
 	}
 }

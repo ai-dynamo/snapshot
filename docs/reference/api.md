@@ -87,6 +87,11 @@ when it binds a `PodSnapshot`; callers never create it.
 | `storage.artifacts[].containerName`             | string                       | Required container name; entries must be unique.                                                                                                                                                                                           |
 | `storage.artifacts[].artifactHandle`            | string                       | Required opaque publication locator within the bound store, up to 4096 characters. Callers must not interpret it as a filesystem path.                                                                                                     |
 
+For group members, the node agent adds `nvidia.com/snapshot-source-cleanup`
+before it records `Started`. This finalizer keeps the work order while the agent
+completes the checkpoint or settles the recorded source container. The agent
+removes it once the source is settled. See [A Pod Group Member Fails Without Reaching a Step](../troubleshooting/checkpoints.md#a-pod-group-member-fails-without-reaching-a-step).
+
 ### SnapshotStore
 
 The cluster-scoped description of one place for snapshots. See
@@ -362,6 +367,8 @@ Read the condition's `reason` and `message` for detail.
 Before the commit, `Admitted` is `False`. A restore first waits for `Formed`.
 Once admission starts, the reason is `Admitting` while the members admit,
 or the reason for the wait or failure.
+A group snapshot reports `Refused` before creating members if another
+unfinished group snapshot holds one of its source Pod UIDs.
 
 | Reason                  | Meaning |
 |-------------------------|---------|
@@ -391,6 +398,11 @@ or the reason for the wait or failure.
 | `TargetPodDeleted`     | A restore Pod was lost or replaced after formation. |
 | `PodIPChanged`         | A restore Pod's IP or destination container changed after pinning. |
 
+A released member whose post-restore action fails reports
+`Restored=False` with reason `PostRestoreCleanupPending` while the agent ends
+its pinned destination. This reason classifies as `Pending`. The agent
+reports `RestoreFailed` after cleanup.
+
 ## Restore
 
 The caller sets these annotations on the new pod to trigger a restore:
@@ -404,9 +416,11 @@ The caller sets these annotations on the new pod to trigger a restore:
 Snapshot then reports restore progress with a pod status condition, written by
 the node agent and not set by the caller:
 
-| Pod condition         | Description                                                                                                                                                         |
-|-----------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `nvidia.com/Restored` | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
+| Pod condition                   | Description                                                                                                                                                         |
+|---------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `nvidia.com/Restored`           | Added to the pod by the node agent once a restore is under way; becomes `True` when the restore completes. Observe it alongside pod readiness to confirm a restore. |
+| `nvidia.com/RestoreStarted`     | Group restore targets only. `True` once the group's restore commits, before the node agent changes the pod. Never removed.                                         |
+| `nvidia.com/GroupRestoreFailed` | Group restore targets only. When the failure has a group reason, set to `True` by the time `Restored` reports `RestoreFailed`. It can also appear with `PostRestoreCleanupPending`. Only `Restored` reports the terminal outcome. |
 
 ## Labels
 

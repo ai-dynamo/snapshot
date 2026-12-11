@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
@@ -128,12 +129,12 @@ func openPodControlDir(podsDir, podUID, containerName string) (*os.File, error) 
 // name, which is then renamed over name. Readers never see a partial file, and
 // the rename replaces whatever name was, without following it.
 func WriteFileInDir(dir *os.File, name string, perm os.FileMode, write func(io.Writer) error) error {
-	return writeFileInDir(dir, name, perm, -1, -1, write)
+	return writeFileInDir(context.Background(), dir, name, perm, -1, -1, write)
 }
 
 // writeFileInDir is WriteFileInDir, and gives the file to uid and gid before
 // it gets its name. -1 keeps the agent's own.
-func writeFileInDir(dir *os.File, name string, perm os.FileMode, uid, gid int, write func(io.Writer) error) (retErr error) {
+func writeFileInDir(ctx context.Context, dir *os.File, name string, perm os.FileMode, uid, gid int, write func(io.Writer) error) (retErr error) {
 	if name == "" || name != filepath.Base(name) || name == ".." {
 		return fmt.Errorf("invalid file name %q", name)
 	}
@@ -175,6 +176,9 @@ func writeFileInDir(dir *os.File, name string, perm os.FileMode, uid, gid int, w
 	if err := f.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := unix.Renameat(dfd, tmp, dfd, name); err != nil {
 		return fmt.Errorf("rename %s to %s in %s: %w", tmp, name, dir.Name(), err)
 	}
@@ -200,12 +204,16 @@ func writeRefreshEnvironment(procRoot string, hostPID int, process *specs.Proces
 		return fmt.Errorf("%s: %w", podcontract.RefreshEnvironmentFile, err)
 	}
 	defer dir.Close()
+	return writeRefreshEnvironmentInDir(context.Background(), dir, process)
+}
+
+func writeRefreshEnvironmentInDir(ctx context.Context, dir *os.File, process *specs.Process) error {
 	// The format of /proc/<pid>/environ.
 	var environ []byte
 	for _, entry := range process.Env {
 		environ = append(append(environ, entry...), 0)
 	}
-	return writeFileInDir(dir, podcontract.RefreshEnvironmentFile, 0o600,
+	return writeFileInDir(ctx, dir, podcontract.RefreshEnvironmentFile, 0o600,
 		int(process.User.UID), int(process.User.GID), func(w io.Writer) error {
 			_, err := w.Write(environ)
 			return err
@@ -223,6 +231,100 @@ func WritePodControlSentinel(podUID, containerName, name string, contents []byte
 		_, err := w.Write(contents)
 		return err
 	})
+}
+
+// PodControlVolumes locates the control volumes under a kubelet Pod directory.
+type PodControlVolumes struct {
+	PodsDir string
+}
+
+// VerifyPod confirms that kubelet has a directory for this UID on the node.
+func (v PodControlVolumes) VerifyPod(uid string) error {
+	if uid == "" || uid == "." || uid == ".." || uid != filepath.Base(uid) {
+		return fmt.Errorf("invalid node Pod UID %q", uid)
+	}
+	info, err := os.Lstat(filepath.Join(v.PodsDir, uid))
+	if err != nil {
+		return fmt.Errorf("locate node Pod %s: %w", uid, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("node Pod %s has no kubelet directory", uid)
+	}
+	return nil
+}
+
+// Write atomically writes a marker to the container subdirectory.
+func (v PodControlVolumes) Write(ctx context.Context, podUID, containerName, name string, contents []byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dir, err := openPodControlDir(v.PodsDir, podUID, containerName)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return writeFileInDir(ctx, dir, name, 0o644, -1, -1, func(w io.Writer) error {
+		_, err := w.Write(contents)
+		return err
+	})
+}
+
+// WriteRefreshEnvironment writes the environment into a verified Pod's
+// control volume. The owner and mode match WriteRefreshEnvironment.
+func (v PodControlVolumes) WriteRefreshEnvironment(ctx context.Context, podUID, containerName string, process *specs.Process) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if process == nil {
+		return errors.New("the container's runtime spec has no process")
+	}
+	dir, err := openPodControlDir(v.PodsDir, podUID, containerName)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return writeRefreshEnvironmentInDir(ctx, dir, process)
+}
+
+// Read returns a marker, or nil when only the marker is missing.
+func (v PodControlVolumes) Read(podUID, containerName, name string) ([]byte, error) {
+	dir, err := openPodControlDir(v.PodsDir, podUID, containerName)
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return readSentinelInDir(dir, name)
+}
+
+func readSentinelInDir(dir *os.File, name string) ([]byte, error) {
+	if name == "" || name != filepath.Base(name) || name == ".." {
+		return nil, fmt.Errorf("invalid control sentinel name %q", name)
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open control sentinel %s in %s: %w", name, dir.Name(), err)
+	}
+	file := os.NewFile(uintptr(fd), filepath.Join(dir.Name(), name))
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("control sentinel %s is not a regular file", file.Name())
+	}
+	const maxSize = 4096
+	data, err := io.ReadAll(io.LimitReader(file, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSize {
+		return nil, fmt.Errorf("control sentinel %s exceeds %d bytes", file.Name(), maxSize)
+	}
+	return data, nil
 }
 
 // ControlSentinelExists reports whether a sentinel exists in the workload

@@ -5,12 +5,12 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"syscall"
 	"testing"
-	"time"
 
-	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
@@ -18,13 +18,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	k8sfake "k8s.io/client-go/kubernetes/fake"
-	"k8s.io/client-go/tools/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	crfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
-	snapshottypes "github.com/ai-dynamo/snapshot/agent/internal/types"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
 
@@ -32,33 +29,10 @@ import (
 // test can inject API errors on specific code paths.
 func makeNodeControllerWithInterceptor(t *testing.T, fc *fakeCheckpointer, funcs interceptor.Funcs, objs ...client.Object) *NodeController {
 	t.Helper()
-	s := contentScheme(t)
-	w := &NodeController{
-		config:    &snapshottypes.AgentConfig{NodeName: "node-a", Storage: snapshottypes.StorageSpec{Type: "pvc", BasePath: t.TempDir()}},
-		clientset: k8sfake.NewClientset(),
-		client: crfake.NewClientBuilder().WithScheme(s).WithObjects(objs...).
-			WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).
-			WithInterceptorFuncs(funcs).Build(),
-		runtime:      &fakeRuntime{},
-		log:          logr.Discard(),
-		captureQueue: newTestCaptureQueue(t),
-		sendSignalFn: func(logr.Logger, int, syscall.Signal, string) error { return nil },
-		hostProcPath: "/proc",
-	}
-	// Set the clock and requeue as newDefaultController does.
-	w.nowFn = time.Now
-	w.requeueCaptureFn = w.captureQueue.AddAfter
-	w.snapshotBoundFn = snapshotAlwaysBound
-	w.contentIndexer = cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{podRefIndex: podRefIndexFunc})
-	for _, o := range objs {
-		if _, ok := o.(*snapshotv1alpha1.PodSnapshotContent); ok {
-			stored := &snapshotv1alpha1.PodSnapshotContent{}
-			require.NoError(t, w.client.Get(context.Background(), client.ObjectKeyFromObject(o), stored))
-			require.NoError(t, w.contentIndexer.Add(mustUnstructured(t, stored)))
-		}
-	}
-	w.checkpointFn = fc.fn
-	return w
+	typed := crfake.NewClientBuilder().WithScheme(contentScheme(t)).WithObjects(objs...).
+		WithStatusSubresource(&snapshotv1alpha1.PodSnapshotContent{}).
+		WithInterceptorFuncs(funcs).Build()
+	return captureTestController(t, fc, typed, objs...)
 }
 
 func TestReconcileCapture_SourcePodGetErrorReturns(t *testing.T) {
@@ -186,6 +160,46 @@ func TestRemoveCaptureEligibleLabel_PatchErrorLeavesLabel(t *testing.T) {
 	assert.True(t, labeled)
 }
 
+func TestRemoveCaptureEligibleLabelLeavesAReplacementAlone(t *testing.T) {
+	t.Log("Replace the source after the controller checks its capture label")
+	g := newCaptureGroup()
+	pod := g.pods[0]
+	pod.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+	h := newCaptureHarness(t, g)
+	patches := 0
+	h.snapshots = interceptor.NewClient(h.snapshots, interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			body, err := patch.Data(obj)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"metadata":{"uid":%q,"labels":{"%s":null}}}`,
+				pod.UID, snapshotv1alpha1.CaptureEligibleLabel), string(body))
+			// Replace the checked Pod after the read and before applying the patch.
+			replacement := pod.DeepCopy()
+			replacement.UID = "replacement-source"
+			replacement.ResourceVersion = ""
+			replacement.Labels[snapshotv1alpha1.CaptureEligibleLabel] = "true"
+			pods := h.pods.CoreV1().Pods(pod.Namespace)
+			require.NoError(t, pods.Delete(ctx, pod.Name, metav1.DeleteOptions{}))
+			_, err = pods.Create(ctx, replacement, metav1.CreateOptions{})
+			require.NoError(t, err)
+			var metadata metav1.PartialObjectMetadata
+			require.NoError(t, json.Unmarshal(body, &metadata))
+			if metadata.UID != "" && metadata.UID != replacement.UID {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "pods"}, pod.Name, errors.New("UID changed"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	})
+	h.step()
+	h.capture(g.contents[0].Name)
+
+	require.Equal(t, 1, patches)
+	replacement := h.live(pod)
+	assert.Equal(t, "replacement-source", string(replacement.UID))
+	assert.Equal(t, "true", replacement.Labels[snapshotv1alpha1.CaptureEligibleLabel])
+}
+
 func TestSetSnapshotContentSucceeded_StatusPatchErrorReturnsError(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 	funcs := interceptor.Funcs{
@@ -195,7 +209,7 @@ func TestSetSnapshotContentSucceeded_StatusPatchErrorReturnsError(t *testing.T) 
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-	err := w.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil)
+	err := w.captureStatus.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil)
 
 	require.Error(t, err)
 	assert.Nil(t, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))
@@ -210,7 +224,7 @@ func TestSetSnapshotContentSucceeded_ConflictReturnsError(t *testing.T) {
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-	err := w.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil)
+	err := w.captureStatus.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil)
 
 	require.Error(t, err)
 	assert.True(t, apierrors.IsConflict(err))
@@ -224,7 +238,7 @@ func TestSetSnapshotContentSucceeded_NoSourceLeavesAPublishedOneAlone(t *testing
 	content.Status.Source = recordedSource()
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, interceptor.Funcs{}, content)
 
-	require.NoError(t, w.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil))
+	require.NoError(t, w.captureStatus.setSnapshotContentSucceeded(context.Background(), content, nil, "", nil))
 
 	assert.Equal(t, recordedSource(), getContent(t, w, content.Name).Status.Source)
 }
@@ -277,7 +291,7 @@ func TestMarkCheckpointReady_FailedBeforeReadyIsSticky(t *testing.T) {
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, failedBeforeReadyInterceptor(), stored)
 	stale := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 
-	err := w.markCheckpointReady(context.Background(), stale, "", "", nil)
+	err := w.captureStatus.markCheckpointReady(context.Background(), stale, "", "", nil)
 
 	require.NoError(t, err, "a sticky Failed condition is an accepted outcome, not a retryable error")
 	got := getContent(t, w, stored.Name)
@@ -305,7 +319,7 @@ func TestMarkCheckpointReady_PublishesAfterAReadyConflict(t *testing.T) {
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
 	path := committedArtifact(t, w, string(stored.UID))
 
-	require.NoError(t, w.markCheckpointReady(context.Background(), stored, path, "", nil))
+	require.NoError(t, w.captureStatus.markCheckpointReady(context.Background(), stored, path, "", nil))
 
 	assert.Equal(t, 1, conflicts, "the first Ready write has to be the rejected one")
 	got := getContent(t, w, stored.Name)
@@ -350,7 +364,7 @@ func TestMarkCheckpointReady_AlreadyReadyNoOp(t *testing.T) {
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, failedBeforeReadyInterceptor(), stored)
 	stale := makeWorkOrder("podsnapshotcontent-x", "node-a", "x")
 
-	err := w.markCheckpointReady(context.Background(), stale, "", "", nil)
+	err := w.captureStatus.markCheckpointReady(context.Background(), stale, "", "", nil)
 
 	require.NoError(t, err, "another holder's Ready write is success, not a conflict to escalate")
 }
@@ -386,7 +400,7 @@ func TestMarkCheckpointReady_SecondConflictObservesFailed(t *testing.T) {
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, stored)
 
-	err := w.markCheckpointReady(context.Background(), makeWorkOrder("podsnapshotcontent-x", "node-a", "x"), "", "", nil)
+	err := w.captureStatus.markCheckpointReady(context.Background(), makeWorkOrder("podsnapshotcontent-x", "node-a", "x"), "", "", nil)
 
 	require.NoError(t, err)
 	assert.Equal(t, 2, readyPatches, "Failed must be observed on the second Ready conflict")
@@ -401,7 +415,7 @@ func TestSetSnapshotContentFailed_StatusPatchErrorReturnsError(t *testing.T) {
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-	err := w.setSnapshotContentFailed(context.Background(), content, "SomeReason", errors.New("boom"))
+	err := w.captureStatus.setSnapshotContentFailed(context.Background(), content, "SomeReason", errors.New("boom"))
 
 	require.Error(t, err)
 	assert.Nil(t, meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed))
@@ -422,7 +436,7 @@ func TestSetSnapshotContentFailed_ConflictReturnsError(t *testing.T) {
 	}
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{}, funcs, content)
 
-	err := w.setSnapshotContentFailed(context.Background(), content, "CheckpointFailed", errors.New("dump error"))
+	err := w.captureStatus.setSnapshotContentFailed(context.Background(), content, "CheckpointFailed", errors.New("dump error"))
 
 	require.Error(t, err)
 	// The store is unchanged (no status written through the intercepted client).

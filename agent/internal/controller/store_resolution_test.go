@@ -30,9 +30,9 @@ func TestBoundRestoreFailsWhenItsStoreIsUnavailable(t *testing.T) {
 	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
 		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "handle"}},
 	}
-	w := &NodeController{resolveStoreFn: storeUnavailable}
+	artifacts := restoreArtifacts{storage: &storeAccess{resolveStoreFn: storeUnavailable}}
 
-	_, err := w.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
+	_, err := artifacts.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
 
 	var unavailable *snapshotstore.UnavailableError
 	require.ErrorAs(t, err, &unavailable)
@@ -45,12 +45,12 @@ func TestBoundRestoreResolvesTheStoreOfTheBinding(t *testing.T) {
 		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "handle"}},
 	}
 	var resolved *snapshotv1alpha1.CheckpointStorageBinding
-	w := &NodeController{resolveStoreFn: func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
+	artifacts := restoreArtifacts{storage: &storeAccess{resolveStoreFn: func(binding *snapshotv1alpha1.CheckpointStorageBinding) (*snapshotv1alpha1.SnapshotStore, error) {
 		resolved = binding
 		return &snapshotv1alpha1.SnapshotStore{}, nil
-	}}
+	}}}
 
-	_, err := w.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
+	_, err := artifacts.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
 
 	require.NoError(t, err)
 	require.NotNil(t, resolved)
@@ -61,8 +61,10 @@ func TestBoundRestoreResolvesTheStoreOfTheBinding(t *testing.T) {
 func TestBoundCheckpointStopsBeforeTheDumpWhenItsStoreIsUnavailable(t *testing.T) {
 	dumped := false
 	w := &NodeController{
-		config:         &types.AgentConfig{},
-		resolveStoreFn: storeUnavailable,
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			resolveStoreFn: storeUnavailable,
+		},
 		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			dumped = true
 			return nil, nil
@@ -79,8 +81,10 @@ func TestBoundCheckpointStopsBeforeTheDumpWhenItsStoreIsUnavailable(t *testing.T
 
 func TestUnboundCheckpointResolvesNoStore(t *testing.T) {
 	w := &NodeController{
-		config:         &types.AgentConfig{},
-		resolveStoreFn: storeUnavailable,
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			resolveStoreFn: storeUnavailable,
+		},
 		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			return nil, nil
 		},
@@ -235,9 +239,11 @@ func mountedClaims(mounted ...string) snapshotstore.Claims {
 func TestBoundCheckpointSendsTheDirectoryOfItsPVCStore(t *testing.T) {
 	var got CheckpointParams
 	w := &NodeController{
-		config:         &types.AgentConfig{},
-		resolveStoreFn: pvcStoreOn("team-a", "prod"),
-		claims:         mountedClaims("/checkpoints", "/checkpoints/.claims/team-a"),
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			resolveStoreFn: pvcStoreOn("team-a", "prod"),
+			claims:         mountedClaims("/checkpoints", "/checkpoints/.claims/team-a"),
+		},
 		checkpointFn: func(_ context.Context, p CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			got = p
 			return nil, nil
@@ -255,9 +261,11 @@ func TestBoundCheckpointSendsTheDirectoryOfItsPVCStore(t *testing.T) {
 func TestBoundCheckpointStopsBeforeTheDumpWhenItsClaimIsNotMounted(t *testing.T) {
 	dumped := false
 	w := &NodeController{
-		config:         &types.AgentConfig{},
-		resolveStoreFn: pvcStoreOn("team-a", ""),
-		claims:         mountedClaims("/checkpoints"),
+		config: &types.AgentConfig{},
+		storage: storeAccess{
+			resolveStoreFn: pvcStoreOn("team-a", ""),
+			claims:         mountedClaims("/checkpoints"),
+		},
 		checkpointFn: func(context.Context, CheckpointParams) (*pagebroker.PublishedArtifact, error) {
 			dumped = true
 			return nil, nil
@@ -277,9 +285,9 @@ func TestBoundRestoreSendsTheDirectoryOfItsPVCStore(t *testing.T) {
 	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
 		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{ContainerName: "main", ArtifactHandle: "handle"}},
 	}
-	w := &NodeController{resolveStoreFn: pvcStoreOn("snapshot-pvc", ""), claims: mountedClaims("/checkpoints")}
+	artifacts := restoreArtifacts{storage: &storeAccess{resolveStoreFn: pvcStoreOn("snapshot-pvc", ""), claims: mountedClaims("/checkpoints")}}
 
-	artifact, err := w.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
+	artifact, err := artifacts.resolveBoundRestoreArtifact(t.Context(), &restoreTarget{SourceContainerName: "main"}, content)
 
 	require.NoError(t, err)
 	assert.Equal(t, "/checkpoints", artifact.PublishedArtifact.GetStorage().GetFilesystem().GetDirectory())
@@ -292,7 +300,7 @@ func s3StoreWith(spec snapshotv1alpha1.S3StoreSpec) func(*snapshotv1alpha1.Check
 }
 
 func TestBoundContentOnAnS3StoreSendsItsLocationAndWhatItsSecretHolds(t *testing.T) {
-	w := &NodeController{
+	w := storeAccess{
 		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
 			Endpoint: "https://s3.example.com", Region: "us-east-1", Bucket: "team-a", Prefix: "snap",
 			Addressing: "path", AllowHTTP: true,
@@ -321,7 +329,7 @@ func TestBoundContentOnAnS3StoreSendsItsLocationAndWhatItsSecretHolds(t *testing
 }
 
 func TestBoundContentOnAnS3StoreWithNoSecretSendsEmptyCredentials(t *testing.T) {
-	w := &NodeController{
+	w := storeAccess{
 		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{Endpoint: "e", Region: "r", Bucket: "b"}),
 		readS3Fn: func(context.Context, *snapshotv1alpha1.S3StoreSpec) (snapshotstore.S3Access, error) {
 			return snapshotstore.S3Access{}, nil
@@ -335,7 +343,7 @@ func TestBoundContentOnAnS3StoreWithNoSecretSendsEmptyCredentials(t *testing.T) 
 }
 
 func TestBoundContentOnAnS3StoreFailsWhenItsSecretCannotBeRead(t *testing.T) {
-	w := &NodeController{
+	w := storeAccess{
 		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
 			CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds"},
 		}),
@@ -351,7 +359,7 @@ func TestBoundContentOnAnS3StoreFailsWhenItsSecretCannotBeRead(t *testing.T) {
 }
 
 func TestTheSecretOfAnS3StoreIsReadWithTheOperationContext(t *testing.T) {
-	w := &NodeController{
+	w := storeAccess{
 		resolveStoreFn: s3StoreWith(snapshotv1alpha1.S3StoreSpec{
 			CredentialsSecretRef: &snapshotv1alpha1.SecretKeyReference{Name: "creds"},
 		}),

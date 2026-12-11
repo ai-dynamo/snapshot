@@ -67,6 +67,90 @@ is not failed at once: the agent retries it for five minutes, and fails it with
 can already be restored when that happens, so check the restored state before
 you recreate the Pod.
 
+For a pod group restore, a member that cannot use its store fails before it
+joins the attempt. Its Pod reports `StoreUnavailable`. A member that has
+already released can finish its post-restore action without the store.
+
+## A Group Restore Pod Stays at `GroupPending`
+
+Check that the Pod names a `PodGroupSnapshot` in its namespace and carries the
+group and member labels that its declaration names. Once the operator creates
+a `PodGroupRestore`, its `Formed` condition says what the group is waiting for.
+
+```bash
+kubectl get podgrouprestore <name> -n <ns> -o jsonpath='{.status.conditions}'
+```
+
+A formed group can still wait for the operator to pin its destinations.
+Check the attempt's `status.members[].nodeName`, which is empty until the
+operator pins the member. The Pod's `nvidia.com/Restored` condition reports
+this wait as “Waiting for PodGroupRestore … to pin this Pod”.
+
+## A Group Restore Pod Fails Before It Restores
+
+A target of a `PodGroupRestore` can fail before the restore commits. The
+reason is in the Pod's `nvidia.com/GroupRestoreFailed` condition, or in the
+message of `nvidia.com/Restored` for a reason of the member's own:
+
+| Reason | Cause | What to do |
+| --- | --- | --- |
+| `PodIPChanged` | The Pod, its destination container, or its IP is not the one the operator pinned, for example after a container restart | Retire the replica and create new restore Pods |
+| `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
+| `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
+
+The agent ends the failed attempt's claimed destinations that have yet to
+be released. If the Pod is running and the agent cannot verify its control
+volume, it retries without stopping that container. If the attempt is gone
+and the Pod records `RestoreStarted`, the agent marks the verified unreleased
+destination failed. The restore proxy exits on the marker. Without the
+proxy, the agent writes the marker and stops the inert container.
+
+Retire the whole replica before retrying, including any released members that
+are still running.
+
+## A Group Restore Pod Fails After the Agent Restarted
+
+Check the `nvidia.com/Restored` message. If the agent restarted before it
+wrote `restore-complete`, the restore may have run partway. The agent fails the
+member without restoring into the Pod again. If the marker is present, the
+message can identify a failure in the member's own post-restore action.
+Retire the replica and create new restore Pods. The operator creates the next
+attempt.
+
+## A Standalone Restore of a Group Member Is Refused
+
+A standalone restore of a group member is refused before CRIU with
+`RestoreIncompatible`. The `nvidia.com/Restored` message identifies the group
+content and member. Restore it with its group.
+
+## A Group Restore Pod Stays at `PostRestoreCleanupPending`
+
+The post-restore action failed, or the agent did not record its success by the
+deadline. In the second case, the application may have received the notification.
+Check the Pod's `nvidia.com/Restored` message and the agent log for the cause and
+any container runtime errors.
+The agent retries cleanup of the pinned container. It reports `RestoreFailed`
+after the container stops or is confirmed gone. If the attempt is gone, the
+agent can resume this cleanup using the container ID in a verified
+`restore-complete` file. It waits if it cannot verify that file.
+
+## A Released Group Member Stays at `RestoreInProgress`
+
+If the original attempt or snapshot content is gone, the agent leaves the
+released container running. Check the `nvidia.com/Restored` condition for the
+message about unavailable post-restore settings. The agent can also emit a
+Warning event when it records this condition. A recorded `PostRestoreCleanupPending`
+still resumes cleanup after a restart.
+
+When the original settings require a post-restore notification, the agent
+uses the original restore deadline even after a restart. If success is still
+unrecorded at the deadline, the agent records `PostRestoreCleanupPending`
+and cleans up the pinned container. This can happen even if the application
+received the notification. Before the deadline, the application can receive
+the same notification again. It must accept repeated notifications safely.
+The agent preserves success if a status write sent before the deadline lands
+as the deadline passes.
+
 ## Restore Fails at a Step
 
 ### resolving checkpoint artifact
@@ -174,8 +258,7 @@ gave, such as `Refused` or `MemberFailed`.
 
 ### recording that the member started
 
-This step applies when the node agent's group controller records member status.
-After all members accept, it sets `nvidia.com/RestoreStarted` on the restore
+After all members accept, the agent sets `nvidia.com/RestoreStarted` on the restore
 Pod before it changes the placeholder. If the write fails, this member stops
 and reports `MemberFailed` to the group before the attempt deadline. If the
 deadline has passed, the coordinator determines the outcome, which can be
@@ -185,6 +268,7 @@ deadline has passed, the coordinator determines the outcome, which can be
 
 - The API server was unreachable or refused the status write
 - The restore Pod was deleted or replaced after the operator pinned it
+- The agent could not confirm the destination with the container runtime
 
 ```bash
 kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions}'

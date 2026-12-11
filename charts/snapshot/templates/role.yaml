@@ -11,7 +11,7 @@ metadata:
 rules:
   - apiGroups: ["nvidia.com"]
     resources: ["podsnapshotcontents"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["nvidia.com"]
     resources: ["podsnapshotcontents/status"]
     verbs: ["update", "patch"]
@@ -34,6 +34,14 @@ rules:
     resources: ["namespaces"]
     resourceNames: ["kube-system"]
     verbs: ["get"]
+  {{- if (.Values.podGroups).enabled }}
+  - apiGroups: ["nvidia.com"]
+    resources: ["podgroupsnapshots", "podgroupsnapshotcontents"]
+    verbs: ["get"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["podgrouprestores"]
+    verbs: ["get", "list", "watch"]
+  {{- end }}
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch", "patch", "update"]

@@ -196,7 +196,7 @@ func TestMarkCheckpointReadyPublishesWhatTheCaptureRecorded(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	path := committedArtifact(t, w, string(content.UID))
 
-	require.NoError(t, w.markCheckpointReady(context.Background(), content, path, "", nil))
+	require.NoError(t, w.captureStatus.markCheckpointReady(context.Background(), content, path, "", nil))
 
 	assertPublishedTheRecordedSource(t, getContent(t, w, content.Name))
 }
@@ -207,7 +207,7 @@ func TestMarkCheckpointReadyGoesReadyWhenTheManifestCannotBeRead(t *testing.T) {
 	content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 
-	require.NoError(t, w.markCheckpointReady(context.Background(), content, t.TempDir(), "", nil))
+	require.NoError(t, w.captureStatus.markCheckpointReady(context.Background(), content, t.TempDir(), "", nil))
 
 	got := getContent(t, w, content.Name)
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady))

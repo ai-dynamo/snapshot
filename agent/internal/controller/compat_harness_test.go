@@ -14,6 +14,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
@@ -68,8 +69,9 @@ func newGatedRestore(t *testing.T, mismatches ...compat.Mismatch) *gatedRestore 
 	w := makeTestController(t, pod, snapshot, content)
 	logs := &logRecorder{}
 	w.log = logr.New(&recordingSink{recorder: logs})
+	w.compatibility.log = w.log
 	comparison := &comparisonSpy{mismatches: mismatches}
-	w.compareFn = comparison.compare
+	w.compatibility.compare = comparison.compare
 
 	path := writeTestArtifact(t, w.config.Storage.BasePath, string(content.UID), &types.CheckpointManifest{
 		Artifact: types.ArtifactManifest{ContentUID: string(content.UID), ContainerName: gatedRestoreContainer},
@@ -102,6 +104,13 @@ func writeTestArtifact(t *testing.T, basePath, contentUID string, manifest *type
 	return path
 }
 
+// seedPod stores fixture edits so a write response carries the same Pod.
+func (r *gatedRestore) seedPod(t *testing.T) {
+	t.Helper()
+	_, err := r.clientset(t).CoreV1().Pods(r.pod.Namespace).Update(t.Context(), r.pod, metav1.UpdateOptions{})
+	require.NoError(t, err)
+}
+
 // reconcile drives the restore the way the queue worker does.
 func (r *gatedRestore) reconcile(t *testing.T) {
 	t.Helper()
@@ -112,8 +121,9 @@ func (r *gatedRestore) reconcile(t *testing.T) {
 // reports from.
 func (r *gatedRestore) runRestore(t *testing.T) bool {
 	t.Helper()
-	return r.controller.restorePodContainers(
-		context.Background(),
+	r.pod.Finalizers = []string{restorePodFinalizer}
+	r.seedPod(t)
+	return r.controller.restorePodContainers(context.Background(),
 		r.pod,
 		&restorePlan{artifact: r.artifact, mappings: gatedRestoreMappings()},
 		fmt.Sprintf("%s/%s", r.pod.Namespace, r.pod.Name),

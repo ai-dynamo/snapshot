@@ -60,7 +60,7 @@ jobs:
           docker run --rm --network=none "$SNAPSHOT_CUINTERPOSE_TEST_IMAGE" \
             tar -C /cuinterpose/build -cf - cuinterpose-coordinator fabric_participant |
             tar -C "$SNAPSHOT_CUINTERPOSE_TEST_DIR" -xf -
-          go test -count=1 -run '^TestFabricImportControlsGroupRestoreCompletion$' ./agent/internal/controller
+          go test -count=1 -run '^(TestFabricImportControlsGroupRestoreCompletion|TestFabricImportControlsGroupWorkerRelease)$' ./agent/internal/controller
 
   test:
     runs-on: ubuntu-24.04

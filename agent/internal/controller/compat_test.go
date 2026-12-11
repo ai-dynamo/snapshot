@@ -31,7 +31,7 @@ func TestPreflightCompatibilityAllowsUnreadableManifest(t *testing.T) {
 	r := newGatedRestore(t, compat.Mismatch{Check: "kernel-version"})
 	path := writeTestArtifact(t, r.controller.config.Storage.BasePath, "no-manifest-here", nil)
 
-	err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+	err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 		SourceContainerName: gatedRestoreContainer,
 		Path:                path,
 	}, gatedRestoreMappings(), false)
@@ -60,7 +60,7 @@ func TestPreflightCompatibilityComparesTheRecordedEnvironment(t *testing.T) {
 		},
 	})
 
-	err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+	err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 		SourceContainerName: gatedRestoreContainer,
 		Path:                path,
 	}, gatedRestoreMappings(), false)
@@ -84,12 +84,12 @@ func TestPreflightCompatibilityFetchesTheManifestForBoundContentFromPageBroker(t
 		},
 	}
 	var requested *pagebroker.PublishedArtifact
-	r.controller.fetchManifestFn = func(_ context.Context, a *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
+	r.controller.manifests.fetch = func(_ context.Context, a *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		requested = a
 		return manifest, nil
 	}
 
-	err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+	err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 		SourceContainerName: gatedRestoreContainer,
 		PublishedArtifact:   artifact,
 	}, gatedRestoreMappings(), false)
@@ -107,12 +107,12 @@ func TestPreflightCompatibilityBoundsTheManifestFetch(t *testing.T) {
 	r := newGatedRestore(t)
 	var deadline time.Time
 	var hasDeadline bool
-	r.controller.fetchManifestFn = func(ctx context.Context, _ *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
+	r.controller.manifests.fetch = func(ctx context.Context, _ *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		deadline, hasDeadline = ctx.Deadline()
 		return nil, errors.New("no reply from PageBroker")
 	}
 
-	err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+	err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 		SourceContainerName: gatedRestoreContainer,
 		PublishedArtifact:   &pagebroker.PublishedArtifact{StoreId: "store-a", ArtifactHandle: "artifacts/mounted-content/containers/" + gatedRestoreContainer},
 	}, gatedRestoreMappings(), false)
@@ -128,13 +128,13 @@ func TestPreflightCompatibilityBoundsTheManifestFetch(t *testing.T) {
 func TestPreflightCompatibilityRefusesBoundContentOnMismatch(t *testing.T) {
 	mismatch := compat.Mismatch{Check: "memory-limit", Source: "32Gi", Target: "1Gi"}
 	r := newGatedRestore(t, mismatch)
-	r.controller.fetchManifestFn = func(context.Context, *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
+	r.controller.manifests.fetch = func(context.Context, *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		return &types.CheckpointManifest{
 			Artifact: types.ArtifactManifest{ContentUID: "mounted-content", ContainerName: gatedRestoreContainer},
 		}, nil
 	}
 
-	err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+	err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 		SourceContainerName: gatedRestoreContainer,
 		PublishedArtifact:   &pagebroker.PublishedArtifact{StoreId: "store-a", ArtifactHandle: "artifacts/mounted-content/containers/" + gatedRestoreContainer},
 	}, gatedRestoreMappings(), false)
@@ -149,11 +149,11 @@ func TestPreflightCompatibilityRefusesBoundContentOnMismatch(t *testing.T) {
 // restore path itself reports the real error.
 func TestPreflightCompatibilityAllowsAnUnreachableBoundManifest(t *testing.T) {
 	r := newGatedRestore(t, compat.Mismatch{Check: "kernel-version"})
-	r.controller.fetchManifestFn = func(context.Context, *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
+	r.controller.manifests.fetch = func(context.Context, *pagebroker.PublishedArtifact) (*types.CheckpointManifest, error) {
 		return nil, errors.New("artifact not found")
 	}
 
-	err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+	err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 		SourceContainerName: gatedRestoreContainer,
 		PublishedArtifact:   &pagebroker.PublishedArtifact{StoreId: "store-a", ArtifactHandle: "artifacts/mounted-content/containers/" + gatedRestoreContainer},
 	}, gatedRestoreMappings(), false)
@@ -184,7 +184,7 @@ func TestPreflightCompatibilityDescribesEveryRestoreTarget(t *testing.T) {
 		Source:      gatedRestoreContainer,
 		Destination: "engine-1",
 	})
-	require.NoError(t, r.controller.preflightCompatibility(context.Background(), r.pod, r.artifact, mappings, false))
+	require.NoError(t, r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, r.artifact, mappings, false))
 
 	require.Len(t, r.comparison.calls, 2)
 	assert.Equal(t, compat.Environment{
@@ -228,14 +228,14 @@ func TestPreflightRefusesACPUMissingAnInstructionSet(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			r := newGatedRestore(t)
-			r.controller.compareFn = compat.Compare
+			r.controller.compatibility.compare = compat.Compare
 			r.controller.config.HostCPUFeatures = tc.offered
 			path := writeTestArtifact(t, r.controller.config.Storage.BasePath, "cpu-content", &types.CheckpointManifest{
 				Artifact: types.ArtifactManifest{ContentUID: "cpu-content", ContainerName: gatedRestoreContainer},
 				Host:     types.NewHostManifest(r.controller.config.HostKernelVersion, tc.recorded),
 			})
 
-			err := r.controller.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
+			err := r.controller.compatibility.preflightCompatibility(context.Background(), r.pod, &restoreArtifact{
 				SourceContainerName: gatedRestoreContainer,
 				Path:                path,
 			}, gatedRestoreMappings(), false)
@@ -380,6 +380,7 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 	t.Run("the pod annotation turns it off", func(t *testing.T) {
 		r := newGatedRestore(t, mismatch)
 		r.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+		r.seedPod(t)
 		stopEarly(r)
 
 		r.reconcile(t)
@@ -427,6 +428,7 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				r := newGatedRestore(t)
 				tc.set(r)
+				r.seedPod(t)
 				var requested executor.RestoreRequest
 				r.controller.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 					requested = req
@@ -456,10 +458,17 @@ func TestSkipCompatCheckTurnsOffTheGates(t *testing.T) {
 			Message: mismatch.Reason(),
 		})
 		r.pod.Annotations[podcontract.SkipCompatCheckAnnotation] = "true"
+		r.seedPod(t)
 		r.comparison.calls = nil
+		restoreCalls := 0
+		r.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+			restoreCalls++
+			return executor.RestoreResult{}, errors.New("test restore stopped")
+		}
 
 		r.reconcile(t)
 
+		assert.Equal(t, 1, restoreCalls)
 		assert.Empty(t, r.comparison.calls, "the reopened restore was compared anyway")
 		assert.Len(t, r.events(t, podcontract.RestoreReasonIncompatible), 1, "the reopened restore was refused again")
 	})
@@ -611,6 +620,7 @@ func TestRestoreWarnsAboutAControlVolumeOnDisk(t *testing.T) {
 					r.pod.Spec.Volumes[i].EmptyDir.Medium = tc.medium
 				}
 			}
+			r.seedPod(t)
 			r.controller.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 				return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
 			}

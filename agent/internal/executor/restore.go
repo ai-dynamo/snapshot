@@ -42,6 +42,12 @@ const failedRestoreTerminationTimeout = 30 * time.Second
 // placeholder process and is not something a unit test can satisfy.
 var execNSRestoreFunc = execNSRestore
 
+// GroupRestoreDestination writes to the verified destination of a group restore.
+type GroupRestoreDestination interface {
+	WriteRefreshEnvironment(context.Context, *specs.Process) error
+	MarkFailed(context.Context) error
+}
+
 // validateRestoredProcessFunc is overridden in tests: validateRestoredProcess
 // stats the restored process through /host/proc, which only exists on a real node.
 var validateRestoredProcessFunc = validateRestoredProcess
@@ -153,6 +159,7 @@ type RestoreRequest struct {
 	// member started. An error fails the attempt: the barrier has passed, so
 	// with session.ReasonMemberFailed. Nil records nothing.
 	RecordMemberStarted func(context.Context) error
+	GroupDestination    GroupRestoreDestination
 
 	// PublishedArtifact, when set, switches restore to the artifact-addressed
 	// RPCs; read from the content's recorded status, never reconstructed here.
@@ -363,7 +370,15 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 
 	// The first change to the destination, and before CRIU, so the file is
 	// there before the restored process runs.
-	if err := writeRefreshEnvironmentFunc(snap.PlaceholderPID, snap.Process); err != nil {
+	switch {
+	case req.Group == nil:
+		err = writeRefreshEnvironmentFunc(snap.PlaceholderPID, snap.Process)
+	case req.GroupDestination == nil:
+		err = errors.New("group restore requires a verified destination control volume")
+	default:
+		err = req.GroupDestination.WriteRefreshEnvironment(ctx, snap.Process)
+	}
+	if err != nil {
 		return RestoreResult{}, failStep(StepWriteRefreshEnv, err)
 	}
 
@@ -421,15 +436,16 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		point:  sourceMount,
 	})
 
-	// Staging and mounting can outlive the placeholder inspected at admission.
+	var result *RestoreInNamespaceResult
 	if req.Group != nil {
-		if err := waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID); err != nil {
-			return RestoreResult{}, failStep(StepRunNSRestore, err)
-		}
+		// Staging and mounting can outlive the container inspected at admission.
+		err = waitForPinnedRestoreContainer(ctx, rt, req.ContainerID, snap.PlaceholderPID)
 	}
-	result, err := execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
+	if err == nil {
+		result, err = execNSRestoreFunc(ctx, log, req, snap, bundleMount, containerCheckpointPath, gpu)
+	}
 	if err != nil {
-		if usePageBrokerGPU {
+		if usePageBrokerGPU && req.Group == nil {
 			// Abort may stop the placeholder before the controller can write its
 			// failure marker. Preserve the one-restore-per-pod contract first.
 			if markerErr := snapshotruntime.WriteControlSentinel(snap.PlaceholderPID, podcontract.RestoreFailedFile, []byte("restore failed\n")); markerErr != nil {
@@ -437,6 +453,13 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 			}
 			terminateFailedRestore = func(stopCtx context.Context) error {
 				return rt.TerminateContainer(stopCtx, req.ContainerID)
+			}
+		} else if usePageBrokerGPU && req.GroupDestination != nil && !errors.Is(ctx.Err(), context.Canceled) {
+			markerCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), pageBrokerAbortTimeout)
+			markerErr := req.GroupDestination.MarkFailed(markerCtx)
+			cancel()
+			if markerErr != nil {
+				log.Error(markerErr, "Failed to mark the group destination before abort")
 			}
 		}
 		return RestoreResult{}, failStepUnlessNamed(StepRunNSRestore, err)
@@ -544,7 +567,11 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 		"placeholder_host_pid", snap.PlaceholderPID,
 	)
 
-	return RestoreResult{PlaceholderHostPID: snap.PlaceholderPID, RestoredPID: result.RestoredPID}, nil
+	restored.RestoredPID = result.RestoredPID
+	if req.Group == nil {
+		restored.PlaceholderHostPID = snap.PlaceholderPID
+	}
+	return restored, nil
 }
 
 // publicationDirectory returns the directory of a publication in a filesystem

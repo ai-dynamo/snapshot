@@ -27,6 +27,7 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
@@ -112,6 +113,7 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 		{name: "replacement during admitted barrier", during: group.Admitted, newPID: 456, state: running, wantStep: StepRecordGroupStart, wantErr: ErrPinnedContainerChanged},
 		{name: "exited during admitted barrier", during: group.Admitted, state: runtimeapi.ContainerState_CONTAINER_EXITED, wantStep: StepRecordGroupStart, wantErr: ErrPinnedContainerChanged},
 		{name: "unavailable during admitted barrier", during: group.Admitted, stateErr: unavailable, wantStep: StepRecordGroupStart, wantErr: unavailable},
+		{name: "lookup unavailable during admitted barrier", during: group.Admitted, state: running, resolveErr: unavailable, wantStep: StepRecordGroupStart, wantErr: unavailable},
 		{name: "replacement during start record", during: "start record", newPID: 456, state: running, wantStep: StepWriteRefreshEnv, wantErr: ErrPinnedContainerChanged},
 		{name: "replacement during environment write", during: "environment write", newPID: 456, state: running, wantStep: StepMountBundle, wantErr: ErrPinnedContainerChanged},
 		{name: "replacement during staging", during: "staging", newPID: 456, state: running, wantStep: StepRunNSRestore, wantErr: ErrPinnedContainerChanged},
@@ -122,7 +124,7 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &changingRestoreRuntime{newPID: tc.newPID, state: tc.state, stateErr: tc.stateErr, resolveErr: tc.resolveErr, recoverCRI: tc.recoverCRI}
 			change := func() { rt.changed.Store(true) }
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				if tc.during == "admission" || tc.during == group.Admitted {
 					return changeDuringGroupWait(s, tc.during, change)
 				}
@@ -132,19 +134,22 @@ func TestGroupRestoreRechecksThePlaceholder(t *testing.T) {
 			recorded, wroteEnvironment, executed := false, false, false
 			originalWrite := writeRefreshEnvironmentFunc
 			t.Cleanup(func() { writeRefreshEnvironmentFunc = originalWrite })
-			writeRefreshEnvironmentFunc = func(pid int, _ *specs.Process) error {
-				assert.Equal(t, 123, pid)
-				wroteEnvironment = true
-				if tc.during == "environment write" {
-					change()
-				}
-				return nil
+			writeRefreshEnvironmentFunc = func(int, *specs.Process) error {
+				t.Error("a group restore must not write the environment by PID")
+				return errors.New("a group restore used the standalone environment writer")
 			}
 			requests := make(chan string, 4)
 			req := RestoreRequest{
 				BasePath:   writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1")),
 				ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination: testGroupRestoreDestination{writeEnvironment: func(context.Context, *specs.Process) error {
+					wroteEnvironment = true
+					if tc.during == "environment write" {
+						change()
+					}
+					return nil
+				}},
 				PageBrokerControlSocketPath: recordCheckpointStaging(t, t.TempDir(), requests), PageBrokerRestoreMode: "staged",
 				RecordMemberStarted: func(context.Context) error {
 					recorded = true
@@ -222,7 +227,7 @@ func TestGroupRestoreRechecksProcessesAtRelease(t *testing.T) {
 			rt := &changingRestoreRuntime{newPID: tc.newPID, state: runtimeapi.ContainerState_CONTAINER_RUNNING,
 				stateErr: tc.stateErr, recoverCRI: tc.stateErr != nil}
 			var released bool
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				return changeDuringGroupWait(s, group.Release, func() {
 					released = true
 					rt.changed.Store(true)
@@ -253,6 +258,7 @@ func TestGroupRestoreRechecksProcessesAtRelease(t *testing.T) {
 				BasePath:   writeGroupArtifact(t, capturedAs("member-0", "member-0", "member-1")),
 				ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				TargetPodIP: "10.0.0.1", WithoutProxy: true, SkipCompatCheck: true, Group: member,
+				GroupDestination:            testGroupRestoreDestination{},
 				PageBrokerControlSocketPath: serveCheckpointStaging(t, t.TempDir()), PageBrokerRestoreMode: "staged",
 			}
 			result, err := Restore(groupTestContext(t), rt, logr.Discard(), req, &cleanupMounter{events: make(chan string, 4)})

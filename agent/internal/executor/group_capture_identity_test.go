@@ -29,6 +29,7 @@ import (
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/coordinator"
+	"github.com/ai-dynamo/snapshot/coordinator/coordinatortest"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
@@ -104,7 +105,7 @@ func TestGroupCheckpointRechecksTheSource(t *testing.T) {
 			ctx, cancel := context.WithCancel(groupTestContext(t))
 			defer cancel()
 			rt := &changingCaptureRuntime{pid: 1, state: runtimeapi.ContainerState_CONTAINER_RUNNING}
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				return changeDuringGroupWait(s, tc.phase, func() {
 					switch {
 					case tc.stateErr != nil:
@@ -210,7 +211,7 @@ func TestGroupCheckpointRequiresCUDAProcessesThroughPublication(t *testing.T) {
 			ctx := groupTestContext(t)
 			child, reap := startCaptureChild(t)
 
-			member, peer := joinMembersOver(t, time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
+			member, peer := joinMembersOver(t, coordinatortest.Start(t), time.Now().Add(time.Minute), func(s coordinator.Session) coordinator.Session {
 				switch tc.exitPhase {
 				case "admission", group.Admitted, group.NetFreeze:
 					return changeDuringGroupWait(s, tc.exitPhase, reap)

@@ -64,6 +64,9 @@ const (
 	RestoreReasonSnapshotPending = "SnapshotPending"
 	// RestoreReasonContentPending means the Pod is waiting for snapshot content.
 	RestoreReasonContentPending = "ContentPending"
+	// RestoreReasonPostRestoreCleanupPending means a released group member's
+	// post-restore action failed and the agent still needs to end its container.
+	RestoreReasonPostRestoreCleanupPending = "PostRestoreCleanupPending"
 
 	// RestoreReasonSucceeded marks a terminal all-destinations success.
 	RestoreReasonSucceeded = "RestoreSucceeded"
@@ -97,7 +100,8 @@ func ClassifyRestoreOutcome(conditions []corev1.PodCondition) RestoreOutcome {
 			return RestoreOutcomeFailed
 		case RestoreReasonPartiallySucceeded:
 			return RestoreOutcomePartiallySucceeded
-		case RestoreReasonInProgress, RestoreReasonGroupPending, RestoreReasonSnapshotPending, RestoreReasonContentPending:
+		case RestoreReasonInProgress, RestoreReasonGroupPending, RestoreReasonSnapshotPending,
+			RestoreReasonContentPending, RestoreReasonPostRestoreCleanupPending:
 			return RestoreOutcomePending
 		default:
 			return RestoreOutcomeUnknown

@@ -15,12 +15,14 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/group"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
+	"github.com/ai-dynamo/snapshot/coordinator"
 	"github.com/ai-dynamo/snapshot/coordinator/session"
 )
 
@@ -125,6 +127,105 @@ func TestFabricImportControlsGroupRestoreCompletion(t *testing.T) {
 				defer stop()
 				err := members[0].Barrier(check, group.Release)
 				require.ErrorIs(t, err, &session.AbortError{Reason: session.ReasonMemberFailed})
+			}
+		})
+	}
+}
+
+// TestFabricImportControlsGroupWorkerRelease covers the group worker's handoff
+// from the cuInterpose relay to publication on the verified Pod volume.
+func TestFabricImportControlsGroupWorkerRelease(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		failImport bool
+	}{
+		{name: "accepted import"},
+		{name: "rejected import", failImport: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Log("Start the real relay with two scripted participants and two claimed restore Pods")
+			rg := newRestoreGroup(t)
+			ids := [2]string{rg.restore.Status.Members[0].ID, rg.restore.Status.Members[1].ID}
+			members, runRelay, importReached, releaseImport := newFabricRestoreSession(t, rg.restore.UID, ids, tc.failImport)
+			defer releaseImport()
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			h := newRestoreHarness(t, rg)
+			h.setup().join = func(_ context.Context, cfg coordinator.Config) (*group.Member, error) {
+				for _, member := range members {
+					if cfg.Attempt == member.Attempt() && cfg.Member == member.ID() {
+						return member, nil
+					}
+				}
+				return nil, fmt.Errorf("unexpected join for %s in attempt %s", cfg.Member, cfg.Attempt)
+			}
+			h.setup().restore = func(ctx context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+				member := req.Group
+				if member == nil {
+					return executor.RestoreResult{}, fmt.Errorf("restore of %s has no group session", req.PodName)
+				}
+				if err := member.Admit(ctx, group.Admission{PodIP: netip.MustParseAddr(req.TargetPodIP), CaptureID: string(capturedGroup), RunsRelay: true}); err != nil {
+					return executor.RestoreResult{}, err
+				}
+				if err := member.Barrier(ctx, group.Admitted); err != nil {
+					return executor.RestoreResult{}, err
+				}
+				if err := req.RecordMemberStarted(ctx); err != nil {
+					return executor.RestoreResult{}, err
+				}
+				if err := runRelay(ctx, member); err != nil {
+					return executor.RestoreResult{}, err
+				}
+				if err := member.Barrier(ctx, group.Release); err != nil {
+					return executor.RestoreResult{}, err
+				}
+				return executor.RestoreResult{RestoredPID: 45 + member.Rank()}, nil
+			}
+			var applications [2]*bufio.Reader
+			var controls [2]string
+			for rank, pod := range rg.pods {
+				controls[rank] = filepath.Join(testRestoreVolumePath(h.volumes, string(pod.UID)), "engine")
+				require.NoError(t, os.MkdirAll(controls[rank], 0o700))
+				applications[rank] = startWaitingApplication(t, ctx, controls[rank])
+			}
+			h.step()
+			done := make(chan []bool, 1)
+			go func() { done <- h.reconcileTargets(rg.pods) }()
+
+			t.Log("Hold the importer and check that neither Pod has been released")
+			select {
+			case <-importReached:
+			case <-done:
+				t.Fatal("the worker returned before the import")
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			for _, control := range controls {
+				require.NoFileExists(t, filepath.Join(control, podcontract.RestoreCompleteFile))
+			}
+
+			t.Log("Let the import finish and observe the marker and Pod outcome")
+			releaseImport()
+			select {
+			case retries := <-done:
+				require.Equal(t, []bool{false, false}, retries)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			for rank, pod := range rg.pods {
+				state, err := applications[rank].ReadString('\n')
+				require.NoError(t, err)
+				live := h.live(pod)
+				result := findRestoredCondition(live)
+				require.NotNil(t, result)
+				if tc.failImport {
+					assert.Equal(t, "paused\n", state)
+					assert.Equal(t, podcontract.RestoreReasonFailed, result.Reason)
+					assert.NoFileExists(t, filepath.Join(controls[rank], podcontract.RestoreCompleteFile))
+				} else {
+					assert.Equal(t, "resumed\n", state)
+					assert.Equal(t, podcontract.RestoreReasonSucceeded, result.Reason)
+				}
 			}
 		})
 	}

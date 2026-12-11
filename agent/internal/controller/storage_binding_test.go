@@ -31,10 +31,10 @@ func TestResolveBoundRestoreArtifactFindsPublishedContainer(t *testing.T) {
 			{ContainerName: "main", ArtifactHandle: "artifacts/content/containers/main"},
 		},
 	}
-	w := &NodeController{}
+	artifacts := restoreArtifacts{storage: &storeAccess{}}
 	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
-	artifact, err := w.resolveBoundRestoreArtifact(t.Context(), target, content)
+	artifact, err := artifacts.resolveBoundRestoreArtifact(t.Context(), target, content)
 	require.NoError(t, err)
 	require.NotNil(t, artifact.PublishedArtifact)
 	assert.Equal(t, testStoreID, artifact.PublishedArtifact.StoreId)
@@ -59,10 +59,10 @@ func TestResolveBoundRestoreArtifactPendingWhenNotYetPublished(t *testing.T) {
 		{"status for a different container", withOtherContainer},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w := &NodeController{}
+			artifacts := restoreArtifacts{storage: &storeAccess{}}
 			target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
-			_, err := w.resolveBoundRestoreArtifact(t.Context(), target, tc.content)
+			_, err := artifacts.resolveBoundRestoreArtifact(t.Context(), target, tc.content)
 			var pending *restorePendingError
 			require.ErrorAs(t, err, &pending)
 			assert.Equal(t, "ArtifactPending", pending.reason)
@@ -80,7 +80,7 @@ func TestResolveRestoreArtifactRoutesBoundContentToStatusLookup(t *testing.T) {
 	w := makeNodeController(t, &fakeCheckpointer{}, content)
 	target := &restoreTarget{SnapshotName: "snap", ContentUID: "content-uid", SourceContainerName: "main"}
 
-	artifact, err := w.resolveRestoreArtifact(t.Context(), "pod-key", target, content)
+	artifact, err := w.artifacts.resolveRestoreArtifact(t.Context(), "pod-key", target, content)
 	require.NoError(t, err)
 	require.NotNil(t, artifact.PublishedArtifact)
 	assert.Empty(t, artifact.Path, "bound content must not resolve a legacy filesystem path")
@@ -95,7 +95,7 @@ func TestSetSnapshotContentSucceededPersistsPublishedArtifact(t *testing.T) {
 		StoreId:        testStoreID,
 		ArtifactHandle: "artifacts/content/containers/main",
 	}
-	require.NoError(t, w.setSnapshotContentSucceeded(context.Background(), content, nil, "main", published))
+	require.NoError(t, w.captureStatus.setSnapshotContentSucceeded(context.Background(), content, nil, "main", published))
 
 	current := getContent(t, w, content.Name)
 	require.NotNil(t, current.Status.Storage)
@@ -118,7 +118,7 @@ func TestSetSnapshotContentSucceededReplacesExistingArtifactForSameContainer(t *
 		StoreId:        testStoreID,
 		ArtifactHandle: "artifacts/content/containers/main/v2",
 	}
-	require.NoError(t, w.setSnapshotContentSucceeded(context.Background(), content, nil, "main", published))
+	require.NoError(t, w.captureStatus.setSnapshotContentSucceeded(context.Background(), content, nil, "main", published))
 
 	current := getContent(t, w, content.Name)
 	require.Len(t, current.Status.Storage.Artifacts, 1, "must replace the stale entry for the same container, not append a duplicate")
@@ -135,7 +135,7 @@ func TestMarkCheckpointReadySkipsFilesystemSourceReadWhenBound(t *testing.T) {
 		ArtifactHandle: "artifacts/content/containers/main",
 	}
 	// t.TempDir() has no manifest; bound content must not try to read one.
-	err := w.markCheckpointReady(context.Background(), content, t.TempDir(), "main", published)
+	err := w.captureStatus.markCheckpointReady(context.Background(), content, t.TempDir(), "main", published)
 	require.NoError(t, err)
 
 	current := getContent(t, w, content.Name)

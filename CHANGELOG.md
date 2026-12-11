@@ -52,6 +52,13 @@ commit-level history for each release is on its
   See
   [Refreshing the Environment](docs/reference/workload-contract.md#refreshing-the-environment).
 
+- Alpha pod group checkpoint and restore with `podGroups.enabled`. The
+  node agent records the container that started a group checkpoint, restores
+  into the destination pinned by its attempt, and resumes pending cleanup
+  after a restart. Group restore completion markers identify the container
+  instance they release. See
+  [Group Restore Targets](docs/reference/restore-pod-contract.md#group-restore-targets).
+
 - `pageBroker.transferEngine.modelStreamer.restorePreallocate`: with `false`,
   an S3 restore sizes each staging file instead of reserving it with
   `posix_fallocate`, so the reader threads allocate pages as they download.

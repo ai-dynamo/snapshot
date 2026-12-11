@@ -41,3 +41,68 @@ tests:
             resources: ["namespaces"]
             resourceNames: ["kube-system"]
             verbs: ["get"]
+
+  - it: lets the agent maintain source cleanup on member work orders
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent-podsnapshotcontents
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podsnapshotcontents"]
+            verbs: ["get", "list", "watch", "patch"]
+
+  - it: allows the agent to read pod group resources when enabled
+    set:
+      podGroups.enabled: true
+      rbac.create: true
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshots", "podgroupsnapshotcontents"]
+            verbs: ["get"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores"]
+            verbs: ["get", "list", "watch"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshots", "podgrouprestores", "podgroupsnapshotcontents"]
+            verbs: ["get", "list", "watch"]
+
+  - it: omits group read access by default
+    documentSelector:
+      path: metadata.name
+      value: RELEASE-NAME-snapshot-agent
+    asserts:
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgroupsnapshots", "podgroupsnapshotcontents"]
+            verbs: ["get"]
+      - notContains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["podgrouprestores"]
+            verbs: ["get", "list", "watch"]
+
+  - it: omits the agent roles when creating RBAC is disabled
+    set:
+      podGroups.enabled: true
+      rbac.create: false
+    asserts:
+      - hasDocuments:
+          count: 0

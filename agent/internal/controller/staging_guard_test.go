@@ -28,14 +28,9 @@ import (
 // a shared error would never reach the second one.
 func guardController(stagingPath string, total, minimum int64, capacityErr, sizeErr error) *NodeController {
 	return &NodeController{
-		log:    logr.Discard(),
-		config: &snapshottypes.AgentConfig{PageBroker: snapshottypes.PageBrokerSpec{StagingPath: stagingPath}},
-		stagingCapacityFn: func(string) (int64, error) {
-			return total, capacityErr
-		},
-		minimumImageSizeFn: func(string, []int) (int64, error) {
-			return minimum, sizeErr
-		},
+		log:     logr.Discard(),
+		config:  &snapshottypes.AgentConfig{PageBroker: snapshottypes.PageBrokerSpec{StagingPath: stagingPath}},
+		staging: stagingGuard{path: stagingPath, capacity: func(string) (int64, error) { return total, capacityErr }, minimumSize: func(string, []int) (int64, error) { return minimum, sizeErr }},
 	}
 }
 
@@ -54,7 +49,7 @@ func TestCheckStagingCapacity(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := guardController("/pagebroker/staging", tc.total, tc.minimum, nil, nil)
 
-			err := w.checkStagingCapacity(context.Background(), 1)
+			err := w.staging.checkStagingCapacity(context.Background(), 1)
 
 			if !tc.wantRefusal {
 				assert.NoError(t, err)
@@ -83,7 +78,7 @@ func TestCheckStagingCapacitySkipsWhatItCannotMeasure(t *testing.T) {
 			// Numbers that would refuse, so only the unmeasurable path can pass this.
 			w := guardController(tc.stagingPath, 1<<30, 4<<30, tc.capacityErr, tc.sizeErr)
 
-			assert.NoError(t, w.checkStagingCapacity(context.Background(), 1))
+			assert.NoError(t, w.staging.checkStagingCapacity(context.Background(), 1))
 		})
 	}
 }
@@ -95,7 +90,7 @@ func TestCheckStagingCapacityIgnoresWhatOtherCapturesHold(t *testing.T) {
 	// else is resident in staging right now.
 	w := guardController("/pagebroker/staging", 8<<30, 4<<30, nil, nil)
 
-	assert.NoError(t, w.checkStagingCapacity(context.Background(), 1))
+	assert.NoError(t, w.staging.checkStagingCapacity(context.Background(), 1))
 }
 
 // The executor refuses a staged capture that is too large before it prepares
@@ -168,9 +163,9 @@ func TestRefineFullStaging(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			w := guardController(tc.stagingPath, tc.total, tc.minimum, tc.capacityErr, tc.sizeErr)
 			var measured string
-			capacity := w.stagingCapacityFn
-			w.stagingCapacityFn = func(path string) (int64, error) { measured = path; return capacity(path) }
-			got, gotErr := w.refineFullStaging(context.Background(),
+			capacity := w.staging.capacity
+			w.staging.capacity = func(path string) (int64, error) { measured = path; return capacity(path) }
+			got, gotErr := w.staging.refineFullStaging(context.Background(),
 				captureFailure{reason: reasonCheckpointFailed}, tc.err, os.Getpid())
 
 			assert.Equal(t, tc.wantReason, got.reason)
@@ -198,7 +193,7 @@ func TestRefineFullStagingMeasuresASurvivingAncestor(t *testing.T) {
 
 	w := guardController(root, 8<<30, 1<<30, nil, nil)
 	var measured string
-	w.stagingCapacityFn = func(path string) (int64, error) {
+	w.staging.capacity = func(path string) (int64, error) {
 		measured = path
 		if _, err := os.Stat(path); err != nil {
 			return 0, err
@@ -206,7 +201,7 @@ func TestRefineFullStagingMeasuresASurvivingAncestor(t *testing.T) {
 		return 8 << 30, nil
 	}
 
-	got, _ := w.refineFullStaging(context.Background(), captureFailure{reason: reasonCheckpointFailed},
+	got, _ := w.staging.refineFullStaging(context.Background(), captureFailure{reason: reasonCheckpointFailed},
 		&executor.DumpSpaceError{Dir: gone, Err: errors.Join(errors.New("CRIU dump failed"), unix.ENOSPC)}, os.Getpid())
 
 	assert.Equal(t, root, measured, "the nearest surviving ancestor must be measured")
@@ -233,7 +228,7 @@ func TestDumpWorthRepeating(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := guardController(dumpDir, 8<<30, tc.minimum, nil, nil)
-			got, reason := w.dumpWorthRepeating(context.Background(), os.Getpid())(tc.err)
+			got, reason := w.staging.dumpWorthRepeating(context.Background(), os.Getpid())(tc.err)
 			assert.Equal(t, tc.want, got)
 			if !tc.want {
 				assert.NotEmpty(t, reason, "a refusal must say why")
@@ -254,19 +249,19 @@ func TestRefineFullStagingSeparatesTheStoreFromStaging(t *testing.T) {
 	}
 
 	w := guardController(staging, 8<<30, 1<<30, nil, nil)
-	inStaging, _ := w.refineFullStaging(context.Background(),
+	inStaging, _ := w.staging.refineFullStaging(context.Background(),
 		captureFailure{reason: reasonCheckpointFailed}, full(staging), os.Getpid())
 	assert.Equal(t, reasonStagingUnavailable, inStaging.reason)
 	assert.True(t, inStaging.retryable, "staging frees up, so the retry is worth taking")
 
-	inStore, _ := w.refineFullStaging(context.Background(),
+	inStore, _ := w.staging.refineFullStaging(context.Background(),
 		captureFailure{reason: reasonCheckpointFailed}, full(store), os.Getpid())
 	assert.Equal(t, reasonStoreExhausted, inStore.reason)
 	assert.False(t, inStore.retryable, "no retry on this node frees room in the store")
 
 	// An agent with no staging volume dumps straight to the store.
 	noStaging := guardController("", 8<<30, 1<<30, nil, nil)
-	got, _ := noStaging.refineFullStaging(context.Background(),
+	got, _ := noStaging.staging.refineFullStaging(context.Background(),
 		captureFailure{reason: reasonCheckpointFailed}, full(store), os.Getpid())
 	assert.Equal(t, reasonStoreExhausted, got.reason)
 }
@@ -294,9 +289,9 @@ func TestRefineFullStagingDoesNotSizeATerminatedSource(t *testing.T) {
 	staging := t.TempDir()
 	w := guardController(staging, 1<<30, 0, nil, nil)
 	sized := false
-	w.minimumImageSizeFn = func(string, []int) (int64, error) { sized = true; return 0, nil }
+	w.staging.minimumSize = func(string, []int) (int64, error) { sized = true; return 0, nil }
 
-	got, _ := w.refineFullStaging(context.Background(), captureFailure{reason: reasonCheckpointFailed},
+	got, _ := w.staging.refineFullStaging(context.Background(), captureFailure{reason: reasonCheckpointFailed},
 		&executor.DumpSpaceError{Dir: staging, Err: errors.Join(errors.New("CRIU dump failed"), unix.ENOSPC)},
 		// A PID whose tree is gone, as it is once the dump has terminated it.
 		999999)
@@ -320,7 +315,7 @@ func TestDumpWorthRepeatingRefusesAFullStore(t *testing.T) {
 	store := t.TempDir()
 	w := guardController(staging, 8<<30, 1<<30, nil, nil)
 
-	ok, reason := w.dumpWorthRepeating(context.Background(), os.Getpid())(
+	ok, reason := w.staging.dumpWorthRepeating(context.Background(), os.Getpid())(
 		&executor.DumpSpaceError{Dir: store, Err: errors.Join(errors.New("CRIU dump failed"), unix.ENOSPC)})
 	assert.False(t, ok)
 	assert.NotEmpty(t, reason, "a refusal must say why")

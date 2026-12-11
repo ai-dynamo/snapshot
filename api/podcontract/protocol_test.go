@@ -189,6 +189,18 @@ func TestRestoreCompleteRoundTripsAnAttempt(t *testing.T) {
 	}
 }
 
+func TestRestoreCompleteRoundTripsAGroupContainer(t *testing.T) {
+	want := RestoreComplete{PID: 42, Attempt: "restore-uid", ContainerID: "container-id"}
+	data := FormatRestoreComplete(want)
+	if string(data) != "pid=42\nattempt=restore-uid\ncontainerID=container-id\n" {
+		t.Fatalf("FormatRestoreComplete() = %q", data)
+	}
+	got, err := ParseRestoreComplete(data)
+	if err != nil || got != want {
+		t.Fatalf("ParseRestoreComplete() = %+v, %v, want %+v", got, err, want)
+	}
+}
+
 func TestParseRestoreComplete(t *testing.T) {
 	t.Run("ignores unknown keys and blank lines", func(t *testing.T) {
 		got, err := ParseRestoreComplete([]byte("future=x\n\n pid=7 \n"))

@@ -24,6 +24,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -791,7 +792,10 @@ func podGroupBoundContentIndex(obj client.Object) []string {
 // SetupWithManager watches the group, its PodSnapshots and contents, and the
 // restore attempts that may hold its finalizer.
 func (r *PodGroupSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	// One elected worker serializes source ownership checks and status binds.
+	// Leader election cannot fence two leaders overlapping during failover.
 	return ctrl.NewControllerManagedBy(mgr).
+		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
 		For(&snapshotv1alpha1.PodGroupSnapshot{}).
 		Watches(&snapshotv1alpha1.PodSnapshot{}, handler.EnqueueRequestsFromMapFunc(memberToPodGroupSnapshot)).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(r.sourcePodToPodGroupSnapshots),

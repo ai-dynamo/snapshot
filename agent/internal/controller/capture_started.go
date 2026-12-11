@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -95,6 +96,11 @@ func recordStarted(
 			*content = *current
 			return false, errCaptureAlreadyStarted
 		}
+		// A group member cannot start without preserving the work order for
+		// source cleanup, including after an optimistic-lock conflict.
+		if current.Spec.PodGroup != nil && !slices.Contains(current.Finalizers, snapshotv1alpha1.SnapshotSourceCleanupFinalizer) {
+			return false, errContentSettled
+		}
 		if attempt == readyStatusConflictLimit {
 			break
 		}
@@ -176,7 +182,7 @@ func (w *NodeController) failInterruptedCapture(
 	}
 	err = w.failCheckpoint(ctx, logger, content, pod, reasonCheckpointInterrupted, cause)
 	if err == nil && stopped {
-		w.emitRecoveryEvent(ctx, logger, pod, reasonSourcePodTerminated,
+		emitRecoveryEvent(ctx, w.clientset, logger, pod, reasonSourcePodTerminated,
 			"Terminated the recorded source container after the checkpoint was interrupted")
 	}
 	return err
@@ -208,10 +214,10 @@ func (w *NodeController) endDeletedCapture(ctx context.Context, content *snapsho
 	if _, held := w.capturingContainers.LoadOrStore(claim, content.Name); held {
 		return nil
 	}
-	defer w.capturingContainers.Delete(claim)
+	defer w.releaseStandaloneSourceClaim(ctx, claim, content, pod)
 	stopped, err := w.endRecordedSource(ctx, content, pod, containerName)
 	if err == nil && stopped {
-		w.emitRecoveryEvent(ctx, logr.FromContextOrDiscard(ctx), pod, reasonSourcePodTerminated,
+		emitRecoveryEvent(ctx, w.clientset, logr.FromContextOrDiscard(ctx), pod, reasonSourcePodTerminated,
 			"Terminated the recorded source container after the checkpoint was interrupted")
 	}
 	return err
@@ -255,6 +261,9 @@ type captureSource struct {
 
 const sourceCleanupReadTimeout = 5 * time.Second
 
+// errSourceStatusUnknown means kubelet has not identified the container.
+var errSourceStatusUnknown = errors.New("waiting for kubelet to report the recorded source container")
+
 // End stops only the recorded container, and reports whether it did. A
 // replaced Pod or a new container with no record of the old one does not
 // authorize a stop.
@@ -275,12 +284,12 @@ func (s captureSource) End(ctx context.Context) (bool, error) {
 	}
 	target := containerStatus(&live, s.name)
 	if target == nil {
-		return false, errors.New("waiting for kubelet to report the recorded source container")
+		return false, errSourceStatusUnknown
 	}
 	last := target.LastTerminationState.Terminated
 	if s.id != target.ContainerID && (last == nil || s.id != last.ContainerID) {
 		if target.ContainerID == "" {
-			return false, errors.New("waiting for kubelet to report the recorded source container ID")
+			return false, fmt.Errorf("%w ID", errSourceStatusUnknown)
 		}
 		return false, nil
 	}

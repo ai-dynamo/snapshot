@@ -102,11 +102,11 @@ func newGateHarness(t *testing.T, probe *snapshotv1alpha1.CheckpointReadinessPro
 		defer h.mu.Unlock()
 		return h.now
 	}
-	h.w.requeueCaptureFn = func(_ string, after time.Duration) {
+	observeCaptureRequeue(h.w, func(_ string, after time.Duration) {
 		h.mu.Lock()
 		defer h.mu.Unlock()
 		h.requeues = append(h.requeues, after)
-	}
+	})
 	return h
 }
 
