@@ -1090,13 +1090,25 @@ or a filesystem cleanup error can defer removal until a later sweep. Legacy
 path-addressed requests are unchanged, and content without a store binding
 keeps using them.
 
-Before the first file of such a checkpoint, PageBroker writes
-`artifacts/<contentUID>/.origin`. The file names the cluster that created the
-directory. Cleanup in one cluster then keeps the snapshots of another cluster
-that shares the store. PageBroker writes the file only when it is absent. Every
-writer of one snapshot writes the same content, so the content never changes.
-For what the store must support, see
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:d214e8c33e057bf26469e5369c5df92874bee13ed187c14175dd8dbc71c3f9b3 -->
+
+Before it publishes checkpoint files, PageBroker checks for
+`artifacts/<contentUID>/.origin` and writes the record if the check finds none.
+The record names the cluster that created the directory. Cleanup in one cluster
+uses it to preserve snapshots from other clusters that share the store.
+
+On a PVC, the checkpoint fails if PageBroker finds a symlink, directory, or
+other entry that is not a regular file at `.origin`. If another writer creates
+the file after the check, PageBroker can replace it when it renames its
+temporary file. The agent and operator generate the same record for a given
+content UID, so this replacement preserves the record's contents.
+
+For S3 conditional writes and operator marker requirements, see
 [Prerequisites](../get-started/prerequisites.md#cleanup-markers-in-a-snapshot-store).
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Diagnose Slow GPU Restores
 
