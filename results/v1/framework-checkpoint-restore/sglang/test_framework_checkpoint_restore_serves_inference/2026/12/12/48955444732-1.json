@@ -1,0 +1,43 @@
+{
+  "benchmarkVersion": 1,
+  "environment": {
+    "restoreGpuCollectionError": "test did not reach restore GPU discovery",
+    "restoreGpus": [],
+    "sourceGpuCollectionError": "test did not reach source GPU discovery",
+    "sourceGpus": [],
+    "storageCollectionError": "test did not reach storage discovery"
+  },
+  "error": {
+    "message": "pytest produced no benchmark result; step outcome=skipped",
+    "phase": "pytest"
+  },
+  "events": [],
+  "finishedAt": "2026-12-12T09:28:28.193Z",
+  "identity": {
+    "case": "sglang",
+    "runAttempt": 1,
+    "runId": "48955444732",
+    "suite": "framework-checkpoint-restore",
+    "test": "test_framework_checkpoint_restore_serves_inference"
+  },
+  "measurements": [
+    {
+      "displayName": "Full E2E test",
+      "missingReason": "start event not reached",
+      "name": "test.total.duration",
+      "status": "incomplete",
+      "unit": "seconds",
+      "value": null
+    }
+  ],
+  "outcome": "infrastructure_failed",
+  "schemaVersion": 1,
+  "source": {
+    "commit": "26a5ac0784f31634be68bf58f6331462fe563d7d",
+    "event": "schedule",
+    "ref": "refs/heads/main",
+    "runUrl": "https://github.com/ai-dynamo/snapshot/actions/runs/48955444732",
+    "snapshotTag": null
+  },
+  "startedAt": "2026-12-12T09:28:28.193Z"
+}
