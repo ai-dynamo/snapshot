@@ -167,37 +167,34 @@ func TestSkipCompatCheckFromAnnotations(t *testing.T) {
 }
 
 func TestRestoreCompleteRoundTrip(t *testing.T) {
-	data := FormatRestoreComplete(RestoreComplete{PID: 4242})
-	if string(data) != "pid=4242\n" {
-		t.Fatalf("FormatRestoreComplete() = %q", data)
-	}
-	got, err := ParseRestoreComplete(data)
-	if err != nil || got != (RestoreComplete{PID: 4242}) {
-		t.Fatalf("ParseRestoreComplete() = %+v, %v", got, err)
-	}
-}
-
-func TestRestoreCompleteRoundTripsAnAttempt(t *testing.T) {
-	want := RestoreComplete{PID: 4242, Attempt: "5f0c2a9e-7d1b-4c3a-9e8f-2b6d4a1c0e37"}
-	data := FormatRestoreComplete(want)
-	if string(data) != "pid=4242\nattempt=5f0c2a9e-7d1b-4c3a-9e8f-2b6d4a1c0e37\n" {
-		t.Fatalf("FormatRestoreComplete() = %q", data)
-	}
-	got, err := ParseRestoreComplete(data)
-	if err != nil || got != want {
-		t.Fatalf("ParseRestoreComplete() = %+v, %v", got, err)
-	}
-}
-
-func TestRestoreCompleteRoundTripsAGroupContainer(t *testing.T) {
-	want := RestoreComplete{PID: 42, Attempt: "restore-uid", ContainerID: "container-id"}
-	data := FormatRestoreComplete(want)
-	if string(data) != "pid=42\nattempt=restore-uid\ncontainerID=container-id\n" {
-		t.Fatalf("FormatRestoreComplete() = %q", data)
-	}
-	got, err := ParseRestoreComplete(data)
-	if err != nil || got != want {
-		t.Fatalf("ParseRestoreComplete() = %+v, %v, want %+v", got, err, want)
+	for _, tc := range []struct {
+		name   string
+		marker RestoreComplete
+		data   string
+	}{
+		{"legacy PID only", RestoreComplete{PID: 4242}, "pid=4242\n"},
+		{"standalone content", RestoreComplete{PID: 4242, ContentUID: "content-uid"}, "pid=4242\ncontentUID=content-uid\n"},
+		{
+			name:   "group attempt",
+			marker: RestoreComplete{PID: 4242, Attempt: "5f0c2a9e-7d1b-4c3a-9e8f-2b6d4a1c0e37"},
+			data:   "pid=4242\nattempt=5f0c2a9e-7d1b-4c3a-9e8f-2b6d4a1c0e37\n",
+		},
+		{
+			name:   "group container",
+			marker: RestoreComplete{PID: 42, Attempt: "restore-uid", ContainerID: "container-id"},
+			data:   "pid=42\nattempt=restore-uid\ncontainerID=container-id\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			data := FormatRestoreComplete(tc.marker)
+			if string(data) != tc.data {
+				t.Fatalf("FormatRestoreComplete() = %q, want %q", data, tc.data)
+			}
+			got, err := ParseRestoreComplete(data)
+			if err != nil || got != tc.marker {
+				t.Fatalf("ParseRestoreComplete() = %+v, %v, want %+v", got, err, tc.marker)
+			}
+		})
 	}
 }
 
@@ -217,16 +214,18 @@ func TestParseRestoreComplete(t *testing.T) {
 	})
 
 	for name, data := range map[string]string{
-		"empty":             "",
-		"legacy done":       "done\n",
-		"missing pid":       "future=x\n",
-		"attempt only":      "attempt=uid-1\n",
-		"non-numeric":       "pid=abc\n",
-		"zero":              "pid=0\n",
-		"negative":          "pid=-1\n",
-		"duplicate pid":     "pid=1\npid=2\n",
-		"empty attempt":     "pid=1\nattempt=\n",
-		"duplicate attempt": "pid=1\nattempt=uid-1\nattempt=uid-2\n",
+		"empty":                 "",
+		"legacy done":           "done\n",
+		"missing pid":           "future=x\n",
+		"attempt only":          "attempt=uid-1\n",
+		"non-numeric":           "pid=abc\n",
+		"zero":                  "pid=0\n",
+		"negative":              "pid=-1\n",
+		"duplicate pid":         "pid=1\npid=2\n",
+		"empty attempt":         "pid=1\nattempt=\n",
+		"duplicate attempt":     "pid=1\nattempt=uid-1\nattempt=uid-2\n",
+		"empty content UID":     "pid=1\ncontentUID=\n",
+		"duplicate content UID": "pid=1\ncontentUID=uid-1\ncontentUID=uid-2\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got, err := ParseRestoreComplete([]byte(data)); err == nil {

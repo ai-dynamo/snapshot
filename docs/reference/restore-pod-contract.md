@@ -195,6 +195,14 @@ and its proxy exits with code 112. With `restartPolicy: Always` or `OnFailure`,
 as in a Deployment, the container then ends in `CrashLoopBackOff` once the
 restored workload exits. Delete the Pod to restore again.
 
+For a standalone restore, the agent writes the PodSnapshotContent UID as
+`contentUID` in `restore-complete`. During recovery it uses this UID to verify
+which content the destination container restored. If the requested snapshot
+resolves to different content, the agent reports `RestoreFailed` and leaves
+the running workload alone. Create a new Pod to restore the other snapshot.
+The agent accepts older PID-only markers during upgrades, even though they
+cannot establish which content was restored.
+
 ## Cold start
 
 The agent can ask the proxy to give up on the restore and run the container's
