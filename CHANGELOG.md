@@ -304,6 +304,12 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- Standalone restore recovery verifies which snapshot content the destination
+  restored. If the request changed, the agent reports failure for the new
+  request and leaves the existing workload running. No upgrade action is
+  required. See
+  [Restore Pod Contract](docs/reference/restore-pod-contract.md).
+
 - A node agent that restarts during a checkpoint no longer takes it again,
   which could publish a damaged snapshot. It fails the checkpoint with
   `CheckpointInterrupted` and stops only the source container, which the new
