@@ -319,12 +319,40 @@ The operator validates each Pod before it claims it. The claim writes only
 `nvidia.com/restore-group-uid` in a patch conditional on the Pod's
 `resourceVersion`. A claimed Pod serves one restore attempt.
 
+On nodes with the restore proxy, the runtime callback uses the Pod's
+declaration to choose the destination and makes the proxy its PID 1. This
+can happen before the operator claims the Pod. If the callback cannot resolve
+the destination, kubelet retries container creation.
+
+The agent reports `Restored=False` with `GroupPending` while the Pod waits
+for its claim, formation, or pins. It restores a formed member only into
+the pinned Pod and destination container, on the pinned node and primary IP.
+Before it changes the workload, the agent sets `nvidia.com/RestoreStarted`.
+On release it writes the attempt UID and destination container ID in
+`restore-complete` under `attempt` and `containerID`. A proxy waiting for that
+file checks the container ID before following the restored process. If the ID
+differs, the proxy exits with code 112. Old files without a container ID retain
+their existing behavior.
+
 If the agent reports a group-level failure, it writes
 `nvidia.com/GroupRestoreFailed=True` and `nvidia.com/Restored=False` in the same
-Pod status update. The operator uses the group reason if it meets the member
+Pod status update. The group reason can appear with `PostRestoreCleanupPending`
+while the agent stops the destination. Only `Restored` reports the terminal
+outcome. The operator uses the group reason if it meets the member
 reason format and length limits. Otherwise, it uses the `Restored` reason
 and includes the group failure details in the member message.
 See [Pod Group Conditions](api.md#pod-group-conditions).
+
+If the attempt failed or the API server confirms it is gone, the agent ends
+each unreleased destination it can identify on its node that still carries the
+attempt's claim. The same cleanup applies to a claimed Pod outside the formed
+membership. The agent leaves a destination with a matching release marker
+alone during attempt cleanup. If the member's own post-restore action fails,
+the agent records `PostRestoreCleanupPending`, stops only the pinned container,
+then reports `RestoreFailed`. After a restart, the agent resumes the stop if it
+can confirm the original container from the attempt pin or a verified
+completion marker. Otherwise, cleanup stays pending. The workload controller
+retires the replica and creates new Pods to retry.
 
 - Give the destination an inert command. It runs on nodes without the restore
   proxy, as described in [Nodes Without the Restore Proxy](#nodes-without-the-restore-proxy).
@@ -335,6 +363,5 @@ See [Pod Group Conditions](api.md#pod-group-conditions).
   reason `RestoreIncompatible`. Standalone restore of a member is unsupported
   on older agents.
 - Use `podcontract.ClassifyRestoreOutcome` to read progress. `GroupPending`,
-  `SnapshotPending`, and `ContentPending` classify as `Pending`.
-- A group member's `restore-complete` contains the attempt UID under `attempt`.
-  The agent uses it to confirm that this attempt released the destination.
+  `SnapshotPending`, `ContentPending`, and `PostRestoreCleanupPending` classify
+  as `Pending`.

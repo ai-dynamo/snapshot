@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -257,6 +259,32 @@ func TestSetRestoreInProgressKeepsTheRecordWhenTheWriteFails(t *testing.T) {
 	assert.True(t, w.restoreHandled(cached))
 	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
 	assert.True(t, sawEventReason(w.clientset.(*fake.Clientset), restoreStatusUpdateFailedReason))
+}
+
+func TestSetRestoreInProgressIsFencedOnThePodItRead(t *testing.T) {
+	cached := endedRestorePod("main=first", "second")
+	cached.ResourceVersion = "10"
+	w := makeTestController(t, cached)
+	w.keepRestoreRecord(cached, map[string]string{"main": "first"})
+	var sent corev1.Pod
+	w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+		patch := action.(clientgotesting.PatchAction)
+		if patch.GetSubresource() != "status" {
+			return false, nil, nil
+		}
+		if err := json.Unmarshal(patch.GetPatch(), &sent); err != nil {
+			return true, nil, err
+		}
+		return true, nil, apierrors.NewConflict(patch.GetResource().GroupResource(), cached.Name, errors.New("Pod changed"))
+	})
+
+	require.Error(t, w.setRestoreInProgress(context.Background(), cached))
+
+	assert.Equal(t, cached.UID, sent.UID)
+	assert.Equal(t, "10", sent.ResourceVersion)
+	assert.True(t, w.restoreHandled(cached))
+	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreRepeatedReason))
+	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), restoreStatusUpdateFailedReason))
 }
 
 // endedRestorePod returns a Pod whose restore succeeded with recorded as its
