@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -54,6 +55,7 @@ std::atomic<bool> hold_responses = false;
 bool expect_serial_starts = true;
 bool fail_first_session = true;
 bool timeout_first_session = false;
+bool disk_full = false;
 fs::path fake_s3_root;
 int credential_status = 0;
 unsigned credential_calls = 0;
@@ -98,6 +100,7 @@ class ModelStreamerTransferEngineTest : public ::testing::Test {
     expect_serial_starts = true;
     fail_first_session = true;
     timeout_first_session = false;
+    disk_full = false;
     credential_status = credential_calls = 0;
     configured.clear();
     configured_endpoints.clear();
@@ -965,6 +968,34 @@ TEST_F(ModelStreamerTransferEngineTest, RestoresAPreparedRequestWithTheConnectio
   std::ifstream restored(root_.path() / "restored" / "data");
   EXPECT_EQ(std::string(std::istreambuf_iterator<char>(restored), std::istreambuf_iterator<char>()), "requested");
   EXPECT_EQ(starts, 1);
+}
+
+extern "C" int __real_posix_fallocate(int descriptor, off_t offset, off_t length);
+extern "C" int __wrap_posix_fallocate(int descriptor, off_t offset, off_t length)
+{
+  if (disk_full)
+    return ENOSPC;
+  return __real_posix_fallocate(descriptor, offset, length);
+}
+
+TEST_F(ModelStreamerTransferEngineTest, NodeCacheFillReportsDiskFullBeforeStartingNativeWrites)
+{
+  disk_full = true;
+  model_streamer::settings::Options settings;
+  settings.restore_preallocate = false;
+  ModelStreamerTransferEngine engine(options_, settings);
+  const auto target = RequestTarget("request-store");
+  const auto artifact = engine.ResolveArtifactTarget(target);
+  auto prepared = engine.PrepareRestore(target.storage(), {}, &artifact, false, TransferMode::FullCopy);
+
+  try {
+    engine.StageRestore(std::move(prepared), root_.path() / "cache");
+    FAIL() << "node cache fill accepted a destination without backing storage";
+  }
+  catch (const TransferError& error) {
+    EXPECT_EQ(error.code, Failure::NODE_CACHE_SIZE_LIMIT);
+  }
+  EXPECT_EQ(starts, 0);
 }
 
 TEST_F(ModelStreamerTransferEngineTest, RefusesARestoreThatTheEngineDidNotPrepare)

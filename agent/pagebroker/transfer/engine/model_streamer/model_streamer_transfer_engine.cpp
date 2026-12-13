@@ -7,6 +7,7 @@
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include "transfer/filesystem/filesystem_storage.hpp"
@@ -14,7 +15,7 @@
 namespace snapshot::pagebroker {
 namespace {
 [[noreturn]] void
-RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
+RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation, bool node_cache_fill = false)
 {
   try {
     std::rethrow_exception(exception);
@@ -41,7 +42,11 @@ RethrowS3TransferError(std::exception_ptr exception, Cancellation cancellation)
   catch (const std::invalid_argument&) {
     throw TransferError(Failure::INVALID_REQUEST, "invalid checkpoint request or source");
   }
-  catch (const std::exception&) {
+  catch (const std::exception& error) {
+    // A fill reserves each file first, so a full disk fails here and not during the download.
+    const auto* io_error = dynamic_cast<const std::system_error*>(&error);
+    if (node_cache_fill && io_error && io_error->code() == std::errc::no_space_on_device)
+      throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "node cache copy does not fit on the disk");
     throw TransferError(Failure::STORAGE_ERROR, "checkpoint storage operation failed");
   }
 }
@@ -159,17 +164,19 @@ ModelStreamerTransferEngine::type() const
 RestoreAccess
 ModelStreamerTransferEngine::StageRestore(PreparedRestore preparation, const Path& destination, Cancellation cancellation) const
 {
+  const bool node_cache_fill = preparation.mode == TransferMode::FullCopy;
   try {
     cancellation.ThrowIfCancelled();
     if (!preparation.s3_connection)
       throw std::invalid_argument("S3 restore requires a prepared S3 store");
     const RunningRestore restore(*this, *preparation.s3_connection);
-    restore->Stage(preparation.inventory, destination, cancellation);
+    restore->Stage(preparation.inventory, destination, cancellation,
+        node_cache_fill ? FileReservation::Always : FileReservation::FromSetting);
     cancellation.ThrowIfCancelled();
     return {destination, destination, filesystem_storage::OpenDirectory(destination)};
   }
   catch (...) {
-    RethrowS3TransferError(std::current_exception(), cancellation);
+    RethrowS3TransferError(std::current_exception(), cancellation, node_cache_fill);
   }
 }
 

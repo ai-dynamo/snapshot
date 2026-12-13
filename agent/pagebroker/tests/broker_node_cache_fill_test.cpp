@@ -16,6 +16,61 @@ Contents(const Path& path)
   std::ifstream input(path, std::ios::binary);
   return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
+PublishedArtifact S3Publication()
+{
+  PublishedArtifact artifact;
+  artifact.set_store_id("s3-store");
+  artifact.set_artifact_handle("artifacts/source-uid/containers/main");
+  artifact.mutable_storage()->mutable_s3()->set_bucket("test-bucket");
+  return artifact;
+}
+
+class NodeCacheS3Engine : public TransferEngine {
+ public:
+  explicit NodeCacheS3Engine(bool fail_download = false) : fail_download_(fail_download) {}
+
+  IoEngine type() const override { return IoEngine::MODEL_STREAMER; }
+
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const override
+  {
+    EXPECT_EQ(artifact.artifact_handle(), "artifacts/source-uid/containers/main");
+    EXPECT_EQ(storage.s3().bucket(), "test-bucket");
+    validated_ = true;
+  }
+
+  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation,
+      const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const override
+  {
+    EXPECT_TRUE(validated_);
+    EXPECT_EQ(source.s3().bucket(), "test-bucket");
+    EXPECT_NE(artifact, nullptr);
+    EXPECT_FALSE(metadata_only);
+    EXPECT_EQ(mode, TransferMode::FullCopy);
+    cancellation.ThrowIfCancelled();
+    PreparedRestore prepared;
+    prepared.mode = mode;
+    prepared.inventory.directories.push_back({"gpu"});
+    prepared.inventory.files.push_back({"s3://test-bucket/manifest.yaml", "manifest.yaml", 8});
+    prepared.inventory.files.push_back({"s3://test-bucket/gpu/memory", "gpu/memory", 9});
+    return prepared;
+  }
+
+  RestoreAccess StageRestore(PreparedRestore prepared, const Path& destination, Cancellation cancellation) const override
+  {
+    EXPECT_EQ(prepared.mode, TransferMode::FullCopy);
+    cancellation.ThrowIfCancelled();
+    fs::create_directories(destination / "gpu");
+    std::ofstream(destination / "manifest.yaml") << "manifest";
+    if (fail_download_)
+      throw TransferError(Failure::STORAGE_UNAVAILABLE, "S3 download failed");
+    std::ofstream(destination / "gpu/memory") << "gpu bytes";
+    return {destination, destination, FileDescriptor(-1)};
+  }
+
+ private:
+  const bool fail_download_;
+  mutable bool validated_ = false;
+};
 }  // namespace
 
 class BrokerNodeCacheFillTest : public BrokerTransferTest {
@@ -216,10 +271,49 @@ TEST_F(BrokerNodeCacheFillTest, RefusesASymbolicLinkForTheFillDirectory)
   EXPECT_FALSE(fs::exists(published_));
 }
 
-TEST_F(BrokerNodeCacheFillTest, RefusesNonFilesystemSources)
+TEST_F(BrokerNodeCacheFillTest, CommitPublishesTheS3Download)
+{
+  UseEngine(broker_, std::make_unique<NodeCacheS3Engine>());
+  auto request = Fill({{"main", S3Publication()}});
+
+  const auto filled = broker_.HandleRequest(request);
+  ASSERT_TRUE(filled.has_fill_node_cache_complete()) << filled.DebugString();
+  EXPECT_EQ(filled.fill_node_cache_complete().size_bytes(), 17u);
+  EXPECT_FALSE(fs::exists(published_));
+
+  request.mutable_commit();
+  ASSERT_TRUE(broker_.HandleRequest(request).has_commit_complete());
+  EXPECT_EQ(Contents(published_ / "containers/main/manifest.yaml"), "manifest");
+  EXPECT_EQ(Contents(published_ / "containers/main/gpu/memory"), "gpu bytes");
+  EXPECT_TRUE(fs::is_empty(fills_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, FailedS3DownloadRemovesThePartialCopy)
+{
+  UseEngine(broker_, std::make_unique<NodeCacheS3Engine>(true));
+  const auto request = Fill({{"main", S3Publication()}});
+
+  const auto filled = broker_.HandleRequest(request);
+  EXPECT_EQ(filled.failure().code(), Failure::STORAGE_UNAVAILABLE) << filled.DebugString();
+  EXPECT_FALSE(fs::exists(published_));
+  EXPECT_TRUE(fs::is_empty(fills_));
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesMixedStoreKinds)
+{
+  const auto filesystem = Publish("sidecar");
+  const auto s3 = S3Publication();
+  for (const auto& request : {Fill({{"main", s3}, {"sidecar", filesystem}}),
+                             Fill({{"sidecar", filesystem}, {"main", s3}})}) {
+    EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+    EXPECT_TRUE(fs::is_empty(cache_));
+  }
+}
+
+TEST_F(BrokerNodeCacheFillTest, RefusesASourceWithNoStore)
 {
   PublishedArtifact artifact;
-  artifact.mutable_storage()->mutable_s3();
+  artifact.set_store_id("test-store");
   const auto request = Fill({{"main", artifact}});
 
   EXPECT_EQ(broker_.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
