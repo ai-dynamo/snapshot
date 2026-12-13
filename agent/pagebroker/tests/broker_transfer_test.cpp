@@ -19,6 +19,8 @@
 #include <variant>
 #include <vector>
 
+#include "transfer/filesystem/filesystem_storage.hpp"
+
 namespace snapshot::pagebroker {
 using test::Boundary;
 using test::BoundaryName;
@@ -459,6 +461,21 @@ TEST_F(BrokerTransferTest, InvalidPreparationReleasesAdmissionAndAllowsCorrected
   EXPECT_EQ(resources->reserved, 0u);
 }
 
+TEST_F(BrokerTransferTest, InsufficientStagingDoesNotReserveTransaction)
+{
+  Broker broker(staging_, storage_);
+  const auto restore = Restore();
+
+  SetReservedStaging(broker, fs::space(staging_).capacity);
+  const auto response = broker.HandleRequest(restore);
+  ASSERT_TRUE(response.has_failure()) << response.DebugString();
+  EXPECT_EQ(response.failure().code(), Failure::INSUFFICIENT_STORAGE);
+
+  SetReservedStaging(broker, 0);
+  const auto retry = broker.HandleRequest(restore);
+  EXPECT_TRUE(retry.has_staged_restore_directory()) << retry.DebugString();
+}
+
 TEST_F(BrokerTransferTest, SpaceRejectionAbortsHeldTransactionAndReleasesAdmission)
 {
   std::ofstream(source_ / "image") << "data";
@@ -700,5 +717,275 @@ TEST_F(BrokerTransferTest, RestoreMkdirRejectsExpiryAndCancellationWithoutLeakin
     EXPECT_EQ(resources->reserved, 0u);
     EXPECT_EQ(fs::file_size(source_ / "image"), 5u);
   }
+}
+
+namespace {
+constexpr char kSecret[] = "fake-credentials-that-must-stay-private";
+constexpr char kBundle[] = "fake CA bundle";
+
+// Stands in for the S3 engine and records the storage that the broker passes on.
+// Its descriptor keeps the storage of the target, so a reply must strip it.
+class RecordingS3Engine : public TransferEngine {
+ public:
+  IoEngine type() const override { return IoEngine::MODEL_STREAMER; }
+  PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const override
+  {
+    PublishedArtifact artifact;
+    artifact.set_store_id(target.store_id());
+    artifact.set_artifact_handle("artifacts/" + target.artifact().artifact_uid() + "/containers/" +
+                                 target.artifact().container_name());
+    *artifact.mutable_storage() = target.storage();
+    return artifact;
+  }
+  void ValidateArtifact(const PublishedArtifact&, const StorageBackend& storage) const override
+  {
+    if (storage.kind_case() != StorageBackend::KIND_NOT_SET)
+      validated_storage = storage;
+  }
+  PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation, const PublishedArtifact*, bool,
+      TransferMode) const override
+  {
+    restore_source = source;
+    return {};
+  }
+  RestoreAccess StageRestore(PreparedRestore, const Path& destination, Cancellation) const override
+  {
+    return {destination, destination, filesystem_storage::OpenDirectory(destination)};
+  }
+  Path PrepareCheckpoint(const StorageBackend& destination, const Path& staging_directory, const std::string&,
+      TransferMode, const PublishedArtifact*, Cancellation) const override
+  {
+    prepared_destination = destination;
+    return staging_directory;
+  }
+  CheckpointInventory InspectCheckpoint(const Path&, const StorageBackend& destination, const PublishedArtifact*,
+      Cancellation) const override
+  {
+    inspected_destination = destination;
+    return {};
+  }
+  void PublishCheckpoint(const Path&, const StorageBackend& destination, CheckpointInventory,
+      CheckpointPublication* publication, Cancellation, TransferMode) const override
+  {
+    published_destination = destination;
+    published_origin = publication->origin;
+    publication->published = true;
+  }
+
+  mutable StorageBackend validated_storage;
+  mutable StorageBackend restore_source;
+  mutable StorageBackend prepared_destination;
+  mutable StorageBackend inspected_destination;
+  mutable StorageBackend published_destination;
+  mutable std::string published_origin;
+};
+
+S3Storage
+SecretStorage()
+{
+  S3Storage storage;
+  storage.set_endpoint("https://s3.example.invalid");
+  storage.set_region("us-east-1");
+  storage.set_bucket("test-bucket");
+  storage.set_credentials(kSecret);
+  storage.set_ca_bundle(kBundle);
+  return storage;
+}
+}  // namespace
+
+TEST_F(BrokerTransferTest, S3CheckpointKeepsItsStorageOutOfTheCommitDescriptor)
+{
+  Broker broker(staging_, storage_);
+  auto engine = std::make_unique<RecordingS3Engine>();
+  const auto* recorded = engine.get();
+  UseEngine(broker, std::move(engine));
+  auto request = RequestFor("save");
+  auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+  target->set_store_id("store-1");
+  target->mutable_artifact()->set_artifact_uid("content-1");
+  target->mutable_artifact()->set_container_name("main");
+  *target->mutable_storage()->mutable_s3() = SecretStorage();
+  target->set_origin("origin record");
+
+  const auto prepared = broker.HandleRequest(request);
+  ASSERT_TRUE(prepared.has_staged_checkpoint_directory()) << prepared.DebugString();
+  request.mutable_commit();
+  const auto committed = broker.HandleRequest(request);
+  ASSERT_TRUE(committed.has_commit_complete()) << committed.DebugString();
+
+  const auto& artifact = committed.commit_complete().published_artifact();
+  EXPECT_EQ(artifact.artifact_handle(), "artifacts/content-1/containers/main");
+  EXPECT_FALSE(artifact.has_storage());
+  EXPECT_EQ(committed.SerializeAsString().find(kSecret), std::string::npos);
+  EXPECT_EQ(committed.SerializeAsString().find(kBundle), std::string::npos);
+  // The engine receives the storage on both calls, because Commit carries none.
+  EXPECT_EQ(recorded->prepared_destination.s3().credentials(), kSecret);
+  EXPECT_EQ(recorded->inspected_destination.s3().credentials(), kSecret);
+  EXPECT_EQ(recorded->published_destination.s3().credentials(), kSecret);
+  // The origin record reaches the engine with the publication.
+  EXPECT_EQ(recorded->published_origin, "origin record");
+  // A repeated Commit answers the same descriptor.
+  const auto repeated = broker.HandleRequest(request);
+  ASSERT_TRUE(repeated.has_commit_complete()) << repeated.DebugString();
+  EXPECT_FALSE(repeated.commit_complete().published_artifact().has_storage());
+}
+
+TEST_F(BrokerTransferTest, S3MetadataPassesItsStorageToTheEngineAndDoesNotEchoIt)
+{
+  Broker broker(staging_, storage_);
+  auto engine = std::make_unique<RecordingS3Engine>();
+  const auto* recorded = engine.get();
+  UseEngine(broker, std::move(engine));
+  auto request = RequestFor("metadata");
+  auto* artifact = request.mutable_get_artifact_metadata()->mutable_artifact();
+  artifact->set_store_id("store-1");
+  artifact->set_artifact_handle("artifacts/content-1/containers/main");
+  *artifact->mutable_storage()->mutable_s3() = SecretStorage();
+
+  const auto response = broker.HandleRequest(request);
+
+  ASSERT_TRUE(response.has_get_artifact_metadata_complete()) << response.DebugString();
+  const auto& echoed = response.get_artifact_metadata_complete().artifact();
+  EXPECT_EQ(echoed.artifact_handle(), "artifacts/content-1/containers/main");
+  EXPECT_FALSE(echoed.has_storage());
+  EXPECT_EQ(response.SerializeAsString().find(kSecret), std::string::npos);
+  EXPECT_EQ(recorded->restore_source.s3().credentials(), kSecret);
+}
+
+TEST_F(BrokerTransferTest, S3MetadataByTargetValidatesInTheStoreThatTheRequestNames)
+{
+  Broker broker(staging_, storage_);
+  auto engine = std::make_unique<RecordingS3Engine>();
+  const auto* recorded = engine.get();
+  UseEngine(broker, std::move(engine));
+  auto request = RequestFor("metadata");
+  auto* target = request.mutable_get_artifact_metadata()->mutable_target();
+  target->set_store_id("store-1");
+  target->mutable_artifact()->set_artifact_uid("content-1");
+  target->mutable_artifact()->set_container_name("main");
+  *target->mutable_storage()->mutable_s3() = SecretStorage();
+
+  const auto response = broker.HandleRequest(request);
+
+  ASSERT_TRUE(response.has_get_artifact_metadata_complete()) << response.DebugString();
+  EXPECT_EQ(recorded->validated_storage.s3().credentials(), kSecret);
+  EXPECT_FALSE(response.get_artifact_metadata_complete().artifact().has_storage());
+  EXPECT_EQ(response.SerializeAsString().find(kSecret), std::string::npos);
+}
+
+TEST_F(BrokerTransferTest, S3RequestsWithoutAStartupStoreShareOneAdmissionLimit)
+{
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, {}, {}, 1);
+  UseEngine(broker, std::make_unique<RecordingS3Engine>());
+  auto prepare = [&](const std::string& transaction, const std::string& uid) {
+    auto request = RequestFor(transaction);
+    auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+    target->set_store_id("store-1");
+    target->mutable_artifact()->set_artifact_uid(uid);
+    target->mutable_artifact()->set_container_name("main");
+    *target->mutable_storage()->mutable_s3() = SecretStorage();
+    return broker.HandleRequest(request);
+  };
+
+  ASSERT_TRUE(prepare("first", "content-1").has_staged_checkpoint_directory());
+  EXPECT_EQ(prepare("second", "content-2").failure().code(), Failure::INSUFFICIENT_STORAGE);
+}
+
+TEST_F(BrokerTransferTest, S3RequestsWithoutAStartupStoreUseTheConfiguredLimits)
+{
+  // A configuration with no store ID holds only limits. One staged byte admits one checkpoint.
+  S3Config limits;
+  limits.staging_bytes = 1;
+  Broker broker(staging_, storage_, nullptr, limits, kDefaultTransactionLifetime, {}, {}, {}, 8);
+  UseEngine(broker, std::make_unique<RecordingS3Engine>());
+  auto prepare = [&](const std::string& transaction, const std::string& uid) {
+    auto request = RequestFor(transaction);
+    auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+    target->set_store_id("store-1");
+    target->mutable_artifact()->set_artifact_uid(uid);
+    target->mutable_artifact()->set_container_name("main");
+    *target->mutable_storage()->mutable_s3() = SecretStorage();
+    return broker.HandleRequest(request);
+  };
+
+  ASSERT_TRUE(prepare("first", "content-1").has_staged_checkpoint_directory());
+  EXPECT_EQ(prepare("second", "content-2").failure().code(), Failure::INSUFFICIENT_STORAGE);
+}
+
+TEST_F(BrokerTransferTest, S3RequestsWithoutAStartupStoreAreRefusedWhenTheLimitIsZero)
+{
+  Broker broker(staging_, storage_, nullptr, std::nullopt, kDefaultTransactionLifetime, {}, {}, {}, 0);
+  UseEngine(broker, std::make_unique<RecordingS3Engine>());
+  auto request = RequestFor("refused");
+  auto* target = request.mutable_prepare_staged_checkpoint()->mutable_target();
+  target->set_store_id("store-1");
+  target->mutable_artifact()->set_artifact_uid("content-1");
+  target->mutable_artifact()->set_container_name("main");
+  *target->mutable_storage()->mutable_s3() = SecretStorage();
+
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INSUFFICIENT_STORAGE);
+  EXPECT_EQ(Find(broker, "refused"), nullptr);
+}
+
+TEST_F(BrokerTransferTest, ModelStreamerNeedsAStartupStoreWhenARequestNamesNoStorage)
+{
+  Broker broker(staging_, storage_);
+  auto request = RequestFor("legacy");
+  test::Configure(request.mutable_staged_restore()->mutable_source(), request.mutable_staged_restore()->mutable_io_engine(),
+      source_);
+  request.mutable_staged_restore()->mutable_io_engine()->mutable_model_streamer();
+  EXPECT_EQ(broker.HandleRequest(request).failure().code(), Failure::INVALID_REQUEST);
+}
+
+TEST_F(BrokerTransferTest, ARequestThatNamesStorageWithoutAnArtifactMustNameAFilesystem)
+{
+  Broker broker(staging_, storage_);
+  const auto resources = Limit(broker);
+  const auto refused = [&](const char* id, auto select, const char* message) {
+    SCOPED_TRACE(id);
+    auto request = RequestFor(id);
+    select(request);
+    const auto response = broker.HandleRequest(request);
+    ASSERT_TRUE(response.has_failure()) << response.DebugString();
+    EXPECT_EQ(response.failure().code(), Failure::INVALID_REQUEST);
+    EXPECT_EQ(response.failure().message(), message);
+    EXPECT_EQ(response.SerializeAsString().find(kSecret), std::string::npos);
+    EXPECT_EQ(Find(broker, id), nullptr);
+    EXPECT_EQ(resources->active, 0u);
+    EXPECT_EQ(resources->reserved, 0u);
+  };
+  const auto object_store = [&](StorageBackend* storage, IOEngine* engine) {
+    Configure(storage, engine, source_);
+    *storage->mutable_s3() = SecretStorage();
+  };
+
+  refused(
+      "staged-restore",
+      [&](Request& request) {
+        auto* input = request.mutable_staged_restore();
+        object_store(input->mutable_source(), input->mutable_io_engine());
+      },
+      "restore source must be filesystem storage");
+  refused(
+      "direct-restore",
+      [&](Request& request) {
+        auto* input = request.mutable_direct_restore();
+        object_store(input->mutable_source(), input->mutable_io_engine());
+      },
+      "restore source must be filesystem storage");
+  refused(
+      "staged-checkpoint",
+      [&](Request& request) {
+        auto* input = request.mutable_prepare_staged_checkpoint();
+        object_store(input->mutable_destination(), input->mutable_io_engine());
+      },
+      "checkpoint destination must be filesystem storage");
+  refused(
+      "direct-checkpoint",
+      [&](Request& request) {
+        auto* input = request.mutable_prepare_direct_checkpoint();
+        object_store(input->mutable_destination(), input->mutable_io_engine());
+      },
+      "checkpoint destination must be filesystem storage");
 }
 }  // namespace snapshot::pagebroker
