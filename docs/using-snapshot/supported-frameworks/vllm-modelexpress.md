@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+-->
+
 # Prepare a vLLM Workload with ModelExpress
 
 This guide makes a vLLM workload snapshot-ready without its model weights in
