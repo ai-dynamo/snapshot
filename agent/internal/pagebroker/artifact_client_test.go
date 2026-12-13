@@ -317,6 +317,36 @@ func TestMetadataRejectsOtherOrEmptyResults(t *testing.T) {
 	}
 }
 
+func TestMetadataAcceptsAnS3PublicationWithoutItsStorage(t *testing.T) {
+	artifact := testPublication()
+	artifact.Storage = &StorageBackend{Kind: &StorageBackend_S3{S3: &S3Storage{
+		Endpoint: "https://s3.example.com", Region: "r", Bucket: "b", Credentials: []byte("secret"),
+	}}}
+	returned := &PublishedArtifact{StoreId: artifact.StoreId, ArtifactHandle: artifact.ArtifactHandle}
+	other := &PublishedArtifact{StoreId: artifact.StoreId, ArtifactHandle: "artifacts/content-2/containers/main/index.json"}
+	for _, tc := range []struct {
+		name   string
+		result *PublishedArtifact
+		ok     bool
+	}{
+		{"the publication without its storage", returned, true},
+		{"another publication", other, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+				return sendResponse(connection, replyFor(request, &Response_GetArtifactMetadataComplete{
+					GetArtifactMetadataComplete: &GetArtifactMetadataComplete{ManifestDirectory: "/staging/metadata/tx", Artifact: tc.result},
+				}))
+			})
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if _, err := client.GetArtifactMetadata(ctx, "tx", artifact); (err == nil) != tc.ok {
+				t.Fatalf("accepted = %v, want %v: %v", err == nil, tc.ok, err)
+			}
+		})
+	}
+}
+
 func TestLookupReportsMissingPublicationAsTypedFailure(t *testing.T) {
 	code := Failure_ARTIFACT_NOT_FOUND
 	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
@@ -387,6 +417,173 @@ func TestCheckpointCommitRejectsInvalidWireWithoutRetry(t *testing.T) {
 			defer cancel()
 			if _, err := client.CommitCheckpoint(ctx, "tx", testPublication().GetStoreId()); err == nil || errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("expected immediate protocol error: %v", err)
+			}
+		})
+	}
+}
+
+func filesystemPublication() *PublishedArtifact {
+	directory := "/checkpoints/.claims/team-a"
+	artifact := testPublication()
+	artifact.ArtifactHandle = "artifacts/content-1/containers/main"
+	artifact.Storage = &StorageBackend{Kind: &StorageBackend_Filesystem{Filesystem: &FilesystemStorage{Directory: &directory}}}
+	return artifact
+}
+
+func TestDirectArtifactRestoreSendsThePublication(t *testing.T) {
+	artifact := filesystemPublication()
+	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+		want := &Request{RequestId: request.RequestId, TransactionId: proto.String("tx"), Command: &Request_DirectRestore{
+			DirectRestore: &DirectRestoreRequest{Selector: &DirectRestoreRequest_Artifact{Artifact: artifact}},
+		}}
+		if !proto.Equal(request, want) {
+			return fmt.Errorf("unexpected selector: %v", request)
+		}
+		return sendResponse(connection, replyFor(request, &Response_DirectRestoreReady{DirectRestoreReady: &DirectRestoreReady{}}))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := client.DirectArtifactRestore(ctx, "tx", artifact); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDirectArtifactRestoreNeedsAFilesystemStore(t *testing.T) {
+	client := Client{ControlSocketPath: filepath.Join(t.TempDir(), "absent.sock")}
+
+	err := client.DirectArtifactRestore(context.Background(), "tx", testPublication())
+
+	if err == nil || isTransportError(err) || !strings.Contains(err.Error(), "filesystem store") {
+		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestLegacyDirectRestoreKeepsItsSourceSelector(t *testing.T) {
+	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+		want := &Request{RequestId: request.RequestId, TransactionId: proto.String("tx"), Command: &Request_DirectRestore{
+			DirectRestore: &DirectRestoreRequest{
+				Selector: &DirectRestoreRequest_Source{Source: filesystem("/checkpoints/source")}, IoEngine: posixCopy(),
+			},
+		}}
+		if !proto.Equal(request, want) {
+			return fmt.Errorf("unexpected selector: %v", request)
+		}
+		return sendResponse(connection, replyFor(request, &Response_DirectRestoreReady{DirectRestoreReady: &DirectRestoreReady{}}))
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	if err := client.DirectRestore(ctx, "tx", "/checkpoints/source"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The credentials and the CA bundle of an S3 store travel in the request, so a request that
+// carries a CA bundle of 100 KiB passes the frame check and reaches PageBroker whole.
+func TestArtifactCheckpointRequestCarriesALargeCABundle(t *testing.T) {
+	listener, err := net.Listen("unix", filepath.Join(t.TempDir(), "pagebroker.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	bundle := []byte(strings.Repeat("A", 100<<10))
+	received := make(chan int, 1)
+	server := make(chan error, 1)
+	go func() {
+		connection, err := listener.Accept()
+		if err != nil {
+			server <- err
+			return
+		}
+		defer connection.Close()
+		request, err := readRequest(connection)
+		if err != nil {
+			server <- err
+			return
+		}
+		received <- len(request.GetPrepareStagedCheckpoint().GetTarget().GetStorage().GetS3().GetCaBundle())
+		server <- writeReply(connection, request, &Response_Failure{Failure: &Failure{
+			Code: Failure_INVALID_REQUEST.Enum(), Message: proto.String("stop after the request"),
+		}})
+	}()
+	target := &ArtifactTarget{
+		StoreId:  "store-v1-" + strings.Repeat("0", 64),
+		Artifact: &ArtifactIdentity{ArtifactUid: "content-uid", ContainerName: "main"},
+		Storage: &StorageBackend{Kind: &StorageBackend_S3{S3: &S3Storage{
+			Endpoint: "https://s3.example.com", Region: "r", Bucket: "b", CaBundle: bundle,
+		}}},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = Client{ControlSocketPath: listener.Addr().String()}.PrepareArtifactCheckpoint(
+		ctx, "transaction", target, nil)
+
+	if errors.Is(err, errMessageTooLarge) {
+		t.Fatalf("a 100 KiB CA bundle was refused by the frame check: %v", err)
+	}
+	var got int
+	serverDone := false
+	select {
+	case got = <-received:
+	case err := <-server:
+		// The server reports the length before it replies, so a nil result still leaves it to read.
+		if err != nil {
+			t.Fatalf("the fake PageBroker stopped before it read the request: %v", err)
+		}
+		serverDone = true
+		got = <-received
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake PageBroker received no request")
+	}
+	if got != len(bundle) {
+		t.Fatalf("PageBroker received %d bytes of the CA bundle, want %d", got, len(bundle))
+	}
+	if serverDone {
+		return
+	}
+	select {
+	case err := <-server:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the fake PageBroker did not finish its reply")
+	}
+}
+
+func TestGPUArtifactCheckpointIsDirectOnlyInAFilesystemStore(t *testing.T) {
+	identity := &ArtifactIdentity{ArtifactUid: "content-1", ContainerName: "main"}
+	for _, tc := range []struct {
+		name    string
+		storage *StorageBackend
+		direct  bool
+	}{
+		{"filesystem store", filesystem("/claims/store"), true},
+		{"object store", &StorageBackend{Kind: &StorageBackend_S3{S3: &S3Storage{Bucket: "bucket"}}}, false},
+		{"configured store", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := &ArtifactTarget{StoreId: "store", Artifact: identity, Storage: tc.storage}
+			command, imageDirectoryOf := gpuArtifactCheckpoint(target, nil)
+			direct := &Response{Result: &Response_DirectCheckpointDirectory{
+				DirectCheckpointDirectory: &DirectCheckpointDirectory{ImageDirectory: proto.String("/claims/store/tx")}}}
+			staged := &Response{Result: &Response_StagedCheckpointDirectory{
+				StagedCheckpointDirectory: &StagedCheckpointDirectory{ImageDirectory: proto.String("/staging/checkpoint/tx")}}}
+			var want isRequest_Command = &Request_PrepareStagedCheckpoint{PrepareStagedCheckpoint: &PrepareStagedCheckpointRequest{
+				Selector: &PrepareStagedCheckpointRequest_Target{Target: target}}}
+			response, directory := staged, "/staging/checkpoint/tx"
+			if tc.direct {
+				want = &Request_PrepareDirectCheckpoint{PrepareDirectCheckpoint: &PrepareDirectCheckpointRequest{
+					Selector: &PrepareDirectCheckpointRequest_Target{Target: target}}}
+				response, directory = direct, "/claims/store/tx"
+			}
+			if !proto.Equal(&Request{Command: command}, &Request{Command: want}) {
+				t.Fatalf("request = %v, want %v", command, want)
+			}
+			if got := imageDirectoryOf(response); got != directory {
+				t.Fatalf("image directory = %q, want %q", got, directory)
 			}
 		})
 	}

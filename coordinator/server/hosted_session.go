@@ -38,6 +38,8 @@ type hostedSession struct {
 	outcome error
 	// ending starts at most one background retry of the ended record.
 	ending bool
+	// committed stays set once a direct read sees all admitted arrivals.
+	committed bool
 }
 
 func newHostedSession(host *Server, spec Spec, epoch uint64) *hostedSession {
@@ -375,4 +377,75 @@ func (a *hostedSession) stopLocked() {
 	clear(a.grace)
 	clear(a.conns)
 	clear(a.admitted)
+}
+
+// failUncommitted fences the decision against intervening writes to the control
+// stream. A member's arrival that records the commit first keeps it open.
+func (a *hostedSession) failUncommitted(ctx context.Context, reason string) error {
+	s := a.host
+	bucket := a.control.Bucket()
+	for {
+		s.mu.Lock()
+		finished := a.hasOutcomeLocked() || a.committed
+		s.mu.Unlock()
+		if finished {
+			return nil
+		}
+		// Stream fetches fresh info. Capture its sequence before reading any
+		// arrivals, so the conditional publish also fences a missing arrival.
+		stream, err := s.js.Stream(ctx, "KV_"+bucket)
+		if err != nil {
+			return err
+		}
+		sequence := stream.CachedInfo().State.LastSeq
+		if committed, err := a.hasCommitted(ctx); err != nil || committed {
+			return err
+		}
+		value := []byte(reason)
+		if reason == session.ReasonCancelled && !s.cfg.Clock.Now().Before(a.spec.Deadline) {
+			value = []byte(session.ReasonDeadlineExceeded)
+		}
+		err = a.publishEnd(ctx, value, jetstream.WithExpectLastSequence(sequence))
+		if err == nil {
+			a.recordOutcome(value)
+			return nil
+		}
+		if !sequenceConflict(err) {
+			return err
+		}
+		err = a.readOutcome(ctx)
+		if ended(err) {
+			return nil
+		}
+		if !errors.Is(err, jetstream.ErrKeyNotFound) {
+			return err
+		}
+	}
+}
+
+// hasCommitted reports whether every member of a session has arrived at
+// session.BarrierAdmitted. It reads the arrivals one by one, as direct reads,
+// so it takes none of the consumers the bucket's members share. It records the
+// commit the first time it sees it, and reads no arrivals from then on.
+func (a *hostedSession) hasCommitted(ctx context.Context) (bool, error) {
+	s := a.host
+	s.mu.Lock()
+	seen := a.committed
+	s.mu.Unlock()
+	if seen {
+		return true, nil
+	}
+	for _, m := range a.members {
+		_, err := a.control.Get(ctx, session.BarrierKey(session.BarrierAdmitted, m.ID))
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound):
+			return false, nil
+		case err != nil:
+			return false, fmt.Errorf("read the arrivals of attempt %s: %w", a.spec.UID, err)
+		}
+	}
+	s.mu.Lock()
+	a.committed = true
+	s.mu.Unlock()
+	return true, nil
 }
