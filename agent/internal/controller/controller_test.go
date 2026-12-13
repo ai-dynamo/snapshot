@@ -70,6 +70,30 @@ type fakeRuntime struct {
 	// podUID is the Pod's UID on the node, as the runtime reports it.
 	podUID   string
 	podUIDFn func(context.Context, string) (string, error)
+	// exited holds the IDs of containers that no longer run; every other
+	// container runs.
+	exited       map[string]bool
+	runningErr   error
+	runningCalls int
+}
+
+func (r *fakeRuntime) ContainerRunning(_ context.Context, id string) (bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.runningCalls++
+	if r.runningErr != nil {
+		return false, r.runningErr
+	}
+	return !r.exited[id], nil
+}
+
+func (r *fakeRuntime) exit(id string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.exited == nil {
+		r.exited = map[string]bool{}
+	}
+	r.exited[id] = true
 }
 
 var _ snapshotruntime.Runtime = (*fakeRuntime)(nil)
@@ -177,7 +201,8 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		testr.New(t),
 	)
 	t.Cleanup(w.restoreQueue.ShutDown)
-	if w.checkpointFn == nil || w.restoreFn == nil || w.podVolumes == nil || w.restoreQueue == nil {
+	t.Cleanup(w.retryStatusQueue.ShutDown)
+	if w.checkpointFn == nil || w.restoreFn == nil || w.podVolumes == nil || w.restoreQueue == nil || w.retryStatusQueue == nil || w.retryStatusStore == nil {
 		t.Fatal("default controller operations must be initialized")
 	}
 	if w.writeRestoreSentinelFn == nil ||
@@ -236,7 +261,10 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.requeueCaptureFn = w.captureQueue.AddAfter
 	w.snapshotBoundFn = snapshotAlwaysBound
 	w.storage = storeAccess{}
+	w.retryStatusQueue.ShutDown()
+	w.retryStatusQueue = newRetryStatusQueue(time.Millisecond)
 	t.Cleanup(w.restoreQueue.ShutDown)
+	t.Cleanup(w.retryStatusQueue.ShutDown)
 	t.Cleanup(w.captureQueue.ShutDown)
 	w.memberCapture = w.newMemberCapture()
 	return w
@@ -953,6 +981,44 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 			})
 		})
 	}
+}
+
+// Each destination's failure reaches the retry status annotation, and a pass
+// that only waits for a retry changes nothing.
+func TestRestorePodContainersRecordsEveryDestinationsLastFailure(t *testing.T) {
+	pod := multiRestorePod()
+	pod.Annotations[podcontract.RestoreRetryLimitAnnotation] = "2"
+	pod.Finalizers = []string{restorePodFinalizer}
+	w := makeTestController(t, pod)
+	w.config.Restore.TimeoutSeconds = 600
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
+		if req.DestinationContainerName == "engine-0" {
+			return executor.RestoreResult{}, untouched(storeUnreachable)
+		}
+		return executor.RestoreResult{}, changedByCRIU
+	}
+	plan := &restorePlan{
+		artifact: &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"},
+		mappings: []podcontract.ContainerMapping{{Source: "main", Destination: "engine-0"}, {Source: "main", Destination: "engine-1"}},
+	}
+
+	assert.True(t, w.restorePodContainers(context.Background(), pod, plan, "inference/restore-worker"))
+	writeQueuedRetryStatus(w)
+
+	status, found := publishedRetryStatus(t, w, pod)
+	require.True(t, found)
+	assert.Equal(t, &types.FailureSummary{Step: "preparing PageBroker restore", Cause: "PageBroker STORAGE_UNAVAILABLE: store unreachable"}, status["engine-0"].LastFailure)
+	assert.False(t, status["engine-0"].RetryAt.IsZero())
+	assert.Equal(t, &types.FailureSummary{Step: "restoring with CRIU", Cause: "criu restore failed"}, status["engine-1"].LastFailure)
+	assert.True(t, status["engine-1"].RetryAt.IsZero())
+
+	writes := len(retryStatusApplies(w))
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, w.restorePodContainers(context.Background(), live, plan, "inference/restore-worker"))
+	assert.Zero(t, w.retryStatusQueue.Len(), "a pass that only waited queued a retry status write")
+	assert.Len(t, retryStatusApplies(w), writes)
 }
 
 func TestLogWithStepAddsTheStepKeyOnlyWhenNamed(t *testing.T) {
@@ -2718,6 +2784,33 @@ func TestRunRestoreFailureWritesNothingForUnresolvedContainer(t *testing.T) {
 
 	require.ErrorContains(t, err, "criu restore failed")
 	require.ErrorContains(t, err, "placeholder PID could not be resolved after restore failure")
+}
+
+// A failed attempt can stop the container after the runtime reported its PID,
+// so the write through /host/proc fails. The container's own filesystem is
+// gone with it, so the agent writes nothing elsewhere and still kills.
+func TestRunRestoreFailureWritesNothingElseForAStoppedContainer(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		return executor.RestoreResult{}, errors.New("criu restore failed")
+	}
+	var calls []string
+	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
+		calls = append(calls, fmt.Sprintf("write %d %s", pid, name))
+		return fmt.Errorf("open /host/proc/%d/root: %w", pid, syscall.ENOENT)
+	}
+	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
+		calls = append(calls, "kill")
+		return nil
+	}
+
+	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, false)
+
+	require.Error(t, err)
+	assert.Equal(t, []string{"write 4242 " + podcontract.RestoreFailedFile, "kill"}, calls)
 }
 
 func TestRestoreDestinations(t *testing.T) {
