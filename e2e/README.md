@@ -539,11 +539,12 @@ pre-capture generation) → `PodSnapshot` → restore pod pinned to the source n
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
 
-The SGLang guide runs the stock server, with no program. Its source pod is Ready
-once the server has prepared for the checkpoint. The test creates the guide's
-admin key Secret with a random key and copies the hooks of the guide's
-`PodSnapshot`. The restored pod's readiness takes the place of the restore-ready
-file, and `POST /v1/completions` takes the place of `POST /generate`.
+A guide whose manifests run a stock server instead of its `app.py` has no
+program. Its source pod is Ready once the server has prepared for the
+checkpoint. The test creates the Secrets the guide's pods read, with random
+values, and copies the hooks of the guide's `PodSnapshot`. The restored pod's
+readiness takes the place of the restore-ready file, and `POST /v1/completions`
+takes the place of `POST /generate`.
 
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all three

@@ -49,19 +49,16 @@ POD_DELETE_TIMEOUT_SECONDS = 180
 class FrameworkSpec:
     name: str
     model: str
-    # Written by the restored process once its API is listening; holds the
-    # first post-restore generation. None for a stock server with no guide
-    # program: the restored Pod's readiness is then the traffic signal.
+    # Written by the guide program's restored process once its API is
+    # listening; holds the first post-restore generation. Unused when the guide
+    # runs a stock server: the restored Pod's readiness is then the traffic
+    # signal.
     restore_ready_file: str | None = None
-    # Written by the restored process if resuming or serving raised; holds the
-    # traceback. The restored process keeps the dead source container's stdout,
-    # so this file is the only place such a failure is visible.
+    # Written by the guide program's restored process if resuming or serving
+    # raised; holds the traceback. The restored process keeps the dead source
+    # container's stdout, so this file is the only place such a failure is
+    # visible.
     restore_error_file: str | None = None
-    # "generate" is the guide program's POST /generate; "openai" is a stock
-    # server's POST /v1/completions.
-    inference_api: str = "generate"
-    # Secrets the guide has the user create with a random value under `key`.
-    random_secrets: tuple[str, ...] = ()
     # The guides' model cache PVC manifest, relative to manifest_dir.
     model_cache_manifest: str | None = None
     # Overrides RESTORE_TIMEOUT_SECONDS for this framework's restore-condition
@@ -81,7 +78,17 @@ class FrameworkSpec:
 
     @property
     def has_guide_program(self) -> bool:
-        return self.restore_ready_file is not None
+        """Whether the guide runs its app.py program, rather than a stock server
+        that its manifests configure."""
+        if self.restore_ready_file is None:
+            return False
+        return guide_main_container(self.deployment_manifest)["command"][-1].endswith("/app.py")
+
+    @property
+    def inference_api(self) -> str:
+        """The restored Pod's inference check: a guide program's POST /generate,
+        or a stock server's POST /v1/completions."""
+        return "generate" if self.has_guide_program else "openai"
 
     @property
     def manifest_dir(self) -> Path:
@@ -132,9 +139,11 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
     "sglang": FrameworkSpec(
         name="sglang",
         model="Qwen/Qwen3-0.6B",
-        inference_api="openai",
-        random_secrets=("sglang-admin-api-key",),
+        restore_ready_file="/snapshot-control/sglang-restore-ready",
+        restore_error_file="/snapshot-control/sglang-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        # SGLang's own log line, so it holds for the guide program and the
+        # stock server alike.
         cold_start_log="Load weight begin",
         # engine.resume_memory_occupation() has come within seconds of the
         # default 300s budget in CI; give it more room than the other
@@ -149,6 +158,13 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
     ),
 }
+
+
+def guide_main_container(manifest: Path) -> dict:
+    """The main container of a guide Deployment manifest's Pod template."""
+    with manifest.open(encoding="utf-8") as handle:
+        deployment = yaml.safe_load(handle)
+    return next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == CONTAINER)
 
 
 def guide_model(args: list[str]) -> tuple[str, str | None, int]:
@@ -179,12 +195,9 @@ def framework_spec(name: str) -> FrameworkSpec:
     spec = replace(spec, recipe=recipe)
     if not spec.deployment_manifest.is_file():
         raise ValueError(f"{name} has no {recipe} recipe")
-    with spec.deployment_manifest.open(encoding="utf-8") as handle:
-        deployment = yaml.safe_load(handle)
-    main = next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == CONTAINER)
     return replace(
         spec,
-        model=guide_model(main["args"])[0],
+        model=guide_model(guide_main_container(spec.deployment_manifest)["args"])[0],
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         source_ready_timeout_seconds=3600,
         checkpoint_timeout_seconds=1800,

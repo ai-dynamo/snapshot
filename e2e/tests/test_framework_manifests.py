@@ -192,16 +192,28 @@ def test_stock_server_resumes_through_the_guide_podsnapshot(
 
 
 @pytest.mark.workload
+def test_guide_runs_a_program_exactly_when_it_ships_one(spec: frameworks.FrameworkSpec) -> None:
+    assert spec.has_guide_program == spec.app_py.is_file()
+
+
+@pytest.mark.workload
 def test_e2e_creates_the_secrets_the_guide_pods_read(spec: frameworks.FrameworkSpec) -> None:
     source, restore, _ = pods(spec)
-    referenced = {
-        env["valueFrom"]["secretKeyRef"]["name"]
-        for pod in (source, restore)
-        for container in pod["spec"].get("initContainers", []) + pod["spec"]["containers"]
-        for env in container.get("env", [])
-        if "secretKeyRef" in env.get("valueFrom", {})
+    assert fw.secret_keys([source["spec"], restore["spec"]]) == fw.guide_secrets(spec)
+
+
+def test_secret_keys_skip_optional_references() -> None:
+    def ref(name: str, key: str, **extra: object) -> dict:
+        return {"name": name.upper(), "valueFrom": {"secretKeyRef": {"name": name, "key": key, **extra}}}
+
+    pod_spec = {
+        "initContainers": [{"name": "init", "env": [ref("admin", "key")]}],
+        "containers": [
+            {"name": "main", "env": [ref("admin", "user"), ref("token", "value", optional=True)]},
+            {"name": "side", "env": [{"name": "PLAIN", "value": "x"}]},
+        ],
     }
-    assert referenced == set(spec.random_secrets)
+    assert fw.secret_keys([pod_spec]) == {"admin": ["key", "user"]}
 
 
 @pytest.mark.workload

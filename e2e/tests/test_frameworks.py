@@ -10,8 +10,8 @@ framework_workloads):
 1. The source pod loads the model, generates once, pauses the engine, and
    writes ready-for-snapshot. The generation is synchronous and precedes the
    sentinel, so Ready means the engine served before capture and the process
-   is checkpointable. A stock server (SGLang) instead prepares itself for the
-   checkpoint, and its readiness probe passes only then.
+   is checkpointable. A guide that runs a stock server instead has it prepare
+   itself for the checkpoint, and its readiness probe passes only then.
 2. A PodSnapshot captures it, with the hooks of the guide's PodSnapshot if it
    has one. The dump terminates the source process.
 3. A restore pod built from the guide's restore manifest is pinned to the
@@ -254,8 +254,8 @@ def test_framework_checkpoint_restore_serves_inference(
         restored_pod, restored_text = snap.wait_for_restore_traffic_ready(
             config.namespace,
             run.restore_pod,
-            ready_file=framework.restore_ready_file,
-            error_file=framework.restore_error_file,
+            ready_file=framework.restore_ready_file if framework.has_guide_program else None,
+            error_file=framework.restore_error_file if framework.has_guide_program else None,
             timeout=framework.restore_timeout_seconds,
             on_restore_succeeded=lambda: result.mark_event("restore.succeeded"),
             on_traffic_ready=lambda: result.finish_durations(
@@ -363,8 +363,8 @@ def _prepare_workload(
 
     if framework.has_guide_program:
         k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
-    for name in framework.random_secrets:
-        k8s.ensure_secret(config.namespace, name, {"key": secrets.token_hex(32)})
+    for name, keys in fw.guide_secrets(framework).items():
+        k8s.ensure_secret(config.namespace, name, {key: secrets.token_hex(32) for key in keys})
     return model_cache
 
 

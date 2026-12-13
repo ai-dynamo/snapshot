@@ -7,7 +7,7 @@ from snapshot_benchmarks.engines.common import ROOT, GuideEngine
 class SGLangEngine(GuideEngine):
     name = "sglang"
     guide = "sglang"
-    # The guide's app.py workload from before it moved to SGLang's checkpoint routes.
+    # The SGLang app.py workload, kept apart so the guide can change on its own.
     guide_dir = ROOT / "benchmarks/workloads/sglang"
     version_probe_command = "python3 -c 'from importlib.metadata import version; print(version(\"sglang\"))'"
 
