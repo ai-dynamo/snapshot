@@ -194,6 +194,8 @@ type restorePlan struct {
 	// preflight already checked it against the destination containers.
 	postRestore       postRestoreHandler
 	postRestorePeriod time.Duration
+	// postRestoreFile is the path of a file postRestore action, or "".
+	postRestoreFile string
 }
 
 type restoreResultState int
@@ -846,8 +848,8 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 	}
 	// The post-restore action is checked against the Pod spec here, so an
 	// action that can never run restores nothing.
-	postRestore, postRestorePeriod, err := planPostRestore(pod, mappings,
-		postRestoreAction(content, target.SourceContainerName), w.hookExec, w.hookHTTP)
+	action := postRestoreAction(content, target.SourceContainerName)
+	postRestore, postRestorePeriod, err := planPostRestore(pod, mappings, action, w.hookExec, w.hookHTTP)
 	if err != nil {
 		return nil, err
 	}
@@ -857,6 +859,7 @@ func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) 
 		skipCompatCheck:   skipCompatCheck,
 		postRestore:       postRestore,
 		postRestorePeriod: postRestorePeriod,
+		postRestoreFile:   postRestoreFilePath(action),
 	}, nil
 }
 
@@ -1231,6 +1234,10 @@ func (w *NodeController) restoreDestination(
 		return result
 	}
 	result.containerID = containerID
+	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
+	if reason, skip := notRestoredAgain(pod, plan.postRestoreFile, destination, record[destination], containerID); skip {
+		return w.endDestinationNotRestoredAgain(ctx, pod, destination, record[destination], containerID, reason)
+	}
 
 	startedAt := time.Now()
 	log := w.log.WithValues("pod", podKey, "snapshot", artifact.SnapshotName, "destination", destination)
