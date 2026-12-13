@@ -45,10 +45,9 @@ func writeRestoreSentinel(procRoot string, hostPID int, name string, contents []
 }
 
 // openContainerSentinelDir opens RestoreSentinelDirPath in the container that
-// hostPID runs in, through procRoot/<pid>/root. Its parent resolves inside the
-// container's root (RESOLVE_IN_ROOT), and the directory itself is opened
-// without following a symlink, since the container can plant one there. With
-// create, it makes the directory, and its parent when the image has none.
+// hostPID runs in, through procRoot/<pid>/root. The container owns /tmp and
+// can make it, or the directory, a link to a volume, so neither is followed.
+// With create, it makes the directory, and its parent when the image has none.
 // Without create, a missing directory is a nil file and no error.
 func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.File, error) {
 	if hostPID <= 0 {
@@ -60,7 +59,6 @@ func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.Fi
 		return nil, fmt.Errorf("open container root %s: %w", rootPath, err)
 	}
 	defer unix.Close(rootFD)
-	// Two parts: a link at the parent resolves inside the root, and a link at the directory is refused.
 	parent, base := filepath.Split(strings.TrimPrefix(podcontract.RestoreSentinelDirPath, "/"))
 	parent = strings.TrimSuffix(parent, "/")
 	createdParent := false
@@ -73,7 +71,7 @@ func openContainerSentinelDir(procRoot string, hostPID int, create bool) (*os.Fi
 	}
 	parentFD, err := unix.Openat2(rootFD, parent, &unix.OpenHow{
 		Flags:   unix.O_RDONLY | unix.O_DIRECTORY | unix.O_CLOEXEC,
-		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+		Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS,
 	})
 	if !create && errors.Is(err, unix.ENOENT) {
 		return nil, nil

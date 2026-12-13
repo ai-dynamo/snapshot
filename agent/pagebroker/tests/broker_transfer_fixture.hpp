@@ -65,11 +65,11 @@ class InterruptingEngine : public TransferEngine {
     callback_(Boundary::ValidateCheckpoint, cancellation);
     posix_.ValidateCheckpointDestination(destination, artifact, cancellation);
   }
-  CheckpointInventory InspectCheckpoint(const Path& source, const PublishedArtifact* artifact,
+  CheckpointInventory InspectCheckpoint(const Path& source, const StorageBackend& destination, const PublishedArtifact* artifact,
       Cancellation cancellation) const override
   {
     callback_(Boundary::InspectCheckpoint, cancellation);
-    return posix_.InspectCheckpoint(source, artifact, cancellation);
+    return posix_.InspectCheckpoint(source, destination, artifact, cancellation);
   }
   void PublishCheckpoint(const Path& source, const StorageBackend& destination, CheckpointInventory inventory,
       CheckpointPublication* publication, Cancellation cancellation, TransferMode mode) const override
@@ -106,6 +106,12 @@ class BrokerTransferTest : public ::testing::Test, public test::RequestBuilder {
   {
     broker.io_engines_.clear();
     broker.io_engines_.push_back(std::make_unique<test::InterruptingEngine>(storage_, std::move(callback)));
+  }
+
+  void UseEngine(Broker& broker, std::unique_ptr<TransferEngine> engine)
+  {
+    broker.io_engines_.clear();
+    broker.io_engines_.push_back(std::move(engine));
   }
 
   Request Restore()

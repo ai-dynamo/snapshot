@@ -4,9 +4,12 @@
 package runtime
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -181,6 +184,46 @@ func TestWriteRefreshEnvironmentWithoutProcess(t *testing.T) {
 	}
 }
 
+func TestControlSentinelExists(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	check := func(wantExists, wantErr bool) {
+		t.Helper()
+		exists, err := controlSentinelExists(procRoot, pid, "restore-complete")
+		if (err != nil) != wantErr {
+			t.Fatalf("err = %v, want error %v", err, wantErr)
+		}
+		if exists != wantExists {
+			t.Fatalf("exists = %v, want %v", exists, wantExists)
+		}
+	}
+
+	check(false, false) // nothing there
+
+	path := filepath.Join(controlDir, "restore-complete")
+	if err := os.Symlink(filepath.Join(t.TempDir(), "anything"), path); err != nil {
+		t.Fatal(err)
+	}
+	check(false, true) // not a regular file
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	check(true, false)
+}
+
+func TestControlSentinelExistsWithoutControlDir(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	if err := os.Remove(controlDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := controlSentinelExists(procRoot, pid, "restore-complete"); err == nil {
+		t.Fatal("expected an error for a missing control mount")
+	}
+}
+
 func TestPodControlVolumeDir(t *testing.T) {
 	dir, err := podControlVolumeDir(KubeletPodsDir, "0f6c2c1e-uid", "engine-0")
 	if err != nil {
@@ -245,6 +288,48 @@ func TestOpenPodControlDirCreatesContainerDir(t *testing.T) {
 	entries, err := os.ReadDir(filepath.Join(volume, "main"))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("entries = %v, %v; want only restore-failed", entries, err)
+	}
+}
+
+func TestWritePodRefreshEnvironment(t *testing.T) {
+	podsDir, volume := podsDirWithControlVolume(t)
+	dir := filepath.Join(volume, "main")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, podcontract.RefreshEnvironmentFile)
+	if err := os.WriteFile(path, []byte("PREVIOUS=1\x00"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer previous.Close()
+
+	user := specs.User{UID: uint32(os.Geteuid()), GID: uint32(os.Getegid())}
+	if user.UID == 0 {
+		user.UID, user.GID = 1234, 2345
+	}
+	volumes := PodControlVolumes{PodsDir: podsDir}
+	process := &specs.Process{User: user, Env: []string{"POD_NAME=restore-pod", "PATH=/usr/bin"}}
+	if err := volumes.WriteRefreshEnvironment(t.Context(), "uid", "main", process); err != nil {
+		t.Fatal(err)
+	}
+	var stat unix.Stat_t
+	if err := unix.Stat(path, &stat); err != nil {
+		t.Fatal(err)
+	}
+	if stat.Mode&0o777 != 0o600 || stat.Uid != user.UID || stat.Gid != user.GID {
+		t.Fatalf("refresh environment mode and owner = %04o %d:%d, want 0600 %d:%d", stat.Mode&0o777, stat.Uid, stat.Gid, user.UID, user.GID)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "POD_NAME=restore-pod\x00PATH=/usr/bin\x00" {
+		t.Fatalf("refresh environment = %q, %v", data, err)
+	}
+	oldData, err := io.ReadAll(previous)
+	if err != nil || string(oldData) != "PREVIOUS=1\x00" {
+		t.Fatalf("the open descriptor lost the previous file: %q, %v", oldData, err)
 	}
 }
 
@@ -313,5 +398,75 @@ func TestWriteFileInDirRejectsPaths(t *testing.T) {
 		if err := writeString(dir, name, "x", 0o644); err == nil {
 			t.Errorf("WriteFileInDir(%q) succeeded, want error", name)
 		}
+	}
+}
+
+func TestReadPodControlSentinel(t *testing.T) {
+	podsDir, _ := podsDirWithControlVolume(t)
+	dir, err := openPodControlDir(podsDir, "uid", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "restore-complete"
+	file := filepath.Join(dir.Name(), name)
+	if got, err := readSentinelInDir(dir, name); err != nil || got != nil {
+		t.Fatalf("missing sentinel = %q, %v", got, err)
+	}
+	const contents = "pid=42\nattempt=group\n"
+	if err := os.WriteFile(file, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := readSentinelInDir(dir, name); err != nil || string(got) != contents {
+		t.Fatalf("sentinel = %q, %v, want %q", got, err, contents)
+	}
+	if err := os.WriteFile(file, []byte(strings.Repeat("x", 4097)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSentinelInDir(dir, name); err == nil {
+		t.Fatal("read an oversized sentinel")
+	}
+	if err := os.WriteFile(file+".old", []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(file+".old", file); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSentinelInDir(dir, name); err == nil {
+		t.Fatal("followed a symbolic link")
+	}
+}
+
+func TestWriteFileInDirLeavesMarkerAloneOnCancellation(t *testing.T) {
+	dir, err := os.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	const name = "restore-complete"
+	if err := writeString(dir, name, "original", 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = writeFileInDir(ctx, dir, name, 0o644, -1, -1, func(w io.Writer) error {
+		_, err := io.WriteString(w, "unpublished")
+		cancel()
+		return err
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("write during shutdown: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Join(dir.Name(), name))
+	if err != nil || string(data) != "original" {
+		t.Fatalf("marker = %q, read error = %v", data, err)
+	}
+	entries, err := os.ReadDir(dir.Name())
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries = %v, read error = %v", entries, err)
 	}
 }
