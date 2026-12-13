@@ -51,6 +51,14 @@ func postRestoreAction(content *snapshotv1alpha1.PodSnapshotContent, sourceConta
 	return nil
 }
 
+// postRestoreFilePath returns the path of a file action, or "".
+func postRestoreFilePath(action *snapshotv1alpha1.PostRestoreAction) string {
+	if action == nil || action.File == nil {
+		return ""
+	}
+	return action.File.Path
+}
+
 // newPostRestoreHandler returns the handler for the action's kind and the
 // time between its attempts. It is the only place that tells the kinds apart.
 // A file action runs through exec, and an HTTP action sends through client.
