@@ -766,6 +766,72 @@ def test_restored_cpu_container_that_starts_again_is_restored_again(
 
 
 @pytest.mark.cpu
+@pytest.mark.serial  # restarts the node's agent
+@pytest.mark.snapshot_success
+def test_restored_cpu_container_that_starts_again_after_an_agent_restart_is_restored_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    restore_again_after_the_restored_process_dies(config, run, gpu=False, restart_agent=True)
+
+
+@pytest.mark.cpu
+@pytest.mark.snapshot_success
+def test_cpu_container_whose_restore_failed_is_restored_when_it_starts_again(
+    config: k8s.E2EConfig,
+    run: snap.TestRun,
+) -> None:
+    """A restore fails, and a container that kubelet starts next is restored.
+
+    The checkpoint is damaged for the first restore, and repaired once that
+    restore fails. A restore that runs before the repair fails the same way, so
+    the test waits for the restore of the container that runs at the end.
+    """
+    try:
+        _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=False)
+        _, content = snap.wait_for_snapshot_ready(config.namespace, run.snapshot_name)
+        content_uid = content["metadata"]["uid"]
+        snap.corrupt_checkpoint_image(config, source_node, content_uid)
+        k8s.delete_pod(config.namespace, run.source_pod)
+        snap.wait_for_pod_deleted(config.namespace, run.source_pod)
+
+        restore = snap.restore_pod(config=config, run=run, gpu=False, source_node=source_node)
+        restore["spec"]["restartPolicy"] = "Always"
+        k8s.create_pod(restore)
+        snap.wait_for_pod_event(config.namespace, run.restore_pod, "RestoreFailed")
+        snap.repair_checkpoint_image(config, source_node, content_uid)
+
+        def restored_in_the_running_container() -> bool | None:
+            pod = k8s.read_pod(config.namespace, run.restore_pod)
+            running = running_container_id(pod)
+            recorded = snapshot_annotations(pod).get("nvidia.com/restore-container-ids")
+            restored = snap.pod_condition(pod, snap.RESTORED_CONDITION)
+            if running is None or recorded != f"{snap.CONTAINER}={running}" or restored is None:
+                return None
+            return True if restored.status == "True" else None
+
+        snap.wait_for(
+            f"the restore of the running container of {run.restore_pod}",
+            restored_in_the_running_container,
+            timeout=900,
+            poll_interval=2,
+        )
+        snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
+        assert_restore_events(config.namespace, run.restore_pod, {"RestoreFailed", "RestoreRepeated"})
+        snap.assert_restored_state(
+            config.namespace,
+            run.restore_pod,
+            source_token=run.source_token,
+            restore_token=run.restore_token,
+            checkpoint_observations=checkpoint_observations,
+            gpu=False,
+        )
+    except Exception:
+        snap.debug_dump(config, run)
+        raise
+
+
+@pytest.mark.cpu
 @pytest.mark.snapshot_success
 def test_restored_workload_keeps_its_own_mount_at_the_securityfs_path(
     config: k8s.E2EConfig,
@@ -1587,15 +1653,18 @@ def restore_again_after_the_restored_process_dies(
     run: snap.TestRun,
     *,
     gpu: bool,
+    restart_agent: bool = False,
 ) -> None:
     """Kill the restored process, and check the container kubelet starts next.
 
     The restore Pod restarts its container, as the Pods of a Deployment do, so
-    the agent restores the new container from the same PodSnapshot. Shared by
-    the CPU and GPU tests rather than copied into each.
+    the agent restores the new container from the same PodSnapshot. Without the
+    restore proxy, the container's own command outlives the restored process,
+    so a liveness probe ends the container, as on such nodes in production.
+    With restart_agent, the node's agent restarts between the two restores, and
+    reads the restored container from the Pod. Shared by the CPU and GPU tests
+    rather than copied into each.
     """
-    if not snap.restore_proxy():
-        pytest.skip("the container ends with the restored workload only with the restore proxy")
     try:
         _, source_node, checkpoint_observations = create_valid_checkpoint(config, run, gpu=gpu)
         k8s.delete_pod(config.namespace, run.source_pod)
@@ -1603,6 +1672,12 @@ def restore_again_after_the_restored_process_dies(
 
         restore = snap.restore_pod(config=config, run=run, gpu=gpu, source_node=source_node)
         restore["spec"]["restartPolicy"] = "Always"
+        if not snap.restore_proxy_on(config, source_node):
+            restore["spec"]["containers"][0]["livenessProbe"] = {
+                "exec": {"command": ["sh", "-c", f'kill -0 "$(sed -n "s/^pid=//p" {snap.RESTORE_DONE})"']},
+                "periodSeconds": 1,
+                "failureThreshold": 1,
+            }
         k8s.create_pod(restore)
         snap.wait_for_restored_condition(
             config.namespace, run.restore_pod, "True", "RestoreSucceeded"
@@ -1610,6 +1685,8 @@ def restore_again_after_the_restored_process_dies(
         snap.wait_for_pod_ready(config.namespace, run.restore_pod, timeout=300)
         first = running_container_id(k8s.read_pod(config.namespace, run.restore_pod))
         assert first is not None
+        if restart_agent:
+            snap.restart_agent(config, source_node)
 
         # In the background, so the exec ends before the container does.
         k8s.exec_command(

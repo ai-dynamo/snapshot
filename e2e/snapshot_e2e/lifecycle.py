@@ -54,6 +54,8 @@ PROGRESS_INTERVAL_SECONDS = 30
 TERMINAL_POD_PHASES = {"Failed", "Succeeded"}
 AGENT_CHECKPOINT_DIR = "/checkpoints"
 AGENT_CONTAINER = "agent"
+# In the agent container, outside every artifact.
+INTACT_IMAGE_DIR = "/tmp"
 # /proc in the restored container. Tests point it elsewhere.
 PROC_ROOT = "/proc"
 
@@ -1126,14 +1128,40 @@ def corrupt_checkpoint_image(
     process. The file is replaced rather than removed because a missing image
     and an unreadable one are different failures, and the unreadable one is the
     one a half-written or bit-rotted artifact produces.
+
+    The original is kept in the agent container, outside the artifact, for
+    repair_checkpoint_image.
     """
+    path = f"{checkpoint_artifact_path(content_uid)}/{shlex.quote(image)}"
     k8s.exec_command(
         config.namespace,
         checkpoint_agent_pod(config, node),
-        f"printf 'not-a-criu-image' > "
-        f"{checkpoint_artifact_path(content_uid)}/{shlex.quote(image)}",
+        f"cp -p {path} {intact_image_path(content_uid, image)}; "
+        f"printf 'not-a-criu-image' > {path}",
         container=AGENT_CONTAINER,
     )
+
+
+def repair_checkpoint_image(
+    config: k8s.E2EConfig,
+    node: str,
+    content_uid: str,
+    image: str = "inventory.img",
+) -> None:
+    """Put back the image corrupt_checkpoint_image damaged."""
+    marker = "__snapshot_checkpoint_image_repaired__"
+    output = k8s.exec_command(
+        config.namespace,
+        checkpoint_agent_pod(config, node),
+        f"mv {intact_image_path(content_uid, image)} "
+        f"{checkpoint_artifact_path(content_uid)}/{shlex.quote(image)} && printf '%s' {marker}",
+        container=AGENT_CONTAINER,
+    )
+    assert output == marker, f"repairing {image} of {content_uid} failed: {output}"
+
+
+def intact_image_path(content_uid: str, image: str) -> str:
+    return shlex.quote(f"{INTACT_IMAGE_DIR}/snapshot-e2e-intact-{content_uid}-{image}")
 
 
 def checkpoint_artifact_path(content_uid: str) -> str:
@@ -1435,6 +1463,37 @@ def checkpoint_agent_pod(config: k8s.E2EConfig, node: str) -> str:
 # restores without the restore proxy.
 PROXY_REGISTERED_LOG = "Registered with the container runtime"
 PROXY_FALLBACK_LOG = "Restoring without the restore proxy"
+
+
+def restart_agent(config: k8s.E2EConfig, node: str, timeout: int = 300) -> None:
+    """Delete the agent pod on node, and wait until its replacement has started.
+
+    The wait ends when the new agent logs whether its restore proxy registered,
+    so a container created next gets the proxy where the node supports it.
+    """
+    old = [
+        pod.metadata.uid
+        for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+        if pod.spec.node_name == node
+    ]
+    k8s.delete_pod(config.namespace, checkpoint_agent_pod(config, node))
+
+    def started() -> bool | None:
+        agents = [
+            pod
+            for pod in k8s.list_snapshot_pods(config.namespace, config.release, "snapshot-agent")
+            if pod.spec.node_name == node
+        ]
+        if len(agents) != 1 or agents[0].metadata.uid in old:
+            return None
+        agent = agents[0]
+        statuses = agent.status.container_statuses or []
+        if agent.status.phase != "Running" or not statuses or not all(s.ready for s in statuses):
+            return None
+        log = k8s.pod_logs(config.namespace, agent.metadata.name, tail_lines=None, container=AGENT_CONTAINER)
+        return True if PROXY_REGISTERED_LOG in log or PROXY_FALLBACK_LOG in log else None
+
+    wait_for(f"the snapshot agent on node {node} to start again", started, timeout)
 
 
 def restore_proxy_on(config: k8s.E2EConfig, node: str) -> bool:
