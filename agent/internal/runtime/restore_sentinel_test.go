@@ -6,6 +6,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -117,29 +118,32 @@ func TestWriteRestoreSentinelReplacesExistingEntries(t *testing.T) {
 	}
 }
 
-// /tmp resolves inside the container's root.
-func TestWriteRestoreSentinelResolvesInContainerRoot(t *testing.T) {
+// The container can make /tmp a link, even one inside its own root, such as
+// to a mounted volume. The write fails and names /tmp, rather than following it.
+func TestWriteRestoreSentinelRefusesSymlinkedTmp(t *testing.T) {
 	procRoot, pid, sentinelDir := fakeContainer(t)
 	tmp := filepath.Dir(sentinelDir)
 	root := filepath.Dir(tmp)
-	if err := os.Remove(tmp); err != nil {
+	if err := os.RemoveAll(tmp); err != nil {
 		t.Fatal(err)
 	}
-	inRoot := filepath.Join(root, "elsewhere")
+	inRoot := filepath.Join(root, "volume")
 	if err := os.Mkdir(inRoot, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// An absolute link resolves against the container's root.
-	if err := os.Symlink("/elsewhere", tmp); err != nil {
+	if err := os.Symlink("/volume", tmp); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := writeRestoreSentinel(procRoot, pid, "restore-failed", []byte("x\n")); err != nil {
-		t.Fatalf("writeRestoreSentinel: %v", err)
+	err := writeRestoreSentinel(procRoot, pid, "restore-failed", []byte("x\n"))
+	if err == nil || !strings.Contains(err.Error(), "/tmp") {
+		t.Fatalf("writeRestoreSentinel error = %v, want one that names /tmp", err)
 	}
-
-	if got := readSentinel(t, filepath.Join(inRoot, "snapshot-restore", "restore-failed")); got != "x\n" {
-		t.Errorf("sentinel = %q, want %q", got, "x\n")
+	if entries, _ := os.ReadDir(inRoot); len(entries) != 0 {
+		t.Fatalf("wrote through the link: %v", entries)
+	}
+	if _, err := restoreSentinelExists(procRoot, pid, "restore-complete"); err == nil {
+		t.Fatal("expected an error for a symlinked /tmp")
 	}
 }
 

@@ -5,11 +5,13 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/kubernetes/fake"
@@ -73,10 +75,12 @@ func TestWriteRestoreRecordAnnotatesTheLiveAndTheLocalPod(t *testing.T) {
 			w := makeTestController(t, pod)
 			pod.Annotations = nil
 
-			require.NoError(t, w.writeRestoreRecord(context.Background(), pod, test.record))
+			written, err := w.writeRestoreRecord(context.Background(), pod, test.record)
+			require.NoError(t, err)
 
 			live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 			require.NoError(t, err)
+			assert.Equal(t, live, written)
 			recorded, ok := live.Annotations[podcontract.RestoreContainerIDsAnnotation]
 			assert.True(t, ok)
 			assert.Equal(t, test.want, recorded)
@@ -93,8 +97,33 @@ func TestWriteRestoreRecordLeavesTheLocalPodWhenThePatchFails(t *testing.T) {
 		return true, nil, errors.New("annotation update failed")
 	})
 
-	err := w.writeRestoreRecord(context.Background(), pod, map[string]string{"main": "abc"})
+	_, err := w.writeRestoreRecord(context.Background(), pod, map[string]string{"main": "abc"})
 
 	assert.EqualError(t, err, "record the restored containers: annotation update failed")
 	assert.NotContains(t, pod.Annotations, podcontract.RestoreContainerIDsAnnotation)
+}
+
+func TestWriteRestoreRecordIsFencedOnThePodItRead(t *testing.T) {
+	for _, test := range []struct {
+		name, resourceVersion string
+	}{
+		{name: "observed version", resourceVersion: "7"},
+		{name: "no version"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+			w := makeTestController(t, pod)
+			pod.ResourceVersion = test.resourceVersion
+			var sent corev1.Pod
+			w.clientset.(*fake.Clientset).PrependReactor("patch", "pods", func(action clientgotesting.Action) (bool, runtime.Object, error) {
+				return false, nil, json.Unmarshal(action.(clientgotesting.PatchAction).GetPatch(), &sent)
+			})
+
+			_, err := w.writeRestoreRecord(context.Background(), pod, map[string]string{"main": "abc"})
+
+			require.NoError(t, err)
+			assert.Equal(t, pod.UID, sent.UID)
+			assert.Equal(t, test.resourceVersion, sent.ResourceVersion)
+		})
+	}
 }

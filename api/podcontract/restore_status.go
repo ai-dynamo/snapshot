@@ -64,6 +64,9 @@ const (
 	RestoreReasonSnapshotPending = "SnapshotPending"
 	// RestoreReasonContentPending means the Pod is waiting for snapshot content.
 	RestoreReasonContentPending = "ContentPending"
+	// RestoreReasonPostRestoreCleanupPending means a released group member's
+	// post-restore action failed and the agent still needs to end its container.
+	RestoreReasonPostRestoreCleanupPending = "PostRestoreCleanupPending"
 
 	// RestoreReasonSucceeded marks a terminal all-destinations success.
 	RestoreReasonSucceeded = "RestoreSucceeded"
@@ -73,6 +76,9 @@ const (
 	RestoreReasonPartiallySucceeded = "RestorePartiallySucceeded"
 	// RestoreReasonIncompatible marks a restore refused before CRIU.
 	RestoreReasonIncompatible = "RestoreIncompatible"
+	// RestoreReasonStoreUnavailable marks a restore refused before any I/O
+	// because the SnapshotStore of the snapshot cannot be used on the node.
+	RestoreReasonStoreUnavailable = "StoreUnavailable"
 )
 
 // ClassifyRestoreOutcome returns the public restore outcome represented by Pod
@@ -90,11 +96,12 @@ func ClassifyRestoreOutcome(conditions []corev1.PodCondition) RestoreOutcome {
 			return RestoreOutcomeUnknown
 		}
 		switch condition.Reason {
-		case RestoreReasonFailed, RestoreReasonIncompatible:
+		case RestoreReasonFailed, RestoreReasonIncompatible, RestoreReasonStoreUnavailable:
 			return RestoreOutcomeFailed
 		case RestoreReasonPartiallySucceeded:
 			return RestoreOutcomePartiallySucceeded
-		case RestoreReasonInProgress, RestoreReasonGroupPending, RestoreReasonSnapshotPending, RestoreReasonContentPending:
+		case RestoreReasonInProgress, RestoreReasonGroupPending, RestoreReasonSnapshotPending,
+			RestoreReasonContentPending, RestoreReasonPostRestoreCleanupPending:
 			return RestoreOutcomePending
 		default:
 			return RestoreOutcomeUnknown
