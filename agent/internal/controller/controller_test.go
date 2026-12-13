@@ -935,6 +935,7 @@ func TestRestorePodContainersKeepsAggregateInProgressWhileDestinationIsPending(t
 func TestRestorePodContainersRecordsEveryDestinationsLastFailure(t *testing.T) {
 	pod := multiRestorePod()
 	pod.Annotations[podcontract.RestoreRetryLimitAnnotation] = "2"
+	pod.Finalizers = []string{restorePodFinalizer}
 	w := makeTestController(t, pod)
 	w.config.Restore.TimeoutSeconds = 600
 	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
@@ -960,7 +961,9 @@ func TestRestorePodContainersRecordsEveryDestinationsLastFailure(t *testing.T) {
 	assert.True(t, status["engine-1"].RetryAt.IsZero())
 
 	writes := len(retryStatusApplies(w))
-	assert.True(t, w.restorePodContainers(context.Background(), pod, plan, "inference/restore-worker"))
+	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, w.restorePodContainers(context.Background(), live, plan, "inference/restore-worker"))
 	assert.Zero(t, w.retryStatusQueue.Len(), "a pass that only waited queued a retry status write")
 	assert.Len(t, retryStatusApplies(w), writes)
 }
