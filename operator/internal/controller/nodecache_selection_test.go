@@ -1,0 +1,209 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package controller
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+
+	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
+)
+
+func cacheNode(name string, labels map[string]string) corev1.Node {
+	return corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Labels: labels},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{
+			{Type: corev1.NodeReady, Status: corev1.ConditionTrue},
+		}},
+	}
+}
+
+func cachePolicy(name string, nodeSelector map[string]string, snapshots ...snapshotv1alpha1.CachePolicySnapshot) snapshotv1alpha1.SnapshotCachePolicy {
+	return snapshotv1alpha1.SnapshotCachePolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Spec:       snapshotv1alpha1.SnapshotCachePolicySpec{NodeSelector: nodeSelector, Snapshots: snapshots},
+	}
+}
+
+func boundSnapshot(namespace, name, content string, labels map[string]string) snapshotv1alpha1.PodSnapshot {
+	snapshot := snapshotv1alpha1.PodSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: name, Labels: labels},
+	}
+	if content != "" {
+		snapshot.Status.BoundPodSnapshotContentName = &content
+	}
+	return snapshot
+}
+
+func readyContent(name string) snapshotv1alpha1.PodSnapshotContent {
+	return snapshotv1alpha1.PodSnapshotContent{
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID("uid-" + name)},
+		Status: snapshotv1alpha1.PodSnapshotContentStatus{Conditions: []metav1.Condition{
+			{Type: snapshotv1alpha1.PodSnapshotConditionReady, Status: metav1.ConditionTrue},
+		}},
+	}
+}
+
+func cacheEntry(namespace, name, content string, policies ...string) snapshotv1alpha1.NodeCacheSnapshot {
+	return snapshotv1alpha1.NodeCacheSnapshot{
+		Namespace: namespace, Name: name, ContentUID: "uid-" + content, ContentName: content, Policies: policies,
+	}
+}
+
+func TestSelectNodeCacheCopies(t *testing.T) {
+	poolA := map[string]string{"pool": "a"}
+	inTeamA := snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"}
+	notReady := readyContent("not-ready")
+	notReady.Status.Conditions[0].Status = metav1.ConditionFalse
+	deleting := readyContent("deleting")
+	deleting.DeletionTimestamp = &metav1.Time{Time: metav1.Now().Time}
+
+	for _, tc := range []struct {
+		name      string
+		policies  []snapshotv1alpha1.SnapshotCachePolicy
+		nodes     []corev1.Node
+		snapshots []snapshotv1alpha1.PodSnapshot
+		contents  []snapshotv1alpha1.PodSnapshotContent
+		want      map[string][]snapshotv1alpha1.NodeCacheSnapshot
+	}{
+		{
+			name:      "a policy selects the nodes with every label",
+			policies:  []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", poolA, inTeamA)},
+			nodes:     []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", map[string]string{"pool": "b"}), cacheNode("n3", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "llm", "c1", nil)},
+			contents:  []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
+			want:      map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {cacheEntry("team-a", "llm", "c1", "p")}},
+		},
+		{
+			name:      "a policy without a node selector selects every node",
+			policies:  []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil, inTeamA)},
+			nodes:     []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "llm", "c1", nil)},
+			contents:  []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
+			want: map[string][]snapshotv1alpha1.NodeCacheSnapshot{
+				"n1": {cacheEntry("team-a", "llm", "c1", "p")},
+				"n2": {cacheEntry("team-a", "llm", "c1", "p")},
+			},
+		},
+		{
+			name: "an entry selects by namespace, by name or by labels",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil,
+				inTeamA,
+				snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-b", Name: "warm"},
+				snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-c", Selector: map[string]string{"preheat": "true"}},
+			)},
+			nodes: []corev1.Node{cacheNode("n1", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{
+				boundSnapshot("team-a", "any", "c1", nil),
+				boundSnapshot("team-b", "warm", "c2", nil),
+				boundSnapshot("team-b", "cold", "c3", nil),
+				boundSnapshot("team-c", "labeled", "c4", map[string]string{"preheat": "true", "other": "x"}),
+				boundSnapshot("team-c", "plain", "c5", nil),
+				boundSnapshot("team-d", "elsewhere", "c6", nil),
+			},
+			contents: []snapshotv1alpha1.PodSnapshotContent{
+				readyContent("c1"), readyContent("c2"), readyContent("c3"),
+				readyContent("c4"), readyContent("c5"), readyContent("c6"),
+			},
+			want: map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {
+				cacheEntry("team-a", "any", "c1", "p"),
+				cacheEntry("team-b", "warm", "c2", "p"),
+				cacheEntry("team-c", "labeled", "c4", "p"),
+			}},
+		},
+		{
+			name:     "a copy needs a bound content that is Ready and not being deleted",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil, inTeamA)},
+			nodes:    []corev1.Node{cacheNode("n1", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{
+				boundSnapshot("team-a", "unbound", "", nil),
+				boundSnapshot("team-a", "no-content", "gone", nil),
+				boundSnapshot("team-a", "not-ready", "not-ready", nil),
+				boundSnapshot("team-a", "deleting", "deleting", nil),
+			},
+			contents: []snapshotv1alpha1.PodSnapshotContent{notReady, deleting},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{},
+		},
+		{
+			name:     "two snapshots on one content give one copy under the first of them",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{cachePolicy("p", nil, inTeamA, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-0"})},
+			nodes:    []corev1.Node{cacheNode("n1", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{
+				boundSnapshot("team-a", "b", "c1", nil),
+				boundSnapshot("team-a", "a", "c1", nil),
+				boundSnapshot("team-0", "z", "c1", nil),
+			},
+			contents: []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {cacheEntry("team-0", "z", "c1", "p")}},
+		},
+		{
+			name: "two policies on one copy list both names in name order",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{
+				cachePolicy("zeta", nil, inTeamA),
+				cachePolicy("alpha", poolA, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a", Name: "llm"}),
+			},
+			nodes:     []corev1.Node{cacheNode("n1", poolA), cacheNode("n2", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{boundSnapshot("team-a", "llm", "c1", nil)},
+			contents:  []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
+			want: map[string][]snapshotv1alpha1.NodeCacheSnapshot{
+				"n1": {cacheEntry("team-a", "llm", "c1", "alpha", "zeta")},
+				"n2": {cacheEntry("team-a", "llm", "c1", "zeta")},
+			},
+		},
+		{
+			name: "policies that share a content through different snapshots keep the first snapshot",
+			policies: []snapshotv1alpha1.SnapshotCachePolicy{
+				cachePolicy("one", nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-b"}),
+				cachePolicy("two", nil, inTeamA),
+			},
+			nodes: []corev1.Node{cacheNode("n1", nil)},
+			snapshots: []snapshotv1alpha1.PodSnapshot{
+				boundSnapshot("team-a", "llm", "c1", nil),
+				boundSnapshot("team-b", "llm", "c1", nil),
+			},
+			contents: []snapshotv1alpha1.PodSnapshotContent{readyContent("c1")},
+			want:     map[string][]snapshotv1alpha1.NodeCacheSnapshot{"n1": {cacheEntry("team-a", "llm", "c1", "one", "two")}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := selectNodeCacheCopies(tc.policies, tc.nodes, tc.snapshots, tc.contents)
+			lists := map[string][]snapshotv1alpha1.NodeCacheSnapshot{}
+			for node, selection := range got {
+				assert.Zero(t, selection.Unlisted)
+				lists[node] = selection.Snapshots
+			}
+			assert.Equal(t, tc.want, lists)
+		})
+	}
+}
+
+func TestSelectNodeCacheCopiesCountsWhatItDoesNotList(t *testing.T) {
+	var policies []snapshotv1alpha1.SnapshotCachePolicy
+	for i := range snapshotv1alpha1.NodeCacheMaxPolicies + 2 {
+		policies = append(policies, cachePolicy(fmt.Sprintf("policy-%d", i), nil, snapshotv1alpha1.CachePolicySnapshot{Namespace: "team-a"}))
+	}
+	var snapshots []snapshotv1alpha1.PodSnapshot
+	var contents []snapshotv1alpha1.PodSnapshotContent
+	for i := range snapshotv1alpha1.NodeCacheMaxSnapshots + 3 {
+		content := fmt.Sprintf("content-%04d", i)
+		snapshots = append(snapshots, boundSnapshot("team-a", fmt.Sprintf("snapshot-%04d", i), content, nil))
+		contents = append(contents, readyContent(content))
+	}
+
+	got := selectNodeCacheCopies(policies, []corev1.Node{cacheNode("n1", nil)}, snapshots, contents)
+
+	selection := got["n1"]
+	require.Len(t, selection.Snapshots, snapshotv1alpha1.NodeCacheMaxSnapshots)
+	assert.EqualValues(t, 3, selection.Unlisted)
+	assert.Equal(t, "snapshot-0000", selection.Snapshots[0].Name)
+	assert.Equal(t, "snapshot-0499", selection.Snapshots[len(selection.Snapshots)-1].Name)
+	assert.Equal(t, []string{"policy-0", "policy-1", "policy-2", "policy-3"}, selection.Snapshots[0].Policies)
+	assert.EqualValues(t, 2, selection.Snapshots[0].UnlistedPolicyCount)
+}

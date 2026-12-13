@@ -5,6 +5,8 @@ suite: node cache
 templates:
   - templates/configmap.yaml
   - templates/daemonset.yaml
+  - templates/operator-deployment.yaml
+  - templates/operator-rbac.yaml
 release:
   name: snapshot
   namespace: storage-ns
@@ -162,3 +164,56 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "storage.nodeCache.path must be an absolute path"
+
+  - it: leaves the node cache controller off by default
+    template: templates/operator-deployment.yaml
+    asserts:
+      - notMatchRegex:
+          path: spec.template.spec.containers[0].args[*]
+          pattern: "^--enable-node-cache(=|$)"
+
+  - it: grants the operator no node cache access by default
+    template: templates/operator-rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    asserts:
+      - notMatchRegex:
+          path: rules[*].resources[*]
+          pattern: "^(snapshotcachepolicies|snapshotnodecaches|nodes)$"
+
+  - it: runs the node cache controller when the node cache is enabled
+    template: templates/operator-deployment.yaml
+    set:
+      storage.nodeCache.enabled: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].args
+          content: --enable-node-cache=true
+
+  - it: lets the operator read policies and Nodes and manage the node cache objects
+    template: templates/operator-rbac.yaml
+    documentSelector:
+      path: kind
+      value: ClusterRole
+    set:
+      storage.nodeCache.enabled: true
+    asserts:
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["snapshotcachepolicies"]
+            verbs: ["get", "list", "watch"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: ["nvidia.com"]
+            resources: ["snapshotnodecaches"]
+            verbs: ["get", "list", "watch", "create", "update", "delete"]
+      - contains:
+          path: rules
+          content:
+            apiGroups: [""]
+            resources: ["nodes"]
+            verbs: ["get", "list", "watch"]
