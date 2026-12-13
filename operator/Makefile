@@ -16,12 +16,12 @@ test:
 	go test ./...
 
 # Runs tests requiring a real apiserver (envtest kube-apiserver/etcd): the
-# admission tests, and controller status writes the API server must accept.
+# admission tests, controller status writes, and coordinator TLS writes.
 # They are gated behind the integration tag so plain `go test ./...`/`make test`
 # stays fast and dependency-free.
 test-integration: $(SETUP_ENVTEST)
 	KUBEBUILDER_ASSETS="$$($(SETUP_ENVTEST) use $(ENVTEST_K8S_VERSION) -p path)" \
-	  go test -tags=integration ./cmd/manager/... ./internal/crdinstaller/... ./internal/controller/...
+	  go test -tags=integration ./cmd/manager/... ./internal/crdinstaller/... ./internal/controller/... ./internal/coordinatortls/...
 
 fmt:
 	gofmt -w .

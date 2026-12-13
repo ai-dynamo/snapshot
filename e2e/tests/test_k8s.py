@@ -216,3 +216,64 @@ def test_wait_for_container_running_rejects_terminal_or_terminated(
 
     with pytest.raises(AssertionError):
         lifecycle.wait_for_container_running("namespace", "pod", timeout=1)
+
+
+class FakeChannel:
+    def __init__(self, returncode: int, out: str = "", err: str = "") -> None:
+        self.returncode = returncode
+        self.out = out
+        self.err = err
+        self.open = True
+        self.closed = False
+
+    def is_open(self) -> bool:
+        return self.open
+
+    def update(self, timeout: int = 0) -> None:
+        self.open = False
+
+    def peek_stdout(self) -> str:
+        return self.out
+
+    def read_stdout(self) -> str:
+        return self.out
+
+    def peek_stderr(self) -> str:
+        return self.err
+
+    def read_stderr(self) -> str:
+        return self.err
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def exec_with(monkeypatch, channel: FakeChannel) -> list:
+    calls = []
+
+    def fake_stream(function, pod, namespace, **kwargs):
+        calls.append((pod, namespace, kwargs))
+        return channel
+
+    monkeypatch.setattr(k8s, "stream", fake_stream)
+    monkeypatch.setattr(k8s.client, "CoreV1Api", lambda: SimpleNamespace(connect_get_namespaced_pod_exec=None))
+    return calls
+
+
+def test_exec_argv_returns_the_output_of_a_successful_command(monkeypatch) -> None:
+    channel = FakeChannel(0, out="done")
+    calls = exec_with(monkeypatch, channel)
+
+    assert k8s.exec_argv("ns", "pod", ["true"], container="c") == "done"
+    assert calls[0][2]["command"] == ["true"]
+    assert calls[0][2]["container"] == "c"
+    assert channel.closed
+
+
+def test_exec_argv_raises_on_a_non_zero_exit_status(monkeypatch) -> None:
+    channel = FakeChannel(1, err="read-only file system")
+    exec_with(monkeypatch, channel)
+
+    with pytest.raises(k8s.ExecFailed, match="exited with 1: read-only file system"):
+        k8s.exec_argv("ns", "pod", ["false"])
+    assert channel.closed
