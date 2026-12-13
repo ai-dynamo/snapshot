@@ -5,7 +5,7 @@
 #
 # vLLM 0.35.0 is the first release with the model loader hooks that
 # ModelExpress uses to release and reload weights.
-FROM vllm/vllm-openai:v0.35.0@sha256:d1fdd7c61c747b95f00d537e5209733025e207e32b6af81ab3028ccf424cbef0
+FROM vllm/vllm-openai:v0.35.0@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
 
 # --no-deps keeps the NCCL build that the vLLM image ships. A normal install
 # replaces it with an older one.
