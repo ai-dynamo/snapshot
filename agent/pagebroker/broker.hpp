@@ -29,7 +29,8 @@ class Broker {
   Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine = nullptr,
       std::optional<S3Config> config = std::nullopt,
       std::chrono::seconds lifetime = kDefaultTransactionLifetime, model_streamer::settings::Options model_streamer = {},
-      Path node_cache_root = {});
+      Path node_cache_root = {}, Path filesystem_store_root = {},
+      unsigned request_store_transactions = kDefaultS3ActiveTransactions);
   ~Broker();
   Response HandleGpuRequest(const Request& request, CancellationPtr cancellation,
                             std::vector<FileDescriptor> target_descriptors);
@@ -55,6 +56,8 @@ class Broker {
   const TransferEngine& Engine(IoEngine engine_type) const;
   const TransferEngine& Engine(const IOEngine& engine) const;
   const TransferEngine& ArtifactEngine(const IOEngine* engine = nullptr) const;
+  // Serves a target or a descriptor whose store is a directory.
+  const TransferEngine& FilesystemArtifactEngine(const IOEngine* engine = nullptr) const;
   Response Metadata(const Request& request);
   TransactionHandle CreateOrGetTransaction(const std::string& transaction_id);
   TransactionHandle FindTransaction(const std::string& transaction_id);
@@ -82,7 +85,7 @@ class Broker {
       const PublishedArtifact* artifact = nullptr);
   Response PrepareCheckpoint(const Request& request);
   Response StageCheckpoint(const Request& request, const StorageBackend& destination, const TransferEngine& engine,
-      const PublishedArtifact* artifact = nullptr);
+      const PublishedArtifact* artifact = nullptr, std::string origin = {});
   // The Snapshot Agent sends COMMIT after CRIU returns; the provider will send it directly later.
   Response Commit(const Request& request);
   Response CleanupRestore(
@@ -93,8 +96,14 @@ class Broker {
   std::chrono::seconds lifetime_;
   Path staging_root_;
   Engines io_engines_;
+  // True when the daemon started with an S3 store for requests that name no storage.
+  bool startup_store_ = false;
   gpu::GpuEnginePtr gpu_engine_;
   std::shared_ptr<TransactionResources> resources_;
+  // Admission for requests that name an S3 store when the daemon has no startup store.
+  // A limit of zero refuses them. Filesystem requests keep their own paths and take no part in it.
+  std::shared_ptr<TransactionResources> request_store_resources_;
+  std::shared_ptr<TransactionResources> ResourcesFor(const StorageBackend& storage, bool direct) const;
   std::mutex transactions_mutex_;
   Transactions transactions_;
   bool stopping_ = false;

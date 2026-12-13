@@ -55,7 +55,9 @@ namespace {
 constexpr char kStorageConfigOption[] = "--storage-config";
 constexpr char kModelStreamerConfigOption[] = "--model-streamer-config";
 constexpr char kNodeCacheRootOption[] = "--node-cache-root";
-constexpr uint32_t kMaxMessageSize = 64 << 10;  // 64 KB
+constexpr char kFilesystemStoreRootOption[] = "--filesystem-store-root";
+// Bounds the serialized request that follows the 4-byte length header.
+constexpr uint32_t kMaxMessageSize = 1 << 20;
 constexpr size_t kMaxPassedFiles = 253;  // Linux SCM_RIGHTS per-message limit.
 constexpr timeval kConnectionTimeout{30, 0};
 constexpr rlim_t kRequiredFileDescriptors = 4096;
@@ -749,13 +751,13 @@ ParseDaemonOptions(std::span<const std::string_view> arguments)
       options.storage_config = input;
     } else if (option == kModelStreamerConfigOption) {
       options.model_streamer_config = input;
-    } else if (option == kNodeCacheRootOption) {
-      // Restore sources are compared lexically against this root, so it must
-      // be absolute and normalized for that comparison to mean containment.
+    } else if (option == kNodeCacheRootOption || option == kFilesystemStoreRootOption) {
+      // Paths are compared lexically against these roots, so a root must be
+      // absolute and normalized for that comparison to mean containment.
       const std::filesystem::path root(input);
       if (!root.is_absolute() || root.lexically_normal() != root)
         throw std::invalid_argument("invalid value for " + std::string(option) + ": " + std::string(input));
-      options.node_cache_root = root;
+      (option == kNodeCacheRootOption ? options.node_cache_root : options.filesystem_store_root) = root;
     } else {
       throw std::invalid_argument("unknown option: " + std::string(option));
     }
@@ -772,16 +774,19 @@ RunDaemon(const DaemonOptions& options)
   // worker threads. Cached native settings cannot be changed per operation.
   using namespace snapshot::pagebroker;
   std::optional<S3Config> config;
+  // A storage file with only limits defines no startup store.
+  bool startup_store = false;
   model_streamer::settings::Options model_streamer;
   try {
     if (!options.storage_config.empty()) {
       config = ReadS3Config(options.storage_config);
-      if (config->active_transactions >= options.max_concurrent_requests)
+      startup_store = !config->store_id.empty();
+      if (startup_store && config->active_transactions >= options.max_concurrent_requests)
         throw std::invalid_argument("S3 transaction admission must leave a connection available for Abort");
     }
     if (!options.model_streamer_config.empty())
       model_streamer = model_streamer::settings::ReadConfig(options.model_streamer_config);
-    if (config)
+    if (startup_store)
       config->transfer.connection = LoadS3Credentials(std::move(config->transfer.connection));
     model_streamer = model_streamer::settings::ResolveOptions(std::move(model_streamer), config ? &*config : nullptr);
   }
@@ -790,8 +795,8 @@ RunDaemon(const DaemonOptions& options)
     std::cerr << error.what() << '\n';
     return ExitCode::INVALID_ARGUMENTS;
   }
-  model_streamer::settings::ConfigureEnvironment(model_streamer, config ? &*config : nullptr);
-  if (config) {
+  model_streamer::settings::ConfigureEnvironment(model_streamer, startup_store ? &*config : nullptr);
+  if (startup_store) {
     std::cerr << "S3 credentials: "
               << (config->transfer.connection.UsesDefaultCredentialChain() ? "default credential chain"
                                                                            : "credentials file")
@@ -826,9 +831,16 @@ RunDaemon(const DaemonOptions& options)
   if (chmod(options.socket_path.c_str(), S_IRUSR | S_IWUSR)) {
     return Fail("protect control socket", {errno, std::generic_category()});
   }
+  // Without a startup store, requests that name an S3 store share the configured admission limit,
+  // and one connection stays free for Abort. With a single connection the limit is zero.
+  const unsigned request_store_transactions = startup_store
+      ? 0u
+      : static_cast<unsigned>(std::min<size_t>(config ? config->active_transactions : kDefaultS3ActiveTransactions,
+            options.max_concurrent_requests > 1 ? options.max_concurrent_requests - 1 : 0));
   try {
     Broker broker(options.staging_directory, options.storage_root, std::move(gpu_engine), std::move(config),
-        kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root);
+        kDefaultTransactionLifetime, std::move(model_streamer), options.node_cache_root,
+        options.filesystem_store_root, request_store_transactions);
     Serve(listener, broker, options.max_concurrent_requests);
   } catch (const std::exception& failure) {
     std::cerr << "PageBroker: " << failure.what() << '\n';
