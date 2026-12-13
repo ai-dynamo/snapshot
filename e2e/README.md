@@ -539,6 +539,13 @@ pre-capture generation) → `PodSnapshot` → restore pod pinned to the source n
 → `nvidia.com/Restored=RestoreSucceeded` → `<framework>-restore-ready` →
 `POST /generate` answers → the placeholder never loaded a model itself.
 
+A guide whose manifests run a stock server instead of its `app.py` has no
+program. Its source pod is Ready once the server has prepared for the
+checkpoint. The test creates the Secrets the guide's pods read, with random
+values, and copies the hooks of the guide's `PodSnapshot`. The restored pod's
+readiness takes the place of the restore-ready file, and `POST /v1/completions`
+takes the place of `POST /generate`.
+
 ```bash
 # one framework (CI runs one per matrix job); omit the variable for all three
 SNAPSHOT_E2E_FRAMEWORK=vllm \
@@ -599,7 +606,8 @@ The required durations use these stable boundaries:
 - `restore.to_traffic.duration`: the Snapshot agent's timestamp for the
   `RestoreRequested` event until the framework writes its restore-ready
   sentinel, which happens after its API is listening and its first
-  post-restore generation completes.
+  post-restore generation completes. For a stock server, the end is when the
+  restored pod is Ready.
 - `restore.pod_create_to_traffic.duration`: immediately before restore pod
   creation until the same traffic-ready sentinel. This secondary measurement
   includes scheduling and target discovery.
@@ -786,8 +794,8 @@ The framework e2e workloads use the programs and manifests under
 `docs/using-snapshot/<framework>/` (`vllm`, `sglang`, `tensorrt-llm`). Each
 framework runs the upstream image unmodified. The exact image reference is
 `spec.template.spec.containers[0].image` in that framework's own
-capture manifest, with `app.py` mounted from a ConfigMap (`kubectl create
-configmap <framework>-app --from-file=app.py -n
+capture manifest. A guide with a program has its `app.py` mounted from a
+ConfigMap (`kubectl create configmap <framework>-app --from-file=app.py -n
 "${SNAPSHOT_E2E_TEST_NAMESPACE:-snapshot-e2e}"`) rather than baked into a
 Snapshot-built image. `frameworks.framework_image()` reads the engine image
 straight from that capture manifest, and

@@ -15,6 +15,9 @@ pull request, without a cluster:
 - the restore pod keeps the source's command, which the restore proxy
   replaces, or idles on nodes without the proxy, and restores this run's
   PodSnapshot;
+- a stock server's readiness gates the capture and the restored traffic, and
+  the guide's PodSnapshot hook reaches the restore pod;
+- the e2e creates every Secret the guide pods read;
 - the model the guide deploys is the one the tests expect;
 - the image tag is content-addressed and deterministic.
 """
@@ -53,6 +56,19 @@ def _workload_image(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(params=sorted(frameworks.FRAMEWORKS))
 def spec(request: pytest.FixtureRequest) -> frameworks.FrameworkSpec:
     return frameworks.FRAMEWORKS[request.param]
+
+
+def _specs(*, guide_program: bool) -> pytest.MarkDecorator:
+    """Runs a test for the frameworks with, or without, a guide program."""
+    names = sorted(
+        name for name, spec in frameworks.FRAMEWORKS.items()
+        if spec.has_guide_program == guide_program
+    )
+    return pytest.mark.parametrize("spec", [frameworks.FRAMEWORKS[name] for name in names], ids=names)
+
+
+with_guide_program = _specs(guide_program=True)
+stock_server = _specs(guide_program=False)
 
 
 def pods(spec: frameworks.FrameworkSpec) -> tuple[dict, dict, workloads.TestRun]:
@@ -122,17 +138,86 @@ def test_guide_pods_satisfy_restore_pod_contract(spec: frameworks.FrameworkSpec)
 
 
 @pytest.mark.workload
-def test_source_pod_is_checkpointable_and_unannotated(spec: frameworks.FrameworkSpec) -> None:
+def test_source_pod_is_unannotated(spec: frameworks.FrameworkSpec) -> None:
     source, _, _ = pods(spec)
     main = fw.main_container(source)
-    # Ready == checkpointable: the test waits for pod readiness before creating
-    # the PodSnapshot, which is only sound if readiness is gated on the file.
-    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
     assert fw.env_value(main, "SNAPSHOT_RESTORE_STANDBY") is None
     assert source["metadata"]["annotations"] == {}
 
 
 @pytest.mark.workload
+@with_guide_program
+def test_source_pod_is_ready_only_once_checkpointable(spec: frameworks.FrameworkSpec) -> None:
+    source, _, _ = pods(spec)
+    main = fw.main_container(source)
+    # Ready == checkpointable: the test waits for pod readiness before creating
+    # the PodSnapshot, which is only sound if readiness is gated on the file.
+    assert main["readinessProbe"]["exec"]["command"] == ["cat", workloads.SOURCE_READY]
+
+
+@pytest.mark.workload
+@stock_server
+def test_stock_server_is_ready_once_prepared_and_once_restored(
+    spec: frameworks.FrameworkSpec,
+) -> None:
+    source, restore, _ = pods(spec)
+    # The stock server prepares itself for the checkpoint on startup, and its
+    # readiness route passes only after that.
+    assert fw.main_container(source)["readinessProbe"]["httpGet"]["port"] == "api"
+    restore_main = fw.main_container(restore)
+    assert restore_main["startupProbe"]["exec"]["command"] == [
+        "cat", f"{workloads.CONTROL_DIR}/restore-complete",
+    ]
+    assert restore_main["readinessProbe"]["httpGet"]["port"] == "api"
+
+
+@pytest.mark.workload
+@stock_server
+def test_stock_server_resumes_through_the_guide_podsnapshot(
+    spec: frameworks.FrameworkSpec,
+) -> None:
+    _, restore, _ = pods(spec)
+    podsnapshot = fw.load_manifest(spec.podsnapshot_manifest)
+    assert podsnapshot["spec"]["source"]["podRef"]["containers"] == [frameworks.CONTAINER]
+    containers = fw.podsnapshot_containers(spec)
+    assert [container["name"] for container in containers] == [frameworks.CONTAINER]
+    hook = containers[0]["lifecycle"]["postRestore"]["httpPost"]
+    # A port number, because a port name resolves against the restored container.
+    ports = {
+        port["containerPort"]
+        for container in restore["spec"]["containers"] if container["name"] != frameworks.CONTAINER
+        for port in container.get("ports", [])
+    }
+    assert hook["port"] in ports
+
+
+@pytest.mark.workload
+def test_guide_runs_a_program_exactly_when_it_ships_one(spec: frameworks.FrameworkSpec) -> None:
+    assert spec.has_guide_program == spec.app_py.is_file()
+
+
+@pytest.mark.workload
+def test_e2e_creates_the_secrets_the_guide_pods_read(spec: frameworks.FrameworkSpec) -> None:
+    source, restore, _ = pods(spec)
+    assert fw.secret_keys([source["spec"], restore["spec"]]) == fw.guide_secrets(spec)
+
+
+def test_secret_keys_skip_optional_references() -> None:
+    def ref(name: str, key: str, **extra: object) -> dict:
+        return {"name": name.upper(), "valueFrom": {"secretKeyRef": {"name": name, "key": key, **extra}}}
+
+    pod_spec = {
+        "initContainers": [{"name": "init", "env": [ref("admin", "key")]}],
+        "containers": [
+            {"name": "main", "env": [ref("admin", "user"), ref("token", "value", optional=True)]},
+            {"name": "side", "env": [{"name": "PLAIN", "value": "x"}]},
+        ],
+    }
+    assert fw.secret_keys([pod_spec]) == {"admin": ["key", "user"]}
+
+
+@pytest.mark.workload
+@with_guide_program
 def test_source_pod_mounts_app_py_from_the_named_configmap(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -148,6 +233,7 @@ def test_source_pod_mounts_app_py_from_the_named_configmap(
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_restore_pod_also_mounts_the_app_configmap(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -164,6 +250,7 @@ def test_restore_pod_also_mounts_the_app_configmap(
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_app_configmap_matches_the_guide_program(
     spec: frameworks.FrameworkSpec,
 ) -> None:
@@ -309,6 +396,7 @@ def test_shared_model_cache_replaces_guide_download(spec: frameworks.FrameworkSp
 
 
 @pytest.mark.workload
+@with_guide_program
 def test_control_file_names_match_the_guide_program(spec: frameworks.FrameworkSpec) -> None:
     """The sentinel paths in FrameworkSpec are copies of literals in the guide's
     app.py. A rename on either side would otherwise surface only as a GPU run

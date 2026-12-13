@@ -3,10 +3,10 @@
 
 """Inference framework workloads under e2e test.
 
-Each framework's program and manifests live under docs/using-snapshot/<name>/ in the
-repository root. This module pins what the tests need to know about each one:
-which control-dir files it writes, how long each phase may take, and which
-model it serves.
+Each framework's manifests, and its program if the guide has one, live under
+docs/using-snapshot/<name>/ in the repository root. This module pins what the
+tests need to know about each one: which control-dir files it writes, how long
+each phase may take, and which model it serves.
 """
 
 from __future__ import annotations
@@ -49,13 +49,16 @@ POD_DELETE_TIMEOUT_SECONDS = 180
 class FrameworkSpec:
     name: str
     model: str
-    # Written by the restored process once its API is listening; holds the
-    # first post-restore generation.
-    restore_ready_file: str
-    # Written by the restored process if resuming or serving raised; holds the
-    # traceback. The restored process keeps the dead source container's stdout,
-    # so this file is the only place such a failure is visible.
-    restore_error_file: str
+    # Written by the guide program's restored process once its API is
+    # listening; holds the first post-restore generation. Unused when the guide
+    # runs a stock server: the restored Pod's readiness is then the traffic
+    # signal.
+    restore_ready_file: str | None = None
+    # Written by the guide program's restored process if resuming or serving
+    # raised; holds the traceback. The restored process keeps the dead source
+    # container's stdout, so this file is the only place such a failure is
+    # visible.
+    restore_error_file: str | None = None
     # The guides' model cache PVC manifest, relative to manifest_dir.
     model_cache_manifest: str | None = None
     # Overrides RESTORE_TIMEOUT_SECONDS for this framework's restore-condition
@@ -74,12 +77,30 @@ class FrameworkSpec:
         return f"{self.name}-{self.recipe}" if self.recipe else self.name
 
     @property
+    def has_guide_program(self) -> bool:
+        """Whether the guide runs its app.py program, rather than a stock server
+        that its manifests configure."""
+        if self.restore_ready_file is None:
+            return False
+        return guide_main_container(self.deployment_manifest)["command"][-1].endswith("/app.py")
+
+    @property
+    def inference_api(self) -> str:
+        """The restored Pod's inference check: a guide program's POST /generate,
+        or a stock server's POST /v1/completions."""
+        return "generate" if self.has_guide_program else "openai"
+
+    @property
     def manifest_dir(self) -> Path:
         return FRAMEWORKS_DIR / self.name
 
     @property
     def deployment_manifest(self) -> Path:
         return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}.yaml"
+
+    @property
+    def podsnapshot_manifest(self) -> Path:
+        return self.manifest_dir / "capture" / f"{self.recipe or self.capture_manifest}-podsnapshot.yaml"
 
     @property
     def restore_deployment_manifest(self) -> Path:
@@ -121,6 +142,9 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
         restore_ready_file="/snapshot-control/sglang-restore-ready",
         restore_error_file="/snapshot-control/sglang-restore-error",
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
+        # SGLang's own log line, so it holds for the guide program and the
+        # stock server alike.
+        cold_start_log="Load weight begin",
         # engine.resume_memory_occupation() has come within seconds of the
         # default 300s budget in CI; give it more room than the other
         # frameworks need.
@@ -136,13 +160,28 @@ FRAMEWORKS: dict[str, FrameworkSpec] = {
 }
 
 
+def guide_main_container(manifest: Path) -> dict:
+    """The main container of a guide Deployment manifest's Pod template."""
+    with manifest.open(encoding="utf-8") as handle:
+        deployment = yaml.safe_load(handle)
+    return next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == CONTAINER)
+
+
 def guide_model(args: list[str]) -> tuple[str, str | None, int]:
-    """Model, revision, and tensor-parallel size from a guide program's engine kwargs."""
-    kwargs = json.loads(args[-1])
+    """Model, revision, and tensor-parallel size from a guide program's engine
+    kwargs, or from a stock server's flags."""
+    if args[-1].lstrip().startswith("{"):
+        kwargs = json.loads(args[-1])
+    else:
+        kwargs = {
+            flag.removeprefix("--").replace("-", "_"): value
+            for flag, value in zip(args, args[1:])
+            if flag.startswith("--")
+        }
     return (
         kwargs.get("model", kwargs.get("model_path")),
         kwargs.get("revision"),
-        kwargs.get("tensor_parallel_size", kwargs.get("tp_size", 1)),
+        int(kwargs.get("tensor_parallel_size", kwargs.get("tp_size", 1))),
     )
 
 
@@ -156,12 +195,9 @@ def framework_spec(name: str) -> FrameworkSpec:
     spec = replace(spec, recipe=recipe)
     if not spec.deployment_manifest.is_file():
         raise ValueError(f"{name} has no {recipe} recipe")
-    with spec.deployment_manifest.open(encoding="utf-8") as handle:
-        deployment = yaml.safe_load(handle)
-    main = next(c for c in deployment["spec"]["template"]["spec"]["containers"] if c["name"] == CONTAINER)
     return replace(
         spec,
-        model=guide_model(main["args"])[0],
+        model=guide_model(guide_main_container(spec.deployment_manifest)["args"])[0],
         model_cache_manifest=MODEL_CACHE_PVC_MANIFEST,
         source_ready_timeout_seconds=3600,
         checkpoint_timeout_seconds=1800,

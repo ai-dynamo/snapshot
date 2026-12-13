@@ -4,20 +4,25 @@
 """Checkpoint/restore e2e for the inference framework guides.
 
 One test per framework (vLLM, SGLang, TensorRT-LLM), all with the same shape,
-driven by the guide's own program and manifests (see framework_workloads):
+driven by the guide's own manifests, and its program if it has one (see
+framework_workloads):
 
 1. The source pod loads the model, generates once, pauses the engine, and
    writes ready-for-snapshot. The generation is synchronous and precedes the
    sentinel, so Ready means the engine served before capture and the process
-   is checkpointable.
-2. A PodSnapshot captures it. The dump terminates the source process.
+   is checkpointable. A guide that runs a stock server instead has it prepare
+   itself for the checkpoint, and its readiness probe passes only then.
+2. A PodSnapshot captures it, with the hooks of the guide's PodSnapshot if it
+   has one. The dump terminates the source process.
 3. A restore pod built from the guide's restore manifest is pinned to the
    source node. The restore proxy replaces its entrypoint; the agent
    restores the checkpointed process into it, which resumes the engine,
-   generates again, and serves /generate.
-4. The test asserts the restore condition, the restore-ready file, a live
-   /generate answer, and that the container never loaded a model itself —
-   a restore that silently degraded to a cold start must not pass.
+   generates again, and serves /generate. A stock server resumes from the
+   PodSnapshot's postRestore hook and serves /v1/completions.
+4. The test asserts the restore condition, the restore-ready file (for a
+   stock server, the Pod's readiness), live answers, and that the container
+   never loaded a model itself — a restore that silently degraded to a cold
+   start must not pass.
 
 Select frameworks with SNAPSHOT_E2E_FRAMEWORK=vllm[,sglang,...]; CI runs one
 per matrix job. With SNAPSHOT_E2E_STORAGE=s3, Snapshot is installed against an
@@ -32,6 +37,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 
 import pytest
 from kubernetes import client
@@ -160,8 +166,11 @@ def test_framework_checkpoint_restore_serves_inference(
             timeout=framework.source_ready_timeout_seconds,
         )
         source_node = source.spec.node_name
+        guide_process = fw.guide_process(source)
         source_libraries = (
-            fw.cuinterpose_library_hashes(config, source) if multi_gpu == "enabled" else None
+            fw.cuinterpose_library_hashes(config, source, guide_process)
+            if multi_gpu == "enabled"
+            else None
         )
         parallelism, inference_check = _prepare_inference_check(config, run, framework, source)
         result.update_environment(comparisonDimensions={
@@ -187,7 +196,11 @@ def test_framework_checkpoint_restore_serves_inference(
 
         result.start_duration(CHECKPOINT_DURATION, event="checkpoint.requested")
         snap.create_podsnapshot(
-            config.namespace, run.snapshot_name, run.source_pod, source.metadata.uid
+            config.namespace,
+            run.snapshot_name,
+            run.source_pod,
+            source.metadata.uid,
+            containers=fw.podsnapshot_containers(framework),
         )
         pod_snapshot, content = snap.wait_for_snapshot_ready(
             config.namespace,
@@ -241,8 +254,8 @@ def test_framework_checkpoint_restore_serves_inference(
         restored_pod, restored_text = snap.wait_for_restore_traffic_ready(
             config.namespace,
             run.restore_pod,
-            ready_file=framework.restore_ready_file,
-            error_file=framework.restore_error_file,
+            ready_file=framework.restore_ready_file if framework.has_guide_program else None,
+            error_file=framework.restore_error_file if framework.has_guide_program else None,
             timeout=framework.restore_timeout_seconds,
             on_restore_succeeded=lambda: result.mark_event("restore.succeeded"),
             on_traffic_ready=lambda: result.finish_durations(
@@ -254,7 +267,8 @@ def test_framework_checkpoint_restore_serves_inference(
         restore_node = restored_pod.spec.node_name
         result.redact(restore_node, "restore-node")
         if source_libraries is not None:
-            assert fw.cuinterpose_library_hashes(config, restored_pod) == source_libraries, (
+            restored_libraries = fw.cuinterpose_library_hashes(config, restored_pod, guide_process)
+            assert restored_libraries == source_libraries, (
                 "restored guide libraries differ from the captured bundle"
             )
 
@@ -264,7 +278,9 @@ def test_framework_checkpoint_restore_serves_inference(
         # replaces it. Had it started the workload, its log would show the
         # cold-start line and the "restore" would be an ordinary cold start
         # wearing a Restored condition.
-        restore_logs = k8s.pod_logs(config.namespace, run.restore_pod, tail_lines=2000)
+        restore_logs = k8s.pod_logs(
+            config.namespace, run.restore_pod, tail_lines=2000, container=frameworks.CONTAINER
+        )
         assert framework.cold_start_log not in restore_logs, (
             "the restore container started the workload itself instead of being restored"
         )
@@ -324,7 +340,8 @@ def _prepare_workload(
     framework: frameworks.FrameworkSpec,
 ) -> frameworks.SharedModelCache | None:
     """Puts the model where the framework's Pods read it, and creates the
-    guide program's ConfigMap.
+    guide program's ConfigMap when the framework has one, and the Secrets the
+    guide has the user create.
 
     Returns the shared cache for the Pods to mount, or None when they use the
     guide's own model cache claim.
@@ -344,7 +361,10 @@ def _prepare_workload(
         if guide_pvc is not None:
             snap.ensure_pvc(guide_pvc)
 
-    k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
+    if framework.has_guide_program:
+        k8s.apply_configmap(config.namespace, fw.app_configmap(config=config, spec=framework))
+    for name, keys in fw.guide_secrets(framework).items():
+        k8s.ensure_secret(config.namespace, name, {key: secrets.token_hex(32) for key in keys})
     return model_cache
 
 
@@ -372,11 +392,18 @@ def _verify_restored_inference(
     restored_text: str,
 ) -> None:
     """Checks that the restored Pod serves, against what _prepare_inference_check read."""
-    restored_text = restored_text.strip()
-    assert restored_text, f"{framework.restore_ready_file} is empty"
-    print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
-    answers = inference.verify_chat_answers(config.namespace, run.restore_pod, inference_check)
-    print(f"[{framework.name}] /generate after restore: {answers!r}")
+    if framework.has_guide_program:
+        restored_text = restored_text.strip()
+        assert restored_text, f"{framework.restore_ready_file} is empty"
+        print(f"[{framework.name}] first post-restore generation: {restored_text!r}")
+    answers = inference.verify_chat_answers(
+        config.namespace,
+        run.restore_pod,
+        inference_check,
+        api=framework.inference_api,
+        model=framework.model,
+    )
+    print(f"[{framework.name}] {framework.inference_api} answers after restore: {answers!r}")
 
 
 def _record_gpu_environment(
@@ -402,6 +429,7 @@ def _record_gpu_environment(
             namespace,
             pod,
             f"{benchmark_result.NVIDIA_SMI_QUERY} 2>/dev/null",
+            container=frameworks.CONTAINER,
         )
         gpus = benchmark_result.parse_nvidia_smi_csv(output)
         result.update_environment(**{f"{role}Gpus": benchmark_result.public_gpus(gpus)})
