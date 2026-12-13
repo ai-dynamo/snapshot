@@ -67,10 +67,13 @@ func (op *restoreOperation) storeAttempts(record *types.ContainerRetryStatus) {
 
 // startAttempt resolves the attempt about to start. A restore that allows
 // retries saves the first attempt as a new record before it runs, and
-// otherwise picks the restore up from the destination's record: it gets
-// errRetryScheduled while an in-place retry is not due, and an agent that
-// restarted during an attempt repeats it within the record's limit and
-// deadline.
+// otherwise picks the restore up from the destination's record, getting
+// errRetryScheduled while an in-place retry is not due.
+//
+// A record with no retry saved holds an attempt that no agent saw finish,
+// since one agent never runs two passes of a Pod at once. The attempt runs
+// again within the same deadline and keeps its number, as an agent restart
+// always repeated it.
 func (op *restoreOperation) startAttempt(ctx context.Context) (*types.ContainerRetryStatus, error) {
 	now := op.controller.nowFn()
 	limit, err := op.retryLimit()
