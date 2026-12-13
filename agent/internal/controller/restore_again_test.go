@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
@@ -23,7 +25,9 @@ import (
 	clientgotesting "k8s.io/client-go/testing"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
+	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 	snapshotv1alpha1 "github.com/ai-dynamo/snapshot/api/v1alpha1"
 )
@@ -443,6 +447,70 @@ func TestARestorePassDoesNotRestoreAgainAContainerWhosePostRestoreFileIsOnAVolum
 	assert.Equal(t, restoreResultFailed, result.state)
 	assert.Contains(t, result.reason, "postRestore file /released/ready")
 	assert.Equal(t, "main-first", result.containerID, "the record keeps the restored container")
+}
+
+// A restore that allows retries counts its attempts against one deadline,
+// which the ended restore used up. A restore again starts its attempts over,
+// whether the agent holds the ended restore's attempts or, after an agent
+// restart, only the Pod does. Attempts in the running container are its own.
+func TestRestoreAgainStartsItsAttemptsOver(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for name, tc := range map[string]struct {
+		left         types.ContainerRetryStatus
+		onPodOnly    bool
+		wantDeadline time.Time
+	}{
+		"the agent holds the ended restore's attempts": {
+			left:         types.ContainerRetryStatus{Attempt: 2, RetryLimit: 2, Deadline: now.Add(-time.Hour), ContainerID: "first"},
+			wantDeadline: now.Add(time.Minute),
+		},
+		"only the Pod holds them": {
+			left:         types.ContainerRetryStatus{Attempt: 2, RetryLimit: 2, Deadline: now.Add(-time.Hour), ContainerID: "first"},
+			onPodOnly:    true,
+			wantDeadline: now.Add(time.Minute),
+		},
+		"an attempt of the restore again was interrupted": {
+			left:         types.ContainerRetryStatus{Attempt: 1, RetryLimit: 2, Deadline: now.Add(30 * time.Second), ContainerID: "second"},
+			onPodOnly:    true,
+			wantDeadline: now.Add(30 * time.Second),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			pod := endedRestorePod("main=first", "second")
+			pod.Annotations[podcontract.RestoreRetryLimitAnnotation] = "2"
+			setRestoredCondition(pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress)
+			tc.left.PodUID = pod.UID
+			if tc.onPodOnly {
+				leaveRetryStatus(t, pod, types.RestoreRetryStatus{"main": tc.left})
+			}
+			snapshot, content := readySnapshotObjects()
+			w := makeTestController(t, pod, snapshot, content)
+			if !tc.onPodOnly {
+				putAttempts(w, pod.UID, "main", tc.left)
+			}
+			path, err := nsmount.ResolveArtifactPath(w.config.Storage.BasePath, string(content.UID), "main")
+			require.NoError(t, err)
+			require.NoError(t, os.MkdirAll(path, 0o700))
+			w.config.Restore.TimeoutSeconds = 60
+			w.nowFn = func() time.Time { return now }
+			w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+			var seen *types.ContainerRetryStatus
+			w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+				seen = savedAttempts(w, pod.UID, "main")
+				return executor.RestoreResult{PlaceholderHostPID: 4242, RestoredPID: 1}, nil
+			}
+
+			processQueuedRestorePod(t, w, pod)
+
+			require.NotNil(t, seen, "the restore again did not run")
+			assert.Equal(t, 1, seen.Attempt)
+			assert.Equal(t, "second", seen.ContainerID)
+			assert.True(t, tc.wantDeadline.Equal(seen.Deadline), "the attempt's deadline is %s, want %s", seen.Deadline, tc.wantDeadline)
+			live := livePod(t, w, pod)
+			assert.Equal(t, podcontract.RestoreReasonSucceeded, restoredPodCondition(live).Reason)
+			assert.Equal(t, "main=second", live.Annotations[podcontract.RestoreContainerIDsAnnotation])
+		})
+	}
 }
 
 // endedRestorePod returns a Pod whose restore succeeded with recorded as its
