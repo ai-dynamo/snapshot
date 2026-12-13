@@ -97,6 +97,34 @@ func TestCaptureOverlayLogsFailuresThatLoseNoReferencedFile(t *testing.T) {
 	require.NoError(t, captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard()))
 }
 
+// A full volume during the rootfs diff write fails the capture and names the
+// volume, with or without a referenced upperdir file, so the checkpoint is not
+// published without its file changes.
+func TestCaptureOverlayFailsWhenTheVolumeIsFull(t *testing.T) {
+	for name, referenced := range map[string]string{
+		"no referenced upperdir file": "/usr/lib/x86_64-linux-gnu/libc.so.6",
+		"referenced upperdir file":    "/root/other.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			upperDir := t.TempDir()
+			checkpointDir := t.TempDir()
+			writeOverlayTestFile(t, upperDir, "root/other.txt", "changed")
+			writeOverlayTestDump(t, checkpointDir, newOverlayTestRegFile(1, referenced, overlayTestRootMount))
+			// A tar that reports a full volume, as GNU tar does on ENOSPC.
+			bin := t.TempDir()
+			script := "#!/bin/sh\necho 'tar: write error: No space left on device' >&2\nexit 2\n"
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "tar"), []byte(script), 0o755))
+			t.Setenv("PATH", bin)
+
+			err := captureOverlay(upperDir, types.OverlayManifest{}, checkpointDir, logr.Discard())
+			var full *DumpSpaceError
+			require.ErrorAs(t, err, &full)
+			assert.Equal(t, checkpointDir, full.Dir)
+			assert.NoFileExists(t, filepath.Join(checkpointDir, "rootfs-diff.tar"))
+		})
+	}
+}
+
 // writeOverlayTestDump writes the images criu.ReadReferencedPaths reads: the
 // root task, PID 1, is in mount namespace 13, whose root mount has a tmpfs at
 // /cache.

@@ -61,6 +61,47 @@ If a `SnapshotJob` created it, create a new `SnapshotJob` with the probe fixed
 in `podSnapshotTemplate.containers` instead: the `SnapshotJob` copies its
 template into the `PodSnapshot` it creates.
 
+## A Pod Group Member Fails Without Reaching a Step
+
+A member of a `PodGroupSnapshot` can fail before its checkpoint reaches a step.
+The reason is on the member's `PodSnapshot` and in the group's status:
+
+| Reason | Cause | What to do |
+| --- | --- | --- |
+| `InvalidPodGroupMember` | The content's `podGroup` membership is invalid, or the agent's group support is disabled | Let `PodGroupSnapshot` create member snapshots and enable pod groups on their agents. See [Pod Group Membership](../reference/api.md#pod-group-membership) |
+| `CoordinatorUnreachable` | The agent could not join its coordinator session. The join returned an error while time remained | Check the group resource and the agent log for the member's join error |
+| `DeadlineExceeded` | The attempt ran out of time | If the agent was waiting to join, check coordinator connectivity and that the coordinator Pod on the rank-0 member's node is Ready |
+| `CheckpointInterrupted` | The agent found a checkpoint that had already started. It tries to stop the recorded container. If it cannot stop it, the source may still be suspended | Check the member's message, then take a new `PodGroupSnapshot` |
+
+A member that fails before it starts is left as Snapshot found it. The
+`Started` condition on its `PodSnapshotContent` shows that it started. After an
+interruption, check the member's message to see whether the source may still
+be running or suspended.
+
+```bash
+kubectl get podgroupsnapshot <name> -n <ns> -o jsonpath='{.status.members}'
+```
+
+A member also waits for its `PodSnapshot` to bind to its
+`PodSnapshotContent` and for the capture store to become usable.
+It fails with `DeadlineExceeded` if either is still pending at the group deadline.
+Check the member's `status.boundSnapshotContentName` and its content's
+`spec.storage`. The agent logs `StoreUnavailable` with the cause each time a
+store lookup fails. Run `kubectl get snapshotstore <name>` to check that store.
+
+The `nvidia.com/snapshot-source-cleanup` finalizer protects the source
+while a member checkpoints. If the work order is being deleted, or the attempt
+failed and the member has no final status, check the agent log on the source
+node for pending cleanup.
+
+If the source node cannot return, remove the finalizer manually only after you
+verify that the recorded container stopped or permanently fence the node.
+
+If the work order shows `Started` without `startedContainerID`, the agent
+keeps the finalizer and later checkpoints of the same Pod wait. Identify the
+original container and verify that it stopped before you remove the finalizer
+manually.
+
 ## A Checkpoint Fails with `RetriesExhausted`
 
 The checkpoint was retried as often as its retry limit allows and failed every
@@ -120,7 +161,7 @@ Three different shortages, which need different fixes:
 | Reason | What ran out | What to do |
 | --- | --- | --- |
 | `StagingUnavailable` | The node's staging volume was occupied when the checkpoint needed it. An image the size check could not prove too large lands here too, since that check reads a floor rather than the final size. Retried only when the retry limit allows one, which by default it does not | Take the checkpoint again once staging frees. If it keeps happening, stagger the checkpoints sharing that node, or raise the retry limit so the agent waits for them: `spec.checkpointRetryLimit` on the `PodSnapshot` or `SnapshotJob`'s `podSnapshotTemplate`, or `config.checkpoint.defaultRetryLimit` for requests that set none. If it keeps happening against an empty volume, treat it as `ImageTooLarge`: the image does not fit after all |
-| `ImageTooLarge` | The image cannot fit the node's staging volume, however empty it is. The message gives the shortfall in bytes | Raise `pageBroker.staging.sizeLimit`. The chart lowers a cap its writers have no room under, to the smaller of `daemonset.resources.limits.memory` and `pageBroker.resources.limits.memory` less a reserve, so raise both of those with it. See [How the Cap Is Chosen](../operate/configure-storage.md#how-the-cap-is-chosen) |
+| `ImageTooLarge` | The image of a checkpoint that uses staging cannot fit the node's staging volume, however empty it is. The message gives the shortfall in bytes | Raise `pageBroker.staging.sizeLimit`. The chart lowers a cap its writers have no room under, to the smaller of `daemonset.resources.limits.memory` and `pageBroker.resources.limits.memory` less a reserve, so raise both of those with it. See [How the Cap Is Chosen](../operate/configure-storage.md#how-the-cap-is-chosen) |
 | `StoreExhausted` | The destination store is full. No retry on this node frees room there | Free space in the store, or point the checkpoint at one with room |
 
 `ImageTooLarge` is reported two ways: refused before the dump starts, from a
@@ -130,6 +171,42 @@ part-written. Both name the same shortfall.
 Whether the workload is still running after any of these: see
 [After a Failed Checkpoint, Is the Workload Still Running?](#after-a-failed-checkpoint-is-the-workload-still-running).
 
+## A Checkpoint Fails with `StoreUnavailable`
+
+The content is bound to a `SnapshotStore`, and the agent on the source Pod's
+node cannot use that store. The agent stops the attempt before it writes
+anything, and tries again until the retries of the `PodSnapshot` are used or the
+checkpoint deadline passes. The causes and fixes are the ones of a restore: see
+[A Restore Fails with `StoreUnavailable`](restores.md#a-restore-fails-with-storeunavailable).
+When the retries are used, the checkpoint fails with `RetriesExhausted`; see
+[A Checkpoint Fails with `RetriesExhausted`](#a-checkpoint-fails-with-retriesexhausted).
+With the default retry limit of `0`, the checkpoint fails at once with
+`StoreUnavailable`. Take the snapshot again once the store is usable. If an
+earlier attempt of the same checkpoint had suspended the source Pod, this failure
+can end it. Check the Pod events for `SourcePodTerminated`, and recreate the
+source Pod before you take the snapshot again.
+
+## The Data of a Deleted Snapshot Stays in the Store
+
+After you delete a `PodSnapshot`, its `PodSnapshotContent` can leave the data in
+the store. Three Events on the content say why:
+
+| Event | What it means | What to do |
+| --- | --- | --- |
+| `SnapshotsRetained` | The store has `reclaimPolicy: Retain`, or the directory has a `.retained` file. The operator keeps the directory | Nothing, when you want to keep the snapshot. To free the space, check that no content uses `artifacts/<content UID>/` in the store, then remove it by hand |
+| `OtherClusterSnapshotsSkipped` (Warning) | The `.origin` file of the directory names another cluster, so this cluster does not delete it | Check whether the other cluster still exists. If it does not, remove the directory by hand |
+| `StoreInactive` (Warning) | No `SnapshotStore` serves the content, so the cleanup waits and the finalizer stays | Run `kubectl get snapshotstore`, and fix or recreate the store of the content. Use the name that the content records and the same location. Cleanup goes on when that store is `Ready`. Content that records no store name goes on when any `Ready` store has its location |
+
+A content that records no artifact does not wait for a store that no
+`SnapshotStore` serves. A store that exists but cannot be used, for example
+because its claim is not mounted, still blocks the deletion. A sweep removes
+the directory of such a content. Sweeps run every
+`operator.artifactCleanup.scanInterval`, which is 10 minutes by default, and
+each sweep removes a limited number of directories. The removal needs an
+accessible store, a `.origin` file that names this cluster, and no `.retained`
+file, so it can take several sweeps. See
+[Keep Snapshots with Retain](../operate/configure-storage.md#keep-snapshots-with-retain).
+
 ## After a Failed Checkpoint, Is the Workload Still Running?
 
 A failure after the workload was suspended terminates the source Pod, unless the
@@ -137,6 +214,12 @@ agent resumes it for another attempt. The outcome is reported on that pod:
 `SourcePodResumed` when the agent put it back for another attempt,
 `SourcePodTerminated` when the checkpoint ended, and `SourcePodTerminationFailed`
 when it could not be stopped.
+
+For a group member that recorded `Started`, the agent uses the recorded
+container ID when it stops a source after failure. The member stays pending
+while the runtime cannot confirm cleanup. If the dump already ended the
+source, the checkpoint failure is recorded without a `SourcePodTerminated`
+event.
 
 ```bash
 kubectl get events -n <ns> --field-selector involvedObject.name=<source-pod>
@@ -208,6 +291,11 @@ answer before the checkpoint becomes destructive.
 
 ### admitting the pod group
 
+A group reports `Refused` if an unfinished `PodGroupSnapshot` already
+holds one of its source Pods. Check the condition's message for the group
+and Pod names. Wait for that group to finish or delete it before you retry.
+
+
 For a member of a pod group, the agent publishes the Pod's IP, then waits for
 every other member's and for every member to accept. The cuInterpose coordinator
 of every Pod that runs one inspects as its Pod's relay in the group, and the
@@ -231,10 +319,15 @@ source. For a pod group member, this happens after all members accept. If the
 write fails, the capture stops before CUDA or CRIU starts. A member reports
 `MemberFailed` to the group before the attempt deadline. If the deadline has
 passed, the coordinator determines the outcome, which can be `DeadlineExceeded`.
+If the agent loses the response to the start write, it fails the work order and
+leaves the source running. If the agent restarts before it records the failure,
+the new agent can find `Started` and stop the exact container recorded there.
 
 **Likely causes:**
 
 - The API server was unreachable or refused the status write
+- The `PodSnapshotContent` CRD is older than the agent and rejects `status.startedContainerID`.
+  [Apply the chart's CRDs](../operate/upgrade.md#manage-the-crds-yourself).
 - The `PodSnapshotContent` was deleted or already failed
 
 ```bash
