@@ -5,6 +5,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/lifecyclehooks"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
@@ -58,7 +60,9 @@ func (w *NodeController) containerRestarted(pod *corev1.Pod) bool {
 }
 
 // setRestoreInProgress sets the Pod's ended restore back in progress, so the
-// next run restores the restarted destinations. Until the cached Pod
+// next run restores the restarted destinations. A restarted destination whose
+// postRestore file is on a volume is ended instead, and when no other
+// destination restarted, Restored says why. Until the cached Pod
 // shows the restore in progress, it still shows the ended restore and its
 // record, so the Pod is read from the API server and checked again there.
 func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev1.Pod) error {
@@ -82,6 +86,16 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 		return nil
 	}
 	record, _ := w.restoreRecord(pod)
+	restarted, onVolume := w.splitNotRestoredAgain(ctx, pod, record, restarted)
+	var endErr error
+	for _, destination := range onVolume {
+		if err := w.endContainerNotRestoredAgain(ctx, pod, destination.name, record[destination.name], destination.running, destination.reason); err != nil {
+			endErr = errors.Join(endErr, err)
+		}
+	}
+	if len(restarted) == 0 {
+		return errors.Join(endErr, w.failNotRestoredAgain(ctx, pod, onVolume))
+	}
 	message := fmt.Sprintf("Restoring again: container(s) %s started after the restore ended", strings.Join(restarted, ", "))
 	_, err = w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress, message)
 	switch {
@@ -99,6 +113,132 @@ func (w *NodeController) setRestoreInProgress(ctx context.Context, cached *corev
 			"recorded_container_id", record[container], "running_container_id", restoreContainerIDFromStatus(pod, container))
 	}
 	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreRepeatedReason, message)
+	return endErr
+}
+
+// destinationNotRestoredAgain is a restarted destination whose postRestore
+// file is on a volume.
+type destinationNotRestoredAgain struct {
+	name, running, reason string
+}
+
+// notRestoredAgain reports a destination that runs a container other than
+// recorded, the one its restore ran in, and whose postRestore file is on a
+// volume. The volume still holds the file from that restore, and the agent
+// counts an existing file as the notification, so a process restored there
+// would resume while the agent still restores its GPU state. Such a
+// destination is not restored again.
+func notRestoredAgain(pod *corev1.Pod, file, destination, recorded, containerID string) (string, bool) {
+	if file == "" || recorded == "" || recorded == snapshotruntime.StripCRIScheme(containerID) {
+		return "", false
+	}
+	mountPath, onVolume := lifecyclehooks.VolumeMountPath(pod, destination, file)
+	if !onVolume {
+		return "", false
+	}
+	return fmt.Sprintf("not restored again: its postRestore file %s is on the volume mounted at %s, which still holds the file from the earlier restore", file, mountPath), true
+}
+
+// splitNotRestoredAgain takes the destinations that are not restored again
+// out of restarted. When the snapshot cannot be read, it takes none, and the
+// restore pass checks each destination again once its preflight read it.
+func (w *NodeController) splitNotRestoredAgain(ctx context.Context, pod *corev1.Pod, record map[string]string, restarted []string) ([]string, []destinationNotRestoredAgain) {
+	file, err := w.postRestoreFile(ctx, pod)
+	if err != nil || file == "" {
+		return restarted, nil
+	}
+	var again []string
+	var onVolume []destinationNotRestoredAgain
+	for _, destination := range restarted {
+		running := restoreContainerIDFromStatus(pod, destination)
+		if reason, skip := notRestoredAgain(pod, file, destination, record[destination], running); skip {
+			onVolume = append(onVolume, destinationNotRestoredAgain{name: destination, running: running, reason: reason})
+		} else {
+			again = append(again, destination)
+		}
+	}
+	return again, onVolume
+}
+
+// postRestoreFile returns the path of the snapshot's file postRestore action,
+// or "" without one.
+func (w *NodeController) postRestoreFile(ctx context.Context, pod *corev1.Pod) (string, error) {
+	snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
+	if err != nil {
+		return "", err
+	}
+	content, err := w.getPodSnapshotContentFromSnapshot(ctx, pod, snapshot)
+	if err != nil {
+		return "", err
+	}
+	source, err := singleTargetContainer(content.Spec.Source.PodRef.Containers)
+	if err != nil {
+		return "", err
+	}
+	return postRestoreFilePath(postRestoreAction(content, source)), nil
+}
+
+// endDestinationNotRestoredAgain ends the destination's container in a
+// restore pass. The result keeps the container the destination's restore ran
+// in, so each later container of the destination is ended too.
+func (w *NodeController) endDestinationNotRestoredAgain(ctx context.Context, pod *corev1.Pod, destination, recorded, containerID, reason string) restoreResult {
+	if err := w.endContainerNotRestoredAgain(ctx, pod, destination, recorded, containerID, reason); err != nil {
+		w.log.Error(err, "Failed to end a container that is not restored again",
+			"pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", destination)
+	}
+	return restoreResult{destination: destination, state: restoreResultFailed, reason: reason, containerID: recorded}
+}
+
+// endContainerNotRestoredAgain writes restore-failed in the container's
+// RestoreSentinelDirPath, so its restore proxy exits with code 112.
+func (w *NodeController) endContainerNotRestoredAgain(ctx context.Context, pod *corev1.Pod, destination, recorded, containerID, reason string) error {
+	containerID = snapshotruntime.StripCRIScheme(containerID)
+	hostPID, _, err := w.runtime.ResolveContainer(ctx, containerID)
+	if err != nil {
+		return fmt.Errorf("resolve container %q: %w", containerID, err)
+	}
+	ended, err := w.restoreSentinelExistsFn(hostPID, podcontract.RestoreFailedFile)
+	if err != nil {
+		return fmt.Errorf("check %s in container %q: %w", podcontract.RestoreFailedFile, containerID, err)
+	}
+	if ended {
+		return nil
+	}
+	w.log.Info("Not restoring a container again", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name), "container", destination,
+		"recorded_container_id", recorded, "running_container_id", containerID, "reason", reason)
+	if err := w.writeRestoreSentinelFn(hostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+		return fmt.Errorf("write %s in container %q: %w", podcontract.RestoreFailedFile, containerID, err)
+	}
+	return nil
+}
+
+// failNotRestoredAgain sets Restored to RestoreFailed for the destinations
+// that are not restored again, unless it already gives each one's reason.
+func (w *NodeController) failNotRestoredAgain(ctx context.Context, pod *corev1.Pod, onVolume []destinationNotRestoredAgain) error {
+	condition := findRestoredCondition(pod)
+	reasons := make([]string, 0, len(onVolume))
+	stated := condition != nil && condition.Status == corev1.ConditionFalse
+	for _, destination := range onVolume {
+		reason := fmt.Sprintf("%s: %s", destination.name, destination.reason)
+		reasons = append(reasons, reason)
+		stated = stated && strings.Contains(condition.Message, reason)
+	}
+	if stated {
+		return nil
+	}
+	message := fmt.Sprintf("Container(s) started again after the restore from PodSnapshot %s ended; %s",
+		pod.Annotations[podcontract.RestoreFromAnnotation], strings.Join(reasons, "; "))
+	_, err := w.applyFencedRestoredCondition(ctx, pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed, message)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case isLostRestoreFence(err):
+		return err
+	case err != nil:
+		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, restoreStatusUpdateFailedReason, err.Error())
+		return err
+	}
+	emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeWarning, podcontract.RestoreReasonFailed, message)
 	return nil
 }
 
