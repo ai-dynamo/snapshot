@@ -47,21 +47,29 @@ func (w *NodeController) keepRestoreRecord(pod *corev1.Pod, record map[string]st
 	w.handledRestores.Store(string(pod.UID), record)
 }
 
-// writeRestoreRecord writes record to the Pod's RestoreContainerIDsAnnotation.
-func (w *NodeController) writeRestoreRecord(ctx context.Context, pod *corev1.Pod, record map[string]string) error {
+// writeRestoreRecord writes record to the Pod's RestoreContainerIDsAnnotation,
+// fenced on the Pod's UID and, when it has one, on its resource version. It
+// returns the written Pod.
+func (w *NodeController) writeRestoreRecord(ctx context.Context, pod *corev1.Pod, record map[string]string) (*corev1.Pod, error) {
 	value := podcontract.FormatRestoreContainerIDs(record)
-	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+	metadata := map[string]any{
+		"uid":         pod.UID,
 		"annotations": map[string]string{podcontract.RestoreContainerIDsAnnotation: value},
-	}})
-	if err != nil {
-		return err
 	}
-	if _, err := w.clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, ktypes.MergePatchType, patch, metav1.PatchOptions{}); err != nil {
-		return fmt.Errorf("record the restored containers: %w", err)
+	if pod.ResourceVersion != "" {
+		metadata["resourceVersion"] = pod.ResourceVersion
+	}
+	patch, err := json.Marshal(map[string]any{"metadata": metadata})
+	if err != nil {
+		return nil, err
+	}
+	written, err := w.clientset.CoreV1().Pods(pod.Namespace).Patch(ctx, pod.Name, ktypes.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("record the restored containers: %w", err)
 	}
 	if pod.Annotations == nil {
 		pod.Annotations = map[string]string{}
 	}
 	pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = value
-	return nil
+	return written, nil
 }

@@ -36,6 +36,8 @@ struct CheckpointPublication {
   PublishedArtifact artifact;
   std::string pending_index;
   bool published = false;
+  // Origin record to write when the artifact has none. Empty writes nothing.
+  std::string origin;
 };
 
 // Engines reject operations they do not implement.
@@ -78,8 +80,9 @@ class TransferEngine {
       const PublishedArtifact* artifact = nullptr, Cancellation cancellation = {}) const;
 
   // Builds the checkpoint inventory before the caller reserves staging capacity.
-  virtual CheckpointInventory InspectCheckpoint(const Path& source, const PublishedArtifact* artifact = nullptr,
-      Cancellation cancellation = {}) const;
+  // destination is the storage that PrepareCheckpoint accepted.
+  virtual CheckpointInventory InspectCheckpoint(const Path& source, const StorageBackend& destination,
+      const PublishedArtifact* artifact = nullptr, Cancellation cancellation = {}) const;
 
   // Publishes a checkpoint after admission, rejecting destination conflicts.
   virtual void PublishCheckpoint(const Path& source, const StorageBackend& destination, CheckpointInventory inventory,
@@ -89,7 +92,8 @@ class TransferEngine {
   // Resolves a logical target into a publication descriptor, if artifacts are supported.
   virtual PublishedArtifact ResolveArtifactTarget(const ArtifactTarget& target) const;
 
-  // Validates a publication descriptor, or rejects unsupported artifacts.
-  virtual void ValidateArtifact(const PublishedArtifact& artifact) const;
+  // Validates a publication descriptor, or rejects unsupported artifacts. storage
+  // is the store that the request names; an empty one selects the startup store.
+  virtual void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage = {}) const;
 };
 }  // namespace snapshot::pagebroker
