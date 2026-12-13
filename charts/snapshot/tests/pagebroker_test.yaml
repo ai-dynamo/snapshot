@@ -85,8 +85,10 @@ tests:
             - "16"
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
 
-  - it: passes store identity when the artifact backend is explicitly enabled
+  - it: passes only the limits file as the storage config on a PVC install when the artifact backend is enabled
     template: templates/daemonset.yaml
     set:
       pageBroker.artifactAddressing: true
@@ -102,7 +104,7 @@ tests:
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
             - --storage-config
-            - /etc/snapshot/storage.yaml
+            - /etc/snapshot/pagebroker-s3-limits.json
 
   - it: mounts the checkpoint PVC in both containers at the same path
     template: templates/daemonset.yaml
@@ -268,6 +270,8 @@ tests:
             - "16"
             - --custom-storage-staging-bytes-per-gpu
             - "4294967296"
+            - --storage-config
+            - /etc/snapshot/pagebroker-s3-limits.json
 
 
   - it: applies the configured pinned-memory budget to the owning process
@@ -427,7 +431,7 @@ tests:
             - --storage-config
             - /etc/snapshot-s3/pagebroker-s3-config.json
 
-  - it: mounts the shared S3 credentials file into the PageBroker container only
+  - it: mounts no S3 credentials Secret into any container
     template: templates/daemonset.yaml
     set:
       storage.type: s3
@@ -437,32 +441,22 @@ tests:
       storage.s3.credentialsSecretRef: snapshot-s3-credentials
     asserts:
       - notContains:
-          path: spec.template.spec.containers[?(@.name == "agent")].env
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
           content:
             name: AWS_SHARED_CREDENTIALS_FILE
+          any: true
+      - notContains:
+          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
+          content:
+            name: s3-credentials
           any: true
       - notContains:
           path: spec.template.spec.containers[?(@.name == "agent")].volumeMounts
           content:
             name: s3-credentials
           any: true
-      - contains:
-          path: spec.template.spec.containers[?(@.name == "pagebroker")].env
-          content:
-            name: AWS_SHARED_CREDENTIALS_FILE
-            value: /etc/snapshot-s3-credentials/credentials
-      - contains:
-          path: spec.template.spec.containers[?(@.name == "pagebroker")].volumeMounts
-          content:
-            name: s3-credentials
-            mountPath: /etc/snapshot-s3-credentials
-            readOnly: true
-      - contains:
+      - notContains:
           path: spec.template.spec.volumes
           content:
             name: s3-credentials
-            secret:
-              secretName: snapshot-s3-credentials
-              items:
-                - key: credentials
-                  path: credentials
+          any: true
