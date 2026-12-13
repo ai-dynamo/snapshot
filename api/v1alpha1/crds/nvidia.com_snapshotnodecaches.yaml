@@ -62,7 +62,7 @@ spec:
                       type: string
                     contentUID:
                       description: ContentUID is the UID of the PodSnapshotContent.
-                      maxLength: 63
+                      maxLength: 36
                       minLength: 1
                       type: string
                     name:
@@ -154,7 +154,7 @@ spec:
                       type: integer
                     contentUID:
                       description: ContentUID is the UID of the PodSnapshotContent.
-                      maxLength: 63
+                      maxLength: 36
                       minLength: 1
                       type: string
                     lastFailureTime:

@@ -116,6 +116,9 @@ Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
 CRDs already up to date, no changes applied  {"count": 9}
 ```
 
+A CRD that the upgrade adds shows `"action": "created"`, and the last line is
+then `CRDs installed`.
+
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
 recreates it when the operator image tag changes, and every release changes the
 tag. If you pin a tag that does not change, such as `latest`, restart the

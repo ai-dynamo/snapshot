@@ -6,6 +6,7 @@
 package crdinstaller_test
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -196,4 +198,66 @@ func TestSnapshotNodeCacheStatusAdmission(t *testing.T) {
 			}
 		})
 	}
+}
+
+// padded returns a name of the given length that is unique for i.
+func padded(prefix string, i, length int) string {
+	name := fmt.Sprintf("%s-%d-", prefix, i)
+	return name + strings.Repeat("x", length-len(name))
+}
+
+// TestSnapshotNodeCacheLargestObjectIsStored writes the largest object that
+// the bounds allow when the node writes messages of at most
+// NodeCacheMaxMessageLength bytes. The API server must store it.
+func TestSnapshotNodeCacheLargestObjectIsStored(t *testing.T) {
+	const (
+		namespaceLength = 63
+		nameLength      = 253
+		uidLength       = 36
+	)
+	cl := startNodeCacheEnvironment(t)
+	cache := &snapshotv1.SnapshotNodeCache{ObjectMeta: metav1.ObjectMeta{Name: padded("node", 0, nameLength)}}
+	for i := range snapshotv1.NodeCacheMaxSnapshots {
+		entry := snapshotv1.NodeCacheSnapshot{
+			Namespace:           padded("ns", i, namespaceLength),
+			Name:                padded("snapshot", i, nameLength),
+			ContentUID:          padded("uid", i, uidLength),
+			ContentName:         padded("content", i, nameLength),
+			UnlistedPolicyCount: 1000000,
+		}
+		for policy := range snapshotv1.NodeCacheMaxPolicies {
+			entry.Policies = append(entry.Policies, padded("policy", policy, nameLength))
+		}
+		cache.Spec.Snapshots = append(cache.Spec.Snapshots, entry)
+	}
+	cache.Spec.Snapshots[0].Source = &snapshotv1.NodeCacheSource{From: snapshotv1.NodeCacheSourceFromStore}
+	cache.Spec.UnlistedSnapshotCount = 1000000
+	require.NoError(t, cl.Create(t.Context(), cache))
+
+	now := metav1.Now()
+	size := resource.MustParse("999999999999999")
+	cache.Status.UpdatedAt = &now
+	cache.Status.Used = &size
+	cache.Status.MaxSize = &size
+	for _, entry := range cache.Spec.Snapshots {
+		cache.Status.Snapshots = append(cache.Status.Snapshots, snapshotv1.NodeCacheSnapshotStatus{
+			Namespace:       entry.Namespace,
+			Name:            entry.Name,
+			ContentUID:      entry.ContentUID,
+			State:           snapshotv1.NodeCacheCopyFailed,
+			Reason:          snapshotv1.NodeCacheCopyRetriesExhausted,
+			Message:         strings.Repeat("m", snapshotv1.NodeCacheMaxMessageLength),
+			Attempts:        snapshotv1.NodeCacheMaxAttempts,
+			LastFailureTime: &now,
+			Size:            &size,
+		})
+	}
+	require.NoError(t, cl.Status().Update(t.Context(), cache))
+
+	stored := &snapshotv1.SnapshotNodeCache{}
+	require.NoError(t, cl.Get(t.Context(), client.ObjectKeyFromObject(cache), stored))
+	require.Len(t, stored.Status.Snapshots, snapshotv1.NodeCacheMaxSnapshots)
+	encoded, err := json.Marshal(stored)
+	require.NoError(t, err)
+	t.Logf("stored object: %d bytes", len(encoded))
 }

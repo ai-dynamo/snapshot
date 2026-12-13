@@ -8,8 +8,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// The bounds below keep a SnapshotNodeCache under the size limit of an API
-// object. Names beyond them are counted, not listed.
+// The bounds below keep a SnapshotNodeCache under the size limit of a stored
+// object, about 1.5 MiB. With both lists full, every name at its longest and
+// every message at its longest, the object is about 1.3 MB. Names beyond the
+// bounds are counted, not listed.
 const (
 	// NodeCacheMaxSnapshots is the most copies one SnapshotNodeCache lists.
 	NodeCacheMaxSnapshots = 500
@@ -17,7 +19,9 @@ const (
 	NodeCacheMaxPolicies = 4
 	// NodeCacheMaxAttempts is the number of fill attempts for one copy.
 	NodeCacheMaxAttempts = 3
-	// NodeCacheMaxMessageLength is the longest failure message of one copy.
+	// NodeCacheMaxMessageLength is the longest failure message of one copy. The
+	// node writes at most this number of bytes and cuts on a character
+	// boundary. The schema counts characters, so it allows a larger message.
 	NodeCacheMaxMessageLength = 256
 )
 
@@ -85,7 +89,7 @@ type NodeCacheSnapshot struct {
 
 	// ContentUID is the UID of the PodSnapshotContent.
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:MaxLength=36
 	ContentUID string `json:"contentUID"`
 
 	// ContentName is the name of the PodSnapshotContent.
@@ -155,7 +159,7 @@ type NodeCacheSnapshotStatus struct {
 
 	// ContentUID is the UID of the PodSnapshotContent.
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:MaxLength=36
 	ContentUID string `json:"contentUID"`
 
 	// State is the state of the copy.
