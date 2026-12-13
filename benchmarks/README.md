@@ -31,8 +31,8 @@ per model, so they run manually, outside the e2e CI suite.
 - `snapshot_benchmarks/engines/` — vLLM, SGLang and TRT-LLM adapters that load
   the corresponding guide deployment templates, or for SGLang their copy in
   `workloads/sglang/`
-- `workloads/sglang/` — a copy of the SGLang guide's `app.py` program and
-  manifests, so the guide can change without changing the benchmark runs
+- `workloads/sglang/` — the `app.py` program and manifests that the SGLang
+  guide used before it moved to SGLang's own checkpoint routes
 - `snapshot_benchmarks/measurement.py` — collects clocks, artifact sizes and inference checks
 - `snapshot_benchmarks/timing.py` — computes restore phases from agent and application clocks
 - `snapshot_benchmarks/analysis/` — classifies startup spans
