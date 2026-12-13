@@ -3,12 +3,15 @@
 
 #include "broker.hpp"
 
+#include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <filesystem>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -28,6 +31,7 @@ namespace {
 
 constexpr char kRestoreStagingDirectory[] = "restore";
 constexpr char kCheckpointStagingDirectory[] = "checkpoint";
+constexpr char kNodeCacheFillDirectory[] = ".fill";
 
 constexpr auto kGpuAbortTimeout = std::chrono::seconds{30};
 constexpr auto kTerminalTransactionRetention = std::chrono::hours(1);
@@ -121,6 +125,77 @@ HasAvailableSpace(const Path& filesystem, uintmax_t required_bytes)
 {
   struct statvfs stat {};
   return statvfs(filesystem.c_str(), &stat) == 0 && uintmax_t(stat.f_bavail) * stat.f_frsize >= required_bytes;
+}
+
+// A failed query is a storage error, not a full disk.
+uintmax_t
+AvailableBytes(const Path& filesystem)
+{
+  struct statvfs stat {};
+  if (statvfs(filesystem.c_str(), &stat) != 0)
+    throw std::system_error(errno, std::generic_category(), "check node cache disk space");
+  return uintmax_t(stat.f_bavail) * stat.f_frsize;
+}
+
+void
+EnsureNodeCacheDirectory(const Path& directory)
+{
+  if (mkdir(directory.c_str(), S_IRWXU) == 0)
+    return;
+  const int error = errno;
+  if (error != EEXIST)
+    throw std::system_error(error, std::generic_category(), "create node cache directory");
+  if (!fs::is_directory(fs::symlink_status(directory)))
+    throw TransferError(Failure::STORAGE_ERROR, "node cache path must be a directory");
+}
+
+Failure::Code
+NodeCacheFailureCode(const std::exception& error)
+{
+  const auto* system_error = dynamic_cast<const std::system_error*>(&error);
+  if (system_error && system_error->code() == std::errc::no_space_on_device)
+    return Failure::NODE_CACHE_SIZE_LIMIT;
+  return TransferFailureCode(error);
+}
+
+// Checks the request alone, before a transaction exists.
+void
+ValidateNodeCacheFill(const v1::FillNodeCacheRequest& fill)
+{
+  if (fill.sources().empty())
+    throw std::invalid_argument("node cache fill requires at least one source");
+  std::set<std::string> containers;
+  for (const auto& source : fill.sources()) {
+    filesystem_storage::ValidateArtifactIdentity(fill.content_uid(), source.container_name());
+    if (!containers.insert(source.container_name()).second)
+      throw std::invalid_argument("node cache fill has duplicate container names");
+    if (!source.artifact().storage().has_filesystem())
+      throw std::invalid_argument("node cache fill requires a filesystem store");
+  }
+}
+
+// Prepares every source and returns their total size. Fails with the size
+// limit when the total exceeds the room that the request allows.
+uintmax_t
+PrepareNodeCacheSources(const v1::FillNodeCacheRequest& fill, const TransferEngine& engine,
+    const Cancellation& cancellation, std::vector<PreparedRestore>& publications)
+{
+  uintmax_t size_bytes = 0;
+  publications.reserve(fill.sources_size());
+  for (const auto& source : fill.sources()) {
+    cancellation.ThrowIfCancelled();
+    const auto& artifact = source.artifact();
+    engine.ValidateArtifact(artifact);
+    auto prepared = engine.PrepareRestore(filesystem_storage::ArtifactDirectory(artifact), cancellation,
+        &artifact, false, TransferMode::FullCopy);
+    cancellation.ThrowIfCancelled();
+    const auto publication_bytes = prepared.inventory.size_bytes();
+    if (publication_bytes > fill.free_bytes() - size_bytes)
+      throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "node cache size limit exceeded");
+    size_bytes += publication_bytes;
+    publications.push_back(std::move(prepared));
+  }
+  return size_bytes;
 }
 
 Path
@@ -295,7 +370,9 @@ class GpuCompletion {
 Broker::Broker(Path staging_root, Path storage_root, gpu::GpuEnginePtr gpu_engine,
     std::optional<S3Config> config, std::chrono::seconds lifetime, model_streamer::settings::Options model_streamer,
     Path node_cache_root, Path filesystem_store_root, unsigned request_store_transactions)
-    : staging_root_(fs::weakly_canonical(std::move(staging_root))), gpu_engine_(std::move(gpu_engine))
+    : staging_root_(fs::weakly_canonical(std::move(staging_root))),
+      node_cache_root_(node_cache_root.empty() ? Path{} : fs::weakly_canonical(node_cache_root)),
+      gpu_engine_(std::move(gpu_engine))
 {
   // A configuration with no store ID holds only the limits of the stores that requests name.
   startup_store_ = config && !config->store_id.empty();
@@ -541,6 +618,9 @@ Broker::HandleRequest(const Request& request)
         ValidateArtifactMetadata(request.get_artifact_metadata());
         response = Metadata(request);
         break;
+      case Request::kFillNodeCache:
+        response = FillNodeCache(request);
+        break;
       case Request::kPrepareStagedCheckpoint:
         response = PrepareCheckpoint(request);
         break;
@@ -642,6 +722,73 @@ Broker::Restore(const Request& request)
   const auto& source = RequireFilesystemSource(operation.source());
   const auto& engine = Engine(operation.io_engine());
   return StageRestore(request, source, engine);
+}
+
+Response
+Broker::FillNodeCache(const Request& request)
+{
+  const auto& fill = request.fill_node_cache();
+  if (node_cache_root_.empty())
+    throw std::invalid_argument("node cache root is required");
+  ValidateNodeCacheFill(fill);
+
+  const Path fill_root = node_cache_root_ / kNodeCacheFillDirectory;
+  const Path fill_directory = fill_root / (fill.content_uid() + "." + request.transaction_id());
+  const Path artifacts_root = node_cache_root_ / kArtifactsDirectory;
+  const Path final_directory = artifacts_root / fill.content_uid();
+  auto transaction = CreateOrGetTransaction(request.transaction_id());
+  std::lock_guard lock(transaction->mutex());
+  if (transaction->state() != Transaction::State::NEW)
+    return Fail(request, Failure::TRANSACTION_CONFLICT, "node cache fill transaction conflicts");
+
+  bool owned = false;
+  try {
+    const auto artifacts_status = fs::symlink_status(artifacts_root);
+    if (fs::exists(artifacts_status) && !fs::is_directory(artifacts_status))
+      throw TransferError(Failure::STORAGE_ERROR, "node cache artifacts path must be a directory");
+    if (fs::exists(fs::symlink_status(final_directory)))
+      return RejectBeforeOwnership(request, transaction, Failure::TRANSACTION_CONFLICT, "node cache copy already exists");
+
+    const auto lifetime = fill.lifetime_seconds() == 0 ? lifetime_ : std::chrono::seconds(fill.lifetime_seconds());
+    transaction->PrepareTransfer(nullptr, 0, nullptr, lifetime);
+    transaction->set_state(Transaction::State::PREPARING);
+    const auto cancellation = transaction->cancellation();
+    const auto& engine = FilesystemArtifactEngine();
+
+    std::vector<PreparedRestore> publications;
+    const auto size_bytes = PrepareNodeCacheSources(fill, engine, cancellation, publications);
+    if (AvailableBytes(node_cache_root_) < size_bytes)
+      throw TransferError(Failure::NODE_CACHE_SIZE_LIMIT, "insufficient node cache disk space");
+
+    cancellation.ThrowIfCancelled();
+    EnsureNodeCacheDirectory(fill_root);
+    filesystem_storage::CreateDirectoryExclusive(fill_directory, fs::perms::owner_all);
+    owned = true;
+    transaction->OwnDirectory(fill_directory);
+    const Path container_root = fill_directory / kContainersDirectory;
+    fs::create_directory(container_root);
+    for (int i = 0; i < fill.sources_size(); ++i) {
+      cancellation.ThrowIfCancelled();
+      engine.StageRestore(std::move(publications[i]), container_root / fill.sources(i).container_name(), cancellation);
+    }
+    cancellation.ThrowIfCancelled();
+    filesystem_storage::SyncFilesystem(fill_directory);
+    cancellation.ThrowIfCancelled();
+
+    auto response = Reply(request);
+    response.mutable_fill_node_cache_complete()->set_size_bytes(size_bytes);
+    transaction->set_descriptor(NodeCacheFillDescriptor(fill_directory, final_directory));
+    transaction->set_state(Transaction::State::STAGED);
+    return response;
+  }
+  catch (const std::exception& error) {
+    const auto code = NodeCacheFailureCode(error);
+    if (!owned) {
+      const auto failure = dynamic_cast<const std::invalid_argument*>(&error) ? Failure::INVALID_REQUEST : code;
+      return RejectBeforeOwnership(request, transaction, failure, error.what());
+    }
+    return AbortStaging(request, *transaction, fill_directory, TransferError(code, error.what()));
+  }
 }
 
 Response
@@ -847,6 +994,26 @@ Broker::Commit(const Request& request)
 
   if (const auto* restore = std::get_if<RestoreTransactionDescriptor>(&transaction->descriptor())) {
     return CleanupRestore(request, *transaction, *restore);
+  }
+
+  if (const auto* fill = std::get_if<NodeCacheFillDescriptor>(&transaction->descriptor())) {
+    // The fill synced the files before it reported success. A crash leaves the
+    // copy whole, either published or under the fill directory. A crash can
+    // also lose the rename, which leaves the copy under the fill directory.
+    try {
+      EnsureNodeCacheDirectory(fill->final_directory().parent_path());
+      transaction->cancellation().ThrowIfCancelled();
+      filesystem_storage::RenameNoReplace(fill->fill_directory(), fill->final_directory());
+    }
+    catch (const std::exception& error) {
+      return Fail(request, NodeCacheFailureCode(error), error.what());
+    }
+    // Publication already succeeded. The reaper retries any ownership cleanup.
+    std::error_code cleanup_error;
+    transaction->RemoveStaging(fill->fill_directory(), cleanup_error);
+    (void)transaction->TryClearDescriptor();
+    transaction->set_state(Transaction::State::COMMITTED);
+    return CommitSucceeded(request);
   }
 
   const auto* checkpoint = std::get_if<CheckpointTransactionDescriptor>(&transaction->descriptor());

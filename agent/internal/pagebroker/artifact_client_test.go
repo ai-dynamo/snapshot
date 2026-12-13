@@ -145,6 +145,51 @@ func TestArtifactAndLegacySelectors(t *testing.T) {
 	}
 }
 
+func TestFillNodeCacheReturnsSize(t *testing.T) {
+	artifact := testPublication()
+	artifact.ArtifactHandle = "artifacts/content-1/containers/main"
+	artifact.Storage = filesystem("/checkpoints/store")
+	sources := []*NodeCacheSource{{ContainerName: "main", Artifact: artifact}}
+	client := artifactTestServer(t, func(connection net.Conn, request *Request) error {
+		want := &FillNodeCacheRequest{
+			ContentUid: "content-1", Sources: sources, FreeBytes: 64, LifetimeSeconds: 2,
+		}
+		if request.GetTransactionId() != "fill" || !proto.Equal(request.GetFillNodeCache(), want) {
+			return fmt.Errorf("unexpected fill request: %v", request)
+		}
+		return sendResponse(connection, replyFor(request, &Response_FillNodeCacheComplete{
+			FillNodeCacheComplete: &FillNodeCacheComplete{SizeBytes: 32},
+		}))
+	})
+	size, err := client.FillNodeCache(t.Context(), "fill", "content-1", sources, 64, 1500*time.Millisecond)
+	if err != nil || size != 32 {
+		t.Fatalf("FillNodeCache = %d, %v, want 32, nil", size, err)
+	}
+}
+
+func TestFillNodeCacheValidatesBeforeRequest(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		contentUID string
+		sources    []*NodeCacheSource
+		lifetime   time.Duration
+		wantError  string
+	}{
+		{name: "missing content UID", sources: []*NodeCacheSource{{}}, wantError: "requires a content UID and sources"},
+		{name: "missing sources", contentUID: "content-1", wantError: "requires a content UID and sources"},
+		{name: "negative lifetime", contentUID: "content-1", sources: []*NodeCacheSource{{}}, lifetime: -time.Second, wantError: "must be nonnegative"},
+		{name: "large lifetime", contentUID: "content-1", sources: []*NodeCacheSource{{}}, lifetime: 1 << 62, wantError: "exceeds the protocol limit"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var client Client
+			_, err := client.FillNodeCache(t.Context(), "fill", tc.contentUID, tc.sources, 0, tc.lifetime)
+			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("FillNodeCache error = %v, want %q", err, tc.wantError)
+			}
+		})
+	}
+}
+
 func TestCheckpointCommitRetainsDescriptorAcrossLostReply(t *testing.T) {
 	artifact := testPublication()
 	var previousID string

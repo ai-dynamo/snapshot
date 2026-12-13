@@ -40,6 +40,10 @@ class InterruptingEngine : public TransferEngine {
   using Callback = std::function<void(Boundary, Cancellation)>;
   InterruptingEngine(const Path& storage, Callback callback) : posix_(storage), callback_(std::move(callback)) {}
   IoEngine type() const override { return IoEngine::POSIX_COPY; }
+  void ValidateArtifact(const PublishedArtifact& artifact, const StorageBackend& storage) const override
+  {
+    posix_.ValidateArtifact(artifact, storage);
+  }
   PreparedRestore PrepareRestore(const StorageBackend& source, Cancellation cancellation,
       const PublishedArtifact* artifact, bool metadata_only, TransferMode mode) const override
   {

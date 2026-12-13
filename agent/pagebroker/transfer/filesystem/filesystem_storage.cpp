@@ -4,6 +4,7 @@
 #include "filesystem_storage.hpp"
 
 #include <fcntl.h>
+#include <sys/sendfile.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,6 +31,9 @@ namespace fs = std::filesystem;
 namespace {
 constexpr std::size_t kMaxArtifactUidBytes = 256;
 constexpr std::size_t kMaxContainerNameBytes = 63;
+// Bytes that one sendfile call copies before the next cancellation check. A
+// cancelled copy stops after at most one chunk; a larger chunk needs fewer calls.
+constexpr std::size_t kSendfileChunkBytes = 64 * 1024 * 1024;
 
 // Creates a file that does not exist and syncs its bytes. Returns false when
 // the name exists. A failed write removes the partial file.
@@ -333,7 +337,59 @@ RemoveStaging(const Path& directory)
 }
 
 void
-StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
+SyncFilesystem(const Path& directory)
+{
+  const auto descriptor = OpenDirectory(directory);
+  if (syncfs(descriptor.get()) != 0)
+    throw std::system_error(errno, std::generic_category(), "sync publication filesystem");
+}
+
+void
+RenameNoReplace(const Path& from, const Path& to)
+{
+  if (renameat2(AT_FDCWD, from.c_str(), AT_FDCWD, to.c_str(), RENAME_NOREPLACE) == 0)
+    return;
+  const int error = errno;
+  if (error == EEXIST)
+    throw TransferError(Failure::TRANSACTION_CONFLICT, "publication destination already exists");
+  throw std::system_error(error, std::generic_category(), "rename publication");
+}
+
+namespace {
+void
+CopyFile(const Path& source, const Path& destination, const Cancellation& cancellation)
+{
+  const FileDescriptor source_fd(open(source.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW));
+  if (source_fd.get() < 0)
+    throw std::system_error(errno, std::generic_category(), "open publication file");
+  cancellation.ThrowIfCancelled();
+  const FileDescriptor destination_fd(open(destination.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600));
+  if (destination_fd.get() < 0)
+    throw std::system_error(errno, std::generic_category(), "create publication file");
+
+  for (;;) {
+    cancellation.ThrowIfCancelled();
+    const auto count = sendfile(destination_fd.get(), source_fd.get(), nullptr, kSendfileChunkBytes);
+    if (count == 0)
+      return;
+    if (count < 0 && errno != EINTR)
+      throw std::system_error(errno, std::generic_category(), "copy publication file");
+  }
+}
+
+// A restore keeps fs::copy_file, which keeps the mode of the source file when
+// the inventory records none.
+void
+CopyWholeFile(const Path& source, const Path& destination, const Cancellation&)
+{
+  fs::copy_file(source, destination);
+}
+
+using FileCopy = void (*)(const Path& source, const Path& destination, const Cancellation& cancellation);
+
+void
+CopyTree(const CheckpointInventory& inventory, const Path& destination, const Cancellation& cancellation,
+    FileCopy copy_file)
 {
   cancellation.ThrowIfCancelled();
   for (const auto& directory : inventory.directories) {
@@ -351,7 +407,7 @@ StageRestore(const CheckpointInventory& inventory, const Path& destination, Canc
   }
   for (const auto& file : inventory.files) {
     cancellation.ThrowIfCancelled();
-    fs::copy_file(file.source_locator, destination / file.relative_path);
+    copy_file(file.source_locator, destination / file.relative_path, cancellation);
     cancellation.ThrowIfCancelled();
     if (file.permissions != fs::perms::unknown)
       fs::permissions(destination / file.relative_path, file.permissions);
@@ -366,6 +422,20 @@ StageRestore(const CheckpointInventory& inventory, const Path& destination, Canc
   if (inventory.root_permissions != fs::perms::unknown)
     fs::permissions(destination, inventory.root_permissions);
   cancellation.ThrowIfCancelled();
+}
+
+}  // namespace
+
+void
+StageRestore(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
+{
+  CopyTree(inventory, destination, cancellation, CopyWholeFile);
+}
+
+void
+CopyPublication(const CheckpointInventory& inventory, const Path& destination, Cancellation cancellation)
+{
+  CopyTree(inventory, destination, cancellation, CopyFile);
 }
 
 namespace {
@@ -467,6 +537,8 @@ PrepareRestore(const StorageBackend& source, const Path& storage_root, TransferM
     prepared.inventory = BuildManifestInventory(prepared.local_source);
   else if (mode == TransferMode::Staged)
     prepared.inventory = BuildCpuRestoreInventory(prepared.local_source, cancellation);
+  else if (mode == TransferMode::FullCopy)
+    prepared.inventory = BuildCheckpointInventory(prepared.local_source, cancellation);
   return prepared;
 }
 

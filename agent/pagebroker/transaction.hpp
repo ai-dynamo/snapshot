@@ -16,6 +16,7 @@
 
 #include "checkpoint_transaction_descriptor.hpp"
 #include "cancellation.hpp"
+#include "node_cache_fill_descriptor.hpp"
 #include "restore_transaction_descriptor.hpp"
 #include "gpu/engine.hpp"
 #include "transaction_defaults.hpp"
@@ -40,7 +41,8 @@ class Transaction {
   Transaction(const Transaction&) = delete;
   Transaction& operator=(const Transaction&) = delete;
   enum class State { NEW, PREPARING, STAGED, ABORTING, COMMITTED, ABORTED };
-  using Descriptor = std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor>;
+  using Descriptor =
+      std::variant<std::monostate, RestoreTransactionDescriptor, CheckpointTransactionDescriptor, NodeCacheFillDescriptor>;
 
   struct GpuRequest {
     gpu::Direction direction;
