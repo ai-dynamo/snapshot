@@ -725,9 +725,11 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		return
 	} else if handled {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
+		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
 		return
 	} else if isRestoreTerminal(pod) {
 		requeue = w.handleTerminalRestorePod(ctx, pod)
+		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
 		return
 	}
 	if pod.DeletionTimestamp != nil {
