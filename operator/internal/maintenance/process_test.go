@@ -45,7 +45,20 @@ func prepareTestArtifactRoot(t *testing.T, uid string) (string, string) {
 	require.NoError(t, err)
 	require.NoError(t, os.MkdirAll(filepath.Join(root, ".tmp"), 0o750))
 	require.NoError(t, os.WriteFile(filepath.Join(root, ".tmp", "partial"), []byte("x"), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(root, "containers", "main"), 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(root, "containers", "main", "checkpoint"), []byte("x"), 0o600))
 	return base, root
+}
+
+// withHandle records the handle of one published container on the content.
+func withHandle(content *snapshotv1alpha1.PodSnapshotContent) *snapshotv1alpha1.PodSnapshotContent {
+	content.Status.Storage = &snapshotv1alpha1.CheckpointStorageStatus{
+		Artifacts: []snapshotv1alpha1.PublishedContainerArtifact{{
+			ContainerName:  "main",
+			ArtifactHandle: "artifacts/" + string(content.UID) + "/containers/main",
+		}},
+	}
+	return content
 }
 
 func testConfig(basePath string) operatortypes.ArtifactCleanupConfig {
@@ -79,7 +92,8 @@ func TestProcessDeleteContentRequiresConfiguredStore(t *testing.T) {
 			require.NoError(t, q.client.Get(context.Background(), client.ObjectKeyFromObject(content), current))
 			if tt.wantMatch {
 				require.NoError(t, err)
-				assert.NoDirExists(t, root)
+				assert.NoDirExists(t, filepath.Join(root, "containers", "main"))
+				assert.DirExists(t, root, "the sweep removes the rest of the directory")
 				assert.Equal(t, []string{"example.com/keep"}, current.Finalizers)
 			} else {
 				require.ErrorIs(t, err, coordination.ErrStoreMismatch)
@@ -125,11 +139,13 @@ func TestProcessDeleteContentRemovesRootAndFinalizer(t *testing.T) {
 		Name: "content", UID: types.UID("uid-2"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{"example.com/other", PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, _ := newTestQueue(t, base, content)
 
 	require.NoError(t, q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-2")))
-	_, err := os.Lstat(root)
+	_, err := os.Lstat(filepath.Join(root, "containers", "main"))
 	require.True(t, os.IsNotExist(err))
+	require.DirExists(t, filepath.Join(root, ".tmp"), "only the recorded handle is removed")
 
 	current := &snapshotv1alpha1.PodSnapshotContent{}
 	require.NoError(t, q.client.Get(context.Background(), client.ObjectKey{Name: content.Name}, current))
@@ -167,6 +183,7 @@ func TestProcessDeleteContentRetainsFinalizerWhenRootIsUnsafe(t *testing.T) {
 		Name: "content", UID: types.UID("uid-3"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, recorder := newTestQueue(t, base, content)
 
 	err = q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-3"))
@@ -191,6 +208,7 @@ func TestProcessDeleteContentRetainsFinalizerWhenArtifactsRootIsSymlink(t *testi
 		Name: "content", UID: types.UID("uid-4"), ResourceVersion: "1", DeletionTimestamp: &now,
 		Finalizers: []string{PodSnapshotContentArtifactCleanupFinalizer},
 	}}
+	withHandle(content)
 	q, recorder := newTestQueue(t, base, content)
 
 	err = q.processDeleteContent(context.Background(), newDeleteContentKey("content", "uid-4"))
@@ -268,7 +286,8 @@ func emptyMetadataPage(list *metav1.PartialObjectMetadataList, resourceVersion, 
 }
 
 func TestProcessSweepDeletesOnFirstAuthoritativeAbsence(t *testing.T) {
-	base, root := prepareTestArtifactRoot(t, "orphan-uid")
+	base, root := prepareTestArtifactRoot(t, testUID(1))
+	writeTestOrigin(t, root)
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, options *client.ListOptions) error {
 		require.Equal(t, int64(500), options.Limit)
 		require.Empty(t, options.Continue)
@@ -276,21 +295,21 @@ func TestProcessSweepDeletesOnFirstAuthoritativeAbsence(t *testing.T) {
 		emptyMetadataPage(list, "10", "")
 		return nil
 	}}
-	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
+	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3, ClusterID: thisCluster}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
 	require.NoError(t, q.processSweep(context.Background(), log.Log))
 	_, err := os.Lstat(root)
 	require.True(t, os.IsNotExist(err))
 }
 
 func TestProcessSweepProtectsUIDOnFinalPage(t *testing.T) {
-	base, root := prepareTestArtifactRoot(t, "protected-uid")
+	base, root := prepareTestArtifactRoot(t, testUID(2))
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, options *client.ListOptions) error {
 		switch options.Continue {
 		case "":
 			emptyMetadataPage(list, "20", "next")
 		case "next":
 			emptyMetadataPage(list, "20", "")
-			list.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: types.UID("protected-uid")}}}
+			list.Items = []metav1.PartialObjectMetadata{{ObjectMeta: metav1.ObjectMeta{Name: "content", UID: types.UID(testUID(2))}}}
 		default:
 			return assert.AnError
 		}
@@ -304,7 +323,7 @@ func TestProcessSweepProtectsUIDOnFinalPage(t *testing.T) {
 }
 
 func TestProcessSweepFailsClosedAfterListAttemptsExhausted(t *testing.T) {
-	base, root := prepareTestArtifactRoot(t, "orphan-uid")
+	base, root := prepareTestArtifactRoot(t, testUID(1))
 	reader := &metadataReader{list: func(*metav1.PartialObjectMetadataList, *client.ListOptions) error {
 		return assert.AnError
 	}}
@@ -321,12 +340,13 @@ func TestProcessSweepProcessesBoundedBatch(t *testing.T) {
 		root, err := artifact.ResolveContentRoot(base, fmtUID(i))
 		require.NoError(t, err)
 		require.NoError(t, os.MkdirAll(root, 0o750))
+		writeTestOrigin(t, root)
 	}
 	reader := &metadataReader{list: func(list *metav1.PartialObjectMetadataList, _ *client.ListOptions) error {
 		emptyMetadataPage(list, "30", "")
 		return nil
 	}}
-	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
+	q := &Queue{apiReader: reader, config: operatortypes.ArtifactCleanupConfig{BasePath: base, BatchSize: 10, ListAttempts: 3, ClusterID: thisCluster}, registry: BackendRegistry{backends: map[string]Backend{backends.NamePVC: backends.NewPVCBackend(base)}}, configuredBackend: backends.NamePVC, locker: coordination.NewLocker()}
 	require.NoError(t, q.processSweep(context.Background(), log.Log))
 	artifactsRoot, err := artifact.ResolveRoot(base)
 	require.NoError(t, err)
@@ -340,8 +360,7 @@ func TestProcessSweepProcessesBoundedBatch(t *testing.T) {
 }
 
 func fmtUID(i int) string {
-	const hex = "0123456789"
-	return "uid-" + string(hex[i/10]) + string(hex[i%10])
+	return testUID(100 + i)
 }
 
 func TestProcessSweepEnqueuesOnlyPendingFinalizers(t *testing.T) {
@@ -464,14 +483,14 @@ func TestProcessDeleteContentSerializesOnSameArtifactKey(t *testing.T) {
 
 func boundTestContent(t *testing.T, name, uid string) *snapshotv1alpha1.PodSnapshotContent {
 	t.Helper()
-	return &snapshotv1alpha1.PodSnapshotContent{
+	return withHandle(&snapshotv1alpha1.PodSnapshotContent{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(uid), ResourceVersion: "1"},
 		Spec: snapshotv1alpha1.PodSnapshotContentSpec{
 			Storage: &snapshotv1alpha1.CheckpointStorageBinding{
 				StoreID: "store-v1-" + fixedHex(),
 			},
 		},
-	}
+	})
 }
 
 // fixedHex returns a syntactically valid 64-hex-character store ID suffix.
@@ -482,4 +501,11 @@ func fixedHex() string {
 		out[i] = hex[i%len(hex)]
 	}
 	return string(out)
+}
+
+// writeTestOrigin marks a directory as one of this cluster, as the operator does at binding.
+func writeTestOrigin(t *testing.T, root string) {
+	t.Helper()
+	require.NoError(t, os.MkdirAll(root, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(root, backends.MarkerOrigin), origin(t, thisCluster), 0o600))
 }

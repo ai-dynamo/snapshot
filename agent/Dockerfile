@@ -4,9 +4,8 @@
 # Dockerfile for the snapshot-agent image.
 #
 # Build targets. Three named build contexts are required for the agent: `api`
-# and `coordinator` (the agent module depends on them via `replace => ../api`
-# and `replace => ../coordinator`) and `compliance` (attribution helpers shared
-# with the operator image):
+# and `coordinator` (local Go modules), and `compliance` (attribution helpers
+# shared with the operator image):
 #   docker build --platform linux/amd64 --target agent \   (or linux/arm64)
 #     --build-context api=../api --build-context coordinator=../coordinator \
 #     --build-context compliance=../hack/compliance \
@@ -22,13 +21,13 @@
 # Build Arguments
 # =============================================================================
 ARG DOCKER_PROXY
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 # Digest of golang:${GO_VERSION}. A digest is content-addressed, so it resolves
 # identically through DOCKER_PROXY pull-through mirrors. Docker resolves
 # tag@digest by digest and never checks the tag against it, so the two must be
 # updated together — the go-base stage asserts they agree rather than trusting
 # the tag.
-ARG GO_IMAGE_DIGEST=sha256:08bcb99a38f85a265f9a93d1d3323e2440eec333380f3ea26ee0dec9264bb41c
+ARG GO_IMAGE_DIGEST=sha256:6db9523eb7ed8157357b9730693b4f860d7b087b22b3beda68c31f222a90f3c4
 # Keep in step with GOLANGCI_LINT_VERSION in hack/tools.mk. Used by the linter
 # stage, which is a developer target (`--target linter`) and so is not covered
 # by the CI `check` job.
@@ -121,6 +120,33 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s
 RUN mkdir -p /go-src && go mod vendor -o /go-src/vendor
 
 # =============================================================================
+# Stage: Coordinator builder - Build snapshot-coordinator from its own module
+# =============================================================================
+# The coordinator runs in its own Pod using this image.
+# Its module has its own go.mod and depends on the api module via
+# `replace => ../api`, so the two sit side by side at /coordinator and /api,
+# from their named build contexts. It builds on go-base's toolchain image;
+# go-base, which every agent build runs, checks that GO_VERSION matches
+# GO_IMAGE_DIGEST.
+FROM ${DOCKER_PROXY}library/golang:${GO_VERSION}@${GO_IMAGE_DIGEST} AS coordinator-builder
+
+ARG TARGETOS=linux
+ARG TARGETARCH
+
+WORKDIR /coordinator
+
+COPY --from=api . /api/
+COPY --from=coordinator go.mod go.sum ./
+RUN go mod download
+
+COPY --from=coordinator . ./
+
+RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} go build -ldflags="-w -s" -o /snapshot-coordinator ./cmd/snapshot-coordinator
+
+# Corresponding source for the Go modules compiled into the binary above.
+RUN mkdir -p /go-src && go mod vendor -o /go-src/vendor
+
+# =============================================================================
 # Stage: Conventional CUDA checkpoint helper builder
 # =============================================================================
 FROM ${CUDA_HEADERS_IMAGE} AS cuda-headers
@@ -195,17 +221,19 @@ RUN /usr/local/bin/cuinterpose-launch --library /usr/local/lib/snapshot/libcuint
 FROM scratch AS cuinterpose-export
 COPY --from=cuinterpose-builder /cuinterpose/build/ /
 
-# The GPU test binary runs on a GPU host from build/, beside the artifacts it tests.
+# The GPU test binaries run on a GPU host from build/, beside the artifacts they test.
 FROM cuinterpose-builder AS cuinterpose-gpu-tests-builder
 RUN cd rust \
-    && cargo test --locked -p cuinterpose-gpu-tests --test gpu --target "$(uname -m)-unknown-linux-gnu" \
-       --no-run --message-format=json > /tmp/gpu-tests.json \
-    && executable=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' /tmp/gpu-tests.json) \
-    && install -m 0755 "$executable" /cuinterpose-gpu-tests
+    && for suite in gpu fabric; do \
+         cargo test --locked -p cuinterpose-gpu-tests --test "$suite" --target "$(uname -m)-unknown-linux-gnu" \
+           --no-run --message-format=json > "/tmp/$suite-tests.json" \
+         && executable=$(sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' "/tmp/$suite-tests.json") \
+         && install -m 0755 "$executable" "/cuinterpose-$suite-tests" || exit 1; \
+       done
 
-# The export holds the binary with the artifacts from the same build, so they match.
+# The export holds the binaries with the artifacts from the same build, so they match.
 FROM cuinterpose-export AS cuinterpose-gpu-tests
-COPY --from=cuinterpose-gpu-tests-builder /cuinterpose-gpu-tests /cuinterpose-gpu-tests
+COPY --from=cuinterpose-gpu-tests-builder /cuinterpose-gpu-tests /cuinterpose-fabric-tests /
 
 # =============================================================================
 # Stage: CRIU Builder - Build CRIU with CUDA plugin
@@ -338,6 +366,7 @@ COPY --from=criu-builder /criu-src.tar.gz /sources/criu/criu-src.tar.gz
 
 # Go module source for the statically linked binaries.
 COPY --from=builder /go-src/vendor /sources/go/vendor
+COPY --from=coordinator-builder /go-src/vendor /sources/go/coordinator/vendor
 
 COPY compliance/README.source.txt /sources/README.txt
 
@@ -368,6 +397,7 @@ RUN chmod +x /usr/local/bin/cuda-checkpoint-helper \
 
 # Copy the built binaries
 COPY --from=builder /snapshot-agent /usr/local/bin/snapshot-agent
+COPY --from=coordinator-builder /snapshot-coordinator /usr/local/bin/snapshot-coordinator
 
 # Assemble the injection bundle: bind-mounted read-only into the placeholder's
 # mount namespace at /tmp/snapshot-binaries during restore (internal/nsmount).
@@ -478,6 +508,7 @@ COPY compliance/gen-attribution.sh /tmp/gen-attribution.sh
 COPY --from=compliance go-licenses.sh /tmp/go-licenses.sh
 RUN sh /tmp/gen-attribution.sh /legal/source/dpkg/DELTA.tsv /legal/source/go/vendor \
       /legal/THIRD-PARTY.txt /legal/source/dpkg/SKIPPED.txt /tmp/go-licenses.sh \
+      /legal/cuinterpose/rust/NOTICES.txt /legal/source/go/coordinator/vendor \
     && rm -f /tmp/gen-attribution.sh
 
 # Create directories
