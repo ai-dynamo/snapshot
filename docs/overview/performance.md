@@ -199,6 +199,52 @@ Figure 4 shows how much each stage contributes to vLLM restore.
 
 *Figure 4. Restore on vLLM, split into the four reported stages.*
 
+### Restore with ModelExpress
+
+The
+[vLLM with ModelExpress](../using-snapshot/supported-frameworks/vllm-modelexpress.md)
+recipe keeps the model weights out of the snapshot. A restored replica copies
+them from a running replica, or reads them from the model cache when no replica
+is running. These results come from one test cluster, with a setup that differs
+from the rest of this page:
+
+- Model: `Qwen/Qwen3-Next-80B-A3B-Instruct`, with 148 GiB of weights
+- GPU: one NVIDIA B200 for each replica
+- Storage: NFS, for the model cache and the snapshots
+- Versions: Snapshot v0.3.0, ModelExpress 0.8.0, and
+  [vLLM 0.35.0](https://github.com/vllm-project/vllm/releases/tag/v0.35.0)
+- Engine: `VLLM_GPU_MEMORY_UTILIZATION` set to `0.95`
+
+Figure 5 shows the time until a new replica can serve requests. With
+ModelExpress, the first replica reads the weights from the model cache, and
+the next replicas copy them from a running replica.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/vllm-modelexpress-replica-start-dark.png">
+  <img alt="Time until a replica is ready, for the first replica and the next replicas." src="img/vllm-modelexpress-replica-start.png">
+</picture>
+
+*Figure 5. Time until a replica is ready.*
+
+The table lists the same times, in seconds.
+
+| Start of the replica | First replica | Next replicas |
+| --- | --- | --- |
+| Cold start with ModelExpress, no snapshot | 216 | 204 |
+| Restore with the weights in the snapshot | 18.3 | 18.3 |
+| Restore with ModelExpress, without the weights | 21.5 | 11.3 |
+
+Figure 6 shows the snapshot size: 160.6 GiB for the snapshot of the
+[vLLM recipe](../using-snapshot/supported-frameworks/vllm.md), which keeps the
+weights, and 12.1 GiB for the snapshot of the ModelExpress recipe.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="img/vllm-modelexpress-snapshot-size-dark.png">
+  <img alt="Snapshot size with the weights and without the weights." src="img/vllm-modelexpress-snapshot-size.png">
+</picture>
+
+*Figure 6. Snapshot size with the weights and without the weights.*
+
 ## Reading the Results
 
 ### Startup Work

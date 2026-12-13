@@ -9,7 +9,7 @@ and ready without cold-starting.
 
 | Phase | What you do | Page |
 |-------|-------------|------|
-| Prepare the workload | Create the ConfigMap with the framework's `app.py`, if it has one, and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), [Triton](supported-frameworks/triton.md) |
+| Prepare the workload | Create the ConfigMap with the framework's `app.py`, if it has one, and deploy the source replica | [vLLM](supported-frameworks/vllm.md), [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md), [SGLang](supported-frameworks/sglang.md), [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), [Triton](supported-frameworks/triton.md) |
 | Checkpoint a running pod | Create a snapshot of the source replica, with a `PodSnapshot` or a `SnapshotJob` | [Checkpoint a Pod](checkpoint.md) |
 | Restore a new pod from the snapshot | Start a new replica from the snapshot | [Restore a Pod](restore.md) |
 
@@ -56,6 +56,7 @@ values they use.
    | `<framework>/capture/<model>.yaml` | The source Deployment, for a `PodSnapshot`. |
    | `<framework>/capture/<model>-snapshotjob.yaml` | The `SnapshotJob`. |
    | `<framework>/restore/1-gpu.yaml`, `8-gpu.yaml` | The restore Deployments, by GPU count. |
+   | `vllm-modelexpress/Dockerfile` | The file that builds the image of the vLLM with ModelExpress recipe. |
 
 3. **Pick the namespace** where the workload runs, creating it if it does not
    exist. Use a different namespace from the one Snapshot is installed in
@@ -73,20 +74,21 @@ values they use.
 ### Model Cache
 
 Every recipe reads its model from a model cache: a PVC named `model-cache`, so
-that the source and the restored Pods read the same files. The vLLM, SGLang and
-TensorRT-LLM recipes mount it at `/hf-cache`. An init container downloads the
-model from Hugging Face into it on first use, so the pods need network access to
-`huggingface.co`. The first run downloads
-about 1.5 GB for Qwen3 0.6B, 465 GB for GLM 5.3 NVFP4 and 510 GB for DeepSeek
-V4.1 Flash, and later runs reuse the files. The model cache is a plain Kubernetes
-volume, separate from the [snapshot volume](../get-started/installation.md#snapshot-volume) that
-Snapshot installs.
+that the source and the restored Pods read the same files. The vLLM, vLLM with
+ModelExpress, SGLang and TensorRT-LLM recipes mount it at `/hf-cache`. An init
+container downloads the model from Hugging Face into it on first use, so the pods
+need network access to `huggingface.co`. The first run downloads
+about 1.5 GB for Qwen3 0.6B, 163 GB for Qwen3-Next 80B, 465 GB for GLM 5.3 NVFP4
+and 510 GB for DeepSeek V4.1 Flash, and later runs reuse the files. The model
+cache is a plain Kubernetes volume, separate from the
+[snapshot volume](../get-started/installation.md#snapshot-volume) that Snapshot
+installs.
 
 The Triton recipes mount the model cache at `/models`. The first run of either
 recipe downloads 33 MB for DenseNet-121.
 
 The PVC requests 2 TiB with `ReadWriteMany` access from the default storage class,
-which holds all four models. Set `storageClassName` in
+which is enough for the models of all the recipes. Set `storageClassName` in
 [`model-cache-pvc.yaml`](model-cache-pvc.yaml) if the default does not support
 `ReadWriteMany`, then create it once:
 
@@ -106,6 +108,8 @@ Choose one row from the table. The commands on the other pages use it.
 | vLLM, Qwen3 0.6B | `vllm` | `qwen3-0.6b` | `1` |
 | vLLM, GLM 5.3 NVFP4 | `vllm` | `glm-5.3` | `8` |
 | vLLM, DeepSeek V4.1 Flash | `vllm` | `deepseek-v4.1-flash` | `8` |
+| vLLM with ModelExpress, Qwen3-Next 80B | `vllm-modelexpress` | `qwen3-next-80b` | `1` |
+| vLLM with ModelExpress, Qwen3-Next 80B TP8 | `vllm-modelexpress` | `qwen3-next-80b-tp8` | `8` |
 | SGLang, Qwen3 0.6B | `sglang` | `qwen3-0.6b` | `1` |
 | SGLang, GLM 5.3 NVFP4 | `sglang` | `glm-5.3` | `8` |
 | SGLang, DeepSeek V4.1 Flash | `sglang` | `deepseek-v4.1-flash` | `8` |
@@ -155,6 +159,7 @@ Before you use an eight-GPU recipe:
   `nodeSelector` and the parallelism settings described under Eight-GPU Recipes
   on each framework page:
   [vLLM](supported-frameworks/vllm.md#eight-gpu-recipes),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md#eight-gpu-recipes),
   [SGLang](supported-frameworks/sglang.md#eight-gpu-recipes),
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#eight-gpu-recipes),
   [Triton](supported-frameworks/triton.md#eight-gpu-recipes).
@@ -165,6 +170,7 @@ Before you use an eight-GPU recipe:
   Snapshot's multi-GPU libraries from it. You set it when you deploy the source
   replica, under Deploy the Source Pod on the page for your framework
   ([vLLM](supported-frameworks/vllm.md#deploy-the-source-pod),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md#deploy-the-source-pod),
   [SGLang](supported-frameworks/sglang.md#deploy-the-source-pod),
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md#deploy-the-source-pod),
   [Triton](supported-frameworks/triton.md#deploy-the-source-pod)). A
@@ -182,7 +188,9 @@ export SNAPSHOT_AGENT_IMAGE=$(kubectl get daemonset snapshot-agent \
 
 ## Next Steps
 
-- [vLLM](supported-frameworks/vllm.md), [SGLang](supported-frameworks/sglang.md),
+- [vLLM](supported-frameworks/vllm.md),
+  [vLLM with ModelExpress](supported-frameworks/vllm-modelexpress.md),
+  [SGLang](supported-frameworks/sglang.md),
   [TensorRT-LLM](supported-frameworks/tensorrt-llm.md), or
   [Triton](supported-frameworks/triton.md) - Prepare the workload for your
   framework
