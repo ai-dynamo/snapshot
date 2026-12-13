@@ -1591,7 +1591,7 @@ func TestRestoreCommitFailureAfterSuccessfulUnmountReturnsCleanupError(t *testin
 
 func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 	const gpuUUID = "GPU-11111111-1111-1111-1111-111111111111"
-	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "shutdown", "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable"} {
+	for _, mode := range []string{"cpu", "invalid-context", "custom-storage", "custom-storage-changed", "shutdown", "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable"} {
 		t.Run(mode, func(t *testing.T) {
 			customStorage := mode != "cpu" && mode != "invalid-context"
 			replacedDuringStaging := mode == "group replaced during staging"
@@ -1667,6 +1667,9 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 						return nil, fmt.Errorf("while running nsrestore: %w", ctx.Err())
 					}
 					liveContainer = "replacement"
+					if mode == "custom-storage-changed" {
+						return nil, &changedContainerError{err: errors.New("nsrestore was killed (signal: killed)")}
+					}
 					return nil, errors.New("while running nsrestore: original container disappeared")
 				}
 			}
@@ -1733,6 +1736,10 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			} else if customStorage && !strings.Contains(err.Error(), "while running nsrestore") {
 				t.Fatalf("expected failure after staging mount: %v", err)
 			}
+			var failure *RestoreFailure
+			if !errors.As(err, &failure) || failure.ContainerChanged != (mode == "custom-storage-changed") {
+				t.Fatalf("restore failure = %+v, want ContainerChanged only for a changed container", failure)
+			}
 			if mounts.mounted != 2*wantCleanup || mounts.bundle != wantCleanup || mounts.staging != wantCleanup {
 				t.Fatalf("mount cleanup: %+v; restore: %v", mounts, err)
 			}
@@ -1750,10 +1757,15 @@ func TestStagedRestoreFailureOrdersMountCleanupAndAbort(t *testing.T) {
 			case "cpu":
 				want = []string{"unmount staging", "unmount bundle", "abort"}
 			case "shutdown":
-				want = []string{"abort", "stop placeholder", "unmount staging", "unmount bundle"}
+				want = []string{"abort", "unmount staging", "unmount bundle"}
 			case "group", "group replaced during staging", "group container absent during staging", "group runtime temporarily unavailable":
 				want = []string{"verified-host-pod/engine/restore-failed", "abort", "unmount staging", "unmount bundle"}
 			case "custom-storage":
+				if liveContainer != "replacement" {
+					t.Fatalf("live container = %q", liveContainer)
+				}
+				want = []string{"abort", "unmount staging", "unmount bundle"}
+			case "custom-storage-changed":
 				if liveContainer != "replacement" {
 					t.Fatalf("live container = %q", liveContainer)
 				}

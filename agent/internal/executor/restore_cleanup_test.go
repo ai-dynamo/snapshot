@@ -32,16 +32,19 @@ func TestCleanupRestore(t *testing.T) {
 	open := restoreTransaction{id: testRestoreTransaction, attempted: true}
 	customStorage := restoreTransaction{id: testRestoreTransaction, attempted: true, customStorage: true}
 	tests := []struct {
-		name        string
-		txn         restoreTransaction
-		restored    bool
-		restoreErr  error
-		cleanupErr  error
-		failUnmount bool
-		replies     []brokerReply
-		wantEvents  []string
-		wantErr     []string
-		wantCleanup bool
+		name             string
+		txn              restoreTransaction
+		restored         bool
+		restoreErr       error
+		cleanupErr       error
+		failUnmount      bool
+		gpu              bool
+		stopErr          error
+		replies          []brokerReply
+		wantEvents       []string
+		wantCleanup      []string
+		wantNonRetryable bool
+		wantChanged      bool
 	}{
 		{
 			name:       "a failed CPU restore unmounts before it aborts",
@@ -51,12 +54,23 @@ func TestCleanupRestore(t *testing.T) {
 			wantEvents: []string{"unmount staging", "unmount bundle", "abort"},
 		},
 		{
-			name:       "a refused CPU abort is joined to the restore failure",
-			txn:        open,
-			restoreErr: attemptErr,
-			replies:    []brokerReply{{command: "abort", refuse: true}},
-			wantEvents: []string{"unmount staging", "unmount bundle", "abort"},
-			wantErr:    []string{`abort PageBroker restore "` + testRestoreTransaction + `": `},
+			name:             "a refused CPU abort makes the restore failure non-retryable",
+			txn:              open,
+			restoreErr:       attemptErr,
+			replies:          []brokerReply{{command: "abort", refuse: true}},
+			wantEvents:       []string{"unmount staging", "unmount bundle", "abort"},
+			wantCleanup:      []string{`abort PageBroker restore "` + testRestoreTransaction + `": `},
+			wantNonRetryable: true,
+		},
+		{
+			name:        "a mount left behind by a failed restore changes the container",
+			txn:         open,
+			restoreErr:  attemptErr,
+			failUnmount: true,
+			replies:     []brokerReply{{command: "abort"}},
+			wantEvents:  []string{"unmount staging", "unmount bundle", "abort"},
+			wantCleanup: []string{"unmount PageBroker restore source from placeholder: unmount staging failed"},
+			wantChanged: true,
 		},
 		{
 			name:       "a preparation that never reached PageBroker is not aborted",
@@ -84,12 +98,23 @@ func TestCleanupRestore(t *testing.T) {
 			wantEvents: []string{"abort", "unmount staging", "unmount bundle"},
 		},
 		{
-			name:       "a refused CustomStorage abort is joined to the restore failure",
-			txn:        customStorage,
-			restoreErr: attemptErr,
-			replies:    []brokerReply{{command: "abort", refuse: true}},
-			wantEvents: []string{"abort", "unmount staging", "unmount bundle"},
-			wantErr:    []string{"abort PageBroker restore: "},
+			name:             "a refused CustomStorage abort makes the restore failure non-retryable",
+			txn:              customStorage,
+			restoreErr:       attemptErr,
+			replies:          []brokerReply{{command: "abort", refuse: true}},
+			wantEvents:       []string{"abort", "unmount staging", "unmount bundle"},
+			wantCleanup:      []string{"abort PageBroker restore: "},
+			wantNonRetryable: true,
+		},
+		{
+			name:        "a failed stop after the GPU drain is reported with the cleanup",
+			txn:         customStorage,
+			gpu:         true,
+			restoreErr:  attemptErr,
+			stopErr:     errors.New("stop refused"),
+			replies:     []brokerReply{{command: "abort"}},
+			wantEvents:  []string{"abort", "terminate", "unmount staging", "unmount bundle"},
+			wantCleanup: []string{"terminate failed restore after GPU drain: stop refused"},
 		},
 		{
 			name:        "a refused CustomStorage release after a restore is a cleanup error",
@@ -98,8 +123,7 @@ func TestCleanupRestore(t *testing.T) {
 			cleanupErr:  commitErr,
 			replies:     []brokerReply{{command: "abort", refuse: true}},
 			wantEvents:  []string{"abort", "unmount staging", "unmount bundle"},
-			wantErr:     []string{"commit refused", "release PageBroker restore: "},
-			wantCleanup: true,
+			wantCleanup: []string{"commit refused", "release PageBroker restore: "},
 		},
 		{
 			name:        "a failed unmount after a restore is a cleanup error",
@@ -107,8 +131,7 @@ func TestCleanupRestore(t *testing.T) {
 			restored:    true,
 			failUnmount: true,
 			wantEvents:  []string{"unmount staging", "unmount bundle"},
-			wantErr:     []string{"unmount PageBroker restore source from placeholder: unmount staging failed"},
-			wantCleanup: true,
+			wantCleanup: []string{"unmount PageBroker restore source from placeholder: unmount staging failed"},
 		},
 	}
 	for _, tt := range tests {
@@ -116,6 +139,13 @@ func TestCleanupRestore(t *testing.T) {
 			events := make(chan string, 16)
 			txn := tt.txn
 			txn.broker = servePageBrokerReplies(t, events, tt.replies...)
+			if tt.gpu {
+				txn.gpu = testCustomStorageExecution(t, txn.broker.ControlSocketPath)
+				txn.terminate = func(context.Context) error {
+					events <- "terminate"
+					return tt.stopErr
+				}
+			}
 			cleanup := restoreCleanup{mounts: testRestoreMounts(events, tt.failUnmount), restored: tt.restored, err: tt.cleanupErr}
 
 			err := cleanupRestore(context.Background(), testr.New(t), &txn, &cleanup, tt.restoreErr)
@@ -126,23 +156,26 @@ func TestCleanupRestore(t *testing.T) {
 			if len(cleanup.mounts) != 0 {
 				t.Fatalf("mounts left tracked = %d, want none", len(cleanup.mounts))
 			}
-			if len(tt.wantErr) == 0 && !tt.wantCleanup {
-				if err != tt.restoreErr {
-					t.Fatalf("cleanupRestore() = %v, want the restore failure unchanged: %v", err, tt.restoreErr)
+			cleanupErr := err
+			if tt.restoreErr != nil {
+				var failure *RestoreFailure
+				if !errors.As(err, &failure) || !errors.Is(failure.Cause, tt.restoreErr) {
+					t.Fatalf("cleanupRestore() = %v, want a RestoreFailure caused by %v", err, tt.restoreErr)
 				}
-				return
-			}
-			for _, want := range tt.wantErr {
-				if err == nil || !strings.Contains(err.Error(), want) {
-					t.Fatalf("cleanupRestore() = %v, want it to contain %q", err, want)
+				if failure.NonRetryable != tt.wantNonRetryable || failure.ContainerChanged != tt.wantChanged {
+					t.Fatalf("failure NonRetryable %v, ContainerChanged %v; want %v, %v", failure.NonRetryable, failure.ContainerChanged, tt.wantNonRetryable, tt.wantChanged)
 				}
+				cleanupErr = failure.Cleanup
+			} else if err != nil && !errors.As(err, new(*RestoreCleanupError)) {
+				t.Fatalf("cleanupRestore() = %v, want a RestoreCleanupError", err)
 			}
-			if tt.restoreErr != nil && !errors.Is(err, tt.restoreErr) {
-				t.Fatalf("cleanupRestore() = %v, want it to keep the restore failure", err)
+			if (cleanupErr == nil) != (len(tt.wantCleanup) == 0) {
+				t.Fatalf("cleanup = %v, want %q", cleanupErr, tt.wantCleanup)
 			}
-			var cleanupErr *RestoreCleanupError
-			if errors.As(err, &cleanupErr) != tt.wantCleanup {
-				t.Fatalf("cleanupRestore() = %v, RestoreCleanupError %v, want %v", err, !tt.wantCleanup, tt.wantCleanup)
+			for _, want := range tt.wantCleanup {
+				if !strings.Contains(cleanupErr.Error(), want) {
+					t.Fatalf("cleanup = %v, want it to contain %q", cleanupErr, want)
+				}
 			}
 		})
 	}
@@ -152,32 +185,52 @@ func TestRestoreOutcome(t *testing.T) {
 	restoreErr := errors.New("nsrestore exited with status 1 without reporting a cause")
 	cleanupErr := errors.New("unmount agent bundle from placeholder: device busy")
 	tests := []struct {
-		name        string
-		restoreErr  error
-		cleanupErr  error
-		wantCleanup bool
+		name             string
+		restoreErr       error
+		cleanup          restoreCleanup
+		wantNonRetryable bool
+		wantChanged      bool
 	}{
 		{name: "a clean restore succeeds"},
-		{name: "a clean failure is returned unchanged", restoreErr: restoreErr},
-		{name: "a restore with a failed cleanup still succeeds", cleanupErr: cleanupErr, wantCleanup: true},
-		{name: "a failure keeps its cleanup error", restoreErr: restoreErr, cleanupErr: cleanupErr},
+		{name: "a restore with a failed cleanup still succeeds", cleanup: restoreCleanup{err: cleanupErr}},
+		{name: "a clean failure has no cleanup", restoreErr: restoreErr},
+		{name: "a failure keeps its cleanup apart", restoreErr: restoreErr, cleanup: restoreCleanup{err: cleanupErr}},
+		{
+			name:             "a failure whose abort was refused is non-retryable",
+			restoreErr:       restoreErr,
+			cleanup:          restoreCleanup{err: cleanupErr, nonRetryable: true},
+			wantNonRetryable: true,
+		},
+		{
+			name:        "a failure that left a mount behind changed the container",
+			restoreErr:  restoreErr,
+			cleanup:     restoreCleanup{err: cleanupErr, changedContainer: true},
+			wantChanged: true,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := restoreOutcome(testr.New(t), tt.restoreErr, tt.cleanupErr)
+			err := restoreOutcome(testr.New(t), tt.restoreErr, &tt.cleanup)
 
-			if tt.cleanupErr == nil {
-				if err != tt.restoreErr {
-					t.Fatalf("restoreOutcome() = %v, want %v", err, tt.restoreErr)
+			if tt.restoreErr == nil {
+				var cleanup *RestoreCleanupError
+				switch {
+				case tt.cleanup.err == nil && err != nil:
+					t.Fatalf("restoreOutcome() = %v, want nil", err)
+				case tt.cleanup.err != nil && (!errors.As(err, &cleanup) || cleanup.Err != tt.cleanup.err):
+					t.Fatalf("restoreOutcome() = %v, want a RestoreCleanupError for %v", err, tt.cleanup.err)
 				}
 				return
 			}
-			if !errors.Is(err, tt.cleanupErr) || (tt.restoreErr != nil && !errors.Is(err, tt.restoreErr)) {
-				t.Fatalf("restoreOutcome() = %v, want both the restore and the cleanup errors", err)
+			var failure *RestoreFailure
+			if !errors.As(err, &failure) || !errors.Is(failure.Cause, tt.restoreErr) || errors.Is(failure.Cause, cleanupErr) {
+				t.Fatalf("restoreOutcome() = %v, want a RestoreFailure caused by %v alone", err, tt.restoreErr)
 			}
-			var cleanup *RestoreCleanupError
-			if errors.As(err, &cleanup) != tt.wantCleanup {
-				t.Fatalf("restoreOutcome() = %v, RestoreCleanupError %v, want %v", err, !tt.wantCleanup, tt.wantCleanup)
+			if !errors.Is(failure.Cleanup, tt.cleanup.err) {
+				t.Fatalf("cleanup = %v, want %v", failure.Cleanup, tt.cleanup.err)
+			}
+			if failure.NonRetryable != tt.wantNonRetryable || failure.ContainerChanged != tt.wantChanged {
+				t.Fatalf("failure NonRetryable %v, ContainerChanged %v; want %v, %v", failure.NonRetryable, failure.ContainerChanged, tt.wantNonRetryable, tt.wantChanged)
 			}
 		})
 	}
@@ -339,8 +392,8 @@ func TestRestoreTransactionAbort(t *testing.T) {
 			}
 			defer txn.close()
 
-			if err := txn.abort(context.Background()); err != nil {
-				t.Fatalf("abort() = %v", err)
+			if abortErr, stopErr := txn.abort(context.Background()); abortErr != nil || stopErr != nil {
+				t.Fatalf("abort() = %v, %v", abortErr, stopErr)
 			}
 			if got := receivedEvents(events); !reflect.DeepEqual(got, tt.wantEvents) {
 				t.Fatalf("abort steps = %v, want %v", got, tt.wantEvents)
@@ -578,13 +631,18 @@ func TestFailedRestoreWaitsForAbortBeforeTermination(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			cancel()
 			go func() {
-				finished <- abortRestoreTransaction(ctx, gpu, func(context.Context) error {
+				abortErr, stopErr := abortRestoreTransaction(ctx, gpu, func(context.Context) error {
 					terminated <- struct{}{}
 					if outcome == "termination-error" {
 						return stopError
 					}
 					return nil
 				})
+				if abortErr != nil {
+					finished <- fmt.Errorf("abort failed: %w", abortErr)
+					return
+				}
+				finished <- stopErr
 			}()
 			select {
 			case <-abortReceived:

@@ -20,32 +20,48 @@ const failedRestoreTerminationTimeout = 30 * time.Second
 func cleanupRestore(ctx context.Context, log logr.Logger, txn *restoreTransaction, cleanup *restoreCleanup, restoreErr error) error {
 	defer txn.close()
 	if txn.customStorage && txn.open() {
-		if err := txn.abort(ctx); err != nil {
+		abortErr, stopErr := txn.abort(ctx)
+		if abortErr != nil {
 			if restoreErr != nil {
-				restoreErr = errors.Join(restoreErr, fmt.Errorf("abort PageBroker restore: %w", err))
+				cleanup.nonRetryable = true
+				cleanup.fail(fmt.Errorf("abort PageBroker restore: %w", abortErr))
 			} else {
-				cleanup.fail(fmt.Errorf("release PageBroker restore: %w", err))
+				cleanup.fail(fmt.Errorf("release PageBroker restore: %w", abortErr))
 			}
+		}
+		if stopErr != nil {
+			cleanup.fail(fmt.Errorf("terminate failed restore after GPU drain: %w", stopErr))
 		}
 	}
 	cleanup.unmountAll(ctx)
 	if !txn.customStorage && txn.open() {
-		if err := txn.abort(ctx); err != nil {
+		if err := abortPageBrokerTransaction(txn.broker, txn.id); err != nil {
+			if restoreErr != nil {
+				cleanup.nonRetryable = true
+			}
 			cleanup.fail(fmt.Errorf("abort PageBroker restore %q: %w", txn.id, err))
 		}
 	}
-	return restoreOutcome(log, restoreErr, cleanup.err)
+	return restoreOutcome(log, restoreErr, cleanup)
 }
 
-func restoreOutcome(log logr.Logger, restoreErr, cleanupErr error) error {
-	if cleanupErr == nil {
-		return restoreErr
+func restoreOutcome(log logr.Logger, restoreErr error, cleanup *restoreCleanup) error {
+	if cleanup.err != nil {
+		log.Error(cleanup.err, "restore cleanup failed")
 	}
-	log.Error(cleanupErr, "restore cleanup failed")
 	if restoreErr == nil {
-		return NewRestoreCleanupError(cleanupErr)
+		if cleanup.err != nil {
+			return NewRestoreCleanupError(cleanup.err)
+		}
+		return nil
 	}
-	return errors.Join(restoreErr, cleanupErr)
+	if cleanup.nonRetryable {
+		restoreErr = nonRetryable(restoreErr)
+	}
+	if cleanup.changedContainer {
+		restoreErr = &changedContainerError{err: restoreErr}
+	}
+	return newRestoreFailure(restoreErr, cleanup.err)
 }
 
 func releaseRestoreSource(ctx context.Context, log logr.Logger, txn *restoreTransaction, cleanup *restoreCleanup) (commitDuration time.Duration) {
@@ -77,11 +93,11 @@ func (t *restoreTransaction) open() bool {
 	return t.id != "" && t.attempted && !t.committed
 }
 
-func (t *restoreTransaction) abort(ctx context.Context) error {
+func (t *restoreTransaction) abort(ctx context.Context) (abortErr, stopErr error) {
 	if t.gpu != nil && !t.gpuRestored {
 		return abortRestoreTransaction(ctx, t.gpu, t.terminate)
 	}
-	return abortPageBrokerTransaction(t.broker, t.id)
+	return abortPageBrokerTransaction(t.broker, t.id), nil
 }
 
 func (t *restoreTransaction) commit(ctx context.Context) error {
@@ -106,6 +122,10 @@ type restoreCleanup struct {
 	mounts   []restoreMount
 	restored bool
 	err      error
+	// A mount left behind stays in the container, and an abort that failed
+	// may leave the transaction open: another attempt must not run beside it.
+	changedContainer bool
+	nonRetryable     bool
 }
 
 func (c *restoreCleanup) track(mount restoreMount) {
@@ -117,7 +137,10 @@ func (c *restoreCleanup) fail(err error) {
 }
 
 func (c *restoreCleanup) unmountAll(ctx context.Context) {
-	c.fail(cleanupRestoreMounts(ctx, c.mounts, c.restored))
+	if err := cleanupRestoreMounts(ctx, c.mounts, c.restored); err != nil {
+		c.fail(err)
+		c.changedContainer = true
+	}
 	c.mounts = nil
 }
 
@@ -161,14 +184,12 @@ func cleanupRestoreMounts(ctx context.Context, mounts []restoreMount, restored b
 
 // abortRestoreTransaction keeps failed targets alive until the broker confirms
 // that all imported CUDA mappings and storage transfers have been drained.
-func abortRestoreTransaction(ctx context.Context, gpu *pagebroker.CustomStorageExecution, terminate func(context.Context) error) error {
-	abortErr := gpu.Abort(ctx)
+func abortRestoreTransaction(ctx context.Context, gpu *pagebroker.CustomStorageExecution, terminate func(context.Context) error) (abortErr, stopErr error) {
+	abortErr = gpu.Abort(ctx)
 	if terminate != nil {
 		stopCtx, stop := context.WithTimeout(context.Background(), failedRestoreTerminationTimeout)
 		defer stop()
-		if err := terminate(stopCtx); err != nil {
-			return errors.Join(abortErr, fmt.Errorf("terminate failed restore after GPU drain: %w", err))
-		}
+		stopErr = terminate(stopCtx)
 	}
-	return abortErr
+	return abortErr, stopErr
 }
