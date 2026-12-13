@@ -49,6 +49,24 @@ func TestLastCRIUError(t *testing.T) {
 			want: "7 killed by signal 9: Killed",
 		},
 		{
+			// A listening port of a hostNetwork Pod that is taken on the
+			// restore Pod's node.
+			name: "reports the bind that failed, not the descriptor it was for",
+			log: `(00.101466)    185: Error (criu/sk-inet.c:1091): inet: Can't bind inet socket (id 8): Address already in use
+(00.101480)    185: Error (criu/files.c:1241): Unable to open fd=7 id=0x8
+(00.102561) Error (criu/cr-restore.c:1273): 185 exited, status=1
+(00.110243) Error (criu/cr-restore.c:2465): Restoring FAILED.
+`,
+			want: "inet: Can't bind inet socket (id 8): Address already in use",
+		},
+		{
+			name: "reports the descriptor when nothing says why it did not open",
+			log: `(00.101480)    185: Error (criu/files.c:1241): Unable to open fd=7 id=0x8
+(00.110243) Error (criu/cr-restore.c:2465): Restoring FAILED.
+`,
+			want: "Unable to open fd=7 id=0x8",
+		},
+		{
 			name: "summary alone is not a cause",
 			log:  "(00.083487) Error (criu/cr-restore.c:2390): Restoring FAILED.\n",
 		},
