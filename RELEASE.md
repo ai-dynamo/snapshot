@@ -80,10 +80,13 @@ has landed there since.
 
 1. Confirm the release branch is green and contains everything intended for the
    release.
-2. Publish a [GitHub Release](https://github.com/ai-dynamo/snapshot/releases/new)
+2. On the release branch, run `make changelog VERSION=X.Y.Z`. It moves the
+   [changelog entries](changelog.d/README.md) into a new `X.Y.Z` section of
+   `CHANGELOG.md`. Open a pull request with the result and merge it.
+3. Publish a [GitHub Release](https://github.com/ai-dynamo/snapshot/releases/new)
    with a new tag `vX.Y.Z` targeting the release branch, and write user-facing
    release notes (see below).
-3. The `Release` workflow triggers on `release: published` and:
+4. The `Release` workflow triggers on `release: published` and:
    - runs the full validation gate against the release commit,
    - builds and pushes the operator and agent images to
      `ghcr.io/ai-dynamo/snapshot`, each carrying SLSA provenance and an SPDX
@@ -93,7 +96,7 @@ has landed there since.
    - attaches an SPDX and a CycloneDX SBOM per image, the chart tarball, and a
      signed `SHA256SUMS` to the GitHub release,
    - creates a sub-path tag for every Go module.
-4. Verify the workflow succeeded and that the images and chart are pullable at
+5. Verify the workflow succeeded and that the images and chart are pullable at
    the new version.
 
 Artifacts are always built and published by CI from the release commit. Never

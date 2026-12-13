@@ -30,6 +30,10 @@ explicitly, because they affect checkpoints that already exist. The full
 commit-level history for each release is on its
 [GitHub release page](https://github.com/ai-dynamo/snapshot/releases).
 
+Entries for changes after the last release are files in `changelog.d/`, as
+[Changelog Entries](changelog.d/README.md) describes, until the next release
+adds them here.
+
 ## [Unreleased]
 
 ### Added

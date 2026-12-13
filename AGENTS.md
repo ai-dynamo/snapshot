@@ -73,7 +73,8 @@ make generate     # regenerate CRDs from api/ types
 `make check` is the one that matters before opening a pull request. It runs, in
 order: `verify-crds`, `install-tools`, `generate`, `pagebroker-check-generated`,
 `add-license-headers`, `fmt`, `tidy`, `verify-license-headers`, `lint`,
-`govulncheck`, `helm-lint`, `verify-toc`, and `verify-troubleshooting-steps`.
+`govulncheck`, `helm-lint`, `verify-toc`, `verify-troubleshooting-steps`, and
+`verify-changelog`.
 It deliberately does not run in parallel
 (`.NOTPARALLEL:`) because the stages mutate files that later stages read.
 
@@ -232,9 +233,11 @@ and document the variable name — never the value.
 
 ## Documentation and names
 
-Before you add or change Markdown under `docs/`, a README, or `CHANGELOG.md`, or
-add a version requirement such as a minimum driver or CUDA version, read
-[docs/development/writing-docs.md](docs/development/writing-docs.md).
+Before you add or change Markdown under `docs/`, a README, or a changelog entry,
+or add a version requirement such as a minimum driver or CUDA version, read
+[docs/development/writing-docs.md](docs/development/writing-docs.md). A
+changelog entry is a file in `changelog.d/`, not an edit to `CHANGELOG.md`; see
+[changelog.d/README.md](changelog.d/README.md).
 For all new and rewritten documentation, including SNEPs, target 80-100%
 adherence to ASD-STE100 Simplified Technical English. Preserve technical
 meaning. Treat this range as a writing target, not a measured score. Do not
