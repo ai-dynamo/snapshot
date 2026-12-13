@@ -460,12 +460,26 @@ kubectl exec <restore-pod> -n <ns> -c <container> -- nvidia-smi -L
 
 ### restoring with CRIU
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:46673b2c7014d5090a89802a43fcbe83425289224068422ab3b717568cfd3b14 -->
+
 nsrestore prepares the placeholder's mounts and sentinels for CRIU, runs the
-CRIU restore, and reads the restored process table. For a CRIU failure the
-cause is the last error CRIU logged and the agent log holds the key lines of
-`restore.log`. The other causes name the operation that failed, such as
-`failed to unmount /dev/shm before restore`, and `restore.log` has nothing on
-them.
+CRIU restore, and reads the restored process table. The agent log holds the
+key lines of CRIU's `restore.log`. If an operation outside CRIU fails, the
+message names that operation, such as `failed to unmount /dev/shm before restore`.
+
+For a CRIU failure, the [restore error message][criu-restore-error] favors
+errors before `Restoring FAILED.` and skips known cleanup errors when it
+finds an earlier cause. In mount namespace compatibility mode, CRIU ignores
+`mnt: Unable to remove /tmp/cr-tmpfs.*`. If you see
+`mnt: Unable to statfs ...: No such file or directory`, check that the restore
+Pod has the named mount at the same `mountPath` as the source Pod.
+`mnt: Unable to umount /tmp/cr-tmpfs.*` can itself stop the restore.
+
+[criu-restore-error]: https://github.com/ai-dynamo/snapshot/blob/5fc56b55897ac517ba9aad9a703600b23e582c5c/agent/internal/logging/diagnostics.go#L73-L120
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **Likely causes:**
 
