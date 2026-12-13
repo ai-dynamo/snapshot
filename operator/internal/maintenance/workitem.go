@@ -13,6 +13,14 @@ const PodSnapshotContentArtifactCleanupFinalizer = "nvidia.com/podsnapshotconten
 // ArtifactCleanupBlockedReason is the Warning Event reason for an unsafe artifact root.
 const ArtifactCleanupBlockedReason = "ArtifactCleanupBlocked"
 
+// SnapshotsRetainedReason is the Event reason for a deletion that leaves the
+// data of a snapshot in its store.
+const SnapshotsRetainedReason = "SnapshotsRetained"
+
+// OtherClusterSnapshotsSkippedReason is the Warning Event reason for a deletion
+// that leaves a directory which names another cluster.
+const OtherClusterSnapshotsSkippedReason = "OtherClusterSnapshotsSkipped"
+
 // Mode selects which maintenance operation a work item performs.
 type Mode string
 
@@ -20,12 +28,15 @@ const (
 	ModeDeleteContent  Mode = "delete-content"
 	ModeSweep          Mode = "sweep"
 	ModeNonTargetSweep Mode = "non-target-sweep"
+	// ModeEnsureOrigin writes `.origin` for a content whose directory has none.
+	ModeEnsureOrigin Mode = "ensure-origin"
 )
 
 // Enqueuer is the subset of Queue used to schedule work, so callers (and
 // their tests) don't depend on the workqueue implementation directly.
 type Enqueuer interface {
 	EnqueueDeleteContent(name string, uid types.UID)
+	EnqueueEnsureOrigin(name string, uid types.UID)
 }
 
 // WorkItemKey identifies one unit of maintenance work; it is comparable so
@@ -43,6 +54,10 @@ type WorkItemKey struct {
 
 func newDeleteContentKey(name string, uid types.UID) WorkItemKey {
 	return WorkItemKey{Mode: ModeDeleteContent, Name: name, UID: uid}
+}
+
+func newEnsureOriginKey(name string, uid types.UID) WorkItemKey {
+	return WorkItemKey{Mode: ModeEnsureOrigin, Name: name, UID: uid}
 }
 
 func newSweepKey() WorkItemKey {
