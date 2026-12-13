@@ -52,6 +52,11 @@ agent needs.
 
 ### Pod Groups
 
+Pod groups require one node agent per node. The default DaemonSet rolling
+update uses `maxSurge: 0`, so the old agent stops before its replacement
+starts. You can also hold the agents with `OnDelete`. Keep `maxSurge` at zero
+if you set the agent's rolling update strategy yourself.
+
 With `podGroups.enabled`, the coordinator DaemonSet rolls out independently
 of the agent. Helm can finish before all coordinator Pods are ready, even with
 `--wait`. After the upgrade, check the rollout with your DaemonSet name and
@@ -110,7 +115,8 @@ Applied CRD  {"name": "podgroupsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshotcontents.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "podsnapshots.nvidia.com", "action": "unchanged"}
 Applied CRD  {"name": "snapshotjobs.nvidia.com", "action": "unchanged"}
-CRDs already up to date, no changes applied  {"count": 6}
+Applied CRD  {"name": "snapshotstores.nvidia.com", "action": "unchanged"}
+CRDs already up to date, no changes applied  {"count": 7}
 ```
 
 The installer runs whenever the operator pod is recreated. A `helm upgrade`
