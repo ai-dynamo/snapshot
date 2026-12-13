@@ -5,6 +5,7 @@ package main
 
 import (
 	"flag"
+	"io"
 	"testing"
 	"time"
 
@@ -21,7 +22,6 @@ func TestBindArtifactCleanupFlagsDefaults(t *testing.T) {
 	assert.Equal(t, 10, cfg.BatchSize)
 	assert.Equal(t, 3, cfg.ListAttempts)
 	assert.Equal(t, 10*time.Minute, cfg.TaskTimeout)
-	assert.Nil(t, cfg.S3)
 }
 
 func TestArtifactCleanupFlagsRejectNonPositiveSettings(t *testing.T) {
@@ -40,6 +40,20 @@ func TestArtifactCleanupFlagsRejectNonPositiveSettings(t *testing.T) {
 			cfg := bindArtifactCleanupFlags(flags)
 			require.NoError(t, flags.Parse([]string{"--snapshot-storage-base-path=/checkpoints", "--" + tc.flag + "=" + tc.value}))
 			require.Error(t, cfg.Validate())
+		})
+	}
+}
+
+func TestTheRemovedS3CredentialFlagsAreNotAccepted(t *testing.T) {
+	for _, name := range []string{"artifact-cleanup-s3-credentials-path", "artifact-cleanup-s3-ca-bundle-path"} {
+		t.Run(name, func(t *testing.T) {
+			flags := flag.NewFlagSet("test", flag.ContinueOnError)
+			flags.SetOutput(io.Discard)
+			bindArtifactCleanupFlags(flags)
+
+			err := flags.Parse([]string{"--" + name + "=/etc/value"})
+
+			require.ErrorContains(t, err, "flag provided but not defined")
 		})
 	}
 }

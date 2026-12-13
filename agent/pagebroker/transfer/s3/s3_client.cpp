@@ -489,33 +489,45 @@ S3Limits::ValidateFileSize(std::uint64_t size) const
     throw std::invalid_argument("S3 file exceeds the supported size for the configured part size");
 }
 
+S3OperationPermits::S3OperationPermits(unsigned limit) : limit_(limit)
+{
+  if (limit_ == 0)
+    throw std::invalid_argument("the S3 operation limit must be positive");
+}
+
+S3OperationPermits::Permit::Permit(S3OperationPermits& permits, const Cancellation& cancellation) : permits_(permits)
+{
+  if (cancellation.Deadline() == Clock::time_point::max())
+    throw std::invalid_argument("S3 operations require a caller deadline");
+  std::unique_lock lock(permits_.mutex_);
+  permits_.changed_.wait_until(lock, cancellation.Token(), cancellation.Deadline(), [&] {
+    return permits_.active_ < permits_.limit_ || cancellation.IsCancelled();
+  });
+  cancellation.ThrowIfCancelled();
+  ++permits_.active_;
+}
+
+S3OperationPermits::Permit::~Permit()
+{
+  std::lock_guard lock(permits_.mutex_);
+  --permits_.active_;
+  permits_.changed_.notify_all();
+}
+
 // A permit bounds admitted operations through preparation, execution and cleanup.
 struct S3Client::Operation {
-  Operation(S3Client& owner, Cancellation cancellation) : owner(owner), cancellation(cancellation)
+  Operation(S3Client& owner, Cancellation cancellation)
+      : cancellation(cancellation), permit(*owner.permits_, this->cancellation)
   {
-    if (cancellation.Deadline() == Clock::time_point::max())
-      throw std::invalid_argument("S3 operations require a caller deadline");
-    std::unique_lock lock(owner.mutex_);
-    owner.changed_.wait_until(lock, this->cancellation.Token(), this->cancellation.Deadline(), [&] {
-      return owner.active_ < owner.limits_.active_files || this->cancellation.IsCancelled();
-    });
-    cancellation.ThrowIfCancelled();
-    ++owner.active_;
   }
-  ~Operation()
-  {
-    std::lock_guard lock(owner.mutex_);
-    --owner.active_;
-    owner.changed_.notify_all();
-  }
-  Operation(const Operation&) = delete;
-  Operation& operator=(const Operation&) = delete;
 
-  S3Client& owner;
   const Cancellation cancellation;
+  const S3OperationPermits::Permit permit;
 };
 
-S3Client::S3Client(S3Connection connection, S3Limits limits) : limits_(limits)
+S3Client::S3Client(S3Connection connection, S3Limits limits, std::shared_ptr<S3OperationPermits> permits)
+    : limits_(limits),
+      permits_(permits ? std::move(permits) : std::make_shared<S3OperationPermits>(limits.active_files))
 {
   connection.Validate();
   limits_.Validate();
