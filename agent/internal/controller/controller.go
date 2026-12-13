@@ -73,6 +73,7 @@ type NodeController struct {
 	writeRestoreSentinelFn    func(int, string, []byte) error
 	writePodControlSentinelFn func(string, string, string, []byte) error
 	restoreSentinelExistsFn   func(int, string) (bool, error)
+	controlSentinelExistsFn   func(int, string) (bool, error)
 	sendSignalFn              func(logr.Logger, int, syscall.Signal, string) error
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
@@ -337,6 +338,7 @@ func newDefaultController(
 		writeRestoreSentinelFn:    snapshotruntime.WriteRestoreSentinel,
 		writePodControlSentinelFn: snapshotruntime.WritePodControlSentinel,
 		restoreSentinelExistsFn:   snapshotruntime.RestoreSentinelExists,
+		controlSentinelExistsFn:   snapshotruntime.ControlSentinelExists,
 		sendSignalFn:              snapshotruntime.SendSignalToPID,
 		hostProcPath:              snapshotruntime.HostProcPath,
 		reviveGPUProcessesFn:      cuda.ReviveProcessTree,
@@ -1406,10 +1408,15 @@ func (op *restoreOperation) recoverCompletedRestore(ctx context.Context) (bool, 
 	if err != nil {
 		return false, fmt.Errorf("check restore completion sentinel: %w", err)
 	}
-	if !exists {
-		return false, nil
+	if exists {
+		return true, nil
 	}
-	return true, nil
+	// An agent older than this change wrote it on the control volume. To be removed in a later release.
+	exists, err = op.controller.controlSentinelExistsFn(hostPID, podcontract.RestoreCompleteFile)
+	if err != nil {
+		return false, fmt.Errorf("check restore completion sentinel on the control volume: %w", err)
+	}
+	return exists, nil
 }
 
 func (w *NodeController) newRestoreOperation(

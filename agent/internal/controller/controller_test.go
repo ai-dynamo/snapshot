@@ -179,7 +179,7 @@ func TestNewDefaultControllerSetsDefaultOperations(t *testing.T) {
 		t.Fatal("default controller operations must be initialized")
 	}
 	if w.writeRestoreSentinelFn == nil || w.writePodControlSentinelFn == nil ||
-		w.restoreSentinelExistsFn == nil || w.sendSignalFn == nil {
+		w.restoreSentinelExistsFn == nil || w.controlSentinelExistsFn == nil || w.sendSignalFn == nil {
 		t.Fatal("default controller must initialize standalone marker and signal operations")
 	}
 	if w.compatibility.compare == nil {
@@ -226,6 +226,7 @@ func makeTestController(t *testing.T, pod *corev1.Pod, apiObjects ...runtime.Obj
 	w.groupStatus = targetstatus.NewWriter(w.clientset)
 	w.writeRestoreSentinelFn = func(int, string, []byte) error { return nil }
 	w.restoreSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
+	w.controlSentinelExistsFn = func(int, string) (bool, error) { return false, nil }
 	w.writePodControlSentinelFn = func(uid, container, name string, data []byte) error {
 		return w.podVolumes.Write(context.Background(), uid, container, name, data)
 	}
@@ -2593,6 +2594,32 @@ func TestRunRestoreFinalizesExistingCompletionSentinelWithoutReplay(t *testing.T
 	}
 	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
 		t.Fatal("restore executor must not be replayed after the completion sentinel exists")
+		return executor.RestoreResult{}, nil
+	}
+	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
+
+	err := w.runRestore(context.Background(), pod, &restorePlan{artifact: artifact}, "main", "ctr-abc", time.Time{}, true)
+	require.NoError(t, err)
+}
+
+// An agent older than this change wrote restore-complete on the control
+// volume, and stopped before it wrote the condition.
+func TestRunRestoreFinalizesCompletionSentinelOnTheControlVolumeWithoutReplay(t *testing.T) {
+	pod := restorePod(map[string]string{podcontract.RestoreFromAnnotation: "snapshot-a"})
+	pod.Status.Conditions = append(pod.Status.Conditions, corev1.PodCondition{
+		Type:   corev1.PodConditionType(podcontract.RestoredCondition),
+		Status: corev1.ConditionFalse,
+		Reason: podcontract.RestoreReasonInProgress,
+	})
+	w := makeTestController(t, pod)
+	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
+		assert.Equal(t, 4242, pid)
+		assert.Equal(t, podcontract.RestoreCompleteFile, name)
+		return true, nil
+	}
+	w.restoreFn = func(context.Context, snapshotruntime.Runtime, logr.Logger, executor.RestoreRequest, executor.RestoreMounter) (executor.RestoreResult, error) {
+		t.Fatal("restore executor must not be replayed after an older agent wrote the completion sentinel")
 		return executor.RestoreResult{}, nil
 	}
 	artifact := &restoreArtifact{SnapshotName: "snapshot-a", ContentUID: "content-uid", SourceContainerName: "main"}
