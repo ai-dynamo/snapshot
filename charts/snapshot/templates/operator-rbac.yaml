@@ -40,6 +40,19 @@ rules:
     resources: ["podsnapshotcontents/status"]
     verbs: ["get", "update", "patch"]
   - apiGroups: ["nvidia.com"]
+    resources: ["snapshotstores"]
+    verbs: ["create", "get", "list", "watch", "update", "patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotstores/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["nvidia.com"]
+    resources: ["snapshotstores/finalizers"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    resourceNames: ["kube-system"]
+    verbs: ["get"]
+  - apiGroups: ["nvidia.com"]
     resources: ["snapshotjobs"]
     verbs: ["get", "list", "watch"]
   - apiGroups: ["nvidia.com"]
@@ -100,6 +113,7 @@ rules:
       - podgroupsnapshots.nvidia.com
       - podgroupsnapshotcontents.nvidia.com
       - podgrouprestores.nvidia.com
+      - snapshotstores.nvidia.com
     verbs: ["get", "patch"]
   {{- end }}
 ---

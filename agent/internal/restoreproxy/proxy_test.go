@@ -4,8 +4,10 @@
 package restoreproxy
 
 import (
+	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -108,6 +110,37 @@ func TestRunRefusesSpentRestore(t *testing.T) {
 			assert.Equal(t, podcontract.RestoreNotRepeatableExitCode, code)
 			assert.FileExists(t, path, "the proxy must never delete a control file")
 		})
+	}
+}
+
+// TestRunRejectsAnotherContainersCompletion covers a marker that arrives
+// after the replacement proxy has already begun waiting.
+func TestRunRejectsAnotherContainersCompletion(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, "sh", "-c", "read line; exit 42")
+	control, err := child.StdinPipe()
+	require.NoError(t, err)
+	signals := make(chan os.Signal, 1)
+	require.NoError(t, child.Start())
+	t.Cleanup(func() { _ = child.Process.Release() })
+	watchDirFn = func(string, logr.Logger) (<-chan struct{}, func()) {
+		marker := fmt.Sprintf("pid=%d\nattempt=restore-uid\ncontainerID=original\n", child.Process.Pid)
+		require.NoError(t, os.WriteFile(filepath.Join(dir, podcontract.RestoreCompleteFile), []byte(marker), 0o644))
+		signals <- syscall.SIGTERM
+		return nil, func() {}
+	}
+	t.Cleanup(func() { watchDirFn = watchDir })
+
+	code := Run(Config{ControlDir: dir, Args: []string{"--container-id=replacement", "--"}, ProcRoot: "/proc", Signals: signals, Log: testr.New(t)})
+
+	var exited *exec.ExitError
+	require.NoError(t, control.Close())
+	err = child.Wait()
+	assert.Equal(t, podcontract.RestoreNotRepeatableExitCode, code)
+	if assert.ErrorAs(t, err, &exited, "the proxy leaves the child for its own waiter") {
+		assert.Equal(t, 42, exited.ExitCode())
 	}
 }
 

@@ -80,7 +80,7 @@ exports! {
     cuMemUnmap(address: CUdeviceptr, size: usize);
     cuMemSetAccess(address: CUdeviceptr, size: usize, access: *const CUmemAccessDesc, count: usize);
     cuMemExportToShareableHandle(out: *mut c_void, handle: CUmemGenericAllocationHandle, kind: CUmemAllocationHandleType, flags: u64);
-    cuMemImportFromShareableHandle(out: *mut CUmemGenericAllocationHandle, fd: *mut c_void, kind: CUmemAllocationHandleType);
+    cuMemImportFromShareableHandle(out: *mut CUmemGenericAllocationHandle, shareable_handle: *mut c_void, kind: CUmemAllocationHandleType);
     cuMemGetAllocationPropertiesFromHandle(out: *mut CUmemAllocationProp, handle: CUmemGenericAllocationHandle);
     cuMulticastCreate(out: *mut CUmemGenericAllocationHandle, prop: *const CUmulticastObjectProp);
     cuMulticastAddDevice(handle: CUmemGenericAllocationHandle, device: CUdevice);

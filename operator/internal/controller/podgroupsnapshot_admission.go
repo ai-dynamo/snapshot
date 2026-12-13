@@ -15,6 +15,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -105,7 +106,45 @@ func (r *PodGroupSnapshotReconciler) admitCheckpoint(
 	if wait, err := r.resolveCheckpointAgents(ctx, r.NonCacheReadClient, liveSources); err != nil || wait.state == podGroupAdmissionWaiting {
 		return wait, nil, err
 	}
+	if overlap, err := r.checkCheckpointSourceOwnership(ctx, group, liveSources); err != nil || overlap.state != podGroupAdmissionPassed {
+		return overlap, nil, err
+	}
 	return admission, liveSources, nil
+}
+
+// checkCheckpointSourceOwnership reads current bindings before admission.
+// A single worker keeps this check and the binding write serialized. The live
+// list can see a previous binding before that write reaches the cache.
+func (r *PodGroupSnapshotReconciler) checkCheckpointSourceOwnership(
+	ctx context.Context, group *snapshotv1alpha1.PodGroupSnapshot, sources []*snapshotv1alpha1.PodGroupMemberSourcePod,
+) (podGroupAdmission, error) {
+	var candidates snapshotv1alpha1.PodGroupSnapshotList
+	if err := r.NonCacheReadClient.List(ctx, &candidates, client.InNamespace(group.Namespace)); err != nil {
+		return podGroupAdmission{}, fmt.Errorf("list PodGroupSnapshots that can hold a source Pod: %w", err)
+	}
+
+	byUID := make(map[types.UID]int, len(sources))
+	for i, source := range sources {
+		byUID[source.UID] = i
+	}
+	for i := range candidates.Items {
+		other := &candidates.Items[i]
+		if other.UID == group.UID || other.Status.BoundGroupContentRef == nil ||
+			meta.IsStatusConditionTrue(other.Status.Conditions, snapshotv1alpha1.PodGroupConditionReady) ||
+			meta.IsStatusConditionTrue(other.Status.Conditions, snapshotv1alpha1.PodGroupConditionFailed) {
+			continue
+		}
+		for _, member := range other.Status.Members {
+			if member.SourcePod == nil {
+				continue
+			}
+			if i, found := byUID[member.SourcePod.UID]; found {
+				return podGroupRefusal(fmt.Sprintf("member %q: source Pod %q is held by unfinished PodGroupSnapshot %q",
+					group.Spec.Members[i].ID, sources[i].Name, other.Name)), nil
+			}
+		}
+	}
+	return podGroupAdmission{state: podGroupAdmissionPassed}, nil
 }
 
 // confirmCheckpointRecordConflict confirms a cached foreign occupant before refusal.
