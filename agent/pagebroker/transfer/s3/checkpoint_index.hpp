@@ -15,7 +15,6 @@ inline constexpr char kCheckpointFormat[] = "snapshot.s3-checkpoint/v1";
 // Metadata object name within a checkpoint storage prefix.
 inline constexpr char kCheckpointIndexName[] = "index.json";
 // Required metadata entry.
-inline constexpr char kCheckpointManifestName[] = "manifest.yaml";
 // Bounds the JSON metadata fetched from S3 before it can become a restore inventory.
 inline constexpr std::size_t kMaxIndexBytes = 4 * 1024 * 1024;
 // Limits the required manifest and the total entries/bytes described by an index.
